@@ -89,6 +89,19 @@ describe('画布 MCP 工具契约', () => {
     expect(byName.get('run_node')?.description).toContain('禁止为验证');
     expect(byName.get('get_run')?.description).toContain('list_project_runs');
     expect(edit).toContain('跨 EP 复用已有参考图');
+    expect(edit).toContain('新剧本的参考图全部新生成');
+    expect(edit).toContain('开工前完整阅读适用技能（硬门禁）');
+    expect(edit).toContain('无法归属本剧本资产台账的图片');
+    expect(edit).toContain('在 data.imageEditSource 写 sourceNodeId、assetId 与 version');
+    expect(edit).toContain('成图用 get_image 对照原图核对脸部未变');
+    expect(byName.get('run_node')?.description).toContain('开工前完整阅读适用技能（硬门禁）');
+    expect(byName.get('run_node')?.description).toContain('本项目已验收登记的角色图不重新生成');
+    expect(byName.get('list_prompt_skills')?.description).toContain(
+      '选定后必须用 get_prompt_skill 读取完整指令',
+    );
+    expect(byName.get('get_prompt_skill')?.description).toContain(
+      '必须读取并遵守完整 instruction 后才开始创作',
+    );
     expect(edit).toContain('从本段分镜列出每位出场角色、每个场景及关键道具');
     expect(edit).toContain('实际画布 assetId@assetVersion');
     expect(edit).toContain('只有一张无关图片或只在文字中提到素材不算覆盖');

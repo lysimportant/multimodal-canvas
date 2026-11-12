@@ -108,6 +108,19 @@ describe('画布无状态 Streamable HTTP MCP', () => {
     );
     expect(client.getInstructions()).toContain('候选身份、用途或版本不明确时暂停并报告');
     expect(client.getInstructions()).toContain('MCP 不执行自动图像语义匹配');
+    expect(client.getInstructions()).toContain('开工前完整阅读适用技能（硬门禁）');
+    expect(client.getInstructions()).toContain('用 get_prompt_skill 读取完整 instruction');
+    expect(client.getInstructions()).toContain(
+      '未读完不得用 apply_canvas_operations 写入创作提示词，也不得 run_node',
+    );
+    expect(client.getInstructions()).toContain('用户说“图片”而类型不明');
+    expect(client.getInstructions()).toContain(
+      '每个新剧本/新项目的人物、场景、道具参考图都为本项目新生成',
+    );
+    expect(client.getInstructions()).toContain('同一项目内同一角色和场景跨 EP 复用已有图');
+    expect(client.getInstructions()).toContain('本项目已验收登记的角色图不重新生成');
+    expect(client.getInstructions()).toContain('把原图来源节点连到 input:imageEdit');
+    expect(client.getInstructions()).toContain('不得借换装用纯文字重新生成整个人物');
     expect(client.getInstructions()).toContain('【固定资产】→【视频生成风格类型】→【分镜】');
     expect(client.getInstructions()).toContain('仅当用户明确要求 H3 原生协议导出时');
     expect(client.getInstructions()).toContain('禁止默认退回手绘平涂');
