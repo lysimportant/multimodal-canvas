@@ -300,3 +300,11 @@ MCP 初始化说明与 `apply_canvas_operations`、`run_node` 工具描述共用
 - [Codex MCP 官方文档](https://developers.openai.com/codex/mcp/)
 - [DeepSeek Harness MCP Client](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md)
 - [DeepSeek Harness Cordis 配置示例](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/mcp-memory.md)
+
+### 改图/换版后必须同步 mention 与输入边
+
+改图/换版后必须同步更新引用（硬门禁）：任何图片节点重新生成产生新结果、或替换来源节点、或升级参考图版本后，所有引用它的上级节点必须同时完成两处更新——①promptDocument mention / resourceRefs 的 assetId 与 assetVersion 改为新结果；②图片输入边用 replace_edge 迁到产出该新结果的节点（同节点重跑则边不动）。只改 mention 或只改边都视为未完成，旧图会继续经连线送入。apply 前与 run_node 前各做一次反向核对：逐条列出上级节点的图片入边，用 list_project_runs 或 get_run 取每个来源节点的最新成功结果 assetId@version，与对应 mention 逐一比对，出现不一致立即停止并修复；生成后再用 get_run / get_image 复核结果与引用清单一致。禁止“提示词里已换新图、边上仍是旧结果”的半更新状态。
+
+### 人物参考图手部与持物
+
+右侧三栏中人物双手自然垂放于身侧、不做持握动作（不得握核桃、拈花、提袖、扶栏、按剑、捧物或拿任何道具）；手掌自然放松、掌心向内、手指自然微曲，不刻意张开成掌、不握拳；画面只保留人物本体与服饰，保持纯净人物参考图。左侧 40% 正脸与右侧三栏同人同装，手部不得借入道具，也不得通过手部动作改变服装轮廓。

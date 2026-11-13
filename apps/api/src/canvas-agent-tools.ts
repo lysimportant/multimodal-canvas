@@ -14,6 +14,7 @@ import {
   CANVAS_INLINE_REFERENCE_INSTRUCTIONS,
   CANVAS_IMAGE_REFERENCE_CHECK_INSTRUCTIONS,
   CANVAS_STATE_VARIANT_EDIT_INSTRUCTIONS,
+  CANVAS_REFERENCE_VERSION_SYNC_INSTRUCTIONS,
   CANVAS_CHARACTER_REFERENCE_LAYOUT_INSTRUCTIONS,
   CANVAS_PROJECT_REFERENCE_SCOPE_INSTRUCTIONS,
   CANVAS_REFERENCE_ASSET_REUSE_INSTRUCTIONS,
@@ -215,6 +216,7 @@ const descriptions: Record<keyof typeof schemas, string> = {
     CANVAS_PROJECT_REFERENCE_SCOPE_INSTRUCTIONS +
     CANVAS_IMAGE_REFERENCE_CHECK_INSTRUCTIONS +
         CANVAS_STATE_VARIANT_EDIT_INSTRUCTIONS +
+        CANVAS_REFERENCE_VERSION_SYNC_INSTRUCTIONS +
     CANVAS_CHARACTER_REFERENCE_LAYOUT_INSTRUCTIONS +
     '素材引用与连线必须双写：在 promptDocument 里用 mention（或 resourceRefs）引用素材时，必须同时用 connect_nodes 把持有该素材的来源节点连到目标节点对应输入口（图片参考 input:referenceImage、人物 input:character、风格 input:style、首帧 input:firstFrame、尾帧 input:lastFrame、文本 input:prompt），连线角色、素材用途与提示词引用保持一致；只写 mention 不连线会让画布上看不到素材关系。运行时会按 assetId + assetVersion + role 去重，同一素材重复绑定不会重复发送。' +
     CANVAS_INLINE_REFERENCE_INSTRUCTIONS +
@@ -234,6 +236,7 @@ const descriptions: Record<keyof typeof schemas, string> = {
     CANVAS_PROJECT_REFERENCE_SCOPE_INSTRUCTIONS +
     CANVAS_IMAGE_REFERENCE_CHECK_INSTRUCTIONS +
         CANVAS_STATE_VARIANT_EDIT_INSTRUCTIONS +
+        CANVAS_REFERENCE_VERSION_SYNC_INSTRUCTIONS +
     CANVAS_CHARACTER_REFERENCE_LAYOUT_INSTRUCTIONS +
     '运行时也检查图片、视频提示词中的受限人物风格表述；用正向 3D CG / 2.5D CG 特征改写。参考素材数量及是否接受由上游决定，画布不按模型目录中的数量上限拦截，Agent 不得为了凑上限擅自删减引用；提交仍校验固定版本和文件可读性，并记录实际发送素材清单。返回 runId 后用 get_run 按退避间隔查询，图像视频任务可能耗时数分钟，避免重复提交；需要连接授权允许生成。已有节点重新生成用 run_node，不要另外新建节点。禁止为验证工具链、渠道、参数或自身行为而运行生成；失败时用 get_run 或 list_project_runs 读取错误并如实汇报，不要新建节点复现。',
   get_run:

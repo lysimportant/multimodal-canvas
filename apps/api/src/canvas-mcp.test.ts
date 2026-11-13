@@ -85,6 +85,8 @@ describe('画布无状态 Streamable HTTP MCP', () => {
     expect(client.getInstructions()).toContain('状态/换装变体必须由定稿编辑源派生');
     expect(client.getInstructions()).toContain('不得用纯文字 text-to-image 重画人物');
     expect(client.getInstructions()).toContain('右侧三栏只展示肩线以下，不得出现头部、脖子、下颌');
+    expect(client.getInstructions()).toContain('双手自然垂放于身侧');
+    expect(client.getInstructions()).toContain('只改 mention 或只改边都视为未完成');
     expect(client.getInstructions()).toContain('update_node');
     expect(client.getInstructions()).toContain('适度风格化的 3D CG / 2.5D CG 渲染');
     expect(client.getInstructions()).toContain('所有视频引擎共用人物风格与参考图规则');
