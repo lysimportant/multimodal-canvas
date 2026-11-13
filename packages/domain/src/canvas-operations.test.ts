@@ -520,12 +520,93 @@ describe('原子画布操作合同', () => {
     );
   });
 
+  it('删除节点会一并清掉连线与组内引用', () => {
+    const canvas = document();
+    canvas.edges = [edge];
+    const deleted = applyCanvasOperations(canvas, {
+      revision: 4,
+      operations: [{ type: 'delete_node', nodeId: 'target' }],
+    });
+    expect(deleted.nodes.map((node) => node.id)).toEqual(['source']);
+    expect(deleted.edges).toEqual([]);
+    expect(deleted.groups?.[0]?.nodeIds).toEqual(['source']);
+  });
+
+  it('可更新已有分组与新建分组', () => {
+    const canvas = document();
+    const updated = applyCanvasOperations(canvas, {
+      revision: 4,
+      operations: [
+        {
+          type: 'upsert_group',
+          group: {
+            id: 'group',
+            name: '改后归档',
+            position: { x: 0, y: 0 },
+            width: 900,
+            height: 500,
+            nodeIds: ['source'],
+          },
+        },
+      ],
+    });
+    expect(updated.groups?.[0]?.name).toBe('改后归档');
+    expect(updated.groups?.[0]?.nodeIds).toEqual(['source']);
+
+    const empty = structuredClone({ revision: 4, nodes: [sourceNode, generatedNode], edges: [] });
+    const created = applyCanvasOperations(empty, {
+      revision: 4,
+      operations: [
+        {
+          type: 'upsert_group',
+          group: {
+            id: 'archive',
+            name: '归档',
+            position: { x: 0, y: 0 },
+            width: 800,
+            height: 400,
+            nodeIds: ['source', 'target'],
+          },
+        },
+      ],
+    });
+    expect(created.groups).toEqual([
+      {
+        id: 'archive',
+        name: '归档',
+        position: { x: 0, y: 0 },
+        width: 800,
+        height: 400,
+        nodeIds: ['source', 'target'],
+      },
+    ]);
+
+    expectInvalid(
+      {
+        revision: 4,
+        operations: [
+          {
+            type: 'upsert_group',
+            group: {
+              id: 'broken',
+              name: '坏组',
+              position: { x: 0, y: 0 },
+              width: 800,
+              height: 400,
+              nodeIds: ['missing'],
+            },
+          },
+        ],
+      },
+      empty,
+    );
+  });
+
   it.each([
     null,
     {},
     { revision: -1, operations: [] },
     { revision: 4, operations: [] },
-    { revision: 4, operations: [{ type: 'delete_node', nodeId: 'target' }] },
     { revision: 4, operations: [{ type: 'update_node', nodeId: 'target', data: {} }] },
     {
       revision: 4,

@@ -4,11 +4,13 @@ import { resolveCanvasNodeCardSize } from './canvas-node-size.js';
 import {
   canvasDocumentSchema,
   canvasEdgeSchema,
+  canvasGroupSchema,
   canvasNodeSchema,
   getExecutionPromptDocument,
   nodeDataSchema,
   type CanvasDocument,
   type CanvasEdge,
+  type CanvasGroup,
 } from './index.js';
 
 /** 延迟读取入口中的基础合同，支持从 index 重导出而不触发循环初始化。 */
@@ -111,6 +113,8 @@ function createOperationSchema() {
           position: nodePositionSchema,
         })
         .strict(),
+      z.object({ type: z.literal('delete_node'), nodeId: nodeShape.shape.id }).strict(),
+      z.object({ type: z.literal('upsert_group'), group: canvasGroupSchema.strict() }).strict(),
     ])
     .superRefine((operation, context) => {
       if (operation.type !== 'create_node') return;
@@ -186,10 +190,11 @@ export function applyCanvasOperations(
       document.revision,
     );
 
-  const next: CanvasDocument = {
+  const next: CanvasDocument & { groups: CanvasGroup[] } = {
     ...document,
     nodes: [...document.nodes],
     edges: [...document.edges],
+    groups: [...(document.groups ?? [])],
   };
   const nodeIds = new Set(next.nodes.map((node) => node.id));
   const edgeIds = new Set(next.edges.map((edge) => edge.id));
@@ -259,6 +264,37 @@ export function applyCanvasOperations(
         edgeIds.delete(operation.edgeId);
         edgeIds.add(replacement.id);
       }
+    } else if (operation.type === 'delete_node') {
+      const index = next.nodes.findIndex((node) => node.id === operation.nodeId);
+      if (index === -1)
+        throw new CanvasOperationError('invalid_operation', 'operation references a missing node');
+      next.nodes.splice(index, 1);
+      nodeIds.delete(operation.nodeId);
+      // 删节点必须同时清掉它的所有连线，避免留下悬空边。
+      next.edges = next.edges.filter((edge) => {
+        const incident =
+          edge.sourceNodeId === operation.nodeId || edge.targetNodeId === operation.nodeId;
+        if (incident) edgeIds.delete(edge.id);
+        return !incident;
+      });
+      next.groups = next.groups
+        .map((group) => ({
+          ...group,
+          nodeIds: group.nodeIds.filter((nodeId) => nodeId !== operation.nodeId),
+        }))
+        .filter((group) => group.nodeIds.length > 0);
+    } else if (operation.type === 'upsert_group') {
+      for (const nodeId of operation.group.nodeIds) {
+        if (!nodeIds.has(nodeId))
+          throw new CanvasOperationError('invalid_operation', 'group references a missing node');
+      }
+      const index = next.groups.findIndex((group) => group.id === operation.group.id);
+      next.groups =
+        index === -1
+          ? [...next.groups, operation.group]
+          : next.groups.map((group, groupIndex) =>
+              groupIndex === index ? operation.group : group,
+            );
     } else {
       const index = next.nodes.findIndex((node) => node.id === operation.nodeId);
       if (index === -1)
