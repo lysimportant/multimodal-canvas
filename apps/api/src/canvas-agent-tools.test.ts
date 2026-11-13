@@ -67,6 +67,13 @@ describe('画布 MCP 工具契约', () => {
     expect(byName.get('apply_canvas_operations')?.description).toContain(
       '头脸、颈部、发际线与发型均位于画框之外',
     );
+    expect(byName.get('apply_canvas_operations')?.description).toContain(
+      '右侧三栏只展示肩线以下，不得出现头部、脖子、下颌',
+    );
+    expect(byName.get('apply_canvas_operations')?.description).toContain('肩线以上为纯白（2026-11-13 用户明确）');
+    expect(byName.get('run_node')?.description).toContain(
+      '右侧三栏只展示肩线以下，不得出现头部、脖子、下颌',
+    );
     expect(byName.get('apply_canvas_operations')?.description).toContain('人体采用自然成人比例');
     expect(byName.get('apply_canvas_operations')?.description).toContain(
       '不另设材质球或服饰样本区',
