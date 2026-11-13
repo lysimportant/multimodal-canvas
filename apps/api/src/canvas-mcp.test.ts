@@ -82,6 +82,8 @@ describe('画布无状态 Streamable HTTP MCP', () => {
     expect(client.getInstructions()).toContain('素材引用与连线必须双写');
     expect(client.getInstructions()).toContain('创建或修改图片节点时必须核对节点引用图片');
     expect(client.getInstructions()).toContain('串角、串版本、串项目均为错误引用');
+    expect(client.getInstructions()).toContain('状态/换装变体必须由定稿编辑源派生');
+    expect(client.getInstructions()).toContain('不得用纯文字 text-to-image 重画人物');
     expect(client.getInstructions()).toContain('update_node');
     expect(client.getInstructions()).toContain('适度风格化的 3D CG / 2.5D CG 渲染');
     expect(client.getInstructions()).toContain('所有视频引擎共用人物风格与参考图规则');

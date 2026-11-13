@@ -38,6 +38,12 @@ describe('画布 MCP 工具契约', () => {
     expect(byName.get('apply_canvas_operations')?.description).toContain(
       '串角、串版本、串项目均为错误引用',
     );
+    expect(byName.get('apply_canvas_operations')?.description).toContain(
+      '状态/换装变体必须由定稿编辑源派生',
+    );
+    expect(byName.get('run_node')?.description).toContain(
+      '状态/换装变体必须由定稿编辑源派生',
+    );
     expect(byName.get('run_node')?.description).toContain(
       '创建或修改图片节点时必须核对节点引用图片',
     );
