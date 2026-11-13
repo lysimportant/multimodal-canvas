@@ -175,10 +175,10 @@ describe('三套工具包的应用预设目录', () => {
     for (const rule of [
       '3D CG 或 2.5D CG（默认适度风格化的数字渲染质感）',
       '通用、Seedance、Wan3、H3 的默认画布稿与普通文本稿',
-      '【固定资产】→【视频生成风格类型】→【分镜】',
+      '【固定资产】→【视频生成风格类型】→直接时间段正文',
       '【固定资产】先逐项列出本段实际引用的角色、场景、关键道具图片及用途',
       '【视频生成风格类型】紧接其后',
-      '【分镜】最后写连续时间轴镜头',
+      '风格段后直接从“0–3 秒：…”起行',
       '不增加剧情概述或段末补充',
       '仅用户明确要求 H3 原生协议导出时',
       '不把六字段作为默认提示词格式',
@@ -206,6 +206,110 @@ describe('三套工具包的应用预设目录', () => {
     expect(instruction).not.toContain('默认用中文六段式');
     expect(instruction).not.toContain('纯文生段用 T2VA 三字段');
     expect(instruction).not.toContain('没有参考图时用稳定的文字外观锚点');
+  });
+
+  it('漫剧导演每镜交接具体连续状态，不以固定负面清单代替', () => {
+    const instruction = instructionFor('manju-director');
+    for (const rule of [
+      '最后只写一个 `【连续性】承接：…；切出：…；风险：…` 字段',
+      '风险无实际需要时省略',
+      '首镜接源剧本或上一编辑段，末镜交下一段或剧本终点',
+      '动作阶段、可见神态与视线、世界位置与朝向、左右手及持物、相关声光和对白进度',
+      '换机位按世界空间换算画面方位',
+      '不能用固定负面清单或“同前镜”代替状态交接',
+      '切出：上身微前倾、目光停在门口，双手仍保持原位，门轴声尾音延续',
+    ]) {
+      expect(instruction, rule).toContain(rule);
+    }
+    expect(instruction).not.toContain('【防穿帮约束】');
+    expect(instruction).not.toContain('防穿帮固定清单');
+  });
+
+  it('默认视频稿直接写连续时间段，保留内部分镜及显式 H3 原生镜号', () => {
+    const instruction = instructionFor('manju-director');
+    const videoInstruction = instruction
+      .split('视频提示词阶段（')[1]
+      ?.split('人物占位图默认前置')[0];
+    expect(videoInstruction).toBeDefined();
+    for (const wrapper of ['【分镜】', '【镜头N】', '【镜头1】', '【时间】', '【镜头】']) {
+      expect(videoInstruction, wrapper).not.toContain(wrapper);
+    }
+    for (const rule of [
+      '0–3 秒：…',
+      '3–6 秒：…',
+      '时间首尾相接、不留空档，末点等于实际段长',
+      '单个【连续性】字段，按承接、切出、按需风险组织',
+      '纯剧本/分镜的内部镜号与字段保留',
+      '仅用户明确要求 H3 原生协议导出时',
+      '[Shot 1]（首镜不加时间戳）及 [Shot N] At MM:SS.mmm',
+    ]) {
+      expect(videoInstruction, rule).toContain(rule);
+    }
+    expect(instruction).toContain('【镜头1】\n【时间】：0–2 秒\n【镜头】：近景');
+  });
+
+  it('人物占位图一视频节点一独立资产，仅同节点复跑可复用', () => {
+    const instruction = instructionFor('manju-director');
+    for (const rule of [
+      '每个视频节点必须拥有专属于该节点的一张占位图，由同版分镜、轴线和已确认场景在画布图片节点中独立生成',
+      '每个视频节点必须拥有专属于该节点的一张占位图',
+      '在画布图片节点中独立生成、验收并登记固定 assetId@assetVersion',
+      '不得把同一占位图节点或资产绑定到多个视频节点，即使人物或场景相同',
+      '仅同一视频节点再次运行时可复用它自己的占位图固定版本',
+      '验收姓名、人形对应、站位、轴线、朝向、遮挡与分镜一致后，完成该视频节点专属图片的固定版本登记',
+      '其真实 mention＋一个空格＋“人物占位图”只写入该视频节点的【固定资产】',
+      '设置 inline:true、不设 executionOnly',
+      '用 connect_nodes 将该图片节点的 output:image 接入该视频节点的 input:referenceImage',
+      '每张占位图的 mention 和连线都只归属一个视频节点，不跨节点共享',
+      '引用的固定版本、用途、顺序与连线一致',
+      '人物占位图不替代人物身份、场景和道具参考；三类必需参考仍逐项覆盖',
+      '每位出场人物用统一中性、无服装人形表示，旁边以准确可见文字标出姓名',
+      '姓名是唯一人物映射依据，颜色只区分图示符号、不编码角色身份',
+      '用途说明须把图中姓名标签映射到视频中的同名角色',
+      '声明中性人形仅供空间参考、角色身份/外形/服装来自各自正式人物参考图；只读取站位、朝向、路线和机位轴侧',
+      '成片不出现姓名标签或图示',
+      '缺少该视频节点专属占位图时先生成、验收、登记再绑定，不伪造 mention',
+      '图片提示词可包含这些姓名标签，但不得写入“人物占位图”、节点名、资产 ID、其他标签或编号',
+      '本内置技能只交接执行要求，不声称自己已调用图片节点',
+    ]) {
+      expect(instruction, rule).toContain(rule);
+    }
+    expect(instruction).toContain('验收登记 → 人物占位图 → 验收固定版本 → 剧情图或关键帧 → 视频');
+  });
+
+  it('漫剧导演仅在固定资产绑定素材，镜头正文不重复引用', () => {
+    const instruction = instructionFor('manju-director');
+    for (const rule of [
+      '每项素材/版本/用途只在【固定资产】绑定一次',
+      '画布稿在此挂真实图片 mention＋语义短名',
+      '裸文本在此写已核对的渠道编号',
+      '镜头正文只写稳定人物名、场景名和剧情道具名，不重复 mention、图号、节点名或资产板名',
+      '切换版本或用途先在【固定资产】新增独立映射',
+    ]) {
+      expect(instruction, rule).toContain(rule);
+    }
+    expect(instruction).not.toContain('同一镜内同一素材只挂一次');
+    expect(instruction).not.toContain('跨镜可各自再挂');
+  });
+
+  it('漫剧导演默认视频引擎为 Seedance，并要求写入或运行画布前完整读技能', () => {
+    const instruction = instructionFor('manju-director');
+    for (const rule of [
+      '仅写剧本/分镜且未要求引擎提示词时，模型策略保持“不绑定具体视频模型”',
+      '用户要求视频提示词或视频节点而未指定引擎时，默认使用 Seedance 2.5',
+      '用户明确指定或项目已锁定的引擎优先',
+      '自动选择的旧节点模型不等于用户确认',
+      '明确设置有冲突或无法合理判定时先询问后开工',
+      '通用模板仅用于引擎中立中间稿或用户明确要求的通用稿',
+      '在 apply_canvas_operations 或 run_node 前完整读取本次适用的导演 Skill、引擎适配与模板，以及资产和引用规范',
+      '先 list_prompt_skills，再 get_prompt_skill 读取完整 instruction',
+      '只读摘要、片段、记忆或历史会话摘要不算读完',
+      '未读完不得写入创作提示词或运行节点',
+    ]) {
+      expect(instruction, rule).toContain(rule);
+    }
+    expect(instruction).not.toContain('不要把“先去读某个文件”当作开工前置');
+    expect(instruction).not.toContain('不需要读取、引用或查找任何外部文档路径');
   });
 
   it.each(['extract-assets', 'extract-assets-3d', 'extract-assets-live-action'])(

@@ -80,6 +80,8 @@ describe('画布无状态 Streamable HTTP MCP', () => {
     );
     expect(client.getInstructions()).toContain('按 data.parameters.aspectRatio 推导长方形卡片');
     expect(client.getInstructions()).toContain('素材引用与连线必须双写');
+    expect(client.getInstructions()).toContain('创建或修改图片节点时必须核对节点引用图片');
+    expect(client.getInstructions()).toContain('串角、串版本、串项目均为错误引用');
     expect(client.getInstructions()).toContain('update_node');
     expect(client.getInstructions()).toContain('适度风格化的 3D CG / 2.5D CG 渲染');
     expect(client.getInstructions()).toContain('所有视频引擎共用人物风格与参考图规则');
@@ -109,6 +111,17 @@ describe('画布无状态 Streamable HTTP MCP', () => {
     expect(client.getInstructions()).toContain('候选身份、用途或版本不明确时暂停并报告');
     expect(client.getInstructions()).toContain('MCP 不执行自动图像语义匹配');
     expect(client.getInstructions()).toContain('开工前完整阅读适用技能（硬门禁）');
+    expect(client.getInstructions()).toContain(
+      '写入或修改创作节点、提示词、模型配置以及运行生成前',
+    );
+    expect(client.getInstructions()).toContain('完整读取本次适用的技能全文及对应引擎模板');
+    expect(client.getInstructions()).toContain('只读查询完成前置发现');
+    expect(client.getInstructions()).toContain('两者均未指定时默认 Seedance 2.5');
+    expect(client.getInstructions()).toContain('用户当次明确指定优先，其次沿用项目已确认的引擎');
+    expect(client.getInstructions()).toContain('不视为用户或项目确认');
+    expect(client.getInstructions()).toContain(
+      '存在引擎冲突或默认不可用时，先询问用户再写入或运行',
+    );
     expect(client.getInstructions()).toContain('用 get_prompt_skill 读取完整 instruction');
     expect(client.getInstructions()).toContain(
       '未读完不得用 apply_canvas_operations 写入创作提示词，也不得 run_node',
@@ -121,7 +134,7 @@ describe('画布无状态 Streamable HTTP MCP', () => {
     expect(client.getInstructions()).toContain('本项目已验收登记的角色图不重新生成');
     expect(client.getInstructions()).toContain('把原图来源节点连到 input:imageEdit');
     expect(client.getInstructions()).toContain('不得借换装用纯文字重新生成整个人物');
-    expect(client.getInstructions()).toContain('【固定资产】→【视频生成风格类型】→【分镜】');
+    expect(client.getInstructions()).toContain('【固定资产】→【视频生成风格类型】→连续时间段正文');
     expect(client.getInstructions()).toContain('仅当用户明确要求 H3 原生协议导出时');
     expect(client.getInstructions()).toContain('禁止默认退回手绘平涂');
     expect(client.getInstructions()).toContain('生成人物定妆图或人物参考图时');
@@ -138,9 +151,53 @@ describe('画布无状态 Streamable HTTP MCP', () => {
     expect(client.getInstructions()).toContain('图片 mention＋一个空格＋姓名');
     expect(client.getInstructions()).toContain('先放 promptDocument 图片 mention 块');
     expect(client.getInstructions()).toContain('兼容既有“姓名＋一个空格＋图片 mention”的相邻结构');
-    expect(client.getInstructions()).toContain('镜头正文里人物、场景首次出现处');
-    expect(client.getInstructions()).toContain('台词行、声音：<…>、环境：…');
-    expect(client.getInstructions()).toContain('禁止面部变形与五官不对称');
+    expect(client.getInstructions()).toContain('每项素材/固定版本/用途只在【固定资产】绑定一次');
+    expect(client.getInstructions()).toContain('镜头正文只使用稳定人物名、场景名和剧情道具名');
+    expect(client.getInstructions()).toContain('随后直接写“0–3秒：画面、动作、对白、声音……”');
+    expect(client.getInstructions()).toContain('不增加【分镜】、【镜头N】、【时间】或【镜头】包装');
+    expect(client.getInstructions()).toContain('内部剧本和分镜脚本的编号不受影响');
+    expect(client.getInstructions()).toContain('不宣称所有引擎的官方指南一律禁用镜号');
+    expect(client.getInstructions()).toContain('六字段及 [Shot N] 标签；它们不进入默认画布稿');
+    expect(client.getInstructions()).not.toContain('【固定资产】→【视频生成风格类型】→【分镜】');
+    expect(client.getInstructions()).not.toContain('【镜头N】/【时间】/【镜头】/正文/【连续性】');
+    expect(client.getInstructions()).toContain(
+      '每镜只写一个【连续性】承接：…；切出：…；风险：…字段',
+    );
+    expect(client.getInstructions()).toContain('左右手/持物及相关声光与对白进度');
+    expect(client.getInstructions()).toContain('风险按本镜实际需要填写，无则省略');
+    expect(client.getInstructions()).not.toContain('跨镜可各自再挂');
+    expect(client.getInstructions()).not.toContain('保留具体清单：禁止多指');
+    expect(client.getInstructions()).toContain('实际图片 mention＋一个空格＋人物占位图');
+    expect(client.getInstructions()).toContain('固定 assetId/assetVersion');
+    expect(client.getInstructions()).toContain('来源节点只连接到该视频节点的 input:referenceImage');
+    expect(client.getInstructions()).toContain('明确用途为构图/空间参考');
+    expect(client.getInstructions()).toContain('只参考站位、朝向、轴线和动作方向');
+    expect(client.getInstructions()).toContain('姓名是唯一人物映射依据');
+    expect(client.getInstructions()).toContain('图中每个姓名标签对应视频中的同名角色');
+    expect(client.getInstructions()).toContain('角色身份/外形/服装以各自正式人物参考图为准');
+    expect(client.getInstructions()).toContain('生成视频不得复现姓名、箭头、轴线或图例');
+    expect(client.getInstructions()).toContain(
+      '中性人形仅表示空间位置，角色身份/外形/服装以各自正式人物参考图为准',
+    );
+    expect(client.getInstructions()).toContain('人物占位图统一使用画布图片生成节点制作');
+    expect(client.getInstructions()).toContain(
+      '每个视频节点必须有自己的占位图生成节点和唯一固定占位图资产',
+    );
+    expect(client.getInstructions()).toContain('一个占位图生成节点及其资产只能绑定一个视频节点');
+    expect(client.getInstructions()).toContain('同一视频节点重跑时继续使用该节点自己的固定占位图');
+    expect(client.getInstructions()).toContain(
+      '每张图在对应视频【固定资产】中使用“实际图片 mention＋一个空格＋人物占位图”只引用一次',
+    );
+    expect(client.getInstructions()).toContain(
+      '人物占位图例外，必须每个视频节点单独生成并绑定唯一固定资产',
+    );
+    expect(client.getInstructions()).toContain(
+      '依据同版分镜与轴线和已确认场景，生成清晰的俯视/正交空间调度图',
+    );
+    expect(client.getInstructions()).toContain('验收并登记固定 assetId@version');
+    expect(client.getInstructions()).toContain('不把本地制作后上传写为默认流程');
+    expect(client.getInstructions()).toContain('待画布图片节点生成/验收缺口，不伪造绑定');
+    expect(client.getInstructions()).toContain('不把字面 @图片 当作真实引用');
     expect(client.getInstructions()).toContain('minimax-h3-1 自动使用 H3 的 <Picture N>');
     expect(client.getInstructions()).toContain('重复 mention 复用同一编号和发送项');
     expect(client.getInstructions()).toContain('不同版本或用途保持独立');

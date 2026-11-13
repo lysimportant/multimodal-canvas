@@ -12,10 +12,13 @@ import {
 } from '@multimodal-canvas/domain';
 import {
   CANVAS_INLINE_REFERENCE_INSTRUCTIONS,
+  CANVAS_IMAGE_REFERENCE_CHECK_INSTRUCTIONS,
   CANVAS_CHARACTER_REFERENCE_LAYOUT_INSTRUCTIONS,
   CANVAS_PROJECT_REFERENCE_SCOPE_INSTRUCTIONS,
   CANVAS_REFERENCE_ASSET_REUSE_INSTRUCTIONS,
   CANVAS_SKILL_READ_GATE_INSTRUCTIONS,
+  CANVAS_VIDEO_ENGINE_INSTRUCTIONS,
+  CANVAS_VIDEO_PROMPT_INSTRUCTIONS,
   CanvasMcpToolError,
   CanvasMcpImageResult,
   type CanvasMcpTool,
@@ -28,7 +31,7 @@ const restrictedPersonStyle =
   /真人|仿真人|真实人体|照片级(?:人物|人像|皮肤|面部)|实拍(?:人物|人像|观感)|\b(?:real[-\s]?person|real[-\s]?human|realistic[-\s]+human|lifelike[-\s]+human|photoreal(?:istic)?[-\s]+(?:human|person|people|portrait|face|skin|character)|live[-\s]?action(?:[-\s]+realism)?)\b/iu;
 
 const videoAssetCoverageInstructions =
-  '视频运行前逐段做角色/场景覆盖核对（Agent 内容检查）：从本段分镜列出每位出场角色、每个场景及关键道具；逐项记录资产台账 ID/变体（如 CH001-V00）、实际画布 assetId@assetVersion、对应图片 mention 与启用的图片输入来源/用途。逐项核对名称、变体适用集、固定版本和输入来源一致；只有一张无关图片或只在文字中提到素材不算覆盖。缺少或无法确认任一项时停止视频运行；用户要求出片时先复用台账中适用的图片，确实缺失再调用图片节点生成、验收、登记并连接。该清单是提示词之外的核对记录，不增加提示词顶层区块或模型参数门槛。当前运行时只检查是否至少存在图片引用，不会自动理解分镜中的角色/场景并逐项判定对应关系；不得声称工具已自动完成这项语义核对。';
+  '视频运行前逐段做角色/场景覆盖核对（Agent 内容检查）：从本段分镜列出每位出场角色、每个场景及关键道具；逐项记录资产台账 ID/变体（如 CH001-V00）、实际画布 assetId@assetVersion、对应图片 mention 与启用的图片输入来源/用途。每个视频节点必须有自己的占位图生成节点和唯一固定占位图资产；一个占位图节点及其资产只能绑定一个视频节点，即使场景与人物相同也不能跨视频节点复用，同一视频节点重跑继续使用自己的固定占位图。每张图各自在对应视频【固定资产】中使用“实际图片 mention＋一个空格＋人物占位图”引用一次，来源节点只连到该视频的 input:referenceImage。角色、场景和道具等常规参考图仍按项目台账复用，正式角色图、场景空场母版和道具参考跨段、跨 EP 沿用已验收的固定版本。场景按本段实际机位核对覆盖，只绑定所需的已验收视角，不以九视图、九宫格或固定张数替代覆盖验收。另核对占位图连线用途为构图/空间参考，只参考站位、朝向、轴线和动作方向。视频用途说明须写明占位图姓名标签对应提示词中的同名角色，角色外形/服装以正式人物参考图为准；中性人形仅表示空间位置，不把它计为人物身份、场景或道具参考。占位图缺少或未核实时标明待画布图片节点生成/验收的缺口，不伪造绑定。逐项核对名称、变体适用集、固定版本和输入来源一致；只有一张无关图片或只在文字中提到素材不算覆盖。缺少或无法确认必需的人物、场景、道具参考时停止视频运行；用户要求出片时先复用台账中适用的图片，确实缺失再调用图片节点生成、验收、登记并连接。该清单是提示词之外的核对记录，不增加提示词顶层区块或模型参数门槛。当前运行时只检查是否至少存在图片引用，不会自动理解分镜中的角色/场景并逐项判定对应关系；不得声称工具已自动完成这项语义核对。';
 
 function promptStrings(data: Partial<CanvasNode['data']>, effective = false): string[] {
   const values: string[] = [];
@@ -191,7 +194,8 @@ const descriptions: Record<keyof typeof schemas, string> = {
   list_assets:
     '分页读取当前项目的素材和可引用版本，不读取其他项目或整个个人资源库。生成新参考图片前必须遍历全部分页，直到 hasMore 为 false；按名称、资产台账身份/变体和用途筛选候选，不能因画布节点不存在就断定项目素材不存在。创建来源节点时，node.data.assetId 填候选素材 ID，create_node 操作顶层 assetVersion 填所选版本，服务端生成对应固定版本 contentUrl；提示词 mention 需同时固定 assetId 与 assetVersion。',
   list_models:
-    '读取当前账号可用模型、credentialId、媒体类型、capabilities 和 limitations。选择 modelAlias 和 credentialId 前先调用；保持精确模型名与凭据配对，不猜测模型参数；目录未声明能力时不能宣称支持。参考素材数量及是否接受由上游决定，画布不按模型目录中的数量上限拦截；目录数量不能作为 Agent 擅自删减引用的依据。',
+    '读取当前账号可用模型、credentialId、媒体类型、capabilities 和 limitations。选择 modelAlias 和 credentialId 前先调用；保持精确模型名与凭据配对，不猜测模型参数；目录未声明能力时不能宣称支持。参考素材数量及是否接受由上游决定，画布不按模型目录中的数量上限拦截；目录数量不能作为 Agent 擅自删减引用的依据。' +
+    CANVAS_VIDEO_ENGINE_INSTRUCTIONS,
   get_image:
     '读取当前项目或已绑定素材的一版图片，返回图片内容供视觉模型理解。生成新参考图片前，对资产清单筛出的候选调用 get_image 查看指定版本，核对图片用途并确认所选固定版本可用；不能自动语义匹配。支持PNG/JPEG/WebP/GIF；超过约2MiB的图片自动返回长边不超过640像素的缩略图预览，并在 structuredContent.derivative 标注 thumbnail（来源图为原图时无该字段）；不会因体积拒绝读取，尺寸细节以画布中的原图为准；视频不作为图片读取。',
   apply_canvas_operations:
@@ -202,26 +206,31 @@ const descriptions: Record<keyof typeof schemas, string> = {
     'disconnect_edge 形状 {"type":"disconnect_edge","edgeId":"edge-1"}；replace_edge 形状 {"type":"replace_edge","edgeId":"edge-1","edge":{"id":"edge-1","sourceNodeId":"new-source","sourceHandle":"output:image","targetNodeId":"node-2","targetHandle":"input:referenceImage","order":0}}，精确按旧 edgeId 原子替换；目标边不存在则失败。connect_nodes 相同端点、端口、顺序重复添加为幂等；不同用途或顺序不合并。' +
     '只连接本次生成确实需要的素材，不把无关备用节点一起接入。复用素材前先核对已有来源节点和入边；已成功生成的图片可直接作为来源连线，不必另建素材源节点。替换来源用 replace_edge，停用或多余连线用 disconnect_edge，并同步核对 mention/resourceRefs 的固定版本和用途；不要只追加新来源却保留旧连线。enabled:false 的来源不参与连线输入。按 assetId＋固定 assetVersion＋role 判定有效媒体引用，不能用连线总数推断实际提交数量；来源节点无需提示词，没有提示词不等于无用，MIME 由服务端补齐，预览异常不能当作文件不存在的证据。' +
     '参考素材数量及是否接受由上游决定，画布不按模型目录中的数量上限拦截；Agent 不得为了凑上限擅自删减引用。继续保留重复连接幂等、固定版本及用途去重、文件可读性校验和实际发送素材清单；坏引用应修复指定来源，不静默丢弃后继续生成。' +
-    '所有视频引擎共用人物风格与参考图规则：最终图片、视频提示词只写正向 3D CG / 2.5D CG 渲染特征；受限人物风格词在正文、否定句、结构化文本和参数提示词中均不可用。缺少人物或场景参考图时，先用图片节点生成并绑定，再运行视频节点；同一项目内同一角色和场景跨 EP 复用已有参考图，新剧本的参考图全部新生成，仅新增角色、场景或明确变体时另建参考。静态草稿可以保存，但缺图时不能运行纯文字视频。不按模型参数档位或参考图数量另设门槛。' +
+    '所有视频引擎共用人物风格与参考图规则：最终图片、视频提示词只写正向 3D CG / 2.5D CG 渲染特征；受限人物风格词在正文、否定句、结构化文本和参数提示词中均不可用。缺少人物或场景参考图时，先用图片节点生成并绑定，再运行视频节点；同一项目内同一角色和场景跨 EP 复用已有参考图（正式定妆图和场景空场母版，跨段同样沿用已验收固定版本），人物占位图按视频节点独占规则独立生成；新剧本的参考图全部新生成，仅新增角色、场景或明确变体时另建参考。静态草稿可以保存，但缺图时不能运行纯文字视频。不按模型参数档位或参考图数量另设门槛。' +
     CANVAS_SKILL_READ_GATE_INSTRUCTIONS +
+    CANVAS_VIDEO_ENGINE_INSTRUCTIONS +
     videoAssetCoverageInstructions +
     CANVAS_REFERENCE_ASSET_REUSE_INSTRUCTIONS +
     CANVAS_PROJECT_REFERENCE_SCOPE_INSTRUCTIONS +
+    CANVAS_IMAGE_REFERENCE_CHECK_INSTRUCTIONS +
     CANVAS_CHARACTER_REFERENCE_LAYOUT_INSTRUCTIONS +
     '素材引用与连线必须双写：在 promptDocument 里用 mention（或 resourceRefs）引用素材时，必须同时用 connect_nodes 把持有该素材的来源节点连到目标节点对应输入口（图片参考 input:referenceImage、人物 input:character、风格 input:style、首帧 input:firstFrame、尾帧 input:lastFrame、文本 input:prompt），连线角色、素材用途与提示词引用保持一致；只写 mention 不连线会让画布上看不到素材关系。运行时会按 assetId + assetVersion + role 去重，同一素材重复绑定不会重复发送。' +
     CANVAS_INLINE_REFERENCE_INSTRUCTIONS +
-    '通用、Seedance、Wan3、H3 的默认画布稿与普通文本稿统一按三段式写：【固定资产】→【视频生成风格类型】→【分镜】。固定资产先逐项列出本段真实引用的图片及人物、场景、关键道具用途，画布使用真实素材 mention，外部裸文本只写已核实的渠道编号，不用字面 @图片 冒充引用。视频生成风格类型紧接固定资产，写已定 3D CG / 2.5D CG 等画风、画幅、节奏、影调和人物按照参考图生成等正向要求；全段声音要求写在此处。分镜按连续时间轴写起始状态、动作、可见表情、持物、原对白、局部声音和末态，不另加顶层剧情概述或段末补充。仅当用户明确要求 H3 原生协议导出时，才兼容 subject_definitions → summary → retention_analysis → detailed_description → overall_soundscape → non_diegetic_music 六字段；该格式不是 H3 默认画布提示词。' +
+    CANVAS_VIDEO_PROMPT_INSTRUCTIONS +
     'move_node 形状 {"type":"move_node","nodeId":"node-1","position":{"x":320,"y":0}}。修改已有节点优先 update_node，不要重复 create_node；revision 冲突后重新 get_canvas 再规划，不覆盖整图。' +
     '画布是用户的创作资产，不是验证或测试环境：只有在用户明确提出创作任务需要时才允许创建或修改节点；禁止为验证工具链、渠道、参数或自身行为而创建节点，禁止创建「探针」「测试」「诊断」用途的节点。' +
     '写入人物、场景、角色图或视频提示词时，若用户未指定画风且项目未定，默认采用适度风格化的 3D CG / 2.5D CG 渲染：人物造型比例协调、面部特征清晰、PBR 物理材质、SSS 次表面散射皮肤、高精度发丝与织物物理解算、体积光与全局光照、电影级色彩分级；禁止默认退回手绘平涂、二维插画感、低模卡通、廉价游戏建模；用户或项目已定画风优先。' +
     CANVAS_CHARACTER_REFERENCE_LAYOUT_INSTRUCTIONS +
     '用户当次明确指定其他版式或单幅剧情插画时按其要求。',
   run_node:
-    '执行指定节点及其必要上游 DAG。先 get_canvas 确认节点与最新 revision，再用 apply_canvas_operations 保存配置；提交时携带唯一 idempotencyKey，重试相同提交必须复用原键。所有视频引擎都要求视频节点有固定版本图片引用或有效上游图片节点，缺图先生成参考图并连接；同一项目内同一人物和场景跨 EP 复用，禁止纯文字视频生成。' +
+    '执行指定节点及其必要上游 DAG。先 get_canvas 确认节点与最新 revision，再用 apply_canvas_operations 保存配置；提交时携带唯一 idempotencyKey，重试相同提交必须复用原键。所有视频引擎都要求视频节点有固定版本图片引用或有效上游图片节点，缺图先生成参考图并连接；同一项目内同一人物和场景跨 EP 复用已有正式参考图（角色定妆图和场景空场母版，跨段同样沿用已验收固定版本），人物占位图按视频节点独占规则独立生成，禁止纯文字视频生成。' +
     CANVAS_SKILL_READ_GATE_INSTRUCTIONS +
+    CANVAS_VIDEO_ENGINE_INSTRUCTIONS +
+    CANVAS_VIDEO_PROMPT_INSTRUCTIONS +
     videoAssetCoverageInstructions +
     CANVAS_REFERENCE_ASSET_REUSE_INSTRUCTIONS +
     CANVAS_PROJECT_REFERENCE_SCOPE_INSTRUCTIONS +
+    CANVAS_IMAGE_REFERENCE_CHECK_INSTRUCTIONS +
     CANVAS_CHARACTER_REFERENCE_LAYOUT_INSTRUCTIONS +
     '运行时也检查图片、视频提示词中的受限人物风格表述；用正向 3D CG / 2.5D CG 特征改写。参考素材数量及是否接受由上游决定，画布不按模型目录中的数量上限拦截，Agent 不得为了凑上限擅自删减引用；提交仍校验固定版本和文件可读性，并记录实际发送素材清单。返回 runId 后用 get_run 按退避间隔查询，图像视频任务可能耗时数分钟，避免重复提交；需要连接授权允许生成。已有节点重新生成用 run_node，不要另外新建节点。禁止为验证工具链、渠道、参数或自身行为而运行生成；失败时用 get_run 或 list_project_runs 读取错误并如实汇报，不要新建节点复现。',
   get_run:
