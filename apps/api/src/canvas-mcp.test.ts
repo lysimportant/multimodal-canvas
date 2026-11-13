@@ -88,6 +88,8 @@ describe('画布无状态 Streamable HTTP MCP', () => {
     expect(client.getInstructions()).toContain('双手自然垂放于身侧');
     expect(client.getInstructions()).toContain('只改 mention 或只改边都视为未完成');
     expect(client.getInstructions()).toContain('正文可按需对同一素材插入 inline mention 强调');
+    expect(client.getInstructions()).toContain('mention 后必须保留原名');
+    expect(client.getInstructions()).toContain('资源与名称共存');
     expect(client.getInstructions()).toContain('update_node');
     expect(client.getInstructions()).toContain('适度风格化的 3D CG / 2.5D CG 渲染');
     expect(client.getInstructions()).toContain('所有视频引擎共用人物风格与参考图规则');

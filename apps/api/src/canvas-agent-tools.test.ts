@@ -160,6 +160,8 @@ describe('画布 MCP 工具契约', () => {
       expect(description).toContain('只读查询完成前置发现');
       expect(description).toContain('每项素材/固定版本/用途只在【固定资产】绑定一次');
       expect(description).toContain('正文可按需对同一素材插入 inline mention 强调');
+    expect(description).toContain('mention 后必须保留原名');
+    expect(description).toContain('资源与名称共存');
       expect(description).toContain('按资产去重、不重复发送');
       expect(description).toContain('随后直接写“0–3秒：画面、动作、对白、声音……”');
       expect(description).toContain('不增加【分镜】、【镜头N】、【时间】或【镜头】包装');
