@@ -1072,6 +1072,99 @@ describe('StoredAssetReferenceResolver', () => {
     );
   });
 
+  it('falls back to the frozen image-edit version when the source node is projected away', async () => {
+    const frozen = Buffer.from('frozen-source-image');
+    const snapshot = referenceSnapshot({
+      sourceMediaType: 'image',
+      targetMediaType: 'image',
+      assetId: imageAssetId,
+      mimeType: 'image/png',
+      contentUrl: `/v1/assets/${imageAssetId}/versions/1/content`,
+    });
+    snapshot.targetNodeId = 'node_edit';
+    // 模拟 API 投影：目标直连的编辑节点被投影成资产源后，其上游来源节点不再进入快照。
+    snapshot.nodes = [
+      {
+        id: 'node_edit',
+        type: 'image',
+        position: { x: 200, y: 0 },
+        data: {
+          label: '修改 Source',
+          mediaType: 'image',
+          mode: 'generate',
+          modelAlias: 'image-edit-v1',
+          imageEditSource: {
+            sourceNodeId: 'node_source',
+            assetId: imageAssetId,
+            version: 1,
+            sourceKind: 'asset',
+          },
+        },
+      },
+    ];
+    snapshot.edges = [];
+    snapshot.inputs = [];
+    const { repository, blobStore } = fixtures({
+      assets: [asset(imageAssetId, 'image', 'image/png', frozen, projectId)],
+      versions: [
+        {
+          assetId: imageAssetId,
+          version: 1,
+          sizeBytes: BigInt(frozen.byteLength),
+          contentKey: 'objects/image-v1',
+        },
+      ],
+      blobs: { 'objects/image-v1': frozen },
+    });
+
+    const hydrated = await new StoredAssetReferenceResolver(repository, blobStore).resolve(snapshot);
+
+    expect(repository.findVersion).toHaveBeenCalledWith(imageAssetId, 1);
+    expect(hydrated.nodes[0]?.data.contentUrl).toBe(
+      `data:image/png;base64,${frozen.toString('base64')}`,
+    );
+  });
+
+  it('rejects a projected image-edit source without a frozen version', async () => {
+    const content = Buffer.from('unversioned-source');
+    const snapshot = referenceSnapshot({
+      sourceMediaType: 'image',
+      targetMediaType: 'image',
+      assetId: imageAssetId,
+      mimeType: 'image/png',
+      contentUrl: `/v1/assets/${imageAssetId}/versions/1/content`,
+    });
+    snapshot.targetNodeId = 'node_edit';
+    snapshot.nodes = [
+      {
+        id: 'node_edit',
+        type: 'image',
+        position: { x: 200, y: 0 },
+        data: {
+          label: '修改 Source',
+          mediaType: 'image',
+          mode: 'generate',
+          modelAlias: 'image-edit-v1',
+          imageEditSource: {
+            sourceNodeId: 'node_source',
+            assetId: imageAssetId,
+          },
+        },
+      },
+    ];
+    snapshot.edges = [];
+    snapshot.inputs = [];
+    const { repository, blobStore } = fixtures({
+      assets: [asset(imageAssetId, 'image', 'image/png', content, projectId)],
+      blobs: { 'objects/image-current': content },
+    });
+
+    await expect(
+      new StoredAssetReferenceResolver(repository, blobStore).resolve(snapshot),
+    ).rejects.toThrow('no frozen version is recorded');
+    expect(blobStore.get).not.toHaveBeenCalled();
+  });
+
   it('rejects an image-edit source without an immutable version before any read', async () => {
     const content = Buffer.from('unversioned-source');
     const snapshot = referenceSnapshot({

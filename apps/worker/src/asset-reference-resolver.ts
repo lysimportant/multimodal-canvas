@@ -293,28 +293,37 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
       const parsed = imageEditSourceSchema.safeParse(node.data.imageEditSource);
       if (!parsed.success) continue;
       const source = parsed.data;
+      // 运行前 API 会把目标直连的生成节点投影成资产源，投影会截断快照的上游遍历，
+      // 因此来源节点可能不在快照里；此时按节点上冻结的 assetId/version 读取，
+      // 既保证版本不可变，也避免误报“来源节点缺失”。
       const sourceNode = snapshot.nodes.find((candidate) => candidate.id === source.sourceNodeId);
-      if (!sourceNode) {
+      let sourceVersion = source.version;
+      if (sourceNode) {
+        if (sourceNode.data.assetId !== source.assetId) {
+          throw new Error(
+            `image edit source asset does not match node ${source.sourceNodeId} for node ${node.id}`,
+          );
+        }
+        if (sourceVersion === undefined) {
+          const parsedUrl = parseRelativeAssetUrl(sourceNode.data.contentUrl);
+          if (!parsedUrl || parsedUrl.assetId !== source.assetId || parsedUrl.version === undefined) {
+            throw new Error(
+              `asset reference ${source.assetId} for node ${node.id} is missing an immutable version`,
+            );
+          }
+          sourceVersion = parsedUrl.version;
+        }
+      } else if (sourceVersion === undefined) {
         throw new Error(
-          `image edit source node ${source.sourceNodeId} for node ${node.id} is missing`,
-        );
-      }
-      if (sourceNode.data.assetId !== source.assetId) {
-        throw new Error(
-          `image edit source asset does not match node ${source.sourceNodeId} for node ${node.id}`,
+          `image edit source node ${source.sourceNodeId} for node ${node.id} is missing and no frozen version is recorded`,
         );
       }
       if (!DATABASE_UUID_PATTERN.test(source.assetId)) {
         throw new Error(`image edit source asset id is invalid for node ${node.id}`);
       }
-      const parsedUrl = parseRelativeAssetUrl(sourceNode.data.contentUrl);
-      if (!parsedUrl || parsedUrl.assetId !== source.assetId || parsedUrl.version === undefined) {
-        throw new Error(
-          `asset reference ${source.assetId} for node ${node.id} is missing an immutable version`,
-        );
-      }
-      const resolved = await cached(cache, `${source.assetId}:${parsedUrl.version}`, () =>
-        this.loadAsset(snapshot.projectId, userId, source.assetId, parsedUrl.version!),
+      const frozenVersion = sourceVersion;
+      const resolved = await cached(cache, `${source.assetId}:${frozenVersion}`, () =>
+        this.loadAsset(snapshot.projectId, userId, source.assetId, frozenVersion),
       );
       if (resolved.mediaType !== 'image') {
         throw new Error(`image edit source for node ${node.id} is not an image asset`);
