@@ -84,6 +84,10 @@ describe('画布无状态 Streamable HTTP MCP', () => {
     expect(client.getInstructions()).toContain('串角、串版本、串项目均为错误引用');
     expect(client.getInstructions()).toContain('状态/换装变体必须由定稿编辑源派生');
     expect(client.getInstructions()).toContain('不得用纯文字 text-to-image 重画人物');
+    expect(client.getInstructions()).toContain(
+      '按 imageEditSource 的固定 assetId@version 把该来源投影成资产源',
+    );
+    expect(client.getInstructions()).toContain('pin 与来源节点最新成功结果不一致');
     expect(client.getInstructions()).toContain('右侧三栏只展示肩线以下，不得出现头部、脖子、下颌');
     expect(client.getInstructions()).toContain('双手自然垂放于身侧');
     expect(client.getInstructions()).toContain('只改 mention 或只改边都视为未完成');

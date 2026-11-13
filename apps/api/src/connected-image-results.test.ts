@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryAssetStore } from './assets';
 import { withConnectedImageResults } from './connected-image-results';
 import { MemoryAiSettingsStore } from './fixtures/memory-ai-settings';
+import { checkImageEditCapabilities } from './image-edit-capabilities';
 import { buildApp } from './fixtures/test-app';
 import { createNewApiRunExecutor } from './newapi-run-executor';
 import { MemoryProjectStore } from './projects';
@@ -220,6 +221,73 @@ describe('连线已有生成图片的运行边界', () => {
       expect(await fixture.projectStore.getCanvas(fixture.project.id)).toEqual(fixture.saved);
     },
   );
+});
+
+/** 编辑节点把生成节点当来源时，运行前也要按 pin 的固定版本投影为资产源。 */
+describe('图片编辑链的来源投影', () => {
+  it('编辑节点的生成来源会投影为固定资产源，能力预检不再报缺少资产', async () => {
+    const fixture = await referenceFixture();
+    const canvas = structuredClone(fixture.saved);
+    const source = canvas.nodes.find((node) => node.id === 'image-source')!;
+    const target = canvas.nodes.find((node) => node.id === 'image-target')!;
+    target.data.prompt = '依参考图生成湿发变体。';
+    canvas.nodes.splice(2, 0, {
+      id: 'edit-source',
+      type: 'image',
+      position: { x: 450, y: 0 },
+      data: {
+        label: '编辑变体',
+        mediaType: 'image',
+        mode: 'generate',
+        modelAlias: 'gpt-image-2.5-sunburst',
+        credentialId: source.data.credentialId,
+        imageEditSource: { sourceNodeId: 'image-source', assetId: fixture.asset.id, version: 1 },
+      },
+    });
+    canvas.edges = [
+      canvas.edges[0]!,
+      {
+        id: 'edit-source-edge',
+        sourceNodeId: 'image-source',
+        sourceHandle: 'output:image',
+        targetNodeId: 'edit-source',
+        targetHandle: 'input:imageEdit',
+        order: 0,
+      },
+      {
+        id: 'edit-target-edge',
+        sourceNodeId: 'edit-source',
+        sourceHandle: 'output:image',
+        targetNodeId: 'image-target',
+        targetHandle: 'input:imageEdit',
+        order: 0,
+      },
+    ];
+
+    const result = await withConnectedImageResults({
+      projectId: fixture.project.id,
+      canvas,
+      targetNodeId: 'image-target',
+      runService: fixture.runService,
+    });
+
+    const projected = result.canvas.nodes.find((node) => node.id === 'image-source')!;
+    expect(projected.data.mode).toBe('source');
+    expect(projected.data.assetId).toBe(fixture.asset.id);
+    expect(projected.data.contentUrl).toBe(
+      `/v1/assets/${encodeURIComponent(fixture.asset.id)}/versions/1/content`,
+    );
+    expect(result.sourceVersions['image-source']).toBe(1);
+
+    const check = checkImageEditCapabilities({
+      nodes: result.canvas.nodes,
+      edges: result.canvas.edges,
+      targetNodeId: 'edit-source',
+      modelAlias: 'gpt-image-2.5-sunburst',
+      requestId: 'request-nested-edit-source',
+    });
+    expect(check.issues).toEqual([]);
+  });
 });
 
 /** 未发送条件和历史结果选择必须在排队前确定，不能依赖真实 Provider 拒绝。 */

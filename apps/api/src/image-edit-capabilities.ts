@@ -59,6 +59,7 @@ export type ImageEditCapabilityCheck = {
 export type ImageEditCapabilityNode = {
   id: string;
   data: {
+    label?: string;
     mediaType: MediaType;
     mode: NodeMode;
     assetId?: string;
@@ -158,11 +159,12 @@ export function checkImageEditCapabilities(input: {
         }),
       );
     } else if (!sourceNode.data.assetId || !sourceNode.data.contentUrl) {
+      const sourceLabel = sourceNode.data.label ? `「${sourceNode.data.label}」` : '';
       issues.push(
         diagnostic(input, source, {
           code: 'IMAGE_EDIT_SOURCE_ASSET_MISSING',
           reason: 'source_asset_missing',
-          message: `图片编辑来源节点 ${source.sourceNodeId} 没有可用的图片资产`,
+          message: `图片编辑来源节点${sourceLabel} ${source.sourceNodeId} 没有可用的固定图片资产：请确认它最新一次生成成功，且 imageEditSource 记录的 assetId/version 与其当前资产一致；也可以改指向带固定版本的资产源节点`,
         }),
       );
     } else if (sourceNode.data.assetId !== source.assetId) {

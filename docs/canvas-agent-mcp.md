@@ -272,6 +272,8 @@ MCP 初始化说明与 `apply_canvas_operations`、`run_node` 工具描述共用
 - 成图后用 `get_image` 与基准图并排验脸（脸型、眼型、唇形、眉形、特征痣/疤），通过才登记同源 `V**` 变体；不通过回到编辑源重做；
 - 旧版本移入未入账作废记录，并同步更新台账、预览与引用该变体的视频节点 mention/连线。
 
+来源节点类型：`imageEditSource` 的来源节点可以指向生成节点（结果只在运行记录里），运行前服务端会按 `imageEditSource` 的固定 `assetId@version` 把该来源投影成带 `contentUrl` 的资产源，因此不会再因来源节点没有 `data.assetId` 而报“没有可用的图片资产”。前提是 pin 的 `assetId@version` 必须等于该来源节点最新一次成功结果；不一致时仍会停止并提示修复（把 mention/边改为最新结果，或重新指定固定版本）。对应常量 `CANVAS_STATE_VARIANT_EDIT_INSTRUCTIONS`。
+
 ### 新参考图生成前检查项目素材库
 
 生成任何新参考图片前，先调用 `get_canvas` 检查现有图片节点及其已绑定或已归档的生成结果，再用 `list_assets` 遍历当前项目的全部分页；当 `hasMore` 为 true 时继续翻页，直到确认已读完。删除画布节点或连线只改变画布结构，不代表项目素材库中的资产被删除；因此不能因角色图节点消失就直接重生成。

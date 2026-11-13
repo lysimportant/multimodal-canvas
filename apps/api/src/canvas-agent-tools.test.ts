@@ -44,6 +44,12 @@ describe('画布 MCP 工具契约', () => {
     expect(byName.get('run_node')?.description).toContain(
       '状态/换装变体必须由定稿编辑源派生',
     );
+    expect(byName.get('apply_canvas_operations')?.description).toContain(
+      '按 imageEditSource 的固定 assetId@version 把该来源投影成资产源',
+    );
+    expect(byName.get('run_node')?.description).toContain(
+      'pin 与来源节点最新成功结果不一致',
+    );
     expect(byName.get('run_node')?.description).toContain(
       '创建或修改图片节点时必须核对节点引用图片',
     );

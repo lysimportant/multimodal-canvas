@@ -61,7 +61,7 @@ export const CANVAS_REFERENCE_VERSION_SYNC_INSTRUCTIONS =
 
 /** 状态/换装变体必须由定稿编辑源派生；防止整版参考或纯文字重画导致身份漂移。 */
 export const CANVAS_STATE_VARIANT_EDIT_INSTRUCTIONS =
-  '状态/换装变体必须由定稿编辑源派生（硬门禁）：落水湿身、受伤、换装、雨夜战损等状态或服装变体，必须以该角色已验收登记的固定版本图（assetId@assetVersion）作为图像编辑源——画布优先把定稿图来源节点连到 input:imageEdit，并在 data.imageEditSource 写 sourceNodeId、assetId、version；模型不支持图片编辑时改连 input:referenceImage 且只传单张基准图。不得把整版四视图直接当 input:character 参考重新生成，不得用纯文字 text-to-image 重画人物。提示词只写状态差异（湿发贴脸、衣料浸透、妆面冲淡、水光、伤态等），并写明“脸型五官、眉眼鼻唇结构、妆发结构与发际线、体型比例、版式沿用原图”，不得重新设计脸型五官。成图后用 get_image 与基准图并排验脸（脸型、眼型、唇形、眉形、特征痣/疤），通过才登记同源 V** 变体；验脸不通过回到编辑源重做，不得改卡或改基准图。旧版本移入未入账作废记录，并同步更新台账、预览与引用该变体的视频节点 mention 与输入边（两处都要改，只改一处视为未完成）。';
+  '状态/换装变体必须由定稿编辑源派生（硬门禁）：落水湿身、受伤、换装、雨夜战损等状态或服装变体，必须以该角色已验收登记的固定版本图（assetId@assetVersion）作为图像编辑源——画布优先把定稿图来源节点连到 input:imageEdit，并在 data.imageEditSource 写 sourceNodeId、assetId、version；模型不支持图片编辑时改连 input:referenceImage 且只传单张基准图。不得把整版四视图直接当 input:character 参考重新生成，不得用纯文字 text-to-image 重画人物。提示词只写状态差异（湿发贴脸、衣料浸透、妆面冲淡、水光、伤态等），并写明“脸型五官、眉眼鼻唇结构、妆发结构与发际线、体型比例、版式沿用原图”，不得重新设计脸型五官。成图后用 get_image 与基准图并排验脸（脸型、眼型、唇形、眉形、特征痣/疤），通过才登记同源 V** 变体；验脸不通过回到编辑源重做，不得改卡或改基准图。旧版本移入未入账作废记录，并同步更新台账、预览与引用该变体的视频节点 mention 与输入边（两处都要改，只改一处视为未完成）。imageEditSource 的来源节点可以是生成节点：服务端在运行前会按 imageEditSource 的固定 assetId@version 把该来源投影成资产源（要求该版本等于来源节点最新一次成功结果），不再因来源节点没有 data.assetId 而报错；若 pin 与来源节点最新成功结果不一致，运行会停止并提示修正，需按“mention＋输入边双同步”规则处理。';
 
 /** 跨项目、角色及服装复用的人物合成参考图版式。 */
 export const CANVAS_CHARACTER_REFERENCE_LAYOUT_INSTRUCTIONS =

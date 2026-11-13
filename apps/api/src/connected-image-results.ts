@@ -1,6 +1,7 @@
 import {
   imageEditSourceOf,
   type CanvasDocument,
+  type ImageEditSource,
   type RunResultAsset,
 } from '@multimodal-canvas/domain';
 
@@ -44,14 +45,36 @@ export async function withConnectedImageResults(input: {
   const target = input.canvas.nodes.find((node) => node.id === input.targetNodeId);
   const unchanged = { canvas: input.canvas, sourceVersions: {} };
   if (!target || !['image', 'video'].includes(target.data.mediaType)) return unchanged;
-  const connectedIds = new Set(
+  const directSourceIds = new Set(
     input.canvas.edges
       .filter((edge) => edge.targetNodeId === target.id && imageInputHandles.has(edge.targetHandle))
       .map((edge) => edge.sourceNodeId),
   );
+  if (directSourceIds.size === 0) return unchanged;
+  const nodesById = new Map(input.canvas.nodes.map((node) => [node.id, node]));
+  const candidateSourceIds = new Set<string>();
+  const pendingIds: string[] = [];
+  const enqueue = (nodeId: string): void => {
+    if (candidateSourceIds.has(nodeId)) return;
+    candidateSourceIds.add(nodeId);
+    pendingIds.push(nodeId);
+  };
+  for (const sourceId of directSourceIds) enqueue(sourceId);
+  // 图片编辑节点自身也可能位于目标上游：它的 imageEditSource 来源同样要按固定版本投影，
+  // 否则能力预检会看到“编辑来源节点没有 data.assetId”而拒绝整次运行。
+  const pinnedBySourceId = new Map<string, ImageEditSource>();
+  while (pendingIds.length > 0) {
+    const node = nodesById.get(pendingIds.pop()!);
+    if (!node) continue;
+    const editSource = imageEditSourceOf(node.data);
+    if (!editSource || editSource.sourceNodeId === node.id) continue;
+    if (!pinnedBySourceId.has(editSource.sourceNodeId))
+      pinnedBySourceId.set(editSource.sourceNodeId, editSource);
+    enqueue(editSource.sourceNodeId);
+  }
   const sources = input.canvas.nodes.filter(
     (node) =>
-      connectedIds.has(node.id) &&
+      candidateSourceIds.has(node.id) &&
       node.id !== target.id &&
       node.data.mediaType === 'image' &&
       node.data.mode === 'generate' &&
@@ -64,13 +87,15 @@ export async function withConnectedImageResults(input: {
   const succeededRuns = projectRuns
     .filter((run) => run.projectId === input.projectId && run.status === 'succeeded')
     .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
-  const pinnedSource = imageEditSourceOf(target.data);
+  const pinnedTarget = imageEditSourceOf(target.data);
   const results = new Map<string, RunResultAsset>();
   const sourceVersions: Record<string, number> = {};
   for (const source of sources) {
     // 较新的失败、取消或未完成运行意味着旧结果已解绑，不能继续作为新提交的来源。
     assertLatestRunOutputUsable(latestRuns.get(source.id), source.data.label);
-    const pinned = pinnedSource?.sourceNodeId === source.id ? pinnedSource : undefined;
+    const pinned =
+      pinnedBySourceId.get(source.id) ??
+      (pinnedTarget?.sourceNodeId === source.id ? pinnedTarget : undefined);
     const result = succeededRuns.find(
       (run) =>
         run.targetNodeId === source.id &&
