@@ -53,6 +53,16 @@ describe('画布 MCP 工具契约', () => {
     expect(byName.get('run_node')?.description).toContain(
       '创建或修改图片节点时必须核对节点引用图片',
     );
+    expect(byName.get('apply_canvas_operations')?.description).toContain(
+      '参考图输入边必须接固定资产源节点',
+    );
+    expect(byName.get('run_node')?.description).toContain(
+      '参考图输入边必须接固定资产源节点',
+    );
+    expect(byName.get('apply_canvas_operations')?.description).toContain('delete_node');
+    expect(byName.get('apply_canvas_operations')?.description).toContain('upsert_group');
+    expect(byName.get('apply_canvas_operations')?.description).toContain('同剧人物画风统一');
+    expect(byName.get('run_node')?.description).toContain('同剧人物画风统一');
     expect(byName.get('apply_canvas_operations')?.description).toContain('update_node');
     expect(byName.get('run_node')?.description).toContain('idempotencyKey');
     expect(byName.get('apply_canvas_operations')?.description).toContain('不是验证或测试环境');

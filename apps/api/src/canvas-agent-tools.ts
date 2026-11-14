@@ -13,10 +13,12 @@ import {
 import {
   CANVAS_INLINE_REFERENCE_INSTRUCTIONS,
   CANVAS_IMAGE_REFERENCE_CHECK_INSTRUCTIONS,
+  CANVAS_FIXED_ASSET_SOURCE_INSTRUCTIONS,
   CANVAS_STATE_VARIANT_EDIT_INSTRUCTIONS,
   CANVAS_REFERENCE_VERSION_SYNC_INSTRUCTIONS,
   CANVAS_VIDEO_REFERENCE_ORDER_INSTRUCTIONS,
   CANVAS_CHARACTER_REFERENCE_LAYOUT_INSTRUCTIONS,
+  CANVAS_SAME_STYLE_INSTRUCTIONS,
   CANVAS_PROJECT_REFERENCE_SCOPE_INSTRUCTIONS,
   CANVAS_REFERENCE_ASSET_REUSE_INSTRUCTIONS,
   CANVAS_SKILL_READ_GATE_INSTRUCTIONS,
@@ -202,7 +204,7 @@ const descriptions: Record<keyof typeof schemas, string> = {
   get_image:
     '读取当前项目或已绑定素材的一版图片，返回图片内容供视觉模型理解。生成新参考图片前，对资产清单筛出的候选调用 get_image 查看指定版本，核对图片用途并确认所选固定版本可用；不能自动语义匹配。支持PNG/JPEG/WebP/GIF；超过约2MiB的图片自动返回长边不超过640像素的缩略图预览，并在 structuredContent.derivative 标注 thumbnail（来源图为原图时无该字段）；不会因体积拒绝读取，尺寸细节以画布中的原图为准；视频不作为图片读取。',
   apply_canvas_operations:
-    '使用 get_canvas 返回的最新 revision 原子提交最多100个操作，参数形状 {"revision":0,"operations":[...]}，操作类型为 create_node、update_node、connect_nodes、disconnect_edge、replace_edge、move_node。' +
+    '使用 get_canvas 返回的最新 revision 原子提交最多100个操作，参数形状 {"revision":0,"operations":[...]}，操作类型为 create_node、update_node、connect_nodes、disconnect_edge、replace_edge、move_node、delete_node、upsert_group。delete_node 形状 {"type":"delete_node","nodeId":"node-1"}（级联删除该节点所有连线并从分组 nodeIds 中移除）；upsert_group 形状 {"type":"upsert_group","group":{"id":"grp-1","name":"归档","position":{"x":0,"y":0},"width":800,"height":600,"nodeIds":["node-1"]}}（按 group.id 新建或更新分组，成员节点必须存在）。' +
     'create_node 形状 {"type":"create_node","node":{"id":"node-1","type":"video","position":{"x":0,"y":0},"width":520,"height":293,"data":{"label":"镜头 1","mediaType":"video","mode":"generate","parameters":{"aspectRatio":"16:9"},"prompt":"…","modelAlias":"…","credentialId":"…"}}}：node 只接受 id、type、position、width、height、data；width、height 等显示尺寸写在 node 顶层，不要放进 data；未显式给尺寸时服务端按 data.parameters.aspectRatio 推导长方形卡片（如 9:16→236×420、16:9→520×293），未声明可用比例时才回退 400×266（图片/视频）或 320×200（文字/音频），不要再显式传 230×216 之类的正方形默认值；data 只允许 label、mediaType、mode、prompt、promptDocument、resourceRefs、parameters、modelAlias、credentialId、videoMode、enabled、inferenceStrength、imageEditSource、assetId；type 必须等于 data.mediaType；创建来源节点时 node.data.assetId 填候选素材 ID，create_node 操作顶层 assetVersion 填 get_image 已核实的版本，服务端据此生成固定版本 contentUrl；promptDocument mention 用所选 assetId 与 assetVersion 固定提示词版本；素材引用遵循下文画布结构化引用规则，正文不手写素材编号。' +
     'update_node 形状 {"type":"update_node","nodeId":"node-1","data":{"prompt":"…"}}，按字段合并，parameters 整体替换，纯 prompt 更新会清除旧 promptDocument。' +
     'connect_nodes 形状 {"type":"connect_nodes","edge":{"id":"edge-1","sourceNodeId":"node-1","sourceHandle":"output:image","targetNodeId":"node-2","targetHandle":"input:content","order":0}}。' +
@@ -217,6 +219,7 @@ const descriptions: Record<keyof typeof schemas, string> = {
     CANVAS_REFERENCE_ASSET_REUSE_INSTRUCTIONS +
     CANVAS_PROJECT_REFERENCE_SCOPE_INSTRUCTIONS +
     CANVAS_IMAGE_REFERENCE_CHECK_INSTRUCTIONS +
+    CANVAS_FIXED_ASSET_SOURCE_INSTRUCTIONS +
         CANVAS_STATE_VARIANT_EDIT_INSTRUCTIONS +
         CANVAS_REFERENCE_VERSION_SYNC_INSTRUCTIONS +
     CANVAS_CHARACTER_REFERENCE_LAYOUT_INSTRUCTIONS +
@@ -227,6 +230,7 @@ const descriptions: Record<keyof typeof schemas, string> = {
     '画布是用户的创作资产，不是验证或测试环境：只有在用户明确提出创作任务需要时才允许创建或修改节点；禁止为验证工具链、渠道、参数或自身行为而创建节点，禁止创建「探针」「测试」「诊断」用途的节点。' +
     '写入人物、场景、角色图或视频提示词时，若用户未指定画风且项目未定，默认采用适度风格化的 3D CG / 2.5D CG 渲染：人物造型比例协调、面部特征清晰、PBR 物理材质、SSS 次表面散射皮肤、高精度发丝与织物物理解算、体积光与全局光照、电影级色彩分级；禁止默认退回手绘平涂、二维插画感、低模卡通、廉价游戏建模；用户或项目已定画风优先。' +
     CANVAS_CHARACTER_REFERENCE_LAYOUT_INSTRUCTIONS +
+    CANVAS_SAME_STYLE_INSTRUCTIONS +
     '用户当次明确指定其他版式或单幅剧情插画时按其要求。',
   run_node:
     '执行指定节点及其必要上游 DAG。先 get_canvas 确认节点与最新 revision，再用 apply_canvas_operations 保存配置；提交时携带唯一 idempotencyKey，重试相同提交必须复用原键。所有视频引擎都要求视频节点有固定版本图片引用或有效上游图片节点，缺图先生成参考图并连接；同一项目内同一人物和场景跨 EP 复用已有正式参考图（角色定妆图和场景空场母版，跨段同样沿用已验收固定版本），人物占位图按视频节点独占规则独立生成，禁止纯文字视频生成。' +
@@ -237,10 +241,12 @@ const descriptions: Record<keyof typeof schemas, string> = {
     CANVAS_REFERENCE_ASSET_REUSE_INSTRUCTIONS +
     CANVAS_PROJECT_REFERENCE_SCOPE_INSTRUCTIONS +
     CANVAS_IMAGE_REFERENCE_CHECK_INSTRUCTIONS +
+    CANVAS_FIXED_ASSET_SOURCE_INSTRUCTIONS +
         CANVAS_STATE_VARIANT_EDIT_INSTRUCTIONS +
         CANVAS_REFERENCE_VERSION_SYNC_INSTRUCTIONS +
     CANVAS_VIDEO_REFERENCE_ORDER_INSTRUCTIONS +
     CANVAS_CHARACTER_REFERENCE_LAYOUT_INSTRUCTIONS +
+    CANVAS_SAME_STYLE_INSTRUCTIONS +
     '运行时也检查图片、视频提示词中的受限人物风格表述；用正向 3D CG / 2.5D CG 特征改写。参考素材数量及是否接受由上游决定，画布不按模型目录中的数量上限拦截，Agent 不得为了凑上限擅自删减引用；提交仍校验固定版本和文件可读性，并记录实际发送素材清单。返回 runId 后用 get_run 按退避间隔查询，图像视频任务可能耗时数分钟，避免重复提交；需要连接授权允许生成。已有节点重新生成用 run_node，不要另外新建节点。禁止为验证工具链、渠道、参数或自身行为而运行生成；失败时用 get_run 或 list_project_runs 读取错误并如实汇报，不要新建节点复现。',
   get_run:
     '读取当前项目一次运行的状态、进度、错误与归档结果。snapshot.inputCount 是冻结连线输入数，不等于最终请求媒体数；inputs 中的 null 是公开接口主动脱敏，不能据此判断素材损坏。实际发送数量须以最终请求记录为准，记录缺失时明确保留未知。图像视频任务可能耗时数分钟，查询应使用退避间隔。核对其它失败运行时用 list_project_runs，不要为复现失败而新建节点。',
