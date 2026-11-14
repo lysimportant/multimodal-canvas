@@ -80,6 +80,9 @@ describe('画布 MCP 工具契约', () => {
     expect(byName.get('apply_canvas_operations')?.description).toContain('双手自然垂放于身侧');
     expect(byName.get('apply_canvas_operations')?.description).toContain('只改 mention 或只改边都视为未完成');
     expect(byName.get('run_node')?.description).toContain('只改 mention 或只改边都视为未完成');
+    expect(byName.get('apply_canvas_operations')?.description).toContain('视频参考边的顺序必须与【固定资产】顺序一致');
+    expect(byName.get('apply_canvas_operations')?.description).toContain('不得出现重复 order');
+    expect(byName.get('run_node')?.description).toContain('视频参考边的顺序必须与【固定资产】顺序一致');
     expect(byName.get('run_node')?.description).toContain(
       '右侧三栏只展示肩线以下，不得出现头部、脖子、下颌',
     );

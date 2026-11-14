@@ -15,6 +15,7 @@ import {
   CANVAS_IMAGE_REFERENCE_CHECK_INSTRUCTIONS,
   CANVAS_STATE_VARIANT_EDIT_INSTRUCTIONS,
   CANVAS_REFERENCE_VERSION_SYNC_INSTRUCTIONS,
+  CANVAS_VIDEO_REFERENCE_ORDER_INSTRUCTIONS,
   CANVAS_CHARACTER_REFERENCE_LAYOUT_INSTRUCTIONS,
   CANVAS_PROJECT_REFERENCE_SCOPE_INSTRUCTIONS,
   CANVAS_REFERENCE_ASSET_REUSE_INSTRUCTIONS,
@@ -207,6 +208,7 @@ const descriptions: Record<keyof typeof schemas, string> = {
     'connect_nodes 形状 {"type":"connect_nodes","edge":{"id":"edge-1","sourceNodeId":"node-1","sourceHandle":"output:image","targetNodeId":"node-2","targetHandle":"input:content","order":0}}。' +
     'disconnect_edge 形状 {"type":"disconnect_edge","edgeId":"edge-1"}；replace_edge 形状 {"type":"replace_edge","edgeId":"edge-1","edge":{"id":"edge-1","sourceNodeId":"new-source","sourceHandle":"output:image","targetNodeId":"node-2","targetHandle":"input:referenceImage","order":0}}，精确按旧 edgeId 原子替换；目标边不存在则失败。connect_nodes 相同端点、端口、顺序重复添加为幂等；不同用途或顺序不合并。' +
     '只连接本次生成确实需要的素材，不把无关备用节点一起接入。复用素材前先核对已有来源节点和入边；已成功生成的图片可直接作为来源连线，不必另建素材源节点。替换来源用 replace_edge，停用或多余连线用 disconnect_edge，并同步核对 mention/resourceRefs 的固定版本和用途；不要只追加新来源却保留旧连线。enabled:false 的来源不参与连线输入。按 assetId＋固定 assetVersion＋role 判定有效媒体引用，不能用连线总数推断实际提交数量；来源节点无需提示词，没有提示词不等于无用，MIME 由服务端补齐，预览异常不能当作文件不存在的证据。' +
+    CANVAS_VIDEO_REFERENCE_ORDER_INSTRUCTIONS +
     '参考素材数量及是否接受由上游决定，画布不按模型目录中的数量上限拦截；Agent 不得为了凑上限擅自删减引用。继续保留重复连接幂等、固定版本及用途去重、文件可读性校验和实际发送素材清单；坏引用应修复指定来源，不静默丢弃后继续生成。' +
     '所有视频引擎共用人物风格与参考图规则：最终图片、视频提示词只写正向 3D CG / 2.5D CG 渲染特征；受限人物风格词在正文、否定句、结构化文本和参数提示词中均不可用。缺少人物或场景参考图时，先用图片节点生成并绑定，再运行视频节点；同一项目内同一角色和场景跨 EP 复用已有参考图（正式定妆图和场景空场母版，跨段同样沿用已验收固定版本），人物占位图按视频节点独占规则独立生成；新剧本的参考图全部新生成，仅新增角色、场景或明确变体时另建参考。静态草稿可以保存，但缺图时不能运行纯文字视频。不按模型参数档位或参考图数量另设门槛。' +
     CANVAS_SKILL_READ_GATE_INSTRUCTIONS +
@@ -237,6 +239,7 @@ const descriptions: Record<keyof typeof schemas, string> = {
     CANVAS_IMAGE_REFERENCE_CHECK_INSTRUCTIONS +
         CANVAS_STATE_VARIANT_EDIT_INSTRUCTIONS +
         CANVAS_REFERENCE_VERSION_SYNC_INSTRUCTIONS +
+    CANVAS_VIDEO_REFERENCE_ORDER_INSTRUCTIONS +
     CANVAS_CHARACTER_REFERENCE_LAYOUT_INSTRUCTIONS +
     '运行时也检查图片、视频提示词中的受限人物风格表述；用正向 3D CG / 2.5D CG 特征改写。参考素材数量及是否接受由上游决定，画布不按模型目录中的数量上限拦截，Agent 不得为了凑上限擅自删减引用；提交仍校验固定版本和文件可读性，并记录实际发送素材清单。返回 runId 后用 get_run 按退避间隔查询，图像视频任务可能耗时数分钟，避免重复提交；需要连接授权允许生成。已有节点重新生成用 run_node，不要另外新建节点。禁止为验证工具链、渠道、参数或自身行为而运行生成；失败时用 get_run 或 list_project_runs 读取错误并如实汇报，不要新建节点复现。',
   get_run:

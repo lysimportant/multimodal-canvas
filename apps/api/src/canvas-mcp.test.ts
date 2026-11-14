@@ -88,6 +88,8 @@ describe('画布无状态 Streamable HTTP MCP', () => {
       '按 imageEditSource 的固定 assetId@version 把该来源投影成资产源',
     );
     expect(client.getInstructions()).toContain('pin 与来源节点最新成功结果不一致');
+    expect(client.getInstructions()).toContain('视频参考边的顺序必须与【固定资产】顺序一致');
+    expect(client.getInstructions()).toContain('图 1 必须对应固定资产第 1 行');
     expect(client.getInstructions()).toContain('右侧三栏只展示肩线以下，不得出现头部、脖子、下颌');
     expect(client.getInstructions()).toContain('双手自然垂放于身侧');
     expect(client.getInstructions()).toContain('只改 mention 或只改边都视为未完成');
