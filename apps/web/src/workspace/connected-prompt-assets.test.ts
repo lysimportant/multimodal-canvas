@@ -60,7 +60,7 @@ describe('collectConnectedPromptAssets', () => {
     expect(items[0].sourceNodeId).toBe(parent.id);
     expect(items[0].videoInputBindings).toEqual([
       { nodeId: parent.id, role: 'referenceImage', sortOrder: 1 },
-      { nodeId: parent.id, role: 'firstFrame', sortOrder: 0 },
+      { nodeId: parent.id, role: 'firstFrame', sortOrder: 2 },
     ]);
     expect(collectConnectedPromptAssets(child.id, [disabled, target], [edges[0]])).toEqual([]);
   });

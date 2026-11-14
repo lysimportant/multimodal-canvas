@@ -124,7 +124,7 @@ describe('video prompt reference labels', () => {
     expect(document).toEqual(before);
   });
 
-  it('retains every connected role and saved per-handle order behind deduplicated resource cards', () => {
+  it('retains every connected role and the global per-target order behind deduplicated resource cards', () => {
     const source = (id: string): AssetFlowNode => ({
       id,
       type: 'image',
@@ -158,7 +158,7 @@ describe('video prompt reference labels', () => {
     expect(items[0].videoInputBindings).toEqual([
       { nodeId: 'a', role: 'referenceImage', sortOrder: 0 },
       { nodeId: 'b', role: 'referenceImage', sortOrder: 1 },
-      { nodeId: 'a', role: 'firstFrame', sortOrder: 0 },
+      { nodeId: 'a', role: 'firstFrame', sortOrder: 2 },
     ]);
   });
 

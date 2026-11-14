@@ -238,11 +238,13 @@ export function fromCanvasDocument(document: CanvasDocument): {
 /**
  * Restore each persisted input's edge order without moving unrelated edge slots.
  * React Flow has no order field, so downstream projections and the next save use array order.
+ * Order is global per target node across all input ports: it is what the execution layer reads
+ * as `sortOrder`, so 图片/视频/音频编号才能与【固定资产】行序一致。
  */
 function restoreCanvasEdgeOrder(documentEdges: CanvasDocument['edges']): CanvasDocument['edges'] {
   const buckets = new Map<string, { edge: CanvasDocument['edges'][number]; index: number }[]>();
   for (const [index, edge] of documentEdges.entries()) {
-    const key = JSON.stringify([edge.targetNodeId, edge.targetHandle]);
+    const key = edge.targetNodeId;
     const bucket = buckets.get(key) ?? [];
     bucket.push({ edge, index });
     buckets.set(key, bucket);
@@ -253,7 +255,7 @@ function restoreCanvasEdgeOrder(documentEdges: CanvasDocument['edges']): CanvasD
   }
   const offsets = new Map<string, number>();
   return documentEdges.map((edge) => {
-    const key = JSON.stringify([edge.targetNodeId, edge.targetHandle]);
+    const key = edge.targetNodeId;
     const offset = offsets.get(key) ?? 0;
     offsets.set(key, offset + 1);
     return buckets.get(key)![offset].edge;
@@ -302,7 +304,8 @@ export function toCanvasDocument(
         Boolean(edge.source && edge.target),
       )
       .map((edge) => {
-        const orderKey = `${edge.target}:${edge.targetHandle ?? 'input:content'}`;
+        // 顺序按目标节点全局编号（跨输入口），与执行层 sortOrder、固定资产行序一致。
+        const orderKey = edge.target;
         const order = orders.get(orderKey) ?? 0;
         orders.set(orderKey, order + 1);
         return {

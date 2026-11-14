@@ -426,9 +426,56 @@ describe('canvas document conversion', () => {
         sourceHandle: 'output:content',
         targetNodeId: 'target',
         targetHandle: 'input:style',
-        order: 0,
+        order: 2,
       },
     ]);
+  });
+
+  it('跨输入口的入边按目标节点全局顺序编号，编号与固定资产行序一致', () => {
+    const nodes = [
+      flowNode('character-1', 'image', {
+        mode: 'source',
+        assetId: 'asset-c1',
+        contentUrl: '/v1/assets/asset-c1/versions/1/content',
+      }),
+      flowNode('character-2', 'image', {
+        mode: 'source',
+        assetId: 'asset-c2',
+        contentUrl: '/v1/assets/asset-c2/versions/1/content',
+      }),
+      flowNode('reference-1', 'image', {
+        mode: 'source',
+        assetId: 'asset-r1',
+        contentUrl: '/v1/assets/asset-r1/versions/1/content',
+      }),
+      flowNode('target', 'video'),
+    ];
+    const edges = [
+      flowEdge('edge-character-2', 'character-2', 'target', 'input:character'),
+      flowEdge('edge-reference-1', 'reference-1', 'target', 'input:referenceImage'),
+      flowEdge('edge-character-1', 'character-1', 'target', 'input:character'),
+    ];
+
+    const saved = toCanvasDocument(nodes, edges, 11);
+    expect(
+      saved.edges.map((edge) => [edge.targetHandle, edge.order]),
+    ).toEqual([
+      ['input:character', 0],
+      ['input:referenceImage', 1],
+      ['input:character', 2],
+    ]);
+
+    const restored = fromCanvasDocument(saved);
+    expect(restored.edges.map((edge) => edge.id)).toEqual([
+      'edge-character-2',
+      'edge-reference-1',
+      'edge-character-1',
+    ]);
+    expect(
+      collectConnectedPromptAssets('target', restored.nodes, restored.edges).map(
+        (item) => item.videoInputBindings?.[0]?.sortOrder,
+      ),
+    ).toEqual([0, 1, 2]);
   });
 
   it('persists React Flow node dimensions while omitting invalid runtime values', () => {

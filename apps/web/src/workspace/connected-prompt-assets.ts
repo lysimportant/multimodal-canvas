@@ -71,8 +71,10 @@ export function collectConnectedPromptAssets(
   for (const edge of edges) {
     if (edge.target !== nodeId) continue;
     const handle = edge.targetHandle ?? 'input:content';
-    const sortOrder = roleOrders.get(handle) ?? 0;
-    roleOrders.set(handle, sortOrder + 1);
+    // 顺序按目标节点全局计数（跨输入口）：与持久化 edge.order、执行层 sortOrder 同一口径，
+    // 否则不同输入口各自从 0 开始，会把占位图/场景排到角色前面，编号与【固定资产】行序错位。
+    const sortOrder = roleOrders.get(nodeId) ?? 0;
+    roleOrders.set(nodeId, sortOrder + 1);
     if (edge.targetHandle === 'input:imageEdit') continue;
     const source = nodes.find((node) => node.id === edge.source);
     if (!source || source.data.enabled === false) continue;
