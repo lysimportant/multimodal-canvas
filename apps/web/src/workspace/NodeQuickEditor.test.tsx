@@ -4550,7 +4550,7 @@ describe('NodeQuickEditor', () => {
     expect(onParametersChange).not.toHaveBeenCalled();
   });
 
-  it('不会把能力映射中标记为 false 的推理强度显示为可选项', async () => {
+  it('目录能力不限制 Text 节点的四档手工请求预设', async () => {
     const user = userEvent.setup();
     render(
       <NodeQuickEditor
@@ -4583,12 +4583,12 @@ describe('NodeQuickEditor', () => {
     expect(
       selectPopup(inferenceGroup).getByRole('option', { name: '极高', selected: false }),
     ).toBeInTheDocument();
-    expect(
-      selectPopup(inferenceGroup).queryByRole('option', { name: '轻度' }),
-    ).not.toBeInTheDocument();
+    for (const label of ['轻度', '高', '极高', '最高']) {
+      expect(selectPopup(inferenceGroup).getByRole('option', { name: label })).toBeInTheDocument();
+    }
   });
 
-  it('不会把对象能力映射中禁用的推理强度显示出来', async () => {
+  it('目录未提供的非预设档位不自动加入，四档手工请求预设仍可选', async () => {
     const user = userEvent.setup();
     render(
       <NodeQuickEditor
@@ -4628,15 +4628,12 @@ describe('NodeQuickEditor', () => {
     expect(
       selectPopup(inferenceGroup).getByRole('option', { name: '极高', selected: false }),
     ).toBeInTheDocument();
-    expect(
-      selectPopup(inferenceGroup).queryByRole('option', { name: '轻度' }),
-    ).not.toBeInTheDocument();
+    expect(selectPopup(inferenceGroup).getByRole('option', { name: '轻度' })).toBeInTheDocument();
     expect(
       selectPopup(inferenceGroup).queryByRole('option', { name: '中' }),
     ).not.toBeInTheDocument();
-    expect(
-      selectPopup(inferenceGroup).queryByRole('option', { name: '高' }),
-    ).not.toBeInTheDocument();
+    expect(selectPopup(inferenceGroup).getByRole('option', { name: '高' })).toBeInTheDocument();
+    expect(selectPopup(inferenceGroup).getByRole('option', { name: '最高' })).toBeInTheDocument();
   });
 
   it('无回显只显示生成，有回显才显示新节点', () => {

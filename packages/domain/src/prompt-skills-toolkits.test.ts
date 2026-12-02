@@ -125,16 +125,26 @@ describe('三套工具包的应用预设目录', () => {
     for (const id of originalIds) {
       const expectedVersion =
         id === 'character' || id === 'character-views'
-          ? '1.2.0'
+          ? '1.2.1'
           : id === 'xianxia-dress-character'
-            ? '1.2.0'
-            : id === 'skill-authoring'
-              ? '1.0.0'
-              : '1.1.0';
+            ? '1.2.1'
+            : id === 'extract-assets' || id === 'storyboard' || id === 'image-quality'
+              ? '1.1.1'
+              : id === 'skill-authoring'
+                ? '1.0.0'
+                : '1.1.0';
       expect(getPromptSkill(id)?.version, id).toBe(expectedVersion);
     }
     for (const [id, name] of additions) {
-      expect(getPromptSkill(id)).toMatchObject({ id, name, version: '1.0.0' });
+      const version = [
+        'short-video',
+        'extract-assets-3d',
+        'storyboard-10s',
+        'storyboard-15s',
+      ].includes(id)
+        ? '1.0.1'
+        : '1.0.0';
+      expect(getPromptSkill(id)).toMatchObject({ id, name, version });
     }
   });
 
@@ -173,7 +183,9 @@ describe('三套工具包的应用预设目录', () => {
   it('漫剧导演跨引擎使用 CG 画风与复用参考图，并拦截照片化提示词', () => {
     const instruction = instructionFor('manju-director');
     for (const rule of [
-      '3D CG 或 2.5D CG（默认适度风格化的数字渲染质感）',
+      '国漫审美的写实向 3D CG',
+      '2.5D CG 仅按用户当次明确指定或项目已定值选用，不作为同级默认',
+      '以已确认女主固定版本及其可见风格规格为唯一项目风格锚点',
       '通用、Seedance、Wan3、H3 的默认画布稿与普通文本稿',
       '【固定资产】→【视频生成风格类型】→直接时间段正文',
       '【固定资产】先逐项列出本段实际引用的角色、场景、关键道具图片及用途',
@@ -184,6 +196,12 @@ describe('三套工具包的应用预设目录', () => {
       '不把六字段作为默认提示词格式',
       '先查项目资产台账和人物设定卡，跨 EP 复用同一角色、场景的已验收图片和固定版本',
       '新剧本的人物、场景、道具参考图全部新生成',
+      '人物合成参考图提示词模板：固定 16:9 横向',
+      '左侧为唯一正面大幅肖像，从头顶至胸口',
+      '中间为不带头部的正面穿着栏',
+      '最右侧为完整正后方穿着栏',
+      '不生成 90° 侧面',
+      '肩线以上整块为纯白',
       '本项目已验收的角色图不重新生成，换装时以该图固定版本为编辑/参考源只改服装',
       '须完整读完本指令后再开工',
       '视频生成前另做逐段角色/场景资产覆盖清单',
@@ -202,10 +220,12 @@ describe('三套工具包的应用预设目录', () => {
       expect(instruction, rule).toContain(rule);
     }
     expect(instruction).not.toContain('半写实2.5D国漫＋电影感柔光');
+    expect(instruction).not.toContain('3D CG 或 2.5D CG（默认适度风格化的数字渲染质感）');
     expect(instruction).not.toContain('按 v2 四段式组织');
     expect(instruction).not.toContain('默认用中文六段式');
     expect(instruction).not.toContain('纯文生段用 T2VA 三字段');
     expect(instruction).not.toContain('没有参考图时用稳定的文字外观锚点');
+    expect(instruction).not.toContain('右侧 60% 全高均分正面、90°侧面、背面三栏');
   });
 
   it('漫剧导演每镜交接具体连续状态，不以固定负面清单代替', () => {
@@ -283,7 +303,7 @@ describe('三套工具包的应用预设目录', () => {
       '每项素材/版本/用途只在【固定资产】绑定一次',
       '画布稿在此挂真实图片 mention＋语义短名',
       '裸文本在此写已核对的渠道编号',
-      '镜头正文只写稳定人物名、场景名和剧情道具名，不重复 mention、图号、节点名或资产板名',
+      '镜头正文只写稳定人物名、场景名和剧情道具名',
       '切换版本或用途先在【固定资产】新增独立映射',
     ]) {
       expect(instruction, rule).toContain(rule);

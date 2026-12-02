@@ -75,10 +75,26 @@ describe('画布无状态 Streamable HTTP MCP', () => {
     expect(client.getServerVersion()).toEqual({ name: 'multimodal-canvas', version: '1.0.0' });
     expect(client.getServerCapabilities()).toMatchObject({ tools: { listChanged: false } });
     expect(client.getInstructions()).toContain('run_node 必须携带唯一幂等键');
+    expect(client.getInstructions()).toContain('本项目已确认女主的固定版本及其可见风格规格');
+    expect(client.getInstructions()).toContain('visualStyleReview.nodes');
+    expect(client.getInstructions()).toContain('不自动绑定为其他角色的身份输入');
+    expect(client.getInstructions()).toContain('不会读取图片字节');
+    expect(client.getInstructions()).toContain('每条明确生成命令只生成一次');
+    expect(client.getInstructions()).toContain('variant:original');
+    expect(client.getInstructions()).toContain('素材交付默认使用 create_asset_share_link');
+    expect(client.getInstructions()).toContain('不默认嵌图');
+    expect(client.getInstructions()).toContain('不下载或另存本地');
+    expect(client.getInstructions()).toContain('不另设画布审核、批准记录或审核按钮');
+    expect(client.getInstructions()).toContain('不自动重试');
+    expect(client.getInstructions()).not.toContain('generation_approval_required');
+    expect(client.getInstructions()).not.toContain('首次生成＋最多一次重试');
     expect(client.getInstructions()).toContain(
       'create_node 的显示尺寸写在 node.width / node.height',
     );
     expect(client.getInstructions()).toContain('按 data.parameters.aspectRatio 推导长方形卡片');
+    expect(client.getInstructions()).toContain(
+      '省略时服务端把新卡片排到已有卡片下方并按行排开、保持 10px 间距',
+    );
     expect(client.getInstructions()).toContain('素材引用与连线必须双写');
     expect(client.getInstructions()).toContain('创建或修改图片节点时必须核对节点引用图片');
     expect(client.getInstructions()).toContain('串角、串版本、串项目均为错误引用');
@@ -95,25 +111,27 @@ describe('画布无状态 Streamable HTTP MCP', () => {
     expect(client.getInstructions()).toContain('同剧人物画风统一');
     expect(client.getInstructions()).toContain('编辑段或整集的最后一个镜头不写【连续性】');
     expect(client.getInstructions()).toContain('data.prompt 与 promptDocument 必须同步');
-    expect(client.getInstructions()).toContain('右侧三栏只展示肩线以下，不得出现头部、脖子、下颌');
+    expect(client.getInstructions()).toContain('新图不再产出侧面');
     expect(client.getInstructions()).toContain('双手自然垂放于身侧');
     expect(client.getInstructions()).toContain('只改 mention 或只改边都视为未完成');
     expect(client.getInstructions()).toContain('正文可按需对同一素材插入 inline mention 强调');
     expect(client.getInstructions()).toContain('mention 后必须保留原名');
     expect(client.getInstructions()).toContain('资源与名称共存');
     expect(client.getInstructions()).toContain('update_node');
-    expect(client.getInstructions()).toContain('适度风格化的 3D CG / 2.5D CG 渲染');
+    expect(client.getInstructions()).toContain('默认采用国漫审美的写实向 3D CG');
+    expect(client.getInstructions()).toContain('2.5D CG 仅按用户明确要求或项目已定画风选用');
     expect(client.getInstructions()).toContain('所有视频引擎共用人物风格与参考图规则');
     expect(client.getInstructions()).toContain('缺图时先用图片节点制作人物、场景参考图');
+    expect(client.getInstructions()).toContain('已知本项目素材的 assetId@version 时');
+    expect(client.getInstructions()).toContain('不调用 list_assets 重查');
+    expect(client.getInstructions()).toContain('找到并核验匹配候选即停止');
     expect(client.getInstructions()).toContain(
-      '生成任何新参考图片前，先用 get_canvas 检查现有图片节点',
+      '客户端预览被拦、分享链接异常或画布节点被删，不等于素材不可读',
     );
-    expect(client.getInstructions()).toContain('遍历 list_assets 返回的当前项目全部分页');
-    expect(client.getInstructions()).toContain('直到 hasMore 为 false');
-    expect(client.getInstructions()).toContain(
-      '画布节点或连线被删除，不代表项目素材库中的资产被删除',
-    );
-    expect(client.getInstructions()).toContain('按名称、项目资产台账身份/变体及用途筛选候选');
+    expect(client.getInstructions()).toContain('文件复用搜索只查当前画布上的节点');
+    expect(client.getInstructions()).toContain('不搜索侧边栏资源库、项目素材库或整个个人资源库');
+    expect(client.getInstructions()).toContain('不自动转查侧边栏，也不自动生成');
+    expect(client.getInstructions()).toContain('按节点名称、ID、项目资产台账身份/变体及用途筛选');
     expect(client.getInstructions()).toContain('再用 get_image 查看候选的指定版本');
     expect(client.getInstructions()).toContain('复用完全相同的 assetId@assetVersion');
     expect(client.getInstructions()).toContain(
@@ -124,8 +142,9 @@ describe('画布无状态 Streamable HTTP MCP', () => {
       'create_node 操作顶层 assetVersion 填 get_image 已核实版本',
     );
     expect(client.getInstructions()).toContain('服务端据此生成对应固定版本 contentUrl');
+    expect(client.getInstructions()).toContain('确认没有可用候选或可恢复备份后才补图');
     expect(client.getInstructions()).toContain(
-      '只有确认全部项目资产分页中没有适用候选后才生成新参考图片',
+      '用户明确要求从空白重做时，不把无关素材搜索设为生成门槛',
     );
     expect(client.getInstructions()).toContain('候选身份、用途或版本不明确时暂停并报告');
     expect(client.getInstructions()).toContain('MCP 不执行自动图像语义匹配');
@@ -157,16 +176,18 @@ describe('画布无状态 Streamable HTTP MCP', () => {
     expect(client.getInstructions()).toContain('仅当用户明确要求 H3 原生协议导出时');
     expect(client.getInstructions()).toContain('禁止默认退回手绘平涂');
     expect(client.getInstructions()).toContain('生成人物定妆图或人物参考图时');
-    expect(client.getInstructions()).toContain('左侧 40% 放唯一大正脸');
-    expect(client.getInstructions()).toContain('右侧 60% 全高均分');
-    expect(client.getInstructions()).toContain('更换角色或服装时，只替换身份/面部锚点');
+    expect(client.getInstructions()).toContain('左侧为唯一正面大幅肖像');
+    expect(client.getInstructions()).toContain('中间为不带头部的正面穿着栏');
+    expect(client.getInstructions()).toContain('正面沿衣料肩线水平裁切');
+    expect(client.getInstructions()).toContain('肩线以上整块为纯白');
+    expect(client.getInstructions()).toContain('最右为带完整头部的正后方穿着栏');
+    expect(client.getInstructions()).toContain('新图不再产出侧面');
+    expect(client.getInstructions()).toContain('更换角色或服装时，只替换该角色身份/面部锚点');
     expect(client.getInstructions()).toContain('纵向铺满全高');
-    expect(client.getInstructions()).toContain('每栏上边界水平落在肩线/衣料肩线');
-    expect(client.getInstructions()).toContain('头脸、颈部、发际线与发型均位于画框之外');
-    expect(client.getInstructions()).toContain('人体采用自然成人比例');
+    expect(client.getInstructions()).toContain('人体比例自然协调');
     expect(client.getInstructions()).toContain('不另设材质球或服饰样本区');
-    expect(client.getInstructions()).toContain('颜色保持清晰、有层次');
-    expect(client.getInstructions()).toContain('背景为纯白纯色（#FFFFFF）');
+    expect(client.getInstructions()).toContain('颜色清晰、有层次');
+    expect(client.getInstructions()).toContain('纯白纯色背景（#FFFFFF）');
     expect(client.getInstructions()).toContain('图片 mention＋一个空格＋姓名');
     expect(client.getInstructions()).toContain('先放 promptDocument 图片 mention 块');
     expect(client.getInstructions()).toContain('兼容既有“姓名＋一个空格＋图片 mention”的相邻结构');

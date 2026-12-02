@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import { defaultCanvasNodeLayoutOrigin, placeCanvasNodeCard } from './canvas-node-placement.js';
 import { resolveCanvasNodeCardSize } from './canvas-node-size.js';
 import {
   canvasDocumentSchema,
@@ -36,7 +37,8 @@ function createOperationSchema() {
     .strict();
   const createNodeSchema = nodeShape
     .extend({
-      position: nodePositionSchema,
+      // 落点可以省略：服务端按已有卡片自动排布，避免一批新节点全部叠在同一坐标。
+      position: nodePositionSchema.optional(),
       data: editableNodeDataSchema
         .extend({
           mediaType: nodeDataSchema.shape.mediaType,
@@ -55,7 +57,11 @@ function createOperationSchema() {
     })
     .strict()
     .superRefine((node, context) => {
-      const result = canvasNodeSchema.safeParse(node);
+      // 省略落点时按占位坐标校验节点合同；真实坐标在 applyCanvasOperations 中排布。
+      const result = canvasNodeSchema.safeParse({
+        ...node,
+        position: node.position ?? { x: 0, y: 0 },
+      });
       if (!result.success) for (const issue of result.error.issues) context.addIssue(issue);
       if (node.type !== node.data.mediaType)
         context.addIssue({
@@ -206,15 +212,22 @@ export function applyCanvasOperations(
       const { node } = operation;
       // 新建节点没有显式尺寸时按创作参数补齐，避免继续落成 230×216 的近方形默认卡；
       // 显式给出的宽/高保持原值，旧画布恢复不受影响。
-      const sizedNode = {
-        ...node,
-        ...resolveCanvasNodeCardSize({
-          mediaType: node.data.mediaType,
-          parameters: node.data.parameters,
-          width: node.width,
-          height: node.height,
-        }),
-      };
+      const size = resolveCanvasNodeCardSize({
+        mediaType: node.data.mediaType,
+        parameters: node.data.parameters,
+        width: node.width,
+        height: node.height,
+      });
+      // 落点以操作前的画布为排布起点：同一批新卡片排成一排并保持 10px 间距，
+      // 不会因为刚建好的卡片把后续落点越推越远；显式坐标只在与已有卡片冲突时才移动。
+      const position = placeCanvasNodeCard({
+        position: node.position,
+        width: size.width,
+        height: size.height,
+        existing: next.nodes,
+        origin: defaultCanvasNodeLayoutOrigin(document.nodes, size),
+      });
+      const sizedNode = { ...node, ...size, position };
       next.nodes.push(
         node.data.assetId === undefined
           ? sizedNode

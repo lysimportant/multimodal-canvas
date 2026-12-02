@@ -956,6 +956,8 @@ type PromptMentionResolutionInput = {
   assetStore: AssetStore;
   canvas: CanvasDocument;
   targetNodeId?: string;
+  /** 仅 MCP 增量保存使用；运行和普通画布保存继续按原有范围冻结。 */
+  changedMentions?: ReadonlyMap<string, readonly PromptMention[]>;
   projectId: string;
   ownerId?: string;
   requestId: string;
@@ -1081,12 +1083,15 @@ async function resolvePromptMentionRefs(
   const readableVersions = new Map<string, Promise<boolean>>();
   for (const node of input.canvas.nodes) {
     if (includedNodeIds && !includedNodeIds.has(node.id)) continue;
-    // 来源和手动输出的旧提示词仅是配置，明确重跑该节点时才重新校验提及。
-    if (isRunAssetSource(node, input.targetNodeId)) continue;
-    const document = getExecutionPromptDocument(node.data);
-    if (!document) continue;
-    const parsedDocument = promptDocumentSchema.parse(document);
-    for (const [blockOrder, block] of parsedDocument.blocks.entries()) {
+    let blocks: readonly PromptMention[] | PromptDocument['blocks'] | undefined;
+    if (input.changedMentions) {
+      blocks = input.changedMentions.get(node.id);
+    } else if (!isRunAssetSource(node, input.targetNodeId)) {
+      const document = getExecutionPromptDocument(node.data);
+      if (document) blocks = promptDocumentSchema.parse(document).blocks;
+    }
+    if (!blocks) continue;
+    for (const [blockOrder, block] of blocks.entries()) {
       if (block.type !== 'mention') continue;
       const base = {
         requestId: input.requestId,
@@ -2025,9 +2030,21 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     runService,
     principals: requestPrincipals,
     sessions: requestSessions,
-    validateMentions: async (canvas, projectId, ownerId, requestId) => {
+    assetSharing: {
+      secret: assetShareSecret,
+      webUrl: options.newApiAccount?.options.webUrl ?? process.env.CANVAS_WEB_URL,
+      allowLocalDefault: process.env.NODE_ENV !== 'production',
+    },
+    validateMentions: async (canvas, changedMentions, projectId, ownerId, requestId) => {
       try {
-        await resolvePromptMentionRefs({ assetStore, canvas, projectId, ownerId, requestId });
+        await resolvePromptMentionRefs({
+          assetStore,
+          canvas,
+          changedMentions,
+          projectId,
+          ownerId,
+          requestId,
+        });
       } catch (error) {
         if (error instanceof ResourceMentionFreezeError)
           throw new ProjectStoreError('invalid_asset', '素材引用无效，请重新读取画布和素材版本');

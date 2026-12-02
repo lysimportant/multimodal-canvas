@@ -79,6 +79,97 @@ describe('canvas group persistence compatibility', () => {
   });
 });
 
+describe('Prisma canvas operations with historical asset references', () => {
+  it.each([false, true])(
+    'only validates changed bindings (version changed: %s)',
+    async (changed) => {
+      const assetId = '11111111-1111-4111-8111-111111111111';
+      const data = {
+        label: 'Historical reference',
+        mediaType: 'image',
+        mode: 'source',
+        assetId,
+        contentUrl: `/v1/assets/${assetId}/versions/1/content`,
+      } as const;
+      const transaction = {
+        project: { update: vi.fn() },
+        canvas: {
+          findUnique: vi.fn().mockResolvedValue({ id: 'canvas-1', revision: 4 }),
+          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        },
+        asset: { findMany: vi.fn().mockResolvedValue([]) },
+        canvasEdge: { deleteMany: vi.fn() },
+        canvasNode: {
+          findMany: vi.fn().mockResolvedValue([
+            {
+              id: 'old-source',
+              type: 'IMAGE',
+              mode: 'SOURCE',
+              label: data.label,
+              assetId: null,
+              contentUrl: data.contentUrl,
+              data,
+            },
+          ]),
+          deleteMany: vi.fn(),
+          createMany: vi.fn(),
+        },
+      };
+      const store = new PrismaProjectStore({
+        $transaction: async (callback: (client: typeof transaction) => unknown) =>
+          callback(transaction),
+      } as never);
+      const update = store.updateCanvas(
+        'project-1',
+        {
+          revision: 4,
+          nodes: [
+            {
+              id: 'old-source',
+              type: 'image',
+              position: { x: 0, y: 0 },
+              data: {
+                ...data,
+                contentUrl: changed ? data.contentUrl.replace('/1/', '/2/') : data.contentUrl,
+              },
+            },
+            {
+              id: 'independent',
+              type: 'image',
+              position: { x: 400, y: 0 },
+              data: { label: 'Independent', mediaType: 'image', mode: 'generate' },
+            },
+          ],
+          edges: [],
+        },
+        {},
+        undefined,
+        { assetValidation: 'changed' },
+      );
+      if (changed) {
+        await expect(update).rejects.toMatchObject({ code: 'invalid_asset' });
+        expect(transaction.asset.findMany).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: expect.objectContaining({ id: { in: [assetId] } }),
+          }),
+        );
+        expect(transaction.canvas.updateMany).not.toHaveBeenCalled();
+        expect(transaction.canvasNode.deleteMany).not.toHaveBeenCalled();
+        expect(transaction.canvasNode.createMany).not.toHaveBeenCalled();
+      } else {
+        await expect(update).resolves.toMatchObject({ revision: 5 });
+        expect(transaction.asset.findMany).not.toHaveBeenCalled();
+        expect(transaction.canvasNode.createMany).toHaveBeenCalledWith({
+          data: [
+            expect.objectContaining({ id: 'old-source', assetId: null, data }),
+            expect.objectContaining({ id: 'independent', assetId: null }),
+          ],
+        });
+      }
+    },
+  );
+});
+
 describe('workflow import persistence', () => {
   it.each(['memory', 'file'] as const)(
     'saves canvas and model defaults together in the %s store',

@@ -289,6 +289,9 @@ const AUDIO_FORMAT_OPTIONS: MediaOption[] = [
 /** GPT-5.6 文本模型支持的推理强度，目录缺失时作为兼容回退。 */
 const GPT_56_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
 
+/** Text 节点的手工请求预设；是否接受由上游决定，不作为模型能力或默认值。 */
+const TEXT_REASONING_PRESETS = ['low', 'high', 'xhigh', 'max'] as const;
+
 /** 上一版兼容回退使用的档位，展示时迁移到当前的 low 到 Ultra。 */
 const LEGACY_GPT_56_REASONING_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 
@@ -728,10 +731,11 @@ export function NodeQuickEditor({
     <NodeParameterSelect
       label="推理强度"
       value={storedInferenceStrength}
-      options={inferenceOptions}
+      options={withTextInferencePresets(inferenceOptions)}
       onChange={onInferenceStrengthChange}
       className="node-quick-editor-select-group"
       allowCustomValue
+      showOptionValue
     />
   );
 
@@ -2306,6 +2310,7 @@ function NodeParameterSelect({
   optionLayout = 'list',
   aspectOptions = false,
   allowCustomValue = false,
+  showOptionValue = false,
 }: {
   label: string;
   value?: string;
@@ -2317,6 +2322,8 @@ function NodeParameterSelect({
   optionLayout?: 'list' | 'grid';
   aspectOptions?: boolean;
   allowCustomValue?: boolean;
+  /** 推理档位等枚举同时展示原始请求值，保留已有可访问名称。 */
+  showOptionValue?: boolean;
 }) {
   const selectId = useId();
   const [customValue, setCustomValue] = useState('');
@@ -2430,6 +2437,11 @@ function NodeParameterSelect({
             {aspectOptions && <AspectRatioPreview ratio={option.data.previewAspectRatio} />}
             <span className="node-quick-editor-option-copy">
               <strong>{option.data.label}</strong>
+              {showOptionValue && option.data.value !== option.data.label && (
+                <small>
+                  <code>{option.data.value}</code>
+                </small>
+              )}
               {option.data.description && <small>{option.data.description}</small>}
             </span>
           </span>
@@ -2767,6 +2779,15 @@ function getInferenceStrengthOptions(
   }
 
   return [];
+}
+
+/** 仅扩展编辑菜单，不改变目录解析、历史值或新建节点的默认强度。 */
+function withTextInferencePresets(options: QuickOption[]): QuickOption[] {
+  const values = new Set(options.map((option) => option.value));
+  return [
+    ...options,
+    ...TEXT_REASONING_PRESETS.filter((value) => !values.has(value)).map(createInferenceOption),
+  ];
 }
 
 /** 判断模型目录是否只返回 low 占位值。 */

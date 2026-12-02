@@ -800,18 +800,24 @@ describe('非图片参数的别名与单项输出兼容', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
-  it('动态推理标识的相同别名不受固定枚举限制', async () => {
-    const fetchImpl = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(
-        jsonResponse({ choices: [{ message: { content: 'Synthetic text' } }] }),
-      );
-    await standardProvider(fetchImpl).execute({
-      snapshot: snapshotFor('text', { inferenceStrength: ' xhigh ', reasoning_effort: 'xhigh' }),
-    });
-    expect(requestBody(fetchImpl.mock.calls[0]?.[1]).reasoning_effort).toBe('xhigh');
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
-  });
+  it.each(['low', 'high', 'xhigh', 'max'])(
+    '推理档位 %s 按原值映射到请求，不受模型枚举限制',
+    async (effort) => {
+      const fetchImpl = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(
+          jsonResponse({ choices: [{ message: { content: 'Synthetic text' } }] }),
+        );
+      await standardProvider(fetchImpl).execute({
+        snapshot: snapshotFor('text', {
+          inferenceStrength: ` ${effort} `,
+          reasoning_effort: effort,
+        }),
+      });
+      expect(requestBody(fetchImpl.mock.calls[0]?.[1]).reasoning_effort).toBe(effort);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it.each([{}, { n: 1 }, { stream: false }, { n: 1, stream: false }])(
     '显式或省略单项非流式参数都只创建一次请求 %#',

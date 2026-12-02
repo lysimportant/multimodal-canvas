@@ -183,7 +183,7 @@ describe('原子画布操作合同', () => {
     const node = {
       id: 'empty',
       type: 'image' as const,
-      position: { x: 0, y: 0 },
+      position: { x: 2000, y: 0 },
       data: { label: '空节点', mediaType: 'image' as const, mode: 'generate' as const },
     };
     expectInvalid({ revision: 4, operations: [{ type: 'create_node', node, assetVersion: 2 }] });
@@ -199,7 +199,7 @@ describe('原子画布操作合同', () => {
     const videoNode = {
       id: 'portrait-video',
       type: 'video' as const,
-      position: { x: 0, y: 0 },
+      position: { x: 2000, y: 0 },
       data: {
         label: '竖屏视频',
         mediaType: 'video' as const,
@@ -213,7 +213,13 @@ describe('原子画布操作合同', () => {
         { type: 'create_node', node: videoNode },
         {
           type: 'create_node',
-          node: { ...videoNode, id: 'fixed-size-video', width: 300, height: 400 },
+          node: {
+            ...videoNode,
+            id: 'fixed-size-video',
+            position: { x: 2400, y: 0 },
+            width: 300,
+            height: 400,
+          },
         },
       ],
     });
@@ -225,9 +231,55 @@ describe('原子画布操作合同', () => {
     expect(next.nodes.find((node) => node.id === 'fixed-size-video')).toEqual({
       ...videoNode,
       id: 'fixed-size-video',
+      position: { x: 2400, y: 0 },
       width: 300,
       height: 400,
     });
+  });
+
+  it('省略落点时自动排开新卡片，与已有卡片保持 10px 间距', () => {
+    const imageNode = (id: string, position?: { x: number; y: number }) => ({
+      id,
+      type: 'image' as const,
+      ...(position === undefined ? {} : { position }),
+      data: { label: id, mediaType: 'image' as const, mode: 'generate' as const },
+    });
+
+    // 空画布：两张 400×266 图片排成一行，第二张正好隔 10px。
+    const empty = applyCanvasOperations(
+      { revision: 0, nodes: [], edges: [] },
+      {
+        revision: 0,
+        operations: [
+          { type: 'create_node', node: imageNode('auto-a') },
+          { type: 'create_node', node: imageNode('auto-b') },
+        ],
+      },
+    );
+    expect(empty.nodes.map((node) => node.position)).toEqual([
+      { x: 0, y: 0 },
+      { x: 410, y: 0 },
+    ]);
+
+    // 已有内容：省略落点时排到现有卡片下方，不压住旧节点。
+    const below = applyCanvasOperations(document(), {
+      revision: 4,
+      operations: [
+        { type: 'create_node', node: imageNode('below-a') },
+        { type: 'create_node', node: imageNode('below-b') },
+      ],
+    });
+    expect(below.nodes.slice(2).map((node) => node.position)).toEqual([
+      { x: 0, y: 276 },
+      { x: 410, y: 276 },
+    ]);
+
+    // 显式坐标与已有卡片重叠时才移动，且不覆盖其它节点。
+    const moved = applyCanvasOperations(document(), {
+      revision: 4,
+      operations: [{ type: 'create_node', node: imageNode('explicit', { x: 300, y: 0 }) }],
+    });
+    expect(moved.nodes.at(-1)!.position).toEqual({ x: 710, y: 0 });
   });
 
   it('不可编码的素材身份返回合同错误，不能在生成版本 URL 时抛出 URI 异常', () => {

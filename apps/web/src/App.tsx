@@ -4,6 +4,10 @@ import {
 } from './project-resource-search';
 import { useCanvasDraft } from './use-canvas-draft';
 import { AgentConnectionPanel } from './workspace/AgentConnectionPanel';
+import {
+  ImageComparisonCatalogContext,
+  type ImageComparisonCatalog,
+} from './workspace/image-comparison-context';
 import { LocalAgentChatPanel } from './workspace/LocalAgentChatPanel';
 import { useAppNotice } from './use-app-notice';
 import { useNodeFocusOffer } from './use-node-focus-offer';
@@ -66,6 +70,7 @@ import {
   type DragEvent,
   type InputHTMLAttributes,
   type MouseEvent,
+  type ReactNode,
   type SetStateAction,
 } from 'react';
 
@@ -724,6 +729,23 @@ async function performUploadAsset(file: File, onProgress: (progress: number) => 
   return completeResult.asset;
 }
 
+/** 将当前项目的图片目录提供给各预览入口，包括 portal 中的弹窗。 */
+function WorkspaceProviders({
+  children,
+  comparisonCatalog,
+}: {
+  children: ReactNode;
+  comparisonCatalog: ImageComparisonCatalog;
+}) {
+  return (
+    <ReactFlowProvider>
+      <ImageComparisonCatalogContext.Provider value={comparisonCatalog}>
+        {children}
+      </ImageComparisonCatalogContext.Provider>
+    </ReactFlowProvider>
+  );
+}
+
 function WorkspaceApp({
   route,
   initialProject,
@@ -781,6 +803,14 @@ function WorkspaceApp({
       return result;
     },
     [initialProject.id, upsertAssets],
+  );
+  const imageComparisonCatalog = useMemo<ImageComparisonCatalog>(
+    () => ({
+      scopeKey: `${authUser?.id ?? 'anonymous'}:${initialProject.id}`,
+      assets,
+      onSearchProjectResources: handleSearchProjectResources,
+    }),
+    [authUser?.id, initialProject.id, assets, handleSearchProjectResources],
   );
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
@@ -5976,7 +6006,7 @@ function WorkspaceApp({
     selectedNode,
   ]);
   return (
-    <ReactFlowProvider>
+    <WorkspaceProviders comparisonCatalog={imageComparisonCatalog}>
       {modalHolder}
       <Modal
         open={Boolean(stopConfirmationNodeId)}
@@ -6642,7 +6672,7 @@ function WorkspaceApp({
           />
         )}
       </main>
-    </ReactFlowProvider>
+    </WorkspaceProviders>
   );
 }
 

@@ -19,6 +19,10 @@ type ReferenceResourceDialogProps = {
   mediaType?: MediaType;
   /** 调用场景的窗口标题，默认选择参考资料。 */
   title?: string;
+  /** 仍展示在目录及总数中，但不可选取；不会改变远程分页。 */
+  disabledAssetIds?: readonly string[];
+  /** 只读选择场景隐藏上传入口；省略时保留现有上传行为。 */
+  hideUpload?: boolean;
   /** 已绑定当前项目和认证会话的分页查询；失败不回退为本地缓存。 */
   onSearchProjectResources?: ProjectResourceSearch;
   /** 成功上传后刷新目录，不改变当前正文或搜索词。 */
@@ -61,6 +65,8 @@ export function ReferenceResourceDialog({
   assets,
   mediaType,
   title = '选择参考资料',
+  disabledAssetIds,
+  hideUpload = false,
   onSearchProjectResources,
   uploadRevision,
   uploading,
@@ -165,7 +171,8 @@ export function ReferenceResourceDialog({
 
   /** 本地添加成功后关闭；失败保留当前页，不写入父层未接受的资料卡片。 */
   function selectResource(asset: Asset) {
-    if (uploading || resourceVersion(asset) === undefined) return;
+    if (uploading || resourceVersion(asset) === undefined || disabledAssetIds?.includes(asset.id))
+      return;
     try {
       onSelect(asset);
       onClose();
@@ -180,14 +187,16 @@ export function ReferenceResourceDialog({
         <header className="reference-resource-dialog-header">
           <DialogTitle>{title}</DialogTitle>
           <div>
-            <Button
-              type="button"
-              disabled={!onUploadRequest || uploading}
-              onClick={onUploadRequest}
-            >
-              <Upload size={15} aria-hidden="true" />
-              上传本地文件
-            </Button>
+            {!hideUpload && (
+              <Button
+                type="button"
+                disabled={!onUploadRequest || uploading}
+                onClick={onUploadRequest}
+              >
+                <Upload size={15} aria-hidden="true" />
+                上传本地文件
+              </Button>
+            )}
             <Button type="button" aria-label="关闭参考资料选择" onClick={onClose}>
               <X size={17} aria-hidden="true" />
             </Button>
@@ -248,7 +257,9 @@ export function ReferenceResourceDialog({
                     <Button
                       type="button"
                       aria-label={`添加参考资料 ${asset.name} ${version === undefined ? '版本未确认' : `v${version}`}`}
-                      disabled={version === undefined || uploading}
+                      disabled={
+                        version === undefined || uploading || disabledAssetIds?.includes(asset.id)
+                      }
                       onClick={() => selectResource(asset)}
                     >
                       <span>{asset.name}</span>

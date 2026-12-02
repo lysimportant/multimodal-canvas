@@ -86,6 +86,19 @@ afterEach(() => {
 });
 
 describe('Agent 连接面板', () => {
+  it('保留连接配置，不显示生成审核入口或请求审批接口', async () => {
+    auth.apiFetch.mockResolvedValueOnce(listResponse([connection]));
+    mount();
+    expect(await screen.findByRole('textbox', { name: 'MCP 服务地址' })).toHaveValue(mcpUrl);
+    expect(screen.getByText('可编辑并运行任务')).toBeVisible();
+    expect(screen.getByRole('button', { name: '启用连接' })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: /审核|批准/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Agent 生成人工审核')).not.toBeInTheDocument();
+    expect(auth.apiFetch).toHaveBeenCalledOnce();
+    expect(auth.apiFetch.mock.calls[0]?.[0]).toBe(endpoint);
+  });
+
   it('关闭时不请求；打开后直接读取服务器连接，不探测本地也不要求填写有效期', async () => {
     const pending = deferred<Response>();
     auth.apiFetch.mockReturnValue(pending.promise);

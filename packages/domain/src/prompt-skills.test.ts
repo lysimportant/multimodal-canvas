@@ -38,6 +38,21 @@ const input: PromptDocument = {
   ],
 };
 
+/** 本轮只同步直接承担角色资产或镜头视觉交接的内置技能。 */
+const projectStyleVersions: Record<string, string> = {
+  character: '1.2.1',
+  'xianxia-dress-character': '1.2.1',
+  'character-views': '1.2.1',
+  'extract-assets': '1.1.1',
+  storyboard: '1.1.1',
+  'image-quality': '1.1.1',
+  'short-video': '1.0.1',
+  'extract-assets-3d': '1.0.1',
+  'storyboard-10s': '1.0.1',
+  'storyboard-15s': '1.0.1',
+  'manju-director': '1.0.1',
+};
+
 describe('提示词 Skill 契约', () => {
   it('模拟输出仅回传原文，并通过真实资源校验协议', () => {
     const result = parsePromptOptimizationOutput(createMockPromptOptimizationOutput(input), input);
@@ -298,14 +313,14 @@ describe('提示词 Skill 契约', () => {
       id: 'xianxia-dress-character',
       name: '仙妖同款裙装',
       category: '人物与场景',
-      version: '1.2.0',
+      version: '1.2.1',
     });
     expect(getPromptSkill('character')).toMatchObject({
       id: 'character',
       name: '生成人物',
       category: '人物与场景',
       description: '补充人物外貌、发型、服装、气质和材质，生成三视图/四视图角色参考图的提示词。',
-      version: '1.2.0',
+      version: '1.2.1',
     });
     expect(getPromptSkill('character')!.instruction).toContain(
       'Default to a character reference sheet',
@@ -324,6 +339,171 @@ describe('提示词 Skill 契约', () => {
     expect(dressInstruction).toContain('Do not add a material-swatch or detail-sample strip');
     expect(dressInstruction).not.toContain('covering the pelvis through movement');
     expect(dressInstruction).not.toContain('front-panel coverage');
+  });
+});
+
+describe('项目女主风格锚点的内置技能契约', () => {
+  const optimizationSkillIds = Object.keys(projectStyleVersions).filter(
+    (id) => id !== 'manju-director',
+  );
+
+  it.each(optimizationSkillIds)('%s 以项目女主已确认固定图优先于泛化默认', (id) => {
+    const skill = getPromptSkill(id)!;
+    expect(skill.version).toBe(projectStyleVersions[id]);
+    expect(skill.instruction).toContain(
+      'takes precedence over conflicting generic style, BJD or template defaults',
+    );
+    expect(skill.instruction).toContain('approved female-lead fixed-version image');
+    expect(skill.instruction).toContain('single project style anchor for every character');
+    expect(skill.instruction).toContain('including males, supporting cast');
+    expect(skill.instruction).toContain('gender, personality, genre, engine or node type');
+    for (const aspect of [
+      'CG production form',
+      'facial stylization scale',
+      'skin-material and makeup rendering',
+      'hair and fabric detail',
+      'material and lighting language',
+    ]) {
+      expect(skill.instruction, aspect).toContain(aspect);
+    }
+  });
+
+  it('全角色共享表现语言但保留本人身份、明确肤色与至少三项结构差异', () => {
+    for (const id of optimizationSkillIds) {
+      const instruction = getPromptSkill(id)!.instruction;
+      for (const rule of [
+        'established facial identity and bone structure',
+        'explicit skin tone, hair color, hairstyle and costume',
+        'at least three verifiable facial-structure differences',
+        'one contour or bone-structure difference',
+        'one eye or brow-eye relationship difference',
+        'Style consistency does not mean identical faces',
+        'never an automatic identity reference, face source or image-edit source',
+        'Do not borrow her face or copy her hair, costume or palette',
+        'do not automatically add or repurpose reference bindings',
+        'new videos must reference a qualified fixed-version identity image for each appearing character',
+        'cannot substitute for those identity references',
+      ]) {
+        expect(instruction, `${id}: ${rule}`).toContain(rule);
+      }
+      expect(instruction).not.toContain('one retry per approved round');
+      expect(instruction).not.toContain('never self-approve');
+    }
+  });
+
+  it('区分新项目建基准与已有项目缺口，实际验图不能由文字冒充且单命令单次生成', () => {
+    for (const id of optimizationSkillIds) {
+      const instruction = getPromptSkill(id)!.instruction;
+      for (const rule of [
+        'realistic-leaning 3D CG with a Chinese animation aesthetic',
+        'obtain human confirmation of the project female-lead style anchor before making other characters',
+        'a missing anchor, conflicting fixed version',
+        'stopping that generation or downstream reference use',
+        'Do not automatically redraw',
+        'Text or resource tokens are not visual evidence',
+        'cannot inspect image pixels',
+        'mark style and identity comparison unverified',
+        'compare the actual images against the approved project anchor',
+        'do not prove visual acceptance and cannot guarantee drift-free video',
+        'Each explicit user generation command authorizes exactly one generation',
+        'Stop after success or failure and wait for the next user command',
+        'never retry automatically or add approval records, review buttons or extra confirmation',
+        'reuse the original node rather than create a replacement node',
+      ]) {
+        expect(instruction, `${id}: ${rule}`).toContain(rule);
+      }
+    }
+  });
+
+  it('图片描述隔离元数据，不新增女主身份绑定且保留 JSON 和资源顺序协议', () => {
+    const source: PromptDocument = {
+      version: 1,
+      blocks: [
+        { type: 'text', text: '沿用项目已确认的风格，设计角色甲；本人参考：' },
+        input.blocks[1]!,
+        { type: 'text', text: '。仅有文本说明，成图尚未核验。' },
+      ],
+    };
+    const original = structuredClone(source);
+    for (const id of optimizationSkillIds) {
+      const skill = getPromptSkill(id)!;
+      expect(skill.instruction).toContain('only positive visible CG facts');
+      expect(skill.instruction).toContain(
+        'only positive CG descriptions in downstream image and video prompt fields',
+      );
+      expect(skill.instruction).toContain(
+        'Never inject character names used as metadata, node labels, asset names, IDs, versions, filenames or reference metadata',
+      );
+      expect(skill.instruction).not.toMatch(/asset-one|asset-two|ref-one|ref-two/);
+      if (skill.kind === 'text') continue;
+      const canvas = createPromptOptimizationCanvas({
+        skillId: id,
+        input: source,
+        mediaType: 'image',
+      });
+      const block = canvas.nodes[0]!.data.promptDocument!.blocks[0]!;
+      if (block.type !== 'text') throw new Error('优化任务必须仅含文字');
+      expect(canvas.edges).toEqual([]);
+      expect(block.text).toContain('Return only JSON {"prompt":"..."}');
+      expect(block.text).toContain('Keep every resource token exactly once, in its original order');
+      expect(block.text).not.toContain('asset-one');
+      expect(JSON.parse(block.text.split('\n').at(-1)!)).toEqual({
+        prompt:
+          '沿用项目已确认的风格，设计角色甲；本人参考：[[SKILL_REF_1]]。仅有文本说明，成图尚未核验。',
+        references: [{ token: '[[SKILL_REF_1]]', label: '角色甲', mediaType: 'image' }],
+      });
+      expect(
+        parsePromptOptimizationOutput(createMockPromptOptimizationOutput(source), source)
+          .promptDocument,
+      ).toEqual(source);
+    }
+    expect(source).toEqual(original);
+  });
+
+  it('导演用完整中文规则保持同一契约，且可直接写入文本节点', () => {
+    const skill = getPromptSkill('manju-director')!;
+    expect(skill.version).toBe(projectStyleVersions['manju-director']);
+    for (const rule of [
+      '以已确认女主固定版本及其可见风格规格为唯一项目风格锚点',
+      '优先于泛化 BJD 或其他体系默认',
+      '男女、配角、群像中的可辨人物及变体',
+      '五官风格化尺度、皮肤材质与妆感、发丝织物精细度、材质和光影语言',
+      '保留各自已定脸部身份和骨相、性别体型、明确肤色、发色、发型及服装',
+      '至少有三项可核对面部结构差异',
+      '一项为轮廓或骨相、一项为眼部或眉眼关系',
+      '不自动作为其他角色的脸部身份参考、编辑源或参考绑定',
+      '每位出场角色本人合格的固定身份图',
+      '实际图片提示词只写本角色可见画面与正向 CG 特征',
+      '不注入女主姓名、节点名、资产名、ID、版本或文件名等元数据',
+      '新项目按体系默认建立并经人工确认女主风格基准后，才制作其他角色',
+      '已有项目缺女主基准、版本冲突',
+      '停止该次生成或后续接入，不自动重画或伪造验收',
+      '文本和引用占位符不是像素证据',
+      '未实际验图只能标未核验',
+      '每条明确生成命令只生成一次，成功或失败后停止等待下一条命令',
+    ])
+      expect(skill.instruction, rule).toContain(rule);
+    expect(skill.instruction.length).toBeLessThanOrEqual(20_000);
+    expect(
+      canvasDocumentSchema.safeParse({
+        revision: 0,
+        nodes: [
+          {
+            id: 'synthetic-director-text',
+            type: 'text',
+            position: { x: 0, y: 0 },
+            data: {
+              label: skill.name,
+              mediaType: 'text',
+              mode: 'generate',
+              prompt: skill.instruction,
+              promptDocument: { version: 1, blocks: [{ type: 'text', text: skill.instruction }] },
+            },
+          },
+        ],
+        edges: [],
+      }).success,
+    ).toBe(true);
   });
 });
 
@@ -354,15 +534,11 @@ describe('Skill 升级元技能', () => {
     for (const skill of PROMPT_SKILLS) {
       expect(getPromptSkill(skill.id)).toBe(skill);
       const expectedVersion =
-        skill.id === 'character' || skill.id === 'character-views'
-          ? '1.2.0'
-          : skill.id === 'soft-anime-atmosphere'
-            ? '1.1.0'
-            : skill.id === 'xianxia-dress-character'
-              ? '1.2.0'
-            : ids.indexOf(skill.id) < 18 && skill.id !== SKILL_AUTHORING_SKILL_ID
-              ? '1.1.0'
-              : '1.0.0';
+        projectStyleVersions[skill.id] ??
+        (skill.id === 'soft-anime-atmosphere' ||
+        (ids.indexOf(skill.id) < 18 && skill.id !== SKILL_AUTHORING_SKILL_ID)
+          ? '1.1.0'
+          : '1.0.0');
       expect(skill.version, skill.id).toBe(expectedVersion);
     }
     expect(getPromptSkill(SKILL_AUTHORING_SKILL_ID)).toMatchObject({

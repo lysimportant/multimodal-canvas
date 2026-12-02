@@ -66,6 +66,7 @@ export interface ProjectStore {
     document: CanvasDocument,
     scope?: ProjectScope,
     modelDefaults?: UpdateProjectModelDefaultsInput,
+    options?: { assetValidation: 'changed' },
   ): Promise<CanvasDocument>;
   getModelDefaults(id: string, scope?: ProjectScope): Promise<ProjectModelDefaults | undefined>;
   updateModelDefaults(
@@ -85,6 +86,20 @@ export class ProjectStoreError extends Error {
   ) {
     super(message);
   }
+}
+
+/** 标签和位置不改变素材绑定；同一 ID 换固定版本、类型或模式则是新绑定。 */
+export function isSameCanvasAssetBinding(
+  previous: CanvasNode['data'] | undefined,
+  next: CanvasNode['data'],
+): boolean {
+  return (
+    previous !== undefined &&
+    previous.assetId === next.assetId &&
+    previous.contentUrl === next.contentUrl &&
+    previous.mediaType === next.mediaType &&
+    previous.mode === next.mode
+  );
 }
 
 export class MemoryProjectStore implements ProjectStore {
@@ -709,6 +724,7 @@ export class PrismaProjectStore implements ProjectStore {
     document: CanvasDocument,
     scope: ProjectScope = {},
     modelDefaults?: UpdateProjectModelDefaultsInput,
+    options?: { assetValidation: 'changed' },
   ): Promise<CanvasDocument> {
     const nextRevision = document.revision + 1;
     const nextDocument: CanvasDocument = { ...document, revision: nextRevision };
@@ -735,9 +751,42 @@ export class PrismaProjectStore implements ProjectStore {
       }
       assertCanvasGroupsPreserved(readStoredGroups(canvas.groups)?.groups, document);
 
+      const boundNodes = document.nodes.filter((node) => node.data.assetId !== undefined);
+      const previousBindings = new Map<
+        string,
+        { assetId: string | null; data: CanvasNode['data'] }
+      >();
+      if (options?.assetValidation === 'changed' && boundNodes.length > 0) {
+        const rows = await transaction.canvasNode.findMany({
+          where: { canvasId: canvas.id, id: { in: boundNodes.map((node) => node.id) } },
+          select: {
+            id: true,
+            type: true,
+            mode: true,
+            label: true,
+            assetId: true,
+            contentUrl: true,
+            data: true,
+          },
+        });
+        for (const row of rows) {
+          previousBindings.set(row.id, { assetId: row.assetId, data: mapNodeData(row) });
+        }
+      }
+      const unchangedNodeIds = new Set(
+        boundNodes
+          .filter((node) =>
+            isSameCanvasAssetBinding(previousBindings.get(node.id)?.data, node.data),
+          )
+          .map((node) => node.id),
+      );
       const assetIds = [
-        ...new Set(document.nodes.map((node) => node.data.assetId).filter(Boolean)),
-      ] as string[];
+        ...new Set(
+          boundNodes
+            .filter((node) => !unchangedNodeIds.has(node.id))
+            .map((node) => node.data.assetId!),
+        ),
+      ];
       if (assetIds.some((assetId) => !isUuid(assetId))) {
         throw new ProjectStoreError('invalid_asset', 'canvas references an invalid asset id');
       }
@@ -803,7 +852,10 @@ export class PrismaProjectStore implements ProjectStore {
             label: node.data.label,
             positionX: node.position.x,
             positionY: node.position.y,
-            assetId: node.data.assetId ?? null,
+            // 保留数据库已置空的外键及 JSON 中的历史引用。
+            assetId: unchangedNodeIds.has(node.id)
+              ? previousBindings.get(node.id)!.assetId
+              : (node.data.assetId ?? null),
             contentUrl: node.data.contentUrl ?? null,
             data: {
               ...node.data,

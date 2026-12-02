@@ -39,6 +39,8 @@ export type ImagePreviewStageProps = {
   onNaturalSize?: (width: number, height: number) => void;
   /** 是否由父对话框铺满当前窗口，不修改浏览器或系统设置。 */
   expanded: boolean;
+  /** 双图对比由外层统一控制窗口尺寸，隐藏单图铺满按钮与快捷键。 */
+  showExpandControl?: boolean;
   /** 请求切换查看区域；不得写回资源或节点的外框尺寸。 */
   onExpandedChange: (expanded: boolean) => void;
 };
@@ -121,6 +123,7 @@ export function ImagePreviewStage({
   onNaturalSize,
   expanded,
   onExpandedChange,
+  showExpandControl = true,
 }: ImagePreviewStageProps) {
   const stageRef = useRef<HTMLDivElement>(null);
   const hintId = useId();
@@ -361,18 +364,20 @@ export function ImagePreviewStage({
         >
           <RotateCcw size={16} aria-hidden="true" />
         </Button>
-        <Button
-          type="button"
-          aria-label={expanded ? '退出铺满窗口' : '铺满窗口'}
-          title={expanded ? '退出铺满窗口（F / Esc）' : '铺满当前窗口（F）'}
-          onClick={() => onExpandedChange(!expanded)}
-        >
-          {expanded ? (
-            <Minimize2 size={16} aria-hidden="true" />
-          ) : (
-            <Maximize2 size={16} aria-hidden="true" />
-          )}
-        </Button>
+        {showExpandControl && (
+          <Button
+            type="button"
+            aria-label={expanded ? '退出铺满窗口' : '铺满窗口'}
+            title={expanded ? '退出铺满窗口（F / Esc）' : '铺满当前窗口（F）'}
+            onClick={() => onExpandedChange(!expanded)}
+          >
+            {expanded ? (
+              <Minimize2 size={16} aria-hidden="true" />
+            ) : (
+              <Maximize2 size={16} aria-hidden="true" />
+            )}
+          </Button>
+        )}
       </div>
       <div
         ref={stageRef}
@@ -385,6 +390,7 @@ export function ImagePreviewStage({
         onKeyDown={(event) => {
           if (event.ctrlKey || event.metaKey || event.altKey) return;
           const key = event.key.toLowerCase();
+          if (!showExpandControl && (key === 'f' || key === 'escape')) return;
           if (key === 'escape' && expanded) {
             event.preventDefault();
             event.stopPropagation();

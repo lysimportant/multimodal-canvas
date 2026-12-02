@@ -11,18 +11,42 @@ describe('画布 MCP 工具契约', () => {
     const tools = canvasAgentTools();
     const byName = new Map(tools.map((tool) => [tool.name, tool]));
 
-    expect(byName.get('get_canvas')?.description).toContain('第一步必须调用');
-    expect(byName.get('get_canvas')?.description).toContain('生成新参考图片前');
+    expect(byName.get('get_canvas')?.description).toContain('编辑或运行画布前先调用');
+    expect(byName.get('get_canvas')?.description).toContain('已知固定图片版本可直接 get_image');
     expect(byName.get('get_canvas')?.description).toContain('节点已删除不能说明项目资产不存在');
     const assets = byName.get('list_assets')!.description;
-    expect(assets).toContain('遍历全部分页，直到 hasMore 为 false');
-    expect(assets).toContain('按名称、资产台账身份/变体和用途筛选候选');
-    expect(assets).toContain('不能因画布节点不存在就断定项目素材不存在');
+    expect(assets).toContain('命中并核验可用版本后停止');
+    expect(assets).toContain('文件复用搜索只查当前画布上的节点');
+    expect(assets).toContain('不搜索侧边栏资源库、项目素材库或整个个人资源库');
+    expect(assets).toContain('也不自动回退搜索');
+    expect(assets).toContain('nodes（nodeId、label、version）');
+    expect(assets).toContain('空列表只表示当前画布没有可复用文件');
     expect(assets).toContain('node.data.assetId 填候选素材 ID');
     expect(assets).toContain('create_node 操作顶层 assetVersion 填所选版本');
     expect(assets).toContain('服务端生成对应固定版本 contentUrl');
     const imageReader = byName.get('get_image')!.description;
-    expect(imageReader).toContain('查看指定版本，核对图片用途');
+    expect(imageReader).toContain('variant:original');
+    expect(imageReader).toContain('无需浏览器或桌面控制');
+    const sharing = byName.get('create_asset_share_link')!;
+    expect(sharing.description).toContain('CANVAS_WEB_URL');
+    expect(sharing.description).toContain('不返回图片字节');
+    expect(sharing.description).toContain('有效期7天');
+    expect(sharing.description).toContain('不默认嵌图');
+    expect(sharing.annotations).toMatchObject({
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    });
+    for (const name of ['run_node', 'apply_canvas_operations']) {
+      expect(byName.get(name)?.description).toContain('每条明确生成命令只生成一次');
+      expect(byName.get(name)?.description).toContain('不新建“修正版/重试版”生成节点');
+      expect(byName.get(name)?.description).toContain('成功或失败后停止');
+      expect(byName.get(name)?.description).toContain('不自动重试');
+      expect(byName.get(name)?.description).not.toContain('generation_approval_required');
+      expect(byName.get(name)?.description).not.toContain('首次生成＋最多一次重试');
+    }
+    expect(imageReader).toContain('直接调用 get_image 核对该固定版本的可读性、内容和用途');
     expect(imageReader).toContain('不能自动语义匹配');
     expect(byName.get('apply_canvas_operations')?.description).toContain('"type":"create_node"');
     expect(byName.get('apply_canvas_operations')?.description).toContain(
@@ -31,6 +55,8 @@ describe('画布 MCP 工具契约', () => {
     expect(byName.get('apply_canvas_operations')?.description).toContain(
       '按 data.parameters.aspectRatio 推导长方形卡片',
     );
+    expect(byName.get('apply_canvas_operations')?.description).toContain('position 可以省略');
+    expect(byName.get('apply_canvas_operations')?.description).toContain('卡片之间保持 10px 间距');
     expect(byName.get('apply_canvas_operations')?.description).toContain('素材引用与连线必须双写');
     expect(byName.get('apply_canvas_operations')?.description).toContain(
       '创建或修改图片节点时必须核对节点引用图片',
@@ -41,28 +67,31 @@ describe('画布 MCP 工具契约', () => {
     expect(byName.get('apply_canvas_operations')?.description).toContain(
       '状态/换装变体必须由定稿编辑源派生',
     );
-    expect(byName.get('run_node')?.description).toContain(
-      '状态/换装变体必须由定稿编辑源派生',
-    );
+    expect(byName.get('run_node')?.description).toContain('状态/换装变体必须由定稿编辑源派生');
     expect(byName.get('apply_canvas_operations')?.description).toContain(
       '按 imageEditSource 的固定 assetId@version 把该来源投影成资产源',
     );
-    expect(byName.get('run_node')?.description).toContain(
-      'pin 与来源节点最新成功结果不一致',
-    );
+    expect(byName.get('run_node')?.description).toContain('pin 与来源节点最新成功结果不一致');
     expect(byName.get('run_node')?.description).toContain(
       '创建或修改图片节点时必须核对节点引用图片',
     );
     expect(byName.get('apply_canvas_operations')?.description).toContain(
       '参考图输入边必须接固定资产源节点',
     );
-    expect(byName.get('run_node')?.description).toContain(
-      '参考图输入边必须接固定资产源节点',
-    );
+    expect(byName.get('run_node')?.description).toContain('参考图输入边必须接固定资产源节点');
     expect(byName.get('apply_canvas_operations')?.description).toContain('delete_node');
     expect(byName.get('apply_canvas_operations')?.description).toContain('upsert_group');
     expect(byName.get('apply_canvas_operations')?.description).toContain('同剧人物画风统一');
     expect(byName.get('run_node')?.description).toContain('同剧人物画风统一');
+    for (const name of ['apply_canvas_operations', 'run_node']) {
+      const description = byName.get(name)!.description;
+      expect(description).toContain('本项目已确认女主的固定版本及其可见风格规格');
+      expect(description).toContain('所有角色');
+      expect(description).toContain('不自动绑定为其他角色的身份输入');
+      expect(description).toContain('visualStyleReview.nodes');
+      expect(description).toContain('不会读取图片字节');
+      expect(description).not.toContain('男性默认沿用女主同款画风');
+    }
     expect(byName.get('apply_canvas_operations')?.description).toContain('update_node');
     expect(byName.get('run_node')?.description).toContain('idempotencyKey');
     expect(byName.get('apply_canvas_operations')?.description).toContain('不是验证或测试环境');
@@ -71,38 +100,38 @@ describe('画布 MCP 工具契约', () => {
     expect(byName.get('apply_canvas_operations')?.description).toContain(
       '生成人物定妆图或人物参考图时',
     );
-    expect(byName.get('apply_canvas_operations')?.description).toContain('左侧 40% 放唯一大正脸');
-    expect(byName.get('apply_canvas_operations')?.description).toContain('右侧 60% 全高均分');
-    expect(byName.get('apply_canvas_operations')?.description).toContain(
-      '更换角色或服装时，只替换身份/面部锚点',
-    );
-    expect(byName.get('apply_canvas_operations')?.description).toContain('纵向铺满全高');
-    expect(byName.get('apply_canvas_operations')?.description).toContain(
-      '每栏上边界水平落在肩线/衣料肩线',
-    );
-    expect(byName.get('apply_canvas_operations')?.description).toContain(
-      '头脸、颈部、发际线与发型均位于画框之外',
-    );
-    expect(byName.get('apply_canvas_operations')?.description).toContain(
-      '右侧三栏只展示肩线以下，不得出现头部、脖子、下颌',
-    );
-    expect(byName.get('apply_canvas_operations')?.description).toContain('肩线以上为纯白（2026-11-13 用户明确）');
+    const layout = byName.get('apply_canvas_operations')!.description;
+    expect(layout).toContain('左侧为唯一正面大幅肖像，从头顶至胸口');
+    expect(layout).toContain('按约 40%/30%/30% 起稿');
+    expect(layout).toContain('中间为不带头部的正面穿着栏，正面沿衣料肩线水平裁切');
+    expect(layout).toContain('肩线以上整块为纯白');
+    expect(layout).toContain('最右为带完整头部的正后方穿着栏');
+    expect(layout).toContain('新图不再产出侧面');
+    expect(layout).toContain('正面栏沿肩线裁切后保持同尺度');
+    expect(layout).toContain('鞋底基线对齐');
+    expect(layout).toContain('更换角色或服装时，只替换该角色身份');
+    expect(layout).toContain('纯白纯色背景（#FFFFFF）');
+    expect(layout).not.toContain('右侧 60% 全高均分正面、90°侧面、背面三栏');
     expect(byName.get('apply_canvas_operations')?.description).toContain('双手自然垂放于身侧');
-    expect(byName.get('apply_canvas_operations')?.description).toContain('只改 mention 或只改边都视为未完成');
-    expect(byName.get('run_node')?.description).toContain('只改 mention 或只改边都视为未完成');
-    expect(byName.get('apply_canvas_operations')?.description).toContain('视频参考边的顺序必须与【固定资产】顺序一致');
-    expect(byName.get('apply_canvas_operations')?.description).toContain('不得出现重复 order');
-    expect(byName.get('run_node')?.description).toContain('视频参考边的顺序必须与【固定资产】顺序一致');
-    expect(byName.get('run_node')?.description).toContain(
-      '右侧三栏只展示肩线以下，不得出现头部、脖子、下颌',
+    expect(byName.get('apply_canvas_operations')?.description).toContain(
+      '只改 mention 或只改边都视为未完成',
     );
-    expect(byName.get('apply_canvas_operations')?.description).toContain('人体采用自然成人比例');
+    expect(byName.get('run_node')?.description).toContain('只改 mention 或只改边都视为未完成');
+    expect(byName.get('apply_canvas_operations')?.description).toContain(
+      '视频参考边的顺序必须与【固定资产】顺序一致',
+    );
+    expect(byName.get('apply_canvas_operations')?.description).toContain('不得出现重复 order');
+    expect(byName.get('run_node')?.description).toContain(
+      '视频参考边的顺序必须与【固定资产】顺序一致',
+    );
+    expect(byName.get('run_node')?.description).toContain('新图不再产出侧面');
+    expect(byName.get('apply_canvas_operations')?.description).toContain('人体比例自然协调');
     expect(byName.get('apply_canvas_operations')?.description).toContain(
       '不另设材质球或服饰样本区',
     );
-    expect(byName.get('apply_canvas_operations')?.description).toContain('颜色保持清晰、有层次');
+    expect(byName.get('apply_canvas_operations')?.description).toContain('颜色清晰、有层次');
     expect(byName.get('apply_canvas_operations')?.description).toContain(
-      '背景为纯白纯色（#FFFFFF）',
+      '纯白纯色背景（#FFFFFF）',
     );
     const edit = byName.get('apply_canvas_operations')!.description;
     expect(edit).toContain('图片 mention＋一个空格＋姓名');
@@ -153,11 +182,13 @@ describe('画布 MCP 工具契约', () => {
     expect(edit).toContain('node.data.assetId 填候选素材 ID');
     expect(edit).toContain('create_node 操作顶层 assetVersion 填 get_image 已核实的版本');
     expect(edit).toContain('服务端据此生成固定版本 contentUrl');
-    expect(edit).toContain('只有确认全部项目资产分页中没有适用候选后才生成新参考图片');
+    expect(edit).toContain('素材校验只覆盖本批新增或改绑的引用');
+    expect(edit).toContain('确认没有可用候选或可恢复备份后才补图');
+    expect(edit).toContain('用户明确要求从空白重做时，不把无关素材搜索设为生成门槛');
     expect(edit).toContain('候选身份、用途或版本不明确时暂停并报告');
     expect(edit).toContain('MCP 不执行自动图像语义匹配');
-    expect(byName.get('run_node')?.description).toContain('生成任何新参考图片前');
-    expect(byName.get('run_node')?.description).toContain('直到 hasMore 为 false');
+    expect(byName.get('run_node')?.description).toContain('固定版本优先');
+    expect(byName.get('run_node')?.description).toContain('不调用 list_assets 重查');
     expect(byName.get('run_node')?.description).toContain('复用完全相同的 assetId@assetVersion');
     expect(byName.get('run_node')?.description).toContain('MCP 不执行自动图像语义匹配');
     expect(edit).toContain('没有来源节点时创建 source 节点：node.data.assetId 填候选素材 ID');
@@ -179,8 +210,8 @@ describe('画布 MCP 工具契约', () => {
       expect(description).toContain('只读查询完成前置发现');
       expect(description).toContain('每项素材/固定版本/用途只在【固定资产】绑定一次');
       expect(description).toContain('正文可按需对同一素材插入 inline mention 强调');
-    expect(description).toContain('mention 后必须保留原名');
-    expect(description).toContain('资源与名称共存');
+      expect(description).toContain('mention 后必须保留原名');
+      expect(description).toContain('资源与名称共存');
       expect(description).toContain('按资产去重、不重复发送');
       expect(description).toContain('随后直接写“0–3秒：画面、动作、对白、声音……”');
       expect(description).toContain('不增加【分镜】、【镜头N】、【时间】或【镜头】包装');
@@ -227,6 +258,7 @@ describe('画布 MCP 工具契约', () => {
       'list_assets',
       'list_models',
       'get_image',
+      'create_asset_share_link',
       'apply_canvas_operations',
       'run_node',
       'get_run',
@@ -293,6 +325,9 @@ describe('画布 MCP 工具契约', () => {
       expect(instructions).toContain('【固定资产】→【视频生成风格类型】→连续时间段正文');
       expect(instructions).toContain('随后直接写“0–3秒：画面、动作、对白、声音……”');
       expect(instructions).toContain('实际图片 mention＋一个空格＋人物占位图');
+      expect(instructions).toContain('本项目已确认女主的固定版本及其可见风格规格');
+      expect(instructions).toContain('visualStyleReview.nodes');
+      expect(instructions).toContain('程序不自动识别女主或完成视觉匹配');
       expect(instructions).toContain('姓名是唯一人物映射依据');
       expect(instructions).toContain('中性人形仅表示空间位置');
       expect(instructions).toContain('生成视频不得复现姓名、箭头、轴线或图例');
@@ -371,12 +406,36 @@ describe('画布 MCP 视频参考与人物风格边界', () => {
     edges: CanvasDocument['edges'] = [],
   ): CanvasDocument => ({ revision: 1, nodes, edges });
   const contextFor = (document: CanvasDocument) => {
-    const invoke = vi.fn(async (method: string) =>
+    const invoke = vi.fn(async (method: string, _path: string) =>
       method === 'GET' ? { canvas: document } : { run: { id: 'synthetic-run' } },
     );
-    return { projectId: 'synthetic-project', invoke };
+    const readBaselineVersion = vi.fn(async (assetId: string, version: number) => ({
+      assetId,
+      version,
+      mediaType: 'image',
+      sizeBytes: 100,
+    }));
+    return { projectId: 'synthetic-project', invoke, readBaselineVersion };
   };
   const run = { nodeId: 'video', revision: 1, idempotencyKey: 'synthetic-key' };
+  const reviewFor = (document: CanvasDocument) => ({
+    baseline: { assetId: 'synthetic-image', version: 1 },
+    style: {
+      rendering: '国漫审美的写实向 3D CG',
+      facialStylization: '柔和转折的半写实五官',
+      skinAndMakeup: '通透柔润的皮肤与轻妆',
+      hairAndFabric: '细密发丝与清楚织物纹理',
+      materialAndLighting: '柔顺明暗过渡与细腻材质层次',
+    },
+    nodes: document.nodes
+      .filter((node) => node.data.mode === 'generate')
+      .map((node) => ({
+        nodeId: node.id,
+        scope: 'characters',
+        matchesBaseline: true,
+        preservesIdentity: true,
+      })),
+  });
 
   it.each(['真实人体比例', '非真人实拍', 'photoreal human skin', 'not live-action realism'])(
     '图片和视频提示词写入拒绝受限人物表述：%s',
@@ -566,7 +625,11 @@ describe('画布 MCP 视频参考与人物风格边界', () => {
       canvas([fixedSource, video], [edge]),
     ]) {
       const context = contextFor(document);
-      await executeCanvasTool('run_node', run, context);
+      await executeCanvasTool(
+        'run_node',
+        { ...run, visualStyleReview: reviewFor(document) },
+        context,
+      );
       expect(context.invoke).toHaveBeenLastCalledWith(
         'POST',
         '/v1/nodes/video/runs',
@@ -583,7 +646,11 @@ describe('画布 MCP 视频参考与人物风格边界', () => {
 
   it('生成图片参考本身可以运行，受限旧提示词则在运行时拦截', async () => {
     const context = contextFor(canvas([image]));
-    await executeCanvasTool('run_node', { ...run, nodeId: 'image' }, context);
+    await executeCanvasTool(
+      'run_node',
+      { ...run, nodeId: 'image', visualStyleReview: reviewFor(canvas([image])) },
+      context,
+    );
     expect(context.invoke).toHaveBeenLastCalledWith(
       'POST',
       '/v1/nodes/image/runs',

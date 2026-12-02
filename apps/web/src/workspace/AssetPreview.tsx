@@ -5,6 +5,7 @@ import {
   Download,
   Expand,
   FileText,
+  GalleryHorizontalEnd,
   LoaderCircle,
   Minus,
   Plus,
@@ -15,12 +16,14 @@ import {
 } from 'lucide-react';
 import {
   useCallback,
+  useContext,
   useEffect,
   useId,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
+  type ComponentProps,
   type ReactNode,
 } from 'react';
 
@@ -47,6 +50,8 @@ import { AssetShareButton } from './AssetShareButton';
 import { AssetCompression } from './AssetCompression';
 import { formatAssetFileSize } from './asset-file-size';
 import { ImagePreviewStage } from './ImagePreviewStage';
+import { ImageComparisonCatalogContext } from './image-comparison-context';
+import { ImageComparisonPicker } from './ImageComparisonPicker';
 import { MediaPreviewPlayer } from './MediaPreviewPlayer';
 import {
   loadCachedFrozenVideo,
@@ -867,6 +872,64 @@ export type AssetViewerDialogProps = {
   src?: string;
 };
 
+/** 单图和对比图共用读取状态；失败仅重新加载预览。 */
+function ViewerImageContent({
+  src,
+  name,
+  loading,
+  error,
+  ...stageProps
+}: ComponentProps<typeof ImagePreviewStage> & { loading: boolean; error?: string }) {
+  if (loading)
+    return (
+      <ArtifactState
+        className="artifact-preview-viewer-state"
+        state="loading"
+        message="正在读取产物…"
+      />
+    );
+  if (error)
+    return (
+      <ArtifactState
+        className="artifact-preview-viewer-state"
+        state="error"
+        message={error}
+        actionLabel="重新加载预览"
+        onAction={stageProps.onRetry}
+      />
+    );
+  if (!src)
+    return (
+      <ArtifactState
+        className="artifact-preview-viewer-state"
+        state="missing"
+        message="产物不存在或已失效"
+      />
+    );
+  return <ImagePreviewStage src={src} name={name} {...stageProps} />;
+}
+
+/** 对比图单独申请当前会话授权，不影响左图的加载和视图状态。 */
+function ComparisonImageContent({ asset: inputAsset }: { asset: Asset }) {
+  const asset = resolveOriginalImageAsset(inputAsset);
+  const [reloadKey, setReloadKey] = useState(0);
+  const access = useAuthenticatedAssetUrl(asset, reloadKey);
+  return (
+    <ViewerImageContent
+      key={`${asset.id}:${access.url}:${reloadKey}`}
+      src={access.url}
+      name={asset.name}
+      loading={access.loading}
+      error={access.error}
+      expanded
+      showExpandControl={false}
+      onExpandedChange={() => {}}
+      onError={access.recover}
+      onRetry={() => setReloadKey((value) => value + 1)}
+    />
+  );
+}
+
 /** 首次直接流式预览；本地缓存命中时在权限校验后复用原文件。 */
 function useCachedVideoPreview(asset: Asset, open: boolean, reloadKey: number) {
   const generation = useSyncExternalStore(
@@ -958,6 +1021,26 @@ export function AssetViewerDialog({
   const [downloadError, setDownloadError] = useState<string | null>(null);
   /** 图片铺满仅改变对话框，不触发节点尺寸或资源数据更新。 */
   const [imageExpanded, setImageExpanded] = useState(false);
+  const comparisonCatalog = useContext(ImageComparisonCatalogContext);
+  const authGeneration = useSyncExternalStore(
+    subscribeAuthSession,
+    getAuthSessionGeneration,
+    getAuthSessionGeneration,
+  );
+  const comparisonIdentity = `${authGeneration}:${comparisonCatalog?.scopeKey ?? ''}:${downloadIdentity}:${open}`;
+  const [comparison, setComparison] = useState<{ identity: string; asset: Asset }>();
+  const [pickerIdentity, setPickerIdentity] = useState<string>();
+  const comparisonAsset =
+    open && kind === 'image' && comparisonCatalog && comparison?.identity === comparisonIdentity
+      ? comparison.asset
+      : undefined;
+  const pickerOpen =
+    open && kind === 'image' && Boolean(comparisonCatalog) && pickerIdentity === comparisonIdentity;
+
+  useEffect(() => {
+    setComparison(undefined);
+    setPickerIdentity(undefined);
+  }, [comparisonIdentity]);
 
   useEffect(() => {
     setIsDownloading(false);
@@ -979,7 +1062,11 @@ export function AssetViewerDialog({
 
   /** 关闭时立即取消下载，不等待父组件更新打开状态。 */
   const handleOpenChange = (nextOpen: boolean) => {
-    if (!nextOpen) cancelDownload();
+    if (!nextOpen) {
+      cancelDownload();
+      setComparison(undefined);
+      setPickerIdentity(undefined);
+    }
     onOpenChange(nextOpen);
   };
 
@@ -1005,13 +1092,29 @@ export function AssetViewerDialog({
     }
   };
 
+  const imagePreview = kind === 'image' && (
+    <ViewerImageContent
+      key={resetKey}
+      src={resolvedSrc}
+      name={asset.name}
+      loading={access.loading}
+      error={access.error}
+      onNaturalSize={onNaturalSize}
+      expanded={imageExpanded}
+      showExpandControl={!comparisonAsset}
+      onExpandedChange={setImageExpanded}
+      onError={access.recover}
+      onRetry={retry}
+    />
+  );
+
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       {open && (
         <DialogContent
           className={`artifact-preview-viewer${
             kind === 'image' || kind === 'video' ? ' is-zoomable' : ''
-          }${kind === 'image' ? ` is-image-viewer${imageExpanded ? ' is-expanded' : ''}` : ''}`}
+          }${kind === 'image' ? ` is-image-viewer${imageExpanded || comparisonAsset ? ' is-expanded' : ''}${comparisonAsset ? ' is-comparing' : ''}` : ''}`}
           overlayClassName="artifact-preview-viewer-backdrop"
           // 居中 Modal 默认 inline-block，显式保留预览网格与尺寸计算依赖的内边距。
           style={{
@@ -1020,7 +1123,13 @@ export function AssetViewerDialog({
           }}
           aria-labelledby={viewerTitleId}
           onEscapeKeyDown={(event) => {
-            if (kind === 'image' && imageExpanded) {
+            if (pickerOpen) {
+              event.preventDefault();
+              setPickerIdentity(undefined);
+            } else if (comparisonAsset) {
+              event.preventDefault();
+              setComparison(undefined);
+            } else if (kind === 'image' && imageExpanded) {
               event.preventDefault();
               setImageExpanded(false);
             }
@@ -1031,6 +1140,25 @@ export function AssetViewerDialog({
           <div className="artifact-preview-viewer-header">
             <DialogTitle id={viewerTitleId}>{asset.name}</DialogTitle>
             <div className="artifact-preview-viewer-actions">
+              {kind === 'image' && comparisonCatalog && (
+                <Button
+                  type="button"
+                  className="artifact-preview-viewer-download"
+                  onClick={() => setPickerIdentity(comparisonIdentity)}
+                >
+                  <GalleryHorizontalEnd size={16} aria-hidden="true" />
+                  {comparisonAsset ? '更换对比图片' : '对比'}
+                </Button>
+              )}
+              {comparisonAsset && (
+                <Button
+                  type="button"
+                  className="artifact-preview-viewer-download"
+                  onClick={() => setComparison(undefined)}
+                >
+                  退出对比
+                </Button>
+              )}
               {canDownload && (
                 <Button
                   type="button"
@@ -1081,7 +1209,44 @@ export function AssetViewerDialog({
               title={downloadError}
             />
           )}
-          {cachedVideo.loading || (!cachedVideo.url && access.loading) ? (
+          {kind === 'image' ? (
+            comparisonAsset ? (
+              <div
+                className="artifact-preview-comparison"
+                aria-label="图片对比"
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setComparison(undefined);
+                  }
+                }}
+              >
+                <section
+                  className="artifact-preview-comparison-pane"
+                  aria-label={`当前图片：${asset.name}`}
+                >
+                  <h3 className="artifact-preview-comparison-title">当前图片 · {asset.name}</h3>
+                  {imagePreview}
+                </section>
+                <section
+                  className="artifact-preview-comparison-pane"
+                  aria-label={`对比图片：${comparisonAsset.name}`}
+                >
+                  <h3 className="artifact-preview-comparison-title">
+                    对比图片 · {comparisonAsset.name}
+                    <span>文件大小：{formatAssetFileSize(comparisonAsset.sizeBytes)}</span>
+                  </h3>
+                  <ComparisonImageContent
+                    key={`${comparisonAsset.id}:${comparisonAsset.contentUrl}`}
+                    asset={comparisonAsset}
+                  />
+                </section>
+              </div>
+            ) : (
+              imagePreview
+            )
+          ) : cachedVideo.loading || (!cachedVideo.url && access.loading) ? (
             <ArtifactState
               className="artifact-preview-viewer-state"
               state="loading"
@@ -1100,17 +1265,6 @@ export function AssetViewerDialog({
               className="artifact-preview-viewer-state"
               state="missing"
               message="产物不存在或已失效"
-            />
-          ) : kind === 'image' ? (
-            <ImagePreviewStage
-              key={resetKey}
-              src={resolvedSrc}
-              name={asset.name}
-              onNaturalSize={onNaturalSize}
-              expanded={imageExpanded}
-              onExpandedChange={setImageExpanded}
-              onError={access.recover}
-              onRetry={retry}
             />
           ) : kind === 'video' ? (
             <NaturalMediaViewer
@@ -1136,7 +1290,11 @@ export function AssetViewerDialog({
               />
             </div>
           ) : kind === 'text' ? (
-            <TextResultContent url={resolvedSrc} className="artifact-preview-viewer-text" />
+            <TextResultContent
+              url={resolvedSrc}
+              className="artifact-preview-viewer-text"
+              expandable={false}
+            />
           ) : (
             <FileArtifactPreview
               asset={asset}
@@ -1152,6 +1310,17 @@ export function AssetViewerDialog({
             <AssetCompression key={downloadIdentity} asset={asset} />
           </div>
         </DialogContent>
+      )}
+      {pickerOpen && (
+        <ImageComparisonPicker
+          key={comparisonIdentity}
+          currentAsset={asset}
+          onSelect={(selected) => {
+            if (authGeneration === getAuthSessionGeneration())
+              setComparison({ identity: comparisonIdentity, asset: selected });
+          }}
+          onClose={() => setPickerIdentity(undefined)}
+        />
       )}
     </Dialog>
   );
@@ -1523,6 +1692,7 @@ export function TextResultContent({
   url,
   className = '',
   copyable = true,
+  expandable = true,
   editable = false,
   onChange,
   onSave,
@@ -1533,6 +1703,8 @@ export function TextResultContent({
   url: string;
   className?: string;
   copyable?: boolean;
+  /** 使用已加载的完整正文放大查看；已有资源弹窗关闭此入口，避免嵌套。 */
+  expandable?: boolean;
   /** 是否将文字结果渲染为可直接编辑的文本框。 */
   editable?: boolean;
   /** 编辑结果时回传最新文本。 */
@@ -1548,14 +1720,17 @@ export function TextResultContent({
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const [expanded, setExpanded] = useState(false);
+  const expandTriggerRef = useRef<HTMLButtonElement>(null);
+  const viewerTitleId = useId();
   /** 草稿与远端正文分离，Esc 取消不会改写资产。 */
   const [draft, setDraft] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   useEffect(() => {
-    onInteractionChange?.(draft !== null || saving);
+    onInteractionChange?.(expanded || draft !== null || saving);
     return () => onInteractionChange?.(false);
-  }, [onInteractionChange, draft, saving]);
+  }, [onInteractionChange, expanded, draft, saving]);
   const savingRef = useRef(false);
   const composingRef = useRef(false);
   const cancelRef = useRef(false);
@@ -1567,6 +1742,7 @@ export function TextResultContent({
     setContent(null);
     setError(null);
     setCopyState('idle');
+    setExpanded(false);
     if (!url) {
       callbackRef.current?.('missing');
       return () => {
@@ -1663,17 +1839,35 @@ export function TextResultContent({
     <div
       className={`artifact-preview-text-content ${className}${draft !== null ? ' nodrag nopan nowheel' : ''}`}
     >
-      {copyable ? (
+      {copyable || expandable ? (
         <div className="artifact-preview-text-toolbar">
-          <Button
-            type="button"
-            className="artifact-preview-action nodrag nopan"
-            onClick={() => void copyContent()}
-            aria-label="复制文字结果"
-            title="复制文字结果"
-          >
-            <Copy size={14} aria-hidden="true" />
-          </Button>
+          {expandable && (
+            <Button
+              ref={expandTriggerRef}
+              type="button"
+              className="artifact-preview-action nodrag nopan"
+              aria-label="放大查看文字结果"
+              title="放大查看文字结果"
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.stopPropagation();
+                setExpanded(true);
+              }}
+            >
+              <Expand size={14} aria-hidden="true" />
+            </Button>
+          )}
+          {copyable && (
+            <Button
+              type="button"
+              className="artifact-preview-action nodrag nopan"
+              onClick={() => void copyContent()}
+              aria-label="复制文字结果"
+              title="复制文字结果"
+            >
+              <Copy size={14} aria-hidden="true" />
+            </Button>
+          )}
           <span aria-live="polite">
             {copyState === 'copied' ? '已复制' : copyState === 'failed' ? '复制失败' : ''}
           </span>
@@ -1770,6 +1964,64 @@ export function TextResultContent({
           {content}
         </pre>
       )}
+      <Dialog open={expandable && expanded} onOpenChange={setExpanded}>
+        {expandable && expanded && (
+          <DialogContent
+            className="artifact-preview-viewer artifact-preview-text-viewer nodrag nopan nowheel"
+            overlayClassName="artifact-preview-viewer-backdrop"
+            style={{ display: 'inline-flex', padding: '12px 12px 16px' }}
+            aria-labelledby={viewerTitleId}
+            onPointerDown={(event) => event.stopPropagation()}
+            onWheel={(event) => event.stopPropagation()}
+            onKeyDown={(event) => {
+              if (event.key !== 'Escape') event.stopPropagation();
+            }}
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              expandTriggerRef.current?.focus({ preventScroll: true });
+            }}
+          >
+            <div className="artifact-preview-viewer-header">
+              <DialogTitle id={viewerTitleId}>文字结果</DialogTitle>
+              <div className="artifact-preview-viewer-actions">
+                {copyable && (
+                  <>
+                    <span className="artifact-preview-text-copy-status" aria-live="polite">
+                      {copyState === 'copied' ? '已复制' : copyState === 'failed' ? '复制失败' : ''}
+                    </span>
+                    <Button
+                      type="button"
+                      className="artifact-preview-viewer-download"
+                      aria-label="复制文字结果"
+                      onClick={() => void copyContent()}
+                    >
+                      <Copy size={14} aria-hidden="true" />
+                      复制
+                    </Button>
+                  </>
+                )}
+                <DialogClose asChild>
+                  <Button
+                    type="button"
+                    className="artifact-preview-viewer-close"
+                    aria-label="关闭文字结果"
+                    title="关闭"
+                  >
+                    <X size={17} aria-hidden="true" />
+                  </Button>
+                </DialogClose>
+              </div>
+            </div>
+            <pre
+              className="inspector-result-text artifact-preview-text-body"
+              aria-label="完整文字结果"
+              tabIndex={0}
+            >
+              {draft ?? content}
+            </pre>
+          </DialogContent>
+        )}
+      </Dialog>
     </div>
   );
 }

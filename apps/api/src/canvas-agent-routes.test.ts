@@ -13,6 +13,7 @@ import { buildApp, type BuildAppOptions } from './fixtures/test-app';
 import type { MediaDerivative, MediaDerivativeGenerator } from './media';
 import { MemoryProjectStore } from './projects';
 import { MemoryRunService } from './runs';
+import { createHash, randomUUID } from 'node:crypto';
 
 const apps: FastifyInstance[] = [];
 const clients: Client[] = [];
@@ -45,12 +46,16 @@ function generatedNode(id = 'target'): CanvasOperations['operations'][number] {
   };
 }
 
-function sourceNode(assetId: string, assetVersion = 1): CanvasOperations['operations'][number] {
+function sourceNode(
+  assetId: string,
+  assetVersion = 1,
+  nodeId = 'source',
+): CanvasOperations['operations'][number] {
   return {
     type: 'create_node',
     assetVersion,
     node: {
-      id: 'source',
+      id: nodeId,
       type: 'text',
       position: { x: 0, y: 0 },
       data: { label: '合成输入', mediaType: 'text', mode: 'source', assetId },
@@ -223,6 +228,92 @@ afterEach(async () => {
 });
 
 describe('项目 Agent 路由与官方 MCP Client 集成', () => {
+  it('官方 SDK 在媒体提交前要求女主风格记录，跨项目和不存在版本均拒绝且不消耗生成', async () => {
+    const f = await fixture();
+    const foreignProject = await f.createProject('合成风格隔离项目');
+    const makeImage = (projectId: string) =>
+      f.assetStore.create({
+        name: 'synthetic-style.png',
+        mediaType: 'image',
+        mimeType: 'image/png',
+        content: Buffer.from('synthetic image fixture'),
+        projectId,
+        ownerId: f.session.user.id,
+      });
+    const current = await makeImage(f.projectId);
+    const foreign = await makeImage(foreignProject);
+    await call(f.client, 'apply_canvas_operations', {
+      revision: 0,
+      operations: [
+        {
+          type: 'create_node',
+          node: {
+            id: 'character',
+            type: 'image',
+            position: { x: 0, y: 0 },
+            data: {
+              label: '合成人物',
+              mediaType: 'image',
+              mode: 'generate',
+              prompt: '国漫写实向 3D CG',
+            },
+          },
+        },
+      ],
+    });
+    const beforeApprovals = await f.app.inject({
+      method: 'GET',
+      url: `${f.projectPath}/agent-generation-approvals`,
+      headers: f.headers,
+    });
+    const readImageBytes = vi.spyOn(f.assetStore, 'getVersionContent');
+    const listAssets = vi.spyOn(f.assetStore, 'list');
+    const args = { nodeId: 'character', revision: 1, idempotencyKey: 'style-must-not-generate' };
+    await expectToolError(f.client, 'run_node', args, 400, 'character_style_review_required');
+    for (const baseline of [
+      { assetId: foreign.id, version: 1 },
+      { assetId: current.id, version: 2 },
+    ]) {
+      await expectToolError(
+        f.client,
+        'run_node',
+        {
+          ...args,
+          visualStyleReview: {
+            baseline,
+            style: {
+              rendering: '国漫写实向 3D CG',
+              facialStylization: '柔和骨相与清透眼神',
+              skinAndMakeup: '柔润皮肤与轻妆',
+              hairAndFabric: '细密发丝织物',
+              materialAndLighting: '细腻材质与柔顺光影',
+            },
+            nodes: [
+              {
+                nodeId: 'character',
+                scope: 'characters',
+                matchesBaseline: true,
+                preservesIdentity: true,
+              },
+            ],
+          },
+        },
+        400,
+        'character_style_baseline_unavailable',
+      );
+    }
+    const afterApprovals = await f.app.inject({
+      method: 'GET',
+      url: `${f.projectPath}/agent-generation-approvals`,
+      headers: f.headers,
+    });
+    expect(afterApprovals.json()).toEqual(beforeApprovals.json());
+    expect(await f.runService.listByProject(f.projectId)).toEqual([]);
+    expect((await f.projectStore.getCanvas(f.projectId))?.revision).toBe(1);
+    expect(readImageBytes).not.toHaveBeenCalled();
+    expect(listAssets).not.toHaveBeenCalled();
+  });
+
   it('读取目录、原子建图、冻结素材版本、mock 生成及查询，重试幂等键只保留一次运行', async () => {
     const f = await fixture();
     expect(f.transport.sessionId).toBeUndefined();
@@ -249,17 +340,7 @@ describe('项目 Agent 路由与官方 MCP Client 集成', () => {
     const assets = await call<{
       assets: Array<{ id: string; versions: Array<{ version: number; contentUrl: string }> }>;
     }>(f.client, 'list_assets');
-    expect(assets.assets).toEqual([
-      expect.objectContaining({
-        id: asset.id,
-        versions: [
-          expect.objectContaining({
-            version: 1,
-            contentUrl: `/v1/assets/${asset.id}/versions/1/content`,
-          }),
-        ],
-      }),
-    ]);
+    expect(assets.assets).toEqual([]);
     const models = await call<{ models: Array<{ id: string }> }>(f.client, 'list_models', {
       mediaType: 'text',
     });
@@ -278,6 +359,19 @@ describe('项目 Agent 路由与官方 MCP Client 集成', () => {
         { type: 'move_node', nodeId: 'target', position: { x: 420, y: 80 } },
       ],
     });
+    const bound = await call<{ assets: typeof assets.assets }>(f.client, 'list_assets');
+    expect(bound.assets).toEqual([
+      expect.objectContaining({
+        id: asset.id,
+        nodes: [{ nodeId: 'source', label: '合成输入', version: 1 }],
+        versions: [
+          expect.objectContaining({
+            version: 1,
+            contentUrl: `/v1/assets/${asset.id}/versions/1/content`,
+          }),
+        ],
+      }),
+    ]);
     expect(changed.canvas).toMatchObject({ revision: 1, edges: [edge] });
     expect(changed.canvas.nodes.find((node) => node.id === 'source')?.data.mimeType).toBe(
       'text/plain',
@@ -341,6 +435,203 @@ describe('项目 Agent 路由与官方 MCP Client 集成', () => {
     expect(
       await f.assetStore.get(queried.run.result!.asset!.assetId, { projectId: f.projectId }),
     ).toBeDefined();
+    const generatedAssetId = queried.run.result!.asset!.assetId;
+    const outputs = await call<{ assets: Array<{ id: string; nodes: unknown[] }> }>(
+      f.client,
+      'list_assets',
+    );
+    expect(outputs.assets).toContainEqual(
+      expect.objectContaining({
+        id: generatedAssetId,
+        nodes: [{ nodeId: 'target', label: '合成生成节点', version: 1 }],
+      }),
+    );
+    const runs = vi.spyOn(f.runService, 'listByProject');
+    for (const status of ['failed', 'running', 'cancelled'] as const) {
+      runs.mockResolvedValue([
+        { ...queried.run, id: 'newer-run', createdAt: '2099-01-01T00:00:00.000Z', status },
+        queried.run,
+      ]);
+      expect(
+        (await call<typeof outputs>(f.client, 'list_assets')).assets.map((entry) => entry.id),
+      ).not.toContain(generatedAssetId);
+    }
+    runs.mockRestore();
+    await call(f.client, 'apply_canvas_operations', {
+      revision: 1,
+      operations: [{ type: 'delete_node', nodeId: 'target' }],
+    });
+    expect(
+      (await call<typeof outputs>(f.client, 'list_assets')).assets.map((entry) => entry.id),
+    ).not.toContain(generatedAssetId);
+  });
+
+  it('create_node 省略坐标时自动排开卡片，不再堆在同一位置', async () => {
+    const f = await fixture();
+    const { canvas } = await call<{ canvas: CanvasDocument }>(f.client, 'apply_canvas_operations', {
+      revision: 0,
+      operations: [
+        {
+          type: 'create_node',
+          node: {
+            id: 'first',
+            type: 'text',
+            data: { label: '第一张', mediaType: 'text', mode: 'generate', prompt: '第一段' },
+          },
+        },
+        {
+          type: 'create_node',
+          node: {
+            id: 'second',
+            type: 'text',
+            data: { label: '第二张', mediaType: 'text', mode: 'generate', prompt: '第二段' },
+          },
+        },
+      ],
+    });
+    const [first, second] = canvas.nodes;
+    // 文字卡片默认 320×200：第二张排在第一张右侧，间距正好 10px。
+    expect(first).toMatchObject({ position: { x: 0, y: 0 }, width: 320, height: 200 });
+    expect(second).toMatchObject({ position: { x: 330, y: 0 }, width: 320, height: 200 });
+    expect(second!.position.x - (first!.position.x + first!.width!)).toBe(10);
+  });
+
+  it('MCP 文件复用只分页列出画布绑定，去重文件并保留各节点固定版本，不查侧栏', async () => {
+    const f = await fixture();
+    const first = await f.asset();
+    const second = await f.asset();
+    const third = await f.asset();
+    const sidebarOnly = await f.asset();
+    await f.assetStore.createVersion(first.id, { content: Buffer.from('version two') });
+    await f.assetStore.createVersion(first.id, { content: Buffer.from('not on canvas') });
+    await call(f.client, 'apply_canvas_operations', {
+      revision: 0,
+      operations: [
+        sourceNode(first.id),
+        sourceNode(second.id, 1, 'second'),
+        sourceNode(first.id, 2, 'same-file-second-version'),
+        sourceNode(third.id, 1, 'third'),
+      ],
+    });
+    const listLibrary = vi.spyOn(f.assetStore, 'list');
+    const readContent = vi.spyOn(f.assetStore, 'getVersionContent');
+    type Page = {
+      assets: Array<{ id: string; nodes: unknown[]; versions: Array<{ version: number }> }>;
+      hasMore: boolean;
+    };
+    const firstPage = await call<Page>(f.client, 'list_assets', { pageSize: 2 });
+    expect(firstPage.assets.map((entry) => entry.id)).toEqual([first.id, second.id]);
+    expect(firstPage.hasMore).toBe(true);
+    expect(firstPage.assets[0]!.nodes).toEqual([
+      { nodeId: 'source', label: '合成输入', version: 1 },
+      { nodeId: 'same-file-second-version', label: '合成输入', version: 2 },
+    ]);
+    expect(firstPage.assets[0]!.versions.map((entry) => entry.version).sort()).toEqual([1, 2]);
+    const secondPage = await call<Page>(f.client, 'list_assets', { page: 2, pageSize: 2 });
+    expect(secondPage.assets.map((entry) => entry.id)).toEqual([third.id]);
+    expect(secondPage.hasMore).toBe(false);
+    expect(await call<Page>(f.client, 'list_assets', { page: 3, pageSize: 2 })).toMatchObject({
+      assets: [],
+      hasMore: false,
+    });
+    expect(await call<Page>(f.client, 'list_assets', { pageSize: 3 })).toMatchObject({
+      hasMore: false,
+    });
+    expect(firstPage.assets.map((entry) => entry.id)).not.toContain(sidebarOnly.id);
+    expect(listLibrary).not.toHaveBeenCalled();
+    expect(readContent).not.toHaveBeenCalled();
+  });
+
+  it('空画布不回退查询资源库，删除来源节点后即不再作为搜索候选', async () => {
+    const f = await fixture();
+    const asset = await f.asset();
+    const listLibrary = vi.spyOn(f.assetStore, 'list');
+    const readMetadata = vi.spyOn(f.assetStore, 'getMetadata');
+    expect(await call(f.client, 'list_assets')).toMatchObject({ assets: [], hasMore: false });
+    expect(readMetadata).not.toHaveBeenCalled();
+    await call(f.client, 'apply_canvas_operations', {
+      revision: 0,
+      operations: [sourceNode(asset.id)],
+    });
+    await call(f.client, 'apply_canvas_operations', {
+      revision: 1,
+      operations: [{ type: 'delete_node', nodeId: 'source' }],
+    });
+    readMetadata.mockClear();
+    expect(await call(f.client, 'list_assets')).toMatchObject({ assets: [], hasMore: false });
+    expect(readMetadata).not.toHaveBeenCalled();
+    expect(listLibrary).not.toHaveBeenCalled();
+    expect(await f.runService.listByProject(f.projectId)).toEqual([]);
+  });
+
+  it('画布已绑定的本人私人文件可定点复用，仅在提示词提及或无权读取的文件不入候选', async () => {
+    const f = await fixture();
+    const personal = await f.assetStore.create({
+      name: 'bound-private.txt',
+      mediaType: 'text',
+      mimeType: 'text/plain',
+      content: Buffer.from('synthetic private file'),
+      ownerId: f.session.user.id,
+    });
+    const mentionedOnly = await f.asset();
+    const foreign = await f.asset(await f.createProject('其他合成项目'));
+    const privateOther = await f.assetStore.create({
+      name: 'foreign-private.txt',
+      mediaType: 'text',
+      mimeType: 'text/plain',
+      content: Buffer.from('synthetic other owner'),
+      ownerId: randomUUID(),
+    });
+    const node = (assetId: string): CanvasDocument['nodes'][number] => ({
+      id: assetId,
+      type: 'text',
+      position: { x: 0, y: 0 },
+      data: {
+        label: '合成来源',
+        mode: 'source',
+        mediaType: 'text',
+        assetId,
+        contentUrl: `/v1/assets/${assetId}/versions/1/content`,
+      },
+    });
+    const promptOnly: CanvasDocument['nodes'][number] = {
+      id: 'prompt-only',
+      type: 'text',
+      position: { x: 300, y: 0 },
+      data: {
+        label: '只提及资源',
+        mode: 'generate',
+        mediaType: 'text',
+        promptDocument: {
+          version: 1,
+          blocks: [
+            {
+              type: 'mention',
+              mentionId: 'reference',
+              assetId: mentionedOnly.id,
+              assetVersion: 1,
+              label: '侧栏文件',
+              mediaType: 'text',
+            },
+          ],
+        },
+      },
+    };
+    await f.projectStore.updateCanvas(f.projectId, {
+      revision: 0,
+      nodes: [
+        node(personal.id),
+        promptOnly,
+        node(foreign.id),
+        node(privateOther.id),
+        node(randomUUID()),
+      ],
+      edges: [],
+    });
+    const listLibrary = vi.spyOn(f.assetStore, 'list');
+    const results = await call<{ assets: Array<{ id: string }> }>(f.client, 'list_assets');
+    expect(results.assets.map((entry) => entry.id)).toEqual([personal.id]);
+    expect(listLibrary).not.toHaveBeenCalled();
   });
 
   it('旧 revision 既不能覆盖画布，也不能执行已经变化的节点', async () => {
@@ -427,6 +718,193 @@ describe('项目 Agent 路由与官方 MCP Client 集成', () => {
       }
     },
   );
+
+  it('独立图片节点的保存不查询旧坏来源、图片编辑、mention 或 resourceRefs', async () => {
+    const f = await fixture();
+    const missingIds = Array.from({ length: 4 }, () => randomUUID());
+    const oldNodes: CanvasDocument['nodes'] = [
+      {
+        id: 'old-source',
+        type: 'image',
+        position: { x: 0, y: 0 },
+        data: {
+          label: '旧来源',
+          mediaType: 'image',
+          mode: 'source',
+          assetId: missingIds[0],
+          contentUrl: `/v1/assets/${missingIds[0]}/versions/1/content`,
+        },
+      },
+      {
+        id: 'old-edit',
+        type: 'image',
+        position: { x: 400, y: 0 },
+        data: {
+          label: '旧编辑',
+          mediaType: 'image',
+          mode: 'generate',
+          imageEditSource: { sourceNodeId: 'old-source', assetId: missingIds[1]!, version: 1 },
+          promptDocument: {
+            version: 1,
+            blocks: [
+              {
+                type: 'mention',
+                mentionId: 'old-mention',
+                assetId: missingIds[2]!,
+                assetVersion: 1,
+                label: '旧引用',
+                mediaType: 'image',
+              },
+            ],
+          },
+          resourceRefs: [
+            {
+              id: 'old-ref',
+              assetId: missingIds[3]!,
+              assetVersion: 1,
+              name: '旧附件',
+              mediaType: 'image',
+              attached: true,
+            },
+          ],
+        },
+      },
+    ];
+    const before = await f.projectStore.updateCanvas(f.projectId, {
+      revision: 0,
+      nodes: oldNodes,
+      edges: [],
+    });
+    const lookupOwnership = vi.spyOn(f.assetStore, 'getOwnership');
+    const listVersions = vi.spyOn(f.assetStore, 'listVersions');
+    const listAssets = vi.spyOn(f.assetStore, 'list');
+    const operations: CanvasOperations['operations'] = [
+      {
+        type: 'create_node',
+        node: {
+          id: 'new-image',
+          type: 'image',
+          position: { x: 800, y: 0 },
+          data: { label: '新图片', mediaType: 'image', mode: 'generate', prompt: '国漫 3D CG' },
+        },
+      },
+      { type: 'update_node', nodeId: 'old-edit', data: { label: '旧编辑改名' } },
+    ];
+    const { canvas } = await call<{ canvas: CanvasDocument }>(f.client, 'apply_canvas_operations', {
+      revision: before.revision,
+      operations,
+    });
+    expect(canvas.revision).toBe(before.revision + 1);
+    expect(canvas.nodes.map((node) => node.id)).toEqual(['old-source', 'old-edit', 'new-image']);
+    expect(canvas.nodes[0]).toEqual(oldNodes[0]);
+    expect(canvas.nodes[1]?.data).toEqual({ ...oldNodes[1]?.data, label: '旧编辑改名' });
+    expect(lookupOwnership).not.toHaveBeenCalled();
+    expect(listVersions).not.toHaveBeenCalled();
+    expect(listAssets).not.toHaveBeenCalled();
+    await expectToolError(
+      f.client,
+      'apply_canvas_operations',
+      {
+        revision: canvas.revision,
+        operations: [
+          {
+            type: 'connect_nodes',
+            edge: {
+              id: 'rebound-old',
+              sourceNodeId: 'old-source',
+              sourceHandle: 'output:image',
+              targetNodeId: 'new-image',
+              targetHandle: 'input:referenceImage',
+              order: 0,
+            },
+          },
+        ],
+      },
+      400,
+      'invalid_asset',
+    );
+    expect(new Set(lookupOwnership.mock.calls.map(([assetId]) => assetId))).toEqual(
+      new Set([missingIds[0]]),
+    );
+    expect(await f.projectStore.getCanvas(f.projectId)).toEqual(canvas);
+    expect(await f.runService.listByProject(f.projectId)).toEqual([]);
+  });
+
+  it('固定 ID 换错版本、类型不符或新增错误附件时不保存批次', async () => {
+    const f = await fixture();
+    const asset = await f.asset();
+    const { canvas } = await call<{ canvas: CanvasDocument }>(f.client, 'apply_canvas_operations', {
+      revision: 0,
+      operations: [sourceNode(asset.id), generatedNode()],
+    });
+    const invalidBindings: CanvasOperations['operations'][] = [
+      [{ type: 'delete_node', nodeId: 'source' }, sourceNode(asset.id, 99)],
+      [
+        {
+          type: 'create_node',
+          assetVersion: 1,
+          node: {
+            id: 'bad-type',
+            type: 'image',
+            position: { x: 0, y: 0 },
+            data: { label: '类型错误', mediaType: 'image', mode: 'source', assetId: asset.id },
+          },
+        },
+      ],
+      [
+        {
+          type: 'update_node',
+          nodeId: 'target',
+          data: {
+            resourceRefs: [
+              {
+                id: 'bad-ref',
+                assetId: asset.id,
+                assetVersion: 99,
+                mediaType: 'text',
+                name: '错误版本',
+                attached: true,
+              },
+            ],
+          },
+        },
+      ],
+      [
+        {
+          type: 'update_node',
+          nodeId: 'target',
+          data: {
+            promptDocument: {
+              version: 1,
+              blocks: [
+                {
+                  type: 'mention',
+                  mentionId: 'new-mention',
+                  assetId: asset.id,
+                  assetVersion: 1,
+                  mediaType: 'image',
+                  label: '错误类型',
+                },
+              ],
+            },
+          },
+        },
+      ],
+    ];
+    for (const operations of invalidBindings) {
+      await expectToolError(
+        f.client,
+        'apply_canvas_operations',
+        {
+          revision: canvas.revision,
+          operations: [generatedNode('must-not-persist'), ...operations],
+        },
+        400,
+        'invalid_asset',
+      );
+      expect(await f.projectStore.getCanvas(f.projectId)).toEqual(canvas);
+    }
+  });
 
   it('MCP 精确替换和断开连线，重复添加幂等，错误批次不保存', async () => {
     const f = await fixture();
@@ -679,6 +1157,52 @@ describe('项目 Agent 路由与官方 MCP Client 集成', () => {
     ).toBe(200);
   });
 
+  it('Agent 有生成权限即可提交，同键幂等且没有额外审批接口', async () => {
+    const f = await fixture();
+    await call(f.client, 'apply_canvas_operations', { revision: 0, operations: [generatedNode()] });
+    const run = { nodeId: 'target', revision: 1, idempotencyKey: 'explicit-command' };
+    const endpoint = `${f.projectPath}/agent-generation-approvals`;
+    const first = await call<{ run: RunRecord }>(f.client, 'run_node', run);
+    const repeat = await call<{ run: RunRecord }>(f.client, 'run_node', run);
+    expect(repeat.run.id).toBe(first.run.id);
+    expect(await f.runService.listByProject(f.projectId)).toHaveLength(1);
+    for (const method of ['GET', 'POST'] as const) {
+      const removed = await f.app.inject({
+        method,
+        url: endpoint,
+        headers: f.headers,
+        ...(method === 'POST' ? { payload: {} } : {}),
+      });
+      expect(removed.statusCode).toBe(404);
+    }
+    // 另一条已授权连接重复发送同一逻辑请求，仍返回原 run。
+    const issued = await f.app.inject({
+      method: 'POST',
+      url: `${f.projectPath}/agent-connections`,
+      headers: f.headers,
+      payload: { allowGeneration: true },
+    });
+    const other = await f.app.inject({
+      method: 'POST',
+      url: '/v1/nodes/target/runs',
+      headers: { authorization: `Bearer ${issued.json<{ token: string }>().token}` },
+      payload: { projectId: f.projectId, canvasRevision: 1, idempotencyKey: run.idempotencyKey },
+    });
+    expect(other.statusCode).toBe(202);
+    expect(other.json().run.id).toBe(first.run.id);
+    await call(f.client, 'apply_canvas_operations', {
+      revision: 1,
+      operations: [generatedNode('replacement')],
+    });
+    const nextCommand = await call<{ run: RunRecord }>(f.client, 'run_node', {
+      nodeId: 'replacement',
+      revision: 2,
+      idempotencyKey: 'separate-explicit-command',
+    });
+    expect(nextCommand.run.id).not.toBe(first.run.id);
+    expect(await f.runService.listByProject(f.projectId)).toHaveLength(2);
+  });
+
   it('get_image 返回指定版本的原生 MCP image block，不能读取其他项目或未绑定私人图片', async () => {
     const f = await fixture();
     const png = Buffer.from(
@@ -699,6 +1223,8 @@ describe('项目 Agent 路由与官方 MCP Client 集成', () => {
     });
     const privateImage = await f.assetStore.create(image);
     expect((await f.client.listTools()).tools.map((tool) => tool.name)).toContain('get_image');
+    const listAssets = vi.spyOn(f.assetStore, 'list');
+    const readCanvas = vi.spyOn(f.projectStore, 'getCanvas');
     const result = await f.client.callTool({
       name: 'get_image',
       arguments: { assetId: local.id, version: 1 },
@@ -710,6 +1236,8 @@ describe('项目 Agent 路由与官方 MCP Client 集成', () => {
       data: png.toString('base64'),
       mimeType: 'image/png',
     });
+    expect(listAssets).not.toHaveBeenCalled();
+    expect(readCanvas).not.toHaveBeenCalled();
     for (const asset of [foreign, privateImage]) {
       await expectToolError(
         f.client,
@@ -798,6 +1326,107 @@ describe('项目 Agent 路由与官方 MCP Client 集成', () => {
       if (previousLimit === undefined) delete process.env.AGENT_IMAGE_READ_LIMIT_BYTES;
       else process.env.AGENT_IMAGE_READ_LIMIT_BYTES = previousLimit;
     }
+  });
+
+  it('get_image 多版本素材不会用当前缩略图冒充指定历史版本', async () => {
+    const f = await fixture();
+    const first = Buffer.alloc(2048, 1);
+    const asset = await f.assetStore.create({
+      name: 'versioned.png',
+      mediaType: 'image',
+      mimeType: 'image/png',
+      content: first,
+      projectId: f.projectId,
+      ownerId: f.session.user.id,
+    });
+    await f.assetStore.createVersion(
+      asset.id,
+      { content: Buffer.alloc(2048, 2) },
+      { projectId: f.projectId },
+    );
+    await f.assetStore.putDerivative(
+      asset.id,
+      'thumbnail',
+      { mimeType: 'image/jpeg', content: Buffer.from('wrong-current-preview') },
+      { projectId: f.projectId },
+    );
+    const before = process.env.AGENT_IMAGE_READ_LIMIT_BYTES;
+    process.env.AGENT_IMAGE_READ_LIMIT_BYTES = '1024';
+    try {
+      const result = await f.client.callTool({
+        name: 'get_image',
+        arguments: { assetId: asset.id, version: 1 },
+      });
+      expect(result.isError).not.toBe(true);
+      expect(result.content).toContainEqual({
+        type: 'image',
+        mimeType: 'image/png',
+        data: first.toString('base64'),
+      });
+      expect(result.structuredContent).not.toHaveProperty('derivative');
+    } finally {
+      if (before === undefined) delete process.env.AGENT_IMAGE_READ_LIMIT_BYTES;
+      else process.env.AGENT_IMAGE_READ_LIMIT_BYTES = before;
+    }
+  });
+
+  it('get_image 显式原图请求不降级，返回完整字节与实测摘要且保持项目隔离', async () => {
+    const f = await fixture();
+    const bytes = Buffer.alloc(2 * 1024 * 1024 + 1, 7);
+    const asset = await f.assetStore.create({
+      name: 'synthetic-original.png',
+      mediaType: 'image',
+      mimeType: 'image/png',
+      content: bytes,
+      projectId: f.projectId,
+      ownerId: f.session.user.id,
+    });
+    await f.assetStore.putDerivative(
+      asset.id,
+      'thumbnail',
+      {
+        mimeType: 'image/jpeg',
+        content: Buffer.from('small-preview'),
+      },
+      { projectId: f.projectId },
+    );
+    const derivative = vi.spyOn(f.assetStore, 'getDerivative');
+    const result = await f.client.callTool({
+      name: 'get_image',
+      arguments: {
+        assetId: asset.id,
+        version: 1,
+        variant: 'original',
+      },
+    });
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toEqual({
+      assetId: asset.id,
+      version: 1,
+      sourceSizeBytes: bytes.length,
+      sourceSha256: createHash('sha256').update(bytes).digest('hex'),
+    });
+    expect(result.content).toContainEqual({
+      type: 'image',
+      mimeType: 'image/png',
+      data: bytes.toString('base64'),
+    });
+    expect(derivative).not.toHaveBeenCalled();
+    const other = await f.assetStore.create({
+      name: 'foreign-original.png',
+      mediaType: 'image',
+      mimeType: 'image/png',
+      content: bytes,
+      projectId: await f.createProject('原图权限隔离'),
+      ownerId: f.session.user.id,
+    });
+    await expectToolError(
+      f.client,
+      'get_image',
+      { assetId: other.id, version: 1, variant: 'original' },
+      404,
+      'canvas_request_failed',
+    );
   });
 
   it('get_image 超限且无持久化缩略图时，按需生成缩略图预览', async () => {
