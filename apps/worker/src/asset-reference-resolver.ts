@@ -306,7 +306,11 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
         }
         if (sourceVersion === undefined) {
           const parsedUrl = parseRelativeAssetUrl(sourceNode.data.contentUrl);
-          if (!parsedUrl || parsedUrl.assetId !== source.assetId || parsedUrl.version === undefined) {
+          if (
+            !parsedUrl ||
+            parsedUrl.assetId !== source.assetId ||
+            parsedUrl.version === undefined
+          ) {
             throw new Error(
               `asset reference ${source.assetId} for node ${node.id} is missing an immutable version`,
             );
@@ -447,16 +451,8 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
       );
     }
     return cached(cache, resolved.contentKey, async () => {
-      const expiresIn =
-        resolved.expiresAt === undefined
-          ? PROVIDER_ASSET_URL_EXPIRES_SECONDS
-          : Math.min(
-              PROVIDER_ASSET_URL_EXPIRES_SECONDS,
-              Math.floor((resolved.expiresAt - Date.now()) / 1000),
-            );
-      if (expiresIn < 1) throw new Error('生成资源已到期销毁，请重新生成');
       const url = await signer.call(this.blobStore, resolved.contentKey, {
-        expiresIn,
+        expiresIn: PROVIDER_ASSET_URL_EXPIRES_SECONDS,
         contentType: resolved.mimeType,
       });
       await this.providerAssetPreflight?.(url, resolved.mediaType);
@@ -506,7 +502,6 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
       mediaType: asset.mediaType,
       mimeType,
       contentKey: selected.contentKey,
-      expiresAt: assetExpiration(asset.metadata),
       sizeBytes: Number(expectedSize),
       dataUrl: `data:${providerMimeType};base64,${content.toString('base64')}`,
       ...((asset.mediaType === 'video' || asset.mediaType === 'audio') &&
@@ -533,20 +528,8 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
     if (asset.status === 'archived') {
       throw new Error(`asset reference ${assetId} is archived`);
     }
-    const expiresAt = assetExpiration(asset.metadata);
-    const metadata = asset.metadata as Record<string, unknown> | undefined;
-    if (metadata?.expiredAt || (expiresAt !== undefined && expiresAt <= Date.now())) {
-      throw new Error('生成资源已到期销毁，请重新生成');
-    }
     return asset;
   }
-}
-
-function assetExpiration(metadata: unknown): number | undefined {
-  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return undefined;
-  const expiresAt = (metadata as Record<string, unknown>).expiresAt;
-  const expiration = typeof expiresAt === 'string' ? Date.parse(expiresAt) : NaN;
-  return Number.isFinite(expiration) ? expiration : undefined;
 }
 
 type ResolvedAsset = {
@@ -557,7 +540,6 @@ type ResolvedAsset = {
   mediaType: MediaType;
   mimeType: string;
   contentKey: string;
-  expiresAt?: number;
   /** 当前选中不可变版本的实际字节数，仅用于进程内模型限制复查。 */
   sizeBytes: number;
   dataUrl: string;

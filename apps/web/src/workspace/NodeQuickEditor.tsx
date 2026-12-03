@@ -726,6 +726,9 @@ export function NodeQuickEditor({
     onParametersChange(canonicalImageParameters(next));
   };
 
+  /** 完整编辑弹窗顶部贴近视口上缘，顶栏及参数页内浮层默认向下展开，避免被弹窗上缘或视口顶边裁切。 */
+  const topPopupPlacement = dialogOpen ? 'bottomLeft' : 'topLeft';
+
   /** 推理强度仅供文字节点配置；媒体节点保留历史字段但不提供编辑入口。 */
   const inferenceEditor = (
     <NodeParameterSelect
@@ -734,6 +737,7 @@ export function NodeQuickEditor({
       options={withTextInferencePresets(inferenceOptions)}
       onChange={onInferenceStrengthChange}
       className="node-quick-editor-select-group"
+      placement={topPopupPlacement}
       allowCustomValue
       showOptionValue
     />
@@ -879,6 +883,7 @@ export function NodeQuickEditor({
         }))}
         onChange={(value) => changeVideoMode(value as VideoMode)}
         className="node-quick-editor-select-group node-quick-editor-video-mode"
+        placement={topPopupPlacement}
       />
     ) : null;
 
@@ -908,12 +913,14 @@ export function NodeQuickEditor({
             options={mediaOptions.resolution}
             onChange={(value) => updateImageParameter('size', value)}
             className="node-quick-editor-select-group"
+            placement={topPopupPlacement}
             optionLayout="grid"
           />
           <QuickOptionMenu
             label="图片比例"
             value={mediaOptions.imageAspectRatioValue}
             options={mediaOptions.aspectRatio}
+            placement={topPopupPlacement}
             aspectOptions
             onChange={(value) => updateImageParameter('aspectRatio', value)}
           />
@@ -925,6 +932,7 @@ export function NodeQuickEditor({
               options={[{ value: '', label: '未设置' }, ...mediaOptions.quality]}
               onChange={(value) => updateImageParameter('quality', value)}
               className="node-quick-editor-select-group"
+              placement={topPopupPlacement}
             />
           )}
           <p
@@ -956,12 +964,14 @@ export function NodeQuickEditor({
               options={mediaOptions.resolution}
               onChange={(value) => updateVideoParameter('resolution', value)}
               className="node-quick-editor-select-group"
+              placement={topPopupPlacement}
               optionLayout="grid"
             />
             <QuickOptionMenu
               label="视频比例"
               value={storedAspectRatio}
               options={mediaOptions.aspectRatio}
+              placement={topPopupPlacement}
               aspectOptions
               onChange={(value) => updateVideoParameter('aspectRatio', value)}
             />
@@ -969,6 +979,7 @@ export function NodeQuickEditor({
               value={durationDraft}
               issue={durationIssue}
               inputDisabled={!onParametersChange}
+              placement={topPopupPlacement}
               onChange={(value) => {
                 setDurationDraft(value);
                 if (value === '') updateVideoParameter('duration', undefined);
@@ -993,6 +1004,7 @@ export function NodeQuickEditor({
                 onCompletionActionChange?.((value || 'none') as VideoCompletionAction)
               }
               className="node-quick-editor-select-group"
+              placement={topPopupPlacement}
             />
             {resolveVideoCompletionAction(node.data) === 'fill_designated_image_node' ? (
               <NodeParameterSelect
@@ -1004,6 +1016,7 @@ export function NodeQuickEditor({
                 ]}
                 onChange={(value) => onCompletionTargetNodeIdChange?.(value || undefined)}
                 className="node-quick-editor-select-group"
+                placement={topPopupPlacement}
               />
             ) : null}
           </div>
@@ -1043,6 +1056,7 @@ export function NodeQuickEditor({
             onChange={(value) => updateParameter('response_format', value)}
             disabled={!onParametersChange}
             className="node-quick-editor-select-group"
+            placement={topPopupPlacement}
           />
           <label className="compact-select node-quick-editor-select-group">
             <span className="compact-select-label">语速</span>
@@ -1099,8 +1113,8 @@ export function NodeQuickEditor({
     node.data.mediaType === 'text' ? null : (
       <Popover
         trigger={isRecreation ? ['hover', 'click'] : ['click']}
-        placement="topRight"
-        align={{ overflow: { shiftX: true } }}
+        placement={dialogOpen ? 'bottomRight' : 'topRight'}
+        align={{ overflow: { adjustX: true, adjustY: true, shiftX: true } }}
         open={mediaSettingsOpen}
         onOpenChange={setMediaSettingsOpen}
         arrow={false}
@@ -1157,6 +1171,7 @@ export function NodeQuickEditor({
                     )
                   }
                   className="node-quick-editor-select-group"
+                  placement={topPopupPlacement}
                 />
               </div>
             )}
@@ -1210,6 +1225,7 @@ export function NodeQuickEditor({
           options={modelOptions}
           onChange={(value) => onModelChange(parseModelOptionValue(value))}
           className="node-quick-editor-select-group"
+          placement={topPopupPlacement}
         />
         {isRecreation && mediaSummary}
         {videoModeEditor}
@@ -1981,11 +1997,13 @@ function VideoDurationControl({
   value,
   issue,
   inputDisabled,
+  placement = 'topLeft',
   onChange,
 }: {
   value: string;
   issue?: string;
   inputDisabled: boolean;
+  placement?: 'topLeft' | 'bottomLeft';
   onChange: (value: string) => void;
 }) {
   const popupId = useId();
@@ -2056,7 +2074,7 @@ function VideoDurationControl({
       <Popover
         open={open}
         trigger={pinned ? ['click'] : ['hover', 'click']}
-        placement="topLeft"
+        placement={placement}
         mouseEnterDelay={0.1}
         mouseLeaveDelay={0.18}
         onOpenChange={(nextOpen) => {
@@ -2307,6 +2325,7 @@ function NodeParameterSelect({
   onChange,
   className,
   disabled,
+  placement = 'topLeft',
   optionLayout = 'list',
   aspectOptions = false,
   allowCustomValue = false,
@@ -2319,6 +2338,7 @@ function NodeParameterSelect({
   onChange: (value: string) => void;
   className?: string;
   disabled?: boolean;
+  placement?: SelectProps<string>['placement'];
   optionLayout?: 'list' | 'grid';
   aspectOptions?: boolean;
   allowCustomValue?: boolean;
@@ -2371,7 +2391,7 @@ function NodeParameterSelect({
         styles={{
           popup: { root: { pointerEvents: 'auto', ...(aspectOptions && { minWidth: 0 }) } },
         }}
-        placement="topLeft"
+        placement={placement}
         getPopupContainer={nodePopupContainer}
         popupMatchSelectWidth={false}
         classNames={{
@@ -2457,12 +2477,14 @@ function QuickOptionMenu({
   value,
   options,
   onChange,
+  placement = 'topLeft',
   aspectOptions = false,
 }: {
   label: string;
   value?: unknown;
   options: QuickOption[];
   onChange: (value: string) => void;
+  placement?: SelectProps<string>['placement'];
   aspectOptions?: boolean;
 }) {
   return (
@@ -2471,6 +2493,7 @@ function QuickOptionMenu({
       value={normalizeCurrentOptionValue(value)}
       options={options}
       onChange={onChange}
+      placement={placement}
       aspectOptions={aspectOptions}
       allowCustomValue
       optionLayout="grid"

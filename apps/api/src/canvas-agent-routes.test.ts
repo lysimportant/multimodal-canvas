@@ -952,6 +952,186 @@ describe('项目 Agent 路由与官方 MCP Client 集成', () => {
     expect(await f.runService.listByProject(f.projectId)).toEqual([]);
   });
 
+  it('视频节点写入或修改入边时，媒体 mention 必须对应有效固定版本来源入边', async () => {
+    const f = await fixture();
+    const createImage = async (name: string) =>
+      f.assetStore.create({
+        projectId: f.projectId,
+        ownerId: f.session.user.id,
+        name,
+        mediaType: 'image',
+        mimeType: 'image/png',
+        content: Buffer.from(`synthetic-${name}`),
+      });
+    const heroine = await createImage('heroine.png');
+    const hero = await createImage('hero.png');
+    const blocking = await createImage('blocking.png');
+    const imageSource = (nodeId: string, assetId: string, label: string) =>
+      ({
+        type: 'create_node',
+        assetVersion: 1,
+        node: {
+          id: nodeId,
+          type: 'image',
+          position: { x: 0, y: 0 },
+          data: { label, mediaType: 'image', mode: 'source', assetId },
+        },
+      }) as const;
+    const videoNode = (
+      blocks: NonNullable<CanvasDocument['nodes'][number]['data']['promptDocument']>['blocks'],
+    ) =>
+      ({
+        type: 'create_node',
+        node: {
+          id: 'video-1',
+          type: 'video',
+          position: { x: 420, y: 0 },
+          data: {
+            label: 'EP001 段1-1',
+            mediaType: 'video',
+            mode: 'generate',
+            prompt: '陈念 江迟',
+            promptDocument: { version: 1, blocks },
+          },
+        },
+      }) as const;
+    const mention = (mentionId: string, assetId: string, label: string, assetVersion = 1) =>
+      ({
+        type: 'mention',
+        mentionId,
+        assetId,
+        assetVersion,
+        label,
+        mediaType: 'image',
+        inline: true,
+      }) as const;
+
+    // 1. 正文引用了男主但未连边 → 拒绝且不保存
+    await expectToolError(
+      f.client,
+      'apply_canvas_operations',
+      {
+        revision: 0,
+        operations: [
+          imageSource('src-heroine', heroine.id, '女主'),
+          imageSource('src-hero', hero.id, '男主'),
+          videoNode([
+            mention('m-1', heroine.id, '女主'),
+            { type: 'text', text: ' 女主\n正文：' },
+            mention('m-2', hero.id, '男主'),
+            { type: 'text', text: ' 男主出场' },
+          ]),
+          {
+            type: 'connect_nodes',
+            edge: {
+              id: 'e-heroine',
+              sourceNodeId: 'src-heroine',
+              sourceHandle: 'output:image',
+              targetNodeId: 'video-1',
+              targetHandle: 'input:referenceImage',
+              order: 0,
+            },
+          },
+        ],
+      },
+      400,
+      'invalid_operation',
+    );
+    expect((await f.projectStore.getCanvas(f.projectId))?.nodes).toEqual([]);
+
+    // 2. 入边连的是 blocking，但 mention 写错成 hero → 拒绝且不保存
+    await expectToolError(
+      f.client,
+      'apply_canvas_operations',
+      {
+        revision: 0,
+        operations: [
+          imageSource('src-blocking', blocking.id, '占位图'),
+          videoNode([mention('m-wrong', hero.id, '占位图'), { type: 'text', text: ' 人物占位图' }]),
+          {
+            type: 'connect_nodes',
+            edge: {
+              id: 'e-blocking',
+              sourceNodeId: 'src-blocking',
+              sourceHandle: 'output:image',
+              targetNodeId: 'video-1',
+              targetHandle: 'input:referenceImage',
+              order: 0,
+            },
+          },
+        ],
+      },
+      400,
+      'invalid_operation',
+    );
+    expect((await f.projectStore.getCanvas(f.projectId))?.nodes).toEqual([]);
+
+    // 3. 同一批次原子双写对应入边与 mention（含正文重复 inline mention）→ 通过
+    const saved = await call<{ canvas: CanvasDocument }>(f.client, 'apply_canvas_operations', {
+      revision: 0,
+      operations: [
+        imageSource('src-heroine', heroine.id, '女主'),
+        imageSource('src-hero', hero.id, '男主'),
+        videoNode([
+          mention('m-1', heroine.id, '女主'),
+          { type: 'text', text: ' 女主\n' },
+          mention('m-2', hero.id, '男主'),
+          { type: 'text', text: ' 男主\n正文：' },
+          mention('m-3', hero.id, '男主'),
+          { type: 'text', text: ' 男主推门进来' },
+        ]),
+        {
+          type: 'connect_nodes',
+          edge: {
+            id: 'e-heroine',
+            sourceNodeId: 'src-heroine',
+            sourceHandle: 'output:image',
+            targetNodeId: 'video-1',
+            targetHandle: 'input:referenceImage',
+            order: 0,
+          },
+        },
+        {
+          type: 'connect_nodes',
+          edge: {
+            id: 'e-hero',
+            sourceNodeId: 'src-hero',
+            sourceHandle: 'output:image',
+            targetNodeId: 'video-1',
+            targetHandle: 'input:referenceImage',
+            order: 1,
+          },
+        },
+      ],
+    });
+    expect(saved.canvas.edges).toHaveLength(2);
+
+    // 4. 断开男主入边但未移除视频节点里的男主 mention → 拒绝且不推进 revision
+    await expectToolError(
+      f.client,
+      'apply_canvas_operations',
+      {
+        revision: saved.canvas.revision,
+        operations: [{ type: 'disconnect_edge', edgeId: 'e-hero' }],
+      },
+      400,
+      'invalid_operation',
+    );
+    expect(await f.projectStore.getCanvas(f.projectId)).toEqual(saved.canvas);
+
+    // 5. 修改无关节点不误拦历史上已存在缺边的旧视频节点
+    const legacy = await f.projectStore.updateCanvas(f.projectId, {
+      revision: saved.canvas.revision,
+      nodes: saved.canvas.nodes,
+      edges: saved.canvas.edges.filter((entry) => entry.id !== 'e-hero'),
+    });
+    const unrelated = await call<{ canvas: CanvasDocument }>(f.client, 'apply_canvas_operations', {
+      revision: legacy.revision,
+      operations: [generatedNode('unrelated-text')],
+    });
+    expect(unrelated.canvas.nodes.some((entry) => entry.id === 'unrelated-text')).toBe(true);
+  });
+
   it('来源图片从可信素材补齐 MIME，保留选定版本而不接受 Agent 写 MIME', async () => {
     const f = await fixture();
     const asset = await f.assetStore.create({

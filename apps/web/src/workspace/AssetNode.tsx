@@ -23,7 +23,7 @@ import {
   WandSparkles,
   X,
 } from 'lucide-react';
-import { Alert, Button as AntdButton, Popover, Tooltip, Typography } from 'antd';
+import { Alert, Button as AntdButton, Tooltip, Typography } from 'antd';
 import {
   useNodeConnections,
   useUpdateNodeInternals,
@@ -90,7 +90,7 @@ import {
   isUnknownVideoSubmission,
 } from '../FailureDiagnostics';
 import { formatAssetFileSize, resolveAssetFileSize } from './asset-file-size';
-import { AssetRetentionContext, getAssetRetention, useAssetExpiryClock } from './asset-retention';
+import { AssetRetentionContext } from './asset-retention';
 import { CanvasPerformanceContext, getNodeRenderDetail } from './canvas-render-detail';
 import { NodeRunControlStoreContext, NodeStopContext, useNodeRunControl } from './node-run-control';
 import { MobileWorkspacePanel, useMobileWorkspace } from './MobileWorkspacePanel';
@@ -456,7 +456,6 @@ export function AssetNode({
   const [recoverError, setRecoverError] = useState<string | null>(null);
   const [renameOpen, setRenameOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
-  const [retentionOpen, setRetentionOpen] = useState(false);
   const [hovered, setHovered] = useState(false);
   const [focusWithin, setFocusWithin] = useState(false);
   const [previewInteracting, setPreviewInteracting] = useState(false);
@@ -466,7 +465,6 @@ export function AssetNode({
     previewInteracting ||
     mobileActionsOpen ||
     infoOpen ||
-    retentionOpen ||
     renameOpen ||
     isDownloading ||
     uploadProgress !== null ||
@@ -613,11 +611,6 @@ export function AssetNode({
           ? resultRecord.metadata
           : undefined))
       : sourceRecord?.metadata;
-  const retention = getAssetRetention(retentionMetadata);
-  const retentionNow = useAssetExpiryClock(retention?.expiresAt.timestamp);
-  const resourceExpired = Boolean(
-    retention && (retention.expiredAt || retention.expiresAt.timestamp <= retentionNow),
-  );
   const resultPreviewAsset = displayedResultAsset
     ? ({
         id: displayedResultAsset.assetId,
@@ -674,10 +667,9 @@ export function AssetNode({
   const fileSize = originalPreviewAsset
     ? resolveAssetFileSize(originalPreviewAsset, knownAssets.get(originalPreviewAsset.id))
     : undefined;
-  const previewAsset =
-    !resourceExpired && originalPreviewAsset
-      ? { ...originalPreviewAsset, sizeBytes: fileSize ?? 0 }
-      : undefined;
+  const previewAsset = originalPreviewAsset
+    ? { ...originalPreviewAsset, sizeBytes: fileSize ?? 0 }
+    : undefined;
   const infoTimes = getNodeInfoTimes(id, {
     ...data,
     resultAsset: displayedResultAsset,
@@ -1163,62 +1155,6 @@ export function AssetNode({
                 <Info size={18} aria-hidden="true" />
                 <NodeFloatingActionLabel>信息</NodeFloatingActionLabel>
               </NodeFloatingActionButton>
-              {retention ? (
-                <Popover
-                  title="资源销毁时间"
-                  trigger={mobile ? ['click'] : ['hover', 'focus', 'click']}
-                  open={retentionOpen}
-                  onOpenChange={setRetentionOpen}
-                  placement={mobile ? 'bottomLeft' : 'top'}
-                  destroyOnHidden
-                  getPopupContainer={() => document.body}
-                  zIndex={1200}
-                  styles={{ root: { maxWidth: 'min(320px, calc(100vw - 32px))' } }}
-                  content={
-                    <div
-                      role="group"
-                      aria-label="资源销毁时间"
-                      className="flow-node-retention-card"
-                    >
-                      <p>
-                        {resourceExpired
-                          ? '生成资源已超过 72 小时保留期，并已自动删除。'
-                          : '存储占用超过阈值后，最早的生成资源会进入 72 小时倒计时，到期自动删除，请及时下载保存。'}
-                      </p>
-                      <time dateTime={retention.expiresAt.dateTime}>
-                        {retention.expiresAt.label}
-                      </time>
-                      {resourceExpired ? (
-                        <p>资源已到期，无法继续预览、下载或引用，请重新生成。</p>
-                      ) : null}
-                    </div>
-                  }
-                >
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    className="flow-node-action-button flow-node-retention-button nodrag nopan nowheel"
-                    data-node-action="retention"
-                    aria-label={`查看销毁时间：${data.label}`}
-                    aria-expanded={retentionOpen}
-                    onPointerDown={(event) => event.stopPropagation()}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Escape') {
-                        event.stopPropagation();
-                        setRetentionOpen(false);
-                      }
-                    }}
-                  >
-                    <Clock3 size={18} aria-hidden="true" />
-                    <NodeFloatingActionLabel>
-                      {resourceExpired ? '已到期' : '销毁时间'}
-                    </NodeFloatingActionLabel>
-                  </Button>
-                </Popover>
-              ) : null}
               {openPrompt ? (
                 <NodeFloatingActionButton
                   type="button"
@@ -1328,7 +1264,7 @@ export function AssetNode({
                   </NodeFloatingActionLabel>
                 </NodeFloatingActionButton>
               )}
-              {editImage && !resourceExpired && isImageEditSourceNode({ data }) ? (
+              {editImage && isImageEditSourceNode({ data }) ? (
                 <NodeFloatingActionButton
                   type="button"
                   className="flow-node-action-button flow-node-edit-image-button nodrag nopan nowheel"
@@ -1699,31 +1635,6 @@ export function AssetNode({
                   )}
                 </dd>
               </div>
-              {retention ? (
-                <>
-                  <div>
-                    <dt>资源生成时间</dt>
-                    <dd>
-                      {retention.generatedAt ? (
-                        <time dateTime={retention.generatedAt.dateTime}>
-                          {retention.generatedAt.label}
-                        </time>
-                      ) : (
-                        '未记录'
-                      )}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>资源销毁时间</dt>
-                    <dd>
-                      <time dateTime={retention.expiresAt.dateTime}>
-                        {retention.expiresAt.label}
-                      </time>
-                      （由存储占用触发，倒计时 72 小时）
-                    </dd>
-                  </div>
-                </>
-              ) : null}
               {data.mediaType === 'image' && previewAsset ? (
                 <>
                   <div>
@@ -1827,13 +1738,7 @@ export function AssetNode({
           </DialogContent>
         )}
       </Dialog>
-      {resourceExpired ? (
-        <div className="flow-node-state flow-node-expired" role="status">
-          <Clock3 size={24} aria-hidden="true" />
-          <strong>生成资源已到期</strong>
-          <span>资源保留期结束后已自动删除，如需再次使用请重新生成。</span>
-        </div>
-      ) : renderDetail !== 'full' ? (
+      {renderDetail !== 'full' ? (
         <div className="flow-node-preview flow-node-summary" aria-label={`节点摘要：${data.label}`}>
           <Icon size={28} strokeWidth={1.7} aria-hidden="true" />
           <span className="flow-node-summary-label">{data.label}</span>

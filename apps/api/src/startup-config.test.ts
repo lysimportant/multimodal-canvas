@@ -524,6 +524,57 @@ describe('API production startup configuration', () => {
     });
   });
 
+  it.each([undefined, '', ' ', 'assets', 'prod/assets', '/staging/assets/'])(
+    'accepts optional S3 key prefix %j in production',
+    (prefix) => {
+      expect(
+        validateApiStartupConfiguration({
+          ...productionEnvironment,
+          S3_KEY_PREFIX: prefix,
+        }),
+      ).toEqual([]);
+    },
+  );
+
+  it.each(['/', '../escape', 'prod/../other', 'prod//assets', 'prod\\assets', 'has space'])(
+    'rejects invalid S3 key prefix %j in production',
+    (prefix) => {
+      expect(
+        validateApiStartupConfiguration({
+          ...productionEnvironment,
+          S3_KEY_PREFIX: prefix,
+        }),
+      ).toContainEqual({
+        variable: 'S3_KEY_PREFIX',
+        message: 'must be a relative object prefix without empty segments, spaces or ".."',
+      });
+    },
+  );
+
+  it.each([undefined, '', 'true', 'false'])(
+    'accepts optional ASSET_ORPHAN_PRUNE_ENABLED %j in production',
+    (value) => {
+      expect(
+        validateApiStartupConfiguration({
+          ...productionEnvironment,
+          ASSET_ORPHAN_PRUNE_ENABLED: value,
+        }),
+      ).toEqual([]);
+    },
+  );
+
+  it.each(['1', 'yes', 'TRUE'])('rejects invalid ASSET_ORPHAN_PRUNE_ENABLED %j', (value) => {
+    expect(
+      validateApiStartupConfiguration({
+        ...productionEnvironment,
+        ASSET_ORPHAN_PRUNE_ENABLED: value,
+      }),
+    ).toContainEqual({
+      variable: 'ASSET_ORPHAN_PRUNE_ENABLED',
+      message: 'must be "true" or "false"',
+    });
+  });
+
   it.each(['development', 'test', undefined])(
     'keeps explicit local fallbacks available outside production (%s)',
     (nodeEnvironment) => {

@@ -205,6 +205,88 @@ function edgeBindingKey(edge: CanvasDocument['edges'][number]): string {
   ]);
 }
 
+function parsePinnedAssetVersion(contentUrl: string | undefined): number | undefined {
+  const match = /\/versions\/(\d+)\/content$/.exec(contentUrl ?? '');
+  return match ? Number(match[1]) : undefined;
+}
+
+function videoIncomingBindingSignature(canvas: CanvasDocument, targetNodeId: string): string {
+  const nodes = new Map(canvas.nodes.map((node) => [node.id, node]));
+  return JSON.stringify(
+    canvas.edges
+      .filter((edge) => edge.targetNodeId === targetNodeId)
+      .map((edge) => {
+        const source = nodes.get(edge.sourceNodeId);
+        return [
+          edge.sourceNodeId,
+          edge.sourceHandle,
+          edge.targetHandle,
+          source?.data.enabled !== false,
+          source?.data.mode ?? '',
+          source?.data.assetId ?? '',
+          source?.data.contentUrl ?? '',
+        ];
+      })
+      .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right))),
+  );
+}
+
+/** 校验本次修改提示词或入边的视频节点：所有非文本媒体 mention 均须有对应的有效固定资产来源入边。 */
+function validateVideoMentionEdges(previous: CanvasDocument, next: CanvasDocument): void {
+  const previousNodes = new Map(previous.nodes.map((node) => [node.id, node]));
+  const nextNodes = new Map(next.nodes.map((node) => [node.id, node]));
+  for (const node of next.nodes) {
+    if (node.type !== 'video' || node.data.mode !== 'generate') continue;
+    const prevNode = previousNodes.get(node.id);
+    const promptChanged =
+      JSON.stringify(prevNode?.data.promptDocument ?? null) !==
+      JSON.stringify(node.data.promptDocument ?? null);
+    const incomingChanged =
+      videoIncomingBindingSignature(previous, node.id) !==
+      videoIncomingBindingSignature(next, node.id);
+    if (!promptChanged && !incomingChanged) continue;
+
+    const mediaMentions = (node.data.promptDocument?.blocks ?? []).filter(
+      (block): block is PromptMention =>
+        block.type === 'mention' && block.mediaType !== 'text' && !block.placeholder,
+    );
+    if (mediaMentions.length === 0) continue;
+
+    const linkedSources = next.edges
+      .filter((edge) => edge.targetNodeId === node.id)
+      .map((edge) => nextNodes.get(edge.sourceNodeId))
+      .filter((source): source is CanvasDocument['nodes'][number] =>
+        Boolean(
+          source &&
+          source.data.enabled !== false &&
+          source.data.mode === 'source' &&
+          source.data.assetId,
+        ),
+      )
+      .map((source) => ({
+        assetId: source.data.assetId!,
+        version: parsePinnedAssetVersion(source.data.contentUrl),
+      }));
+
+    for (const mention of mediaMentions) {
+      const matched = linkedSources.some(
+        (source) =>
+          source.assetId === mention.assetId &&
+          (mention.assetVersion === undefined ||
+            source.version === undefined ||
+            source.version === mention.assetVersion),
+      );
+      if (!matched) {
+        const versionTag = mention.assetVersion === undefined ? '' : `@${mention.assetVersion}`;
+        throw new CanvasOperationError(
+          'invalid_operation',
+          `视频节点 ${node.id} 的提示词引用了「${mention.label}」（${mention.assetId}${versionTag}），但缺少对应的有效固定资产来源入边或版本不匹配；请通过 connect_nodes / replace_edge 绑定一致的 mode=source 来源节点，或同步移除无效引用`,
+        );
+      }
+    }
+  }
+}
+
 /** 注册项目连接与共用画布操作 API；连接默认长期有效，显式限时连接受当前登录授权期限约束。 */
 export function registerCanvasAgentRoutes(app: FastifyInstance, options: Options): void {
   const { projectStore, assetStore, access } = options;
@@ -613,6 +695,7 @@ export function registerCanvasAgentRoutes(app: FastifyInstance, options: Options
         }
         if (mentions.size > 0)
           await options.validateMentions(next, mentions, projectId, scope.ownerId, request.id);
+        validateVideoMentionEdges(canvas, next);
         return {
           canvas: await projectStore.updateCanvas(projectId, next, scope, undefined, {
             assetValidation: 'changed',

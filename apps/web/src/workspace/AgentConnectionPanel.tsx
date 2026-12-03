@@ -254,6 +254,9 @@ function ConnectionSession({
   const codexTemplate = mcpUrl
     ? ['[mcp_servers.canvas]', `url = ${JSON.stringify(mcpUrl)}`].join('\n')
     : '';
+  const antigravityTemplate = mcpUrl
+    ? JSON.stringify({ mcpServers: { canvas: { serverUrl: mcpUrl } } }, null, 2)
+    : '';
   const harnessTemplate = mcpUrl
     ? [
         '- insert:',
@@ -287,8 +290,9 @@ function ConnectionSession({
     >
       <div className="agent-connection-content">
         <Typography.Paragraph>
-          连接 Codex、DeepSeek Harness 等 Agent
-          后，即可创建节点、连线、调整参数、运行和取消当前画布任务，无需额外令牌。
+          连接 Codex、DeepSeek Harness、Google Antigravity 等 MCP
+          客户端后，即可创建节点、连线、调整参数、运行和取消当前画布任务。MCP
+          连接与模型能力相互独立；切换模型后若工具不可用，请确认所选模型/渠道支持并启用了工具调用。
         </Typography.Paragraph>
         {!loading && !available && !error && (
           <Alert type="info" showIcon title="连接暂不可用，请刷新列表重试" />
@@ -373,6 +377,28 @@ function ConnectionSession({
                       />
                       <Button onClick={() => void copy(harnessTemplate, 'Harness 配置')}>
                         复制 Harness 配置
+                      </Button>
+                    </>
+                  ),
+                },
+                {
+                  key: 'antigravity',
+                  label: 'Google Antigravity',
+                  children: (
+                    <>
+                      <Typography.Paragraph>
+                        将 JSON 配置加入 Antigravity 的 MCP 配置中并重新加载服务器。此服务使用
+                        Streamable HTTP；服务器地址已包含连接凭据，请勿公开分享。
+                      </Typography.Paragraph>
+                      <Input.TextArea
+                        className="agent-connection-template"
+                        aria-label="Antigravity 配置模板"
+                        readOnly
+                        value={antigravityTemplate}
+                        rows={7}
+                      />
+                      <Button onClick={() => void copy(antigravityTemplate, 'Antigravity 配置')}>
+                        复制 Antigravity 配置
                       </Button>
                     </>
                   ),

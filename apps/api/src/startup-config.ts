@@ -72,6 +72,8 @@ export function validateApiStartupConfiguration(
     });
   }
   validateS3CredentialPair(environment, issues);
+  validateS3KeyPrefix(environment, issues);
+  validateOptionalBooleanEnvironment(environment, 'ASSET_ORPHAN_PRUNE_ENABLED', issues);
 
   if (
     environment.NEW_API_VIDEO_CONTRACT !== undefined &&
@@ -369,6 +371,40 @@ function validateS3CredentialPair(
     variable: 'S3_ACCESS_KEY/S3_SECRET_KEY',
     message: 'must be configured together',
   });
+}
+
+/** 校验可选对象存储前缀，防止非法路径段或目录穿越影响读写与回收边界。 */
+function validateS3KeyPrefix(
+  environment: StartupEnvironment,
+  issues: StartupConfigurationIssue[],
+): void {
+  const raw = environment.S3_KEY_PREFIX;
+  if (raw === undefined || !raw.trim()) return;
+  const normalized = raw.trim().replace(/^\/+|\/+$/g, '');
+  if (
+    !normalized ||
+    normalized.includes('\\') ||
+    /[\s\u0000-\u001f]/.test(normalized) ||
+    normalized.split('/').some((part) => !part || part === '.' || part === '..')
+  ) {
+    issues.push({
+      variable: 'S3_KEY_PREFIX',
+      message: 'must be a relative object prefix without empty segments, spaces or ".."',
+    });
+  }
+}
+
+/** 校验可选布尔开关；留空按默认关闭处理，显式配置只允许 "true" 或 "false"。 */
+function validateOptionalBooleanEnvironment(
+  environment: StartupEnvironment,
+  variable: string,
+  issues: StartupConfigurationIssue[],
+): void {
+  const raw = environment[variable];
+  if (raw === undefined || !raw.trim()) return;
+  if (raw !== 'true' && raw !== 'false') {
+    issues.push({ variable, message: 'must be "true" or "false"' });
+  }
 }
 
 /**

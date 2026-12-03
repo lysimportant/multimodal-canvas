@@ -85,23 +85,6 @@ function fixture(overrides: Partial<AssetFlowNode['data']> = {}) {
 }
 
 describe('手机节点操作面板', () => {
-  it('手机抽屉可打开销毁时间并提示 72 小时保留期', async () => {
-    fixture({
-      resultAsset: {
-        assetId: 'retained-mobile',
-        version: 1,
-        metadata: {
-          expiresAt: '2099-10-26T00:00:00Z',
-          generatedAt: '2099-10-23T00:00:00Z',
-        },
-      },
-    });
-    await userEvent.click(screen.getByRole('button', { name: '节点操作：手机图片' }));
-    await userEvent.click(screen.getByRole('button', { name: '查看销毁时间：手机图片' }));
-    const expiry = await screen.findByRole('group', { name: '资源销毁时间' });
-    await waitFor(() => expect(within(expiry).getByText(/72 小时倒计时/)).toBeVisible());
-    expect(screen.getByRole('dialog', { name: '节点操作：手机图片' })).toBeVisible();
-  });
   it('默认只保留一个 Antd 入口，悬停和选中不展开按钮条', async () => {
     const view = fixture();
     const node = view.container.querySelector<HTMLElement>('.flow-asset-node')!;

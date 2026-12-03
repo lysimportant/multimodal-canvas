@@ -59,6 +59,15 @@ describe('画布 MCP 工具契约', () => {
     expect(byName.get('apply_canvas_operations')?.description).toContain('卡片之间保持 10px 间距');
     expect(byName.get('apply_canvas_operations')?.description).toContain('素材引用与连线必须双写');
     expect(byName.get('apply_canvas_operations')?.description).toContain(
+      '每条非文本媒体 mention 都必须对应一条已连接的有效 mode=source 固定版本来源入边',
+    );
+    expect(byName.get('apply_canvas_operations')?.description).toContain(
+      '禁止带入 空场母版、人物页、V00、段号站位图 等节点或资产元数据',
+    );
+    expect(byName.get('apply_canvas_operations')?.description).toContain(
+      '禁止携带 **00:05–00:10 秒** 等 Markdown 排版标记',
+    );
+    expect(byName.get('apply_canvas_operations')?.description).toContain(
       '创建或修改图片节点时必须核对节点引用图片',
     );
     expect(byName.get('apply_canvas_operations')?.description).toContain(
@@ -130,9 +139,7 @@ describe('画布 MCP 工具契约', () => {
       '不另设材质球或服饰样本区',
     );
     expect(byName.get('apply_canvas_operations')?.description).toContain('颜色清晰、有层次');
-    expect(byName.get('apply_canvas_operations')?.description).toContain(
-      '纯白纯色背景（#FFFFFF）',
-    );
+    expect(byName.get('apply_canvas_operations')?.description).toContain('纯白纯色背景（#FFFFFF）');
     const edit = byName.get('apply_canvas_operations')!.description;
     expect(edit).toContain('图片 mention＋一个空格＋姓名');
     expect(edit).toContain('先放 promptDocument 图片 mention 块');

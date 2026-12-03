@@ -840,6 +840,7 @@ export class PrismaResultAssetArchiver {
       ...(source.filePath ? { filePath: source.filePath } : {}),
       videoMimeType,
       contentKey,
+      keyPrefix: this.keyPrefix,
       prisma: this.prisma,
       blobStore: this.blobStore,
       extractor: this.finalFrameExtractor,
@@ -1499,8 +1500,10 @@ export function createResultAssetArchiverFromEnvironment(): {
         deleteTimeoutMs: DEFAULT_S3_DELETE_TIMEOUT_MS,
       })
     : new WorkerFileBlobStore(process.env.ASSET_STORAGE_ROOT ?? '.data/assets');
+  const s3KeyPrefix = process.env.S3_KEY_PREFIX?.trim() || undefined;
   const archiver = new PrismaResultAssetArchiver(prisma, {
     blobStore,
+    ...(s3KeyPrefix ? { keyPrefix: s3KeyPrefix } : {}),
     // 归档下载的空闲超时独立于 Provider 请求超时：大体积视频可能传输很久，
     // 但只要仍有进展就不应被总时长截断；连续这么久的完全停滞才判定失败。
     fetchTimeoutMs: Number(
@@ -1595,11 +1598,6 @@ function assertExistingArchiveMatches(
     contentUrl: string;
   },
 ): RunResultAsset {
-  const metadata = isJsonObject(existing.metadata) ? existing.metadata : {};
-  const expiresAt = typeof metadata.expiresAt === 'string' ? Date.parse(metadata.expiresAt) : NaN;
-  if (metadata.expiredAt || (Number.isFinite(expiresAt) && expiresAt <= Date.now())) {
-    throw new Error('生成资源已到期销毁，请重新生成');
-  }
   const version = existing.versions?.find((candidate) => candidate.version === 1);
   const existingSize = Number(existing.sizeBytes);
   const versionSize = version ? Number(version.sizeBytes) : expected.sizeBytes;

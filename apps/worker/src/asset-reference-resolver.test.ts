@@ -76,9 +76,7 @@ function createRunWorker(options: Parameters<typeof createAuthorizedTestRunWorke
 }
 
 describe('StoredAssetReferenceResolver', () => {
-  it('limits signed URL lifetime to remaining retention and rechecks expiry before sending', async () => {
-    const now = Date.now();
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  it('ignores legacy expiresAt and expiredAt metadata and signs full provider TTL', async () => {
     const content = Buffer.from('retained-video');
     const snapshot = referenceSnapshot({
       sourceMediaType: 'video',
@@ -92,7 +90,10 @@ describe('StoredAssetReferenceResolver', () => {
       assets: [
         {
           ...asset(videoAssetId, 'video', 'video/mp4', content, projectId),
-          metadata: { expiresAt: new Date(now + 90_000).toISOString() },
+          metadata: {
+            expiresAt: '2000-01-01T00:00:00.000Z',
+            expiredAt: '2000-01-01T00:00:00.000Z',
+          },
         },
       ],
       blobs: { 'objects/video-current': content },
@@ -100,45 +101,13 @@ describe('StoredAssetReferenceResolver', () => {
     const signer = vi.fn(async () => 'https://objects.example.com/video');
     blobStore.createProviderGetUrl = signer;
     const resolver = new StoredAssetReferenceResolver(repository, blobStore);
-    try {
-      const hydrated = await resolver.resolve(snapshot);
-      expect(signer).toHaveBeenCalledWith('objects/video-current', {
-        expiresIn: 90,
-        contentType: 'video/mp4',
-      });
-      clock.mockReturnValue(now + 90_000);
-      await expect(resolver.assertAccessible(hydrated)).rejects.toThrow('生成资源已到期销毁');
-    } finally {
-      clock.mockRestore();
-    }
+    const hydrated = await resolver.resolve(snapshot);
+    expect(signer).toHaveBeenCalledWith('objects/video-current', {
+      expiresIn: 3600,
+      contentType: 'video/mp4',
+    });
+    await expect(resolver.assertAccessible(hydrated)).resolves.toBeUndefined();
   });
-  it.each(['expiresAt', 'expiredAt'] as const)(
-    'rejects %s before reading generated resource bytes',
-    async (field) => {
-      const content = Buffer.from('expired');
-      const { repository, blobStore } = fixtures({
-        assets: [
-          {
-            ...asset(imageAssetId, 'image', 'image/png', content, projectId),
-            metadata: { [field]: '2000-01-01T00:00:00.000Z' },
-          },
-        ],
-        blobs: { 'objects/image-current': content },
-      });
-      const resolver = new StoredAssetReferenceResolver(repository, blobStore);
-      await expect(
-        resolver.resolve(
-          promptMentionSnapshot({
-            assetId: imageAssetId,
-            assetVersion: 1,
-            label: '到期图片',
-            mediaType: 'image',
-          }),
-        ),
-      ).rejects.toThrow('生成资源已到期销毁');
-      expect(blobStore.get).not.toHaveBeenCalled();
-    },
-  );
   it.each(
     (['site', 's3'] as const).flatMap((source) =>
       ['sd2-930-fast', 'Yuan-Seedance-2.5-LJ-Full'].map((modelAlias) => ({ source, modelAlias })),
@@ -1117,7 +1086,9 @@ describe('StoredAssetReferenceResolver', () => {
       blobs: { 'objects/image-v1': frozen },
     });
 
-    const hydrated = await new StoredAssetReferenceResolver(repository, blobStore).resolve(snapshot);
+    const hydrated = await new StoredAssetReferenceResolver(repository, blobStore).resolve(
+      snapshot,
+    );
 
     expect(repository.findVersion).toHaveBeenCalledWith(imageAssetId, 1);
     expect(hydrated.nodes[0]?.data.contentUrl).toBe(

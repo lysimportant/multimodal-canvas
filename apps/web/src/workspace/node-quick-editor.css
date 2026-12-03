@@ -749,12 +749,13 @@
   max-height: calc(100dvh - 40px);
 }
 
+/* 滚动由 .node-quick-editor-dialog-body 独自承担；外框保持 visible，避免裁切挂在 dialog 内的浮层。 */
 .ant-modal.node-quick-editor-dialog:not(.node-quick-editor-recreation-dialog):not(
     .node-quick-editor-prompt-dialog
   ) {
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow: visible;
 }
 
 .node-quick-editor-dialog-header {

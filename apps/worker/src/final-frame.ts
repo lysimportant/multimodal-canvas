@@ -35,6 +35,8 @@ export type ApplyFinalFrameInput = {
   filePath?: string;
   videoMimeType: string;
   contentKey: string;
+  /** 对象存储资产前缀；与 ResultArchiver 共用，默认 assets。 */
+  keyPrefix?: string;
   prisma: PrismaClient;
   blobStore: ResultBlobStore;
   extractor?: FinalFrameExtractor;
@@ -77,11 +79,6 @@ export async function applyVideoFinalFrame(
         message: '末帧提取需要可用的 FFmpeg',
       };
     }
-    const source = await input.prisma.asset.findUnique({
-      where: { id: input.archived.assetId },
-      select: { metadata: true },
-    });
-    assertNotExpired(asRecord(source?.metadata));
     const frame = await (extractor ?? defaultExtractor)({
       content: input.content ?? Buffer.alloc(0),
       ...(input.filePath ? { filePath: input.filePath } : {}),
@@ -95,7 +92,6 @@ export async function applyVideoFinalFrame(
     ) {
       throw new Error('invalid final frame');
     }
-    assertNotExpired(asRecord(source?.metadata));
 
     const previewKey = input.contentKey + '.derivatives/final_frame';
     await input.blobStore.put(previewKey, frame.content, JPEG_MIME);
@@ -194,7 +190,6 @@ async function createFinalFrameImageAsset(
     include: { versions: { orderBy: { version: 'desc' }, take: 1 } },
   });
   if (existing) {
-    assertNotExpired(asRecord(existing.metadata));
     return {
       assetId,
       version: existing.versions[0]?.version ?? 1,
@@ -202,13 +197,14 @@ async function createFinalFrameImageAsset(
     };
   }
   const digest = createHash('sha256').update(content).digest('hex');
-  const contentKey = 'assets/' + assetId + '/v1-' + digest;
+  const keyPrefix = (input.keyPrefix ?? 'assets').replace(/^\/+|\/+$/g, '') || 'assets';
+  const contentKey = `${keyPrefix}/${assetId}/v1-${digest}`;
   await input.blobStore.put(contentKey, content, JPEG_MIME);
   const node = input.snapshot.nodes.find((item) => item.id === input.snapshot.targetNodeId);
   const label = (node?.data.label ?? '视频') + '末帧';
   await input.prisma.$transaction(async (transaction) => {
     const generatedAt = new Date();
-    // 与结果归档一致：生成时只打「生成资源」标记，淘汰倒计时改由存储水位触发。
+    // 仅记录生成来源与时间，不设置自动淘汰或限时删除。
     const retention = {
       generated: true,
       generatedAt: generatedAt.toISOString(),
@@ -247,13 +243,6 @@ async function createFinalFrameImageAsset(
     });
   });
   return { assetId, version: 1, contentUrl: '/v1/assets/' + assetId };
-}
-
-function assertNotExpired(metadata: Record<string, unknown> | undefined): void {
-  const expiresAt = typeof metadata?.expiresAt === 'string' ? Date.parse(metadata.expiresAt) : NaN;
-  if (metadata?.expiredAt || (Number.isFinite(expiresAt) && expiresAt <= Date.now())) {
-    throw new Error('生成资源已到期销毁，请重新生成');
-  }
 }
 
 async function applyFinalFrameCanvasAction(

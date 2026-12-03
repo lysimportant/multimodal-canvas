@@ -205,6 +205,8 @@ export type BuildAppOptions = {
   /** 唯一 New API 身份与分组授权；生产由启动入口强制配置。 */
   newApiAccount?: NewApiAccountService;
   assetStore?: AssetStore;
+  /** 对象存储孤儿回收开关；默认关闭，仅在单库独占当前前缀时显式开启。 */
+  assetOrphanPruneEnabled?: boolean;
   /** 默认 direct；proxy 仅返回受资源、所有者和有效期约束的 API 下载路径。 */
   s3DownloadMode?: S3DownloadMode;
   projectStore?: ProjectStore;
@@ -1394,7 +1396,10 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   const requestSpans = new WeakMap<object, ObservabilitySpan>();
   const projectStore = options.projectStore ?? new MemoryProjectStore();
   const sourceAssetStore = options.assetStore ?? new MemoryAssetStore();
-  registerAssetExpiration(app, sourceAssetStore);
+  registerAssetExpiration(app, sourceAssetStore, {
+    orphanPruneEnabled:
+      options.assetOrphanPruneEnabled ?? process.env.ASSET_ORPHAN_PRUNE_ENABLED === 'true',
+  });
   const assetStore: AssetStore = withAssetOwnershipPolicy(sourceAssetStore, projectStore);
   const providerName =
     options.runService instanceof MemoryRunService

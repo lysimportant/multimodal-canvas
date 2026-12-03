@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { ConfigProvider } from 'antd';
 import '@testing-library/jest-dom/vitest';
 
@@ -1901,6 +1902,75 @@ describe('NodeQuickEditor', () => {
       expect(props.onRun).not.toHaveBeenCalled();
     },
   );
+
+  it('放大编辑 Dialog 内顶栏与参数页浮层向下展开且弹窗外框不裁切浮层', async () => {
+    const user = userEvent.setup();
+    renderRaw(
+      <NodeQuickEditor {...makeProps({ node: videoNode, onGenerationCountChange: vi.fn() })} />,
+    );
+
+    // 快捷浮条保持向上展开
+    await user.click(screen.getByRole('button', { name: '媒体参数' }));
+    expect(
+      screen
+        .getByRole('region', { name: '生成参数' })
+        .closest('.node-quick-editor-parameter-overlay'),
+    ).toHaveClass('ant-popover-placement-topRight');
+
+    // 切换到放大编辑 Dialog：顶栏参数页、内部子浮层与顶栏下拉均改为向下展开
+    await user.click(screen.getByRole('button', { name: '打开完整编辑器' }));
+    const dialog = screen.getByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: '媒体参数' }));
+    const panel = screen.getByRole('region', { name: '生成参数' });
+    const paramOverlay = panel.closest<HTMLElement>('.node-quick-editor-parameter-overlay')!;
+    expect(paramOverlay.parentElement).toBe(dialog);
+    expect(paramOverlay).toHaveClass('ant-popover-placement-bottomRight');
+
+    await user.click(within(panel).getByRole('button', { name: '时长（秒）：未设置' }));
+    expect(
+      screen
+        .getByRole('dialog', { name: '视频时长' })
+        .closest('.node-quick-editor-duration-popover'),
+    ).toHaveClass('ant-popover-placement-bottomLeft');
+
+    await user.click(within(panel).getByRole('combobox', { name: '视频比例：未设置' }));
+    expect(
+      screen.getByRole('listbox', { name: '视频比例选项' }).closest('.ant-select-dropdown'),
+    ).toHaveClass('ant-select-dropdown-placement-bottomLeft');
+
+    await user.click(within(panel).getByRole('button', { name: '收起媒体参数' }));
+
+    await user.click(within(dialog).getByRole('combobox', { name: /生成模式：/ }));
+    expect(
+      screen.getByRole('listbox', { name: '生成模式选项' }).closest('.ant-select-dropdown'),
+    ).toHaveClass('ant-select-dropdown-placement-bottomLeft');
+
+    // 底部操作栏的生成数量保持向上展开
+    await user.click(within(dialog).getByRole('combobox', { name: '生成数量：1份' }));
+    expect(
+      screen.getByRole('listbox', { name: '生成数量选项' }).closest('.ant-select-dropdown'),
+    ).toHaveClass('ant-select-dropdown-placement-topLeft');
+  });
+
+  it('放大编辑与复刻 Dialog 外框保持 overflow: visible，滚动留在内部正文区域', () => {
+    const editorCss = readFileSync('src/workspace/node-quick-editor.css', 'utf8');
+    const dialogRule = editorCss.match(
+      /\.ant-modal\.node-quick-editor-dialog:not\(\.node-quick-editor-recreation-dialog\):not\(\s*\.node-quick-editor-prompt-dialog\s*\)\s*\{([^}]+)\}/,
+    )?.[1];
+    expect(dialogRule).toContain('overflow: visible;');
+    expect(dialogRule).not.toContain('overflow: hidden;');
+    const bodyRule = editorCss.match(
+      /\.node-quick-editor-dialog:not\(\.node-quick-editor-recreation-dialog\):not\(\s*\.node-quick-editor-prompt-dialog\s*\)\s*\.node-quick-editor-dialog-body\s*\{([^}]+)\}/,
+    )?.[1];
+    expect(bodyRule).toContain('overflow-y: auto;');
+
+    const layoutCss = readFileSync('src/workspace/node-quick-editor-layout.css', 'utf8');
+    const recreationRule = layoutCss.match(
+      /\.ant-modal\.node-quick-editor-dialog\.node-quick-editor-recreation-dialog\s*\{([^}]+)\}/,
+    )?.[1];
+    expect(recreationRule).toContain('overflow: visible;');
+    expect(recreationRule).not.toContain('overflow: hidden;');
+  });
 
   it.each(['grok-video', 'wan3.0-video'])(
     '%s 没有参数回调时只读卡片禁用滑块、清除和自动时长按钮',

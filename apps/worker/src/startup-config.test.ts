@@ -511,6 +511,33 @@ describe('Worker 有界 Run 并发配置', () => {
     ).toThrow(StartupConfigurationError);
   });
 
+  it.each([undefined, '', ' ', 'assets', 'prod/assets', '/staging/assets/'])(
+    'accepts optional S3 key prefix %j in production',
+    (prefix) => {
+      expect(
+        validateWorkerStartupConfiguration({
+          ...productionEnvironment,
+          S3_KEY_PREFIX: prefix,
+        }),
+      ).toEqual([]);
+    },
+  );
+
+  it.each(['/', '../escape', 'prod/../other', 'prod//assets', 'prod\\assets', 'has space'])(
+    'rejects invalid S3 key prefix %j in production',
+    (prefix) => {
+      expect(
+        validateWorkerStartupConfiguration({
+          ...productionEnvironment,
+          S3_KEY_PREFIX: prefix,
+        }),
+      ).toContainEqual({
+        variable: 'S3_KEY_PREFIX',
+        message: 'must be a relative object prefix without empty segments, spaces or ".."',
+      });
+    },
+  );
+
   it('错误消息不回显非法配置原值', () => {
     expect(() =>
       resolveWorkerConcurrency({ WORKER_CONCURRENCY: 'synthetic-private-value' }),

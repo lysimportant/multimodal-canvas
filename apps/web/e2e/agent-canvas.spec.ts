@@ -233,6 +233,15 @@ for (const width of [1440, 390, 320]) {
       expect(harness).toContain('- insert:\n    - id: canvas-mcp');
       expect(harness).toContain(mcpUrl);
       expect(harness).not.toMatch(/token|headers|Authorization|bearer/i);
+      await panel.getByRole('tab', { name: 'Google Antigravity', exact: true }).click();
+      const antigravity = await panel
+        .getByRole('textbox', { name: 'Antigravity 配置模板' })
+        .inputValue();
+      const antigravityConfig = JSON.parse(antigravity) as {
+        mcpServers?: { canvas?: { serverUrl?: string } };
+      };
+      expect(antigravityConfig.mcpServers?.canvas?.serverUrl).toBe(mcpUrl);
+      expect(antigravity).not.toMatch(/token|headers|Authorization|bearer/i);
       await expectNoHorizontalOverflow(panel);
       await panel.getByRole('button', { name: '关闭 Agent 连接', exact: true }).click();
       await expect(panel).toBeHidden();

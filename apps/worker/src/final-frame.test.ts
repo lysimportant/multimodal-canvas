@@ -86,7 +86,8 @@ describe('applyVideoFinalFrame', () => {
       archived,
       content: Buffer.from('video'),
       videoMimeType: 'video/mp4',
-      contentKey: 'assets/video/v1',
+      contentKey: 'custom/env/video/v1',
+      keyPrefix: 'custom/env',
       prisma,
       blobStore: blobStore(),
       timeoutMs: 1000,
@@ -99,6 +100,8 @@ describe('applyVideoFinalFrame', () => {
     };
     const first = await applyVideoFinalFrame(input);
     expect(first.status).toBe('ready');
+    expect(rows[0].contentKey).toMatch(/^custom\/env\//);
+    expect(rows[1].contentKey).toBe(rows[0].contentKey);
     const metadata = rows[0].metadata as Record<string, unknown>;
     // 生成时只打「生成资源」标记，保留期改由用户存储水位触发。
     expect(metadata).toMatchObject({ generated: true });
@@ -111,17 +114,37 @@ describe('applyVideoFinalFrame', () => {
     expect(rows).toHaveLength(2);
   });
 
-  it('does not recreate a derivative for an expired source video', async () => {
+  it('keeps extracting final frame even when legacy expiresAt metadata exists on source video', async () => {
     const blob = blobStore();
+    const rows: Array<Record<string, unknown>> = [];
     const prisma = {
       asset: {
         async findUnique() {
-          return { metadata: { expiresAt: '2000-01-01T00:00:00.000Z' } };
+          return null;
         },
+        async update() {
+          return {};
+        },
+      },
+      async $transaction(fn: (tx: unknown) => Promise<unknown>) {
+        return fn({
+          asset: {
+            async create({ data }: { data: Record<string, unknown> }) {
+              rows.push(data);
+              return data;
+            },
+          },
+          assetVersion: {
+            async create({ data }: { data: Record<string, unknown> }) {
+              rows.push(data);
+              return data;
+            },
+          },
+        });
       },
     } as unknown as PrismaClient;
     const result = await applyVideoFinalFrame({
-      runId: 'expired-source',
+      runId: 'legacy-source',
       snapshot: videoSnapshot('create_asset'),
       archived,
       content: Buffer.from('video'),
@@ -133,8 +156,8 @@ describe('applyVideoFinalFrame', () => {
       maxBytes: 1024,
       extractor: async () => ({ content: jpeg, mimeType: 'image/jpeg', seekWindowSeconds: 1 }),
     });
-    expect(result.status).toBe('failed');
-    expect(blob.puts).toEqual([]);
+    expect(result.status).toBe('ready');
+    expect(rows).toHaveLength(2);
   });
   it('skips extraction when the node action is omitted', async () => {
     const blob = blobStore();

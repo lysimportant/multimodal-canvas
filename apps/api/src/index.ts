@@ -128,8 +128,13 @@ const blobStore = prisma
       })
     : new FileSystemBlobStore(process.env.ASSET_STORAGE_ROOT ?? '.data/assets')
   : undefined;
+const s3KeyPrefix = process.env.S3_KEY_PREFIX?.trim() || undefined;
+const assetOrphanPruneEnabled = process.env.ASSET_ORPHAN_PRUNE_ENABLED === 'true';
 const assetStore = prisma
-  ? new PrismaAssetStore(prisma, blobStore ? { blobStore } : {})
+  ? new PrismaAssetStore(prisma, {
+      ...(blobStore ? { blobStore } : {}),
+      ...(s3KeyPrefix ? { keyPrefix: s3KeyPrefix } : {}),
+    })
   : new MemoryAssetStore();
 const uploadSessionStore = prisma
   ? new PrismaUploadSessionStore(prisma, {
@@ -173,6 +178,7 @@ const app = buildApp({
     : {}),
   ...(prisma ? { webhookEventStore: new PrismaWebhookEventStore(prisma) } : {}),
   assetStore,
+  assetOrphanPruneEnabled,
   projectStore,
   ...(uploadSessionStore ? { uploadSessionStore } : {}),
   ...(mediaMetadataExtractor ? { mediaMetadataExtractor } : {}),

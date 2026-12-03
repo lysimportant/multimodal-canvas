@@ -1,6 +1,6 @@
 # 外部 Agent 控制画布
 
-第一阶段提供内外共用的画布操作服务和标准 MCP Streamable HTTP 接口。本地 Codex、DeepSeek Harness（DSH）等客户端可以直接连接，无需填写令牌。外部 Agent 负责规划；画布 API 负责权限、结构和版本校验；现有 Run/Worker 执行生成。不要求新增模型供应商。
+第一阶段提供内外共用的画布操作服务和标准 MCP Streamable HTTP 接口。本地 Codex、DeepSeek Harness（DSH）、Google Antigravity 等支持 MCP 的客户端可以直接连接。连接地址包含连接凭据，无需另填令牌，请妥善保管。外部 Agent 负责规划；画布 API 负责权限、结构和版本校验；现有 Run/Worker 执行生成。不要求新增模型供应商。
 
 画布也内置了「本地 Agent」聊天侧栏：在本机运行桥接程序（`canvas-bridge --local`）后，侧栏直连本机桥接并自动把当前项目的 MCP 地址注入给 Agent，不需要手工配置。本节面向希望用自己的 Codex、DSH 等客户端直接控制画布的场景，两者共用同一套 MCP 工具与连接凭据。本地 Agent 的启动与排查见 `docs/local-agent-bridge-status.md`。
 
@@ -30,6 +30,12 @@ url = "https://canvas.example/api/v1/projects/PROJECT_ID/mcp?connection=CONNECTI
 以上仅为示例，直接使用面板给出的完整地址。连接后可以发：
 
 > 读取 canvas MCP 的当前画布和可用模型，告诉我有哪些节点，先不要生成。
+
+### Google Antigravity
+
+在连接面板的“Google Antigravity”标签复制 JSON 配置；在 Antigravity IDE 的 Agent 面板 `… → MCP Servers → Manage MCP Servers → View raw config` 打开原始配置，将片段合并到 `mcpServers` 后重新加载服务器。全局配置路径为 `~/.gemini/config/mcp_config.json`，工作区配置路径为 `<workspace>/.agents/mcp_config.json`。配置使用 `mcpServers.canvas.serverUrl` 指向项目的 Streamable HTTP 地址；该 URL 自带连接凭据，应按秘密信息保管。
+
+MCP 服务器连接成功不代表当前选择的模型具备工具调用能力。切换为自定义模型后，须确认对应模型及渠道支持并启用了工具调用；否则模型可能无法选择或调用已连接的 MCP 工具。
 
 ### DeepSeek Harness
 
@@ -230,8 +236,8 @@ MCP 服务器初始化指令与 `apply_canvas_operations` 工具说明中固定�
 
 MCP 服务器初始化指令与 `apply_canvas_operations` 工具说明复用同一份画布结构化引用合同。画布保存的是素材身份和引用位置，不保存某个引擎的最终编号：
 
-- 【固定资产】新写入默认只保存「图片 mention＋一个空格＋姓名」：先放图片 mention 块，再接以一个空格开头的姓名 text 块。mention 必须 `inline:true`，不设 `executionOnly`；姓名已由相邻 text 块写出时不再设置 `entityName`。兼容既有「姓名＋一个空格＋图片 mention」相邻结构，更新时可原位保留，不为调换顺序重复插入姓名；名字与 mention 之间不写字面 `@`，正文也不手写 `图 1`、`Image 1`、`<Picture 1>` 或 `<Subject 1>`。
-- 素材身份、固定版本、用途与 `connect_nodes` 连线双写，mention 顺序与连线/挂载顺序一致。旧写法的 `executionOnly` mention 会渲染为空串；重复写 `entityName` 会把姓名再附加到编号后，这两种写法都不用于新编辑。
+- 【固定资产】新写入默认只保存「图片 mention＋一个空格＋姓名」：先放图片 mention 块，再接以一个空格开头的姓名 text 块。mention 必须 `inline:true`，不设 `executionOnly`；姓名已由相邻 text 块写出时不再设置 `entityName`。`mention.label` 与相邻文本一律只写纯净语义短名（如 `客厅`、`食堂`、角色名、`人物占位图`），禁止写入 `空场母版`、`人物页`、`V00`、段号站位图等节点或资产元数据。兼容既有「姓名＋一个空格＋图片 mention」相邻结构，更新时可原位保留，不为调换顺序重复插入姓名；名字与 mention 之间不写字面 `@`，正文不手写 `图 1`、`Image 1`、`<Picture 1>` 或 `<Subject 1>`，写入视频节点的 `data.prompt` 与 `promptDocument.blocks` 必须为纯文本，禁止携带 `**00:05–00:10 秒**` 等 Markdown 排版标记。
+- 素材身份、固定版本、用途与 `connect_nodes` 连线双写，mention 顺序与连线/挂载顺序一致。`apply_canvas_operations` 服务端会对本次改动提示词或入边的视频生成节点执行硬校验：`promptDocument` 中每条非文本媒体 mention 都必须对应一条已连接的有效 `mode=source` 固定版本来源入边（`assetId` 与 `assetVersion` 一致），漏连边、资产错配或断边未清理 mention 均会以 `invalid_operation`（400）拒绝且整批不保存；未改动的历史旧视频节点不受其他无关节点编辑影响。旧写法的 `executionOnly` mention 会渲染为空串；重复写 `entityName` 会把姓名再附加到编号后，这两种写法都不用于新编辑。
 - 每项素材/固定版本/用途只在【固定资产】绑定一次。镜头正文只使用稳定人物名、场景名和剧情道具名；为便于阅读与复查，正文中人物、道具首次出现处可写入同一素材的 inline mention 强调，mention 后必须保留原名（“mention＋一个空格＋姓名/道具名”，资源与名称共存，不得只留 mention 而删掉名字）；预览/提交按 assetId＋固定 assetVersion＋mediaType＋role 去重、不重复发送，但不得写渠道编号、节点名、资产名或文件名；版本或用途切换时先在【固定资产】新增独立映射，不在镜头正文补挂引用。
 - 有人物或场景参考图时，参考图已经承载脸型、发型、服饰等静态外观，【固定资产】和镜头正文不再复述这些外观。镜头正文仍须写清本镜动作、可见表情、持物、起始状态和末态，不能因为有参考图而删掉动态表演信息。
 

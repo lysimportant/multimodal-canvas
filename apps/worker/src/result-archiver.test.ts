@@ -485,8 +485,7 @@ describe('PrismaResultAssetArchiver', () => {
     expect(blob.puts).toHaveLength(1);
   });
 
-  it('does not extend retention on retry and cannot recreate an expired generated asset', async () => {
-    const clock = vi.spyOn(Date, 'now');
+  it('reuses archived generated asset idempotently without enforcing expiration metadata', async () => {
     const blob = createBlobStore();
     const state = statefulPrisma();
     const archiver = new PrismaResultAssetArchiver(state.prisma, { blobStore: blob });
@@ -499,22 +498,14 @@ describe('PrismaResultAssetArchiver', () => {
         mediaType: 'text' as const,
         mimeType: 'text/plain',
         content: Buffer.from('retained'),
-        metadata: { expiredAt: '2000-01-01T00:00:00.000Z', expiresAt: '2099-01-01T00:00:00.000Z' },
+        metadata: { expiredAt: '2000-01-01T00:00:00.000Z', expiresAt: '2000-01-02T00:00:00.000Z' },
       },
     };
-    try {
-      const first = await archiver.archive(input);
-      const expiresAt = Date.parse(String(first?.metadata?.expiresAt));
-      clock.mockReturnValue(expiresAt - 1);
-      expect(await archiver.archive(input)).toEqual(first);
-      expect(first?.metadata?.expiredAt).toBeUndefined();
-      clock.mockReturnValue(expiresAt);
-      await expect(archiver.archive(input)).rejects.toThrow('生成资源已到期销毁');
-      expect(state.transactions).toBe(1);
-      expect(blob.puts).toHaveLength(1);
-    } finally {
-      clock.mockRestore();
-    }
+    const first = await archiver.archive(input);
+    expect(first?.metadata?.expiredAt).toBeUndefined();
+    expect(await archiver.archive(input)).toEqual(first);
+    expect(state.transactions).toBe(1);
+    expect(blob.puts).toHaveLength(1);
   });
 
   it('rejects different content for an existing archive identity', async () => {
