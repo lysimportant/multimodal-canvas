@@ -199,6 +199,8 @@ describe('画布无状态 Streamable HTTP MCP', () => {
     expect(client.getInstructions()).toContain('每项素材/固定版本/用途只在【固定资产】绑定一次');
     expect(client.getInstructions()).toContain('镜头正文只使用稳定人物名、场景名和剧情道具名');
     expect(client.getInstructions()).toContain('随后直接写“0–3秒：画面、动作、对白、声音……”');
+    expect(client.getInstructions()).toContain('其时间轴必须从 00:00（0 秒）起算');
+    expect(client.getInstructions()).toContain('禁止把整集累计时间码');
     expect(client.getInstructions()).toContain('不增加【分镜】、【镜头N】、【时间】或【镜头】包装');
     expect(client.getInstructions()).toContain('内部剧本和分镜脚本的编号不受影响');
     expect(client.getInstructions()).toContain('不宣称所有引擎的官方指南一律禁用镜号');

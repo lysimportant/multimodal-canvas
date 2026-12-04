@@ -232,6 +232,77 @@ function videoIncomingBindingSignature(canvas: CanvasDocument, targetNodeId: str
 }
 
 const TIMESTAMP_SEGMENT_LINE_RE = /^((?:\d{1,2}:\d{2}[–-]\d{1,2}:\d{2}|\d+[–-]\d+)\s*秒)/;
+const TIMESTAMP_SEGMENT_RANGE_RE = /^((\d{1,2}:\d{2}|\d+)\s*[–-]\s*(\d{1,2}:\d{2}|\d+)\s*秒)/;
+
+function parseTimestampSeconds(token: string): number {
+  if (token.includes(':')) {
+    const [minStr, secStr] = token.split(':');
+    return Number(minStr) * 60 + Number(secStr);
+  }
+  return Number(token);
+}
+
+function parsePositiveDurationSeconds(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
+  if (typeof raw === 'string') {
+    const matched = /^\s*(\d+(?:\.\d+)?)\s*(?:s|sec|秒)?\s*$/i.exec(raw);
+    if (matched) {
+      const value = Number(matched[1]);
+      if (Number.isFinite(value) && value > 0) return value;
+    }
+  }
+  return undefined;
+}
+
+/** 校验视频节点时间轴：每个视频节点独立对应一次视频生成，若含时间段起止行，首个时间段必须从 00:00（0 秒）起算、单调递增，且不得超过节点配置的 duration。 */
+function validateVideoSegmentTimeline(
+  nodeId: string,
+  text: string,
+  declaredDuration: number | undefined,
+): void {
+  const segments: Array<{ header: string; start: number; end: number }> = [];
+  for (const rawLine of text.split('\n')) {
+    const matched = TIMESTAMP_SEGMENT_RANGE_RE.exec(rawLine.trimStart());
+    if (!matched) continue;
+    segments.push({
+      header: matched[1]!,
+      start: parseTimestampSeconds(matched[2]!),
+      end: parseTimestampSeconds(matched[3]!),
+    });
+  }
+  if (segments.length === 0) return;
+
+  if (segments[0]!.start !== 0) {
+    throw new CanvasOperationError(
+      'invalid_operation',
+      `视频节点 ${nodeId} 的首个时间段「${segments[0]!.header}」未从 00:00（0 秒）开始；每个视频节点独立对应一次视频生成，时间轴必须从 00:00 起算（如 00:00–00:30），禁止写入跨段或整集累计时间码`,
+    );
+  }
+
+  let prevEnd = 0;
+  for (const seg of segments) {
+    if (seg.end <= seg.start) {
+      throw new CanvasOperationError(
+        'invalid_operation',
+        `视频节点 ${nodeId} 的时间段「${seg.header}」结束时间必须大于开始时间`,
+      );
+    }
+    if (seg.start < prevEnd) {
+      throw new CanvasOperationError(
+        'invalid_operation',
+        `视频节点 ${nodeId} 的时间段「${seg.header}」与前一段重叠或倒退`,
+      );
+    }
+    prevEnd = seg.end;
+  }
+
+  if (declaredDuration !== undefined && prevEnd > declaredDuration) {
+    throw new CanvasOperationError(
+      'invalid_operation',
+      `视频节点 ${nodeId} 的时间段结束于 ${prevEnd} 秒，超过该节点单次生成时长 ${declaredDuration} 秒；每个视频节点时间轴必须从 00:00 起算且不超过本节点时长`,
+    );
+  }
+}
 
 /** 校验分时间段视频提示词：正文（首个时间段起，对白引号「…」之外的全部内容，含镜头首行、动作描写、说话人标注、【连续性】与声音行）中每一次出现已绑定固定资产名称（不含人物占位图），都必须紧贴前置对应的 inline mention（mention＋空格＋原名）。 */
 function validateVideoSegmentInlineMentions(
@@ -389,11 +460,25 @@ async function validateVideoMentionEdges(
     const prevNode = previousNodes.get(node.id);
     const promptChanged =
       JSON.stringify(prevNode?.data.promptDocument ?? null) !==
-      JSON.stringify(node.data.promptDocument ?? null);
+        JSON.stringify(node.data.promptDocument ?? null) ||
+      (prevNode?.data.prompt ?? '') !== (node.data.prompt ?? '');
     const incomingChanged =
       videoIncomingBindingSignature(previous, node.id) !==
       videoIncomingBindingSignature(next, node.id);
     if (!promptChanged && !incomingChanged) continue;
+
+    if (promptChanged) {
+      const timelineText = node.data.promptDocument?.blocks
+        ? node.data.promptDocument.blocks
+            .map((block) => (block.type === 'text' ? block.text : ''))
+            .join('')
+        : (node.data.prompt ?? '');
+      validateVideoSegmentTimeline(
+        node.id,
+        timelineText,
+        parsePositiveDurationSeconds(node.data.parameters?.duration),
+      );
+    }
 
     const mediaMentions = (node.data.promptDocument?.blocks ?? []).filter(
       (block): block is PromptMention =>

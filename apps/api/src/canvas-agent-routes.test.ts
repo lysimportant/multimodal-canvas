@@ -1370,7 +1370,7 @@ describe('项目 Agent 路由与官方 MCP Client 集成', () => {
       },
     ];
 
-    // 1) 00:25–00:30 秒同段中第二次出现（如说话人标注“江迟（公事公办）：”）漏插 inline mention -> 必须 400 invalid_operation 拒绝
+    // 1) 00:00–00:05 秒同段中第二次出现（如说话人标注“江迟（公事公办）：”）漏插 inline mention -> 必须 400 invalid_operation 拒绝
     const badRes = await f.app.inject({
       method: 'POST',
       url: `${f.projectPath}/canvas/operations`,
@@ -1382,13 +1382,14 @@ describe('项目 Agent 路由与官方 MCP Client 集成', () => {
             type: 'update_node',
             nodeId: 'video-seg',
             data: {
+              parameters: { duration: 30 },
               prompt:
-                '00:25–00:30 秒 中景，朝客厅。\n江迟打开门，陈念抬头。江迟（公事公办）：「走了。」',
+                '00:00–00:05 秒 中景，朝客厅。\n江迟打开门，陈念抬头。江迟（公事公办）：「走了。」',
               promptDocument: {
                 version: 1,
                 blocks: [
                   ...fixedHeader,
-                  { type: 'text', text: '00:25–00:30 秒 中景，35mm，玄关侧，朝' },
+                  { type: 'text', text: '00:00–00:05 秒 中景，35mm，玄关侧，朝' },
                   m('m-l1', livingroom.id, '客厅'),
                   { type: 'text', text: ' 客厅，浅景深，平视。\n' },
                   m('m-j1', jiangchi.id, '江迟'),
@@ -1407,10 +1408,76 @@ describe('项目 Agent 路由与官方 MCP Client 集成', () => {
     });
     expect(badRes.statusCode).toBe(400);
     expect(badRes.json().code).toBe('invalid_operation');
-    expect(badRes.json().error).toContain('00:25–00:30 秒');
+    expect(badRes.json().error).toContain('00:00–00:05 秒');
     expect(badRes.json().error).toContain('江迟');
 
-    // 2) 正文中对白引号「…」之外每一次出现（含同段重复、说话人标注、【连续性】与声音行）均紧贴前置 inline mention，对白引号「江迟在客厅吗」与人物占位图不误报 -> 放行
+    // 2) 非零起点（如整集累计时间码 01:30–01:35 秒）-> 必须 400 invalid_operation 拒绝
+    const badNonZeroStart = await f.app.inject({
+      method: 'POST',
+      url: `${f.projectPath}/canvas/operations`,
+      headers: f.headers,
+      payload: {
+        revision: base.canvas.revision,
+        operations: [
+          {
+            type: 'update_node',
+            nodeId: 'video-seg',
+            data: {
+              parameters: { duration: 30 },
+              prompt: '01:30–01:35 秒 近景。\n陈念抬头。',
+              promptDocument: {
+                version: 1,
+                blocks: [
+                  ...fixedHeader,
+                  { type: 'text', text: '01:30–01:35 秒 近景。\n' },
+                  m('m-c1', chennian.id, '陈念'),
+                  { type: 'text', text: ' 陈念抬头。' },
+                ],
+              },
+            },
+          },
+        ],
+      },
+    });
+    expect(badNonZeroStart.statusCode).toBe(400);
+    expect(badNonZeroStart.json().code).toBe('invalid_operation');
+    expect(badNonZeroStart.json().error).toContain('00:00');
+
+    // 3) 末段超过节点 duration（30 秒节点写了 00:25–00:35 秒）-> 必须 400 invalid_operation 拒绝
+    const badOverDuration = await f.app.inject({
+      method: 'POST',
+      url: `${f.projectPath}/canvas/operations`,
+      headers: f.headers,
+      payload: {
+        revision: base.canvas.revision,
+        operations: [
+          {
+            type: 'update_node',
+            nodeId: 'video-seg',
+            data: {
+              parameters: { duration: 30 },
+              prompt: '00:00–00:25 秒 近景。\n陈念抬头。\n\n00:25–00:35 秒 近景。\n陈念点头。',
+              promptDocument: {
+                version: 1,
+                blocks: [
+                  ...fixedHeader,
+                  { type: 'text', text: '00:00–00:25 秒 近景。\n' },
+                  m('m-c1', chennian.id, '陈念'),
+                  { type: 'text', text: ' 陈念抬头。\n\n00:25–00:35 秒 近景。\n' },
+                  m('m-c2', chennian.id, '陈念'),
+                  { type: 'text', text: ' 陈念点头。' },
+                ],
+              },
+            },
+          },
+        ],
+      },
+    });
+    expect(badOverDuration.statusCode).toBe(400);
+    expect(badOverDuration.json().code).toBe('invalid_operation');
+    expect(badOverDuration.json().error).toContain('30 秒');
+
+    // 4) 时间轴从 00:00 起算且不超节点 duration、正文中对白引号「…」之外每一次出现均紧贴前置 inline mention，对白引号「江迟在客厅吗」与人物占位图不误报 -> 放行
     const okSaved = await call<{ canvas: CanvasDocument }>(f.client, 'apply_canvas_operations', {
       revision: base.canvas.revision,
       operations: [
@@ -1418,13 +1485,14 @@ describe('项目 Agent 路由与官方 MCP Client 集成', () => {
           type: 'update_node',
           nodeId: 'video-seg',
           data: {
+            parameters: { duration: 30 },
             prompt:
-              '00:25–00:30 秒 中景，朝客厅。\n江迟打开门看见陈念。江迟（公事公办）：「走了。」\n\n00:30–00:35 秒 近景。\n陈念轻声说：「江迟在客厅吗？」',
+              '00:00–00:05 秒 中景，朝客厅。\n江迟打开门看见陈念。江迟（公事公办）：「走了。」\n\n00:05–00:10 秒 近景。\n陈念轻声说：「江迟在客厅吗？」',
             promptDocument: {
               version: 1,
               blocks: [
                 ...fixedHeader,
-                { type: 'text', text: '00:25–00:30 秒 中景，35mm，玄关侧，朝' },
+                { type: 'text', text: '00:00–00:05 秒 中景，35mm，玄关侧，朝' },
                 m('m-l1', livingroom.id, '客厅'),
                 { type: 'text', text: ' 客厅，浅景深，平视。\n' },
                 m('m-j1', jiangchi.id, '江迟'),
@@ -1440,7 +1508,7 @@ describe('项目 Agent 路由与官方 MCP Client 集成', () => {
                 m('m-c2', chennian.id, '陈念'),
                 { type: 'text', text: ' 陈念对视；切出：切向' },
                 m('m-c3', chennian.id, '陈念'),
-                { type: 'text', text: ' 陈念近景。\n声音：开门轻响。\n\n00:30–00:35 秒 近景。\n' },
+                { type: 'text', text: ' 陈念近景。\n声音：开门轻响。\n\n00:05–00:10 秒 近景。\n' },
                 m('m-c4', chennian.id, '陈念'),
                 { type: 'text', text: ' 陈念低声问：「江迟在客厅吗？」\n声音：' },
                 m('m-l3', livingroom.id, '客厅'),

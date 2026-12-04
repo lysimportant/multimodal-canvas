@@ -226,6 +226,8 @@ describe('画布 MCP 工具契约', () => {
       expect(description).toContain('资源与名称共存');
       expect(description).toContain('按资产去重、不重复发送');
       expect(description).toContain('随后直接写“0–3秒：画面、动作、对白、声音……”');
+      expect(description).toContain('其时间轴必须从 00:00（0 秒）起算');
+      expect(description).toContain('禁止把整集累计时间码');
       expect(description).toContain('不增加【分镜】、【镜头N】、【时间】或【镜头】包装');
       expect(description).toContain('内部剧本和分镜脚本的编号不受影响');
       expect(description).toContain('不宣称所有引擎的官方指南一律禁用镜号');
