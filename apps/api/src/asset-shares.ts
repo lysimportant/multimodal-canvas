@@ -8,9 +8,9 @@ import {
   timingSafeEqual,
 } from 'node:crypto';
 
-/** 无数据库分享链接的固定有效期，单位为毫秒；需要单条撤销时应改用持久分享记录。 */
+/** 可选有限期无数据库分享链接的默认参考有效期（7 天），默认分享不设过期时间。 */
 export const ASSET_SHARE_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
-/** 密码解锁授权的最长有效期，最终到期时间不得超过原分享。 */
+/** 密码解锁授权的最长有效期，有期限分享时最终到期时间不得超过原分享。 */
 export const ASSET_SHARE_ACCESS_TTL_MS = 60 * 60 * 1_000;
 
 /** 无密码分享的兼容格式；现有调用方和旧服务继续只识别该版本。 */
@@ -34,13 +34,13 @@ const ACCESS_TOKEN_VERSION = 'a1';
 const ACCESS_TOKEN_PURPOSE = 'asset-share-access';
 const ACCESS_TOKEN_PATTERN = /^a1\.[A-Za-z0-9_-]{20,2048}\.[A-Za-z0-9_-]{43}$/;
 
-/** 分享令牌只定位一个所有者的一项资产版本，不承载项目或生成信息。 */
+/** 分享令牌只定位一个所有者的一项资产版本，不承载项目或生成信息；省略 expiresAt 表示永久有效。 */
 export type AssetShareTokenPayload = {
   purpose: typeof TOKEN_PURPOSE;
   assetId: string;
   ownerId: string;
   version: number;
-  expiresAt: number;
+  expiresAt?: number;
   password?: {
     algorithm: 'scrypt';
     salt: string;
@@ -158,16 +158,22 @@ export async function verifyAssetSharePassword(
  */
 export function createAssetShareAccessToken(
   shareToken: string,
-  shareExpiresAt: number,
+  shareExpiresAt: number | undefined,
   secret: string,
   now = Date.now(),
 ): { accessToken: string; expiresAt: number } {
   if (!TOKEN_PATTERN.test(shareToken)) throw new TypeError('asset share token is invalid');
   if (!secret.trim()) throw new Error('asset share secret is required');
-  if (!Number.isSafeInteger(shareExpiresAt) || shareExpiresAt <= now) {
+  if (
+    shareExpiresAt !== undefined &&
+    (!Number.isSafeInteger(shareExpiresAt) || shareExpiresAt <= now)
+  ) {
     throw new TypeError('asset share expiration is invalid');
   }
-  const expiresAt = Math.min(shareExpiresAt, now + ASSET_SHARE_ACCESS_TTL_MS);
+  const expiresAt =
+    shareExpiresAt === undefined
+      ? now + ASSET_SHARE_ACCESS_TTL_MS
+      : Math.min(shareExpiresAt, now + ASSET_SHARE_ACCESS_TTL_MS);
   const payload: AssetShareAccessTokenPayload = {
     purpose: ACCESS_TOKEN_PURPOSE,
     shareTokenDigest: shareTokenDigest(shareToken),
@@ -180,11 +186,11 @@ export function createAssetShareAccessToken(
 }
 
 /**
- * 校验解锁授权签名、用途、原分享摘要和双重到期边界。
+ * 校验解锁授权签名、用途、原分享摘要和到期边界。
  *
  * @param accessToken - 未信任的查询参数。
  * @param shareToken - 当前请求携带且已验证的原始分享令牌。
- * @param shareExpiresAt - 当前分享毫秒级到期时间。
+ * @param shareExpiresAt - 当前分享毫秒级到期时间；永久分享为 undefined。
  * @param secret - 签发端使用的稳定服务端密钥。
  * @param now - 用于判断到期的毫秒时间戳，默认当前时间。
  * @returns 校验后的授权载荷，无效时返回 undefined。
@@ -192,7 +198,7 @@ export function createAssetShareAccessToken(
 export function verifyAssetShareAccessToken(
   accessToken: unknown,
   shareToken: string,
-  shareExpiresAt: number,
+  shareExpiresAt: number | undefined,
   secret: string | undefined,
   now = Date.now(),
 ): AssetShareAccessTokenPayload | undefined {
@@ -224,7 +230,7 @@ export function verifyAssetShareAccessToken(
       typeof payload.shareTokenDigest !== 'string' ||
       !Number.isSafeInteger(payload.expiresAt) ||
       Number(payload.expiresAt) <= now ||
-      Number(payload.expiresAt) > shareExpiresAt
+      (shareExpiresAt !== undefined && Number(payload.expiresAt) > shareExpiresAt)
     ) {
       return undefined;
     }
@@ -317,8 +323,8 @@ export function verifyAssetShareToken(
       !payload.ownerId ||
       !Number.isSafeInteger(payload.version) ||
       Number(payload.version) < 1 ||
-      !Number.isSafeInteger(payload.expiresAt) ||
-      Number(payload.expiresAt) <= now
+      (payload.expiresAt !== undefined &&
+        (!Number.isSafeInteger(payload.expiresAt) || Number(payload.expiresAt) <= now))
     ) {
       return undefined;
     }

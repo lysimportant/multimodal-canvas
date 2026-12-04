@@ -220,7 +220,7 @@ const descriptions: Record<keyof typeof schemas, string> = {
     '仅在需要视觉核验、用户明确要求看图或需要原图备份时读取当前项目或已绑定素材的一版图片，返回原生 MCP image block，供支持图片的客户端直接预览，无需浏览器或桌面控制。已知 assetId@version 时直接调用 get_image 核对该固定版本的可读性、内容和用途；只有在缺 ID/版本或确认不可读时才定向检索候选。MCP 不能自动语义匹配。支持PNG/JPEG/WebP/GIF。variant 默认为 preview：超过约2MiB时返回长边不超过640像素的缩略图，structuredContent.derivative=thumbnail。核验细节或备份原图时显式传 variant:original，返回指定版本的完整原图，绝不静默降为缩略图，并附 sourceSizeBytes、sourceSha256；该选项沿用相同的项目、版本与文件权限检查。缩略预览不是原图备份；客户端不支持图片或拦截浏览器时应报告客户端边界，不误报生成失败，不关闭安全检查。视频不作为图片读取。' +
     CANVAS_ASSET_DELIVERY_INSTRUCTIONS,
   create_asset_share_link:
-    '为当前项目素材或当前画布已绑定的本人素材创建固定版本的分享链接。必填 assetId、version；只返回 url、expiresAt 及版本/类型/大小元数据，不返回图片字节，不生成缩略图或另存文件，不调用生成。链接有效期7天，持链接者可读该固定版本；素材删除、归档或所有者停用后失效。地址由 CANVAS_WEB_URL 部署配置生成，本地部署返回本地地址，服务器部署返回服务器对外地址；不接受自定义主机、路径、令牌或URL，不把登录/MCP连接凭据放入链接。生产分享配置缺失时报告配置错误，不猜地址。' +
+    '为当前项目素材或当前画布已绑定的本人素材创建固定版本的分享链接。必填 assetId、version；只返回 url、expiresAt（默认 null，永久有效）及版本/类型/大小元数据，不返回图片字节，不生成缩略图或另存文件，不调用生成。链接默认永久有效，持链接者可读该固定版本；素材删除、归档或所有者停用后失效。地址由 CANVAS_WEB_URL 部署配置生成，本地部署返回本地地址，服务器部署返回服务器对外地址；不接受自定义主机、路径、令牌或URL，不把登录/MCP连接凭据放入链接。生产分享配置缺失时报告配置错误，不猜地址。' +
     CANVAS_ASSET_DELIVERY_INSTRUCTIONS,
   apply_canvas_operations:
     '使用 get_canvas 返回的最新 revision 原子提交最多100个操作，素材校验只覆盖本批新增或改绑的引用，运行另校验目标和实际依赖。参数形状 {"revision":0,"operations":[...]}，操作类型为 create_node、update_node、connect_nodes、disconnect_edge、replace_edge、move_node、delete_node、upsert_group。delete_node 形状 {"type":"delete_node","nodeId":"node-1"}（级联删除该节点所有连线并从分组 nodeIds 中移除）；upsert_group 形状 {"type":"upsert_group","group":{"id":"grp-1","name":"归档","position":{"x":0,"y":0},"width":800,"height":600,"nodeIds":["node-1"]}}（按 group.id 新建或更新分组，成员节点必须存在）。' +

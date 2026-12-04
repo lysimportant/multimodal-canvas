@@ -142,7 +142,6 @@ import { resolveS3DownloadMode, type S3DownloadMode } from './upload-transport';
 import { resolveApiProxyTrust } from './proxy-trust';
 import {
   createAssetShareAccessToken,
-  ASSET_SHARE_TTL_MS,
   createAssetShareToken,
   createPasswordProtectedAssetShareToken,
   isPasswordProtectedAssetShare,
@@ -4511,12 +4510,10 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       return reply.code(404).send({ error: 'asset version not found' });
     }
 
-    const expiresAt = Date.now() + ASSET_SHARE_TTL_MS;
     const tokenInput = {
       assetId: asset.id,
       ownerId: principal.userId,
       version: selected.version,
-      expiresAt,
     };
     const token = body.data.password
       ? await createPasswordProtectedAssetShareToken(
@@ -4527,7 +4524,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       : createAssetShareToken(tokenInput, assetShareSecret);
     return reply.send({
       token,
-      expiresAt: new Date(expiresAt).toISOString(),
+      expiresAt: null,
       version: selected.version,
     });
   });
@@ -4570,7 +4567,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   const authorizePublicAssetShare = (
     share: ResolvedPublicAssetShare,
     accessToken: unknown,
-  ): { expiresAt: number; accessToken?: string } | undefined => {
+  ): { expiresAt?: number; accessToken?: string } | undefined => {
     if (!isPasswordProtectedAssetShare(share.payload)) {
       return { expiresAt: share.payload.expiresAt };
     }
@@ -4607,7 +4604,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         error: 'asset share password is invalid',
       });
     }
-    if (share.payload.expiresAt <= Date.now()) {
+    if (share.payload.expiresAt !== undefined && share.payload.expiresAt <= Date.now()) {
       return reply.code(404).send({ error: 'asset share not found or expired' });
     }
     const grant = createAssetShareAccessToken(
@@ -4651,7 +4648,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
             ? `${contentUrl}&access_token=${encodeURIComponent(grant.accessToken)}`
             : contentUrl,
         },
-        expiresAt: new Date(grant.expiresAt).toISOString(),
+        expiresAt: grant.expiresAt === undefined ? null : new Date(grant.expiresAt).toISOString(),
       };
       reply
         .header('cache-control', 'no-store')

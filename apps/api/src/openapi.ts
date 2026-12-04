@@ -1591,7 +1591,7 @@ export const openApiDocument = {
           },
         },
         responses: {
-          '200': response('固定版本的七天分享令牌', {
+          '200': response('固定版本的分享令牌（默认永久有效）', {
             type: 'object',
             required: ['token', 'expiresAt', 'version'],
             properties: {
@@ -1601,7 +1601,7 @@ export const openApiDocument = {
                 maxLength: 4096,
                 pattern: '^[A-Za-z0-9_.-]+$',
               },
-              expiresAt: { type: 'string', format: 'date-time' },
+              expiresAt: { oneOf: [{ type: 'string', format: 'date-time' }, { type: 'null' }] },
               version: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
             },
             additionalProperties: false,
@@ -1655,7 +1655,7 @@ export const openApiDocument = {
                 },
                 additionalProperties: false,
               },
-              expiresAt: { type: 'string', format: 'date-time' },
+              expiresAt: { oneOf: [{ type: 'string', format: 'date-time' }, { type: 'null' }] },
             },
             additionalProperties: false,
           }),

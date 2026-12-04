@@ -30,7 +30,7 @@ describe('画布 MCP 工具契约', () => {
     const sharing = byName.get('create_asset_share_link')!;
     expect(sharing.description).toContain('CANVAS_WEB_URL');
     expect(sharing.description).toContain('不返回图片字节');
-    expect(sharing.description).toContain('有效期7天');
+    expect(sharing.description).toContain('默认永久有效');
     expect(sharing.description).toContain('不默认嵌图');
     expect(sharing.annotations).toMatchObject({
       readOnlyHint: false,

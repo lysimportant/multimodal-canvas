@@ -4,7 +4,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
 import { MemoryAssetStore } from './assets';
-import { ASSET_SHARE_TTL_MS, verifyAssetShareToken } from './asset-shares';
+import { verifyAssetShareToken } from './asset-shares';
 import { TestAuthContext } from './fixtures/auth-session';
 import { buildApp } from './fixtures/test-app';
 import { MemoryProjectStore } from './projects';
@@ -149,18 +149,18 @@ describe('Agent 固定素材链接交付', () => {
         mimeType: 'image/png',
         sizeBytes: firstBytes.byteLength,
       });
-      const value = result.structuredContent as { url: string; expiresAt: string };
+      const value = result.structuredContent as { url: string; expiresAt: string | null };
       expect(value.url).toMatch(/^http:\/\/localhost:8080\/share#token=/);
       expect(value.url).not.toContain(f.connection.token);
       expect(value.url).not.toContain(f.session.accessToken);
       expect(value.url).not.toContain('connection=');
-      expect(verifyAssetShareToken(shareToken(value.url), shareSecret)).toMatchObject({
+      expect(value.expiresAt).toBeNull();
+      expect(verifyAssetShareToken(shareToken(value.url), shareSecret)).toEqual({
+        purpose: 'asset-share',
         assetId: f.asset.id,
         ownerId: f.session.user.id,
         version: 1,
-        expiresAt: Date.parse(value.expiresAt),
       });
-      expect(Date.parse(value.expiresAt) - Date.now()).toBeGreaterThan(ASSET_SHARE_TTL_MS - 10_000);
       expect(get).not.toHaveBeenCalled();
       expect(read).not.toHaveBeenCalled();
       expect(thumbnail).not.toHaveBeenCalled();

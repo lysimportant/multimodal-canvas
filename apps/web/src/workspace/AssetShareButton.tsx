@@ -20,13 +20,13 @@ type ShareResponse = {
   version?: unknown;
 };
 
-/** 当前预览资源已创建的只读链接及其冻结版本、过期时间。 */
+/** 当前预览资源已创建的只读链接及其冻结版本、可选过期时间（null 表示永久有效）。 */
 type ShareRecord = {
   identity: string;
   passwordProtected: boolean;
   passwordRevision: number;
   url: string;
-  expiresAt: string;
+  expiresAt: string | null;
   version: number;
 };
 
@@ -53,13 +53,14 @@ export function resolveAssetShareVersion(asset: Asset): number | undefined {
     : undefined;
 }
 
-/** 判断分享记录是否已经到期，复制与复用前都必须重新检查。 */
+/** 判断分享记录是否已经到期，复制与复用前都必须重新检查；永久分享永不过期。 */
 function isShareExpired(share: ShareRecord, now = Date.now()): boolean {
+  if (share.expiresAt === null) return false;
   return Date.parse(share.expiresAt) <= now;
 }
 
 /**
- * 为当前资源版本创建七天只读分享链接，并在本次预览中复用未过期结果。
+ * 为当前资源版本创建只读分享链接（默认永久有效），并在本次预览中复用未过期结果。
  * @param asset 当前预览资源；必须有持久化资源 ID 和内容地址。
  * @param presentation 入口位置；节点悬浮栏不占用密码输入的布局空间。
  * @returns 分享按钮及挂载到 document.body 的分享浮层；只有用户点击才创建链接。
@@ -107,7 +108,7 @@ export function AssetShareButton({ asset, presentation = 'viewer' }: AssetShareB
   const shareExpired = Boolean(shareForIdentity && isShareExpired(shareForIdentity));
   const currentShare = shareExpired ? undefined : shareForIdentity;
   const expiresLabel = useMemo(() => {
-    if (!currentShare) return '';
+    if (!currentShare?.expiresAt) return '';
     return new Intl.DateTimeFormat('zh-CN', {
       dateStyle: 'medium',
       timeStyle: 'short',
@@ -199,7 +200,7 @@ export function AssetShareButton({ asset, presentation = 'viewer' }: AssetShareB
   );
 
   useEffect(() => {
-    if (!shareForIdentity) return;
+    if (!shareForIdentity?.expiresAt) return;
     const remaining = Date.parse(shareForIdentity.expiresAt) - Date.now();
     if (remaining <= 0) return;
     const timeout = window.setTimeout(
@@ -327,12 +328,15 @@ export function AssetShareButton({ asset, presentation = 'viewer' }: AssetShareB
               : undefined;
         throw new Error(detail || '分享创建失败（' + response.status + '）');
       }
+      const expiresAtValid =
+        result.expiresAt === null ||
+        (typeof result.expiresAt === 'string' &&
+          !Number.isNaN(Date.parse(result.expiresAt)) &&
+          Date.parse(result.expiresAt) > Date.now());
       if (
         typeof result.token !== 'string' ||
         !result.token ||
-        typeof result.expiresAt !== 'string' ||
-        Number.isNaN(Date.parse(result.expiresAt)) ||
-        Date.parse(result.expiresAt) <= Date.now() ||
+        !expiresAtValid ||
         !Number.isSafeInteger(result.version) ||
         Number(result.version) <= 0
       )
@@ -361,7 +365,7 @@ export function AssetShareButton({ asset, presentation = 'viewer' }: AssetShareB
         passwordProtected: requestedPassword !== '',
         passwordRevision: expectedPasswordRevision,
         url: shareUrl.toString(),
-        expiresAt: result.expiresAt,
+        expiresAt: typeof result.expiresAt === 'string' ? result.expiresAt : null,
         version: Number(result.version),
       };
       requestRef.current = null;
@@ -478,7 +482,9 @@ export function AssetShareButton({ asset, presentation = 'viewer' }: AssetShareB
                 : '可复制链接发送给其他人'}
           </p>
           <p className="asset-share-note">
-            当前第 {currentShare.version} 版，默认 7 天有效，将于 {expiresLabel} 到期。
+            {currentShare.expiresAt
+              ? `当前第 ${currentShare.version} 版，将于 ${expiresLabel} 到期。`
+              : `当前第 ${currentShare.version} 版，永久有效（删除或归档资源后失效）。`}
           </p>
           <p className="asset-share-note">
             {currentShare.passwordProtected

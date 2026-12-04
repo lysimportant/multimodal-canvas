@@ -440,4 +440,21 @@ describe('公开资源分享预览', () => {
     expect(HTMLMediaElement.prototype.pause).toHaveBeenCalled();
     expect(screen.getByRole('alert')).toHaveTextContent('分享链接已失效');
   });
+
+  it('永久有效分享（expiresAt: null）正常渲染且不触发过期失效', async () => {
+    vi.useFakeTimers();
+    const response = { ...makeShare('image'), expiresAt: null };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(response)));
+    render(<PublicAssetSharePage token={token} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByRole('heading', { name: '分享的作品' })).toBeInTheDocument();
+    expect(screen.getByText(/永久有效/)).toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10 * 24 * 60 * 60 * 1_000);
+    });
+    expect(screen.getByRole('heading', { name: '分享的作品' })).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
 });

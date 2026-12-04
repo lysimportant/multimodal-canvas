@@ -20,7 +20,7 @@ const publicShareSchema = z.object({
     version: z.number().int().positive(),
     contentUrl: z.string(),
   }),
-  expiresAt: z.string().datetime(),
+  expiresAt: z.string().datetime().nullable(),
 });
 
 /** 当前链接的已验证展示内容；文字由公开内容接口单独读取。 */
@@ -145,9 +145,9 @@ function PublicAssetShareContent({ token }: { token: string }) {
         text = await content.text();
       }
       if (abort.signal.aborted) return;
-      const remaining =
-        Math.min(Date.parse(result.expiresAt), grant ? Date.parse(grant.expiresAt) : Infinity) -
-        Date.now();
+      const shareDeadline = result.expiresAt ? Date.parse(result.expiresAt) : Infinity;
+      const grantDeadline = grant ? Date.parse(grant.expiresAt) : Infinity;
+      const remaining = Math.min(shareDeadline, grantDeadline) - Date.now();
       if (remaining <= 0) {
         if (grant) {
           setGrant(undefined);
@@ -157,17 +157,19 @@ function PublicAssetShareContent({ token }: { token: string }) {
         throw new Error(shareFailure(410));
       }
       setShare({ ...result, contentUrl: contentUrl.href, text });
-      expirationTimer = setTimeout(
-        () => {
-          setShare(undefined);
-          setImageExpanded(false);
-          if (grant) {
-            setGrant(undefined);
-            setUnlockError('本次查看已到期，请重新输入密码解锁。');
-          } else setError(shareFailure(410));
-        },
-        Math.min(remaining, 2_147_483_647),
-      );
+      if (Number.isFinite(remaining)) {
+        expirationTimer = setTimeout(
+          () => {
+            setShare(undefined);
+            setImageExpanded(false);
+            if (grant) {
+              setGrant(undefined);
+              setUnlockError('本次查看已到期，请重新输入密码解锁。');
+            } else setError(shareFailure(410));
+          },
+          Math.min(remaining, 2_147_483_647),
+        );
+      }
     })().catch((reason: unknown) => {
       if (!abort.signal.aborted)
         setError(reason instanceof Error ? reason.message : '分享资源加载失败，请重试。');
@@ -297,10 +299,16 @@ function PublicAssetShareContent({ token }: { token: string }) {
               <h1>{share.asset.name}</h1>
               <p>
                 {mediaLabels[share.asset.mediaType]} · 版本 {share.asset.version} ·{' '}
-                {grant ? '本次查看有效至' : '有效至'}{' '}
-                <time dateTime={share.expiresAt}>
-                  {new Date(share.expiresAt).toLocaleString('zh-CN', { hour12: false })}
-                </time>
+                {share.expiresAt ? (
+                  <>
+                    {grant ? '本次查看有效至' : '有效至'}{' '}
+                    <time dateTime={share.expiresAt}>
+                      {new Date(share.expiresAt).toLocaleString('zh-CN', { hour12: false })}
+                    </time>
+                  </>
+                ) : (
+                  '永久有效'
+                )}
               </p>
             </div>
             <a

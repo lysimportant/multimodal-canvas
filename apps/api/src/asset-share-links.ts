@@ -1,27 +1,39 @@
-import { ASSET_SHARE_TTL_MS, createAssetShareToken } from './asset-shares';
+import { createAssetShareToken } from './asset-shares';
 
 /**
- * 从可信部署配置生成固定版本的七天分享页链接，不读取文件或使用请求 Host。
+ * 从可信部署配置生成固定版本的分享页链接（默认永久有效），不读取文件或使用请求 Host。
  * 分享令牌只放 URL fragment；未配置签名密钥或地址无效时不创建链接。
  */
 export function createAssetShareLink(
   input: { assetId: string; ownerId: string; version: number },
-  options: { secret?: string; webUrl?: string; allowLocalDefault?: boolean; now?: number },
-): { url: string; expiresAt: string; version: number } | undefined {
+  options: {
+    secret?: string;
+    webUrl?: string;
+    allowLocalDefault?: boolean;
+    now?: number;
+    ttlMs?: number;
+  },
+): { url: string; expiresAt: string | null; version: number } | undefined {
   if (!options.secret?.trim()) return undefined;
   const origin = validatedShareOrigin(options.webUrl, options.allowLocalDefault);
   if (!origin) return undefined;
 
-  const expiresAt = (options.now ?? Date.now()) + ASSET_SHARE_TTL_MS;
+  const expiresAt =
+    options.ttlMs !== undefined ? (options.now ?? Date.now()) + options.ttlMs : undefined;
   const token = createAssetShareToken(
-    { assetId: input.assetId, ownerId: input.ownerId, version: input.version, expiresAt },
+    {
+      assetId: input.assetId,
+      ownerId: input.ownerId,
+      version: input.version,
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
+    },
     options.secret,
   );
   const url = new URL('/share', origin);
   url.hash = `token=${encodeURIComponent(token)}`;
   return {
     url: url.toString(),
-    expiresAt: new Date(expiresAt).toISOString(),
+    expiresAt: expiresAt !== undefined ? new Date(expiresAt).toISOString() : null,
     version: input.version,
   };
 }

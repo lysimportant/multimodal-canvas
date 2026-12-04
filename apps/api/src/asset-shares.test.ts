@@ -181,12 +181,23 @@ describe('asset share routes', () => {
     await store.createVersion(asset.id, { content: Buffer.from('version-two') }, { ownerId });
     const issued = await issueShare(app, asset.id);
     expect(issued.statusCode).toBe(200);
-    const share = issued.json<{ token: string; expiresAt: string; version: number }>();
+    const share = issued.json<{ token: string; expiresAt: string | null; version: number }>();
     expect(share.version).toBe(2);
     expect(share.token).toMatch(/^v1\./);
     expect(share.token).not.toContain(asset.id);
     expect(share.token).not.toContain(ownerId);
-    expect(Date.parse(share.expiresAt) - Date.now()).toBeGreaterThan(6.99 * 24 * 60 * 60 * 1_000);
+    expect(share.expiresAt).toBeNull();
+    expect(
+      verifyAssetShareToken(
+        share.token,
+        shareSecret,
+        Date.now() + 100 * 365 * 24 * 60 * 60 * 1_000,
+      ),
+    ).toMatchObject({
+      assetId: asset.id,
+      ownerId,
+      version: 2,
+    });
 
     await store.createVersion(asset.id, { content: Buffer.from('version-three') }, { ownerId });
     const metadata = await app.inject({
@@ -229,7 +240,7 @@ describe('asset share routes', () => {
     expect(issued.headers['cache-control']).toBe('no-store');
     expect(issued.json()).toEqual({
       token: expect.stringMatching(/^v1\./),
-      expiresAt: expect.any(String),
+      expiresAt: null,
       version: 1,
     });
     const token = issued.json<{ token: string }>().token;
@@ -273,9 +284,10 @@ describe('asset share routes', () => {
     const password = '  Preserve Spaces  ';
     const issued = await issueShare(app, asset.id, ownerId, { version: 1, password });
     expect(issued.statusCode).toBe(200);
-    const share = issued.json<{ token: string; expiresAt: string; version: number }>();
+    const share = issued.json<{ token: string; expiresAt: string | null; version: number }>();
     expect(share.token).toMatch(/^v2\./);
     expect(share.version).toBe(1);
+    expect(share.expiresAt).toBeNull();
 
     await store.createVersion(asset.id, { content: Buffer.from('latest-version') }, { ownerId });
     const contentLookup = vi.spyOn(store, 'getVersionContent');
@@ -335,8 +347,10 @@ describe('asset share routes', () => {
     expect(unlocked.headers['cache-control']).toBe('no-store');
     const grant = unlocked.json<{ accessToken: string; expiresAt: string }>();
     expect(grant.accessToken).toMatch(/^a1\./);
+    expect(Date.parse(grant.expiresAt) - Date.now()).toBeGreaterThan(
+      ASSET_SHARE_ACCESS_TTL_MS - 10_000,
+    );
     expect(Date.parse(grant.expiresAt) - Date.now()).toBeLessThanOrEqual(ASSET_SHARE_ACCESS_TTL_MS);
-    expect(Date.parse(grant.expiresAt)).toBeLessThanOrEqual(Date.parse(share.expiresAt));
     expect(contentLookup).not.toHaveBeenCalled();
 
     const metadata = await app.inject({

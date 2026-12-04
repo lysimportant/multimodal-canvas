@@ -34,41 +34,55 @@ describe('固定版本的分享页链接', () => {
     expect(url.hash).toMatch(/^#token=v1\./);
   });
 
-  it('复用既有分享令牌，版本、所有者、七天有效期可校验且到期即失效', () => {
+  it('默认生成永久有效分享令牌，并继续兼容显式七天有效期的到期校验', () => {
     const share = createAssetShareLink(input, {
       secret,
       webUrl: 'https://canvas.example.test',
       now,
     })!;
     const token = new URLSearchParams(new URL(share.url).hash.slice(1)).get('token')!;
-    const expiresAt = now + ASSET_SHARE_TTL_MS;
     expect(ASSET_SHARE_TTL_MS).toBe(7 * 24 * 60 * 60 * 1000);
     expect(share).toEqual({
       url: `https://canvas.example.test/share#token=${encodeURIComponent(token)}`,
-      expiresAt: new Date(expiresAt).toISOString(),
+      expiresAt: null,
       version: 3,
     });
     expect(verifyAssetShareToken(token, secret, now)).toEqual({
       purpose: 'asset-share',
       ...input,
-      expiresAt,
     });
-    expect(verifyAssetShareToken(token, secret, expiresAt - 1)).toBeDefined();
-    expect(verifyAssetShareToken(token, secret, expiresAt)).toBeUndefined();
+    expect(verifyAssetShareToken(token, secret, now + 100 * 365 * 24 * 60 * 60 * 1000)).toEqual({
+      purpose: 'asset-share',
+      ...input,
+    });
     expect(verifyAssetShareToken(token, 'another-synthetic-secret', now)).toBeUndefined();
     expect(share.url).not.toContain(input.assetId);
     expect(share.url).not.toContain(input.ownerId);
     expect(share.url).not.toContain(secret);
     expect(Object.keys(share).sort()).toEqual(['expiresAt', 'url', 'version']);
+
+    const timed = createAssetShareLink(input, {
+      secret,
+      webUrl: 'https://canvas.example.test',
+      now,
+      ttlMs: ASSET_SHARE_TTL_MS,
+    })!;
+    const timedToken = new URLSearchParams(new URL(timed.url).hash.slice(1)).get('token')!;
+    const expiresAt = now + ASSET_SHARE_TTL_MS;
+    expect(timed.expiresAt).toBe(new Date(expiresAt).toISOString());
+    expect(verifyAssetShareToken(timedToken, secret, expiresAt - 1)).toEqual({
+      purpose: 'asset-share',
+      ...input,
+      expiresAt,
+    });
+    expect(verifyAssetShareToken(timedToken, secret, expiresAt)).toBeUndefined();
   });
 
-  it('省略now时使用当前时间；重复签发不透明随机令牌', () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(now);
+  it('默认永久有效；重复签发不透明随机令牌', () => {
     const options = { secret, webUrl: 'https://canvas.example.test' };
     const first = createAssetShareLink(input, options)!;
     const second = createAssetShareLink(input, options)!;
-    expect(first.expiresAt).toBe(new Date(now + ASSET_SHARE_TTL_MS).toISOString());
+    expect(first.expiresAt).toBeNull();
     expect(first.url).not.toBe(second.url);
     expect(first.version).toBe(input.version);
   });
@@ -84,7 +98,6 @@ describe('固定版本的分享页链接', () => {
     expect(verifyAssetShareToken(token, secret, now)).toEqual({
       purpose: 'asset-share',
       ...input,
-      expiresAt: now + ASSET_SHARE_TTL_MS,
     });
   });
 

@@ -469,4 +469,17 @@ describe('AssetShareButton', () => {
     await waitFor(() => expect(auth.apiFetch).toHaveBeenCalledTimes(1));
     expect(auth.apiFetch.mock.calls[0]?.[1]?.body).toBe('{}');
   });
+
+  it('永久有效分享（expiresAt: null）正常复制并展示永久有效说明', async () => {
+    const writeText = mockClipboard();
+    auth.apiFetch.mockResolvedValue(
+      Response.json({ token: 'v1.permanent-share-token', expiresAt: null, version: 4 }),
+    );
+    render(<AssetShareButton asset={makeAsset()} />);
+
+    await userEvent.click(screen.getByRole('button', { name: '分享当前版本' }));
+    expect(await screen.findByText(/永久有效（删除或归档资源后失效）/)).toBeInTheDocument();
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/原分享链接已过期/)).toBeNull();
+  });
 });
