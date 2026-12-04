@@ -231,6 +231,148 @@ function videoIncomingBindingSignature(canvas: CanvasDocument, targetNodeId: str
   );
 }
 
+const TIMESTAMP_SEGMENT_LINE_RE = /^((?:\d{1,2}:\d{2}[–-]\d{1,2}:\d{2}|\d+[–-]\d+)\s*秒)/;
+
+/** 校验分时间段视频提示词：正文（首个时间段起，对白引号「…」之外的全部内容，含镜头首行、动作描写、说话人标注、【连续性】与声音行）中每一次出现已绑定固定资产名称（不含人物占位图），都必须紧贴前置对应的 inline mention（mention＋空格＋原名）。 */
+function validateVideoSegmentInlineMentions(
+  nodeId: string,
+  blocks: NonNullable<CanvasDocument['nodes'][number]['data']['promptDocument']>['blocks'],
+): void {
+  const fixedEntitiesByLabel = new Map<string, Set<string>>();
+  let inFixedAssets = false;
+  let headerEnded = false;
+  let atLineStart = true;
+
+  let bodyStartBlockIdx = -1;
+  let bodyStartCharIdx = -1;
+  for (let bi = 0; bi < blocks.length; bi += 1) {
+    const block = blocks[bi]!;
+    if (block.type === 'mention') {
+      if (block.mediaType !== 'text' && !block.placeholder && inFixedAssets && !headerEnded) {
+        const label = block.label.trim();
+        const role = block.semanticRole?.trim() ?? '';
+        if (label.length >= 2 && !label.includes('占位图') && !role.includes('占位图')) {
+          let ids = fixedEntitiesByLabel.get(label);
+          if (!ids) {
+            ids = new Set();
+            fixedEntitiesByLabel.set(label, ids);
+          }
+          ids.add(block.assetId);
+        }
+      }
+      atLineStart = false;
+      continue;
+    }
+
+    const lines = block.text.split('\n');
+    let offset = 0;
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i] ?? '';
+      const trimmed = line.trimStart();
+      const isLineStart = i > 0 || atLineStart;
+
+      if (!headerEnded) {
+        if (line.includes('【固定资产】')) inFixedAssets = true;
+        if (line.includes('【视频生成风格类型】')) headerEnded = true;
+      }
+
+      if (isLineStart && TIMESTAMP_SEGMENT_LINE_RE.test(trimmed)) {
+        headerEnded = true;
+        bodyStartBlockIdx = bi;
+        bodyStartCharIdx = offset;
+        break;
+      }
+      offset += line.length + 1;
+    }
+    if (bodyStartBlockIdx !== -1) break;
+    if (block.text.length > 0) atLineStart = block.text.endsWith('\n');
+  }
+
+  if (fixedEntitiesByLabel.size === 0 || bodyStartBlockIdx === -1) return;
+
+  const sortedLabels = [...fixedEntitiesByLabel.keys()].sort((a, b) => b.length - a.length);
+  let currentHeader = '';
+  let inDialogueQuote = false;
+  let prevMentionAssetId: string | null = null;
+  let bodyAtLineStart = true;
+
+  for (let bi = bodyStartBlockIdx; bi < blocks.length; bi += 1) {
+    const block = blocks[bi]!;
+    if (block.type === 'mention') {
+      prevMentionAssetId = block.mediaType !== 'text' && !block.placeholder ? block.assetId : null;
+      bodyAtLineStart = false;
+      continue;
+    }
+
+    const startOffset = bi === bodyStartBlockIdx ? bodyStartCharIdx : 0;
+    const text = startOffset > 0 ? block.text.slice(startOffset) : block.text;
+    const blockPrecededByMention = startOffset === 0 ? prevMentionAssetId : null;
+    prevMentionAssetId = null;
+
+    let pos = 0;
+    let lineStart = startOffset > 0 ? true : bodyAtLineStart;
+    while (pos < text.length) {
+      if (lineStart) {
+        const lineEnd = text.indexOf('\n', pos);
+        const line = (lineEnd === -1 ? text.slice(pos) : text.slice(pos, lineEnd)).trimStart();
+        const segMatch = TIMESTAMP_SEGMENT_LINE_RE.exec(line);
+        if (segMatch) currentHeader = segMatch[1]!;
+      }
+
+      const ch = text[pos]!;
+      if (ch === '\n') {
+        lineStart = true;
+        pos += 1;
+        continue;
+      }
+      if (ch === '「') {
+        inDialogueQuote = true;
+        lineStart = false;
+        pos += 1;
+        continue;
+      }
+      if (ch === '」') {
+        inDialogueQuote = false;
+        lineStart = false;
+        pos += 1;
+        continue;
+      }
+
+      if (!inDialogueQuote) {
+        let matchedLabel: string | null = null;
+        for (const label of sortedLabels) {
+          if (text.startsWith(label, pos)) {
+            matchedLabel = label;
+            break;
+          }
+        }
+        if (matchedLabel) {
+          const validIds = fixedEntitiesByLabel.get(matchedLabel)!;
+          const directlyMentioned =
+            blockPrecededByMention !== null &&
+            validIds.has(blockPrecededByMention) &&
+            (pos === 0 || (pos === 1 && text[0] === ' '));
+          if (!directlyMentioned) {
+            const loc = currentHeader ? `时间段「${currentHeader}」` : '正文';
+            throw new CanvasOperationError(
+              'invalid_operation',
+              `视频节点 ${nodeId} 的${loc}出现了未引用的已绑定固定资产名称「${matchedLabel}」；时间段正文中对白引号「…」之外每一次出现已绑定固定资产名称（含同段重复出现、说话人标注、【连续性】与声音行，不含人物占位图），都必须紧贴前置对应的「inline mention＋一个空格＋原名」`,
+            );
+          }
+          lineStart = false;
+          pos += matchedLabel.length;
+          continue;
+        }
+      }
+
+      lineStart = false;
+      pos += 1;
+    }
+
+    if (text.length > 0) bodyAtLineStart = text.endsWith('\n');
+  }
+}
+
 /** 校验本次修改提示词或入边的视频节点：所有非文本媒体 mention 均须有对应的有效来源入边（直连已成功生成的原节点或已有固定 source 节点均可）。 */
 async function validateVideoMentionEdges(
   previous: CanvasDocument,
@@ -307,6 +449,10 @@ async function validateVideoMentionEdges(
           `视频节点 ${node.id} 的提示词引用了「${mention.label}」（${mention.assetId}${versionTag}），但缺少对应的有效来源入边或版本不匹配；请通过 connect_nodes / replace_edge 直接连接已成功生成的原图片节点（或已有固定 source 节点），不要另建重复的 mode=source 节点，或同步移除无效引用`,
         );
       }
+    }
+
+    if (promptChanged && node.data.promptDocument?.blocks) {
+      validateVideoSegmentInlineMentions(node.id, node.data.promptDocument.blocks);
     }
   }
 }

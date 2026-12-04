@@ -1236,6 +1236,224 @@ describe('项目 Agent 路由与官方 MCP Client 集成', () => {
     expect(saved.canvas.edges[0]?.sourceNodeId).toBe('gen-heroine');
   });
 
+  it('分时间段视频提示词漏插同段其他出镜角色或场景的 inline mention 时拒绝保存，补齐后放行且不误报占位图与对白引号', async () => {
+    const f = await fixture();
+    const mkImg = (name: string) =>
+      f.assetStore.create({
+        projectId: f.projectId,
+        ownerId: f.session.user.id,
+        name,
+        mediaType: 'image',
+        mimeType: 'image/png',
+        content: Buffer.from('synthetic png bytes'),
+      });
+    const chennian = await mkImg('chennian.png');
+    const jiangchi = await mkImg('jiangchi.png');
+    const livingroom = await mkImg('livingroom.png');
+    const blocking = await mkImg('blocking.png');
+
+    const base = await call<{ canvas: CanvasDocument }>(f.client, 'apply_canvas_operations', {
+      revision: 0,
+      operations: [
+        {
+          type: 'create_node',
+          assetVersion: 1,
+          node: {
+            id: 'src-chennian',
+            type: 'image',
+            data: { label: '陈念', mediaType: 'image', mode: 'source', assetId: chennian.id },
+          },
+        },
+        {
+          type: 'create_node',
+          assetVersion: 1,
+          node: {
+            id: 'src-jiangchi',
+            type: 'image',
+            data: { label: '江迟', mediaType: 'image', mode: 'source', assetId: jiangchi.id },
+          },
+        },
+        {
+          type: 'create_node',
+          assetVersion: 1,
+          node: {
+            id: 'src-livingroom',
+            type: 'image',
+            data: { label: '客厅', mediaType: 'image', mode: 'source', assetId: livingroom.id },
+          },
+        },
+        {
+          type: 'create_node',
+          assetVersion: 1,
+          node: {
+            id: 'src-blocking',
+            type: 'image',
+            data: { label: '人物占位图', mediaType: 'image', mode: 'source', assetId: blocking.id },
+          },
+        },
+        {
+          type: 'create_node',
+          node: {
+            id: 'video-seg',
+            type: 'video',
+            data: { label: '分镜视频', mediaType: 'video', mode: 'generate', prompt: '' },
+          },
+        },
+        {
+          type: 'connect_nodes',
+          edge: {
+            id: 'e-c',
+            sourceNodeId: 'src-chennian',
+            sourceHandle: 'output:image',
+            targetNodeId: 'video-seg',
+            targetHandle: 'input:referenceImage',
+            order: 0,
+          },
+        },
+        {
+          type: 'connect_nodes',
+          edge: {
+            id: 'e-j',
+            sourceNodeId: 'src-jiangchi',
+            sourceHandle: 'output:image',
+            targetNodeId: 'video-seg',
+            targetHandle: 'input:referenceImage',
+            order: 1,
+          },
+        },
+        {
+          type: 'connect_nodes',
+          edge: {
+            id: 'e-l',
+            sourceNodeId: 'src-livingroom',
+            sourceHandle: 'output:image',
+            targetNodeId: 'video-seg',
+            targetHandle: 'input:referenceImage',
+            order: 2,
+          },
+        },
+        {
+          type: 'connect_nodes',
+          edge: {
+            id: 'e-b',
+            sourceNodeId: 'src-blocking',
+            sourceHandle: 'output:image',
+            targetNodeId: 'video-seg',
+            targetHandle: 'input:referenceImage',
+            order: 3,
+          },
+        },
+      ],
+    });
+
+    const m = (id: string, assetId: string, label: string) => ({
+      type: 'mention' as const,
+      mentionId: id,
+      assetId,
+      assetVersion: 1,
+      label,
+      mediaType: 'image' as const,
+      inline: true,
+    });
+    const fixedHeader = [
+      { type: 'text' as const, text: '【固定资产】\n' },
+      m('m-c0', chennian.id, '陈念'),
+      { type: 'text' as const, text: ' 陈念，女主\n' },
+      m('m-j0', jiangchi.id, '江迟'),
+      { type: 'text' as const, text: ' 江迟，男主\n' },
+      m('m-l0', livingroom.id, '客厅'),
+      { type: 'text' as const, text: ' 客厅，主场景\n' },
+      m('m-b0', blocking.id, '人物占位图'),
+      {
+        type: 'text' as const,
+        text: ' 人物占位图，空间站位参考\n\n【视频生成风格类型】\n国漫审美 3D CG。\n\n',
+      },
+    ];
+
+    // 1) 00:25–00:30 秒同段中第二次出现（如说话人标注“江迟（公事公办）：”）漏插 inline mention -> 必须 400 invalid_operation 拒绝
+    const badRes = await f.app.inject({
+      method: 'POST',
+      url: `${f.projectPath}/canvas/operations`,
+      headers: f.headers,
+      payload: {
+        revision: base.canvas.revision,
+        operations: [
+          {
+            type: 'update_node',
+            nodeId: 'video-seg',
+            data: {
+              prompt:
+                '00:25–00:30 秒 中景，朝客厅。\n江迟打开门，陈念抬头。江迟（公事公办）：「走了。」',
+              promptDocument: {
+                version: 1,
+                blocks: [
+                  ...fixedHeader,
+                  { type: 'text', text: '00:25–00:30 秒 中景，35mm，玄关侧，朝' },
+                  m('m-l1', livingroom.id, '客厅'),
+                  { type: 'text', text: ' 客厅，浅景深，平视。\n' },
+                  m('m-j1', jiangchi.id, '江迟'),
+                  { type: 'text', text: ' 江迟打开门，' },
+                  m('m-c1', chennian.id, '陈念'),
+                  {
+                    type: 'text',
+                    text: ' 陈念抬头。江迟（公事公办）：「走了。」\n声音：开门轻响。',
+                  },
+                ],
+              },
+            },
+          },
+        ],
+      },
+    });
+    expect(badRes.statusCode).toBe(400);
+    expect(badRes.json().code).toBe('invalid_operation');
+    expect(badRes.json().error).toContain('00:25–00:30 秒');
+    expect(badRes.json().error).toContain('江迟');
+
+    // 2) 正文中对白引号「…」之外每一次出现（含同段重复、说话人标注、【连续性】与声音行）均紧贴前置 inline mention，对白引号「江迟在客厅吗」与人物占位图不误报 -> 放行
+    const okSaved = await call<{ canvas: CanvasDocument }>(f.client, 'apply_canvas_operations', {
+      revision: base.canvas.revision,
+      operations: [
+        {
+          type: 'update_node',
+          nodeId: 'video-seg',
+          data: {
+            prompt:
+              '00:25–00:30 秒 中景，朝客厅。\n江迟打开门看见陈念。江迟（公事公办）：「走了。」\n\n00:30–00:35 秒 近景。\n陈念轻声说：「江迟在客厅吗？」',
+            promptDocument: {
+              version: 1,
+              blocks: [
+                ...fixedHeader,
+                { type: 'text', text: '00:25–00:30 秒 中景，35mm，玄关侧，朝' },
+                m('m-l1', livingroom.id, '客厅'),
+                { type: 'text', text: ' 客厅，浅景深，平视。\n' },
+                m('m-j1', jiangchi.id, '江迟'),
+                { type: 'text', text: ' 江迟打开门，目光落向' },
+                m('m-l2', livingroom.id, '客厅'),
+                { type: 'text', text: ' 客厅里的' },
+                m('m-c1', chennian.id, '陈念'),
+                { type: 'text', text: ' 陈念。' },
+                m('m-j2', jiangchi.id, '江迟'),
+                { type: 'text', text: ' 江迟（公事公办）：「走了。」\n【连续性】承接：' },
+                m('m-j3', jiangchi.id, '江迟'),
+                { type: 'text', text: ' 江迟与' },
+                m('m-c2', chennian.id, '陈念'),
+                { type: 'text', text: ' 陈念对视；切出：切向' },
+                m('m-c3', chennian.id, '陈念'),
+                { type: 'text', text: ' 陈念近景。\n声音：开门轻响。\n\n00:30–00:35 秒 近景。\n' },
+                m('m-c4', chennian.id, '陈念'),
+                { type: 'text', text: ' 陈念低声问：「江迟在客厅吗？」\n声音：' },
+                m('m-l3', livingroom.id, '客厅'),
+                { type: 'text', text: ' 客厅钟表轻响。' },
+              ],
+            },
+          },
+        },
+      ],
+    });
+    expect(okSaved.canvas.revision).toBe(base.canvas.revision + 1);
+  });
+
   it('来源图片从可信素材补齐 MIME，保留选定版本而不接受 Agent 写 MIME', async () => {
     const f = await fixture();
     const asset = await f.assetStore.create({

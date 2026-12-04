@@ -114,7 +114,11 @@ describe('画布无状态 Streamable HTTP MCP', () => {
     expect(client.getInstructions()).toContain('新图不再产出侧面');
     expect(client.getInstructions()).toContain('双手自然垂放于身侧');
     expect(client.getInstructions()).toContain('只改 mention 或只改边都视为未完成');
-    expect(client.getInstructions()).toContain('正文可按需对同一素材插入 inline mention 强调');
+    expect(client.getInstructions()).toContain(
+      '时间段正文中对白引号「…」之外每一次出现已绑定固定资产名称',
+    );
+    expect(client.getInstructions()).toContain('都必须紧贴前置同一素材的 inline mention');
+    expect(client.getInstructions()).toContain('不得漏插任意一次');
     expect(client.getInstructions()).toContain('mention 后必须保留原名');
     expect(client.getInstructions()).toContain('资源与名称共存');
     expect(client.getInstructions()).toContain('update_node');

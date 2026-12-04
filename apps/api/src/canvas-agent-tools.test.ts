@@ -219,7 +219,9 @@ describe('画布 MCP 工具契约', () => {
       expect(description).toContain('完整读取本次适用的技能全文及对应引擎模板');
       expect(description).toContain('只读查询完成前置发现');
       expect(description).toContain('每项素材/固定版本/用途只在【固定资产】绑定一次');
-      expect(description).toContain('正文可按需对同一素材插入 inline mention 强调');
+      expect(description).toContain('时间段正文中对白引号「…」之外每一次出现已绑定固定资产名称');
+      expect(description).toContain('都必须紧贴前置同一素材的 inline mention');
+      expect(description).toContain('不得漏插任意一次');
       expect(description).toContain('mention 后必须保留原名');
       expect(description).toContain('资源与名称共存');
       expect(description).toContain('按资产去重、不重复发送');
