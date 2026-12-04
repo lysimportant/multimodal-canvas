@@ -1132,6 +1132,110 @@ describe('项目 Agent 路由与官方 MCP Client 集成', () => {
     expect(unrelated.canvas.nodes.some((entry) => entry.id === 'unrelated-text')).toBe(true);
   });
 
+  it('视频节点可直接连接已成功生成的图片节点，无需另建重复 mode=source 节点', async () => {
+    const f = await fixture();
+    const base = await call<{ canvas: CanvasDocument }>(f.client, 'apply_canvas_operations', {
+      revision: 0,
+      operations: [
+        {
+          type: 'create_node',
+          node: {
+            id: 'gen-heroine',
+            type: 'image',
+            data: {
+              label: '女主参考页',
+              mediaType: 'image',
+              mode: 'generate',
+              prompt: '纯白底人物参考图',
+            },
+          },
+        },
+        {
+          type: 'create_node',
+          node: {
+            id: 'video-direct',
+            type: 'video',
+            data: {
+              label: '直连生成节点的视频',
+              mediaType: 'video',
+              mode: 'generate',
+              prompt: '【固定资产】\n 陈念',
+            },
+          },
+        },
+      ],
+    });
+    const submitted = await call<{ run: RunRecord }>(f.client, 'run_node', {
+      nodeId: 'gen-heroine',
+      revision: base.canvas.revision,
+      idempotencyKey: 'direct-heroine-run',
+      visualStyleReview: {
+        style: {
+          rendering: '国漫写实向 3D CG',
+          facialStylization: '柔和骨相与清透眼神',
+          skinAndMakeup: '柔润皮肤与轻妆',
+          hairAndFabric: '细密发丝织物',
+          materialAndLighting: '细腻材质与柔顺光影',
+        },
+        nodes: [
+          {
+            nodeId: 'gen-heroine',
+            scope: 'baseline-design',
+            establishesProjectBaseline: true,
+          },
+        ],
+      },
+    });
+    await expect
+      .poll(async () => (await f.runService.get(submitted.run.id))?.status, { timeout: 2_000 })
+      .toBe('succeeded');
+    const finished = await f.runService.get(submitted.run.id);
+    const generated = finished?.result?.asset;
+    expect(generated).toBeDefined();
+
+    const saved = await call<{ canvas: CanvasDocument }>(f.client, 'apply_canvas_operations', {
+      revision: base.canvas.revision,
+      operations: [
+        {
+          type: 'connect_nodes',
+          edge: {
+            id: 'e-direct-heroine',
+            sourceNodeId: 'gen-heroine',
+            sourceHandle: 'output:image',
+            targetNodeId: 'video-direct',
+            targetHandle: 'input:referenceImage',
+            order: 0,
+          },
+        },
+        {
+          type: 'update_node',
+          nodeId: 'video-direct',
+          data: {
+            prompt: '【固定资产】\n 陈念',
+            promptDocument: {
+              version: 1,
+              blocks: [
+                { type: 'text', text: '【固定资产】\n' },
+                {
+                  type: 'mention',
+                  mentionId: 'm-direct-heroine',
+                  assetId: generated!.assetId,
+                  assetVersion: generated!.version,
+                  label: '陈念',
+                  mediaType: 'image',
+                  inline: true,
+                },
+                { type: 'text', text: ' 陈念' },
+              ],
+            },
+          },
+        },
+      ],
+    });
+    expect(saved.canvas.edges).toHaveLength(1);
+    expect(saved.canvas.edges[0]?.sourceNodeId).toBe('gen-heroine');
+  });
+
   it('来源图片从可信素材补齐 MIME，保留选定版本而不接受 Agent 写 MIME', async () => {
     const f = await fixture();
     const asset = await f.assetStore.create({

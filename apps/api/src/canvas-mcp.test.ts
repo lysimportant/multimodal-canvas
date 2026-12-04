@@ -107,7 +107,7 @@ describe('画布无状态 Streamable HTTP MCP', () => {
     expect(client.getInstructions()).toContain('视频参考边的顺序必须与【固定资产】顺序一致');
     expect(client.getInstructions()).toContain('图 1 必须对应固定资产第 1 行');
     expect(client.getInstructions()).toContain('边 order 是目标节点的全局顺序');
-    expect(client.getInstructions()).toContain('参考图输入边必须接固定资产源节点');
+    expect(client.getInstructions()).toContain('参考图输入边优先直连原生成节点');
     expect(client.getInstructions()).toContain('同剧人物画风统一');
     expect(client.getInstructions()).toContain('编辑段或整集的最后一个镜头不写【连续性】');
     expect(client.getInstructions()).toContain('data.prompt 与 promptDocument 必须同步');
@@ -134,8 +134,9 @@ describe('画布无状态 Streamable HTTP MCP', () => {
     expect(client.getInstructions()).toContain('按节点名称、ID、项目资产台账身份/变体及用途筛选');
     expect(client.getInstructions()).toContain('再用 get_image 查看候选的指定版本');
     expect(client.getInstructions()).toContain('复用完全相同的 assetId@assetVersion');
+    expect(client.getInstructions()).toContain('禁止为已有生成节点重复新建 source 节点');
     expect(client.getInstructions()).toContain(
-      '没有来源节点时创建 source 节点：node.data.assetId 填候选素材 ID',
+      '仅当画布上完全没有持有该版本的节点时，才创建 source 节点：node.data.assetId 填候选素材 ID',
     );
     expect(client.getInstructions()).toContain('node.data.assetId 填候选素材 ID');
     expect(client.getInstructions()).toContain(

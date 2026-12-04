@@ -231,10 +231,17 @@ function videoIncomingBindingSignature(canvas: CanvasDocument, targetNodeId: str
   );
 }
 
-/** 校验本次修改提示词或入边的视频节点：所有非文本媒体 mention 均须有对应的有效固定资产来源入边。 */
-function validateVideoMentionEdges(previous: CanvasDocument, next: CanvasDocument): void {
+/** 校验本次修改提示词或入边的视频节点：所有非文本媒体 mention 均须有对应的有效来源入边（直连已成功生成的原节点或已有固定 source 节点均可）。 */
+async function validateVideoMentionEdges(
+  previous: CanvasDocument,
+  next: CanvasDocument,
+  projectId: string,
+  runService: Pick<RunService, 'listByProject'>,
+): Promise<void> {
   const previousNodes = new Map(previous.nodes.map((node) => [node.id, node]));
   const nextNodes = new Map(next.nodes.map((node) => [node.id, node]));
+  let latestRuns: Map<string, Awaited<ReturnType<RunService['listByProject']>>[number]> | undefined;
+
   for (const node of next.nodes) {
     if (node.type !== 'video' || node.data.mode !== 'generate') continue;
     const prevNode = previousNodes.get(node.id);
@@ -252,21 +259,38 @@ function validateVideoMentionEdges(previous: CanvasDocument, next: CanvasDocumen
     );
     if (mediaMentions.length === 0) continue;
 
-    const linkedSources = next.edges
+    const incomingSources = next.edges
       .filter((edge) => edge.targetNodeId === node.id)
       .map((edge) => nextNodes.get(edge.sourceNodeId))
       .filter((source): source is CanvasDocument['nodes'][number] =>
-        Boolean(
-          source &&
-          source.data.enabled !== false &&
-          source.data.mode === 'source' &&
-          source.data.assetId,
-        ),
-      )
-      .map((source) => ({
-        assetId: source.data.assetId!,
-        version: parsePinnedAssetVersion(source.data.contentUrl),
-      }));
+        Boolean(source && source.data.enabled !== false),
+      );
+
+    if (
+      latestRuns === undefined &&
+      incomingSources.some((source) => source.data.mode === 'generate' && !source.data.manualOutput)
+    ) {
+      latestRuns = latestRunsByTargetNode(await runService.listByProject(projectId), projectId);
+    }
+
+    const linkedSources: Array<{ assetId: string; version?: number }> = [];
+    for (const source of incomingSources) {
+      if (source.data.mode === 'source' && source.data.assetId) {
+        linkedSources.push({
+          assetId: source.data.assetId,
+          version: parsePinnedAssetVersion(source.data.contentUrl),
+        });
+      } else if (source.data.mode === 'generate' && !source.data.manualOutput) {
+        const latest = latestRuns?.get(source.id);
+        const output = latest?.status === 'succeeded' ? latest.result?.asset : undefined;
+        if (output?.assetId) {
+          linkedSources.push({
+            assetId: output.assetId,
+            version: output.version,
+          });
+        }
+      }
+    }
 
     for (const mention of mediaMentions) {
       const matched = linkedSources.some(
@@ -280,7 +304,7 @@ function validateVideoMentionEdges(previous: CanvasDocument, next: CanvasDocumen
         const versionTag = mention.assetVersion === undefined ? '' : `@${mention.assetVersion}`;
         throw new CanvasOperationError(
           'invalid_operation',
-          `视频节点 ${node.id} 的提示词引用了「${mention.label}」（${mention.assetId}${versionTag}），但缺少对应的有效固定资产来源入边或版本不匹配；请通过 connect_nodes / replace_edge 绑定一致的 mode=source 来源节点，或同步移除无效引用`,
+          `视频节点 ${node.id} 的提示词引用了「${mention.label}」（${mention.assetId}${versionTag}），但缺少对应的有效来源入边或版本不匹配；请通过 connect_nodes / replace_edge 直接连接已成功生成的原图片节点（或已有固定 source 节点），不要另建重复的 mode=source 节点，或同步移除无效引用`,
         );
       }
     }
@@ -695,7 +719,7 @@ export function registerCanvasAgentRoutes(app: FastifyInstance, options: Options
         }
         if (mentions.size > 0)
           await options.validateMentions(next, mentions, projectId, scope.ownerId, request.id);
-        validateVideoMentionEdges(canvas, next);
+        await validateVideoMentionEdges(canvas, next, projectId, options.runService);
         return {
           canvas: await projectStore.updateCanvas(projectId, next, scope, undefined, {
             assetValidation: 'changed',

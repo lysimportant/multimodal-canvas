@@ -59,7 +59,7 @@ describe('画布 MCP 工具契约', () => {
     expect(byName.get('apply_canvas_operations')?.description).toContain('卡片之间保持 10px 间距');
     expect(byName.get('apply_canvas_operations')?.description).toContain('素材引用与连线必须双写');
     expect(byName.get('apply_canvas_operations')?.description).toContain(
-      '每条非文本媒体 mention 都必须对应一条已连接的有效 mode=source 固定版本来源入边',
+      '每条非文本媒体 mention 都必须对应一条已连接的有效来源入边',
     );
     expect(byName.get('apply_canvas_operations')?.description).toContain(
       '禁止带入 空场母版、人物页、V00、段号站位图 等节点或资产元数据',
@@ -85,9 +85,9 @@ describe('画布 MCP 工具契约', () => {
       '创建或修改图片节点时必须核对节点引用图片',
     );
     expect(byName.get('apply_canvas_operations')?.description).toContain(
-      '参考图输入边必须接固定资产源节点',
+      '参考图输入边优先直连原生成节点',
     );
-    expect(byName.get('run_node')?.description).toContain('参考图输入边必须接固定资产源节点');
+    expect(byName.get('run_node')?.description).toContain('参考图输入边优先直连原生成节点');
     expect(byName.get('apply_canvas_operations')?.description).toContain('delete_node');
     expect(byName.get('apply_canvas_operations')?.description).toContain('upsert_group');
     expect(byName.get('apply_canvas_operations')?.description).toContain('同剧人物画风统一');
@@ -198,7 +198,10 @@ describe('画布 MCP 工具契约', () => {
     expect(byName.get('run_node')?.description).toContain('不调用 list_assets 重查');
     expect(byName.get('run_node')?.description).toContain('复用完全相同的 assetId@assetVersion');
     expect(byName.get('run_node')?.description).toContain('MCP 不执行自动图像语义匹配');
-    expect(edit).toContain('没有来源节点时创建 source 节点：node.data.assetId 填候选素材 ID');
+    expect(edit).toContain('禁止为已有生成节点重复新建 source 节点');
+    expect(edit).toContain(
+      '仅当画布上完全没有持有该版本的节点时，才创建 source 节点：node.data.assetId 填候选素材 ID',
+    );
   });
 
   it('模型选择与写入运行说明传达默认引擎、完整阅读和逐镜连续性规则', () => {

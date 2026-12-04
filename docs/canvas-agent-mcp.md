@@ -355,7 +355,7 @@ MCP 初始化说明与 `apply_canvas_operations`、`run_node` 工具描述共用
 
 ### 参考图输入边必须接固定资产源节点
 
-视频、关键帧、图片编辑等下游节点的参考图输入边，必须连接 `mode=source` 且带固定 `data.assetId` / `data.contentUrl`（`/v1/assets/<id>/versions/<v>/content`）的固定资产源节点，不得直连生成节点或编辑节点；否则每次 `run_node` 都会重新生成上游参考图，既重复消耗又会导致人物/场景/道具漂移，并使 promptDocument 固定的 `assetId@version` 与实际送入的图片不一致。已连生成节点的边用 `replace_edge` 迁到固定资产源节点；`run_node` 前逐条核对入边来源节点的 mode 与固定版本，没有固定源节点时先创建 source 节点再连接。
+视频、关键帧、占位图、图片编辑等下游节点的参考图输入边，优先直接连接画布上已成功生成的原图片节点（`mode=generate`），服务端在 `run_node` 前会通过 `withConnectedImageResults` 自动将该上游节点的最新成功结果投影为固定版本，不会重新生成上游参考图。**禁止为画布上已有的生成节点再另建一个重复的 `mode=source` 节点。**仅当画布上不存在对应生成节点（例如用户上传素材、外部引入素材，或某节点需引用自身的旧历史版本以防自环）时，才复用或创建 `mode=source` 节点；`promptDocument` mention 的 `assetId@assetVersion` 仍须与所连来源节点的当前资产版本严格一致。
 
 对应常量：`CANVAS_FIXED_ASSET_SOURCE_INSTRUCTIONS`。
 

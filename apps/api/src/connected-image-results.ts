@@ -17,6 +17,8 @@ const imageInputHandles = new Set([
   'input:content',
   'input:imageEdit',
   'input:referenceImage',
+  'input:character',
+  'input:style',
   'input:firstFrame',
   'input:lastFrame',
 ]);
