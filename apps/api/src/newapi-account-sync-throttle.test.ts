@@ -165,4 +165,166 @@ describe('New API 登录检查节流同步', () => {
       status: 401,
     });
   });
+
+  it('暂不可用后上游恢复且分组未变时以 CAS 恢复为 active，无需全量同步', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(now);
+    const { service, synchronize, account, updateMany } = createService({
+      status: 'unavailable',
+      upstreamGroups: ['GPT_Image', 'default', '神秘分组'],
+    });
+    const identitySpy = vi.spyOn(service, 'identity');
+    identitySpy
+      .mockResolvedValueOnce({
+        id: 'identity-1',
+        userId: 'user-1',
+        externalUserId: 'external-1',
+        grantId: 'grant-1',
+        encryptedGrant: 'cipher',
+        status: 'unavailable',
+        syncedAt: new Date(now - 1_000),
+      } as unknown as Awaited<ReturnType<typeof service.identity>>)
+      .mockResolvedValueOnce({
+        id: 'identity-1',
+        userId: 'user-1',
+        externalUserId: 'external-1',
+        grantId: 'grant-1',
+        encryptedGrant: 'cipher',
+        status: 'active',
+        syncedAt: new Date(now - 1_000),
+      } as unknown as Awaited<ReturnType<typeof service.identity>>);
+
+    const recovered = await service.recoverUnavailableIdentity('user-1');
+    expect(recovered.status).toBe('active');
+    expect(account).toHaveBeenCalledTimes(1);
+    expect(synchronize).not.toHaveBeenCalled();
+    expect(updateMany).toHaveBeenCalledWith({
+      where: {
+        id: 'identity-1',
+        grantId: 'grant-1',
+        encryptedGrant: 'cipher',
+        status: 'unavailable',
+        syncedAt: new Date(now - 1_000),
+      },
+      data: { status: 'active', syncError: null },
+    });
+  });
+
+  it.each<
+    [
+      string,
+      {
+        status: string;
+        upstreamGroups?: string[];
+        syncedAt?: Date | null;
+      },
+    ]
+  >([
+    ['分组集合变化', { status: 'unavailable', upstreamGroups: ['default', 'GPT_Image', 'Video'] }],
+    ['尚未完成首轮同步', { status: 'unavailable', syncedAt: null }],
+  ])('暂不可用恢复时若%s则执行全量同步', async (_label, input) => {
+    vi.spyOn(Date, 'now').mockReturnValue(now);
+    const { service, synchronize } = createService(input);
+    const identitySpy = vi.spyOn(service, 'identity');
+    identitySpy
+      .mockResolvedValueOnce({
+        id: 'identity-1',
+        userId: 'user-1',
+        externalUserId: 'external-1',
+        grantId: 'grant-1',
+        encryptedGrant: 'cipher',
+        status: 'unavailable',
+        syncedAt: input.syncedAt === undefined ? new Date(now - 1_000) : input.syncedAt,
+      } as unknown as Awaited<ReturnType<typeof service.identity>>)
+      .mockResolvedValueOnce({
+        id: 'identity-1',
+        userId: 'user-1',
+        externalUserId: 'external-1',
+        grantId: 'grant-1',
+        encryptedGrant: 'cipher',
+        status: 'active',
+        syncedAt: new Date(now),
+      } as unknown as Awaited<ReturnType<typeof service.identity>>);
+
+    const recovered = await service.recoverUnavailableIdentity('user-1');
+    expect(recovered.status).toBe('active');
+    expect(synchronize).toHaveBeenCalledWith('user-1');
+  });
+
+  it('同用户并发恢复探测共享单次上游请求', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(now);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { service, account } = createService({
+      status: 'unavailable',
+      account: async () => {
+        await gate;
+        return {
+          user: { id: 'external-1' },
+          grant_id: 'grant-1',
+          groups: ['default', 'GPT_Image'],
+        };
+      },
+    });
+    const identitySpy = vi.spyOn(service, 'identity');
+    identitySpy
+      .mockResolvedValueOnce({
+        id: 'identity-1',
+        userId: 'user-1',
+        externalUserId: 'external-1',
+        grantId: 'grant-1',
+        encryptedGrant: 'cipher',
+        status: 'unavailable',
+        syncedAt: new Date(now - 1_000),
+      } as unknown as Awaited<ReturnType<typeof service.identity>>)
+      .mockResolvedValueOnce({
+        id: 'identity-1',
+        userId: 'user-1',
+        externalUserId: 'external-1',
+        grantId: 'grant-1',
+        encryptedGrant: 'cipher',
+        status: 'active',
+        syncedAt: new Date(now - 1_000),
+      } as unknown as Awaited<ReturnType<typeof service.identity>>);
+
+    const first = service.recoverUnavailableIdentity('user-1');
+    const second = service.recoverUnavailableIdentity('user-1');
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    expect(a.status).toBe('active');
+    expect(b.status).toBe('active');
+    expect(account).toHaveBeenCalledTimes(1);
+  });
+
+  it('暂不可用恢复时上游仍不可用则维持只读 503，上游已撤销则撤销本地会话并返回 401', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(now);
+    const unavailableCase = createService({
+      status: 'unavailable',
+      account: async () => {
+        throw new NewApiAccountError('upstream_unavailable', 'New API 暂不可用，请稍后刷新', 503);
+      },
+    });
+    await expect(
+      unavailableCase.service.recoverUnavailableIdentity('user-1'),
+    ).rejects.toMatchObject({
+      code: 'upstream_unavailable',
+      message: 'New API 暂不可用，当前作品只读',
+      status: 503,
+    });
+
+    const revokedCase = createService({
+      status: 'unavailable',
+      account: async () => {
+        throw new NewApiAccountError('authorization_revoked', '授权已撤销', 401);
+      },
+    });
+    await expect(revokedCase.service.recoverUnavailableIdentity('user-1')).rejects.toMatchObject({
+      code: 'authorization_revoked',
+      status: 401,
+    });
+    expect(revokedCase.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: 'revoked' }) }),
+    );
+  });
 });

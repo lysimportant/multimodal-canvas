@@ -36,6 +36,8 @@ export const AUTH_SYNC_INTERVAL_MS = 5 * 60 * 1_000;
 
 /** 稳定身份、加密授权与本人分组映射；所有远端操作限定在部署配置的单个实例。 */
 export class NewApiAccountService {
+  private readonly unavailableRecoveries = new Map<string, Promise<NewApiIdentity>>();
+
   get globalStore() {
     return new GlobalStoreAccount(this.options.prisma, this.options.keyring);
   }
@@ -208,6 +210,64 @@ export class NewApiAccountService {
     )
       throw new NewApiAccountError('authorization_revoked', 'New API 授权无效，请重新登录', 401);
     return identity;
+  }
+
+  /**
+   * 写操作命中只读暂不可用状态时主动复核上游授权：
+   * 上游恢复且分组未变时以 CAS 恢复为 active，分组变化或未完成首轮同步时回落全量同步，
+   * 上游仍不可用或已撤销时维持只读拒绝或撤销本地会话；同用户并发写请求共享同一次探测。
+   */
+  async recoverUnavailableIdentity(userId: string): Promise<NewApiIdentity> {
+    const existing = this.unavailableRecoveries.get(userId);
+    if (existing) return existing;
+    const pending = this.probeAndRecoverUnavailableIdentity(userId).finally(() => {
+      if (this.unavailableRecoveries.get(userId) === pending)
+        this.unavailableRecoveries.delete(userId);
+    });
+    this.unavailableRecoveries.set(userId, pending);
+    return pending;
+  }
+
+  private async probeAndRecoverUnavailableIdentity(userId: string): Promise<NewApiIdentity> {
+    const identity = await this.identity(userId);
+    if (identity.status !== 'unavailable') return identity;
+    const token = this.options.keyring.decrypt(identity.encryptedGrant).plaintext;
+    let state;
+    try {
+      state = await this.options.client.account(token);
+    } catch (error) {
+      await this.recordIdentityFailure(identity, error, identity.syncedAt);
+      if (error instanceof NewApiAccountError && error.status === 503)
+        throw new NewApiAccountError('upstream_unavailable', 'New API 暂不可用，当前作品只读', 503);
+      throw error;
+    }
+    if (state.user.id !== identity.externalUserId || state.grant_id !== identity.grantId)
+      throw new NewApiAccountError('identity_changed', 'New API 账号已变化，请重新登录', 401);
+    await this.persistVerifiedGrantExpiry(identity, state.expires_at);
+    const upstream = new Set(state.groups.filter((group) => group !== '神秘分组'));
+    const local = await this.options.prisma.newApiGroupBinding.findMany({
+      where: { identityId: identity.id, group: { not: '神秘分组' }, status: { not: 'removed' } },
+      select: { group: true },
+    });
+    if (
+      identity.syncedAt === null ||
+      local.length !== upstream.size ||
+      !local.every(({ group }) => upstream.has(group))
+    ) {
+      await this.synchronize(userId);
+      return this.identity(userId);
+    }
+    await this.options.prisma.newApiIdentity.updateMany({
+      where: {
+        id: identity.id,
+        grantId: identity.grantId,
+        encryptedGrant: identity.encryptedGrant,
+        status: 'unavailable',
+        syncedAt: identity.syncedAt,
+      },
+      data: { status: 'active', syncError: null },
+    });
+    return this.identity(userId);
   }
 
   /**

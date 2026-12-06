@@ -214,6 +214,63 @@ describe('API authentication guard', () => {
     }
   });
 
+  it('暂不可用状态在写请求时可自动探测恢复，恢复失败仍维持只读 503', async () => {
+    vi.stubEnv('API_AUTH_TOKEN', '');
+    vi.stubEnv('API_JWT_SECRET', 'read-only-auto-recover-jwt');
+    const auth = new TestAuthContext();
+    let status: 'unavailable' | 'active' = 'unavailable';
+    let upstreamHealthy = false;
+    const identity = vi.fn(async () => ({ status }));
+    const recoverUnavailableIdentity = vi.fn(async () => {
+      if (!upstreamHealthy) {
+        return { status: 'unavailable' };
+      }
+      status = 'active';
+      return { status: 'active' };
+    });
+    const account = {
+      options: {
+        webUrl: 'http://localhost:8080',
+        client: { options: { redirectUri: 'http://localhost:8080/v1/auth/newapi/callback' } },
+      },
+      identity,
+      recoverUnavailableIdentity,
+    } as unknown as NewApiAccountService;
+    const app = buildApp({
+      logger: false,
+      newApiAccount: account,
+      ...auth.appOptions,
+    });
+    const session = await auth.session({ email: 'auto-recover@example.com' });
+
+    try {
+      const blocked = await app.inject({
+        method: 'POST',
+        url: '/v1/projects',
+        headers: { authorization: 'Bearer ' + session.accessToken },
+        payload: { name: 'still-unavailable' },
+      });
+      expect(blocked.statusCode).toBe(503);
+      expect(blocked.json()).toMatchObject({
+        code: 'upstream_unavailable',
+        error: 'New API 暂不可用，当前作品只读',
+      });
+      expect(recoverUnavailableIdentity).toHaveBeenCalledTimes(1);
+
+      upstreamHealthy = true;
+      const recovered = await app.inject({
+        method: 'POST',
+        url: '/v1/projects',
+        headers: { authorization: 'Bearer ' + session.accessToken },
+        payload: { name: 'recovered-project' },
+      });
+      expect(recovered.statusCode).toBe(201);
+      expect(recoverUnavailableIdentity).toHaveBeenCalledTimes(2);
+    } finally {
+      await app.close();
+    }
+  });
+
   it.each([
     '/v1/projects',
     '/v1/assets',

@@ -1171,11 +1171,15 @@ export function registerCanvasAgentRoutes(app: FastifyInstance, options: Options
             throw new CanvasMcpToolError(
               result.statusCode,
               typeof body.code === 'string' ? body.code : 'canvas_request_failed',
-              result.statusCode >= 500
-                ? '画布服务暂不可用，请稍后重试'
-                : typeof body.error === 'string'
-                  ? body.error
-                  : '画布操作失败',
+              result.statusCode === 503 &&
+                body.code === 'upstream_unavailable' &&
+                typeof body.error === 'string'
+                ? body.error
+                : result.statusCode >= 500
+                  ? '画布服务暂不可用，请稍后重试'
+                  : typeof body.error === 'string'
+                    ? body.error
+                    : '画布操作失败',
               typeof body.revision === 'number' ? { revision: body.revision } : undefined,
             );
           return body;

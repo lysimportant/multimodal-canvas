@@ -106,7 +106,7 @@ async function expectToolError(
 /** 合成登录和业务数据只驻留内存；官方 SDK 连接每例独立的随机本机端口。 */
 type FixtureOptions = Pick<
   BuildAppOptions,
-  'logger' | 'observability' | 'mediaDerivativeGenerator'
+  'logger' | 'observability' | 'mediaDerivativeGenerator' | 'newApiAccount'
 >;
 async function fixture(allowGeneration = true, extra: FixtureOptions = {}) {
   const context = new TestAuthContext();
@@ -2524,4 +2524,45 @@ describe('本机免令牌 MCP 连接', () => {
         .toBe(true);
     },
   );
+
+  it('MCP 写操作遇到上游只读 503 时透传安全提示并在恢复后自动放行', async () => {
+    let status: 'active' | 'unavailable' = 'active';
+    let upstreamHealthy = false;
+    const newApiAccount = {
+      options: {
+        webUrl: 'http://localhost:8080',
+        client: { options: { redirectUri: 'http://localhost:8080/v1/auth/newapi/callback' } },
+      },
+      identity: vi.fn(async () => ({ status })),
+      recoverUnavailableIdentity: vi.fn(async () => {
+        if (!upstreamHealthy) return { status: 'unavailable' };
+        status = 'active';
+        return { status: 'active' };
+      }),
+    } as unknown as NonNullable<BuildAppOptions['newApiAccount']>;
+    const f = await fixture(true, { newApiAccount });
+    status = 'unavailable';
+
+    const blocked = await expectToolError(
+      f.client,
+      'apply_canvas_operations',
+      { revision: 0, operations: [generatedNode('node-blocked')] },
+      503,
+      'upstream_unavailable',
+    );
+    expect(blocked.structuredContent).toMatchObject({
+      error: {
+        status: 503,
+        code: 'upstream_unavailable',
+        message: 'New API 暂不可用，当前作品只读',
+      },
+    });
+
+    upstreamHealthy = true;
+    const recovered = await call<{ canvas: CanvasDocument }>(f.client, 'apply_canvas_operations', {
+      revision: 0,
+      operations: [generatedNode('node-recovered')],
+    });
+    expect(recovered.canvas.revision).toBe(1);
+  });
 });

@@ -1841,8 +1841,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           refreshSession ??
           (await authService.verifyAccessToken(accessToken));
         if (options.newApiAccount) {
-          const identity = await options.newApiAccount.identity(session.user.id);
-          if (
+          let identity = await options.newApiAccount.identity(session.user.id);
+          const writeRequiresActiveIdentity =
             identity.status === 'unavailable' &&
             !['GET', 'HEAD', 'OPTIONS'].includes(request.method) &&
             !isMcpRequest &&
@@ -1852,8 +1852,14 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
               '/v1/auth/logout',
               '/v1/auth/refresh',
               '/v1/account/newapi/revoke',
-            ].includes(pathname)
-          )
+            ].includes(pathname);
+          if (
+            writeRequiresActiveIdentity &&
+            typeof options.newApiAccount.recoverUnavailableIdentity === 'function'
+          ) {
+            identity = await options.newApiAccount.recoverUnavailableIdentity(session.user.id);
+          }
+          if (writeRequiresActiveIdentity && identity.status === 'unavailable')
             throw new NewApiAccountError(
               'upstream_unavailable',
               'New API 暂不可用，当前作品只读',
