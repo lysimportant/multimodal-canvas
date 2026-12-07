@@ -1338,8 +1338,15 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           : 409;
       return reply.code(status).send({ code: error.code, error: error.message });
     }
-    if (error instanceof NewApiAccountError)
+    if (error instanceof NewApiAccountError) {
+      if (error.status >= 500) {
+        request.log.warn(
+          { requestId: request.id, code: error.code, status: error.status },
+          'newapi account upstream unavailable',
+        );
+      }
       return reply.code(error.status).send({ code: error.code, error: error.message });
+    }
     if (error instanceof RateLimitUnavailableError) {
       request.log.warn({ requestId: request.id }, 'global rate limiter unavailable');
       return reply.header('retry-after', String(error.retryAfterSeconds)).code(503).send({

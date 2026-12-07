@@ -31,8 +31,8 @@ const bootstrapRepairSchema = z.object({
   revision: z.string().min(1),
 });
 
-/** 登录检查与续期触发逐组全量同步的最短间隔；期间只做一次上游授权复核。 */
-export const AUTH_SYNC_INTERVAL_MS = 5 * 60 * 1_000;
+/** 登录检查与续期触发逐组全量同步的最短间隔；大于 15 分钟访问令牌续期周期，避免每次后台续期串行重拉全部分组，期间仍实时复核上游授权与分组集合变化。 */
+export const AUTH_SYNC_INTERVAL_MS = 30 * 60 * 1_000;
 
 /** 稳定身份、加密授权与本人分组映射；所有远端操作限定在部署配置的单个实例。 */
 export class NewApiAccountService {

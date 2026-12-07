@@ -61,6 +61,9 @@ const newApiAccount = new NewApiAccountService({
     instanceId: process.env.NEW_API_INSTANCE_ID,
     redirectUri: process.env.NEW_API_REDIRECT_URI,
     clientSecret: process.env.NEW_API_CLIENT_SECRET,
+    logger: {
+      warn: (obj, msg) => app.log.warn(obj, msg),
+    },
   }),
   webUrl: process.env.CANVAS_WEB_URL,
   adminExternalIds: process.env.NEW_API_ADMIN_USER_IDS?.split(',')

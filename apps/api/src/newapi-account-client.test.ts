@@ -174,4 +174,113 @@ describe('New API 分组错误边界', () => {
     await expect(result).rejects.toMatchObject({ code: 'authorization_revoked', status: 401 });
     await expect(result).rejects.not.toThrow('synthetic-sensitive-body');
   });
+
+  it('只读 account 查询在瞬态网络中断后重试一次并记录脱敏日志', async () => {
+    const transportError = new TypeError('fetch failed', {
+      cause: Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }),
+    });
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockRejectedValueOnce(transportError)
+      .mockResolvedValueOnce(
+        Response.json({
+          success: true,
+          data: {
+            user: { id: '42', display_name: 'Alice', status: 'active' },
+            grant_id: 'grant-1',
+            groups: ['default'],
+          },
+        }),
+      );
+    const warn = vi.fn();
+    const client = new NewApiAccountClient({
+      issuer: 'https://newapi.example.test',
+      clientId: 'canvas',
+      instanceId: 'test',
+      redirectUri: 'http://localhost/v1/auth/newapi/callback',
+      fetchImpl,
+      logger: { warn },
+      readRetryDelayMs: 0,
+    });
+
+    await expect(client.account('synthetic-secret-grant-token')).resolves.toMatchObject({
+      grant_id: 'grant-1',
+      groups: ['default'],
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(warn).toHaveBeenCalledOnce();
+    const [logObj] = warn.mock.calls[0]!;
+    expect(logObj).toMatchObject({
+      path: '/api/canvas/account',
+      method: 'GET',
+      attempt: 1,
+      maxAttempts: 2,
+      reason: 'transport_error',
+      errorName: 'TypeError',
+      errorCode: 'ECONNRESET',
+    });
+    expect(JSON.stringify(logObj)).not.toContain('synthetic-secret-grant-token');
+  });
+
+  it('只读 account 查询对 503 重试耗尽后返回 503 并记录脱敏状态码，不重试 401 或非 GET 写操作', async () => {
+    const warn = vi.fn();
+    const fetch503 = vi.fn<typeof fetch>(
+      async () => new Response('synthetic-upstream-secret-body', { status: 503 }),
+    );
+    const client503 = new NewApiAccountClient({
+      issuer: 'https://newapi.example.test',
+      clientId: 'canvas',
+      instanceId: 'test',
+      redirectUri: 'http://localhost/v1/auth/newapi/callback',
+      fetchImpl: fetch503,
+      logger: { warn },
+      readRetryDelayMs: 0,
+    });
+
+    await expect(client503.account('synthetic-secret-grant-token')).rejects.toMatchObject({
+      code: 'upstream_unavailable',
+      status: 503,
+    });
+    expect(fetch503).toHaveBeenCalledTimes(2);
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('synthetic-upstream-secret-body');
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('synthetic-secret-grant-token');
+    expect(warn.mock.calls[1]?.[0]).toMatchObject({
+      path: '/api/canvas/account',
+      method: 'GET',
+      attempt: 2,
+      reason: 'http_status',
+      upstreamStatus: 503,
+    });
+
+    const fetch401 = vi.fn<typeof fetch>(async () => new Response('{}', { status: 401 }));
+    const client401 = new NewApiAccountClient({
+      issuer: 'https://newapi.example.test',
+      clientId: 'canvas',
+      instanceId: 'test',
+      redirectUri: 'http://localhost/v1/auth/newapi/callback',
+      fetchImpl: fetch401,
+      readRetryDelayMs: 0,
+    });
+    await expect(client401.account('synthetic-grant')).rejects.toMatchObject({
+      code: 'authorization_revoked',
+      status: 401,
+    });
+    expect(fetch401).toHaveBeenCalledOnce();
+
+    const fetchWriteErr = vi.fn<typeof fetch>().mockRejectedValue(new TypeError('fetch failed'));
+    const clientWrite = new NewApiAccountClient({
+      issuer: 'https://newapi.example.test',
+      clientId: 'canvas',
+      instanceId: 'test',
+      redirectUri: 'http://localhost/v1/auth/newapi/callback',
+      fetchImpl: fetchWriteErr,
+      readRetryDelayMs: 0,
+    });
+    await expect(clientWrite.exchange('one-time-code', 'verifier')).rejects.toMatchObject({
+      code: 'upstream_unavailable',
+      status: 503,
+    });
+    expect(fetchWriteErr).toHaveBeenCalledOnce();
+  });
 });
