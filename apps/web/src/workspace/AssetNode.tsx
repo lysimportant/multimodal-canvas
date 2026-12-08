@@ -6,7 +6,6 @@ import {
   Clapperboard,
   Clock3,
   Download,
-  Expand,
   FileText,
   GripVertical,
   Info,
@@ -568,17 +567,13 @@ export function AssetNode({
   /** 全部节点共用悬浮操作栏，保持内容区域固定尺寸。 */
   const floatingControls = true;
   const activateFloatingAction = (action: string) => {
+    if (action === 'download') {
+      void handleDownload();
+      return;
+    }
     const selector =
-      action === 'share'
-        ? '.flow-node-share-button'
-        : action === 'preview'
-          ? '.artifact-preview-open-button'
-          : `[data-node-action="${action}"]`;
-    const scope =
-      action === 'preview'
-        ? floatingControlsRef.current?.closest('.flow-asset-node')
-        : floatingControlsRef.current;
-    const trigger = scope?.querySelector<HTMLButtonElement>(selector);
+      action === 'share' ? '.flow-node-share-button' : `[data-node-action="${action}"]`;
+    const trigger = floatingControlsRef.current?.querySelector<HTMLButtonElement>(selector);
     if (trigger && !trigger.disabled) trigger.click();
   };
   /**
@@ -1462,14 +1457,21 @@ export function AssetNode({
               onActivate={activateFloatingAction}
             />
           ) : null}
-          {previewAsset &&
-          presentationState === 'preview' &&
-          (data.mediaType === 'image' || data.mediaType === 'video') ? (
+          {downloadableMedia && previewAsset?.contentUrl && presentationState === 'preview' ? (
             <NodeSideActionButton
-              action="preview"
-              label="放大预览"
-              title={`预览${mediaLabels[data.mediaType]}`}
-              icon={<Expand size={18} aria-hidden="true" />}
+              action="download"
+              label={isDownloading ? '下载中' : '下载'}
+              title={
+                isDownloading ? '正在准备下载' : `下载当前回显的${mediaLabels[data.mediaType]}文件`
+              }
+              icon={
+                isDownloading ? (
+                  <LoaderCircle className="spin" size={18} aria-hidden="true" />
+                ) : (
+                  <Download size={18} aria-hidden="true" />
+                )
+              }
+              disabled={isDownloading}
               onActivate={activateFloatingAction}
             />
           ) : null}

@@ -1619,6 +1619,7 @@ h2 {
   min-height: 92px;
   justify-content: center;
   min-width: 0;
+  text-align: center;
   width: 100%;
 }
 
@@ -1862,6 +1863,7 @@ h2 {
   max-height: 100%;
   object-fit: cover;
   overflow: hidden;
+  position: relative;
   min-width: 0;
   width: 100%;
 }
@@ -1884,10 +1886,10 @@ h2 {
 }
 
 /*
- * 失败恢复面板从卡片底部覆盖（最高 60%），加载提示若垂直居中会被它整块盖住；
- * 在节点预览里把「正在加载…」固定到顶部，加载中至少能看到文案。
+ * 仅当底部同时出现失败恢复面板（最高 60%）时，将加载提示上移到顶部避让；
+ * 正常资源回显加载保持水平与垂直居中。
  */
-.flow-node-preview .artifact-preview-loading {
+.flow-node-preview:has(.flow-node-preview-recovery) .artifact-preview-loading {
   align-items: flex-start;
   padding-top: 10px;
 }

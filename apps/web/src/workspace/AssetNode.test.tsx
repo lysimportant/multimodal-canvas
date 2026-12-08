@@ -1779,8 +1779,10 @@ describe('AssetNode result presentation', () => {
     },
   );
 
-  it('节点顶部右侧常显六个图标，并复用信息和放大预览操作', async () => {
+  it('节点顶部右侧常显六个图标，并复用信息和下载操作', async () => {
     const user = userEvent.setup();
+    const download = { blob: new Blob(['video-bytes']), filename: '文案生成结果.mp4' };
+    vi.mocked(fetchNodeAssetDownload).mockResolvedValueOnce(download);
     const content = {
       upload: vi.fn().mockResolvedValue(undefined),
       saveText: vi.fn().mockResolvedValue(undefined),
@@ -1819,14 +1821,28 @@ describe('AssetNode result presentation', () => {
       '右上快捷操作：上传',
       '右上快捷操作：分享',
       '右上快捷操作：删除',
-      '右上快捷操作：放大预览',
+      '右上快捷操作：下载',
     ]);
+    expect(
+      within(sideControls).queryByRole('button', { name: '右上快捷操作：放大预览' }),
+    ).not.toBeInTheDocument();
     expect(sideControls.querySelector('.flow-node-action-label')).toBeInTheDocument();
 
     await user.click(within(sideControls).getByRole('button', { name: '右上快捷操作：信息' }));
     expect(await screen.findByRole('dialog', { name: '节点信息' })).toBeInTheDocument();
-    await user.click(within(sideControls).getByRole('button', { name: '右上快捷操作：放大预览' }));
-    expect(await screen.findByRole('dialog', { name: '文案生成结果' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '关闭节点信息' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+    await user.click(within(sideControls).getByRole('button', { name: '右上快捷操作：下载' }));
+    await waitFor(() => expect(downloadProjectExport).toHaveBeenCalledWith(download));
+    expect(fetchNodeAssetDownload).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'side-actions-video',
+        latestVersion: 1,
+        contentUrl: 'https://assets.example/versions/1/content',
+      }),
+      expect.any(AbortSignal),
+    );
   });
 
   it('原生 K 档显示当前设置，不把档位当作固定像素比较', async () => {

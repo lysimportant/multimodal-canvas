@@ -268,7 +268,7 @@ const automaticVideoDurationOption: MediaOption = {
 };
 
 /** 固定时长滑块的秒数范围；不扩大模型合同，旧值只在用户拖动时改变。 */
-const VIDEO_DURATION_RANGE = { min: 5, max: 30, default: 10 } as const;
+const VIDEO_DURATION_RANGE = { min: 5, max: 45, default: 10 } as const;
 
 /** 自动比例按模型根据提示词和输入素材决定；强制沿用素材的模式另显示原素材标签。 */
 const adaptiveVideoAspectRatioOption: MediaOption = {
@@ -2098,7 +2098,7 @@ function nodePopupContainer(trigger: HTMLElement): HTMLElement {
 }
 
 /**
- * 视频滑块提供 5–30 秒快捷编辑，输入框可保存其它秒数；适用范围交给上游。
+ * 视频滑块提供 5–45 秒快捷编辑，输入框可保存其它秒数；适用范围交给上游。
  * value 为实际保存值，历史空值、范围外值和自动 -1 不因打开浮卡而改写。
  * hover 不抢焦点；键盘进入后聚焦滑块，Escape 只关闭本层并归还焦点。
  */
@@ -2300,7 +2300,7 @@ function VideoDurationControl({
                 }}
               />
               <div className="node-quick-editor-duration-scale" aria-hidden="true">
-                {[5, 10, 15, 20, 25, 30]
+                {[5, 10, 15, 20, 25, 30, 35, 40, 45]
                   .filter((seconds, index, values) => values.indexOf(seconds) === index)
                   .map((seconds) => (
                     <span key={seconds}>{seconds}</span>

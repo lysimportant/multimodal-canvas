@@ -61,11 +61,25 @@
   justify-content: center;
   height: 40px;
   min-width: 40px;
+  opacity: 0;
   padding: 0;
+  pointer-events: none;
   position: absolute;
   right: 7px;
+  transition:
+    opacity 120ms ease,
+    background 120ms ease;
   width: 40px;
   z-index: 2;
+}
+.artifact-preview-media-shell:hover .artifact-preview-open-button.ant-btn,
+.artifact-preview-media-shell:focus-within .artifact-preview-open-button.ant-btn,
+.flow-asset-node:hover .artifact-preview-open-button.ant-btn,
+.flow-asset-node:focus-within .artifact-preview-open-button.ant-btn,
+.react-flow__node:focus-within .artifact-preview-open-button.ant-btn,
+.artifact-preview-open-button.ant-btn:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
 }
 .artifact-preview-open-button:hover {
   background: rgb(17 24 39 / 92%);
@@ -354,12 +368,14 @@
   align-items: center;
   background: color-mix(in srgb, var(--mc-surface, #ffffff) 88%, transparent);
   color: var(--mc-text-muted, #687386);
-  display: inline-flex;
+  display: flex;
   font-size: 11px;
   gap: 6px;
   inset: 0;
+  isolation: isolate;
   justify-content: center;
   line-height: 1.4;
+  overflow: hidden;
   padding: 8px;
   pointer-events: none;
   position: absolute;
@@ -429,15 +445,22 @@
   font-size: 12px;
 }
 
-.artifact-preview-text-pending {
+.artifact-preview-text-pending,
+.artifact-preview-text-pending.inspector-result-pending,
+.artifact-preview-file-pending {
   align-items: center;
+  color: var(--mc-text-muted, #687386);
   display: flex;
+  font-size: 11px;
   gap: 6px;
   height: 100%;
+  isolation: isolate;
   justify-content: center;
   margin: 0;
   min-height: 76px;
+  overflow: hidden;
   padding: 10px;
+  position: relative;
   text-align: center;
   width: 100%;
 }
@@ -557,7 +580,11 @@
 
 .flow-node-runtime-state {
   gap: 6px;
+  isolation: isolate;
+  overflow: hidden;
   padding: 8px;
+  position: relative;
+  text-align: center;
 }
 
 /* Alert 的 section 默认会伸展、actions 带起始边距；卡片状态需要整体居中。 */
@@ -834,7 +861,9 @@
   flex-direction: column;
   gap: 12px;
   inset: 0;
+  isolation: isolate;
   justify-content: center;
+  overflow: hidden;
   padding: 20px;
   position: absolute;
   text-align: center;
@@ -891,4 +920,179 @@
 .artifact-preview-viewer.is-image-viewer .artifact-preview-viewer-state {
   grid-column: 1 / -1;
   grid-row: 3;
+}
+
+/* 请求中与加载中双层自底向上波浪动效，文案与图标通过 isolation 保持在最上层。 */
+:is(
+  .flow-node-runtime-state:not(.is-error),
+  .artifact-preview-loading,
+  .artifact-preview-text-pending,
+  .artifact-preview-file-pending,
+  .artifact-preview-image-state
+)::before,
+:is(
+  .flow-node-runtime-state:not(.is-error),
+  .artifact-preview-loading,
+  .artifact-preview-text-pending,
+  .artifact-preview-file-pending,
+  .artifact-preview-image-state
+)::after {
+  bottom: 0;
+  content: '';
+  pointer-events: none;
+  position: absolute;
+  will-change: transform, opacity;
+  z-index: -1;
+}
+
+:is(
+  .flow-node-runtime-state:not(.is-error),
+  .artifact-preview-loading,
+  .artifact-preview-text-pending,
+  .artifact-preview-file-pending,
+  .artifact-preview-image-state
+)::before {
+  animation: canvas-loading-wave-rise 2.6s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  background: linear-gradient(
+    to top,
+    transparent 0%,
+    color-mix(in srgb, var(--mc-accent, #18794e) 9%, transparent) 34%,
+    color-mix(in srgb, var(--mc-accent, #18794e) 22%, transparent) 78%,
+    color-mix(in srgb, var(--mc-accent, #18794e) 6%, transparent) 100%
+  );
+  border-radius: 46% 54% 0 0 / 28px 34px 0 0;
+  height: 145%;
+  left: -32%;
+  right: -32%;
+}
+
+:is(
+  .flow-node-runtime-state:not(.is-error),
+  .artifact-preview-loading,
+  .artifact-preview-text-pending,
+  .artifact-preview-file-pending,
+  .artifact-preview-image-state
+)::after {
+  animation: canvas-loading-wave-rise-secondary 2.6s cubic-bezier(0.37, 0, 0.63, 1) -1.3s infinite;
+  background: linear-gradient(
+    to top,
+    transparent 0%,
+    color-mix(in srgb, var(--mc-accent, #18794e) 6%, transparent) 30%,
+    color-mix(in srgb, var(--mc-accent, #18794e) 16%, transparent) 72%,
+    transparent 100%
+  );
+  border-radius: 54% 46% 0 0 / 32px 24px 0 0;
+  height: 125%;
+  left: -36%;
+  right: -36%;
+}
+
+:is([data-theme='dark'], [data-theme='midnight'])
+  :is(
+    .flow-node-runtime-state:not(.is-error),
+    .artifact-preview-loading,
+    .artifact-preview-text-pending,
+    .artifact-preview-file-pending,
+    .artifact-preview-image-state
+  )::before {
+  background: linear-gradient(
+    to top,
+    transparent 0%,
+    color-mix(in srgb, var(--mc-accent, #18794e) 14%, transparent) 34%,
+    color-mix(in srgb, var(--mc-accent, #18794e) 28%, transparent) 78%,
+    color-mix(in srgb, var(--mc-accent, #18794e) 8%, transparent) 100%
+  );
+}
+
+:is([data-theme='dark'], [data-theme='midnight'])
+  :is(
+    .flow-node-runtime-state:not(.is-error),
+    .artifact-preview-loading,
+    .artifact-preview-text-pending,
+    .artifact-preview-file-pending,
+    .artifact-preview-image-state
+  )::after {
+  background: linear-gradient(
+    to top,
+    transparent 0%,
+    color-mix(in srgb, var(--mc-accent, #18794e) 10%, transparent) 30%,
+    color-mix(in srgb, var(--mc-accent, #18794e) 20%, transparent) 72%,
+    transparent 100%
+  );
+}
+
+/* 迷你缩略图仅保留居中旋转图标，不叠加波浪以免遮挡视野。 */
+.artifact-preview-media-shell.asset-card-preview .artifact-preview-loading::before,
+.artifact-preview-media-shell.asset-card-preview .artifact-preview-loading::after,
+.resource-mention-preview .artifact-preview-loading::before,
+.resource-mention-preview .artifact-preview-loading::after,
+.node-quick-editor-image-edit-source
+  .node-quick-editor-image-edit-thumb
+  .artifact-preview-loading::before,
+.node-quick-editor-image-edit-source
+  .node-quick-editor-image-edit-thumb
+  .artifact-preview-loading::after {
+  display: none;
+}
+
+@keyframes canvas-loading-wave-rise {
+  0% {
+    opacity: 0;
+    transform: translate3d(-6%, 100%, 0);
+  }
+  18% {
+    opacity: 0.95;
+  }
+  55% {
+    opacity: 1;
+    transform: translate3d(6%, 0%, 0);
+  }
+  88% {
+    opacity: 0.72;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(-4%, -100%, 0);
+  }
+}
+
+@keyframes canvas-loading-wave-rise-secondary {
+  0% {
+    opacity: 0;
+    transform: translate3d(6%, 100%, 0);
+  }
+  18% {
+    opacity: 0.9;
+  }
+  55% {
+    opacity: 0.95;
+    transform: translate3d(-6%, 0%, 0);
+  }
+  88% {
+    opacity: 0.65;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(4%, -100%, 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :is(
+    .flow-node-runtime-state:not(.is-error),
+    .artifact-preview-loading,
+    .artifact-preview-text-pending,
+    .artifact-preview-file-pending,
+    .artifact-preview-image-state
+  )::before,
+  :is(
+    .flow-node-runtime-state:not(.is-error),
+    .artifact-preview-loading,
+    .artifact-preview-text-pending,
+    .artifact-preview-file-pending,
+    .artifact-preview-image-state
+  )::after {
+    animation: none;
+    opacity: 0;
+  }
 }

@@ -458,7 +458,7 @@ async function choose(page: Page, label: string, option: RegExp) {
 }
 
 /** 打开独立时长浮卡并校验固定滑轨合同；只读取控件，不触发参数保存。 */
-async function openDuration(page: Page, limits = { min: 5, max: 30 }) {
+async function openDuration(page: Page, limits = { min: 5, max: 45 }) {
   const trigger = page.getByRole('button', { name: /^时长（秒）：/ });
   await trigger.click();
   const card = page.getByRole('dialog', { name: '视频时长', exact: true });
@@ -1127,7 +1127,7 @@ for (const viewport of [
     });
 
     for (const presentation of ['快捷', '完整'] as const) {
-      test(`${presentation}时长滑块真实拖拽、键盘和 5/30 秒边界保存刷新提交`, async ({
+      test(`${presentation}时长滑块真实拖拽、键盘和 5/45 秒边界保存刷新提交`, async ({
         page,
         baseURL,
       }, testInfo) => {
@@ -1160,7 +1160,7 @@ for (const viewport of [
         await expect(slider).toHaveAttribute('aria-valuenow', '6');
         await expect.poll(() => fixture.canvas().nodes[0]!.data.parameters?.duration).toBe(6);
 
-        for (const seconds of [5, 30]) {
+        for (const seconds of [5, 45]) {
           await slider.press(seconds === 5 ? 'Home' : 'End');
           await slider.press(seconds === 5 ? 'ArrowLeft' : 'ArrowRight');
           await expect(slider).toHaveAttribute('aria-valuenow', String(seconds));
@@ -1191,14 +1191,14 @@ for (const viewport of [
         await selectNode(page);
         await openParameters(page);
         await openDuration(page);
-        await expect(slider).toHaveAttribute('aria-valuenow', '30');
-        await expect(trigger).toHaveAccessibleName('时长（秒）：30 秒');
+        await expect(slider).toHaveAttribute('aria-valuenow', '45');
+        await expect(trigger).toHaveAccessibleName('时长（秒）：45 秒');
         expect(fixture.submissions).toHaveLength(2);
         expect(fixture.errors).toEqual([]);
       });
     }
 
-    test('4–15 秒模型仍显示 5–30 滑轨，30 秒保存刷新后明确阻止提交', async ({
+    test('4–15 秒模型仍显示 5–45 滑轨，45 秒保存刷新后明确阻止提交', async ({
       page,
       baseURL,
     }, testInfo) => {
@@ -1211,19 +1211,19 @@ for (const viewport of [
       const { trigger, card, slider } = await openDuration(page);
       await expect(slider).toHaveAccessibleDescription(/当前模型支持 4–15 秒/);
       await slider.press('End');
-      await expect(slider).toHaveAttribute('aria-valuenow', '30');
-      await expect(trigger).toHaveAccessibleName('时长（秒）：30 秒');
+      await expect(slider).toHaveAttribute('aria-valuenow', '45');
+      await expect(trigger).toHaveAccessibleName('时长（秒）：45 秒');
       await expect(slider).toHaveAttribute('aria-invalid', 'true');
       await expect(card.getByRole('status').filter({ hasText: '4 至 15 秒' })).toBeVisible();
       await expect(page.getByRole('button', { name: '生成', exact: true })).toBeDisabled();
-      await expect.poll(() => fixture.canvas().nodes[0]!.data.parameters?.duration).toBe(30);
+      await expect.poll(() => fixture.canvas().nodes[0]!.data.parameters?.duration).toBe(45);
       expect(fixture.submissions).toHaveLength(0);
 
       await page.reload();
       await selectNode(page);
       await openParameters(page);
       await openDuration(page);
-      await expect(slider).toHaveAttribute('aria-valuenow', '30');
+      await expect(slider).toHaveAttribute('aria-valuenow', '45');
       await expect(slider).toHaveAttribute('aria-invalid', 'true');
       await expect(page.getByRole('button', { name: '生成', exact: true })).toBeDisabled();
       await page.screenshot({

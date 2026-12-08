@@ -81,10 +81,13 @@ function durationCard() {
 /** 为 JSDOM 提供轨道尺寸，用真实指针事件验证 Slider 的连续数值回写。 */
 function setDurationSlider(handle: HTMLElement, seconds: number) {
   const track = handle.closest<HTMLElement>('.ant-slider')!;
+  const min = Number(handle.getAttribute('aria-valuemin') ?? 5);
+  const max = Number(handle.getAttribute('aria-valuemax') ?? 45);
+  const width = Math.max(1, max - min) * 10;
   const bounds = vi
     .spyOn(track, 'getBoundingClientRect')
-    .mockReturnValue(new DOMRect(0, 0, 250, 20));
-  fireEvent.mouseDown(track, { clientX: (seconds - 5) * 10, clientY: 10, button: 0 });
+    .mockReturnValue(new DOMRect(0, 0, width, 20));
+  fireEvent.mouseDown(track, { clientX: (seconds - min) * 10, clientY: 10, button: 0 });
   fireEvent.mouseUp(document);
   bounds.mockRestore();
 }
@@ -1597,7 +1600,7 @@ describe('NodeQuickEditor', () => {
     },
   );
 
-  it('视频滑块固定 5 至 30 秒且步进 1，显式调整和清除保留其它参数', async () => {
+  it('视频滑块固定 5 至 45 秒且步进 1，显式调整和清除保留其它参数', async () => {
     const user = userEvent.setup();
     const onParametersChange = vi.fn();
     render(
@@ -1621,26 +1624,26 @@ describe('NodeQuickEditor', () => {
     await waitFor(() => expect(slider).toBeVisible());
     expect(slider.closest('.ant-slider')).toBeInTheDocument();
     expect(slider).toHaveAttribute('aria-valuemin', '5');
-    expect(slider).toHaveAttribute('aria-valuemax', '30');
+    expect(slider).toHaveAttribute('aria-valuemax', '45');
     expect(slider).toHaveAttribute('role', 'slider');
     expect(slider).toHaveAttribute('aria-valuenow', '10');
     expect(slider).toHaveAttribute('aria-valuetext', '未设置，滑块参考起点 10 秒');
     expect(slider).toHaveAttribute('aria-invalid', 'false');
     expect(slider).toHaveAccessibleDescription(/未设置；滑块从 10 秒起，拖动后才保存/);
     expect(within(card).getByText('未设置', { selector: 'output' })).toBeVisible();
-    expect(within(card).getByText('5–30 秒 · 新建默认 10 秒')).toBeVisible();
+    expect(within(card).getByText('5–45 秒 · 新建默认 10 秒')).toBeVisible();
     expect(within(card).getByRole('spinbutton', { name: '自定义时长（秒）' })).toBeInTheDocument();
     expect(within(card).queryByRole('group', { name: '快捷秒数' })).not.toBeInTheDocument();
     expect(within(card).queryByRole('button', { name: /自定义/ })).not.toBeInTheDocument();
     expect(within(card).getByRole('button', { name: '自动时长' })).toBeInTheDocument();
-    for (const seconds of [5, 10, 15, 30]) {
+    for (const seconds of [5, 10, 15, 30, 45]) {
       expect(within(card).queryByRole('button', { name: seconds + ' 秒' })).not.toBeInTheDocument();
     }
     expect(within(card).getByRole('button', { name: '清除时长' })).toBeDisabled();
     expect(onParametersChange).not.toHaveBeenCalled();
 
     // 轨道点击与方向键均走真实 Slider，验证 1 秒步进及参数回写。
-    for (const seconds of [5, 6, 10, 17, 30]) {
+    for (const seconds of [5, 6, 10, 17, 45]) {
       if (seconds === 6) fireEvent.keyDown(slider, { key: 'ArrowRight', keyCode: 39 });
       else setDurationSlider(slider, seconds);
       expect(onParametersChange).toHaveBeenLastCalledWith({
@@ -1731,7 +1734,7 @@ describe('NodeQuickEditor', () => {
     { saved: 2, label: '2 秒', reference: 5, hint: /已保存 2 秒.*保留原值/, invalid: false },
     { saved: 4, label: '4 秒', reference: 5, hint: /已保存 4 秒.*保留原值/, invalid: false },
     { saved: -1, label: '自动', reference: 10, hint: /当前为自动时长/, invalid: false },
-    { saved: 40, label: '40 秒', reference: 30, hint: /已保存 40 秒.*保留原值/, invalid: false },
+    { saved: 60, label: '60 秒', reference: 45, hint: /已保存 60 秒.*保留原值/, invalid: false },
   ])(
     '历史时长 $label 不因打开或聚焦保存，显式点选参考点才写回',
     async ({ saved, label, reference, hint, invalid }) => {
@@ -1763,7 +1766,7 @@ describe('NodeQuickEditor', () => {
       expect(within(card).getByText(label, { selector: 'output' })).toBeVisible();
       expect(slider).toHaveAttribute('aria-valuenow', String(reference));
       expect(slider).toHaveAttribute('aria-valuemin', '5');
-      expect(slider).toHaveAttribute('aria-valuemax', '30');
+      expect(slider).toHaveAttribute('aria-valuemax', '45');
       expect(slider).toHaveAttribute('role', 'slider');
       expect(slider).toHaveAttribute(
         'aria-valuetext',
@@ -1806,7 +1809,7 @@ describe('NodeQuickEditor', () => {
   it.each(
     [undefined, -1, 4].flatMap((saved) => [
       { saved, key: 'Home', seconds: 5 },
-      { saved, key: 'End', seconds: 30 },
+      { saved, key: 'End', seconds: 45 },
     ]),
   )(
     '历史时长 $saved 按 $key 显式保存 $seconds 秒，IME 按键不保存',
@@ -1876,8 +1879,8 @@ describe('NodeQuickEditor', () => {
       expect(Number(durationLayer.style.zIndex)).toBeGreaterThan(2000);
       expect(Number(durationLayer.style.zIndex)).toBeGreaterThan(Number(parentLayer.style.zIndex));
       await waitFor(() => expect(durationLayer).toBeVisible());
-      setDurationSlider(durationCard().getByRole('slider', { name: '视频时长（秒）' }), 30);
-      expect(onParametersChange).toHaveBeenLastCalledWith({ duration: 30 });
+      setDurationSlider(durationCard().getByRole('slider', { name: '视频时长（秒）' }), 45);
+      expect(onParametersChange).toHaveBeenLastCalledWith({ duration: 45 });
       expect(screen.getByRole('dialog', { name: '视频时长' })).toBeVisible();
       expect(panel).toBeVisible();
       await user.click(within(panel).getByRole('combobox', { name: '视频比例：未设置' }));
@@ -2096,7 +2099,7 @@ describe('NodeQuickEditor', () => {
     await waitFor(() => expect(slider).toBeVisible());
     await user.click(slider);
     expect(slider).toHaveFocus();
-    for (const seconds of [9, 10, 17, 30]) {
+    for (const seconds of [9, 10, 17, 45]) {
       setDurationSlider(slider, seconds);
       expect(durationCard().getByRole('slider', { name: '视频时长（秒）' })).toBe(slider);
       expect(slider).toHaveAttribute('aria-valuenow', String(seconds));
@@ -2104,10 +2107,10 @@ describe('NodeQuickEditor', () => {
       expect(card).toBeVisible();
     }
     expect(onParametersChange.mock.calls.map(([parameters]) => parameters.duration)).toEqual([
-      9, 10, 17, 30,
+      9, 10, 17, 45,
     ]);
-    expect(onParametersChange).toHaveBeenLastCalledWith({ resolution: '720p', duration: 30 });
-    expect(trigger).toHaveAccessibleName('时长（秒）：30 秒');
+    expect(onParametersChange).toHaveBeenLastCalledWith({ resolution: '720p', duration: 45 });
+    expect(trigger).toHaveAccessibleName('时长（秒）：45 秒');
     await user.click(slider);
     expect(onParametersChange).toHaveBeenCalledTimes(4);
     await user.unhover(slider);
@@ -2252,7 +2255,7 @@ describe('NodeQuickEditor', () => {
     await waitFor(() => expect(slider).toBeVisible());
     expect(slider).toHaveAttribute('aria-valuenow', '10');
     expect(slider).toHaveAttribute('aria-valuemin', '5');
-    expect(slider).toHaveAttribute('aria-valuemax', '30');
+    expect(slider).toHaveAttribute('aria-valuemax', '45');
     expect(slider).toHaveAttribute('role', 'slider');
     expect(slider).toHaveAttribute('aria-valuetext', '自动，滑块参考起点 10 秒');
     expect(slider).toHaveAttribute('aria-invalid', 'false');
@@ -4304,7 +4307,7 @@ describe('NodeQuickEditor', () => {
     await waitFor(() => expect(slider).toBeVisible());
     expect(slider).toHaveAttribute('aria-valuenow', '10');
     expect(slider).toHaveAttribute('aria-valuemin', '5');
-    expect(slider).toHaveAttribute('aria-valuemax', '30');
+    expect(slider).toHaveAttribute('aria-valuemax', '45');
     expect(slider).toHaveAttribute('aria-valuetext', '自动，滑块参考起点 10 秒');
     expect(durationCard().getByRole('button', { name: '自动时长', pressed: true })).toBeEnabled();
   });
@@ -4381,7 +4384,7 @@ describe('NodeQuickEditor', () => {
     const slider = durationCard().getByRole('slider', { name: '视频时长（秒）' });
     await waitFor(() => expect(slider).toBeVisible());
     expect(slider).toHaveAttribute('aria-valuemin', '5');
-    expect(slider).toHaveAttribute('aria-valuemax', '30');
+    expect(slider).toHaveAttribute('aria-valuemax', '45');
     expect(slider).toHaveAttribute('role', 'slider');
     expect(slider).toHaveAttribute('aria-valuenow', '5');
     expect(durationCard().getByText('4 秒', { selector: 'output' })).toBeVisible();

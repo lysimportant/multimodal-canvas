@@ -223,3 +223,32 @@ describe('asset node action item CSS', () => {
     expect(rules.some((rule) => rule.style.getPropertyValue('transform') === 'none')).toBe(true);
   });
 });
+
+describe('artifact preview expand button CSS contract', () => {
+  it('右下角放大按钮默认隐藏，悬停或聚焦时显示', () => {
+    const previewCss = readFileSync(
+      resolve(process.cwd(), 'src/workspace/artifact-preview.css'),
+      'utf8',
+    ).replace(/\s+/g, ' ');
+    const openRule = previewCss
+      .slice(previewCss.indexOf('.artifact-preview-open-button.ant-btn {'))
+      .split('}')[0];
+    expect(openRule).toContain('bottom: 7px;');
+    expect(openRule).toContain('right: 7px;');
+    expect(openRule).toContain('opacity: 0;');
+    expect(openRule).toContain('pointer-events: none;');
+
+    const revealRule = previewCss
+      .slice(
+        previewCss.indexOf('.artifact-preview-media-shell:hover .artifact-preview-open-button'),
+      )
+      .split('}')[0];
+    expect(revealRule).toContain('.artifact-preview-media-shell:focus-within');
+    expect(revealRule).toContain('.flow-asset-node:hover');
+    expect(revealRule).toContain('.flow-asset-node:focus-within');
+    expect(revealRule).toContain('.react-flow__node:focus-within');
+    expect(revealRule).toContain('.artifact-preview-open-button.ant-btn:focus-visible');
+    expect(revealRule).toContain('opacity: 1;');
+    expect(revealRule).toContain('pointer-events: auto;');
+  });
+});
