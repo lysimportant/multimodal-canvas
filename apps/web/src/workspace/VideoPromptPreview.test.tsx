@@ -4,6 +4,8 @@ import userEvent from '@testing-library/user-event';
 import { ConfigProvider } from 'antd';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PromptDocument } from '@multimodal-canvas/domain';
+import { useState } from 'react';
+import type { ConnectedPromptAsset } from './connected-prompt-assets';
 import { NodeQuickEditor, type NodeQuickEditorProps } from './NodeQuickEditor';
 import type { VideoPromptReferenceContext } from './video-prompt-reference-labels';
 import { readInlinePrompt, selectInlinePrompt } from '../InlinePromptInput';
@@ -14,6 +16,7 @@ function PreviewEditor({
   promptDocument,
   videoReferenceContext,
   onDocumentChange,
+  connectedAssets,
   models = [],
   credentialId,
 }: {
@@ -22,6 +25,7 @@ function PreviewEditor({
   promptDocument?: PromptDocument;
   videoReferenceContext?: VideoPromptReferenceContext;
   onDocumentChange?: (document: PromptDocument) => void;
+  connectedAssets?: ConnectedPromptAsset[];
   ariaLabel?: string;
   models?: NodeQuickEditorProps['models'];
   credentialId?: string;
@@ -44,6 +48,7 @@ function PreviewEditor({
         },
       }}
       models={models}
+      connectedAssets={connectedAssets}
       busy={false}
       onPromptDocumentChange={onDocumentChange}
       onModelChange={vi.fn()}
@@ -223,5 +228,77 @@ describe('视频真实提示词入口', () => {
     fireEvent.click(screen.getByRole('button', { name: '查看真实提示词' }));
     expect(screen.getByRole('alert')).toHaveTextContent('版本尚未确定');
     expect(screen.queryByLabelText('真实提示词正文')).not.toBeInTheDocument();
+  });
+});
+
+describe('视频自动匹配资源引用入口', () => {
+  it('仅视频节点显示在查看真实提示词左侧，非视频节点不显示', () => {
+    const { rerender } = render(
+      <PreviewEditor
+        nodeId="video"
+        value="江迟走进房间"
+        videoReferenceContext={{ modelAlias: 'wan3.0-video' }}
+        onDocumentChange={vi.fn()}
+      />,
+    );
+    const autoMatch = screen.getByRole('button', { name: '自动匹配资源引用' });
+    const preview = screen.getByRole('button', { name: '查看真实提示词' });
+    expect(autoMatch.closest('.node-quick-editor-run-group')).not.toBeNull();
+    expect(autoMatch.nextElementSibling).toBe(preview);
+
+    rerender(<PreviewEditor nodeId="image" value="图片提示词" onDocumentChange={vi.fn()} />);
+    expect(screen.queryByRole('button', { name: '自动匹配资源引用' })).not.toBeInTheDocument();
+  });
+
+  it('点击自动匹配资源引用后为图片、视频和音频插入引用，跳过台词引号且支持真实提示词预览与幂等', async () => {
+    const user = userEvent.setup();
+    const onDocumentChange = vi.fn();
+    const connectedAssets: ConnectedPromptAsset[] = [
+      { id: 'hero', name: '江迟.png', mediaType: 'image', assetVersion: 1, status: 'ready' },
+      { id: 'scene', name: '雨夜走廊.mp4', mediaType: 'video', assetVersion: 1, status: 'ready' },
+      { id: 'bgm', name: '心跳声.mp3', mediaType: 'audio', assetVersion: 1, status: 'ready' },
+    ];
+
+    function ControlledVideoEditor() {
+      const [promptDocument, setPromptDocument] = useState<PromptDocument>({
+        version: 1,
+        blocks: [
+          {
+            type: 'text',
+            text: '江迟走过雨夜走廊，低声说：「江迟在这里等心跳声」。声音：心跳声渐强。',
+          },
+        ],
+      });
+      return (
+        <PreviewEditor
+          nodeId="video"
+          value=""
+          promptDocument={promptDocument}
+          connectedAssets={connectedAssets}
+          videoReferenceContext={{ modelAlias: 'wan3.0-video', videoMode: 'omni_reference' }}
+          onDocumentChange={(next) => {
+            onDocumentChange(next);
+            setPromptDocument(next);
+          }}
+        />
+      );
+    }
+
+    render(<ControlledVideoEditor />);
+
+    await user.click(screen.getByRole('button', { name: '自动匹配资源引用' }));
+    expect(onDocumentChange).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('status')).toHaveTextContent('已自动匹配并添加 3 处资源引用');
+
+    await user.click(screen.getByRole('button', { name: '查看真实提示词' }));
+    const dialog = screen.getByRole('dialog', { name: '真实提示词' });
+    expect(within(dialog).getByLabelText('真实提示词正文')).toHaveTextContent(
+      '图1 江迟走过视频1 雨夜走廊，低声说：「江迟在这里等心跳声」。声音：音频1 心跳声渐强。',
+    );
+    await user.click(within(dialog).getByRole('button', { name: '关闭真实提示词' }));
+
+    await user.click(screen.getByRole('button', { name: '自动匹配资源引用' }));
+    expect(onDocumentChange).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('status')).toHaveTextContent('未找到需要补充匹配的提示词名称');
   });
 });

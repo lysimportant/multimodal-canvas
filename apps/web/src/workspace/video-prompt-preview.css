@@ -1,4 +1,5 @@
-.video-prompt-preview-trigger.video-prompt-preview-trigger {
+.video-prompt-preview-trigger.video-prompt-preview-trigger,
+.video-prompt-auto-match-trigger.video-prompt-auto-match-trigger {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -19,12 +20,14 @@
 }
 
 @container (max-width: 440px) {
-  .node-quick-editor-run-group .video-prompt-preview-trigger {
+  .node-quick-editor-run-group .video-prompt-preview-trigger,
+  .node-quick-editor-run-group .video-prompt-auto-match-trigger {
     width: 32px;
     padding: 0;
   }
 
-  .node-quick-editor-run-group .video-prompt-preview-trigger > span {
+  .node-quick-editor-run-group .video-prompt-preview-trigger > span,
+  .node-quick-editor-run-group .video-prompt-auto-match-trigger > span {
     display: none;
   }
 }

@@ -6,6 +6,7 @@ import {
   GitFork,
   ImageOff,
   Languages,
+  Link2,
   LoaderCircle,
   Play,
   SlidersHorizontal,
@@ -59,6 +60,7 @@ import { VideoRecreationSourcePicker } from './VideoRecreationSourcePicker';
 import { recreationGenerationIssue } from './video-recreation-node';
 import { AssetPreview } from './AssetPreview';
 import { collectVideoPromptReferences } from './video-prompt-reference-labels';
+import { autoMatchVideoPromptReferences } from './video-prompt-auto-match';
 import type { ConnectedPromptAsset } from './connected-prompt-assets';
 import { canForkNewNode, canRunSameNode, nodeHasPrompt } from './fork-generate-node';
 import { type NodeRunControlStore, useNodeRunControl } from './node-run-control';
@@ -364,12 +366,91 @@ export function NodeQuickEditor({
   /** 同一节点在快速面板和 Dialog 之间共用父层保存的文档。 */
   const [expandedEditorOpen, setExpandedEditorOpen] = useState(false);
   const [promptDraft, setPromptDraft] = useState<{ nodeId: string; document: PromptDocument }>();
+  const [autoMatchNotice, setAutoMatchNotice] = useState<{
+    nodeId: string;
+    text: string;
+    document?: PromptDocument;
+  }>();
   const observePromptDraft = useCallback(
     (document: PromptDocument) => {
       setPromptDraft({ nodeId: node.id, document });
+      setAutoMatchNotice((current) => {
+        if (!current || current.nodeId !== node.id) return current;
+        if (current.document && JSON.stringify(current.document) === JSON.stringify(document)) {
+          return current;
+        }
+        return undefined;
+      });
     },
     [node.id],
   );
+  const handleAutoMatchReferences = useCallback(() => {
+    if (
+      node.data.mediaType !== 'video' ||
+      busy ||
+      node.data.enabled === false ||
+      !onPromptDocumentChange
+    )
+      return;
+    const currentDocument: PromptDocument =
+      promptDraft?.nodeId === node.id
+        ? promptDraft.document
+        : (node.data.promptDocument ?? {
+            version: 1 as const,
+            blocks: [{ type: 'text' as const, text: node.data.prompt ?? '' }],
+          });
+    try {
+      const result = autoMatchVideoPromptReferences({
+        document: currentDocument,
+        assets,
+        connectedAssets,
+        resourceRefs: node.data.resourceRefs,
+      });
+      const skipNotes: string[] = [];
+      if (result.skippedAmbiguousNames.length > 0) {
+        skipNotes.push(`重名已跳过：${result.skippedAmbiguousNames.join('、')}`);
+      }
+      if (result.skippedUnavailableNames.length > 0) {
+        skipNotes.push(`不可用已跳过：${result.skippedUnavailableNames.join('、')}`);
+      }
+      const skipSuffix = skipNotes.length > 0 ? `（${skipNotes.join('；')}）` : '';
+      if (result.insertedCount > 0) {
+        setPromptDraft({ nodeId: node.id, document: result.document });
+        onPromptDocumentChange(result.document);
+        setAutoMatchNotice({
+          nodeId: node.id,
+          text: `已自动匹配并添加 ${result.insertedCount} 处资源引用${skipSuffix}`,
+          document: result.document,
+        });
+      } else {
+        setAutoMatchNotice({
+          nodeId: node.id,
+          text: skipSuffix ? `未新增资源引用${skipSuffix}` : '未找到需要补充匹配的提示词名称',
+          document: currentDocument,
+        });
+      }
+    } catch (error) {
+      setAutoMatchNotice({
+        nodeId: node.id,
+        text:
+          error instanceof Error
+            ? error.message
+            : '自动匹配资源引用失败，请检查提示词长度或引用数量。',
+      });
+    }
+  }, [
+    assets,
+    busy,
+    connectedAssets,
+    node.data.enabled,
+    node.data.mediaType,
+    node.data.prompt,
+    node.data.promptDocument,
+    node.data.resourceRefs,
+    node.id,
+    onPromptDocumentChange,
+    promptDraft,
+  ]);
   /** 复刻右栏与放大窗口共用节点的结构化提示词和保存回调。 */
   const [recreationPromptOpen, setRecreationPromptOpen] = useState(false);
   const [recreationPromptSaving, setRecreationPromptSaving] = useState(false);
@@ -1253,26 +1334,39 @@ export function NodeQuickEditor({
     <div className="node-quick-editor-controls">
       <div className="node-quick-editor-run-group">
         {node.data.mediaType === 'video' && (
-          <VideoPromptPreview
-            key={node.id}
-            document={
-              promptDraft?.nodeId === node.id
-                ? promptDraft.document
-                : (node.data.promptDocument ?? {
-                    version: 1,
-                    blocks: [{ type: 'text', text: node.data.prompt ?? '' }],
-                  })
-            }
-            context={{
-              modelAlias: node.data.modelAlias,
-              videoMode: node.data.videoMode,
-              parameters: node.data.parameters,
-              videoReferences,
-              videoReferenceSyntax: node.data.videoReferenceSyntax,
-            }}
-            connectedAssets={connectedAssets}
-            resourceRefs={node.data.resourceRefs}
-          />
+          <>
+            <Button
+              type="button"
+              className="video-prompt-auto-match-trigger"
+              onClick={handleAutoMatchReferences}
+              disabled={busy || !enabled || !onPromptDocumentChange}
+              aria-label="自动匹配资源引用"
+              title="按资源栏名称自动在提示词对应名称前添加引用"
+            >
+              <Link2 size={14} aria-hidden="true" />
+              <span>自动匹配资源引用</span>
+            </Button>
+            <VideoPromptPreview
+              key={node.id}
+              document={
+                promptDraft?.nodeId === node.id
+                  ? promptDraft.document
+                  : (node.data.promptDocument ?? {
+                      version: 1,
+                      blocks: [{ type: 'text', text: node.data.prompt ?? '' }],
+                    })
+              }
+              context={{
+                modelAlias: node.data.modelAlias,
+                videoMode: node.data.videoMode,
+                parameters: node.data.parameters,
+                videoReferences,
+                videoReferenceSyntax: node.data.videoReferenceSyntax,
+              }}
+              connectedAssets={connectedAssets}
+              resourceRefs={node.data.resourceRefs}
+            />
+          </>
         )}
         {skillPanel}
         <NodeParameterSelect
@@ -1437,6 +1531,11 @@ export function NodeQuickEditor({
                 {promptEditor}
               </div>
               {controls}
+              {autoMatchNotice?.nodeId === node.id && (
+                <p className="node-quick-editor-parameter-issue" role="status">
+                  {autoMatchNotice.text}
+                </p>
+              )}
               {generationCountIssue && (
                 <p className="node-quick-editor-parameter-issue" role="status">
                   {generationCountIssue}
@@ -1586,6 +1685,11 @@ export function NodeQuickEditor({
                   )}
                   <div className="node-quick-editor-prompt-group">{promptEditor}</div>
                   {controls}
+                  {autoMatchNotice?.nodeId === node.id && (
+                    <p className="node-quick-editor-parameter-issue" role="status">
+                      {autoMatchNotice.text}
+                    </p>
+                  )}
                   {runIssue && (
                     <p className="node-quick-editor-parameter-issue" role="status">
                       {runIssue}
@@ -1598,6 +1702,11 @@ export function NodeQuickEditor({
                 {topControls}
                 <div className="node-quick-editor-prompt-group">{promptEditor}</div>
                 {controls}
+                {autoMatchNotice?.nodeId === node.id && (
+                  <p className="node-quick-editor-parameter-issue" role="status">
+                    {autoMatchNotice.text}
+                  </p>
+                )}
                 {generationCountIssue && (
                   <p className="node-quick-editor-parameter-issue" role="status">
                     {generationCountIssue}
