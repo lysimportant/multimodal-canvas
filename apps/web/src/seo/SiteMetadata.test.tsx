@@ -49,8 +49,10 @@ describe('LoveTV 搜索元数据', () => {
     expect(data.map((item: Record<string, unknown>) => item['@type'])).toEqual([
       'WebSite',
       'SoftwareApplication',
+      'FAQPage',
     ]);
-    expect(data[0].alternateName).toContain('LoveTV 画布');
+    expect(data[0].alternateName).toContain('LoveTV 漫剧画布');
+    expect(data[2].mainEntity).toHaveLength(5);
     expect(JSON.stringify(data)).not.toMatch(/aggregateRating|price|offers/);
   });
 

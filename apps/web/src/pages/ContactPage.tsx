@@ -2,6 +2,7 @@ import { ArrowRight, AudioLines, FileImage, Film, Mail, Network } from 'lucide-r
 import type { MouseEvent } from 'react';
 
 import { AppLink, appPaths, type AppRoute } from '../routing';
+import { PUBLIC_API_CATALOG_URL } from '../workspace/contracts';
 import { PageFrame } from './PageFrame';
 
 import './contact-page.css';
@@ -103,6 +104,15 @@ export function ContactPage({ onNavigate }: ContactPageProps) {
               进入工作台
               <ArrowRight size={16} aria-hidden="true" />
             </AppLink>
+            <a
+              className="mc-contact-workspace-link"
+              href={`${PUBLIC_API_CATALOG_URL}/pricing`}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              查看 ManSuiAI 模型与 API 中转
+              <ArrowRight size={16} aria-hidden="true" />
+            </a>
           </aside>
         </section>
       </div>

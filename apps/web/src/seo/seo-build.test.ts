@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { loveTvSeo, renderSiteDocument, renderSiteHead, renderSitemapXml } from '../../seo-build';
-import { HOME_PAGE_TITLE } from './site-content';
+import { DEFAULT_BAIDU_SITE_VERIFICATION, HOME_PAGE_TITLE } from './site-content';
 
 /** 使用真实首页模板，确保构建槽、启动 UI 和生成文案同步。 */
 const source = readFileSync(resolve(process.cwd(), 'index.html'), 'utf8');
@@ -20,6 +20,9 @@ describe('LoveTV 公开静态 SEO', () => {
       expect(document.querySelector<HTMLMetaElement>('meta[name="keywords"]')?.content).toContain(
         'LoveTV',
       );
+      expect(
+        document.querySelector<HTMLMetaElement>('meta[name="baidu-site-verification"]')?.content,
+      ).toBe(DEFAULT_BAIDU_SITE_VERIFICATION);
       expect(
         document.querySelector<HTMLLinkElement>('link[rel="canonical"]')?.getAttribute('href'),
       ).toBe(`https://love.lolicon.beer${path}`);
@@ -39,6 +42,16 @@ describe('LoveTV 公开静态 SEO', () => {
       expect(document.querySelector('h1')?.textContent).toContain('LoveTV');
       expect(document.querySelector('.lovetv-static-intro')?.textContent).toContain('AI');
       expect(document.querySelector('.lovetv-static-intro')?.textContent).toContain('版本');
+      expect(
+        document.querySelector<HTMLAnchorElement>(
+          '.lovetv-static-intro a[href="https://api.lolicon.beer"]',
+        ),
+      ).not.toBeNull();
+      if (path === '/') {
+        expect(document.querySelector('.lovetv-static-intro dl')?.textContent).toContain(
+          'LoveTV 会自动调用 API 或开始生成吗？',
+        );
+      }
       expect(document.querySelectorAll('script[type="application/ld+json"]')).toHaveLength(1);
       expect(
         document.querySelector<HTMLLinkElement>('link[rel="icon"]')?.getAttribute('href'),
@@ -58,7 +71,11 @@ describe('LoveTV 公开静态 SEO', () => {
     );
   });
 
-  it('公开页仅在配置站长验证码时输出 google/baidu verification 标签并转义特殊字符', () => {
+  it('公开页默认输出百度站长验证标签，支持覆盖并转义特殊字符', () => {
+    const defaultHead = renderSiteHead('/');
+    expect(defaultHead).toContain(
+      `<meta name="baidu-site-verification" content="${DEFAULT_BAIDU_SITE_VERIFICATION}" />`,
+    );
     const plainHead = renderSiteHead('/', {
       googleSiteVerification: '',
       baiduSiteVerification: '',

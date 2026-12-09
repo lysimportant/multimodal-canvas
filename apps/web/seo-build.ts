@@ -1,5 +1,7 @@
 import type { Plugin } from 'vite';
 import {
+  DEFAULT_BAIDU_SITE_VERIFICATION,
+  HOME_FAQ_ITEMS,
   SITE_ORIGIN,
   SITE_NAME,
   SITE_IMAGE_ALT,
@@ -18,7 +20,7 @@ export type SiteVerificationConfig = {
   baiduSiteVerification?: string;
 };
 
-/** 从构建环境变量读取可选的站长验证令牌，不写死任何凭据或假验证码。 */
+/** 读取站长归属权验证标签值：支持构建环境变量覆盖，百度默认保留已验证标签。 */
 function resolveSiteVerification(options?: SiteVerificationConfig): SiteVerificationConfig {
   const google = (
     options?.googleSiteVerification ??
@@ -28,7 +30,7 @@ function resolveSiteVerification(options?: SiteVerificationConfig): SiteVerifica
   const baidu = (
     options?.baiduSiteVerification ??
     process.env.VITE_BAIDU_SITE_VERIFICATION ??
-    ''
+    DEFAULT_BAIDU_SITE_VERIFICATION
   ).trim();
   return {
     ...(google ? { googleSiteVerification: google } : {}),
@@ -120,13 +122,16 @@ export function renderStaticIntroduction(pathname: string): string {
     <a href="/">了解 LoveTV</a>
   </section>`;
   const contact = pathname === '/contact';
+  const faqHtml = contact
+    ? ''
+    : `\n    <dl aria-label="LoveTV 常见问题">${HOME_FAQ_ITEMS.map((item) => `<dt>${escapeHtml(item.question)}</dt><dd>${escapeHtml(item.answer)}</dd>`).join('')}</dl>`;
   return `<section class="lovetv-static-intro" aria-label="${contact ? '关于 LoveTV' : 'LoveTV 产品介绍'}">
     <img src="/brand/lovetv-icon-192.png" width="64" height="64" alt="LoveTV 大肥鱼（鲸鱼娘）品牌图标" />
-    <h1>${contact ? '关于 LoveTV：连接 API 的 AI 创作画布' : 'LoveTV：AI 生成图片与 AI 生成视频'}</h1>
+    <h1>${contact ? '关于 LoveTV：连接 ManSuiAI 等 API 的多模态漫剧创作画布' : 'LoveTV：AI 生成图片、AI 生成视频与漫剧分镜画布'}</h1>
     <p>${escapeHtml(sitePageMetadata(pathname).description)}</p>
     <p>在同一张画布上组织文字、图片、音频与视频节点，把参考资料、提示词和模型连接成可追踪的创作流程。保留每次生成的素材版本、参数与结果，支持整条短视频分析和人物资源替换。</p>
     <p>模型可用能力与费用由实际 API 服务和账号授权决定，生成由用户主动发起。</p>
-    <nav aria-label="LoveTV 公开入口"><a href="/">首页</a> · <a href="/contact">了解 LoveTV 与使用支持</a> · <a href="/workspace">进入工作台</a></nav>
+    <nav aria-label="LoveTV 公开入口"><a href="/">首页</a> · <a href="/contact">了解 LoveTV 与使用支持</a> · <a href="/workspace">进入工作台</a> · <a href="https://api.lolicon.beer" rel="noopener">ManSuiAI AI 模型聚合与 API 中转平台</a></nav>${faqHtml}
     ${contact ? '<p>产品咨询与问题反馈：<a href="mailto:lysimportant@Outlook.com">lysimportant@Outlook.com</a></p>' : ''}
   </section>`;
 }

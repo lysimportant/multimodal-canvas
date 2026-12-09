@@ -19,6 +19,7 @@ import {
 import { useState } from 'react';
 
 import { AppLink, appPaths, type AppRoute } from '../routing';
+import { HOME_FAQ_ITEMS } from '../seo/site-content';
 import { HomeDemoMedia } from './HomeDemoMedia';
 import { HomeDemoImage } from './HomeDemoImage';
 import { HomeGallery, useHomeGeneratedGallery } from './HomeGallery';
@@ -36,34 +37,8 @@ const homeRoute: AppRoute = { id: 'home', pathname: '/' };
 /** 首页入口数据；继续项目只提供现有路由，不创建项目或触发生成。 */
 export type HomePageProps = Omit<HomeHeroCopyProps, 'reveal'>;
 
-/** 首页公共 FAQ 文案；SEO 可直接复用 question/answer 字段生成 JSON-LD。 */
-export const homeFaqItems = [
-  {
-    question: 'LoveTV 会自动调用 API 或开始生成吗？',
-    answer:
-      '不会。分析、提示词优化、图片生成和视频生成都由用户明确操作；浏览首页、切换预览或恢复会话不会触发生成。',
-  },
-  {
-    question: '可以把哪些内容作为参考资料？',
-    answer:
-      '可以在画布中组织当前账户有权访问的文字、图片、音频和视频。资源仍受账户与项目权限约束，仅凭分享链接不会进入公共素材库。',
-  },
-  {
-    question: 'AI 生成图片和 AI 生成视频如何使用？',
-    answer:
-      '登录后使用当前账户已授权的 API 与可用模型目录，在目标节点确认输入和参数后再提交。实际能力以实时目录与服务端校验为准。',
-  },
-  {
-    question: '短视频复刻会因为更换人物或商品而重复分析吗？',
-    answer:
-      '不会自动重复分析。原视频分析与最终生成分别确认；更换已绑定的人物或商品时，只在本地重组提示词，是否再次生成由用户决定。',
-  },
-  {
-    question: '提示词 Skill 和版本管理分别解决什么问题？',
-    answer:
-      '提示词 Skill 用于复用经过确认的创作指令；版本管理保留资源版本、运行输入与设置，方便回看已有结果并继续迭代。',
-  },
-] as const;
+/** 首页公共 FAQ 文案；与 site-content.ts 的 FAQPage JSON-LD 共用单一定义。 */
+export const homeFaqItems = HOME_FAQ_ITEMS;
 
 /** 展示公开演示、当前账户生成缩略图与工作台入口；不会触发生成或公开私有资源。 */
 export function HomePage({ continueProject, onNavigate }: HomePageProps) {
