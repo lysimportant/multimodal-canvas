@@ -1024,7 +1024,11 @@ export function AssetNode({
             (event.target as Element).closest('.flow-node-mobile-controls'))
         )
           return;
-        if ((event.target as Element).closest('.flow-node-prompt-button, .flow-node-batch-toggle'))
+        if (
+          (event.target as Element).closest(
+            '.flow-node-prompt-button, .flow-node-batch-toggle, .flow-node-external-label',
+          )
+        )
           return;
         selectNode?.(data, event);
       }}
@@ -1070,7 +1074,10 @@ export function AssetNode({
       <div
         className={`flow-node-external-label${inlineRenaming ? ' is-editing' : ''}`}
         title={inlineRenaming ? undefined : `点击复制节点名称：${data.label}`}
+        onPointerDown={(event) => event.stopPropagation()}
+        onMouseDown={(event) => event.stopPropagation()}
         onClick={(event) => {
+          event.stopPropagation();
           if (inlineRenaming) return;
           if ((event.target as HTMLElement).closest('button, input')) return;
           const writeText = navigator.clipboard?.writeText;
@@ -1118,6 +1125,7 @@ export function AssetNode({
                 aria-label={`编辑节点名称：${data.label}`}
                 title="重命名节点"
                 onPointerDown={(event) => event.stopPropagation()}
+                onMouseDown={(event) => event.stopPropagation()}
                 onClick={(event) => {
                   event.stopPropagation();
                   openInlineRename();

@@ -1814,19 +1814,39 @@ describe('AssetNode result presentation', () => {
   it('左上角行内重命名支持失焦自动保存与双击名称进入编辑', async () => {
     const user = userEvent.setup();
     const onLabelChange = vi.fn();
-    const { container } = renderNode(
-      makeNode(),
-      undefined,
-      undefined,
-      undefined,
-      false,
-      onLabelChange,
+    const onSelect = vi.fn();
+    const onWrapperClick = vi.fn();
+    const node = makeNode();
+    const { container } = render(
+      <div onClick={onWrapperClick}>
+        <NodeSelectionContext.Provider value={onSelect}>
+          <NodeLabelChangeContext.Provider value={onLabelChange}>
+            <AssetNode
+              {...({
+                id: node.id,
+                data: node.data,
+                selected: false,
+              } as NodeProps<AssetFlowNode>)}
+            />
+          </NodeLabelChangeContext.Provider>
+        </NodeSelectionContext.Provider>
+      </div>,
     );
     const label = container.querySelector<HTMLDivElement>('.flow-node-external-label')!;
+    // 点击左上角铅笔按钮或输入节点名称，不应触发节点选中或冒泡到画布弹出提示词编辑器。
+    await user.click(label.querySelector('button')!);
+    const editInput = screen.getByRole('textbox', { name: '编辑节点名称' });
+    await user.click(editInput);
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(onWrapperClick).not.toHaveBeenCalled();
+    await user.keyboard('{Escape}');
+
     await user.dblClick(label.querySelector('.flow-node-external-label-text')!);
     const input = screen.getByRole('textbox', { name: '编辑节点名称' });
     expect(label).toContainElement(input);
     expect(screen.queryByRole('dialog', { name: '重命名节点' })).not.toBeInTheDocument();
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(onWrapperClick).not.toHaveBeenCalled();
 
     await user.clear(input);
     await user.type(input, '失焦保存名称');
