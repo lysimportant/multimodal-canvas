@@ -9,8 +9,10 @@ import {
   Link2,
   LoaderCircle,
   Play,
+  Search,
   SlidersHorizontal,
   Square,
+  ThumbsUp,
   X,
 } from 'lucide-react';
 import { Checkbox, Popover, Select, Slider, Typography, type SelectProps } from 'antd';
@@ -220,6 +222,7 @@ type MediaOption = {
 type QuickOption = MediaOption & {
   groupLabel?: string;
   trailingLabel?: string;
+  recommended?: boolean;
 };
 
 /** 图片档位在所有模型间保持一致；实际尺寸由上游决定。 */
@@ -1307,6 +1310,8 @@ export function NodeQuickEditor({
           onChange={(value) => onModelChange(parseModelOptionValue(value))}
           className="node-quick-editor-select-group"
           placement={topPopupPlacement}
+          searchable
+          searchPlaceholder="搜索模型名称或分组..."
         />
         {isRecreation && mediaSummary}
         {videoModeEditor}
@@ -2439,6 +2444,8 @@ function NodeParameterSelect({
   aspectOptions = false,
   allowCustomValue = false,
   showOptionValue = false,
+  searchable = false,
+  searchPlaceholder = '搜索选项...',
 }: {
   label: string;
   value?: string;
@@ -2453,9 +2460,13 @@ function NodeParameterSelect({
   allowCustomValue?: boolean;
   /** 推理档位等枚举同时展示原始请求值，保留已有可访问名称。 */
   showOptionValue?: boolean;
+  /** 下拉面板顶部显示搜索框，方便长模型列表快速过滤。 */
+  searchable?: boolean;
+  searchPlaceholder?: string;
 }) {
   const selectId = useId();
   const [customValue, setCustomValue] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
   const selected = options.find((option) => option.value === value);
   const selectionLabel = selected
     ? [selected.label, selected.trailingLabel].filter(Boolean).join(' · ')
@@ -2467,15 +2478,28 @@ function NodeParameterSelect({
       .filter(Boolean)
       .join(' '),
   }));
-  const grouped = entries.some((option) => option.groupLabel)
-    ? [...new Set(entries.map((option) => option.groupLabel))].flatMap<
+  const normalizedQuery = searchable ? searchQuery.trim().toLowerCase() : '';
+  const visibleEntries = normalizedQuery
+    ? entries.filter((option) =>
+        [option.label, option.description, option.trailingLabel, option.groupLabel]
+          .filter(Boolean)
+          .some((field) => field!.toLowerCase().includes(normalizedQuery)),
+      )
+    : entries;
+  const grouped = visibleEntries.some((option) => option.groupLabel)
+    ? [...new Set(visibleEntries.map((option) => option.groupLabel))].flatMap<
         NonNullable<SelectProps<string>['options']>[number]
       >((group) =>
         group
-          ? [{ label: group, options: entries.filter((option) => option.groupLabel === group) }]
-          : entries.filter((option) => !option.groupLabel),
+          ? [
+              {
+                label: group,
+                options: visibleEntries.filter((option) => option.groupLabel === group),
+              },
+            ]
+          : visibleEntries.filter((option) => !option.groupLabel),
       )
-    : entries;
+    : visibleEntries;
   return (
     <div
       className={[
@@ -2495,7 +2519,14 @@ function NodeParameterSelect({
         placeholder={valueFallbackLabel ?? '未设置'}
         disabled={disabled || (!allowCustomValue && !options.some((option) => !option.disabled))}
         options={grouped}
-        onSelect={onChange}
+        onSelect={(nextValue) => {
+          if (searchable) setSearchQuery('');
+          onChange(nextValue);
+        }}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && searchable) setSearchQuery('');
+        }}
+        notFoundContent={searchable && normalizedQuery ? '未找到匹配模型' : undefined}
         virtual={false}
         styles={{
           popup: { root: { pointerEvents: 'auto', ...(aspectOptions && { minWidth: 0 }) } },
@@ -2537,6 +2568,33 @@ function NodeParameterSelect({
               return () => observer.disconnect();
             }}
           >
+            {searchable && (
+              <div
+                className="node-parameter-search"
+                onMouseDown={(event) => event.stopPropagation()}
+              >
+                <Search size={13} aria-hidden="true" className="node-parameter-search-icon" />
+                <Input
+                  aria-label={`搜索${label}`}
+                  value={searchQuery}
+                  placeholder={searchPlaceholder}
+                  onChange={(event) => setSearchQuery(event.currentTarget.value)}
+                  onKeyDown={(event) => {
+                    if (event.key !== 'Escape') event.stopPropagation();
+                  }}
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    className="node-parameter-search-clear"
+                    aria-label="清空搜索"
+                    onClick={() => setSearchQuery('')}
+                  >
+                    <X size={12} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            )}
             {menu}
             {allowCustomValue && (
               <div className="node-parameter-custom-value">
@@ -2562,10 +2620,24 @@ function NodeParameterSelect({
           </div>
         )}
         optionRender={(option) => (
-          <span className="node-parameter-option">
+          <span
+            className={
+              option.data.recommended
+                ? 'node-parameter-option node-parameter-option-recommended'
+                : 'node-parameter-option'
+            }
+          >
             {aspectOptions && <AspectRatioPreview ratio={option.data.previewAspectRatio} />}
             <span className="node-quick-editor-option-copy">
-              <strong>{option.data.label}</strong>
+              <span className="node-parameter-option-title">
+                <strong>{option.data.label}</strong>
+                {option.data.recommended && (
+                  <span className="node-parameter-recommended-badge">
+                    <ThumbsUp size={10} aria-hidden="true" />
+                    优先推荐
+                  </span>
+                )}
+              </span>
               {showOptionValue && option.data.value !== option.data.label && (
                 <small>
                   <code>{option.data.value}</code>
@@ -3050,7 +3122,29 @@ function buildModelOptions(
     });
   }
   const visibleModels = models.filter((model) => model.mediaTypes.includes(mediaType));
-  for (const group of groupModelsByCredential(visibleModels)) {
+  const recommendedModels = visibleModels
+    .filter((model) => model.recommended)
+    .sort((left, right) => {
+      const leftOrder = left.recommendedOrder ?? Number.MAX_SAFE_INTEGER;
+      const rightOrder = right.recommendedOrder ?? Number.MAX_SAFE_INTEGER;
+      if (leftOrder !== rightOrder) return leftOrder - rightOrder;
+      return left.name.localeCompare(right.name);
+    });
+  for (const model of recommendedModels) {
+    options.push({
+      value: modelOptionValue({
+        modelAlias: model.id,
+        credentialId: model.credentialId,
+      }),
+      label: model.name,
+      trailingLabel: model.group ?? model.credentialLabel,
+      description: model.group ?? model.credentialLabel,
+      groupLabel: '优先推荐',
+      recommended: true,
+    });
+  }
+  const regularModels = visibleModels.filter((model) => !model.recommended);
+  for (const group of groupModelsByCredential(regularModels)) {
     for (const model of group.models) {
       options.push({
         value: modelOptionValue({

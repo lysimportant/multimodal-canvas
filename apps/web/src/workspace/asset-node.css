@@ -248,7 +248,6 @@
   width: 18px;
 }
 
-.flow-asset-node:hover > .flow-node-floating-controls,
 .flow-asset-node.is-selected > .flow-node-floating-controls,
 .flow-asset-node:focus-within > .flow-node-floating-controls,
 .react-flow__node:focus-within .flow-node-floating-controls {

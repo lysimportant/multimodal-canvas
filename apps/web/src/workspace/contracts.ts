@@ -57,6 +57,10 @@ export type ModelEntry = {
   available?: boolean;
   /** 不可用原因由服务端按权限、路由和合同给出。 */
   unavailableReason?: string;
+  /** New API 管理员标记的优先推荐置顶状态。 */
+  recommended?: boolean;
+  /** New API 推荐置顶顺序（越小越靠前）。 */
+  recommendedOrder?: number;
 };
 
 export type ModelSelection = {

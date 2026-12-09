@@ -479,10 +479,10 @@ export function AssetNode({
           height: height ?? 160,
         }),
   );
-  /** 选区模式和隐藏悬浮栏保持固定视口快照，不因 hover 或 selected 恢复逐帧测量。 */
+  /** 选区模式和隐藏悬浮栏保持固定视口快照，不因 hover、focus 或 selected 以外的状态恢复逐帧测量。 */
   const controlsVisible =
     !selectionMode &&
-    (mobile ? renderDetail === 'full' : Boolean(hovered || focusWithin || selected)) &&
+    (mobile ? renderDetail === 'full' : Boolean(focusWithin || selected)) &&
     !batchView?.hidden;
   const [viewportX, viewportY, zoom] = useStore(
     (state) =>

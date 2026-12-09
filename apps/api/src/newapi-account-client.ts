@@ -90,6 +90,8 @@ export const accountCatalogSchema = z.object({
         capabilities: z.record(z.unknown()).optional(),
         limitations: z.record(z.unknown()).optional(),
         input_media_types: z.array(z.enum(['text', 'image', 'audio', 'video'])).optional(),
+        recommended: z.boolean().optional(),
+        recommended_order: z.number().int().nonnegative().optional(),
       }),
     )
     .max(20000),

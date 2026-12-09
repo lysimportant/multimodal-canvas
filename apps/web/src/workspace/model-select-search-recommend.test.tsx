@@ -1,0 +1,146 @@
+import { ConfigProvider } from 'antd';
+import '@testing-library/jest-dom/vitest';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import type { AssetFlowNode } from '../canvas-utils';
+import type { ModelEntry } from './contracts';
+import { NodeQuickEditor } from './NodeQuickEditor';
+
+const credA = '11111111-1111-4111-8111-111111111111';
+const credB = '22222222-2222-4222-8222-222222222222';
+
+const videoNode = {
+  id: 'node_video_1',
+  type: 'video',
+  position: { x: 0, y: 0 },
+  data: {
+    label: '镜头 1',
+    mediaType: 'video',
+    mode: 'generate',
+    enabled: true,
+    prompt: '测试提示词',
+    modelAlias: 'normal-a',
+    credentialId: credA,
+  },
+} as AssetFlowNode;
+
+const sampleModels: ModelEntry[] = [
+  {
+    id: 'normal-a',
+    name: 'normal-a',
+    mediaTypes: ['video'],
+    credentialId: credA,
+    group: '灵动分组',
+    available: true,
+  },
+  {
+    id: 'normal-b',
+    name: 'normal-b',
+    mediaTypes: ['video'],
+    credentialId: credB,
+    group: '小恐龙分组',
+    available: true,
+  },
+  {
+    id: 'happywan-fixed',
+    name: 'happywan-fixed',
+    mediaTypes: ['video'],
+    credentialId: credB,
+    group: '小恐龙分组',
+    available: true,
+    recommended: true,
+    recommendedOrder: 1,
+  },
+  {
+    id: 'T4-seedance-2.5',
+    name: 'T4-seedance-2.5',
+    mediaTypes: ['video'],
+    credentialId: credA,
+    group: '灵动分组',
+    available: true,
+    recommended: true,
+    recommendedOrder: 0,
+  },
+];
+
+function renderEditor(onModelChange = vi.fn()) {
+  return render(
+    <ConfigProvider theme={{ token: { motion: false } }}>
+      <NodeQuickEditor
+        node={videoNode}
+        models={sampleModels}
+        assets={[]}
+        connectedAssets={[]}
+        onPromptChange={vi.fn()}
+        onModelChange={onModelChange}
+        onParametersChange={vi.fn()}
+        onInferenceStrengthChange={vi.fn()}
+        onRun={vi.fn()}
+        busy={false}
+      />
+    </ConfigProvider>,
+  );
+}
+
+afterEach(() => {
+  cleanup();
+});
+
+describe('NodeQuickEditor model search & recommended pinning', () => {
+  it('置顶 New API 优先推荐模型并按 recommendedOrder 排序，不带动原分组', () => {
+    renderEditor();
+    const trigger = screen.getByRole('combobox', { name: /模型：normal-a/ });
+    fireEvent.mouseDown(trigger);
+
+    const popup = document.querySelector('.node-parameter-options')!;
+    expect(popup).not.toBeNull();
+
+    const groupHeaders = [...popup.querySelectorAll('.ant-select-item-group')].map(
+      (el) => el.textContent,
+    );
+    expect(groupHeaders).toEqual(['优先推荐', '灵动分组', '小恐龙分组']);
+
+    const optionTexts = [...popup.querySelectorAll('.ant-select-item-option-content strong')].map(
+      (el) => el.textContent,
+    );
+    expect(optionTexts).toEqual(['T4-seedance-2.5', 'happywan-fixed', 'normal-a', 'normal-b']);
+    expect(within(popup as HTMLElement).getAllByText('优先推荐').length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('点击模型选择后可通过搜索框按名称或分组过滤并直接选中', () => {
+    const onModelChange = vi.fn();
+    renderEditor(onModelChange);
+    const trigger = screen.getByRole('combobox', { name: /模型：normal-a/ });
+    fireEvent.mouseDown(trigger);
+
+    const searchInput = screen.getByRole('textbox', { name: '搜索模型' });
+    fireEvent.change(searchInput, { target: { value: 'happywan' } });
+
+    const popup = document.querySelector('.node-parameter-options')!;
+    const filteredLabels = [
+      ...popup.querySelectorAll('.ant-select-item-option-content strong'),
+    ].map((el) => el.textContent);
+    expect(filteredLabels).toEqual(['happywan-fixed']);
+
+    fireEvent.click(within(popup as HTMLElement).getByText('happywan-fixed'));
+    expect(onModelChange).toHaveBeenCalledWith({
+      modelAlias: 'happywan-fixed',
+      credentialId: credB,
+    });
+  });
+
+  it('无匹配模型时展示空态并支持一键清空搜索', () => {
+    renderEditor();
+    const trigger = screen.getByRole('combobox', { name: /模型：normal-a/ });
+    fireEvent.mouseDown(trigger);
+
+    const searchInput = screen.getByRole('textbox', { name: '搜索模型' });
+    fireEvent.change(searchInput, { target: { value: '不存在的模型xyz' } });
+    expect(screen.getByText('未找到匹配模型')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '清空搜索' }));
+    expect(searchInput).toHaveValue('');
+    expect(screen.getByText('T4-seedance-2.5')).toBeInTheDocument();
+  });
+});

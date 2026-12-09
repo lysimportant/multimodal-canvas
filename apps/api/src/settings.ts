@@ -41,6 +41,8 @@ export type ModelCatalogEntry = {
   contract?: string;
   available?: boolean;
   unavailableReason?: string;
+  recommended?: boolean;
+  recommendedOrder?: number;
 };
 
 /** 用户可修改的模型偏好；分组地址和 Key 只由 New API 授权同步。 */

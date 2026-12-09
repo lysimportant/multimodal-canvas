@@ -24,12 +24,13 @@ const nodeCss = readFileSync(
 
 // CSS 契约只覆盖尺寸边界；实际视口位置与滚动仍需浏览器视觉验收。
 describe('桌面节点输入区高度', () => {
-  it('隐藏操作栏跳过内部排版与绘制，悬停、选择和键盘聚焦均恢复内容', () => {
+  it('隐藏操作栏跳过内部排版与绘制，悬停不显示，选中和键盘聚焦才恢复内容', () => {
     expect(nodeCss).toMatch(
       /\.flow-asset-node > \.flow-node-header\.flow-node-floating-controls \{[^}]*content-visibility: hidden;[^}]*visibility: hidden;/,
     );
+    expect(nodeCss).not.toContain('.flow-asset-node:hover > .flow-node-floating-controls');
     expect(nodeCss).toMatch(
-      /\.flow-asset-node:hover > \.flow-node-floating-controls, \.flow-asset-node\.is-selected > \.flow-node-floating-controls, \.flow-asset-node:focus-within > \.flow-node-floating-controls, \.react-flow__node:focus-within \.flow-node-floating-controls \{[^}]*content-visibility: visible;[^}]*visibility: visible;/,
+      /\.flow-asset-node\.is-selected > \.flow-node-floating-controls, \.flow-asset-node:focus-within > \.flow-node-floating-controls, \.react-flow__node:focus-within \.flow-node-floating-controls \{[^}]*content-visibility: visible;[^}]*visibility: visible;/,
     );
     expect(nodeCss).not.toMatch(/\.react-flow__node \{[^}]*content-visibility:/);
   });

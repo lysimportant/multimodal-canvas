@@ -918,6 +918,10 @@ export class NewApiAccountService {
               ...(model.input_media_types ? { mentionMediaTypes: model.input_media_types } : {}),
             },
             limitations: model.limitations,
+            ...(model.recommended ? { recommended: true } : {}),
+            ...(typeof model.recommended_order === 'number'
+              ? { recommendedOrder: model.recommended_order }
+              : {}),
             refreshedAt: group.syncedAt?.toISOString() ?? identity.updatedAt.toISOString(),
           })),
       ),

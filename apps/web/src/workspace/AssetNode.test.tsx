@@ -923,7 +923,7 @@ describe('AssetNode result presentation', () => {
     expect(screen.getByRole('button', { name: '重试生成' })).toBeInTheDocument();
   });
 
-  it('未展示的运行节点不订阅执行时钟，悬浮后开始并在离开后释放', () => {
+  it('未展示的运行节点不订阅执行时钟，悬浮不启动，聚焦后开始并在失焦后释放', () => {
     const interval = vi.spyOn(window, 'setInterval');
     const clearInterval = vi.spyOn(window, 'clearInterval');
     const { container } = renderNode(
@@ -932,10 +932,16 @@ describe('AssetNode result presentation', () => {
         nodeTiming: { nodeId: 'node_1', startedAt: new Date().toISOString() },
       }),
     );
+    const asset = container.querySelector('.flow-asset-node')!;
     expect(interval).not.toHaveBeenCalled();
-    fireEvent.mouseEnter(container.querySelector('.flow-asset-node')!);
+    fireEvent.mouseEnter(asset);
+    expect(interval).not.toHaveBeenCalled();
+    fireEvent.mouseLeave(asset);
+    fireEvent.focus(screen.getByRole('button', { name: '查看节点信息' }));
     expect(interval).toHaveBeenCalledTimes(1);
-    fireEvent.mouseLeave(container.querySelector('.flow-asset-node')!);
+    fireEvent.blur(screen.getByRole('button', { name: '查看节点信息' }), {
+      relatedTarget: document.body,
+    });
     expect(clearInterval).toHaveBeenCalledTimes(1);
     interval.mockRestore();
     clearInterval.mockRestore();
@@ -974,8 +980,8 @@ describe('AssetNode result presentation', () => {
   it.each([0.25, 0.5, 1, 2])('文本悬浮卡片抵消 %s 倍画布缩放', (zoom) => {
     viewportMock.zoom = zoom;
     renderNode(makeNode());
-    fireEvent.mouseEnter(document.querySelector('.flow-asset-node')!);
     const toolbar = screen.getByRole('group', { name: '节点操作：文案生成' });
+    fireEvent.focus(within(toolbar).getByRole('button', { name: '查看节点信息' }));
     expect(toolbar.style.getPropertyValue('--flow-node-zoom')).toBe(String(zoom));
     expect(toolbar.style.getPropertyValue('--flow-node-inverse-zoom')).toBe(String(1 / zoom));
   });
@@ -1008,7 +1014,7 @@ describe('AssetNode result presentation', () => {
       width: 800,
       height: 46,
     } as DOMRect);
-    fireEvent.mouseEnter(asset);
+    fireEvent.focus(within(toolbar).getByRole('button', { name: '查看节点信息' }));
     expect(toolbar.style.getPropertyValue('--flow-node-toolbar-shift-x')).toBe('128px');
     expect(toolbar.style.getPropertyValue('--flow-node-toolbar-shift-y')).toBe('28px');
     expect(toolbar.style.getPropertyValue('--flow-node-toolbar-max-width')).toBe('1090px');
@@ -1117,7 +1123,7 @@ describe('AssetNode result presentation', () => {
     vi.spyOn(toolbar, 'getBoundingClientRect').mockImplementation(() =>
       toolbarRect(toolbar, left, top),
     );
-    fireEvent.mouseEnter(asset);
+    fireEvent.focus(within(toolbar).getByRole('button', { name: '查看节点信息' }));
     const write = vi.spyOn(toolbar.style, 'setProperty');
     for (const [nextLeft, nextTop, shiftX, shiftY] of [
       [140, 30, 128, 28],
@@ -1150,7 +1156,6 @@ describe('AssetNode result presentation', () => {
       </div>,
     );
     const canvas = view.container.querySelector('.react-flow')!;
-    const asset = view.container.querySelector<HTMLElement>('.flow-asset-node')!;
     const toolbar = screen.getByRole('group', { name: '节点操作：文案生成' });
     vi.spyOn(canvas, 'getBoundingClientRect').mockImplementation(
       () => new DOMRect(260, 50, canvasWidth, 850),
@@ -1163,7 +1168,7 @@ describe('AssetNode result presentation', () => {
       const height = width < 800 ? 92 : 46;
       return toolbarRect(toolbar, 140, 76 - height, width, height);
     });
-    fireEvent.mouseEnter(asset);
+    fireEvent.focus(within(toolbar).getByRole('button', { name: '查看节点信息' }));
     const write = vi.spyOn(toolbar.style, 'setProperty');
     canvasWidth = 600;
     observer.notify();
@@ -1205,7 +1210,7 @@ describe('AssetNode result presentation', () => {
     updateViewport({ zoom: 0.5 });
     expect(onRender).not.toHaveBeenCalled();
     const nodes = view.container.querySelectorAll<HTMLElement>('.flow-asset-node');
-    fireEvent.mouseEnter(nodes[0]);
+    fireEvent.focus(within(nodes[0]).getByRole('button', { name: '查看节点信息' }));
     const toolbar = nodes[0].querySelector<HTMLElement>('.flow-node-floating-controls');
     expect(toolbar?.style.getPropertyValue('--flow-node-inverse-zoom')).toBe('2');
     onRender.mockClear();
@@ -1214,7 +1219,29 @@ describe('AssetNode result presentation', () => {
     expect(toolbar?.style.getPropertyValue('--flow-node-inverse-zoom')).toBe('4');
   });
 
-  it.each(['hovered', 'focusWithin', 'selected'] as const)(
+  it('仅悬浮卡片本身不触发悬浮栏测量，聚焦或选中后才随视口平移重新约束并在失焦后停止订阅', () => {
+    const node = makeNode();
+    const view = render(
+      <div className="react-flow">
+        <div className="react-flow__node">
+          <AssetNode
+            {...({ id: node.id, data: node.data, selected: false } as NodeProps<AssetFlowNode>)}
+          />
+        </div>
+      </div>,
+    );
+    const asset = view.container.querySelector<HTMLElement>('.flow-asset-node')!;
+    const toolbar = screen.getByRole('group', { name: '节点操作：文案生成' });
+    const measure = vi
+      .spyOn(toolbar, 'getBoundingClientRect')
+      .mockImplementation(() => toolbarRect(toolbar, 300, 80));
+    fireEvent.mouseEnter(asset);
+    updateViewport({ x: -180, y: -50 });
+    expect(measure).not.toHaveBeenCalled();
+    fireEvent.mouseLeave(asset);
+  });
+
+  it.each(['focusWithin', 'selected'] as const)(
     '%s 可见悬浮栏随视口平移重新约束，隐藏后停止平移订阅',
     (visibility) => {
       const node = makeNode();
@@ -1250,8 +1277,7 @@ describe('AssetNode result presentation', () => {
             80 * viewportMock.zoom + viewportMock.y,
           ),
         );
-      if (visibility === 'hovered') fireEvent.mouseEnter(asset);
-      else if (visibility === 'focusWithin') fireEvent.focus(button);
+      if (visibility === 'focusWithin') fireEvent.focus(button);
       else view.rerender(scene(true));
       expect(toolbar.style.getPropertyValue('--flow-node-toolbar-shift-x')).toBe('0px');
       updateViewport({ x: -180, y: -50 });
@@ -1268,9 +1294,7 @@ describe('AssetNode result presentation', () => {
       expect(toolbar.style.getPropertyValue('--flow-node-toolbar-shift-y')).toBe('0px');
       expect(asset.style.width).toBe('');
       expect(asset.style.height).toBe('');
-      if (visibility === 'hovered') fireEvent.mouseLeave(asset);
-      else if (visibility === 'focusWithin')
-        fireEvent.blur(button, { relatedTarget: document.body });
+      if (visibility === 'focusWithin') fireEvent.blur(button, { relatedTarget: document.body });
       else view.rerender(scene(false));
       const count = measure.mock.calls.length;
       updateViewport({ x: 1100, y: 1000 });
@@ -2287,10 +2311,8 @@ describe('AssetNode result presentation', () => {
 describe('画布选区模式', () => {
   it.each([
     [false, 'selected'],
-    [false, 'hovered'],
     [false, 'focusWithin'],
     [true, 'selected'],
-    [true, 'hovered'],
     [true, 'focusWithin'],
   ] as const)('大画布=%s，%s 不激活隐藏悬浮栏，退出后恢复视口响应', (largeCanvas, visibility) => {
     const observer = mockToolbarResizeObserver();
@@ -2319,13 +2341,6 @@ describe('画布选区模式', () => {
     const view = render(scene(true));
     const shell = view.container.querySelector<HTMLElement>('.flow-asset-node')!;
     const wrapper = view.container.querySelector<HTMLElement>('.react-flow__node')!;
-    if (visibility === 'hovered') {
-      onRender.mockClear();
-      fireEvent.mouseEnter(shell);
-      fireEvent.mouseLeave(shell);
-      fireEvent.mouseEnter(shell);
-      expect(onRender).not.toHaveBeenCalled();
-    }
     if (visibility === 'focusWithin') fireEvent.focus(shell);
     const initialReads = measure.mock.calls.length;
     measure.mockClear();
@@ -2341,11 +2356,6 @@ describe('画布选区模式', () => {
     expect(measure).not.toHaveBeenCalled();
 
     view.rerender(scene(false));
-    if (visibility === 'hovered') {
-      expect(observer.create).not.toHaveBeenCalled();
-      expect(measure).not.toHaveBeenCalled();
-      fireEvent.mouseEnter(shell);
-    }
     const toolbar = screen.getByRole('group', { name: '节点操作：文案生成' });
     expect(observer.create).toHaveBeenCalledTimes(1);
     expect(observer.observe).toHaveBeenCalledTimes(3);
@@ -2361,7 +2371,6 @@ describe('画布选区模式', () => {
     view.rerender(scene(true));
     expect(observer.disconnect).toHaveBeenCalledTimes(1);
     expect(toolbar).not.toBeInTheDocument();
-    if (visibility === 'hovered') fireEvent.mouseLeave(shell);
     measure.mockClear();
     onRender.mockClear();
     // 已排队的尺寸通知和过渡事件也不能继续测量已卸载的操作栏。
@@ -2372,10 +2381,6 @@ describe('画布选区模式', () => {
     expect(measure).not.toHaveBeenCalled();
     expect(wrapper).toHaveStyle({ width: '220px', height: '160px' });
     expect(updateNodeInternalsMock).not.toHaveBeenCalled();
-    if (visibility === 'hovered') {
-      view.rerender(scene(false));
-      expect(observer.create).toHaveBeenCalledTimes(1);
-    }
   });
 
   it('进入选区模式关闭已打开的 Tooltip，退出后可再次悬浮', async () => {
@@ -2456,6 +2461,8 @@ describe('画布选区模式', () => {
       );
       expect(thumbnails.acquireImageThumbnail).toHaveBeenCalledTimes(1);
       expect(shell).toHaveAttribute('data-render-detail', 'full');
+      expect(screen.queryByRole('button', { name: '查看节点信息' })).not.toBeInTheDocument();
+      fireEvent.focus(shell);
       expect(screen.getByRole('button', { name: '查看节点信息' })).toBeInTheDocument();
     },
   );
@@ -2736,7 +2743,10 @@ describe('大画布按需显示', () => {
     expect(onRender).not.toHaveBeenCalled();
     fireEvent.mouseEnter(shell);
     expect(shell).toHaveAttribute('data-render-detail', 'full');
+    expect(screen.queryByRole('button', { name: '查看节点信息' })).not.toBeInTheDocument();
+    fireEvent.focus(shell);
     expect(screen.getByRole('button', { name: '查看节点信息' })).toBeVisible();
+    fireEvent.blur(shell, { relatedTarget: document.body });
     fireEvent.mouseLeave(shell);
     expect(shell).toHaveAttribute('data-render-detail', 'compact');
   });
