@@ -2818,6 +2818,9 @@ describe('WorkflowCanvas 拖动性能', () => {
     node = { ...node, dragging: false };
     view.rerender(<WorkflowCanvas {...props} nodes={[node, sourceNode]} selectedNode={node} />);
     expect(quickEditorRender).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: /^生成$/ })).toBeNull();
+    // 再次点击节点聚焦后重新打开编辑器，生成时读取拖动后的最新坐标。
+    fireEvent.click(screen.getByRole('button', { name: node.data.label }));
     fireEvent.click(screen.getByRole('button', { name: /^生成$/ }));
     expect(props.onRunNode).toHaveBeenLastCalledWith(node, 'sameNode');
   });
@@ -2934,10 +2937,9 @@ describe('WorkflowCanvas 拖动性能', () => {
   });
 });
 
-describe('WorkflowCanvas 拖动时暂隐编辑器', () => {
-  // 多成员用例只验证共享 dragging 状态；实际组选中会关闭节点编辑器，不断言整组恢复。
+describe('WorkflowCanvas 拖动时关闭编辑器', () => {
   it.each(['单节点', '多选', '多成员共享状态'])(
-    '%s拖动只隐藏原编辑器，全部松手后恢复草稿光标且位置帧不重渲染',
+    '%s拖动时立即关闭提示词输入框，松手不再自动弹出，再次点击节点聚焦才重新打开',
     (mode) => {
       reactFlowMock.nodeProbe = DragRenderProbe;
       let nodes: AssetFlowNode[] = [generateNode, { ...sourceNode, selected: mode === '多选' }];
@@ -2947,13 +2949,7 @@ describe('WorkflowCanvas 拖动时暂隐编辑器', () => {
         selectedNode: generateNode,
       });
       const view = render(<WorkflowCanvas {...props} />);
-      const editor = screen.getByRole('region', { name: '图片生成节点生成设置' });
-      const overlay = editor.closest<HTMLDivElement>('.quick-editor-overlay')!;
-      const textarea = within(editor).getByLabelText<HTMLTextAreaElement>('提示词');
-      fireEvent.change(textarea, { target: { value: '尚未提交的拖动草稿 🙂' } });
-      textarea.focus();
-      textarea.setSelectionRange(3, 7, 'backward');
-      editor.scrollTop = 17;
+      expect(screen.getByRole('region', { name: '图片生成节点生成设置' })).toBeInTheDocument();
       quickEditorRender.mockClear();
 
       for (let frame = 1; frame <= 12; frame++) {
@@ -2963,46 +2959,29 @@ describe('WorkflowCanvas 拖动时暂隐编辑器', () => {
             : node,
         );
         view.rerender(<WorkflowCanvas {...props} nodes={nodes} />);
-        expect(overlay).toHaveAttribute('hidden');
-        expect(overlay).toHaveAttribute('inert');
-        expect(editor).not.toBeVisible();
         expect(screen.queryByRole('region', { name: '图片生成节点生成设置' })).toBeNull();
         expect(screen.queryByRole('button', { name: /^生成$/ })).toBeNull();
-        expect(document.querySelector('.quick-editor-overlay')).toBe(overlay);
-        expect(overlay.querySelector('.node-quick-editor')).toBe(editor);
-        expect(editor.querySelector('textarea')).toBe(textarea);
-        expect(textarea).toHaveValue('尚未提交的拖动草稿 🙂');
-        expect([
-          textarea.selectionStart,
-          textarea.selectionEnd,
-          textarea.selectionDirection,
-        ]).toEqual([3, 7, 'backward']);
+        expect(document.querySelector('.quick-editor-overlay')).toBeNull();
         expect(quickEditorRender).not.toHaveBeenCalled();
       }
 
       if (mode !== '单节点') {
         nodes = nodes.map((node, index) => (index === 0 ? { ...node, dragging: false } : node));
         view.rerender(<WorkflowCanvas {...props} nodes={nodes} />);
-        // 当前编辑节点已松手，其他成员仍在拖动时不能提前恢复浮层。
-        expect(overlay).toHaveAttribute('hidden');
-        expect(overlay).toHaveAttribute('inert');
-        expect(screen.queryByRole('button', { name: /^生成$/ })).toBeNull();
+        expect(screen.queryByRole('region', { name: '图片生成节点生成设置' })).toBeNull();
       }
 
+      // 全部松手后，提示词输入框仍保持关闭，绝不自动弹出。
       nodes = nodes.map((node) => ({ ...node, dragging: false }));
       view.rerender(<WorkflowCanvas {...props} nodes={nodes} />);
       expect(props.selectedNode).not.toHaveProperty('dragging');
-      expect(overlay).not.toHaveAttribute('hidden');
-      expect(overlay).not.toHaveAttribute('inert');
-      expect(screen.getByRole('region', { name: '图片生成节点生成设置' })).toBe(editor);
-      expect(editor).toBeVisible();
-      expect(screen.getByLabelText('提示词')).toBe(textarea);
-      expect(textarea).toHaveValue('尚未提交的拖动草稿 🙂');
-      expect([textarea.selectionStart, textarea.selectionEnd, textarea.selectionDirection]).toEqual(
-        [3, 7, 'backward'],
-      );
-      expect(editor.scrollTop).toBe(17);
+      expect(screen.queryByRole('region', { name: '图片生成节点生成设置' })).toBeNull();
+      expect(document.querySelector('.quick-editor-overlay')).toBeNull();
       expect(quickEditorRender).not.toHaveBeenCalled();
+
+      // 再次点击节点聚焦后才重新打开提示词输入框。
+      fireEvent.click(screen.getByRole('button', { name: generateNode.data.label }));
+      expect(screen.getByRole('region', { name: '图片生成节点生成设置' })).toBeVisible();
       expect(props.onResizeNode).not.toHaveBeenCalled();
       expect(props.onNodesChange).not.toHaveBeenCalled();
       expect(props.onRunNode).not.toHaveBeenCalled();
@@ -3010,7 +2989,7 @@ describe('WorkflowCanvas 拖动时暂隐编辑器', () => {
     },
   );
 
-  it('隐藏时断开几何观察并取消待测量帧，松手后重新观察并按最新位置测量', async () => {
+  it('拖动关闭时断开几何观察并取消待测量帧，再次点击打开后按最新位置测量', async () => {
     vi.useFakeTimers();
     reactFlowMock.nodeProbe = () => null;
     const resizeObserve = vi.spyOn(ResizeObserver.prototype, 'observe');
@@ -3046,7 +3025,7 @@ describe('WorkflowCanvas 拖动时暂隐编辑器', () => {
     mutationObserve.mockClear();
     quickEditorRender.mockClear();
 
-    // 先排队一帧但不执行，进入拖动必须连同观察器一起清理它。
+    // 先排队一帧但不执行，进入拖动立即关闭编辑器并清理观察器。
     fireEvent.scroll(window);
     let node = { ...generateNode, dragging: true };
     view.rerender(<WorkflowCanvas {...props} nodes={[node]} selectedNode={generateNode} />);
@@ -3067,19 +3046,25 @@ describe('WorkflowCanvas 拖动时暂隐编辑器', () => {
       });
     }
     expect(nodeBounds).not.toHaveBeenCalled();
-    expect(resizeObserve.mock.calls.filter(([target]) => target === overlay)).toHaveLength(0);
-    expect(mutationObserve.mock.calls.filter(([target]) => target === editor)).toHaveLength(0);
 
+    // 松手后依然不弹出编辑器，也不会触发测量。
     node = { ...node, dragging: false };
     view.rerender(<WorkflowCanvas {...props} nodes={[node]} selectedNode={generateNode} />);
     await act(async () => {
       vi.advanceTimersByTime(16);
     });
+    expect(screen.queryByRole('region', { name: '图片生成节点生成设置' })).toBeNull();
+    expect(nodeBounds).not.toHaveBeenCalled();
+
+    // 再次点击节点聚焦后重新打开并按最新位置测量。
+    fireEvent.click(canvasNode);
+    await act(async () => {
+      vi.advanceTimersByTime(16);
+    });
+    const reopenedEditor = screen.getByRole('region', { name: '图片生成节点生成设置' });
+    const reopenedOverlay = reopenedEditor.closest<HTMLDivElement>('.quick-editor-overlay')!;
     expect(nodeBounds).toHaveBeenCalled();
-    expect(resizeObserve.mock.calls.filter(([target]) => target === overlay)).toHaveLength(1);
-    expect(mutationObserve.mock.calls.filter(([target]) => target === editor)).toHaveLength(1);
-    expect(screen.getByRole('region', { name: '图片生成节点生成设置' })).toBe(editor);
-    expect(overlay).toHaveStyle({ top: '276px', left: '215px' });
+    expect(reopenedOverlay).toHaveStyle({ top: '276px', left: '215px' });
 
     nodeBounds.mockClear();
     await act(async () => {
@@ -3093,8 +3078,8 @@ describe('WorkflowCanvas 拖动时暂隐编辑器', () => {
       vi.advanceTimersByTime(16);
     });
     expect(nodeBounds).toHaveBeenCalledTimes(1);
-    expect(overlay).toHaveStyle({ top: '286px', left: '225px' });
-    expect(quickEditorRender).not.toHaveBeenCalled();
+    expect(reopenedOverlay).toHaveStyle({ top: '286px', left: '225px' });
+    expect(quickEditorRender).toHaveBeenCalledTimes(1);
     expect(props.onResizeNode).not.toHaveBeenCalled();
     expect(props.onRunNode).not.toHaveBeenCalled();
   });
@@ -3770,12 +3755,19 @@ describe('WorkflowCanvas 完成节点视口判断', () => {
   });
 });
 
-describe('WorkflowCanvas 拖动左侧 x 对齐虚线', () => {
-  it('拖动节点靠近另一节点左边缘时轻微吸附并显示纵向虚线，松手后自动消失', () => {
-    const anchor: AssetFlowNode = {
+describe('WorkflowCanvas 拖动左侧 x 与底部 y 全屏对齐虚线', () => {
+  it('拖动节点靠近另一节点左边缘或底边缘时轻微吸附并显示全屏虚线，松手后自动消失', () => {
+    const leftAnchor: AssetFlowNode = {
       ...sourceNode,
-      id: 'align-anchor',
+      id: 'align-left-anchor',
       position: { x: 160, y: 40 },
+      width: 400,
+      height: 266,
+    };
+    const bottomAnchor: AssetFlowNode = {
+      ...sourceNode,
+      id: 'align-bottom-anchor',
+      position: { x: 700, y: 386 }, // bottomY = 652
       width: 400,
       height: 266,
     };
@@ -3784,28 +3776,35 @@ describe('WorkflowCanvas 拖动左侧 x 对齐虚线', () => {
       id: 'align-moving',
       position: { x: 400, y: 420 },
       width: 400,
-      height: 266,
+      height: 200,
     };
-    const props = createProps({ nodes: [anchor, moving] });
+    const props = createProps({ nodes: [leftAnchor, bottomAnchor, moving] });
     render(<WorkflowCanvas {...props} />);
 
     expect(screen.queryByTestId('canvas-left-alignment-guide')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('canvas-bottom-alignment-guide')).not.toBeInTheDocument();
 
+    // 拖动节点到 x=164（靠近 160）、y=455（底边 655 靠近 652 -> 吸附到 y=452）。
     act(() => {
       reactFlowMock.onNodesChange?.([
-        { id: moving.id, type: 'position', dragging: true, position: { x: 164, y: 420 } },
+        { id: moving.id, type: 'position', dragging: true, position: { x: 164, y: 455 } },
       ]);
     });
 
     expect(props.onNodesChange).toHaveBeenLastCalledWith([
-      { id: moving.id, type: 'position', dragging: true, position: { x: 160, y: 420 } },
+      { id: moving.id, type: 'position', dragging: true, position: { x: 160, y: 452 } },
     ]);
-    const guide = screen.getByTestId('canvas-left-alignment-guide');
-    expect(guide).toHaveStyle({ left: '160px' });
+    const verticalGuide = screen.getByTestId('canvas-left-alignment-guide');
+    expect(verticalGuide).toHaveClass('is-vertical');
+    expect(verticalGuide).toHaveStyle({ left: '160px' });
+    const horizontalGuide = screen.getByTestId('canvas-bottom-alignment-guide');
+    expect(horizontalGuide).toHaveClass('is-horizontal');
+    expect(horizontalGuide).toHaveStyle({ top: '652px' });
 
     act(() => {
       reactFlowMock.onNodesChange?.([{ id: moving.id, type: 'position', dragging: false }]);
     });
     expect(screen.queryByTestId('canvas-left-alignment-guide')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('canvas-bottom-alignment-guide')).not.toBeInTheDocument();
   });
 });

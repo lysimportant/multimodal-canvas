@@ -127,9 +127,9 @@ import {
   type NodeQuickEditorProps,
 } from './NodeQuickEditor';
 import {
-  applyLeftAlignmentSnapToChanges,
-  createLeftAlignmentGuideStore,
-  type LeftAlignmentGuideStore,
+  applyAlignmentSnapToChanges,
+  createAlignmentGuideStore,
+  type AlignmentGuideStore,
 } from './canvas-alignment';
 import {
   getCenteredCanvasNodePosition,
@@ -515,8 +515,14 @@ export function WorkflowCanvas({
   const { screenToFlowPosition, getNodesBounds, getZoom, setCenter, fitView } = useReactFlow();
   const flowStore = useStoreApi();
   const [recreationDialogNodeId, setRecreationDialogNodeId] = useState<string | null>(null);
-  /** 拖动节点命中左侧 x 对齐时使用的外部存储，避免拖动帧触发整张画布重渲染。 */
-  const leftAlignmentGuideStore = useMemo(() => createLeftAlignmentGuideStore(), []);
+  /** 发生节点拖动后关闭提示词输入框，松手不再自动弹出，直到用户再次点击节点聚焦时才重新打开。 */
+  const [editorClosedByDrag, setEditorClosedByDrag] = useState(false);
+  /** 抑制拖拽松手瞬间可能紧随其后的尾随 click，避免把刚关闭的提示词框再次弹开。 */
+  const suppressNextNodeClickRef = useRef(false);
+  const suppressClickTimerRef = useRef<number | null>(null);
+  const previousSelectedIdRef = useRef<string | null>(selectedNode?.id ?? null);
+  /** 拖动节点命中左侧 x / 底部 y 对齐时使用的外部存储，避免拖动帧触发整张画布重渲染。 */
+  const alignmentGuideStore = useMemo(() => createAlignmentGuideStore(), []);
   /** 复刻节点先聚焦并允许拖动，连续第二次点击同一节点才打开编辑窗口。 */
   const focusedRecreationNodeRef = useRef<string | null>(null);
   const canvasAreaRef = useRef<HTMLElement>(null);
@@ -775,10 +781,32 @@ export function WorkflowCanvas({
     () => ({ views: batchProjection.views, onExpandedChange: onBatchExpandedChange }),
     [batchProjection.views, onBatchExpandedChange],
   );
-  /** 收起后的后方卡牌不能继续显示输入编辑器。 */
+  const isNodeDragging = draggingNodeIdsKey !== '[]';
+  useLayoutEffect(() => {
+    const nextSelectedId = selectedNode?.id ?? null;
+    const prevSelectedId = previousSelectedIdRef.current;
+    previousSelectedIdRef.current = nextSelectedId;
+    if (isNodeDragging) {
+      setEditorClosedByDrag(true);
+    } else if (nextSelectedId !== prevSelectedId) {
+      setEditorClosedByDrag(false);
+    }
+  }, [isNodeDragging, selectedNode?.id]);
+  useEffect(
+    () => () => {
+      if (suppressClickTimerRef.current !== null) {
+        window.clearTimeout(suppressClickTimerRef.current);
+      }
+    },
+    [],
+  );
+  /** 收起后的后方卡牌以及拖拽关闭期间不显示输入编辑器；需再次点击节点聚焦才打开。 */
   const editorCandidate = tabSelectionActive ? editorBeforeSelection.current : selectedNode;
   const quickEditorNode =
-    editorCandidate && !batchProjection.views.get(editorCandidate.id)?.hidden
+    !isNodeDragging &&
+    !editorClosedByDrag &&
+    editorCandidate &&
+    !batchProjection.views.get(editorCandidate.id)?.hidden
       ? editorCandidate
       : null;
   const selectedResourceNodes = batchProjection.nodes.filter(
@@ -815,16 +843,16 @@ export function WorkflowCanvas({
       for (const [nodeId, view] of current.batchViews) {
         if (view.hidden) hiddenNodeIds.add(nodeId);
       }
-      const snapped = applyLeftAlignmentSnapToChanges(reconciled, current.nodes, {
+      const snapped = applyAlignmentSnapToChanges(reconciled, current.nodes, {
         zoom: flowStore.getState().transform[2],
         hiddenNodeIds,
       });
-      if (snapped.guide !== undefined) {
-        leftAlignmentGuideStore.set(snapped.guide);
+      if (snapped.guides !== undefined) {
+        alignmentGuideStore.set(snapped.guides);
       }
       current.onNodesChange(snapped.changes);
     },
-    [flowStore, leftAlignmentGuideStore],
+    [flowStore, alignmentGuideStore],
   );
   /** 连线起点只写 ref，拖动节点无需重新注册连接事件。 */
   const handleConnectStart = useCallback<OnConnectStart>((_event, params) => {
@@ -867,18 +895,31 @@ export function WorkflowCanvas({
   }, [onClearNodeSelection, referenceMessageApi, exitReferencePick]);
   const handleNodeDragStart = useCallback(() => {
     focusedRecreationNodeRef.current = null;
-    leftAlignmentGuideStore.set(null);
+    setEditorClosedByDrag(true);
+    suppressNextNodeClickRef.current = true;
+    if (suppressClickTimerRef.current !== null) {
+      window.clearTimeout(suppressClickTimerRef.current);
+      suppressClickTimerRef.current = null;
+    }
+    alignmentGuideStore.set(null);
     // 拖动开始首帧同步挂上样式类，不等 React 重渲染即可冻结连线与波浪装饰动画。
     canvasAreaRef.current?.classList.add('is-node-dragging');
     onNodeDragStart();
-  }, [leftAlignmentGuideStore, onNodeDragStart]);
+  }, [alignmentGuideStore, onNodeDragStart]);
   const handleNodeDragStop = useCallback(
     (event: unknown, node: AssetFlowNode) => {
-      leftAlignmentGuideStore.set(null);
+      alignmentGuideStore.set(null);
       canvasAreaRef.current?.classList.remove('is-node-dragging');
+      if (suppressClickTimerRef.current !== null) {
+        window.clearTimeout(suppressClickTimerRef.current);
+      }
+      suppressClickTimerRef.current = window.setTimeout(() => {
+        suppressNextNodeClickRef.current = false;
+        suppressClickTimerRef.current = null;
+      }, 0);
       onNodeDragStop?.(event, node);
     },
-    [leftAlignmentGuideStore, onNodeDragStop],
+    [alignmentGuideStore, onNodeDragStop],
   );
   /** 资源拖入画布保持复制语义，不随节点位置重新绑定。 */
   const handleDragOver = useCallback((event: DragEvent) => {
@@ -1244,6 +1285,7 @@ export function WorkflowCanvas({
 
   /** 通过最新数据定位节点；兼容控件持有的历史数据对象，不冻结拖动后的坐标。 */
   const selectNodeByData = useCallback((data: AssetFlowNode['data'], event?: ReactMouseEvent) => {
+    if (suppressNextNodeClickRef.current) return;
     if (event?.ctrlKey || event?.metaKey || event?.shiftKey) return;
     const { nodes: currentNodes, onNodeSelect: select } = nodeActionsRef.current;
     const node =
@@ -1254,14 +1296,22 @@ export function WorkflowCanvas({
           candidate.data.mediaType === data.mediaType &&
           candidate.data.mode === data.mode,
       );
-    if (node) select(node);
+    if (node) {
+      setEditorClosedByDrag(false);
+      select(node);
+    }
   }, []);
 
   /** 保持 React Flow 节点包装器的点击回调引用稳定，选择仍交给当前 App 回调。 */
   const handleNodeClick = useCallback(
     (event: ReactMouseEvent, node: AssetFlowNode) => {
+      if (suppressNextNodeClickRef.current) {
+        suppressNextNodeClickRef.current = false;
+        return;
+      }
       selectNodeByData(node.data, event);
       if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+      setEditorClosedByDrag(false);
       if (node.data.videoRecreation || node.data.videoRecreationDraft) {
         if (focusedRecreationNodeRef.current === node.id) setRecreationDialogNodeId(node.id);
         else {
@@ -1926,7 +1976,7 @@ export function WorkflowCanvas({
                                                   />
                                                 </ReactFlow>
                                                 <ViewportAlignmentGuideLayer
-                                                  store={leftAlignmentGuideStore}
+                                                  store={alignmentGuideStore}
                                                 />
                                               </CanvasEdgeAppearanceProvider>
                                             </GenerationBatchViewContext.Provider>
@@ -2045,21 +2095,31 @@ function ViewportGroupLayer(props: Omit<ComponentProps<typeof CanvasGroupLayer>,
   return <CanvasGroupLayer {...props} viewport={viewport} />;
 }
 
-/** 拖动节点触发左边缘 x 对齐时，在画布视口坐标系中渲染一条纵向虚线。 */
-function ViewportAlignmentGuideLayer({ store }: { store: LeftAlignmentGuideStore }) {
-  const guide = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+/** 拖动节点触发左边缘 x 或底边缘 y 对齐时，在画布视口中渲染贯穿全屏的纵向/横向虚线。 */
+function ViewportAlignmentGuideLayer({ store }: { store: AlignmentGuideStore }) {
+  const guides = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   const viewport = useViewport();
-  if (!guide) return null;
-  const left = guide.x * viewport.zoom + viewport.x;
-  const top = guide.startY * viewport.zoom + viewport.y;
-  const height = Math.max(0, (guide.endY - guide.startY) * viewport.zoom);
+  if (!guides) return null;
+  const verticalLeft =
+    guides.verticalX !== null ? guides.verticalX * viewport.zoom + viewport.x : null;
+  const horizontalTop =
+    guides.horizontalY !== null ? guides.horizontalY * viewport.zoom + viewport.y : null;
   return (
     <div className="canvas-alignment-guide-layer" aria-hidden="true">
-      <div
-        className="canvas-alignment-guide-line"
-        data-testid="canvas-left-alignment-guide"
-        style={{ left: `${left}px`, top: `${top}px`, height: `${height}px` }}
-      />
+      {verticalLeft !== null && (
+        <div
+          className="canvas-alignment-guide-line is-vertical"
+          data-testid="canvas-left-alignment-guide"
+          style={{ left: `${verticalLeft}px` }}
+        />
+      )}
+      {horizontalTop !== null && (
+        <div
+          className="canvas-alignment-guide-line is-horizontal"
+          data-testid="canvas-bottom-alignment-guide"
+          style={{ top: `${horizontalTop}px` }}
+        />
+      )}
     </div>
   );
 }

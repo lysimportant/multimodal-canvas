@@ -7,9 +7,22 @@
 }
 
 .canvas-alignment-guide-line {
-  border-left: 1.5px dashed var(--mc-accent-strong);
-  box-shadow: 0 0 4px color-mix(in srgb, var(--mc-accent-strong) 35%, transparent);
   pointer-events: none;
   position: absolute;
+}
+
+.canvas-alignment-guide-line.is-vertical {
+  border-left: 1.5px dashed var(--mc-accent-strong);
+  bottom: 0;
+  box-shadow: 0 0 4px color-mix(in srgb, var(--mc-accent-strong) 35%, transparent);
+  top: 0;
   width: 0;
+}
+
+.canvas-alignment-guide-line.is-horizontal {
+  border-top: 1.5px dashed var(--mc-accent-strong);
+  box-shadow: 0 0 4px color-mix(in srgb, var(--mc-accent-strong) 35%, transparent);
+  height: 0;
+  left: 0;
+  right: 0;
 }
