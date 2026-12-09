@@ -558,6 +558,8 @@ export function AssetNode({
       isNodeRunning(effectiveRunStatus),
   );
   const [draftLabel, setDraftLabel] = useState(data.label);
+  const [inlineRenaming, setInlineRenaming] = useState(false);
+  const skipInlineBlurCommitRef = useRef(false);
   const renameTitleId = useId();
   const infoTitleId = useId();
   const isVideoRecreation = data.mediaType === 'video' && Boolean(data.videoRecreation);
@@ -797,13 +799,52 @@ export function AssetNode({
   }, [effectiveRunStatus]);
 
   useEffect(() => {
-    if (!renameOpen) setDraftLabel(data.label);
-  }, [data.label, renameOpen]);
+    if (!renameOpen && !inlineRenaming) setDraftLabel(data.label);
+  }, [data.label, renameOpen, inlineRenaming]);
 
   /** 打开重命名对话框并带上当前名称。 */
   const openRename = () => {
+    setInlineRenaming(false);
     setDraftLabel(data.label);
     setRenameOpen(true);
+  };
+
+  /** 在节点左上角原地展开行内输入框重命名，不弹出对话框。 */
+  const openInlineRename = () => {
+    if (!changeLabel) return;
+    skipInlineBlurCommitRef.current = false;
+    setRenameOpen(false);
+    setDraftLabel(data.label);
+    setInlineRenaming(true);
+  };
+
+  /** 取消行内重命名并恢复当前名称。 */
+  const cancelInlineRename = () => {
+    skipInlineBlurCommitRef.current = true;
+    setDraftLabel(data.label);
+    setInlineRenaming(false);
+  };
+
+  /** 提交行内重命名；空白名称恢复原值。 */
+  const commitInlineLabel = useCallback(() => {
+    const nextLabel = draftLabel.trim();
+    skipInlineBlurCommitRef.current = true;
+    setInlineRenaming(false);
+    setDraftLabel(nextLabel || data.label);
+    if (nextLabel && nextLabel !== data.label) changeLabel?.(id, nextLabel);
+  }, [changeLabel, data.label, draftLabel, id]);
+
+  /** 行内输入键位处理：Enter 提交、Escape 取消，阻断快捷键冒泡到画布。 */
+  const handleInlineRenameKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    event.stopPropagation();
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      cancelInlineRename();
+      return;
+    }
+    if (event.key !== 'Enter' || isImeKeyboardEvent(event)) return;
+    event.preventDefault();
+    commitInlineLabel();
   };
 
   /** 关闭重命名对话框并丢弃未提交草稿。 */
@@ -1027,30 +1068,66 @@ export function AssetNode({
         </Button>
       ) : null}
       <div
-        className="flow-node-external-label"
-        title={`点击复制节点名称：${data.label}`}
+        className={`flow-node-external-label${inlineRenaming ? ' is-editing' : ''}`}
+        title={inlineRenaming ? undefined : `点击复制节点名称：${data.label}`}
         onClick={(event) => {
-          if ((event.target as HTMLElement).closest('button')) return;
+          if (inlineRenaming) return;
+          if ((event.target as HTMLElement).closest('button, input')) return;
           const writeText = navigator.clipboard?.writeText;
           if (writeText) void writeText.call(navigator.clipboard, data.label).catch(() => {});
         }}
       >
-        <span className="flow-node-external-label-text">{data.label}</span>
-        {changeLabel ? (
-          <Button
-            type="button"
-            className="flow-node-external-label-edit nodrag nopan nowheel"
-            aria-label={`编辑节点名称：${data.label}`}
-            title="重命名节点"
+        {inlineRenaming ? (
+          <input
+            type="text"
+            className="flow-node-external-label-input nodrag nopan nowheel"
+            aria-label="编辑节点名称"
+            placeholder="输入节点名称"
+            value={draftLabel}
+            autoFocus
+            onFocus={(event) => event.currentTarget.select()}
             onPointerDown={(event) => event.stopPropagation()}
-            onClick={(event) => {
-              event.stopPropagation();
-              openRename();
+            onMouseDown={(event) => event.stopPropagation()}
+            onClick={(event) => event.stopPropagation()}
+            onChange={(event) => setDraftLabel(event.currentTarget.value)}
+            onKeyDown={handleInlineRenameKeyDown}
+            onBlur={() => {
+              if (skipInlineBlurCommitRef.current) {
+                skipInlineBlurCommitRef.current = false;
+                return;
+              }
+              commitInlineLabel();
             }}
-          >
-            <Pencil size={13} aria-hidden="true" />
-          </Button>
-        ) : null}
+          />
+        ) : (
+          <>
+            <span
+              className="flow-node-external-label-text"
+              onDoubleClick={(event) => {
+                if (!changeLabel) return;
+                event.stopPropagation();
+                openInlineRename();
+              }}
+            >
+              {data.label}
+            </span>
+            {changeLabel ? (
+              <Button
+                type="button"
+                className="flow-node-external-label-edit nodrag nopan nowheel"
+                aria-label={`编辑节点名称：${data.label}`}
+                title="重命名节点"
+                onPointerDown={(event) => event.stopPropagation()}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  openInlineRename();
+                }}
+              >
+                <Pencil size={13} aria-hidden="true" />
+              </Button>
+            ) : null}
+          </>
+        )}
       </div>
       <NodeHandles
         mediaType={data.mediaType}

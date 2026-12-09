@@ -35,6 +35,12 @@ describe('asset node floating controls CSS contracts', () => {
     expect(textRule).toContain('overflow: hidden;');
     expect(textRule).toContain('text-overflow: ellipsis;');
     expect(textRule).toContain('white-space: nowrap;');
+
+    const inputRule = normalizedCss
+      .slice(normalizedCss.indexOf('.flow-node-external-label-input {'))
+      .split('}')[0];
+    expect(inputRule).toContain('border: 1px solid var(--mc-accent-strong);');
+    expect(inputRule).toContain('width: 100%;');
   });
 
   it('顶部浮动栏上移，为节点外名称和编辑按钮留出空间', () => {

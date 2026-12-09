@@ -147,6 +147,32 @@
   outline-offset: 1px;
 }
 
+.flow-node-external-label.is-editing {
+  cursor: text;
+  max-width: 72%;
+  overflow: visible;
+  width: 64%;
+  z-index: 9;
+}
+
+.flow-node-external-label-input {
+  background: var(--mc-surface);
+  border: 1px solid var(--mc-accent-strong);
+  border-radius: 4px;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--mc-accent) 22%, transparent);
+  box-sizing: border-box;
+  color: var(--mc-text);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  height: 21px;
+  line-height: 19px;
+  min-width: 84px;
+  outline: none;
+  padding: 0 6px;
+  width: 100%;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .react-flow__node .flow-asset-node {
     transition: none;

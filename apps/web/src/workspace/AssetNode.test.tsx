@@ -1788,7 +1788,51 @@ describe('AssetNode result presentation', () => {
     expect(label.querySelector('button')).toHaveAccessibleName('编辑节点名称：文案生成');
     await user.click(label.querySelector('button')!);
     expect(writeText).toHaveBeenCalledExactlyOnceWith('文案生成');
-    expect(await screen.findByRole('dialog', { name: '重命名节点' })).toBeInTheDocument();
+    // 左上角编辑直接在名称位置替换为行内输入框，不再弹出重命名对话框。
+    expect(screen.queryByRole('dialog', { name: '重命名节点' })).not.toBeInTheDocument();
+    const inlineInput = screen.getByRole('textbox', { name: '编辑节点名称' });
+    expect(label).toContainElement(inlineInput);
+    expect(inlineInput).toHaveFocus();
+    expect(inlineInput).toHaveValue('文案生成');
+
+    // Escape 取消行内编辑，不保存修改。
+    await user.clear(inlineInput);
+    await user.type(inlineInput, '放弃的名称');
+    await user.keyboard('{Escape}');
+    expect(onLabelChange).not.toHaveBeenCalled();
+    expect(screen.queryByRole('textbox', { name: '编辑节点名称' })).not.toBeInTheDocument();
+
+    // 再次点击编辑并按 Enter 原地保存。
+    await user.click(label.querySelector('button')!);
+    const nextInput = screen.getByRole('textbox', { name: '编辑节点名称' });
+    await user.clear(nextInput);
+    await user.type(nextInput, '行内保存名称{Enter}');
+    expect(onLabelChange).toHaveBeenCalledExactlyOnceWith('node_1', '行内保存名称');
+    expect(screen.queryByRole('textbox', { name: '编辑节点名称' })).not.toBeInTheDocument();
+  });
+
+  it('左上角行内重命名支持失焦自动保存与双击名称进入编辑', async () => {
+    const user = userEvent.setup();
+    const onLabelChange = vi.fn();
+    const { container } = renderNode(
+      makeNode(),
+      undefined,
+      undefined,
+      undefined,
+      false,
+      onLabelChange,
+    );
+    const label = container.querySelector<HTMLDivElement>('.flow-node-external-label')!;
+    await user.dblClick(label.querySelector('.flow-node-external-label-text')!);
+    const input = screen.getByRole('textbox', { name: '编辑节点名称' });
+    expect(label).toContainElement(input);
+    expect(screen.queryByRole('dialog', { name: '重命名节点' })).not.toBeInTheDocument();
+
+    await user.clear(input);
+    await user.type(input, '失焦保存名称');
+    fireEvent.blur(input);
+    expect(onLabelChange).toHaveBeenCalledExactlyOnceWith('node_1', '失焦保存名称');
+    expect(screen.queryByRole('textbox', { name: '编辑节点名称' })).not.toBeInTheDocument();
   });
 
   it.each(['SC001-梨园公示栏与土渠', 'PROP001-EP001关键道具参考板'])(
