@@ -870,18 +870,34 @@ export type AssetViewerDialogProps = {
   onNaturalSize?: (width: number, height: number) => void;
   /** 已解析的原文件地址；不得传入展示缩略图。 */
   src?: string;
+  /** 已缓存的展示缩略图地址，仅用于在原图解码就绪前即时占位，不替代原图地址。 */
+  placeholderSrc?: string;
 };
 
 /** 单图和对比图共用读取状态；失败仅重新加载预览。 */
 function ViewerImageContent({
   src,
   name,
+  placeholderSrc,
   loading,
   error,
   ...stageProps
 }: ComponentProps<typeof ImagePreviewStage> & { loading: boolean; error?: string }) {
   if (loading)
-    return (
+    return placeholderSrc ? (
+      <div className="artifact-preview-image-stage artifact-preview-viewer-placeholder-stage">
+        <img
+          src={placeholderSrc}
+          alt=""
+          aria-hidden="true"
+          draggable={false}
+          className="artifact-preview-image-placeholder"
+        />
+        <div className="artifact-preview-image-state has-placeholder" role="status">
+          正在读取产物…
+        </div>
+      </div>
+    ) : (
       <ArtifactState
         className="artifact-preview-viewer-state"
         state="loading"
@@ -906,7 +922,9 @@ function ViewerImageContent({
         message="产物不存在或已失效"
       />
     );
-  return <ImagePreviewStage src={src} name={name} {...stageProps} />;
+  return (
+    <ImagePreviewStage src={src} name={name} placeholderSrc={placeholderSrc} {...stageProps} />
+  );
 }
 
 /** 对比图单独申请当前会话授权，不影响左图的加载和视图状态。 */
@@ -997,6 +1015,7 @@ export function AssetViewerDialog({
   open,
   onOpenChange,
   src,
+  placeholderSrc,
   onNaturalSize,
 }: AssetViewerDialogProps) {
   const asset = resolveOriginalImageAsset(inputAsset);
@@ -1097,6 +1116,7 @@ export function AssetViewerDialog({
       key={resetKey}
       src={resolvedSrc}
       name={asset.name}
+      placeholderSrc={placeholderSrc}
       loading={access.loading}
       error={access.error}
       onNaturalSize={onNaturalSize}
@@ -1533,12 +1553,13 @@ function MediaArtifactPreview({
           <Expand className="artifact-preview-open-icon" size={24} aria-hidden="true" />
         </Button>
       )}
-      {canPreviewInDialog && (
+      {canPreviewInDialog && viewerOpen && (
         <AssetViewerDialog
           asset={asset}
           open={viewerOpen}
           onOpenChange={setViewerOpen}
           src={isThumbnail ? undefined : src}
+          placeholderSrc={isThumbnail && loadState === 'ready' ? src : undefined}
           onNaturalSize={onNaturalSize}
         />
       )}

@@ -1828,22 +1828,25 @@ describe('WorkflowCanvas context menu', () => {
 
       nodeRect = createMockRect(70, 80, 740, 640);
       canvasNode.style.transform = 'translate(1px)';
-      await waitFor(() => expect(overlay).toHaveStyle({ visibility: 'visible' }));
+      const availableWidth = 792 - 88;
+      await waitFor(() => {
+        expect(overlay).toHaveStyle({ visibility: 'visible', transform: `scale(${zoom})` });
+        expect(Number.parseFloat(overlay.style.width) * zoom).toBeCloseTo(availableWidth);
+      });
 
       nodeRect = createMockRect(380, 150, 180 * zoom, 80 * zoom);
       canvasNode.style.transform = 'translate(2px)';
       // 节点 180 画布像素宽时按 570 设计宽度保底；画布只剩 704px 可用宽度时被截断。
-      const availableWidth = 792 - 88;
       const expectedScreenWidth = Math.min(570 * zoom, availableWidth);
-      await waitFor(() =>
-        expect(overlay).toHaveStyle({ visibility: 'visible', transform: `scale(${zoom})` }),
-      );
-      expect(Number.parseFloat(overlay.style.width)).toBeCloseTo(expectedScreenWidth / zoom);
-      expect(overlay).toHaveAttribute('data-placement', 'below');
-      expect(Number.parseFloat(overlay.style.width) * zoom).toBeCloseTo(expectedScreenWidth);
-      expect(Number.parseFloat(overlay.style.top)).toBe(
-        Math.min(nodeRect.bottom + 16 * zoom, 702 - height * zoom),
-      );
+      await waitFor(() => {
+        expect(overlay).toHaveStyle({ visibility: 'visible', transform: `scale(${zoom})` });
+        expect(Number.parseFloat(overlay.style.width)).toBeCloseTo(expectedScreenWidth / zoom);
+        expect(overlay).toHaveAttribute('data-placement', 'below');
+        expect(Number.parseFloat(overlay.style.width) * zoom).toBeCloseTo(expectedScreenWidth);
+        expect(Number.parseFloat(overlay.style.top)).toBe(
+          Math.min(nodeRect.bottom + 16 * zoom, 702 - height * zoom),
+        );
+      });
       expect(overlay.closest('.react-flow__node')).toBeNull();
       expect(props.onNodesChange).not.toHaveBeenCalled();
       expect(props.onResizeNode).not.toHaveBeenCalled();
@@ -3764,5 +3767,45 @@ describe('WorkflowCanvas 完成节点视口判断', () => {
     } finally {
       removeViewportSize();
     }
+  });
+});
+
+describe('WorkflowCanvas 拖动左侧 x 对齐虚线', () => {
+  it('拖动节点靠近另一节点左边缘时轻微吸附并显示纵向虚线，松手后自动消失', () => {
+    const anchor: AssetFlowNode = {
+      ...sourceNode,
+      id: 'align-anchor',
+      position: { x: 160, y: 40 },
+      width: 400,
+      height: 266,
+    };
+    const moving: AssetFlowNode = {
+      ...generateNode,
+      id: 'align-moving',
+      position: { x: 400, y: 420 },
+      width: 400,
+      height: 266,
+    };
+    const props = createProps({ nodes: [anchor, moving] });
+    render(<WorkflowCanvas {...props} />);
+
+    expect(screen.queryByTestId('canvas-left-alignment-guide')).not.toBeInTheDocument();
+
+    act(() => {
+      reactFlowMock.onNodesChange?.([
+        { id: moving.id, type: 'position', dragging: true, position: { x: 164, y: 420 } },
+      ]);
+    });
+
+    expect(props.onNodesChange).toHaveBeenLastCalledWith([
+      { id: moving.id, type: 'position', dragging: true, position: { x: 160, y: 420 } },
+    ]);
+    const guide = screen.getByTestId('canvas-left-alignment-guide');
+    expect(guide).toHaveStyle({ left: '160px' });
+
+    act(() => {
+      reactFlowMock.onNodesChange?.([{ id: moving.id, type: 'position', dragging: false }]);
+    });
+    expect(screen.queryByTestId('canvas-left-alignment-guide')).not.toBeInTheDocument();
   });
 });

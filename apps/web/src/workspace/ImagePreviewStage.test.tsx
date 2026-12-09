@@ -114,7 +114,9 @@ function resizeStage(width: number, height: number) {
 
 /** 读取内容层平移，用原图坐标验证光标锚定，而不是仅比较变换字符串变化。 */
 function contentOffset(content: HTMLElement) {
-  const match = content.style.transform.match(/translate\(([-\d.]+)px,\s*([-\d.]+)px\)/);
+  const match = content.style.transform.match(
+    /translate(?:3d)?\(([-\d.]+)px,\s*([-\d.]+)px(?:,\s*0(?:px)?)?\)/,
+  );
   expect(match).not.toBeNull();
   return { x: Number(match![1]), y: Number(match![2]) };
 }
@@ -577,5 +579,22 @@ describe('ImagePreviewStage', () => {
     const offset = contentOffset(content);
     pointer(stage, 'pointermove', 500, 450);
     expect(contentOffset(content)).toEqual(offset);
+  });
+
+  it('原图解码采用异步模式，传入已缓存缩略图时立即占位并在原图就绪后自动移除', () => {
+    const { image, stage } = renderStage({
+      placeholderSrc: 'blob:https://assets.example/thumb-1',
+    });
+    expect(image).toHaveAttribute('decoding', 'async');
+    const placeholder = stage.querySelector<HTMLImageElement>(
+      '.artifact-preview-image-placeholder',
+    );
+    expect(placeholder).not.toBeNull();
+    expect(placeholder).toHaveAttribute('src', 'blob:https://assets.example/thumb-1');
+    expect(screen.getByText('正在加载原图…')).toHaveClass('has-placeholder');
+
+    loadImage(image);
+    expect(stage.querySelector('.artifact-preview-image-placeholder')).toBeNull();
+    expect(screen.queryByText('正在加载原图…')).not.toBeInTheDocument();
   });
 });

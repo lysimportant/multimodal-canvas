@@ -1,3 +1,10 @@
+import {
+  CANVAS_NODE_MINDMAP_HORIZONTAL_GAP,
+  CANVAS_NODE_VERTICAL_GAP,
+  placeCanvasNodesNearSources,
+} from '@multimodal-canvas/domain';
+import { DEFAULT_FLOW_NODE_WIDTH, DEFAULT_FLOW_NODE_HEIGHT } from '../canvas-utils';
+
 export type CanvasViewportBounds = {
   left: number;
   top: number;
@@ -7,8 +14,6 @@ export type CanvasViewportBounds = {
 
 export type FlowPosition = { x: number; y: number };
 export type ScreenToFlowPosition = (position: FlowPosition) => FlowPosition;
-
-import { DEFAULT_FLOW_NODE_WIDTH, DEFAULT_FLOW_NODE_HEIGHT } from '../canvas-utils';
 
 /** 创建位置与节点实际默认尺寸共用常量，保持几何中心一致。 */
 export const DEFAULT_NODE_FLOW_WIDTH = DEFAULT_FLOW_NODE_WIDTH;
@@ -54,16 +59,13 @@ export function getToolbarCanvasNodePosition(
   return { x: anchor.x - dimensions.width / 2, y: anchor.y };
 }
 
-/** 新节点与已有节点之间保留的最小间距，单位为画布像素。 */
-export const NEW_NODE_PLACEMENT_GAP = 22;
-/**
- * 每一行向右尝试的最大列数。
- *
- * 右侧第一格被占用就向下换行，保持新节点挨着父节点，而不是一路向右排开。
- */
-export const NEW_NODE_PLACEMENT_MAX_COLUMNS = 1;
-/** 向下寻找空位的最大行数，避免异常画布导致死循环。 */
-const NEW_NODE_PLACEMENT_MAX_ROWS = 200;
+/** 新节点与源节点右边缘的水平间距，单位为画布像素（与思维导图就近排布一致）。 */
+export const NEW_NODE_PLACEMENT_GAP = CANVAS_NODE_MINDMAP_HORIZONTAL_GAP;
+/** 上下卡片之间的垂直间距（含外置标题栏高度与 16px 上下视觉净距）。 */
+export const NEW_NODE_VERTICAL_GAP = CANVAS_NODE_VERTICAL_GAP;
+
+/** 新建节点抬升层级的起始基准，确保新节点压在默认层级（0）的旧节点上方。 */
+export const NEW_NODE_BASE_Z_INDEX = 10;
 
 export type PlacedNodeBox = {
   position: FlowPosition;
@@ -71,33 +73,28 @@ export type PlacedNodeBox = {
   height?: number;
 };
 
-function nodeBoxDimension(value: number | undefined, fallback: number): number {
-  return value !== undefined && Number.isFinite(value) && value > 0 ? value : fallback;
-}
-
-function boxesOverlap(
-  left: { x: number; y: number; width: number; height: number },
-  right: { x: number; y: number; width: number; height: number },
-): boolean {
-  return (
-    left.x < right.x + right.width &&
-    right.x < left.x + left.width &&
-    left.y < right.y + right.height &&
-    right.y < left.y + left.height
-  );
+/**
+ * 计算下一批新建节点应分配的起始 zIndex（严格高于现有全部节点）。
+ * 不写入持久化文档，仅控制 React Flow 节点层内的堆叠优先级。
+ */
+export function getNextElevatedNodeZIndex(
+  existing: readonly { zIndex?: number | undefined }[],
+): number {
+  let highest = NEW_NODE_BASE_Z_INDEX - 1;
+  for (const node of existing) {
+    if (typeof node.zIndex === 'number' && Number.isFinite(node.zIndex)) {
+      highest = Math.max(highest, node.zIndex);
+    }
+  }
+  return highest + 1;
 }
 
 /**
- * 计算新建节点的可用位置：优先放在来源节点右侧，发生碰撞时继续向右或向下寻找空位。
- *
- * 只读取节点自身保存的宽高，不改动来源节点尺寸；未保存尺寸的旧节点按该媒体的
- * 新建默认尺寸参与碰撞计算。
- *
- * @param source 来源节点当前的位置与尺寸。
- * @param existing 画布上其它节点（可以包含来源节点自身）。
- * @param dimensions 新节点使用的默认宽高。
- * @param gap 节点之间保留的间距，单位为画布像素。
- * @returns 与已有节点都不重叠的新节点左上角坐标。
+ * 为源节点右侧的新建/编辑/分叉节点计算就近落点：
+ * - 优先像思维导图一样在源节点右侧近处槽位（正对 → 上 → 下 → 上2 → 下2）展开，
+ *   上下保持含外置顶栏与 16px 视觉净距的间距，避免标题栏压住上方卡片；
+ * - 若近处槽位全被占满，不把节点推到远处，而是在源节点右侧正对位置轻微错位叠加
+ *   （配合更高 zIndex 保证不被旧节点遮挡）。
  */
 export function getNodePlacementRightOf(
   source: { position: FlowPosition; width?: number; height?: number },
@@ -105,35 +102,17 @@ export function getNodePlacementRightOf(
   dimensions: { width: number; height: number },
   gap: number = NEW_NODE_PLACEMENT_GAP,
 ): FlowPosition {
-  const sourceWidth = nodeBoxDimension(source.width, dimensions.width);
-  const sourceHeight = nodeBoxDimension(source.height, dimensions.height);
-  const occupied = existing
-    .map((node) => ({
-      x: node.position.x,
-      y: node.position.y,
-      width: nodeBoxDimension(node.width, dimensions.width),
-      height: nodeBoxDimension(node.height, dimensions.height),
-    }))
-    .filter((node) => Number.isFinite(node.x) && Number.isFinite(node.y));
-
-  const startX = source.position.x + sourceWidth + gap;
-  const startY = source.position.y;
-  const stepX = dimensions.width + gap;
-
-  for (let row = 0; row < NEW_NODE_PLACEMENT_MAX_ROWS; row += 1) {
-    const candidateY = startY + row * (sourceHeight + gap);
-    for (let column = 0; column < NEW_NODE_PLACEMENT_MAX_COLUMNS; column += 1) {
-      const candidate = {
-        x: startX + column * stepX,
-        y: candidateY,
-        width: dimensions.width,
-        height: dimensions.height,
-      };
-      if (!occupied.some((node) => boxesOverlap(candidate, node))) {
-        return { x: candidate.x, y: candidate.y };
-      }
+  const [placed] = placeCanvasNodesNearSources({
+    sources: [source],
+    cards: [dimensions],
+    existing,
+    horizontalGap: gap,
+    verticalGap: NEW_NODE_VERTICAL_GAP,
+  });
+  return (
+    placed ?? {
+      x: source.position.x + (source.width ?? dimensions.width) + gap,
+      y: source.position.y,
     }
-  }
-
-  return { x: startX, y: startY };
+  );
 }

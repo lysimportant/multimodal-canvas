@@ -75,6 +75,68 @@ export function shouldApplyRunUpdate(current: RunRecord | undefined, incoming: R
   return statusRank[incoming.status] >= statusRank[current.status];
 }
 
+function sameNodeTiming(
+  left: NonNullable<RunRecord['nodeTimings']>[string] | undefined,
+  right: NonNullable<RunRecord['nodeTimings']>[string] | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return (
+    left.nodeId === right.nodeId &&
+    left.queuedAt === right.queuedAt &&
+    left.startedAt === right.startedAt &&
+    left.finishedAt === right.finishedAt &&
+    left.outcome === right.outcome
+  );
+}
+
+function sameRunAsset(
+  left: NonNullable<RunRecord['result']>['asset'] | undefined,
+  right: NonNullable<RunRecord['result']>['asset'] | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return (
+    left.assetId === right.assetId &&
+    left.version === right.version &&
+    left.contentUrl === right.contentUrl &&
+    left.mimeType === right.mimeType &&
+    left.sizeBytes === right.sizeBytes &&
+    left.sha256 === right.sha256
+  );
+}
+
+/**
+ * 判断一次运行态更新是否真正改变了前端需要渲染的字段。
+ *
+ * REST 轮询在状态未变化时会反复返回相同记录；跳过无变化更新可避免每 250ms–1000ms
+ * 重建 `runRecords` 与 `nodes` 数组，防止生成期间拖动节点被整树重渲染打断。
+ */
+export function hasRunRecordChanged(
+  current: ClientRunRecord | undefined,
+  next: ClientRunRecord,
+  nodeId: string,
+): boolean {
+  if (!current) return true;
+  if (
+    current.id !== next.id ||
+    current.status !== next.status ||
+    current.progress !== next.progress ||
+    current.updatedAt !== next.updatedAt ||
+    current.error !== next.error ||
+    current.platformJobId !== next.platformJobId ||
+    current.providerJob?.id !== next.providerJob?.id ||
+    current.providerJob?.platformJobId !== next.providerJob?.platformJobId ||
+    current.providerJob?.status !== next.providerJob?.status ||
+    current.providerJob?.payload?.refundStatus !== next.providerJob?.payload?.refundStatus
+  ) {
+    return true;
+  }
+  if (!sameRunAsset(current.result?.asset, next.result?.asset)) return true;
+  if (!sameNodeTiming(current.nodeTimings?.[nodeId], next.nodeTimings?.[nodeId])) return true;
+  return false;
+}
+
 /**
  * 成功结果是否应清掉节点的「待更新」提示。
  *

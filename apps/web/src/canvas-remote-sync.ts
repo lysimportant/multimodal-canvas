@@ -1,6 +1,7 @@
 import type { CanvasDocument, RunRecord } from '@multimodal-canvas/domain';
 import type { CanvasSnapshot } from './canvas-persistence';
 import { fromCanvasDocument, toCanvasDocument } from './canvas-utils';
+import { getNextElevatedNodeZIndex } from './workspace/canvas-position';
 
 /** JSON 文档结构判等：忽略对象键顺序与未写入 JSON 的 undefined，不忽略数组顺序。 */
 function sameJsonValue(left: unknown, right: unknown): boolean {
@@ -40,13 +41,21 @@ export function mergeRemoteCanvasRuntime(
 ): CanvasSnapshot {
   const next = fromCanvasDocument(document);
   const previous = new Map(current.nodes.map((node) => [node.id, node]));
+  const shouldElevateAdded = current.nodes.length > 0;
+  let nextAddedZIndex = shouldElevateAdded ? getNextElevatedNodeZIndex(current.nodes) : undefined;
   next.nodes = next.nodes.map((node) => {
     const old = previous.get(node.id);
     const run = runs[node.id];
-    if (node.data.manualOutput) return node;
+    const zIndex = old
+      ? old.zIndex
+      : nextAddedZIndex !== undefined
+        ? nextAddedZIndex++
+        : node.zIndex;
+    const withZIndex = zIndex !== undefined ? { ...node, zIndex } : node;
+    if (node.data.manualOutput) return withZIndex;
     const data = old?.data;
     return {
-      ...node,
+      ...withZIndex,
       selected: old?.selected,
       data: {
         ...node.data,

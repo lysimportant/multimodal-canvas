@@ -82,7 +82,7 @@ import { mediaIcons, mediaLabels, modeLabels } from './contracts';
 import { NodeDurationBadge, useSharedNodeClock } from './NodeDurationBadge';
 import { GenerationBatchViewContext } from './generation-batch-view';
 import { getNodeInfoTimes } from './node-info';
-import { NodeRunContext } from './node-run-context';
+import { useNodeRunRecord } from './node-run-context';
 import {
   FailureDiagnostics,
   getArchiveFailureDetails,
@@ -405,7 +405,7 @@ export function AssetNode({
   const changeLabel = useContext(NodeLabelChangeContext);
   const retryNode = useContext(NodeRetryContext);
   const recoverNode = useContext(NodeRecoverContext);
-  const nodeRuns = useContext(NodeRunContext);
+  const currentRun = useNodeRunRecord(id);
   const setNodeEnabled = useContext(NodeEnabledContext);
   const deleteNode = useContext(NodeDeleteContext);
   const contentHandlers = useContext(NodeContentContext);
@@ -424,7 +424,6 @@ export function AssetNode({
     : data.runStatus;
   const effectiveRunProgress = isLocallySubmitting ? undefined : data.runProgress;
   const effectiveRunError = isLocallySubmitting ? undefined : data.runError;
-  const currentRun = nodeRuns?.[id];
   const batchContext = useContext(GenerationBatchViewContext);
   const batchView = batchContext.views.get(id);
   useEffect(() => {
@@ -589,7 +588,7 @@ export function AssetNode({
    * 归档失败诊断来自服务端运行记录的 providerJob.payload；只在最近一次运行已
    * 终结失败/取消且确实带归档诊断字段时展示，避免节点信息被普通错误塞满。
    */
-  const latestRun = nodeRuns?.[id];
+  const latestRun = currentRun;
   const archiveFailure =
     latestRun && (latestRun.status === 'failed' || latestRun.status === 'cancelled')
       ? getArchiveFailureDetails(latestRun)
@@ -1778,9 +1777,16 @@ export function AssetNode({
       )}
       {!floatingControls && nodeLabel}
       {isDownloading && (
-        <span className="flow-node-download-feedback" role="status">
-          正在准备下载…
-        </span>
+        <div className="flow-node-download-overlay" role="status" aria-live="polite">
+          <span className="flow-node-download-pill">
+            <LoaderCircle
+              className="spin flow-node-download-spinner"
+              size={16}
+              aria-hidden="true"
+            />
+            <span className="flow-node-download-text">正在准备下载…</span>
+          </span>
+        </div>
       )}
       {downloadError && (
         <Alert

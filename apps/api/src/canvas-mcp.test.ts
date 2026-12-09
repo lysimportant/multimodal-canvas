@@ -93,7 +93,10 @@ describe('画布无状态 Streamable HTTP MCP', () => {
     );
     expect(client.getInstructions()).toContain('按 data.parameters.aspectRatio 推导长方形卡片');
     expect(client.getInstructions()).toContain(
-      '省略时服务端把新卡片排到已有卡片下方并按行排开、保持 10px 间距',
+      '省略时有源节点优先在源节点右侧就近按思维导图对称展开',
+    );
+    expect(client.getInstructions()).toContain(
+      '保留水平 16px 与含外置顶栏的 44px 垂直间距（视觉净边距 16px）',
     );
     expect(client.getInstructions()).toContain('素材引用与连线必须双写');
     expect(client.getInstructions()).toContain('创建或修改图片节点时必须核对节点引用图片');

@@ -7,9 +7,14 @@ const artifactPreviewCss = readFileSync(
   resolve(process.cwd(), 'src/workspace/artifact-preview.css'),
   'utf8',
 );
+const dragPerformanceCss = readFileSync(
+  resolve(process.cwd(), 'src/workspace/canvas-drag-performance.css'),
+  'utf8',
+);
 
 const normalizedIndexCss = indexCss.replace(/\s+/g, ' ');
 const normalizedPreviewCss = artifactPreviewCss.replace(/\s+/g, ' ');
+const normalizedDragCss = dragPerformanceCss.replace(/\s+/g, ' ');
 
 describe('节点加载、占位居中与波浪动效样式契约', () => {
   it('节点资源回显加载保持水平与垂直居中，仅在出现失败恢复浮层时避让到顶部', () => {
@@ -56,5 +61,14 @@ describe('节点加载、占位居中与波浪动效样式契约', () => {
     expect(normalizedPreviewCss).toMatch(
       /@media \(prefers-reduced-motion:\s*reduce\) \{[^}]*animation:\s*none;\s*opacity:\s*0;/,
     );
+    expect(normalizedPreviewCss).toContain('mask-image: url("data:image/svg+xml,');
+    expect(normalizedPreviewCss).toContain('mask-repeat: repeat-x;');
+    expect(normalizedPreviewCss).toContain(
+      'color-mix(in srgb, var(--mc-accent-strong, #115e3b) 56%, transparent) 0%',
+    );
+    expect(normalizedDragCss).toMatch(
+      /\.canvas-area:is\(\.is-node-dragging, \.is-viewport-moving, \.is-window-inactive\) :is\( \.flow-node-runtime-state:not\(\.is-error\),[\s\S]*?animation-play-state:\s*paused;/,
+    );
+    expect(normalizedDragCss).toContain('body:has(.artifact-preview-viewer-backdrop) .canvas-area');
   });
 });

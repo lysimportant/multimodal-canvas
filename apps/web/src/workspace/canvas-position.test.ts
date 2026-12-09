@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
 
+import { CANVAS_NODE_STACK_OFFSET_X, CANVAS_NODE_STACK_OFFSET_Y } from '@multimodal-canvas/domain';
 import {
   DEFAULT_NODE_FLOW_HEIGHT,
   DEFAULT_NODE_FLOW_WIDTH,
+  NEW_NODE_BASE_Z_INDEX,
   NEW_NODE_PLACEMENT_GAP,
+  NEW_NODE_VERTICAL_GAP,
   getCenteredCanvasNodePosition,
+  getNextElevatedNodeZIndex,
   getToolbarCanvasNodePosition,
   getNodePlacementRightOf,
 } from './canvas-position';
@@ -36,40 +40,61 @@ describe('canvas node positioning', () => {
 
 describe('new node placement', () => {
   const source = { position: { x: 100, y: 50 }, width: 400, height: 266 };
+  const startX = 100 + 400 + NEW_NODE_PLACEMENT_GAP;
+  const stepY = 266 + NEW_NODE_VERTICAL_GAP;
 
-  it('places the new node to the right of its source with a stable gap', () => {
+  it('places the new node directly opposite to the right of its source with a stable gap', () => {
     const position = getNodePlacementRightOf(source, [source], imageDimensions);
 
     expect(position).toEqual({
-      x: 100 + 400 + NEW_NODE_PLACEMENT_GAP,
+      x: startX,
       y: 50,
     });
   });
 
-  it('wraps below the source when the immediate right slot is taken', () => {
-    const startX = 100 + 400 + NEW_NODE_PLACEMENT_GAP;
-    const occupied = [source, { position: { x: startX, y: 50 }, width: 400, height: 266 }];
-
-    expect(getNodePlacementRightOf(source, occupied, imageDimensions)).toEqual({
+  it('fans out above then below like a mind map with vertical header clearance', () => {
+    const first = { position: { x: startX, y: 50 }, width: 400, height: 266 };
+    const secondPos = getNodePlacementRightOf(source, [source, first], imageDimensions);
+    expect(secondPos).toEqual({
       x: startX,
-      y: 50 + 266 + NEW_NODE_PLACEMENT_GAP,
+      y: 50 - stepY,
+    });
+
+    const thirdPos = getNodePlacementRightOf(
+      source,
+      [source, first, { position: secondPos, ...imageDimensions }],
+      imageDimensions,
+    );
+    expect(thirdPos).toEqual({
+      x: startX,
+      y: 50 + stepY,
     });
   });
 
-  it('ignores nodes that only touch the gap and treats missing sizes as defaults', () => {
-    const startX = 100 + 400 + NEW_NODE_PLACEMENT_GAP;
-    const touching = { position: { x: 500, y: 50 }, width: NEW_NODE_PLACEMENT_GAP, height: 40 };
-    expect(getNodePlacementRightOf(source, [touching], imageDimensions)).toEqual({
-      x: startX,
-      y: 50,
+  it('stacks with a slight offset near the source when nearby slots are all full', () => {
+    const blockers = [0, -1, 1, -2, 2].map((offset) => ({
+      position: { x: startX, y: 50 + offset * stepY },
+      width: 400,
+      height: 266,
+    }));
+    expect(getNodePlacementRightOf(source, [source, ...blockers], imageDimensions)).toEqual({
+      x: startX + CANVAS_NODE_STACK_OFFSET_X,
+      y: 50 + CANVAS_NODE_STACK_OFFSET_Y,
     });
+  });
 
+  it('treats missing sizes as defaults and respects vertical clearance', () => {
     const legacyNode = { position: { x: startX, y: 50 } };
     const position = getNodePlacementRightOf(source, [legacyNode], imageDimensions);
     expect(position).toEqual({
       x: startX,
-      y: 50 + 266 + NEW_NODE_PLACEMENT_GAP,
+      y: 50 - stepY,
     });
+  });
+
+  it('elevates new nodes above existing zIndex values', () => {
+    expect(getNextElevatedNodeZIndex([])).toBe(NEW_NODE_BASE_Z_INDEX);
+    expect(getNextElevatedNodeZIndex([{ zIndex: undefined }, { zIndex: 12 }])).toBe(13);
   });
 });
 

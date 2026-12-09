@@ -56,7 +56,12 @@ describe('画布 MCP 工具契约', () => {
       '按 data.parameters.aspectRatio 推导长方形卡片',
     );
     expect(byName.get('apply_canvas_operations')?.description).toContain('position 可以省略');
-    expect(byName.get('apply_canvas_operations')?.description).toContain('卡片之间保持 10px 间距');
+    expect(byName.get('apply_canvas_operations')?.description).toContain(
+      '在源节点右侧就近按思维导图对称展开',
+    );
+    expect(byName.get('apply_canvas_operations')?.description).toContain(
+      '垂直含外置标题栏与 16px 净边距',
+    );
     expect(byName.get('apply_canvas_operations')?.description).toContain('素材引用与连线必须双写');
     expect(byName.get('apply_canvas_operations')?.description).toContain(
       '每条非文本媒体 mention 都必须对应一条已连接的有效来源入边',

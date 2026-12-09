@@ -237,7 +237,7 @@ describe('原子画布操作合同', () => {
     });
   });
 
-  it('省略落点时自动排开新卡片，与已有卡片保持 10px 间距', () => {
+  it('省略落点时自动排开新卡片并保留含外置顶栏的上下净边距', () => {
     const imageNode = (id: string, position?: { x: number; y: number }) => ({
       id,
       type: 'image' as const,
@@ -245,7 +245,7 @@ describe('原子画布操作合同', () => {
       data: { label: id, mediaType: 'image' as const, mode: 'generate' as const },
     });
 
-    // 空画布：两张 400×266 图片排成一行，第二张正好隔 10px。
+    // 空画布：两张 400×266 图片排成一行，第二张正好隔 16px。
     const empty = applyCanvasOperations(
       { revision: 0, nodes: [], edges: [] },
       {
@@ -258,10 +258,10 @@ describe('原子画布操作合同', () => {
     );
     expect(empty.nodes.map((node) => node.position)).toEqual([
       { x: 0, y: 0 },
-      { x: 410, y: 0 },
+      { x: 416, y: 0 },
     ]);
 
-    // 已有内容：省略落点时排到现有卡片下方，不压住旧节点。
+    // 已有内容：无源节点省略落点时排到现有卡片下方并留出 44px（含 28px 顶栏 + 16px 上下净距）。
     const below = applyCanvasOperations(document(), {
       revision: 4,
       operations: [
@@ -270,8 +270,8 @@ describe('原子画布操作合同', () => {
       ],
     });
     expect(below.nodes.slice(2).map((node) => node.position)).toEqual([
-      { x: 0, y: 276 },
-      { x: 410, y: 276 },
+      { x: 0, y: 310 },
+      { x: 416, y: 310 },
     ]);
 
     // 显式坐标与已有卡片重叠时才移动，且不覆盖其它节点。
@@ -279,7 +279,86 @@ describe('原子画布操作合同', () => {
       revision: 4,
       operations: [{ type: 'create_node', node: imageNode('explicit', { x: 300, y: 0 }) }],
     });
-    expect(moved.nodes.at(-1)!.position).toEqual({ x: 710, y: 0 });
+    expect(moved.nodes.at(-1)!.position).toEqual({ x: 716, y: 0 });
+  });
+
+  it('同批次按连线关联源节点时，1 对 3 新节点按思维导图就近对称分布', () => {
+    const base: CanvasDocument = {
+      revision: 1,
+      nodes: [
+        {
+          id: 'origin',
+          type: 'image',
+          position: { x: 100, y: 400 },
+          width: 400,
+          height: 266,
+          data: { label: '源图', mediaType: 'image', mode: 'source', assetId: 'asset-origin' },
+        },
+        // 画布远处的无关旧节点，新节点不应被推到它下面。
+        {
+          id: 'far-away',
+          type: 'image',
+          position: { x: 100, y: 2400 },
+          width: 400,
+          height: 266,
+          data: { label: '远处旧节点', mediaType: 'image', mode: 'generate' },
+        },
+      ],
+      edges: [],
+    };
+    const child = (id: string) => ({
+      id,
+      type: 'image' as const,
+      data: { label: id, mediaType: 'image' as const, mode: 'generate' as const },
+    });
+    const next = applyCanvasOperations(base, {
+      revision: 1,
+      operations: [
+        { type: 'create_node', node: child('c1') },
+        { type: 'create_node', node: child('c2') },
+        { type: 'create_node', node: child('c3') },
+        {
+          type: 'connect_nodes',
+          edge: {
+            id: 'e1',
+            sourceNodeId: 'origin',
+            sourceHandle: 'output:image',
+            targetNodeId: 'c1',
+            targetHandle: 'input:referenceImage',
+            order: 0,
+          },
+        },
+        {
+          type: 'connect_nodes',
+          edge: {
+            id: 'e2',
+            sourceNodeId: 'origin',
+            sourceHandle: 'output:image',
+            targetNodeId: 'c2',
+            targetHandle: 'input:referenceImage',
+            order: 0,
+          },
+        },
+        {
+          type: 'connect_nodes',
+          edge: {
+            id: 'e3',
+            sourceNodeId: 'origin',
+            sourceHandle: 'output:image',
+            targetNodeId: 'c3',
+            targetHandle: 'input:referenceImage',
+            order: 0,
+          },
+        },
+      ],
+    });
+    const created = ['c1', 'c2', 'c3'].map((id) => next.nodes.find((n) => n.id === id)!.position);
+    // 源节点 x=100, w=400 → 子节点 x=540；y=400 → 上 90、中 400、下 710（步长 266+44=310）。
+    expect(created).toEqual([
+      { x: 540, y: 90 },
+      { x: 540, y: 400 },
+      { x: 540, y: 710 },
+    ]);
   });
 
   it('不可编码的素材身份返回合同错误，不能在生成版本 URL 时抛出 URI 异常', () => {

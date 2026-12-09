@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef } from 'react';
+import { memo, useEffect, useId, useRef } from 'react';
 
 import { edgeEffectOverlayClassName, type CanvasEdgeEffect } from './canvas-edge-appearance';
 
@@ -17,15 +17,28 @@ const METEOR_TRAIL_LENGTH = 22;
  * 周期 1.16 大于整条路径，任意时刻最多只出现一束），因此任何时候都只有一束光。
  *
  * @param props.path 从源节点到目标节点的 SVG 路径。
+ * @param props.minLength 已知的几何长度下界（如端点欧氏距离）；大于等于尾迹长度时跳过昂贵的 `getTotalLength()` 测量。
  * @returns 不参与命中的光束；减少动态效果时停在路径中点。
  */
-function MeteorEdgeEffect({ path, emphasized }: { path: string; emphasized: boolean }) {
+const MeteorEdgeEffect = memo(function MeteorEdgeEffect({
+  path,
+  emphasized,
+  minLength,
+}: {
+  path: string;
+  emphasized: boolean;
+  minLength?: number | undefined;
+}) {
   const gradientId = useId();
   const overlayRef = useRef<SVGGElement>(null);
   const pathRef = useRef<SVGPathElement>(null);
 
   useEffect(() => {
-    /** 仅几何变化时测长，同帧更新合并；缩放与动画进度不触发测量。 */
+    if (minLength !== undefined && Number.isFinite(minLength) && minLength >= METEOR_TRAIL_LENGTH) {
+      overlayRef.current?.style.setProperty('--canvas-edge-meteor-tail-scale', '1');
+      return;
+    }
+    /** 仅短边或未知下界时测长，同帧更新合并；缩放与动画进度不触发测量。 */
     const frame = requestAnimationFrame(() => {
       const length = pathRef.current?.getTotalLength?.();
       // 无几何接口时保留完整尾迹；正常路径按 22 单位收敛，很短的边按自身长度缩放。
@@ -34,7 +47,7 @@ function MeteorEdgeEffect({ path, emphasized }: { path: string; emphasized: bool
       overlayRef.current?.style.setProperty('--canvas-edge-meteor-tail-scale', String(tailScale));
     });
     return () => cancelAnimationFrame(frame);
-  }, [path]);
+  }, [path, minLength]);
 
   return (
     <g
@@ -76,7 +89,7 @@ function MeteorEdgeEffect({ path, emphasized }: { path: string; emphasized: bool
       </g>
     </g>
   );
-}
+});
 
 /**
  * 画布、拖线和外观预览共用的特效层；不改变基础边的选择、状态颜色、标记与命中区域。
@@ -84,18 +97,21 @@ function MeteorEdgeEffect({ path, emphasized }: { path: string; emphasized: bool
  * @param props.effect 独立于路径形态的特效；`marching` 与 `breathe` 沿用路径改造与脉冲层。
  * @returns 特效叠加层；`marching` 由基础边负责，`none` 不渲染叠加层。
  */
-export function CanvasEdgeEffectOverlay({
+export const CanvasEdgeEffectOverlay = memo(function CanvasEdgeEffectOverlay({
   path,
   effect,
   emphasized = false,
+  minLength,
 }: {
   path: string;
   effect: CanvasEdgeEffect;
   /** 连接到选中节点时加宽、加速这一束鎏光。 */
   emphasized?: boolean;
+  /** 已知的几何长度下界，长度足够时可跳过 SVG `getTotalLength()`。 */
+  minLength?: number | undefined;
 }) {
   if (effect === 'meteor') {
-    return <MeteorEdgeEffect path={path} emphasized={emphasized} />;
+    return <MeteorEdgeEffect path={path} emphasized={emphasized} minLength={minLength} />;
   }
   const className = edgeEffectOverlayClassName(effect);
   if (!className) return null;
@@ -107,4 +123,4 @@ export function CanvasEdgeEffectOverlay({
       className={`${className}${emphasized ? ' is-connected-selected' : ''}`}
     />
   );
-}
+});

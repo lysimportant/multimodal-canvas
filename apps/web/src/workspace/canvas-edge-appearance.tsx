@@ -1,5 +1,12 @@
 import { getBezierPath, getSmoothStepPath, getStraightPath, Position } from '@xyflow/react';
-import { createContext, useContext, type ReactNode } from 'react';
+import {
+  createContext,
+  useContext,
+  useLayoutEffect,
+  useRef,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react';
 
 /** 连接线路径形态；只影响几何，不改变画布边的 ID、顺序、端口和 DAG。 */
 export type CanvasEdgePathStyle = 'bezier' | 'smoothstep' | 'straight';
@@ -106,15 +113,43 @@ export function canvasEdgePreviewPath(pathStyle: CanvasEdgePathStyle): string {
   return resolveEdgePath(pathStyle, PREVIEW_GEOMETRY);
 }
 
+type EdgeSelectedNodesStore = {
+  getSelected: () => ReadonlySet<string>;
+  subscribe: (listener: () => void) => () => void;
+  setSelected: (next: ReadonlySet<string>) => void;
+};
+
+function createEdgeSelectedNodesStore(initial: ReadonlySet<string>): EdgeSelectedNodesStore {
+  let current = initial;
+  const listeners = new Set<() => void>();
+  return {
+    getSelected: () => current,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    setSelected: (next) => {
+      if (current === next) return;
+      current = next;
+      for (const listener of listeners) listener();
+    },
+  };
+}
+
+const EMPTY_SELECTED_NODE_IDS: ReadonlySet<string> = new Set();
+const EMPTY_SELECTED_STORE = createEdgeSelectedNodesStore(EMPTY_SELECTED_NODE_IDS);
+
 const CanvasEdgeAppearanceContext = createContext<CanvasEdgeAppearance>(
   canvasEdgeAppearanceDefaults,
 );
-const CanvasEdgeSelectedNodesContext = createContext<ReadonlySet<string>>(new Set());
+const CanvasEdgeSelectedNodesStoreContext =
+  createContext<EdgeSelectedNodesStore>(EMPTY_SELECTED_STORE);
 
 /**
  * 向画布内所有边提供当前路径形态与动态特效。
- * @param props.children 画布子树。
- * @param props.appearance 当前连接线外观。
+ * 选区集合通过独立外部存储下发，使每条边仅订阅自己是否相邻，切换选中节点时不会重渲染无关连线。
  */
 export function CanvasEdgeAppearanceProvider({
   appearance,
@@ -126,16 +161,24 @@ export function CanvasEdgeAppearanceProvider({
   selectedNodeIds?: ReadonlySet<string>;
   children: ReactNode;
 }) {
+  const resolvedSelected = selectedNodeIds ?? EMPTY_SELECTED_NODE_IDS;
+  const storeRef = useRef<EdgeSelectedNodesStore | null>(null);
+  if (!storeRef.current) {
+    storeRef.current = createEdgeSelectedNodesStore(resolvedSelected);
+  }
+  const store = storeRef.current;
+  useLayoutEffect(() => {
+    store.setSelected(resolvedSelected);
+  }, [store, resolvedSelected]);
+
   return (
     <CanvasEdgeAppearanceContext.Provider value={appearance}>
-      <CanvasEdgeSelectedNodesContext.Provider value={selectedNodeIds ?? EMPTY_SELECTED_NODE_IDS}>
+      <CanvasEdgeSelectedNodesStoreContext.Provider value={store}>
         {children}
-      </CanvasEdgeSelectedNodesContext.Provider>
+      </CanvasEdgeSelectedNodesStoreContext.Provider>
     </CanvasEdgeAppearanceContext.Provider>
   );
 }
-
-const EMPTY_SELECTED_NODE_IDS: ReadonlySet<string> = new Set();
 
 /**
  * 读取当前连接线外观。没有 Provider 时返回默认值，便于单独渲染与测试边组件。
@@ -146,12 +189,22 @@ export function useCanvasEdgeAppearance(): CanvasEdgeAppearance {
 }
 
 /**
- * 检查连接线是否接到已选节点上；边本身的选择仍由 React Flow 单独处理。
+ * 检查连接线是否接到已选节点上；仅当该边自身的强调布尔值翻转时触发重渲染。
  * @param source 起点节点 ID。
  * @param target 终点节点 ID。
  * @returns 是否应强调该连接线。
  */
 export function useCanvasEdgeSelectionEmphasis(source: string, target: string): boolean {
-  const selectedNodeIds = useContext(CanvasEdgeSelectedNodesContext);
-  return selectedNodeIds.has(source) || selectedNodeIds.has(target);
+  const store = useContext(CanvasEdgeSelectedNodesStoreContext);
+  return useSyncExternalStore(
+    store.subscribe,
+    () => {
+      const selected = store.getSelected();
+      return selected.has(source) || selected.has(target);
+    },
+    () => {
+      const selected = store.getSelected();
+      return selected.has(source) || selected.has(target);
+    },
+  );
 }

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { RunRecord } from '@multimodal-canvas/domain';
 import {
+  hasRunRecordChanged,
   mergeRunUpdate,
   shouldApplyRunUpdate,
   shouldClearNodeStale,
@@ -140,5 +141,28 @@ describe('run update ordering', () => {
     expect(shouldClearNodeStale(succeeded, true)).toBe(false);
     expect(shouldClearNodeStale(run({ status: 'failed' }), false)).toBe(false);
     expect(shouldClearNodeStale(run({ status: 'running' }), false)).toBe(false);
+  });
+
+  it('重复轮询返回相同状态与进度时识别为无变化，避免拖动期间无效重渲染', () => {
+    const current = run({ status: 'running', progress: 45 });
+    const duplicate = run({ status: 'running', progress: 45 });
+    expect(hasRunRecordChanged(current, duplicate, 'node-1')).toBe(false);
+    expect(hasRunRecordChanged(current, run({ status: 'running', progress: 50 }), 'node-1')).toBe(
+      true,
+    );
+    expect(
+      hasRunRecordChanged(current, run({ status: 'processing', progress: 45 }), 'node-1'),
+    ).toBe(true);
+    expect(
+      hasRunRecordChanged(
+        current,
+        run({
+          status: 'running',
+          progress: 45,
+          nodeTimings: { 'node-1': { nodeId: 'node-1', startedAt: '2026-08-27T01:00:01.000Z' } },
+        }),
+        'node-1',
+      ),
+    ).toBe(true);
   });
 });

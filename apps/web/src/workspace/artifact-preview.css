@@ -854,6 +854,20 @@
   position: absolute;
   transform-origin: center;
 }
+.artifact-preview-image-placeholder {
+  display: block;
+  height: 100%;
+  inset: 0;
+  object-fit: contain;
+  opacity: 0.92;
+  pointer-events: none;
+  position: absolute;
+  width: 100%;
+}
+.artifact-preview-viewer-placeholder-stage {
+  grid-column: 1 / -1;
+  grid-row: 2 / span 2;
+}
 .artifact-preview-image-state {
   align-items: center;
   color: #f1f5f9;
@@ -867,6 +881,22 @@
   padding: 20px;
   position: absolute;
   text-align: center;
+}
+/* 已有缩略图占位时把加载提示收成底部轻胶囊，不遮挡预览画面且不再叠波浪。 */
+.artifact-preview-image-state.has-placeholder {
+  background: rgb(15 23 32 / 72%);
+  border: 1px solid rgb(241 245 249 / 18%);
+  border-radius: 999px;
+  bottom: 14px;
+  font-size: 12px;
+  inset: auto auto 14px 50%;
+  padding: 6px 14px;
+  pointer-events: none;
+  transform: translateX(-50%);
+}
+.artifact-preview-image-state.has-placeholder::before,
+.artifact-preview-image-state.has-placeholder::after {
+  display: none;
 }
 .artifact-preview-image-info {
   color: var(--mc-text-muted, #687386);
@@ -922,7 +952,7 @@
   grid-row: 3;
 }
 
-/* 请求中与加载中双层自底向上波浪动效，文案与图标通过 isolation 保持在最上层。 */
+/* 请求中与加载中双层自底向上波浪动效：真实起伏波峰遮罩 + 底部深色渐变，文案与图标通过 isolation 保持在最上层。 */
 :is(
   .flow-node-runtime-state:not(.is-error),
   .artifact-preview-loading,
@@ -941,7 +971,6 @@
   content: '';
   pointer-events: none;
   position: absolute;
-  will-change: transform, opacity;
   z-index: -1;
 }
 
@@ -952,18 +981,25 @@
   .artifact-preview-file-pending,
   .artifact-preview-image-state
 )::before {
-  animation: canvas-loading-wave-rise 2.6s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  animation: canvas-loading-wave-rise 2.8s cubic-bezier(0.37, 0, 0.63, 1) infinite;
   background: linear-gradient(
     to top,
-    transparent 0%,
-    color-mix(in srgb, var(--mc-accent, #18794e) 9%, transparent) 34%,
-    color-mix(in srgb, var(--mc-accent, #18794e) 22%, transparent) 78%,
-    color-mix(in srgb, var(--mc-accent, #18794e) 6%, transparent) 100%
+    color-mix(in srgb, var(--mc-accent-strong, #115e3b) 56%, transparent) 0%,
+    color-mix(in srgb, var(--mc-accent, #18794e) 38%, transparent) 44%,
+    color-mix(in srgb, var(--mc-accent, #18794e) 22%, transparent) 82%,
+    color-mix(in srgb, var(--mc-accent, #18794e) 12%, transparent) 100%
   );
-  border-radius: 46% 54% 0 0 / 28px 34px 0 0;
-  height: 145%;
-  left: -32%;
-  right: -32%;
+  height: 126%;
+  left: -24%;
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 240 200' preserveAspectRatio='none'%3E%3Cpath fill='%23000' d='M0,26 Q30,0 60,26 T120,26 Q150,2 180,26 T240,26 L240,200 L0,200 Z'/%3E%3C/svg%3E");
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 240 200' preserveAspectRatio='none'%3E%3Cpath fill='%23000' d='M0,26 Q30,0 60,26 T120,26 Q150,2 180,26 T240,26 L240,200 L0,200 Z'/%3E%3C/svg%3E");
+  mask-position: 0 0;
+  -webkit-mask-position: 0 0;
+  mask-repeat: repeat-x;
+  -webkit-mask-repeat: repeat-x;
+  mask-size: 210px 100%;
+  -webkit-mask-size: 210px 100%;
+  right: -24%;
 }
 
 :is(
@@ -973,18 +1009,24 @@
   .artifact-preview-file-pending,
   .artifact-preview-image-state
 )::after {
-  animation: canvas-loading-wave-rise-secondary 2.6s cubic-bezier(0.37, 0, 0.63, 1) -1.3s infinite;
+  animation: canvas-loading-wave-rise-secondary 2.8s cubic-bezier(0.37, 0, 0.63, 1) -1.4s infinite;
   background: linear-gradient(
     to top,
-    transparent 0%,
-    color-mix(in srgb, var(--mc-accent, #18794e) 6%, transparent) 30%,
-    color-mix(in srgb, var(--mc-accent, #18794e) 16%, transparent) 72%,
-    transparent 100%
+    color-mix(in srgb, var(--mc-accent-strong, #115e3b) 38%, transparent) 0%,
+    color-mix(in srgb, var(--mc-accent, #18794e) 24%, transparent) 48%,
+    color-mix(in srgb, var(--mc-accent, #18794e) 10%, transparent) 100%
   );
-  border-radius: 54% 46% 0 0 / 32px 24px 0 0;
-  height: 125%;
-  left: -36%;
-  right: -36%;
+  height: 118%;
+  left: -24%;
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 240 200' preserveAspectRatio='none'%3E%3Cpath fill='%23000' d='M0,28 Q60,0 120,28 T240,28 L240,200 L0,200 Z'/%3E%3C/svg%3E");
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 240 200' preserveAspectRatio='none'%3E%3Cpath fill='%23000' d='M0,28 Q60,0 120,28 T240,28 L240,200 L0,200 Z'/%3E%3C/svg%3E");
+  mask-position: 0 0;
+  -webkit-mask-position: 0 0;
+  mask-repeat: repeat-x;
+  -webkit-mask-repeat: repeat-x;
+  mask-size: 260px 100%;
+  -webkit-mask-size: 260px 100%;
+  right: -24%;
 }
 
 :is([data-theme='dark'], [data-theme='midnight'])
@@ -997,10 +1039,10 @@
   )::before {
   background: linear-gradient(
     to top,
-    transparent 0%,
-    color-mix(in srgb, var(--mc-accent, #18794e) 14%, transparent) 34%,
-    color-mix(in srgb, var(--mc-accent, #18794e) 28%, transparent) 78%,
-    color-mix(in srgb, var(--mc-accent, #18794e) 8%, transparent) 100%
+    color-mix(in srgb, var(--mc-accent-strong, #239b66) 68%, transparent) 0%,
+    color-mix(in srgb, var(--mc-accent, #18794e) 44%, transparent) 44%,
+    color-mix(in srgb, var(--mc-accent, #18794e) 24%, transparent) 84%,
+    color-mix(in srgb, var(--mc-accent, #18794e) 14%, transparent) 100%
   );
 }
 
@@ -1014,10 +1056,9 @@
   )::after {
   background: linear-gradient(
     to top,
-    transparent 0%,
-    color-mix(in srgb, var(--mc-accent, #18794e) 10%, transparent) 30%,
-    color-mix(in srgb, var(--mc-accent, #18794e) 20%, transparent) 72%,
-    transparent 100%
+    color-mix(in srgb, var(--mc-accent-strong, #239b66) 46%, transparent) 0%,
+    color-mix(in srgb, var(--mc-accent, #18794e) 28%, transparent) 50%,
+    color-mix(in srgb, var(--mc-accent, #18794e) 12%, transparent) 100%
   );
 }
 
@@ -1038,42 +1079,42 @@
 @keyframes canvas-loading-wave-rise {
   0% {
     opacity: 0;
-    transform: translate3d(-6%, 100%, 0);
+    transform: translate3d(-16%, 100%, 0);
   }
-  18% {
-    opacity: 0.95;
+  16% {
+    opacity: 0.98;
   }
-  55% {
+  52% {
     opacity: 1;
-    transform: translate3d(6%, 0%, 0);
+    transform: translate3d(10%, 4%, 0);
   }
-  88% {
-    opacity: 0.72;
+  86% {
+    opacity: 0.78;
   }
   100% {
     opacity: 0;
-    transform: translate3d(-4%, -100%, 0);
+    transform: translate3d(-12%, -100%, 0);
   }
 }
 
 @keyframes canvas-loading-wave-rise-secondary {
   0% {
     opacity: 0;
-    transform: translate3d(6%, 100%, 0);
+    transform: translate3d(16%, 100%, 0);
   }
   18% {
-    opacity: 0.9;
+    opacity: 0.92;
   }
-  55% {
-    opacity: 0.95;
-    transform: translate3d(-6%, 0%, 0);
+  52% {
+    opacity: 0.96;
+    transform: translate3d(-10%, 8%, 0);
   }
-  88% {
-    opacity: 0.65;
+  86% {
+    opacity: 0.68;
   }
   100% {
     opacity: 0;
-    transform: translate3d(4%, -100%, 0);
+    transform: translate3d(12%, -100%, 0);
   }
 }
 

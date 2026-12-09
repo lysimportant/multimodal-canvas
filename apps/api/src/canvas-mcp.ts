@@ -220,7 +220,7 @@ export function registerCanvasMcp(app: FastifyInstance, options: CanvasMcpOption
           capabilities: { tools: { listChanged: false } },
           instructions:
             '编辑或运行画布前先调用 get_canvas 读取对应节点与 revision；选择模型前调用 list_models 确认可用模型。按固定版本验图无需先读画布；不要凭记忆猜测节点字段。' +
-            'apply_canvas_operations 必须使用最新 revision，以原子操作提交改动；create_node 的显示尺寸写在 node.width / node.height，不要放进 data，省略尺寸时会按 data.parameters.aspectRatio 推导长方形卡片，不要使用正方形默认值；position 也可以省略，省略时服务端把新卡片排到已有卡片下方并按行排开、保持 10px 间距，一批节点不要都写成同一个坐标；data 只接受创作输入字段（label、mediaType、mode、prompt、parameters、modelAlias、credentialId 等），未知字段会被拒绝；版本冲突后重新读取画布。' +
+            'apply_canvas_operations 必须使用最新 revision，以原子操作提交改动；create_node 的显示尺寸写在 node.width / node.height，不要放进 data，省略尺寸时会按 data.parameters.aspectRatio 推导长方形卡片，不要使用正方形默认值；position 也可以省略，省略时有源节点优先在源节点右侧就近按思维导图对称展开（近处占满时就近错位叠加），无源节点排到已有卡片下方并按行排开、保留水平 16px 与含外置顶栏的 44px 垂直间距（视觉净边距 16px），一批节点不要都写成同一个坐标；data 只接受创作输入字段（label、mediaType、mode、prompt、parameters、modelAlias、credentialId 等），未知字段会被拒绝；版本冲突后重新读取画布。' +
             '素材引用与连线必须双写：用 promptDocument mention（或 resourceRefs）引用素材时，同时用 connect_nodes 把来源节点连到目标节点对应输入口，保持连线角色、素材用途与提示词引用一致；只写 mention 会让画布看不到素材关系。' +
             '修改已有节点优先用 update_node，只有在需要新的输入节点时才 create_node。' +
             CANVAS_GENERATION_RETRY_INSTRUCTIONS +

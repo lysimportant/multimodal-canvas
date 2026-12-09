@@ -251,4 +251,23 @@ describe('artifact preview expand button CSS contract', () => {
     expect(revealRule).toContain('opacity: 1;');
     expect(revealRule).toContain('pointer-events: auto;');
   });
+
+  it('节点下载中显示覆盖卡片的半透明背景与居中加载胶囊，不与右下角放大按钮重叠', () => {
+    const overlayRule = normalizedCss
+      .slice(normalizedCss.indexOf('.flow-node-download-overlay {'))
+      .split('}')[0];
+    expect(overlayRule).toContain('inset: 0;');
+    expect(overlayRule).toContain('position: absolute;');
+    expect(overlayRule).toContain('align-items: center;');
+    expect(overlayRule).toContain('justify-content: center;');
+    expect(overlayRule).toContain('backdrop-filter: blur(3px);');
+    expect(overlayRule).toContain('pointer-events: none;');
+
+    const pillRule = normalizedCss
+      .slice(normalizedCss.indexOf('.flow-node-download-pill {'))
+      .split('}')[0];
+    expect(pillRule).toContain('border-radius: 999px;');
+    expect(pillRule).toContain('display: inline-flex;');
+    expect(pillRule).toContain('align-items: center;');
+  });
 });

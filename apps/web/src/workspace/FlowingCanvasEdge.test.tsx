@@ -600,4 +600,40 @@ describe('FlowingCanvasEdge 拖动性能', () => {
       changed,
     );
   });
+
+  it('支持 offset-path 时关闭降级虚线动画，避免后台 60fps 空转', () => {
+    const overlayCss = readFileSync(
+      resolve(process.cwd(), 'src/workspace/CanvasEdgeEffectOverlay.css'),
+      'utf8',
+    ).replace(/\s+/g, ' ');
+    expect(overlayCss).toMatch(
+      /@supports \(offset-path: path\('M 0 0 L 1 0'\)\) and \(offset-anchor: 0px 0px\) \{[^}]*\.canvas-edge-meteor-fallback \{[^}]*animation: none;[^}]*visibility: hidden;/,
+    );
+  });
+
+  it('切换选中节点只重渲染相邻边，无关边不跟随重渲染', () => {
+    const solve = vi.spyOn(edgeAppearance, 'resolveEdgePath');
+    const appearance = { pathStyle: 'bezier', effect: 'meteor' } as const;
+    const edges = (
+      <svg>
+        <FlowingCanvasEdge id="e1" source="a" target="b" {...edgeParams} />
+        <FlowingCanvasEdge id="e2" source="c" target="d" {...edgeParams} />
+      </svg>
+    );
+    const view = render(
+      <CanvasEdgeAppearanceProvider appearance={appearance} selectedNodeIds={new Set()}>
+        {edges}
+      </CanvasEdgeAppearanceProvider>,
+    );
+    solve.mockClear();
+    view.rerender(
+      <CanvasEdgeAppearanceProvider appearance={appearance} selectedNodeIds={new Set(['a'])}>
+        {edges}
+      </CanvasEdgeAppearanceProvider>,
+    );
+    const bases = view.container.querySelectorAll('.canvas-flow-edge-path');
+    expect(bases[0]).toHaveClass('is-connected-selected');
+    expect(bases[1]).not.toHaveClass('is-connected-selected');
+    expect(solve).not.toHaveBeenCalled();
+  });
 });

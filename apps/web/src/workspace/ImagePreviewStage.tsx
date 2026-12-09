@@ -37,6 +37,8 @@ export type ImagePreviewStageProps = {
   onRetry?: () => void;
   /** 原文件成功解码后的真实像素，供节点信息显示；不改变节点尺寸。 */
   onNaturalSize?: (width: number, height: number) => void;
+  /** 节点画布上已缓存的缩略图地址；原图解码就绪前用于即时占位，不替代原图尺寸。 */
+  placeholderSrc?: string;
   /** 是否由父对话框铺满当前窗口，不修改浏览器或系统设置。 */
   expanded: boolean;
   /** 双图对比由外层统一控制窗口尺寸，隐藏单图铺满按钮与快捷键。 */
@@ -116,6 +118,7 @@ function centeredView(
 export function ImagePreviewStage({
   src,
   name,
+  placeholderSrc,
   crossOrigin,
   referrerPolicy,
   onError,
@@ -479,7 +482,7 @@ export function ImagePreviewStage({
           style={{
             width: boxWidth,
             height: boxHeight,
-            transform: `translate(${view.x}px, ${view.y}px)`,
+            transform: `translate3d(${view.x}px, ${view.y}px, 0)`,
             visibility: ready ? 'visible' : 'hidden',
           }}
         >
@@ -490,6 +493,8 @@ export function ImagePreviewStage({
             crossOrigin={crossOrigin}
             referrerPolicy={referrerPolicy}
             draggable={false}
+            decoding="async"
+            fetchPriority="high"
             style={{
               width: drawnWidth,
               height: drawnHeight,
@@ -542,9 +547,23 @@ export function ImagePreviewStage({
             }
           />
         ) : !ready ? (
-          <div className="artifact-preview-image-state" role="status">
-            正在加载原图…
-          </div>
+          <>
+            {placeholderSrc ? (
+              <img
+                src={placeholderSrc}
+                alt=""
+                aria-hidden="true"
+                draggable={false}
+                className="artifact-preview-image-placeholder"
+              />
+            ) : null}
+            <div
+              className={`artifact-preview-image-state${placeholderSrc ? ' has-placeholder' : ''}`}
+              role="status"
+            >
+              正在加载原图…
+            </div>
+          </>
         ) : null}
       </div>
       <div className="artifact-preview-image-info" id={hintId}>

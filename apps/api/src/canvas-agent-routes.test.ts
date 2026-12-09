@@ -490,10 +490,10 @@ describe('项目 Agent 路由与官方 MCP Client 集成', () => {
       ],
     });
     const [first, second] = canvas.nodes;
-    // 文字卡片默认 320×200：第二张排在第一张右侧，间距正好 10px。
+    // 文字卡片默认 320×200：第二张排在第一张右侧，水平间距正好 16px。
     expect(first).toMatchObject({ position: { x: 0, y: 0 }, width: 320, height: 200 });
-    expect(second).toMatchObject({ position: { x: 330, y: 0 }, width: 320, height: 200 });
-    expect(second!.position.x - (first!.position.x + first!.width!)).toBe(10);
+    expect(second).toMatchObject({ position: { x: 336, y: 0 }, width: 320, height: 200 });
+    expect(second!.position.x - (first!.position.x + first!.width!)).toBe(16);
   });
 
   it('MCP 文件复用只分页列出画布绑定，去重文件并保留各节点固定版本，不查侧栏', async () => {

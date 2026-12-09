@@ -134,7 +134,7 @@ import {
   UPLOAD_TIMEOUT_MS,
 } from './upload-utils';
 import { createUniqueNodeLabel } from './app-contract-utils';
-import { getNodePlacementRightOf } from './workspace/canvas-position';
+import { getNextElevatedNodeZIndex, getNodePlacementRightOf } from './workspace/canvas-position';
 import { createGenerationBatch } from './workspace/generation-batch';
 import {
   collectConnectedPromptAssets,
@@ -262,6 +262,7 @@ import {
 } from './state/workspace-preferences';
 import {
   mergeRunUpdate,
+  hasRunRecordChanged,
   shouldApplyRunUpdate,
   shouldClearNodeStale,
   type RunUpdate,
@@ -301,10 +302,6 @@ import '@xyflow/react/dist/style.css';
 
 const PROJECT_STORAGE_KEY = 'multimodal-canvas:project-id';
 const CANVAS_DRAFT_KEY_PREFIX = 'multimodal-canvas:canvas';
-/** 新分叉节点短暂抬升，避免被邻近节点挡住。 */
-const FORK_NODE_Z_INDEX = 8;
-/** 分叉节点抬升持续时长，单位毫秒。 */
-const FORK_NODE_ELEVATION_MS = 4000;
 
 type CanvasApiDocument = CanvasDocument;
 type LocalCanvasDraft = CanvasDocument;
@@ -977,8 +974,6 @@ function WorkspaceApp({
   const runPollingLifecycleRef = useRef<RunPollingLifecycle>({ active: true });
   const initializedRef = useRef(false);
   const nodesRef = useRef<AssetFlowNode[]>([]);
-  /** 分叉节点抬升定时器，按节点 ID 记录，避免重复叠加。 */
-  const forkElevationTimersRef = useRef(new Map<string, number>());
   const edgesRef = useRef<FlowEdge[]>([]);
   const groupsRef = useRef<CanvasGroup[]>([]);
   /** 本次整组移动的成员，仅用于临时拖动显示，不写入文档。 */
@@ -1103,8 +1098,6 @@ function WorkspaceApp({
         nodeRunControlStore.clearAll();
         nodeRunOperationByNodeRef.current.clear();
         nodeRunLocksRef.current.clear();
-        for (const timer of forkElevationTimersRef.current.values()) window.clearTimeout(timer);
-        forkElevationTimersRef.current.clear();
       }
     };
   }, [authUser?.id, nodeRunControlStore, projectId, syncNodeLocks]);
@@ -2941,10 +2934,17 @@ function WorkspaceApp({
       });
       setSelectedGroupId(null);
       const selectedId = newNodes[newNodes.length - 1].id;
-      setNodes((current) => [
-        ...current.map((node) => (node.selected ? { ...node, selected: false } : node)),
-        ...newNodes.map((node) => ({ ...node, selected: node.id === selectedId })),
-      ]);
+      setNodes((current) => {
+        let nextZIndex = getNextElevatedNodeZIndex(current);
+        return [
+          ...current.map((node) => (node.selected ? { ...node, selected: false } : node)),
+          ...newNodes.map((node) => ({
+            ...node,
+            selected: node.id === selectedId,
+            zIndex: nextZIndex++,
+          })),
+        ];
+      });
       setSelectedNodeId(selectedId);
     },
     [authUser?.id, initialProject.id, setNodes],
@@ -3276,7 +3276,12 @@ function WorkspaceApp({
           ...(mediaType === 'video' ? { videoMode: 'omni_reference' as const } : {}),
         });
         // 先验证完整图，再一起写入，不能留下缺来源边的半成品节点。
-        const next = [...nodesRef.current, { ...node, selected: false }];
+        const elevatedNode = {
+          ...node,
+          selected: false,
+          zIndex: getNextElevatedNodeZIndex(nodesRef.current),
+        };
+        const next = [...nodesRef.current, elevatedNode];
         const nextEdges = [...edgesRef.current];
         for (const source of selected) {
           const validation = validateResolvedCanvasConnection(
@@ -3401,7 +3406,11 @@ function WorkspaceApp({
     (child: AssetFlowNode, extraEdges: FlowEdge[], parentId: string) => {
       rememberHistory();
       setSelectedGroupId(null);
-      const elevatedChild = { ...child, selected: true, zIndex: FORK_NODE_Z_INDEX };
+      const elevatedChild = {
+        ...child,
+        selected: true,
+        zIndex: getNextElevatedNodeZIndex(nodesRef.current),
+      };
       recordOperationLog(authUser?.id, {
         category: 'canvas',
         action: '添加分叉节点',
@@ -3430,21 +3439,6 @@ function WorkspaceApp({
       setSelectedNodeId(child.id);
       setEdges(nextEdges);
       canvasDirtyRef.current = true;
-      const existingTimer = forkElevationTimersRef.current.get(child.id);
-      if (existingTimer) window.clearTimeout(existingTimer);
-      const timer = window.setTimeout(() => {
-        forkElevationTimersRef.current.delete(child.id);
-        setNodes((current) => {
-          const next = current.map((node) =>
-            node.id === child.id && node.zIndex === FORK_NODE_Z_INDEX
-              ? { ...node, zIndex: undefined }
-              : node,
-          );
-          nodesRef.current = next;
-          return next;
-        });
-      }, FORK_NODE_ELEVATION_MS);
-      forkElevationTimersRef.current.set(child.id, timer);
     },
     [authUser?.id, initialProject.id, rememberHistory, setEdges, setNodes],
   );
@@ -4377,6 +4371,18 @@ function WorkspaceApp({
       if (!shouldApplyRunUpdate(currentRun, incoming)) return;
       const run = mergeRunUpdate(currentRun, incoming);
       if (!run) return;
+      if (origin === 'live' && currentRun && !hasRunRecordChanged(currentRun, run, nodeId)) {
+        const currentNode = nodesRef.current.find((candidate) => candidate.id === nodeId);
+        if (
+          currentNode &&
+          currentNode.data.runId === run.id &&
+          currentNode.data.runStatus === run.status &&
+          currentNode.data.runProgress === run.progress
+        ) {
+          pendingRunUpdateRef.current.delete(nodeId);
+          return;
+        }
+      }
       const upstreamTaskId = upstreamTaskIdForRun(run);
       runRecordsRef.current = { ...runRecordsRef.current, [nodeId]: run };
       pendingRunUpdateRef.current.delete(nodeId);
@@ -4859,7 +4865,12 @@ function WorkspaceApp({
         if (['succeeded', 'failed', 'cancelled'].includes(run.status)) return run;
         // SSE normally delivers updates immediately; this REST fallback backs
         // off gradually so an unavailable stream does not hammer the API.
-        const delayMs = Math.min(1_000, 250 * 2 ** Math.min(2, Math.floor(attempt / 10)));
+        // 页面切到后台不可见时进一步降频，切回前台时由 SSE 与可见性事件立即同步。
+        const foregroundDelayMs = Math.min(1_000, 250 * 2 ** Math.min(2, Math.floor(attempt / 10)));
+        const delayMs =
+          typeof document !== 'undefined' && document.visibilityState === 'hidden'
+            ? Math.max(4_000, foregroundDelayMs)
+            : foregroundDelayMs;
         await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
       throw new Error('已离开画布，停止等待运行结果');

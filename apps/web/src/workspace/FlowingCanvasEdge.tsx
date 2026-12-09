@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import {
   BaseEdge,
   Position,
@@ -86,7 +86,7 @@ function baseEdgeClassName(
  * @param props React Flow 边渲染参数。
  * @returns 主路径与可选的特效叠加路径。
  */
-export function FlowingCanvasEdge({
+export const FlowingCanvasEdge = memo(function FlowingCanvasEdge({
   id,
   source,
   target,
@@ -103,17 +103,20 @@ export function FlowingCanvasEdge({
   const { pathStyle, effect } = useCanvasEdgeAppearance();
   const connectedSelected = useCanvasEdgeSelectionEmphasis(source, target);
   /** 选择、颜色或特效改变不影响几何，只在端点或路径形态改变时重新求解。 */
-  const path = useMemo(() => {
-    const source = centerHandlePoint(sourceX, sourceY, sourcePosition);
-    const target = centerHandlePoint(targetX, targetY, targetPosition);
-    return resolveEdgePath(pathStyle, {
-      sourceX: source.x,
-      sourceY: source.y,
-      targetX: target.x,
-      targetY: target.y,
-      sourcePosition,
-      targetPosition,
-    });
+  const { path, minLength } = useMemo(() => {
+    const start = centerHandlePoint(sourceX, sourceY, sourcePosition);
+    const end = centerHandlePoint(targetX, targetY, targetPosition);
+    return {
+      path: resolveEdgePath(pathStyle, {
+        sourceX: start.x,
+        sourceY: start.y,
+        targetX: end.x,
+        targetY: end.y,
+        sourcePosition,
+        targetPosition,
+      }),
+      minLength: Math.hypot(end.x - start.x, end.y - start.y),
+    };
   }, [pathStyle, sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition]);
 
   return (
@@ -125,10 +128,15 @@ export function FlowingCanvasEdge({
         markerEnd={markerEnd}
         className={baseEdgeClassName(effect, Boolean(selected), connectedSelected)}
       />
-      <CanvasEdgeEffectOverlay path={path} effect={effect} emphasized={connectedSelected} />
+      <CanvasEdgeEffectOverlay
+        path={path}
+        effect={effect}
+        emphasized={connectedSelected}
+        minLength={minLength}
+      />
     </>
   );
-}
+});
 
 /**
  * 拖拽连线预览。xyflow 对预览端点已经使用 `center = true`，不能再内收，

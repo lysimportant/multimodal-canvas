@@ -1657,7 +1657,10 @@ describe('AssetNode result presentation', () => {
     const button = screen.getByRole('button', { name: '下载视频' });
     await userEvent.click(button);
     expect(button).toBeDisabled();
-    expect(screen.getByRole('status')).toHaveTextContent('正在准备下载');
+    const status = screen.getByRole('status');
+    expect(status).toHaveTextContent('正在准备下载');
+    expect(status).toHaveClass('flow-node-download-overlay');
+    expect(status.querySelector('.flow-node-download-spinner.spin')).not.toBeNull();
     await userEvent.click(button);
     expect(fetchNodeAssetDownload).toHaveBeenCalledTimes(1);
     const signal = vi.mocked(fetchNodeAssetDownload).mock.calls[0][1];

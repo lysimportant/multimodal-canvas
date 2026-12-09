@@ -1,6 +1,10 @@
 import { z } from 'zod';
 
-import { defaultCanvasNodeLayoutOrigin, placeCanvasNodeCard } from './canvas-node-placement.js';
+import {
+  defaultCanvasNodeLayoutOrigin,
+  placeCanvasNodeCard,
+  placeCanvasNodesNearSources,
+} from './canvas-node-placement.js';
 import { resolveCanvasNodeCardSize } from './canvas-node-size.js';
 import {
   canvasDocumentSchema,
@@ -12,6 +16,7 @@ import {
   type CanvasDocument,
   type CanvasEdge,
   type CanvasGroup,
+  type CanvasNode,
 } from './index.js';
 
 /** 延迟读取入口中的基础合同，支持从 index 重导出而不触发循环初始化。 */
@@ -174,6 +179,88 @@ function isSameConnection(left: CanvasEdge, right: CanvasEdge): boolean {
   );
 }
 
+/** 收集节点引用的资产 ID（用于无显式连线时定位来源节点）。 */
+function collectReferencedAssetIds(data: {
+  promptDocument?: CanvasNode['data']['promptDocument'];
+  resourceRefs?: CanvasNode['data']['resourceRefs'];
+}): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  const add = (assetId: string | undefined) => {
+    if (!assetId || seen.has(assetId)) return;
+    seen.add(assetId);
+    ids.push(assetId);
+  };
+  if (data.promptDocument) {
+    for (const block of data.promptDocument.blocks) {
+      if (block.type === 'mention') add(block.assetId);
+    }
+  }
+  if (data.resourceRefs) {
+    for (const ref of data.resourceRefs) add(ref.assetId);
+  }
+  return ids;
+}
+
+/** 按连线、图片编辑源或资源引用解析新建节点关联的已有源节点。 */
+function resolvePlacementSources(
+  nodeId: string,
+  nodeData: {
+    imageEditSource?: CanvasNode['data']['imageEditSource'];
+    promptDocument?: CanvasNode['data']['promptDocument'];
+    resourceRefs?: CanvasNode['data']['resourceRefs'];
+  },
+  edgeSourcesByTarget: ReadonlyMap<string, readonly string[]>,
+  existingNodes: readonly CanvasNode[],
+): CanvasNode[] {
+  const byId = new Map(existingNodes.map((candidate) => [candidate.id, candidate]));
+  const pickByIds = (ids: readonly string[] | undefined): CanvasNode[] => {
+    if (!ids || ids.length === 0) return [];
+    const picked: CanvasNode[] = [];
+    const seen = new Set<string>();
+    for (const id of ids) {
+      if (id === nodeId || seen.has(id)) continue;
+      const found = byId.get(id);
+      if (!found) continue;
+      seen.add(id);
+      picked.push(found);
+    }
+    return picked;
+  };
+
+  const fromEdges = pickByIds(edgeSourcesByTarget.get(nodeId));
+  if (fromEdges.length > 0) return fromEdges;
+
+  const editSourceId = nodeData.imageEditSource?.sourceNodeId;
+  if (editSourceId) {
+    const fromEdit = pickByIds([editSourceId]);
+    if (fromEdit.length > 0) return fromEdit;
+  }
+
+  const assetIds = collectReferencedAssetIds(nodeData);
+  if (assetIds.length === 0) return [];
+  const matched: CanvasNode[] = [];
+  const seen = new Set<string>();
+  for (const assetId of assetIds) {
+    const owner = existingNodes.find(
+      (candidate) =>
+        candidate.id !== nodeId && !seen.has(candidate.id) && candidate.data.assetId === assetId,
+    );
+    if (owner) {
+      seen.add(owner.id);
+      matched.push(owner);
+    }
+  }
+  return matched;
+}
+
+function sourceGroupKey(sources: readonly CanvasNode[]): string {
+  return sources
+    .map((source) => source.id)
+    .sort()
+    .join('\0');
+}
+
 /**
  * 在内存中原子应用编辑；不修改输入、不启动生成、不读取资产或凭据。
  * 成功结果保留当前 revision，由存储层以相同 revision 做并发校验并递增。
@@ -205,6 +292,35 @@ export function applyCanvasOperations(
   const nodeIds = new Set(next.nodes.map((node) => node.id));
   const edgeIds = new Set(next.edges.map((edge) => edge.id));
 
+  // 预扫描本批次的连线与省略坐标的新建节点，使同一源节点派生出的 1 对 N 新节点
+  // 能按思维导图对称扇出就近落位（例如 1 对 3：上、正对、下），不再统一扔到全图最底部。
+  const edgeSourcesByTarget = new Map<string, string[]>();
+  for (const operation of parsed.data.operations) {
+    if (operation.type !== 'connect_nodes' && operation.type !== 'replace_edge') continue;
+    const { sourceNodeId, targetNodeId } = operation.edge;
+    const list = edgeSourcesByTarget.get(targetNodeId) ?? [];
+    if (!list.includes(sourceNodeId)) list.push(sourceNodeId);
+    edgeSourcesByTarget.set(targetNodeId, list);
+  }
+  const autoPlacedCreates = parsed.data.operations
+    .filter(
+      (
+        operation,
+      ): operation is Extract<CanvasOperations['operations'][number], { type: 'create_node' }> =>
+        operation.type === 'create_node' && operation.node.position === undefined,
+    )
+    .map((operation) => ({
+      id: operation.node.id,
+      data: operation.node.data,
+      size: resolveCanvasNodeCardSize({
+        mediaType: operation.node.data.mediaType,
+        parameters: operation.node.data.parameters,
+        width: operation.node.width,
+        height: operation.node.height,
+      }),
+    }));
+  const precomputedPositions = new Map<string, { x: number; y: number }>();
+
   for (const operation of parsed.data.operations) {
     if (operation.type === 'create_node') {
       if (nodeIds.has(operation.node.id))
@@ -218,15 +334,55 @@ export function applyCanvasOperations(
         width: node.width,
         height: node.height,
       });
-      // 落点以操作前的画布为排布起点：同一批新卡片排成一排并保持 10px 间距，
-      // 不会因为刚建好的卡片把后续落点越推越远；显式坐标只在与已有卡片冲突时才移动。
-      const position = placeCanvasNodeCard({
-        position: node.position,
-        width: size.width,
-        height: size.height,
-        existing: next.nodes,
-        origin: defaultCanvasNodeLayoutOrigin(document.nodes, size),
-      });
+      let position: { x: number; y: number };
+      if (node.position !== undefined) {
+        position = placeCanvasNodeCard({
+          position: node.position,
+          width: size.width,
+          height: size.height,
+          existing: next.nodes,
+        });
+      } else if (precomputedPositions.has(node.id)) {
+        position = precomputedPositions.get(node.id)!;
+      } else {
+        const sources = resolvePlacementSources(
+          node.id,
+          node.data,
+          edgeSourcesByTarget,
+          next.nodes,
+        );
+        if (sources.length > 0) {
+          const groupKey = sourceGroupKey(sources);
+          // 收集同批中尚未落地、共享同一组源节点的兄弟节点，整体按思维导图对称分布。
+          const siblings = autoPlacedCreates.filter((candidate) => {
+            if (nodeIds.has(candidate.id) || precomputedPositions.has(candidate.id)) return false;
+            if (candidate.id === node.id) return true;
+            const candidateSources = resolvePlacementSources(
+              candidate.id,
+              candidate.data,
+              edgeSourcesByTarget,
+              next.nodes,
+            );
+            return candidateSources.length > 0 && sourceGroupKey(candidateSources) === groupKey;
+          });
+          const batchPositions = placeCanvasNodesNearSources({
+            sources,
+            cards: siblings.map((sibling) => sibling.size),
+            existing: next.nodes,
+          });
+          siblings.forEach((sibling, index) => {
+            precomputedPositions.set(sibling.id, batchPositions[index]!);
+          });
+          position = precomputedPositions.get(node.id)!;
+        } else {
+          position = placeCanvasNodeCard({
+            width: size.width,
+            height: size.height,
+            existing: next.nodes,
+            origin: defaultCanvasNodeLayoutOrigin(document.nodes, size),
+          });
+        }
+      }
       const sizedNode = { ...node, ...size, position };
       next.nodes.push(
         node.data.assetId === undefined

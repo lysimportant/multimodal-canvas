@@ -1,6 +1,7 @@
 import type { ProjectResourceSearch } from '../project-resource-search';
 import { AssetRetentionContext } from './asset-retention';
 import './canvas-drag-performance.css';
+import './canvas-alignment-guide.css';
 import './node-reference-pick.css';
 import { Button } from '@multimodal-canvas/ui';
 import { Button as AntdButton, message } from 'antd';
@@ -33,6 +34,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type CSSProperties,
   type ComponentProps,
   type DragEvent,
@@ -59,7 +61,7 @@ import type { CanvasTheme } from '../state/workspace-preferences';
 import type { AssetFlowNode, FlowEdge } from '../canvas-utils';
 import { getNewNodeDimensions } from '../canvas-utils';
 import { isNodeInViewport } from './viewport-visibility';
-import { emptyNodeRunRecords, NodeRunContext } from './node-run-context';
+import { emptyNodeRunRecords, NodeRunStoreProvider } from './node-run-context';
 import { collectConnectedPromptAssets } from './connected-prompt-assets';
 import { isActiveRunStatus } from './empty-node-rules';
 import { resolveImageEditSourcePreview } from './image-edit-source-preview';
@@ -124,6 +126,11 @@ import {
   type InferenceStrength,
   type NodeQuickEditorProps,
 } from './NodeQuickEditor';
+import {
+  applyLeftAlignmentSnapToChanges,
+  createLeftAlignmentGuideStore,
+  type LeftAlignmentGuideStore,
+} from './canvas-alignment';
 import {
   getCenteredCanvasNodePosition,
   getToolbarCanvasNodePosition,
@@ -508,6 +515,8 @@ export function WorkflowCanvas({
   const { screenToFlowPosition, getNodesBounds, getZoom, setCenter, fitView } = useReactFlow();
   const flowStore = useStoreApi();
   const [recreationDialogNodeId, setRecreationDialogNodeId] = useState<string | null>(null);
+  /** 拖动节点命中左侧 x 对齐时使用的外部存储，避免拖动帧触发整张画布重渲染。 */
+  const leftAlignmentGuideStore = useMemo(() => createLeftAlignmentGuideStore(), []);
   /** 复刻节点先聚焦并允许拖动，连续第二次点击同一节点才打开编辑窗口。 */
   const focusedRecreationNodeRef = useRef<string | null>(null);
   const canvasAreaRef = useRef<HTMLElement>(null);
@@ -793,13 +802,30 @@ export function WorkflowCanvas({
   /** 所有节点入口共用本地锁及服务端活动状态。 */
   const isNodeBusy = (node: AssetFlowNode) =>
     Boolean(busyNodeIds?.has(node.id)) || isActiveRunStatus(node.data.runStatus);
-  /** React Flow 只接收显示坐标；历史记录和保存始终接收真实坐标。 */
-  const handleNodesChange = useCallback<OnNodesChange<AssetFlowNode>>((changes) => {
-    const current = nodeActionsRef.current;
-    current.onNodesChange(
-      reconcileGenerationBatchChanges(changes, current.nodes, current.batchViews),
-    );
-  }, []);
+  /** React Flow 只接收显示坐标；历史记录和保存始终接收真实坐标，同时处理拖动左边缘对齐吸附。 */
+  const handleNodesChange = useCallback<OnNodesChange<AssetFlowNode>>(
+    (changes) => {
+      const current = nodeActionsRef.current;
+      const reconciled = reconcileGenerationBatchChanges(
+        changes,
+        current.nodes,
+        current.batchViews,
+      );
+      const hiddenNodeIds = new Set<string>();
+      for (const [nodeId, view] of current.batchViews) {
+        if (view.hidden) hiddenNodeIds.add(nodeId);
+      }
+      const snapped = applyLeftAlignmentSnapToChanges(reconciled, current.nodes, {
+        zoom: flowStore.getState().transform[2],
+        hiddenNodeIds,
+      });
+      if (snapped.guide !== undefined) {
+        leftAlignmentGuideStore.set(snapped.guide);
+      }
+      current.onNodesChange(snapped.changes);
+    },
+    [flowStore, leftAlignmentGuideStore],
+  );
   /** 连线起点只写 ref，拖动节点无需重新注册连接事件。 */
   const handleConnectStart = useCallback<OnConnectStart>((_event, params) => {
     connectionStartRef.current = params;
@@ -841,8 +867,19 @@ export function WorkflowCanvas({
   }, [onClearNodeSelection, referenceMessageApi, exitReferencePick]);
   const handleNodeDragStart = useCallback(() => {
     focusedRecreationNodeRef.current = null;
+    leftAlignmentGuideStore.set(null);
+    // 拖动开始首帧同步挂上样式类，不等 React 重渲染即可冻结连线与波浪装饰动画。
+    canvasAreaRef.current?.classList.add('is-node-dragging');
     onNodeDragStart();
-  }, [onNodeDragStart]);
+  }, [leftAlignmentGuideStore, onNodeDragStart]);
+  const handleNodeDragStop = useCallback(
+    (event: unknown, node: AssetFlowNode) => {
+      leftAlignmentGuideStore.set(null);
+      canvasAreaRef.current?.classList.remove('is-node-dragging');
+      onNodeDragStop?.(event, node);
+    },
+    [leftAlignmentGuideStore, onNodeDragStop],
+  );
   /** 资源拖入画布保持复制语义，不随节点位置重新绑定。 */
   const handleDragOver = useCallback((event: DragEvent) => {
     event.preventDefault();
@@ -1018,6 +1055,32 @@ export function WorkflowCanvas({
     };
     handleViewportMove(null, { x: transform[0], y: transform[1], zoom: transform[2] });
   }, [flowStore, handleViewportMove]);
+
+  /** 窗口切后台或失焦时直接冻结画布装饰动画，不触发 React 重渲染，切回前台瞬间恢复。 */
+  useEffect(() => {
+    const syncWindowActivity = (inactive: boolean) => {
+      canvasAreaRef.current?.classList.toggle('is-window-inactive', inactive);
+    };
+    const handleVisibilityChange = () => {
+      syncWindowActivity(document.visibilityState === 'hidden');
+    };
+    const handleWindowBlur = () => {
+      syncWindowActivity(true);
+    };
+    const handleWindowFocus = () => {
+      syncWindowActivity(document.visibilityState === 'hidden');
+    };
+    handleVisibilityChange();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('blur', handleWindowBlur);
+    window.addEventListener('focus', handleWindowFocus);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('blur', handleWindowBlur);
+      window.removeEventListener('focus', handleWindowFocus);
+      syncWindowActivity(false);
+    };
+  }, []);
 
   /** 手势开始时先刷新边界，再切换装饰层；后续移动无需同步布局。 */
   const handleViewportMoveStart = useCallback(() => {
@@ -1739,7 +1802,7 @@ export function WorkflowCanvas({
       <AssetRetentionContext.Provider value={retentionAssets}>
         <CanvasSelectionModeContext.Provider value={suppressNodeInteractions}>
           <NodeRunControlStoreContext.Provider value={nodeRunControlStore ?? null}>
-            <NodeRunContext.Provider value={runRecords ?? emptyNodeRunRecords}>
+            <NodeRunStoreProvider records={runRecords ?? emptyNodeRunRecords}>
               <NodeStopContext.Provider value={onStopNode ?? null}>
                 <NodeSelectionContext.Provider value={selectNodeByData}>
                   <NodeResizeContext.Provider value={onResizeNode}>
@@ -1812,7 +1875,7 @@ export function WorkflowCanvas({
                                                   onConnectEnd={handleConnectEnd}
                                                   onNodeDragStart={handleNodeDragStart}
                                                   onNodeDrag={onNodeDrag}
-                                                  onNodeDragStop={onNodeDragStop}
+                                                  onNodeDragStop={handleNodeDragStop}
                                                   onMoveStart={handleViewportMoveStart}
                                                   onMove={handleViewportMove}
                                                   onMoveEnd={handleViewportMoveEnd}
@@ -1862,6 +1925,9 @@ export function WorkflowCanvas({
                                                     position="bottom-right"
                                                   />
                                                 </ReactFlow>
+                                                <ViewportAlignmentGuideLayer
+                                                  store={leftAlignmentGuideStore}
+                                                />
                                               </CanvasEdgeAppearanceProvider>
                                             </GenerationBatchViewContext.Provider>
                                           </CanvasPerformanceContext.Provider>
@@ -1879,7 +1945,7 @@ export function WorkflowCanvas({
                   </NodeResizeContext.Provider>
                 </NodeSelectionContext.Provider>
               </NodeStopContext.Provider>
-            </NodeRunContext.Provider>
+            </NodeRunStoreProvider>
           </NodeRunControlStoreContext.Provider>
         </CanvasSelectionModeContext.Provider>
       </AssetRetentionContext.Provider>
@@ -1977,6 +2043,25 @@ export function WorkflowCanvas({
 function ViewportGroupLayer(props: Omit<ComponentProps<typeof CanvasGroupLayer>, 'viewport'>) {
   const viewport = useViewport();
   return <CanvasGroupLayer {...props} viewport={viewport} />;
+}
+
+/** 拖动节点触发左边缘 x 对齐时，在画布视口坐标系中渲染一条纵向虚线。 */
+function ViewportAlignmentGuideLayer({ store }: { store: LeftAlignmentGuideStore }) {
+  const guide = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+  const viewport = useViewport();
+  if (!guide) return null;
+  const left = guide.x * viewport.zoom + viewport.x;
+  const top = guide.startY * viewport.zoom + viewport.y;
+  const height = Math.max(0, (guide.endY - guide.startY) * viewport.zoom);
+  return (
+    <div className="canvas-alignment-guide-layer" aria-hidden="true">
+      <div
+        className="canvas-alignment-guide-line"
+        data-testid="canvas-left-alignment-guide"
+        style={{ left: `${left}px`, top: `${top}px`, height: `${height}px` }}
+      />
+    </div>
+  );
 }
 
 /** 浮层跟随视口移动时复用输入控件，只在节点内容或参数变化时重渲染。 */

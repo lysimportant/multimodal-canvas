@@ -1,0 +1,15 @@
+.canvas-alignment-guide-layer {
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  position: absolute;
+  z-index: 15;
+}
+
+.canvas-alignment-guide-line {
+  border-left: 1.5px dashed var(--mc-accent-strong);
+  box-shadow: 0 0 4px color-mix(in srgb, var(--mc-accent-strong) 35%, transparent);
+  pointer-events: none;
+  position: absolute;
+  width: 0;
+}

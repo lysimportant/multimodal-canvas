@@ -466,16 +466,65 @@
 .flow-node-upload-feedback,
 .flow-node-download-feedback {
   background: var(--mc-surface);
-  bottom: 4px;
+  border-radius: 6px;
+  bottom: 6px;
   color: var(--mc-text);
   font-size: 11px;
-  left: 4px;
-  max-height: calc(100% - 8px);
+  left: 6px;
+  max-height: calc(100% - 12px);
   overflow: auto;
   padding: 4px;
   position: absolute;
-  right: 4px;
-  z-index: 2;
+  right: 6px;
+  z-index: 4;
+}
+
+/* 下载准备中覆盖在卡片内容上方：半透明磨砂背景 + 居中毛玻璃加载胶囊，不与右下角按钮冲突。 */
+.flow-node-download-overlay {
+  align-items: center;
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+  background: rgba(15, 23, 42, 0.34);
+  border-radius: 7px;
+  display: flex;
+  inset: 0;
+  justify-content: center;
+  padding: 12px;
+  pointer-events: none;
+  position: absolute;
+  z-index: 4;
+}
+
+.flow-node-download-pill {
+  align-items: center;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  background: color-mix(in srgb, var(--mc-surface) 92%, transparent);
+  border: 1px solid color-mix(in srgb, var(--mc-border-strong) 82%, transparent);
+  border-radius: 999px;
+  box-shadow:
+    0 6px 20px rgba(15, 23, 42, 0.2),
+    0 1px 2px rgba(15, 23, 42, 0.1);
+  color: var(--mc-text);
+  display: inline-flex;
+  font-size: 12px;
+  font-weight: 600;
+  gap: 7px;
+  line-height: 1.2;
+  max-width: calc(100% - 8px);
+  padding: 7px 14px;
+}
+
+.flow-node-download-spinner {
+  color: var(--mc-accent-strong);
+  flex: 0 0 auto;
+}
+
+.flow-node-download-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .asset-card-actions > .asset-archive-button:hover {

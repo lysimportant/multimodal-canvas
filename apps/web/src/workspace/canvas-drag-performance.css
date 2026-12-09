@@ -1,8 +1,16 @@
-/* 拖动、平移与缩放只暂停装饰层，基础路径、命中区、端口和已保存外观不变；松手自动恢复。 */
-.canvas-area:is(.is-node-dragging, .is-viewport-moving) .canvas-edge-effect-meteor,
-.canvas-area:is(.is-node-dragging, .is-viewport-moving) .canvas-edge-effect-breathe,
-.canvas-area:is(.is-node-dragging, .is-viewport-moving) .canvas-edge-meteor-motion,
-.canvas-area:is(.is-node-dragging, .is-viewport-moving) .canvas-edge-meteor-fallback {
+/* 拖动、平移、缩放、窗口非活跃或打开全屏预览弹窗时暂停装饰层，基础路径和已保存外观不变；恢复后无缝续播。 */
+.canvas-area:is(.is-node-dragging, .is-viewport-moving, .is-window-inactive)
+  .canvas-edge-effect-meteor,
+.canvas-area:is(.is-node-dragging, .is-viewport-moving, .is-window-inactive)
+  .canvas-edge-effect-breathe,
+.canvas-area:is(.is-node-dragging, .is-viewport-moving, .is-window-inactive)
+  .canvas-edge-meteor-motion,
+.canvas-area:is(.is-node-dragging, .is-viewport-moving, .is-window-inactive)
+  .canvas-edge-meteor-fallback,
+body:has(.artifact-preview-viewer-backdrop) .canvas-area .canvas-edge-effect-meteor,
+body:has(.artifact-preview-viewer-backdrop) .canvas-area .canvas-edge-effect-breathe,
+body:has(.artifact-preview-viewer-backdrop) .canvas-area .canvas-edge-meteor-motion,
+body:has(.artifact-preview-viewer-backdrop) .canvas-area .canvas-edge-meteor-fallback {
   animation-play-state: paused;
 }
 
@@ -14,10 +22,57 @@
 }
 
 /* 行进虚线属于基础路径，只冻结位移，不隐藏连线。 */
-.canvas-area:is(.is-node-dragging, .is-viewport-moving) .canvas-edge-effect-marching,
-.canvas-area:is(.is-node-dragging, .is-viewport-moving)
+.canvas-area:is(.is-node-dragging, .is-viewport-moving, .is-window-inactive)
+  .canvas-edge-effect-marching,
+.canvas-area:is(.is-node-dragging, .is-viewport-moving, .is-window-inactive)
+  .react-flow__edge.animated
+  .react-flow__edge-path,
+body:has(.artifact-preview-viewer-backdrop) .canvas-area .canvas-edge-effect-marching,
+body:has(.artifact-preview-viewer-backdrop)
+  .canvas-area
   .react-flow__edge.animated
   .react-flow__edge-path {
+  animation-play-state: paused;
+}
+
+/* 拖动、平移、窗口切后台或打开大图预览弹窗期间，同步暂停卡片波浪和加载旋转动画，节省 GPU 合成开销。 */
+.canvas-area:is(.is-node-dragging, .is-viewport-moving, .is-window-inactive)
+  :is(
+    .flow-node-runtime-state:not(.is-error),
+    .artifact-preview-loading,
+    .artifact-preview-text-pending,
+    .artifact-preview-file-pending,
+    .artifact-preview-image-state
+  )::before,
+.canvas-area:is(.is-node-dragging, .is-viewport-moving, .is-window-inactive)
+  :is(
+    .flow-node-runtime-state:not(.is-error),
+    .artifact-preview-loading,
+    .artifact-preview-text-pending,
+    .artifact-preview-file-pending,
+    .artifact-preview-image-state
+  )::after,
+.canvas-area:is(.is-node-dragging, .is-viewport-moving, .is-window-inactive)
+  :is(.spin, .node-duration-spinner),
+body:has(.artifact-preview-viewer-backdrop)
+  .canvas-area
+  :is(
+    .flow-node-runtime-state:not(.is-error),
+    .artifact-preview-loading,
+    .artifact-preview-text-pending,
+    .artifact-preview-file-pending,
+    .artifact-preview-image-state
+  )::before,
+body:has(.artifact-preview-viewer-backdrop)
+  .canvas-area
+  :is(
+    .flow-node-runtime-state:not(.is-error),
+    .artifact-preview-loading,
+    .artifact-preview-text-pending,
+    .artifact-preview-file-pending,
+    .artifact-preview-image-state
+  )::after,
+body:has(.artifact-preview-viewer-backdrop) .canvas-area :is(.spin, .node-duration-spinner) {
   animation-play-state: paused;
 }
 

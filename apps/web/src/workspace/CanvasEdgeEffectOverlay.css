@@ -55,6 +55,8 @@
 /* 无运动路径支持时保留中点亮点，不把光束误画在 SVG 原点。 */
 @supports (offset-path: path('M 0 0 L 1 0')) and (offset-anchor: 0px 0px) {
   .canvas-edge-meteor-fallback {
+    /* 隐藏降级路径的同时必须关掉动画，避免浏览器在后台继续 60fps 光栅化不可见的 stroke-dashoffset。 */
+    animation: none;
     visibility: hidden;
   }
 

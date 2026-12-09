@@ -128,4 +128,28 @@ describe('远端画布内容与运行态', () => {
     expect(next.nodes[0].data.resultTiming).toBeUndefined();
     expect(next.nodes[0].data.nodeTiming).toBeUndefined();
   });
+
+  it('远端同步新增节点时自动抬升新节点层级优先级，既有节点保留原有层级', () => {
+    const local = fromCanvasDocument(document());
+    local.nodes[0].zIndex = 12;
+    const remote = document();
+    remote.nodes.push(
+      {
+        id: 'b',
+        type: 'image',
+        position: { x: 40, y: 40 },
+        data: { label: 'b', mode: 'generate', mediaType: 'image' },
+      },
+      {
+        id: 'c',
+        type: 'image',
+        position: { x: 64, y: 64 },
+        data: { label: 'c', mode: 'generate', mediaType: 'image' },
+      },
+    );
+    const next = mergeRemoteCanvasRuntime(remote, local, {});
+    expect(next.nodes.find((node) => node.id === 'a')?.zIndex).toBe(12);
+    expect(next.nodes.find((node) => node.id === 'b')?.zIndex).toBe(13);
+    expect(next.nodes.find((node) => node.id === 'c')?.zIndex).toBe(14);
+  });
 });
