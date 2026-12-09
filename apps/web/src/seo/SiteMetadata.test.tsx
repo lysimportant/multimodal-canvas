@@ -2,7 +2,7 @@ import { cleanup, render, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { navigateApp } from '../routing';
 import { SiteMetadata } from './SiteMetadata';
-import { SITE_ORIGIN, sitePageMetadata, siteStructuredData } from './site-content';
+import { HOME_PAGE_TITLE, SITE_ORIGIN, sitePageMetadata, siteStructuredData } from './site-content';
 
 /** 测试只写当前 jsdom 的历史和 head，不请求真实站点。 */
 beforeEach(() => {
@@ -18,14 +18,17 @@ afterEach(() => {
 });
 
 describe('LoveTV 搜索元数据', () => {
-  it('首页 title 为 LoveTV，canonical 与分享图使用已确认域名', () => {
+  it('首页 title 包含品牌与画布定位，canonical 与分享图使用已确认域名', () => {
     render(<SiteMetadata />);
-    expect(document.title).toBe('LoveTV');
+    expect(document.title).toBe(HOME_PAGE_TITLE);
     expect(document.querySelector<HTMLLinkElement>('link[rel="canonical"]')?.href).toBe(
       `${SITE_ORIGIN}/`,
     );
     expect(document.querySelector<HTMLMetaElement>('meta[name="description"]')?.content).toContain(
       'AI 生成图片',
+    );
+    expect(document.querySelector<HTMLMetaElement>('meta[name="keywords"]')?.content).toContain(
+      'LoveTV画布',
     );
     expect(document.querySelector<HTMLMetaElement>('meta[property="og:image"]')?.content).toBe(
       `${SITE_ORIGIN}/brand/lovetv-social.jpg`,
@@ -47,6 +50,7 @@ describe('LoveTV 搜索元数据', () => {
       'WebSite',
       'SoftwareApplication',
     ]);
+    expect(data[0].alternateName).toContain('LoveTV 画布');
     expect(JSON.stringify(data)).not.toMatch(/aggregateRating|price|offers/);
   });
 
@@ -82,6 +86,7 @@ describe('LoveTV 搜索元数据', () => {
       ),
     );
     expect(document.querySelector('link[rel="canonical"]')).toBeNull();
+    expect(document.querySelector('meta[name="keywords"]')).toBeNull();
     expect(document.querySelector('meta[property="og:url"]')).toBeNull();
     expect(document.getElementById('lovetv-structured-data')).toBeNull();
     expect(document.title).toContain('LoveTV');
@@ -120,7 +125,7 @@ describe('LoveTV 搜索元数据', () => {
     navigateApp('/share');
     await waitFor(() => expect(document.querySelector('link[rel="canonical"]')).toBeNull());
     navigateApp('/');
-    await waitFor(() => expect(document.title).toBe('LoveTV'));
+    await waitFor(() => expect(document.title).toBe(HOME_PAGE_TITLE));
     expect(document.querySelectorAll('link[rel="canonical"]')).toHaveLength(1);
     expect(document.querySelectorAll('#lovetv-structured-data')).toHaveLength(1);
   });

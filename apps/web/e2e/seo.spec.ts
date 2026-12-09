@@ -57,7 +57,7 @@ test('站内跳转同步标题及 canonical，工作台不收录', async ({ page
   page.on('pageerror', (error) => errors.push(error.message));
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/');
-  await expect(page).toHaveTitle('LoveTV');
+  await expect(page).toHaveTitle('LoveTV - AI 图片与视频多模态创作画布');
   await expect(page.getByRole('heading', { level: 1, name: 'LoveTV' })).toBeVisible();
   await expect(page.getByRole('link', { name: 'LoveTV 主页', exact: true })).toBeVisible();
   await expect(page.locator('link[rel=canonical]')).toHaveAttribute(

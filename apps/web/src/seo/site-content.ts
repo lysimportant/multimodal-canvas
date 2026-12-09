@@ -4,6 +4,15 @@ export const SITE_ORIGIN = 'https://love.lolicon.beer';
 /** 网站公开品牌，与包名和历史浏览器存储键无关。 */
 export const SITE_NAME = 'LoveTV';
 
+/** 首页搜索标题：明确品牌与多模态创作画布定位，避免与同名影视站混淆。 */
+export const HOME_PAGE_TITLE = 'LoveTV - AI 图片与视频多模态创作画布';
+
+/** 首页与介绍页关键词，供仍参考 meta keywords 的搜索引擎（如百度）识别产品定位。 */
+export const SITE_KEYWORDS =
+  'LoveTV,LoveTV画布,AI生成图片,AI生成视频,多模态创作画布,API模型画布,大肥鱼,鲸鱼娘';
+
+export const CONTACT_KEYWORDS = 'LoveTV,关于LoveTV,AI图片生成,AI视频生成,API模型接入,大肥鱼,鲸鱼娘';
+
 /** 静态首响应与浏览器路由共用的品牌图片说明，保留用户使用的大肥鱼称呼。 */
 export const SITE_IMAGE_ALT = 'LoveTV 大肥鱼（鲸鱼娘）· AI 图片与视频创作画布';
 
@@ -23,6 +32,7 @@ export const SHARE_DESCRIPTION =
 export type SitePageMetadata = {
   title: string;
   description: string;
+  keywords?: string;
   indexable: boolean;
   canonical?: string;
   /** 通用卡片的固定地址；与收录 canonical 分离，不含查询串、令牌或资源标识。 */
@@ -38,8 +48,9 @@ export function sitePageMetadata(pathname: string): SitePageMetadata {
   const path = pathname.replace(/\/+$/, '') || '/';
   if (path === '/')
     return {
-      title: SITE_NAME,
+      title: HOME_PAGE_TITLE,
       description: SITE_DESCRIPTION,
+      keywords: SITE_KEYWORDS,
       indexable: true,
       canonical: `${SITE_ORIGIN}/`,
     };
@@ -47,6 +58,7 @@ export function sitePageMetadata(pathname: string): SitePageMetadata {
     return {
       title: '关于 LoveTV · AI 图片与视频创作、API 模型接入',
       description: CONTACT_DESCRIPTION,
+      keywords: CONTACT_KEYWORDS,
       indexable: true,
       canonical: `${SITE_ORIGIN}/contact`,
     };
@@ -108,6 +120,7 @@ export function siteStructuredData(pathname: string): Record<string, unknown>[] 
       '@context': 'https://schema.org',
       '@type': 'WebSite',
       name: SITE_NAME,
+      alternateName: ['LoveTV 画布', 'LoveTV 多模态创作画布', '大肥鱼画布'],
       url: `${SITE_ORIGIN}/`,
       inLanguage: 'zh-CN',
       description: SITE_DESCRIPTION,

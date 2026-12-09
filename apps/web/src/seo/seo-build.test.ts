@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { loveTvSeo, renderSiteDocument, renderSiteHead } from '../../seo-build';
+import { loveTvSeo, renderSiteDocument, renderSiteHead, renderSitemapXml } from '../../seo-build';
+import { HOME_PAGE_TITLE } from './site-content';
 
 /** 使用真实首页模板，确保构建槽、启动 UI 和生成文案同步。 */
 const source = readFileSync(resolve(process.cwd(), 'index.html'), 'utf8');
@@ -15,6 +16,10 @@ describe('LoveTV 公开静态 SEO', () => {
         'text/html',
       );
       expect(document.title).toContain('LoveTV');
+      if (path === '/') expect(document.title).toBe(HOME_PAGE_TITLE);
+      expect(document.querySelector<HTMLMetaElement>('meta[name="keywords"]')?.content).toContain(
+        'LoveTV',
+      );
       expect(
         document.querySelector<HTMLLinkElement>('link[rel="canonical"]')?.getAttribute('href'),
       ).toBe(`https://love.lolicon.beer${path}`);
@@ -43,9 +48,32 @@ describe('LoveTV 公开静态 SEO', () => {
   );
 
   it('私有元数据不产生 canonical/结构化数据且明确 noindex', () => {
-    const head = renderSiteHead('/projects/private');
+    const head = renderSiteHead('/projects/private', {
+      googleSiteVerification: 'google-token',
+      baiduSiteVerification: 'baidu-token',
+    });
     expect(head).toContain('noindex, nofollow');
-    expect(head).not.toMatch(/canonical|application\/ld\+json|private/);
+    expect(head).not.toMatch(
+      /canonical|application\/ld\+json|private|name="keywords"|site-verification/,
+    );
+  });
+
+  it('公开页仅在配置站长验证码时输出 google/baidu verification 标签并转义特殊字符', () => {
+    const plainHead = renderSiteHead('/', {
+      googleSiteVerification: '',
+      baiduSiteVerification: '',
+    });
+    expect(plainHead).not.toContain('site-verification');
+    const verifiedHead = renderSiteHead('/', {
+      googleSiteVerification: 'g-token-"1"',
+      baiduSiteVerification: 'codeva-123456',
+    });
+    expect(verifiedHead).toContain(
+      '<meta name="google-site-verification" content="g-token-&quot;1&quot;" />',
+    );
+    expect(verifiedHead).toContain(
+      '<meta name="baidu-site-verification" content="codeva-123456" />',
+    );
   });
 
   it('分享入口首响应只给通用卡片，不借用首页 canonical 或泄露资源', () => {
@@ -101,6 +129,7 @@ describe('LoveTV 公开静态 SEO', () => {
       pathname: '/projects/private-project',
     });
     expect(document.querySelector('meta[property="og:url"]')).toBeNull();
+    expect(document.querySelector('meta[name="keywords"]')).toBeNull();
     expect(document.querySelector('link[rel="canonical"]')).toBeNull();
     expect(document.querySelector('#lovetv-structured-data')).toBeNull();
     expect(document.querySelector('meta[name="robots"]')?.getAttribute('content')).toBe(
@@ -130,10 +159,20 @@ describe('LoveTV 公开静态 SEO', () => {
     expect(share).not.toContain('href="https://love.lolicon.beer/"');
     const sitemap = emitted.find((asset) => asset.fileName === 'sitemap.xml')!.source;
     const xml = new DOMParser().parseFromString(sitemap, 'application/xml');
+    expect(xml.querySelector('parsererror')).toBeNull();
     expect([...xml.querySelectorAll('loc')].map((element) => element.textContent)).toEqual([
       'https://love.lolicon.beer/',
       'https://love.lolicon.beer/contact',
     ]);
+    expect([...xml.querySelectorAll('lastmod')].map((element) => element.textContent)).toEqual([
+      expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+      expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+    ]);
+    expect([...xml.querySelectorAll('priority')].map((element) => element.textContent)).toEqual([
+      '1.0',
+      '0.8',
+    ]);
+    expect(renderSitemapXml('2026-12-09')).toContain('<lastmod>2026-12-09</lastmod>');
     expect(sitemap).not.toMatch(/workspace|projects|auth|share|token|returnProjectId/);
     expect(emitted.find((asset) => asset.fileName === 'robots.txt')!.source).toContain(
       'Sitemap: https://love.lolicon.beer/sitemap.xml',

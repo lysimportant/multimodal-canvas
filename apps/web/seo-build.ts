@@ -8,7 +8,44 @@ import {
 } from './src/seo/site-content';
 
 /** 公开页面的静态入口，不将私有路由列入 sitemap。 */
-const publicPaths = ['/', '/contact'] as const;
+const publicRoutes = [
+  { path: '/', changefreq: 'weekly', priority: '1.0' },
+  { path: '/contact', changefreq: 'monthly', priority: '0.8' },
+] as const;
+
+export type SiteVerificationConfig = {
+  googleSiteVerification?: string;
+  baiduSiteVerification?: string;
+};
+
+/** 从构建环境变量读取可选的站长验证令牌，不写死任何凭据或假验证码。 */
+function resolveSiteVerification(options?: SiteVerificationConfig): SiteVerificationConfig {
+  const google = (
+    options?.googleSiteVerification ??
+    process.env.VITE_GOOGLE_SITE_VERIFICATION ??
+    ''
+  ).trim();
+  const baidu = (
+    options?.baiduSiteVerification ??
+    process.env.VITE_BAIDU_SITE_VERIFICATION ??
+    ''
+  ).trim();
+  return {
+    ...(google ? { googleSiteVerification: google } : {}),
+    ...(baidu ? { baiduSiteVerification: baidu } : {}),
+  };
+}
+
+/** 生成带更新时间、更新频率与优先级的标准 sitemap.xml，仅包含公开入口。 */
+export function renderSitemapXml(lastMod = new Date().toISOString().slice(0, 10)): string {
+  const urls = publicRoutes
+    .map(
+      ({ path, changefreq, priority }) =>
+        `  <url>\n    <loc>${SITE_ORIGIN}${path}</loc>\n    <lastmod>${escapeHtml(lastMod)}</lastmod>\n    <changefreq>${changefreq}</changefreq>\n    <priority>${priority}</priority>\n  </url>`,
+    )
+    .join('\n');
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>\n`;
+}
 
 /** 转义 HTML 属性和可见文本中的特殊字符。 */
 function escapeHtml(value: string): string {
@@ -20,15 +57,23 @@ function escapeHtml(value: string): string {
 }
 
 /** 生成能在首次 HTML 响应中读取的元数据；schema 文本不能闭合 script 标签。 */
-export function renderSiteHead(pathname: string): string {
+export function renderSiteHead(pathname: string, verification?: SiteVerificationConfig): string {
   const metadata = sitePageMetadata(pathname);
   const meta = (attribute: 'name' | 'property', key: string, content: string) =>
     `<meta ${attribute}="${key}" content="${escapeHtml(content)}" />`;
   const image = `${SITE_ORIGIN}/brand/lovetv-social.jpg`;
   const openGraphUrl = metadata.openGraphUrl ?? metadata.canonical;
+  const siteVerification = metadata.indexable ? resolveSiteVerification(verification) : {};
   return [
     `<title>${escapeHtml(metadata.title)}</title>`,
     meta('name', 'description', metadata.description),
+    ...(metadata.keywords ? [meta('name', 'keywords', metadata.keywords)] : []),
+    ...(siteVerification.googleSiteVerification
+      ? [meta('name', 'google-site-verification', siteVerification.googleSiteVerification)]
+      : []),
+    ...(siteVerification.baiduSiteVerification
+      ? [meta('name', 'baidu-site-verification', siteVerification.baiduSiteVerification)]
+      : []),
     meta(
       'name',
       'robots',
@@ -139,7 +184,7 @@ export function loveTvSeo(): Plugin {
       this.emitFile({
         type: 'asset',
         fileName: 'sitemap.xml',
-        source: `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${publicPaths.map((path) => `<url><loc>${SITE_ORIGIN}${path}</loc></url>`).join('')}</urlset>\n`,
+        source: renderSitemapXml(),
       });
       this.emitFile({
         type: 'asset',

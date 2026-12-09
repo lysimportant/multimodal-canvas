@@ -33,6 +33,7 @@ export function SiteMetadata() {
     const metadata = sitePageMetadata(pathname);
     document.title = metadata.title;
     setMeta('name', 'description', metadata.description);
+    setMeta('name', 'keywords', metadata.keywords);
     setMeta(
       'name',
       'robots',

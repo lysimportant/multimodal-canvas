@@ -9,7 +9,7 @@
     <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png" sizes="180x180" />
     <link rel="manifest" href="/site.webmanifest" />
     <!--lovetv-meta:start-->
-    <title>LoveTV</title>
+    <title>LoveTV - AI 图片与视频多模态创作画布</title>
     <meta
       name="description"
       content="LoveTV 是连接 API 模型的多模态创作画布，以大肥鱼（鲸鱼娘）为品牌形象，支持 AI 生成图片、AI 生成视频、参考资料、提示词 Skill 和素材版本管理。"
@@ -22,6 +22,7 @@
       const seoPath = location.pathname.replace(/\/+$/, '') || '/';
       if (!['/', '/contact'].includes(seoPath)) {
         document.querySelector('meta[name="robots"]').content = 'noindex, nofollow';
+        document.querySelector('meta[name="keywords"]')?.remove();
         document.querySelector('link[rel="canonical"]')?.remove();
         if (!['/share', '/share/index.html'].includes(seoPath)) {
           document.querySelector('meta[property="og:url"]')?.remove();
