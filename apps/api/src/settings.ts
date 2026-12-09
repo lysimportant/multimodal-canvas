@@ -43,6 +43,13 @@ export type ModelCatalogEntry = {
   unavailableReason?: string;
   recommended?: boolean;
   recommendedOrder?: number;
+  pricingSummary?: {
+    billingMode: string;
+    headline: string;
+    compact: string;
+    tiers?: Array<{ label: string; price: string }>;
+    note?: string;
+  };
 };
 
 /** 用户可修改的模型偏好；分组地址和 Key 只由 New API 授权同步。 */

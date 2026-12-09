@@ -36,6 +36,19 @@ export type AiSettings = {
   timeoutMs?: number;
 };
 
+export type ModelPricingTier = {
+  label: string;
+  price: string;
+};
+
+export type ModelPricingSummary = {
+  billingMode: string;
+  headline: string;
+  compact: string;
+  tiers?: ModelPricingTier[];
+  note?: string;
+};
+
 export type ModelEntry = {
   id: string;
   /** New API 的原始分组标识；同名模型按此字段区分。 */
@@ -61,6 +74,8 @@ export type ModelEntry = {
   recommended?: boolean;
   /** New API 推荐置顶顺序（越小越靠前）。 */
   recommendedOrder?: number;
+  /** New API 当前分组折后参考价摘要，供选模 Hover 展示。 */
+  pricingSummary?: ModelPricingSummary;
 };
 
 export type ModelSelection = {

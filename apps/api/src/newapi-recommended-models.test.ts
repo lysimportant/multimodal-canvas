@@ -14,6 +14,17 @@ describe('accountCatalogSchema recommended fields', () => {
           available: true,
           recommended: true,
           recommended_order: 0,
+          pricing_summary: {
+            billing_mode: '按条计费',
+            headline: '¥3.5 – ¥12 / 条',
+            compact: '¥3.5–12/条',
+            tiers: [
+              { label: '480p', price: '¥3.5 / 条' },
+              { label: '720p', price: '¥5.5 / 条' },
+              { label: '1080p', price: '¥12 / 条' },
+            ],
+            note: '参考视频附加 ¥0.13 – ¥0.31 / 秒',
+          },
         },
         {
           id: 'plain-video',
@@ -28,8 +39,20 @@ describe('accountCatalogSchema recommended fields', () => {
       id: 'happywan-fixed',
       recommended: true,
       recommended_order: 0,
+      pricing_summary: {
+        billing_mode: '按条计费',
+        headline: '¥3.5 – ¥12 / 条',
+        compact: '¥3.5–12/条',
+        tiers: [
+          { label: '480p', price: '¥3.5 / 条' },
+          { label: '720p', price: '¥5.5 / 条' },
+          { label: '1080p', price: '¥12 / 条' },
+        ],
+        note: '参考视频附加 ¥0.13 – ¥0.31 / 秒',
+      },
     });
     expect(parsed.models[1]?.recommended).toBeUndefined();
     expect(parsed.models[1]?.recommended_order).toBeUndefined();
+    expect(parsed.models[1]?.pricing_summary).toBeUndefined();
   });
 });

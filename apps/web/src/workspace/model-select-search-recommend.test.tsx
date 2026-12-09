@@ -51,6 +51,17 @@ const sampleModels: ModelEntry[] = [
     available: true,
     recommended: true,
     recommendedOrder: 1,
+    pricingSummary: {
+      billingMode: '按条计费',
+      headline: '¥3.5 – ¥12 / 条',
+      compact: '¥3.5–12/条',
+      tiers: [
+        { label: '480p', price: '¥3.5 / 条' },
+        { label: '720p', price: '¥5.5 / 条' },
+        { label: '1080p', price: '¥12 / 条' },
+      ],
+      note: '参考视频附加 ¥0.13 – ¥0.31 / 秒',
+    },
   },
   {
     id: 'T4-seedance-2.5',
@@ -61,6 +72,12 @@ const sampleModels: ModelEntry[] = [
     available: true,
     recommended: true,
     recommendedOrder: 0,
+    pricingSummary: {
+      billingMode: '按条计费',
+      headline: '¥6.8 / 条',
+      compact: '¥6.8/条',
+      tiers: [{ label: '720p', price: '¥6.8 / 条' }],
+    },
   },
 ];
 
@@ -142,5 +159,50 @@ describe('NodeQuickEditor model search & recommended pinning', () => {
     fireEvent.click(screen.getByRole('button', { name: '清空搜索' }));
     expect(searchInput).toHaveValue('');
     expect(screen.getByText('T4-seedance-2.5')).toBeInTheDocument();
+  });
+
+  it('悬停模型选项时展示右侧价格详情悬浮卡，离开列表或选中后收起', () => {
+    renderEditor();
+    const trigger = screen.getByRole('combobox', { name: /模型：normal-a/ });
+    fireEvent.mouseDown(trigger);
+
+    const popup = document.querySelector('.node-parameter-options') as HTMLElement;
+    expect(within(popup).getByText('¥3.5–12/条')).toBeInTheDocument();
+    expect(within(popup).getByText('¥6.8/条')).toBeInTheDocument();
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+    const happywanOption = within(popup)
+      .getByText('happywan-fixed')
+      .closest('.node-parameter-option')!;
+    fireEvent.mouseEnter(happywanOption);
+
+    const popover = screen.getByRole('tooltip', { name: 'happywan-fixed 价格详情' });
+    expect(within(popover).getByText('按条计费')).toBeInTheDocument();
+    expect(within(popover).getByText('¥3.5 – ¥12 / 条')).toBeInTheDocument();
+    expect(within(popover).getByText('480p')).toBeInTheDocument();
+    expect(within(popover).getByText('¥3.5 / 条')).toBeInTheDocument();
+    expect(within(popover).getByText('1080p')).toBeInTheDocument();
+    expect(within(popover).getByText('¥12 / 条')).toBeInTheDocument();
+    expect(within(popover).getByText('参考视频附加 ¥0.13 – ¥0.31 / 秒')).toBeInTheDocument();
+    expect(within(popover).getByText('实际扣费以 New API 结算为准')).toBeInTheDocument();
+
+    const t4Option = within(popup).getByText('T4-seedance-2.5').closest('.node-parameter-option')!;
+    fireEvent.mouseEnter(t4Option);
+    const nextPopover = screen.getByRole('tooltip', { name: 'T4-seedance-2.5 价格详情' });
+    expect(nextPopover.querySelector('.node-parameter-price-headline')).toHaveTextContent(
+      '¥6.8 / 条',
+    );
+    expect(within(nextPopover).getByText('720p')).toBeInTheDocument();
+
+    const normalOption = within(popup).getByText('normal-a').closest('.node-parameter-option')!;
+    fireEvent.mouseEnter(normalOption);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+    fireEvent.mouseEnter(happywanOption);
+    expect(screen.getByRole('tooltip', { name: 'happywan-fixed 价格详情' })).toBeInTheDocument();
+
+    const shell = popup.querySelector('.node-parameter-popup-shell')!;
+    fireEvent.mouseLeave(shell);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
   });
 });

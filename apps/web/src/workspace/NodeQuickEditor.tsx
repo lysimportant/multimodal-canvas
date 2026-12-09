@@ -75,7 +75,12 @@ import { PromptSkillPanel, type PromptSkillPanelProps } from './PromptSkillPanel
 import { isImeKeyboardEvent } from '../ime';
 import './node-quick-editor.css';
 import './node-quick-editor-layout.css';
-import { mediaLabels, type ModelEntry, type ModelSelection } from './contracts';
+import {
+  mediaLabels,
+  type ModelEntry,
+  type ModelPricingSummary,
+  type ModelSelection,
+} from './contracts';
 
 /**
  * 模型目录声明的推理强度标识。
@@ -223,6 +228,7 @@ type QuickOption = MediaOption & {
   groupLabel?: string;
   trailingLabel?: string;
   recommended?: boolean;
+  pricingSummary?: ModelPricingSummary;
 };
 
 /** 图片档位在所有模型间保持一致；实际尺寸由上游决定。 */
@@ -2467,7 +2473,23 @@ function NodeParameterSelect({
   const selectId = useId();
   const [customValue, setCustomValue] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
+  const [hoveredOptionValue, setHoveredOptionValue] = useState<string | undefined>(undefined);
+  const [popoverAlignLeft, setPopoverAlignLeft] = useState(false);
+  const popupShellRef = useRef<HTMLDivElement | null>(null);
+  const updateHoveredOption = (nextValue?: string) => {
+    setHoveredOptionValue(nextValue);
+    if (nextValue && popupShellRef.current) {
+      const rect = popupShellRef.current.getBoundingClientRect();
+      if (rect.width > 0) {
+        setPopoverAlignLeft(rect.right + 284 > window.innerWidth);
+      }
+    }
+  };
   const selected = options.find((option) => option.value === value);
+  const hoveredOption = hoveredOptionValue
+    ? options.find((option) => option.value === hoveredOptionValue)
+    : undefined;
+  const hoveredPricing = hoveredOption?.pricingSummary;
   const selectionLabel = selected
     ? [selected.label, selected.trailingLabel].filter(Boolean).join(' · ')
     : (valueFallbackLabel ?? '未设置');
@@ -2521,10 +2543,17 @@ function NodeParameterSelect({
         options={grouped}
         onSelect={(nextValue) => {
           if (searchable) setSearchQuery('');
+          setHoveredOptionValue(undefined);
           onChange(nextValue);
         }}
         onOpenChange={(nextOpen) => {
-          if (!nextOpen && searchable) setSearchQuery('');
+          if (!nextOpen) {
+            if (searchable) setSearchQuery('');
+            setHoveredOptionValue(undefined);
+          }
+        }}
+        onActive={(nextValue) => {
+          updateHoveredOption(nextValue);
         }}
         notFoundContent={searchable && normalizedQuery ? '未找到匹配模型' : undefined}
         virtual={false}
@@ -2554,7 +2583,10 @@ function NodeParameterSelect({
         }
         popupRender={(menu) => (
           <div
+            className="node-parameter-popup-shell"
+            onMouseLeave={() => setHoveredOptionValue(undefined)}
             ref={(container) => {
+              popupShellRef.current = container;
               if (!container) return;
               /** 为可能延后挂载的真实选项列表补名称，不创建替代角色或接管焦点。 */
               const labelListbox = () => {
@@ -2596,6 +2628,54 @@ function NodeParameterSelect({
               </div>
             )}
             {menu}
+            {hoveredOption && hoveredPricing && (
+              <aside
+                className={['node-parameter-price-popover', popoverAlignLeft && 'is-align-left']
+                  .filter(Boolean)
+                  .join(' ')}
+                role="tooltip"
+                aria-label={`${hoveredOption.label} 价格详情`}
+                onMouseDown={(event) => event.stopPropagation()}
+              >
+                <div className="node-parameter-price-popover-head">
+                  <div className="node-parameter-price-popover-title-wrap">
+                    <strong className="node-parameter-price-popover-name">
+                      {hoveredOption.label}
+                    </strong>
+                    {hoveredOption.recommended && (
+                      <span className="node-parameter-recommended-badge">
+                        <ThumbsUp size={10} aria-hidden="true" />
+                        优先推荐
+                      </span>
+                    )}
+                  </div>
+                  <span className="node-parameter-price-mode">{hoveredPricing.billingMode}</span>
+                </div>
+                {hoveredOption.trailingLabel && (
+                  <div className="node-parameter-price-group">
+                    所属分组：{hoveredOption.trailingLabel}
+                  </div>
+                )}
+                <div className="node-parameter-price-caption">
+                  当前分组折后参考价（来源：New API）
+                </div>
+                <div className="node-parameter-price-headline">{hoveredPricing.headline}</div>
+                {hoveredPricing.tiers && hoveredPricing.tiers.length > 0 && (
+                  <div className="node-parameter-price-tiers">
+                    {hoveredPricing.tiers.map((tier) => (
+                      <div key={tier.label} className="node-parameter-price-tier">
+                        <span>{tier.label}</span>
+                        <strong>{tier.price}</strong>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {hoveredPricing.note && (
+                  <p className="node-parameter-price-note">{hoveredPricing.note}</p>
+                )}
+                <div className="node-parameter-price-foot">实际扣费以 New API 结算为准</div>
+              </aside>
+            )}
             {allowCustomValue && (
               <div className="node-parameter-custom-value">
                 <Input
@@ -2626,6 +2706,12 @@ function NodeParameterSelect({
                 ? 'node-parameter-option node-parameter-option-recommended'
                 : 'node-parameter-option'
             }
+            onMouseEnter={() => {
+              const optionValue =
+                typeof option.data.value === 'string' ? option.data.value : undefined;
+              if (optionValue && option.data.pricingSummary) updateHoveredOption(optionValue);
+              else updateHoveredOption(undefined);
+            }}
           >
             {aspectOptions && <AspectRatioPreview ratio={option.data.previewAspectRatio} />}
             <span className="node-quick-editor-option-copy">
@@ -2645,6 +2731,11 @@ function NodeParameterSelect({
               )}
               {option.data.description && <small>{option.data.description}</small>}
             </span>
+            {option.data.pricingSummary?.compact && (
+              <span className="node-parameter-option-compact-price">
+                {option.data.pricingSummary.compact}
+              </span>
+            )}
           </span>
         )}
       />
@@ -3141,6 +3232,7 @@ function buildModelOptions(
       description: model.group ?? model.credentialLabel,
       groupLabel: '优先推荐',
       recommended: true,
+      ...(model.pricingSummary ? { pricingSummary: model.pricingSummary } : {}),
     });
   }
   const regularModels = visibleModels.filter((model) => !model.recommended);
@@ -3154,6 +3246,7 @@ function buildModelOptions(
         label: model.name,
         trailingLabel: model.group ?? model.credentialLabel,
         groupLabel: group.label,
+        ...(model.pricingSummary ? { pricingSummary: model.pricingSummary } : {}),
       });
     }
   }

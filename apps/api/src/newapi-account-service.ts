@@ -922,6 +922,19 @@ export class NewApiAccountService {
             ...(typeof model.recommended_order === 'number'
               ? { recommendedOrder: model.recommended_order }
               : {}),
+            ...(model.pricing_summary
+              ? {
+                  pricingSummary: {
+                    billingMode: model.pricing_summary.billing_mode,
+                    headline: model.pricing_summary.headline,
+                    compact: model.pricing_summary.compact,
+                    ...(model.pricing_summary.tiers?.length
+                      ? { tiers: model.pricing_summary.tiers }
+                      : {}),
+                    ...(model.pricing_summary.note ? { note: model.pricing_summary.note } : {}),
+                  },
+                }
+              : {}),
             refreshedAt: group.syncedAt?.toISOString() ?? identity.updatedAt.toISOString(),
           })),
       ),

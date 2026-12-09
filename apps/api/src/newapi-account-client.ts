@@ -92,6 +92,22 @@ export const accountCatalogSchema = z.object({
         input_media_types: z.array(z.enum(['text', 'image', 'audio', 'video'])).optional(),
         recommended: z.boolean().optional(),
         recommended_order: z.number().int().nonnegative().optional(),
+        pricing_summary: z
+          .object({
+            billing_mode: z.string().min(1),
+            headline: z.string().min(1),
+            compact: z.string().min(1),
+            tiers: z
+              .array(
+                z.object({
+                  label: z.string().min(1),
+                  price: z.string().min(1),
+                }),
+              )
+              .optional(),
+            note: z.string().optional(),
+          })
+          .optional(),
       }),
     )
     .max(20000),
