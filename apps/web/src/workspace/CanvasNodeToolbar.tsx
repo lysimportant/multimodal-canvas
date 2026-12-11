@@ -7,6 +7,7 @@ import {
   Group,
   LayoutGrid,
   Maximize2,
+  MousePointer2,
   Redo2,
   Search,
   Undo2,
@@ -47,6 +48,8 @@ export function CanvasNodeToolbar({
   onClearEmptyNodes,
   clearCounts,
   onCreateGroup,
+  selectionMode = false,
+  onToggleSelectionMode,
   onArrangeNodes,
   canArrangeNodes = true,
   onUndoCanvas,
@@ -81,6 +84,10 @@ export function CanvasNodeToolbar({
   clearCounts?: ClearActionCounts;
   /** 按当前选区或视口中心创建布局区域组。 */
   onCreateGroup?: () => void;
+  /** 当前是否开启持久鼠标框选模式（拖拽画布空白区域多选节点而非拖动画布）。 */
+  selectionMode?: boolean;
+  /** 切换鼠标框选模式。 */
+  onToggleSelectionMode?: () => void;
   /** 整理全部节点，独立节点每行最多 5 个，相连节点按层级排列，父节点居中；历史记录和保存由 App 统一处理。 */
   onArrangeNodes?: () => void;
   /** 项目装载完成且至少有两个节点时允许整理。 */
@@ -151,6 +158,31 @@ export function CanvasNodeToolbar({
   const stopCanvasEvent = (event: ReactPointerEvent<HTMLButtonElement>) => {
     event.stopPropagation();
   };
+
+  if (onToggleSelectionMode) {
+    nodeActions.push(
+      <Button
+        type="button"
+        className={`canvas-node-tool canvas-node-action-tool canvas-selection-mode-tool${selectionMode ? ' is-active' : ''}`}
+        aria-label={selectionMode ? '退出鼠标选择模式' : '鼠标选择模式'}
+        aria-pressed={Boolean(selectionMode)}
+        title={
+          selectionMode
+            ? '鼠标框选模式已开启（拖拽空白处多选节点，点击切回拖拽画布）'
+            : '进入鼠标选择模式（拖拽框选多个节点，不拖动画布）'
+        }
+        key="selection-mode"
+        onPointerDown={stopCanvasEvent}
+        onClick={(event) => {
+          event.stopPropagation();
+          setShowMore(false);
+          onToggleSelectionMode();
+        }}
+      >
+        <MousePointer2 size={16} aria-hidden="true" />
+      </Button>,
+    );
+  }
 
   if (onOpenVideoRecreation) {
     nodeActions.push(

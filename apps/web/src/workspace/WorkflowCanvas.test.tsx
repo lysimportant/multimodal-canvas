@@ -3807,4 +3807,48 @@ describe('WorkflowCanvas 拖动左侧 x 与底部 y 全屏对齐虚线', () => {
     expect(screen.queryByTestId('canvas-left-alignment-guide')).not.toBeInTheDocument();
     expect(screen.queryByTestId('canvas-bottom-alignment-guide')).not.toBeInTheDocument();
   });
+
+  it('底部鼠标选择模式按钮可持续切换框选模式，多选节点时展示批量操作条并可一键删除', async () => {
+    const user = userEvent.setup();
+    const onDeleteSelection = vi.fn();
+    const nodes = [sourceNode, generateNode].map((node) => ({ ...node, selected: true }));
+    const props = createProps({
+      nodes,
+      onDeleteSelection,
+      onAddSelectionGenerateNode: vi.fn(),
+    });
+    render(<WorkflowCanvas {...props} />);
+    const canvas = screen.getByRole('region', { name: '工作流画布' });
+    const pane = screen.getByTestId('canvas-pane');
+
+    const toggle = screen.getByRole('button', { name: '鼠标选择模式' });
+    await user.click(toggle);
+    expect(canvas).toHaveClass('is-pointer-selecting', 'is-selection-mode');
+    expect(reactFlowMock.storeProps).toMatchObject({
+      selectionOnDrag: true,
+      panOnDrag: [1],
+    });
+
+    // 在持久鼠标选择模式下框选结束后仍保持选择模式，不自动弹出遮挡菜单
+    fireEvent(pane, new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+    const end = reactFlowMock.storeProps.onSelectionEnd as React.MouseEventHandler;
+    act(() => end({ clientX: 720, clientY: 410 } as React.MouseEvent));
+    fireEvent(pane, new MouseEvent('pointerup', { bubbles: true, button: 0 }));
+    expect(screen.queryByRole('menu', { name: '引用选中节点新建' })).not.toBeInTheDocument();
+    expect(canvas).toHaveClass('is-pointer-selecting');
+
+    // 多选操作条直接显示选中数量并可一键触发批量删除
+    const toolbar = screen.getByRole('toolbar', { name: '多选节点操作' });
+    expect(toolbar).toHaveTextContent('已选中 2 个节点');
+    await user.click(within(toolbar).getByRole('button', { name: '删除选中的 2 个节点' }));
+    expect(onDeleteSelection).toHaveBeenCalledOnce();
+
+    // 按 Esc 退出鼠标选择模式，恢复左键拖拽画布
+    fireEvent.keyDown(canvas, { key: 'Escape' });
+    expect(canvas).not.toHaveClass('is-pointer-selecting');
+    expect(reactFlowMock.storeProps).toMatchObject({
+      selectionOnDrag: false,
+      panOnDrag: [0, 1],
+    });
+  });
 });

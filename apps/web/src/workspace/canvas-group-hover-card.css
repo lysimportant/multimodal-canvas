@@ -192,3 +192,9 @@
   background: var(--mc-surface-muted, #f3f6f4);
   color: var(--mc-accent-strong, #12613e);
 }
+
+.canvas-group-hover-card button.canvas-group-hover-delete:hover,
+.canvas-group-hover-card button.canvas-group-hover-delete:focus-visible {
+  background: color-mix(in srgb, #dc2626 10%, transparent);
+  color: #b42318;
+}

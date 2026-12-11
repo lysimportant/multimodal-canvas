@@ -1013,6 +1013,8 @@ export class MemoryAssetStore implements AssetStore {
 
 export type PrismaAssetStoreOptions = {
   blobStore?: BlobStore;
+  /** 删除资产时一并清理的辅助对象存储（例如配置 R2 时同步删除本地遗留副本）。 */
+  secondaryBlobStores?: readonly BlobStore[];
   projectId?: string;
   ownerId?: string;
   keyPrefix?: string;
@@ -1022,6 +1024,7 @@ export type PrismaAssetStoreOptions = {
 /** PostgreSQL-backed metadata with bytes stored behind BlobStore. */
 export class PrismaAssetStore implements AssetStore {
   private readonly blobStore: BlobStore;
+  private readonly secondaryBlobStores: readonly BlobStore[];
   private readonly projectId?: string;
   private readonly ownerId?: string;
   private readonly keyPrefix: string;
@@ -1035,6 +1038,7 @@ export class PrismaAssetStore implements AssetStore {
       ? { blobStore: optionsOrBlobStore }
       : optionsOrBlobStore;
     this.blobStore = options.blobStore ?? new MemoryBlobStore();
+    this.secondaryBlobStores = options.secondaryBlobStores ?? [];
     this.projectId = options.projectId;
     this.ownerId = options.ownerId;
     this.keyPrefix = trimPrefix(options.keyPrefix ?? 'assets');
@@ -1093,10 +1097,17 @@ export class PrismaAssetStore implements AssetStore {
     return result;
   }
 
-  /** 把内容键展开为受管键集合：主键、两种派生键布局与版本后缀。 */
-  private managedKeys(contentKey: string): string[] {
+  /** 把内容键展开为受管键集合：主键、两种派生键布局与元数据登记的派生类型。 */
+  private managedKeys(contentKey: string, metadata?: unknown): string[] {
     const keys = new Set<string>([contentKey]);
-    for (const kind of ['thumbnail', 'poster', 'waveform', 'final_frame']) {
+    const kinds = new Set<string>(['thumbnail', 'poster', 'waveform', 'final_frame']);
+    const recordedDerivatives = asRecord(asRecord(metadata)?.derivatives);
+    if (recordedDerivatives) {
+      for (const kind of Object.keys(recordedDerivatives)) {
+        if (isSafeDerivativeKind(kind)) kinds.add(kind);
+      }
+    }
+    for (const kind of kinds) {
       for (const key of this.derivativeReadKeys(contentKey, kind)) keys.add(key);
     }
     return [...keys];
@@ -1333,24 +1344,28 @@ export class PrismaAssetStore implements AssetStore {
   async delete(id: string, scope: AssetScope = {}): Promise<boolean> {
     const row = await this.prisma.asset.findFirst({
       where: { id, ...this.scopeWhere(scope) },
-      select: { contentKey: true },
+      select: { contentKey: true, metadata: true },
     });
     if (!row) return false;
     const versions = await this.prisma.assetVersion.findMany({
       where: { assetId: id },
-      select: { contentKey: true },
+      select: { contentKey: true, metadata: true },
     });
     const keys = new Set<string>();
-    for (const source of [row.contentKey, ...versions.map((version) => version.contentKey)]) {
-      for (const key of this.managedKeys(source)) keys.add(key);
+    for (const key of this.managedKeys(row.contentKey, row.metadata)) keys.add(key);
+    for (const version of versions) {
+      for (const key of this.managedKeys(version.contentKey, version.metadata)) keys.add(key);
     }
     await this.prisma.asset.delete({ where: { id } });
+    const stores = [this.blobStore, ...this.secondaryBlobStores];
     await Promise.all(
-      [...keys].map((key) =>
-        this.blobStore.delete(key).catch((error: unknown) => {
-          // 元数据已删除，此处失败只会留下无引用对象；记录下来交给孤儿回收器处理。
-          console.warn('[asset] 对象删除失败，已留下孤立对象', { assetId: id, key }, error);
-        }),
+      stores.flatMap((store) =>
+        [...keys].map((key) =>
+          store.delete(key).catch((error: unknown) => {
+            // 元数据已删除，此处失败只会留下无引用对象；记录下来交给孤儿回收器处理。
+            console.warn('[asset] 对象删除失败，已留下孤立对象', { assetId: id, key }, error);
+          }),
+        ),
       ),
     );
     return true;

@@ -84,6 +84,8 @@ type CanvasContextMenuProps = {
   onCenterNode: (node: AssetFlowNode) => void;
   onNodeEnabledChange: (nodeId: string, enabled: boolean) => void;
   onDeleteNode: (nodeId: string) => void;
+  /** 删除当前多选中的节点（由 App 统一弹出确认框）。 */
+  onDeleteSelection?: () => void;
   onAddGenerateNode: (mediaType: MediaType, position: { x: number; y: number }) => void;
   /** 创建包含选区真实资源引用的节点，不触发生成。 */
   onAddSelectionGenerateNode?: (mediaType: MediaType, position: { x: number; y: number }) => void;
@@ -398,7 +400,7 @@ function nodeMenuItems(
       'delete',
       Trash2,
       '删除节点',
-      '仅移除节点及连线；项目资源仍保留在右侧资源库',
+      '弹出确认框删除节点，可一并清理关联素材',
       () => run(() => props.onDeleteNode(node.id)),
       !props.canDeleteNode,
       true,
@@ -442,8 +444,25 @@ function canvasMenuItems(
       ),
     ),
   };
-  // 选区松手只需选择生成类型，避免每次弹出上传、清空等无关命令。
-  if (selectedCount !== undefined) return creationGroup.children;
+  // 选区松手只需选择生成类型或删除选区，避免每次弹出上传、清空等无关命令。
+  if (selectedCount !== undefined) {
+    if (props.onDeleteSelection) {
+      return [
+        ...creationGroup.children,
+        { type: 'divider' },
+        menuItem(
+          'delete-selection',
+          Trash2,
+          `删除选中的 ${selectedCount} 个节点`,
+          '弹出确认框移除选中节点，并可一并清理关联素材',
+          () => run(() => props.onDeleteSelection!()),
+          !props.canDeleteNode || selectedCount === 0,
+          true,
+        ),
+      ];
+    }
+    return creationGroup.children;
+  }
   return [
     creationGroup,
     { type: 'divider' },

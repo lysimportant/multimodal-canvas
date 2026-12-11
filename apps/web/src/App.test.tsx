@@ -276,6 +276,15 @@ function installApi() {
     if (name.endsWith('/models/defaults')) return json({ defaults: {} });
     if (name === '/v1/prompt-skills') return json({ skills: [] });
     if (name === '/v1/assets' && method === 'GET') return json({ assets: resourceAssets });
+    if (name === '/v1/assets/batch-delete' && method === 'POST') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { assetIds?: string[] };
+      const requested = body.assetIds ?? [];
+      const existingIds = new Set(resourceAssets.map((entry) => entry.id));
+      const deletedAssetIds = requested.filter((id) => existingIds.has(id));
+      const missingAssetIds = requested.filter((id) => !existingIds.has(id));
+      resourceAssets = resourceAssets.filter((entry) => !deletedAssetIds.includes(entry.id));
+      return json({ deletedAssetIds, missingAssetIds });
+    }
     if (name === '/v1/assets/' + asset.id && method === 'PATCH') {
       if (renameFailure) return json({ error: renameFailure }, 500);
       const updated = {
@@ -1503,7 +1512,9 @@ describe('App 组件库迁移', () => {
         ]),
       );
       fireEvent.keyDown(window, { key: 'Delete' });
-      expect(view.canvas!.nodes.map((node) => node.id)).toEqual(['active']);
+      expect(await screen.findByRole('dialog')).toHaveTextContent('删除节点「ordinary」');
+      await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+      await waitFor(() => expect(view.canvas!.nodes.map((node) => node.id)).toEqual(['active']));
       fireEvent.keyDown(window, { key: 'Backspace' });
       expect(view.canvas!.nodes.map((node) => node.id)).toEqual(['active']);
       expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
@@ -1517,12 +1528,15 @@ describe('App 组件库迁移', () => {
       projectRuns = [runRecord({ id: 'delete-finished', targetNodeId: 'finished', status })];
       await renderCanvas();
       act(() => view.canvas!.onDeleteNode?.('finished'));
-      expect(view.canvas!.nodes.map((node) => node.id)).toEqual(['ordinary']);
+      expect(await screen.findByRole('dialog')).toHaveTextContent('删除节点「finished」');
+      await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+      await waitFor(() => expect(view.canvas!.nodes.map((node) => node.id)).toEqual(['ordinary']));
     },
   );
 
-  it('删除已生成图片节点时说明资源仍保留在项目资源库', async () => {
+  it('删除已生成图片节点时支持取消勾选保留资源，默认勾选则同步永久删除本地与 R2 素材', async () => {
     const retainedAsset = { ...asset, id: 'retained-image', name: '保留的角色参考图' };
+    const disposableAsset = { ...asset, id: 'disposable-image', name: '待删生成图' };
     const baseNode = imageNode('finished-image', 'image-model');
     const generatedNode = {
       ...baseNode,
@@ -1536,16 +1550,51 @@ describe('App 组件库迁移', () => {
         },
       },
     };
-    canvas = { revision: 1, nodes: [generatedNode], edges: [] };
-    resourceAssets = [retainedAsset];
+    const disposableNode = {
+      ...imageNode('disposable-node', 'image-model'),
+      data: {
+        ...baseNode.data,
+        label: '可删图',
+        resultAsset: {
+          assetId: disposableAsset.id,
+          version: 1,
+          contentUrl: disposableAsset.contentUrl,
+          mimeType: disposableAsset.mimeType,
+        },
+      },
+    };
+    canvas = { revision: 1, nodes: [generatedNode, disposableNode], edges: [] };
+    resourceAssets = [retainedAsset, disposableAsset];
     await renderCanvas(0);
 
+    // 取消勾选关联素材清理：移除节点，资源库保留
     act(() => view.canvas!.onDeleteNode?.(generatedNode.id));
+    const checkbox = await screen.findByRole('checkbox', {
+      name: /同时永久删除关联的 1 项素材/,
+    });
+    expect(checkbox).toBeChecked();
+    await userEvent.click(checkbox);
+    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
 
-    expect(view.canvas!.nodes).toHaveLength(0);
+    await waitFor(() => expect(view.canvas!.nodes).toHaveLength(1));
     expect(view.resource!.assets.map((entry) => entry.id)).toContain(retainedAsset.id);
     expect(await screen.findByText(/项目资源库中的素材与生成结果仍保留/)).toBeVisible();
-    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false);
+    expect(
+      fetchMock.mock.calls.some(([url]) => String(url).includes('/v1/assets/batch-delete')),
+    ).toBe(false);
+
+    // 默认勾选确认删除：移除节点并调用批量删除接口清理服务端素材
+    act(() => view.canvas!.onDeleteNode?.(disposableNode.id));
+    expect(
+      await screen.findByRole('checkbox', { name: /同时永久删除关联的 1 项素材/ }),
+    ).toBeChecked();
+    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+
+    await waitFor(() => expect(view.canvas!.nodes).toHaveLength(0));
+    expect(view.resource!.assets.map((entry) => entry.id)).not.toContain(disposableAsset.id);
+    expect(
+      fetchMock.mock.calls.some(([url]) => String(url).includes('/v1/assets/batch-delete')),
+    ).toBe(true);
   });
 
   it('提交请求未返回运行记录时也禁止删除与清空，完成后可删除', async () => {
@@ -1571,7 +1620,9 @@ describe('App 组件库迁移', () => {
     });
     await waitFor(() => expect(view.canvas!.busyNodeIds?.size).toBe(0));
     act(() => view.canvas!.onDeleteNode?.('pending'));
-    expect(view.canvas!.nodes).toHaveLength(0);
+    expect(await screen.findByRole('dialog')).toHaveTextContent('确认从画布中删除节点');
+    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await waitFor(() => expect(view.canvas!.nodes).toHaveLength(0));
     expect(pending.posts).toEqual(['pending']);
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/cancel'))).toBe(false);
   });
@@ -3595,6 +3646,9 @@ describe('App 历史与共享保存快照', () => {
     expect(view.canvas!.nodes.map((node) => node.id)).toContain('added');
 
     act(() => view.canvas!.onDeleteNode?.('added'));
+    expect(await screen.findByRole('dialog')).toHaveTextContent('删除节点');
+    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await waitFor(() => expect(view.canvas!.nodes.map((node) => node.id)).not.toContain('added'));
     act(() => view.canvas!.onUndoCanvas?.());
     const nextActive = {
       ...active,
@@ -3740,7 +3794,9 @@ describe('App 历史与共享保存快照', () => {
     expect(view.canvas!.nodes.map((node) => node.position)).toEqual(positions);
     act(() => view.canvas!.onRedoCanvas?.());
     fireEvent.keyDown(window, { key: 'Delete' });
-    expect(view.canvas!.nodes).toHaveLength(0);
+    expect(await screen.findByRole('dialog')).toHaveTextContent('删除选中的 2 个节点');
+    await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await waitFor(() => expect(view.canvas!.nodes).toHaveLength(0));
     expect(view.canvas!.edges).toHaveLength(0);
     expect(view.canvas!.groups![0].nodeIds).toEqual([]);
     act(() => view.canvas!.onUndoCanvas?.());

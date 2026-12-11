@@ -136,6 +136,17 @@ export function clearImageThumbnailCache(): void {
   generation = getAuthSessionGeneration();
 }
 
+/** 永久删除指定素材后立即清理其前端缩略图缓存及 Blob URL。 */
+export function evictImageThumbnailAsset(assetId: string): void {
+  if (!assetId) return;
+  const marker = `/v1/assets/${encodeURIComponent(assetId)}/`;
+  for (const [key, entry] of [...cache.entries()]) {
+    if (!key.includes(marker)) continue;
+    cache.delete(key);
+    dispose(entry);
+  }
+}
+
 /** 淘汰过期和超过容量的闲置缓存；不撤销组件正在使用的 URL。 */
 function prune(): void {
   let bytes = [...liveEntries].reduce((sum, entry) => sum + entry.bytes, 0);

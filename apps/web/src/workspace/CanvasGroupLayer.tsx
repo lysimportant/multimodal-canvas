@@ -1,7 +1,7 @@
 import { Button, Input } from '@multimodal-canvas/ui';
 import { Popover } from 'antd';
 import { mediaTypes, type CanvasGroup } from '@multimodal-canvas/domain';
-import { GripVertical, Group, Type, Ungroup } from 'lucide-react';
+import { GripVertical, Group, Trash2, Type, Ungroup } from 'lucide-react';
 import {
   useContext,
   useEffect,
@@ -42,6 +42,7 @@ type CanvasGroupLayerProps = {
   onSelectGroup?: (groupId: string | undefined) => void;
   onRenameGroup?: (groupId: string, name: string) => void;
   onDissolveGroup?: (groupId: string) => void;
+  onDeleteGroup?: (groupId: string) => void;
   /** 组拖动相对上一帧提交的位移，单位为画布像素。 */
   onTranslateGroup?: (groupId: string, delta: { x: number; y: number }) => void;
   /** 组外框尺寸变化，单位为画布像素；左上角/右上角拖动同时给出新的原点。 */
@@ -90,6 +91,7 @@ export function CanvasGroupLayer({
   onSelectGroup,
   onRenameGroup,
   onDissolveGroup,
+  onDeleteGroup,
   onTranslateGroup,
   onResizeGroup,
   onGroupInteractionStart,
@@ -362,6 +364,14 @@ export function CanvasGroupLayer({
                         }
                       : undefined
                   }
+                  onDelete={
+                    onDeleteGroup
+                      ? (groupId) => {
+                          setHoveredGroup(undefined);
+                          onDeleteGroup(groupId);
+                        }
+                      : undefined
+                  }
                 />
               ) : null
             }
@@ -482,6 +492,7 @@ function CanvasGroupHoverCard({
   onDrag,
   onRename,
   onDissolve,
+  onDelete,
 }: {
   group: CanvasGroup;
   members: readonly AssetFlowNode[];
@@ -493,6 +504,7 @@ function CanvasGroupHoverCard({
   onDrag: (event: ReactPointerEvent<HTMLElement>, group: CanvasGroup) => void;
   onRename?: (group: CanvasGroup) => void;
   onDissolve?: (groupId: string) => void;
+  onDelete?: (groupId: string) => void;
 }) {
   return (
     <div
@@ -544,7 +556,7 @@ function CanvasGroupHoverCard({
         {hiddenCount ? <span>{hiddenCount} 个成员已隐藏或批次收起</span> : null}
         {members.length === 0 && hiddenCount === 0 ? <span>暂无成员</span> : null}
       </div>
-      {onRename || onDissolve ? (
+      {onRename || onDissolve || onDelete ? (
         <div className="canvas-group-hover-actions">
           {onRename ? (
             <Button
@@ -566,6 +578,18 @@ function CanvasGroupHoverCard({
             >
               <Ungroup size={14} aria-hidden="true" />
               <span>解散</span>
+            </Button>
+          ) : null}
+          {onDelete ? (
+            <Button
+              type="button"
+              className="canvas-group-hover-delete"
+              aria-label={`删除组 ${group.name}`}
+              title="删除分组及组内所有节点和素材"
+              onClick={() => onDelete(group.id)}
+            >
+              <Trash2 size={14} aria-hidden="true" />
+              <span>删除</span>
             </Button>
           ) : null}
         </div>

@@ -482,6 +482,17 @@ function installApiMock() {
           .map((record) => ({ ...record, id: record.recordId })),
       });
     if (url.pathname === '/v1/assets' && method === 'GET') return jsonResponse({ assets });
+    if (url.pathname === '/v1/assets/batch-delete' && method === 'POST') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { assetIds?: string[] };
+      const requested = body.assetIds ?? [];
+      const existing = new Set(assets.map((entry) => entry.id));
+      const deletedAssetIds = requested.filter((id) => existing.has(id));
+      const missingAssetIds = requested.filter((id) => !existing.has(id));
+      for (let i = assets.length - 1; i >= 0; i -= 1) {
+        if (deletedAssetIds.includes(assets[i]!.id)) assets.splice(i, 1);
+      }
+      return jsonResponse({ deletedAssetIds, missingAssetIds });
+    }
     if (url.pathname.endsWith('/derivatives/thumbnail') && method === 'GET')
       return new Response('synthetic-thumbnail', {
         headers: {
@@ -951,6 +962,8 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     expect(node?.querySelector('.is-selected')).toBeTruthy();
 
     await user.keyboard(`{${key}}`);
+    expect(await screen.findByRole('dialog')).toHaveTextContent('删除节点「图片生成节点」');
+    await user.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(flowNodes()).toHaveLength(0));
   });
 
@@ -1413,6 +1426,8 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     ).toBe(true);
     expect(flowNodes()).toHaveLength(3);
     await user.click(screen.getByRole('button', { name: '删除节点：文字生成节点' }));
+    expect(await screen.findByRole('dialog')).toHaveTextContent('删除节点「文字生成节点」');
+    await user.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(flowNodes()).toHaveLength(2));
     expect(findNodeByLabel('文字生成节点')).toBeUndefined();
   });
@@ -1687,6 +1702,86 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
       expect(screen.queryByRole('button', { name: /^组 2/ })).not.toBeInTheDocument(),
     );
     expect(flowNodes()).toHaveLength(2);
+  });
+
+  it('删除分组时弹出确认框并一并删除组内节点与关联素材', async () => {
+    const disposableAsset: Asset = {
+      id: 'group-asset-1',
+      name: '分组图片',
+      mediaType: 'image',
+      mimeType: 'image/png',
+      sizeBytes: 1024,
+      status: 'ready',
+      contentUrl: '/v1/assets/group-asset-1/content',
+      tags: [],
+    };
+    assets.push(disposableAsset);
+    try {
+      canvas = {
+        revision: 1,
+        nodes: [
+          {
+            id: 'group-source-node',
+            type: 'image',
+            position: { x: 120, y: 120 },
+            data: {
+              label: '分组素材',
+              mediaType: 'image',
+              mode: 'source',
+              assetId: disposableAsset.id,
+            },
+          },
+          {
+            id: 'outside-node',
+            type: 'text',
+            position: { x: 700, y: 120 },
+            data: { label: '外部节点', mediaType: 'text', mode: 'generate', prompt: '保留' },
+          },
+        ],
+        edges: [],
+        groups: [
+          {
+            id: 'group-delete-target',
+            name: '待删分组',
+            position: { x: 80, y: 80 },
+            width: 480,
+            height: 360,
+            nodeIds: ['group-source-node'],
+          },
+        ],
+      };
+
+      const { user } = await renderCanvas();
+      await user.click(screen.getByRole('button', { name: /^待删分组/ }));
+      await user.click(screen.getByLabelText('删除组 待删分组'));
+
+      const dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveTextContent('删除分组「待删分组」');
+      const checkbox = within(dialog).getByRole('checkbox', {
+        name: /同时永久删除关联的 1 项素材/,
+      });
+      expect(checkbox).toBeChecked();
+
+      await user.click(within(dialog).getByRole('button', { name: '确认删除' }));
+
+      await waitFor(() =>
+        expect(screen.queryByRole('button', { name: /^待删分组/ })).not.toBeInTheDocument(),
+      );
+      await waitFor(() => expect(flowNodes()).toHaveLength(1));
+      expect(findNodeByLabel('分组素材')).toBeUndefined();
+      expect(findNodeByLabel('外部节点')).toBeDefined();
+      expect(assets.some((entry) => entry.id === disposableAsset.id)).toBe(false);
+      expect(
+        fetchMock.mock.calls.some(
+          ([input, init]) =>
+            String(input).endsWith('/v1/assets/batch-delete') && init?.method === 'POST',
+        ),
+      ).toBe(true);
+    } finally {
+      for (let i = assets.length - 1; i >= 0; i -= 1) {
+        if (assets[i]!.id === disposableAsset.id) assets.splice(i, 1);
+      }
+    }
   });
 
   it('整组复制粘贴保留区域并重建成员身份，撤销后恢复原组', async () => {
@@ -2037,6 +2132,8 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     ).toBeGreaterThanOrEqual(2);
 
     await user.keyboard('{Delete}');
+    expect(await screen.findByRole('dialog')).toHaveTextContent('删除节点「文字生成节点」');
+    await user.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(flowNodes()).toHaveLength(1));
   });
 
@@ -2088,6 +2185,8 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const node = findNodeByLabel('音频生成节点');
     await user.click(node!);
     await user.keyboard('{Delete}');
+    expect(await screen.findByRole('dialog')).toHaveTextContent('删除节点「音频生成节点」');
+    await user.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(flowNodes()).toHaveLength(0));
 
     await user.click(screen.getByRole('button', { name: '撤销' }));

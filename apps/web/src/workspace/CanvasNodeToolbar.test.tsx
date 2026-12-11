@@ -154,4 +154,32 @@ describe('CanvasNodeToolbar', () => {
     expect(capsuleLevel).toBeGreaterThan(nodeLevel);
     expect(capsuleLevel).toBeLessThan(quickEditorLevel);
   });
+
+  it('底部胶囊支持切换鼠标选择模式按钮与激活状态', async () => {
+    const user = userEvent.setup();
+    const onToggleSelectionMode = vi.fn();
+    const { rerender } = render(
+      <CanvasNodeToolbar
+        onAddGenerateNode={vi.fn()}
+        selectionMode={false}
+        onToggleSelectionMode={onToggleSelectionMode}
+      />,
+    );
+    const enterButton = screen.getByRole('button', { name: '鼠标选择模式' });
+    expect(enterButton).toHaveAttribute('aria-pressed', 'false');
+    expect(enterButton).not.toHaveClass('is-active');
+    await user.click(enterButton);
+    expect(onToggleSelectionMode).toHaveBeenCalledOnce();
+
+    rerender(
+      <CanvasNodeToolbar
+        onAddGenerateNode={vi.fn()}
+        selectionMode
+        onToggleSelectionMode={onToggleSelectionMode}
+      />,
+    );
+    const exitButton = screen.getByRole('button', { name: '退出鼠标选择模式' });
+    expect(exitButton).toHaveAttribute('aria-pressed', 'true');
+    expect(exitButton).toHaveClass('is-active');
+  });
 });

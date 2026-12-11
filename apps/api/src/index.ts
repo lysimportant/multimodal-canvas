@@ -120,6 +120,9 @@ const runService = useMemoryRunService
 // Tests that call buildApp() directly still receive the isolated in-memory
 // store; this durable fallback is only used by the runnable API entrypoint.
 const projectStore = prisma ? new PrismaProjectStore(prisma) : new FileProjectStore();
+const localBlobStore = prisma
+  ? new FileSystemBlobStore(process.env.ASSET_STORAGE_ROOT ?? '.data/assets')
+  : undefined;
 const blobStore = prisma
   ? process.env.S3_BUCKET
     ? new S3BlobStore(process.env.S3_BUCKET, {
@@ -129,13 +132,14 @@ const blobStore = prisma
         secretAccessKey: process.env.S3_SECRET_KEY,
         forcePathStyle: Boolean(process.env.S3_ENDPOINT),
       })
-    : new FileSystemBlobStore(process.env.ASSET_STORAGE_ROOT ?? '.data/assets')
+    : localBlobStore
   : undefined;
 const s3KeyPrefix = process.env.S3_KEY_PREFIX?.trim() || undefined;
 const assetOrphanPruneEnabled = process.env.ASSET_ORPHAN_PRUNE_ENABLED === 'true';
 const assetStore = prisma
   ? new PrismaAssetStore(prisma, {
       ...(blobStore ? { blobStore } : {}),
+      ...(process.env.S3_BUCKET && localBlobStore ? { secondaryBlobStores: [localBlobStore] } : {}),
       ...(s3KeyPrefix ? { keyPrefix: s3KeyPrefix } : {}),
     })
   : new MemoryAssetStore();

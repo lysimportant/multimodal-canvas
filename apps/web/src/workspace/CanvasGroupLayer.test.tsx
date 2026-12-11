@@ -164,13 +164,15 @@ describe('CanvasGroupLayer', () => {
     expect(onRenameGroup).not.toHaveBeenCalled();
   });
 
-  it('选中后显示悬浮操作与缩放手柄，解散不删除成员', async () => {
+  it('选中后显示悬浮操作与缩放手柄，解散不删除成员，删除按钮回调触发删除整组', async () => {
     const onDissolveGroup = vi.fn();
+    const onDeleteGroup = vi.fn();
     const { container, rerender } = render(
       <CanvasGroupLayer
         groups={[group()]}
         viewport={{ x: 0, y: 0, zoom: 1 }}
         onDissolveGroup={onDissolveGroup}
+        onDeleteGroup={onDeleteGroup}
       />,
     );
     expect(container.querySelectorAll('.canvas-group-handle')).toHaveLength(0);
@@ -181,11 +183,33 @@ describe('CanvasGroupLayer', () => {
         viewport={{ x: 0, y: 0, zoom: 1 }}
         selectedGroupId="g1"
         onDissolveGroup={onDissolveGroup}
+        onDeleteGroup={onDeleteGroup}
       />,
     );
     expect(container.querySelectorAll('.canvas-group-handle')).toHaveLength(4);
     expect(screen.getByRole('region', { name: '场景 A分组信息' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /^场景 A/ })).toHaveAttribute('aria-pressed', 'true');
+    screen.getByLabelText('删除组 场景 A').click();
+    expect(onDeleteGroup).toHaveBeenCalledWith('g1');
+
+    rerender(
+      <CanvasGroupLayer
+        groups={[group()]}
+        viewport={{ x: 0, y: 0, zoom: 1 }}
+        selectedGroupId={undefined}
+        onDissolveGroup={onDissolveGroup}
+        onDeleteGroup={onDeleteGroup}
+      />,
+    );
+    rerender(
+      <CanvasGroupLayer
+        groups={[group()]}
+        viewport={{ x: 0, y: 0, zoom: 1 }}
+        selectedGroupId="g1"
+        onDissolveGroup={onDissolveGroup}
+        onDeleteGroup={onDeleteGroup}
+      />,
+    );
     screen.getByLabelText('解散组 场景 A').click();
     expect(onDissolveGroup).toHaveBeenCalledWith('g1');
   });

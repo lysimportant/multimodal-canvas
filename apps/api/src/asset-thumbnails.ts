@@ -69,6 +69,7 @@ type SourceSnapshot = {
 
 /** 成功与短期失败共用条目上限；失败不持有源文件、转码输出或异常堆栈。 */
 type CacheEntry = {
+  assetId: string;
   expiresAt: number;
   bytes: number;
   result?: AssetThumbnail;
@@ -152,6 +153,7 @@ export class AssetThumbnailService {
       .then(
         (result) => {
           this.remember(source.key, {
+            assetId: input.assetId,
             result,
             bytes: result.content.byteLength,
             expiresAt: this.now() + this.limits.ttlMs,
@@ -171,6 +173,7 @@ export class AssetThumbnailService {
           // 变更中的源和撤销的权限必须即时重查，不能把它们固化到负缓存。
           if (failure.status !== 409 && failure.status !== 404) {
             this.remember(source.key, {
+              assetId: input.assetId,
               bytes: 0,
               expiresAt: this.now() + this.limits.failureTtlMs,
               failure: { status: failure.status, code: failure.code, message: failure.message },
@@ -364,6 +367,13 @@ export class AssetThumbnailService {
       etag: thumbnailEtag(source.key),
       ...dimensions,
     };
+  }
+
+  /** 永久删除资源后立即清除进程内缩略图缓存，避免短暂继续命中已删条目。 */
+  evictAsset(assetId: string): void {
+    for (const [key, entry] of this.entries) {
+      if (entry.assetId === assetId) this.remove(key);
+    }
   }
 
   /** 淘汰过期项；失败与成功共用有限 LRU，释放全部关联字节引用。 */

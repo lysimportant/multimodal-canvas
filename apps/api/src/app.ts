@@ -5034,8 +5034,10 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     const missingAssetIds: string[] = [];
     const scope = assetScope(requestPrincipals, request);
     for (const assetId of new Set(result.data.assetIds)) {
-      if (await assetStore.delete(assetId, scope)) deletedAssetIds.push(assetId);
-      else missingAssetIds.push(assetId);
+      if (await assetStore.delete(assetId, scope)) {
+        assetThumbnails.evictAsset(assetId);
+        deletedAssetIds.push(assetId);
+      } else missingAssetIds.push(assetId);
     }
 
     return { deletedAssetIds, missingAssetIds };
@@ -5047,6 +5049,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       assetScope(requestPrincipals, request),
     );
     if (!deleted) return reply.code(404).send({ error: 'asset not found' });
+    assetThumbnails.evictAsset(request.params.assetId);
     return reply.code(204).send();
   });
 

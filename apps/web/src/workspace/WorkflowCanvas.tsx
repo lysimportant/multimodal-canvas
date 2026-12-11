@@ -24,7 +24,7 @@ import {
   type OnMove,
   type OnNodesChange,
 } from '@xyflow/react';
-import { FileText, LayoutGrid, Upload } from 'lucide-react';
+import { FileText, Group, LayoutGrid, Trash2, Upload } from 'lucide-react';
 import { createPortal } from 'react-dom';
 import {
   memo,
@@ -316,6 +316,8 @@ export type WorkflowCanvasProps = {
   onStopNode?: NodeStopHandler;
   /** App owns graph history and persistence, so deletion is handed back to it. */
   onDeleteNode?: (nodeId: string) => void;
+  /** 删除当前多选中的画布节点（由 App 统一确认并处理关联素材）。 */
+  onDeleteSelection?: () => void;
   /** 当前节点上传和文本编辑的持久化接口。 */
   nodeContentHandlers?: NodeContentHandlers;
   onAddGenerateNode: (mediaType: MediaType, position?: { x: number; y: number }) => void;
@@ -352,6 +354,8 @@ export type WorkflowCanvasProps = {
   onRenameGroup?: (groupId: string, name: string) => void;
   /** 解散组：只移除区域，保留成员与连线。 */
   onDissolveGroup?: (groupId: string) => void;
+  /** 删除组及其所有节点（可选同步清理关联素材）。 */
+  onDeleteGroup?: (groupId: string) => void;
   onTranslateGroup?: (groupId: string, delta: { x: number; y: number }) => void;
   onResizeGroup?: (
     groupId: string,
@@ -463,6 +467,7 @@ export function WorkflowCanvas({
   onRunNodeWithTrigger,
   onStopNode,
   onDeleteNode,
+  onDeleteSelection,
   nodeContentHandlers,
   onAddGenerateNode,
   onEditImage,
@@ -482,6 +487,7 @@ export function WorkflowCanvas({
   onCreateGroup,
   onRenameGroup,
   onDissolveGroup,
+  onDeleteGroup,
   onTranslateGroup,
   onResizeGroup,
   onGroupInteractionStart,
@@ -616,14 +622,22 @@ export function WorkflowCanvas({
   /** 单次 Tab 锁存一次框选，松鼠标或取消后恢复默认平移。 */
   const [tabSelectionActive, setTabSelectionActive] = useState(false);
   const tabSelectionActiveRef = useRef(false);
+  /** 底部胶囊「鼠标选择模式」开启后持久保持框选，方便连续多选并一键删除；再次点击或按 Esc 切回拖拽画布。 */
+  const [pointerSelectionMode, setPointerSelectionMode] = useState(false);
+  const pointerSelectionModeRef = useRef(false);
+  const isDragSelectionActive = pointerSelectionMode || tabSelectionActive;
   /** 手势进行时再次按 Tab 不截断指针；取消时不弹创建菜单。 */
-  const selectionGesture = useRef<{ target: HTMLElement; pointerId: number } | null>(null);
+  const selectionGesture = useRef<{
+    target: HTMLElement;
+    pointerId: number;
+    viaTab: boolean;
+  } | null>(null);
   const pointerInsideCanvas = useRef(false);
   /** 框选经过单个节点时不反复挂载编辑器，原有草稿只隐藏、不卸载。 */
   const editorBeforeSelection = useRef(selectedNode);
   useLayoutEffect(() => {
-    if (!tabSelectionActive) editorBeforeSelection.current = selectedNode;
-  }, [selectedNode, tabSelectionActive]);
+    if (!isDragSelectionActive) editorBeforeSelection.current = selectedNode;
+  }, [selectedNode, isDragSelectionActive]);
 
   /** 取消库内的指针捕获与自动平移，然后恢复普通画布操作。 */
   const cancelSelectionGesture = useCallback(() => {
@@ -642,12 +656,31 @@ export function WorkflowCanvas({
     flowStore.setState({ userSelectionActive: false, userSelectionRect: null });
   }, [flowStore]);
 
+  const togglePointerSelectionMode = useCallback(() => {
+    cancelSelectionGesture();
+    const next = !pointerSelectionModeRef.current;
+    pointerSelectionModeRef.current = next;
+    setPointerSelectionMode(next);
+    if (next) {
+      setContextMenu(null);
+      setReferenceTargetId(null);
+      setReferencePickMessage(null);
+    }
+  }, [cancelSelectionGesture]);
+
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (referenceTargetRef.current) return;
-      if (event.key === 'Escape' && (tabSelectionActiveRef.current || selectionGesture.current)) {
-        cancelSelectionGesture();
-        return;
+      if (event.key === 'Escape') {
+        if (tabSelectionActiveRef.current || selectionGesture.current) {
+          cancelSelectionGesture();
+          return;
+        }
+        if (pointerSelectionModeRef.current && !contextMenu) {
+          pointerSelectionModeRef.current = false;
+          setPointerSelectionMode(false);
+          return;
+        }
       }
       if (
         event.key !== 'Tab' ||
@@ -681,19 +714,25 @@ export function WorkflowCanvas({
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('blur', cancelSelectionGesture);
     };
-  }, [cancelSelectionGesture]);
+  }, [cancelSelectionGesture, contextMenu]);
 
-  /** 按下时锁定本次手势，只有库实际完成非空框选才显示菜单。 */
+  /** 按下时锁定本次手势，只有库实际完成非空框选才按入口决定是否弹出菜单。 */
   const handleSelectionPointerDown = useCallback((event: ReactPointerEvent<HTMLElement>) => {
     const target = event.target as HTMLElement;
     if (target.classList.contains('react-flow__pane') && event.button === 0)
       canvasAreaRef.current?.focus({ preventScroll: true });
-    if (!tabSelectionActiveRef.current || event.button !== 0 || event.isPrimary === false) return;
+    const viaTab = tabSelectionActiveRef.current;
+    if (
+      (!viaTab && !pointerSelectionModeRef.current) ||
+      event.button !== 0 ||
+      event.isPrimary === false
+    )
+      return;
     if (!target.closest('.react-flow__pane')) return;
-    selectionGesture.current = { target, pointerId: event.pointerId };
+    selectionGesture.current = { target, pointerId: event.pointerId, viaTab };
     setContextMenu(null);
   }, []);
-  /** 空框或点击也会消费本次框选，不要求 React Flow 触发 onSelectionEnd。 */
+  /** 空框或点击也会消费本次 Tab 框选；持久鼠标选择模式保持开启直到用户切换或按 Esc。 */
   const handleSelectionPointerUp = useCallback(() => {
     selectionGesture.current = null;
     tabSelectionActiveRef.current = false;
@@ -702,8 +741,10 @@ export function WorkflowCanvas({
   /** 使用鼠标松开时已提交的 store 选区，避免闭包停留在上一指针帧。 */
   const handleSelectionEnd = useCallback(
     (event: ReactMouseEvent) => {
-      if (!selectionGesture.current) return;
+      const gesture = selectionGesture.current;
+      if (!gesture) return;
       handleSelectionPointerUp();
+      if (!gesture.viaTab) return;
       const selected = flowStore.getState().nodes.filter((node) => node.selected && !node.hidden);
       if (selected.length === 0 || !onAddSelectionGenerateNode) return;
       setContextMenu({
@@ -801,7 +842,7 @@ export function WorkflowCanvas({
     [],
   );
   /** 收起后的后方卡牌以及拖拽关闭期间不显示输入编辑器；需再次点击节点聚焦才打开。 */
-  const editorCandidate = tabSelectionActive ? editorBeforeSelection.current : selectedNode;
+  const editorCandidate = isDragSelectionActive ? editorBeforeSelection.current : selectedNode;
   const quickEditorNode =
     !isNodeDragging &&
     !editorClosedByDrag &&
@@ -814,7 +855,7 @@ export function WorkflowCanvas({
   );
   const suppressNodeInteractions =
     Boolean(referenceTargetId) ||
-    tabSelectionActive ||
+    isDragSelectionActive ||
     selectedResourceNodes.length > 1 ||
     contextMenu?.kind === 'selection';
   /** 菜单打开后仍读取实时节点，避免恢复/SSE 更新被右键快照遮住。 */
@@ -1779,7 +1820,7 @@ export function WorkflowCanvas({
   return (
     <section
       ref={canvasAreaRef}
-      className={`canvas-area${quickEditorNode ? ' has-quick-editor' : ''}${draggingNodeIdsKey !== '[]' ? ' is-node-dragging' : ''}${viewportMoving.current ? ' is-viewport-moving' : ''}${tabSelectionActive ? ' is-tab-selecting' : ''}${suppressNodeInteractions ? ' is-selection-mode' : ''}${referenceTargetId ? ' is-reference-picking' : ''}`}
+      className={`canvas-area${quickEditorNode ? ' has-quick-editor' : ''}${draggingNodeIdsKey !== '[]' ? ' is-node-dragging' : ''}${viewportMoving.current ? ' is-viewport-moving' : ''}${tabSelectionActive ? ' is-tab-selecting' : ''}${pointerSelectionMode ? ' is-pointer-selecting' : ''}${suppressNodeInteractions ? ' is-selection-mode' : ''}${referenceTargetId ? ' is-reference-picking' : ''}`}
       data-reference-target={referenceTargetId ?? undefined}
       data-edge-path-style={edgePathStyle}
       data-edge-effect={edgeEffect}
@@ -1822,6 +1863,40 @@ export function WorkflowCanvas({
           </Button>
         </div>
       )}
+      {selectedResourceNodes.length > 1 &&
+        !referenceTargetId &&
+        (onCreateGroup || onDeleteSelection) && (
+          <div
+            className="canvas-selection-bar nodrag nopan nowheel"
+            role="toolbar"
+            aria-label="多选节点操作"
+            onPointerDown={(event) => event.stopPropagation()}
+          >
+            <span>已选中 {selectedResourceNodes.length} 个节点</span>
+            {onCreateGroup && (
+              <Button
+                type="button"
+                className="canvas-selection-bar-btn"
+                aria-label={`为选中的 ${selectedResourceNodes.length} 个节点新建分组`}
+                onClick={onCreateGroup}
+              >
+                <Group size={14} aria-hidden="true" />
+                <span>新建分组</span>
+              </Button>
+            )}
+            {onDeleteSelection && (
+              <Button
+                type="button"
+                className="canvas-selection-bar-btn is-danger"
+                aria-label={`删除选中的 ${selectedResourceNodes.length} 个节点`}
+                onClick={onDeleteSelection}
+              >
+                <Trash2 size={14} aria-hidden="true" />
+                <span>删除</span>
+              </Button>
+            )}
+          </div>
+        )}
       <CanvasNodeToolbar
         onOpenSkillWorkbench={onOpenSkillWorkbench}
         onOpenVideoRecreation={onRecreateVideo ? () => onRecreateVideo() : undefined}
@@ -1834,6 +1909,8 @@ export function WorkflowCanvas({
         onArrangeNodes={onArrangeNodes}
         canArrangeNodes={canArrangeNodes}
         onCreateGroup={onCreateGroup}
+        selectionMode={pointerSelectionMode}
+        onToggleSelectionMode={togglePointerSelectionMode}
         onUndoCanvas={onUndoCanvas}
         onRedoCanvas={onRedoCanvas}
         onOpenSearch={onOpenSearch}
@@ -1898,6 +1975,7 @@ export function WorkflowCanvas({
                                                     : {})}
                                                   {...(onRenameGroup ? { onRenameGroup } : {})}
                                                   {...(onDissolveGroup ? { onDissolveGroup } : {})}
+                                                  {...(onDeleteGroup ? { onDeleteGroup } : {})}
                                                   {...(onTranslateGroup
                                                     ? { onTranslateGroup }
                                                     : {})}
@@ -1936,12 +2014,12 @@ export function WorkflowCanvas({
                                                   onPaneContextMenu={handlePaneContextMenu}
                                                   onSelectionContextMenu={handlePaneContextMenu}
                                                   selectionKeyCode={null}
-                                                  selectionOnDrag={tabSelectionActive}
+                                                  selectionOnDrag={isDragSelectionActive}
                                                   nodesDraggable={!referenceTargetId}
                                                   nodesConnectable={!referenceTargetId}
                                                   elementsSelectable={!referenceTargetId}
                                                   panOnDrag={
-                                                    tabSelectionActive
+                                                    isDragSelectionActive
                                                       ? FLOW_SELECTION_PAN_ON_DRAG
                                                       : FLOW_PAN_ON_DRAG
                                                   }
@@ -2011,7 +2089,9 @@ export function WorkflowCanvas({
             nodeId={quickEditorNode.id}
             canvasAreaRef={canvasAreaRef}
             hidden={
-              draggingNodeIdsKey !== '[]' || tabSelectionActive || contextMenu?.kind === 'selection'
+              draggingNodeIdsKey !== '[]' ||
+              isDragSelectionActive ||
+              contextMenu?.kind === 'selection'
             }
           >
             {quickEditor}
@@ -2063,6 +2143,7 @@ export function WorkflowCanvas({
           onCenterNode={handleCenterNode}
           onNodeEnabledChange={onNodeEnabledChange}
           onDeleteNode={(nodeId) => onDeleteNode?.(nodeId)}
+          onDeleteSelection={onDeleteSelection}
           onAddGenerateNode={onAddGenerateNode}
           onAddSelectionGenerateNode={onAddSelectionGenerateNode}
           onAddConnectedGenerateNode={onAddConnectedGenerateNode}

@@ -537,6 +537,51 @@ describe('asset index queries', () => {
     const listed = await store.list({ projectId: 'project-versions' });
     expect(listed[0]).toMatchObject({ latestVersion: 2, metadata: { source: 'test', version: 2 } });
   });
+
+  it('deletes source, versions, and derivatives from both primary and secondary local stores', async () => {
+    const primary = new MemoryBlobStore();
+    const localDir = await mkdtemp(join(tmpdir(), 'canvas-secondary-blobs-'));
+    try {
+      const localStore = new FileSystemBlobStore(localDir);
+      const prisma = createFakePrisma();
+      const store = new PrismaAssetStore(prisma as never, {
+        blobStore: primary,
+        secondaryBlobStores: [localStore],
+        projectId: 'project-dual-delete',
+      });
+
+      const asset = await store.create({
+        name: 'scene.png',
+        mediaType: 'image',
+        mimeType: 'image/png',
+        content: Buffer.from('v1-content'),
+        derivatives: { thumbnail: { mimeType: 'image/jpeg', content: Buffer.from('thumb-v1') } },
+      });
+      await store.createVersion(
+        asset.id,
+        { content: Buffer.from('v2-content') },
+        { projectId: 'project-dual-delete' },
+      );
+      const v1Key = `assets/${asset.id}/v1`;
+      const v1ThumbKey = `assets/${asset.id}/v1.derivatives/thumbnail`;
+      const v2Key = `assets/${asset.id}/v2`;
+
+      // 模拟在配置 R2 的同时本地存储仍保留一份副本
+      await localStore.put(v1Key, Buffer.from('v1-local'));
+      await localStore.put(v1ThumbKey, Buffer.from('thumb-local'));
+      await localStore.put(v2Key, Buffer.from('v2-local'));
+
+      expect(await store.delete(asset.id, { projectId: 'project-dual-delete' })).toBe(true);
+      expect(await primary.exists(v1Key)).toBe(false);
+      expect(await primary.exists(v1ThumbKey)).toBe(false);
+      expect(await primary.exists(v2Key)).toBe(false);
+      expect(await localStore.exists(v1Key)).toBe(false);
+      expect(await localStore.exists(v1ThumbKey)).toBe(false);
+      expect(await localStore.exists(v2Key)).toBe(false);
+    } finally {
+      await rm(localDir, { recursive: true, force: true });
+    }
+  });
 });
 
 type FakeAsset = {
