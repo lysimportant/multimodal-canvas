@@ -226,6 +226,7 @@ type MediaOption = {
 /** 可按模型来源分组的媒体选项。 */
 type QuickOption = MediaOption & {
   groupLabel?: string;
+  filterGroup?: string;
   trailingLabel?: string;
   recommended?: boolean;
   pricingSummary?: ModelPricingSummary;
@@ -1317,6 +1318,7 @@ export function NodeQuickEditor({
           className="node-quick-editor-select-group"
           placement={topPopupPlacement}
           searchable
+          groupFilterable
           searchPlaceholder="搜索模型名称或分组..."
         />
         {isRecreation && mediaSummary}
@@ -2451,6 +2453,7 @@ function NodeParameterSelect({
   allowCustomValue = false,
   showOptionValue = false,
   searchable = false,
+  groupFilterable = false,
   searchPlaceholder = '搜索选项...',
 }: {
   label: string;
@@ -2468,11 +2471,14 @@ function NodeParameterSelect({
   showOptionValue?: boolean;
   /** 下拉面板顶部显示搜索框，方便长模型列表快速过滤。 */
   searchable?: boolean;
+  /** 在搜索框旁展示分组筛选下拉，默认全部。 */
+  groupFilterable?: boolean;
   searchPlaceholder?: string;
 }) {
   const selectId = useId();
   const [customValue, setCustomValue] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
+  const [selectedGroup, setSelectedGroup] = useState('');
   const [hoveredOptionValue, setHoveredOptionValue] = useState<string | undefined>(undefined);
   const [popoverAlignLeft, setPopoverAlignLeft] = useState(false);
   const popupShellRef = useRef<HTMLDivElement | null>(null);
@@ -2500,14 +2506,27 @@ function NodeParameterSelect({
       .filter(Boolean)
       .join(' '),
   }));
+  const filterGroups = groupFilterable
+    ? [
+        ...new Set(
+          options
+            .map((option) => option.filterGroup?.trim())
+            .filter((group): group is string => Boolean(group)),
+        ),
+      ]
+    : [];
+  const effectiveGroup = selectedGroup && filterGroups.includes(selectedGroup) ? selectedGroup : '';
   const normalizedQuery = searchable ? searchQuery.trim().toLowerCase() : '';
+  const groupFilteredEntries = effectiveGroup
+    ? entries.filter((option) => option.filterGroup?.trim() === effectiveGroup)
+    : entries;
   const visibleEntries = normalizedQuery
-    ? entries.filter((option) =>
+    ? groupFilteredEntries.filter((option) =>
         [option.label, option.description, option.trailingLabel, option.groupLabel]
           .filter(Boolean)
           .some((field) => field!.toLowerCase().includes(normalizedQuery)),
       )
-    : entries;
+    : groupFilteredEntries;
   const grouped = visibleEntries.some((option) => option.groupLabel)
     ? [...new Set(visibleEntries.map((option) => option.groupLabel))].flatMap<
         NonNullable<SelectProps<string>['options']>[number]
@@ -2543,19 +2562,23 @@ function NodeParameterSelect({
         options={grouped}
         onSelect={(nextValue) => {
           if (searchable) setSearchQuery('');
+          if (groupFilterable) setSelectedGroup('');
           setHoveredOptionValue(undefined);
           onChange(nextValue);
         }}
         onOpenChange={(nextOpen) => {
           if (!nextOpen) {
             if (searchable) setSearchQuery('');
+            if (groupFilterable) setSelectedGroup('');
             setHoveredOptionValue(undefined);
           }
         }}
         onActive={(nextValue) => {
           updateHoveredOption(nextValue);
         }}
-        notFoundContent={searchable && normalizedQuery ? '未找到匹配模型' : undefined}
+        notFoundContent={
+          searchable && (normalizedQuery || effectiveGroup) ? '未找到匹配模型' : undefined
+        }
         virtual={false}
         styles={{
           popup: { root: { pointerEvents: 'auto', ...(aspectOptions && { minWidth: 0 }) } },
@@ -2605,25 +2628,50 @@ function NodeParameterSelect({
                 className="node-parameter-search"
                 onMouseDown={(event) => event.stopPropagation()}
               >
-                <Search size={13} aria-hidden="true" className="node-parameter-search-icon" />
-                <Input
-                  aria-label={`搜索${label}`}
-                  value={searchQuery}
-                  placeholder={searchPlaceholder}
-                  onChange={(event) => setSearchQuery(event.currentTarget.value)}
-                  onKeyDown={(event) => {
-                    if (event.key !== 'Escape') event.stopPropagation();
-                  }}
-                />
-                {searchQuery && (
-                  <button
-                    type="button"
-                    className="node-parameter-search-clear"
-                    aria-label="清空搜索"
-                    onClick={() => setSearchQuery('')}
+                <div className="node-parameter-search-field">
+                  <Search size={13} aria-hidden="true" className="node-parameter-search-icon" />
+                  <Input
+                    aria-label={`搜索${label}`}
+                    value={searchQuery}
+                    placeholder={searchPlaceholder}
+                    onChange={(event) => setSearchQuery(event.currentTarget.value)}
+                    onKeyDown={(event) => {
+                      if (event.key !== 'Escape') event.stopPropagation();
+                    }}
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      className="node-parameter-search-clear"
+                      aria-label="清空搜索"
+                      onClick={() => setSearchQuery('')}
+                    >
+                      <X size={12} aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+                {groupFilterable && filterGroups.length > 0 && (
+                  <select
+                    className="node-parameter-group-filter"
+                    aria-label={`按分组筛选${label}`}
+                    value={effectiveGroup}
+                    onMouseDown={(event) => event.stopPropagation()}
+                    onClick={(event) => event.stopPropagation()}
+                    onKeyDown={(event) => {
+                      if (event.key !== 'Escape') event.stopPropagation();
+                    }}
+                    onChange={(event) => {
+                      setSelectedGroup(event.currentTarget.value);
+                      setHoveredOptionValue(undefined);
+                    }}
                   >
-                    <X size={12} aria-hidden="true" />
-                  </button>
+                    <option value="">全部</option>
+                    {filterGroups.map((group) => (
+                      <option key={group} value={group}>
+                        {group}
+                      </option>
+                    ))}
+                  </select>
                 )}
               </div>
             )}
@@ -3231,6 +3279,7 @@ function buildModelOptions(
       trailingLabel: model.group ?? model.credentialLabel,
       description: model.group ?? model.credentialLabel,
       groupLabel: '优先推荐',
+      filterGroup: model.group ?? model.credentialLabel ?? '未知分组',
       recommended: true,
       ...(model.pricingSummary ? { pricingSummary: model.pricingSummary } : {}),
     });
@@ -3246,6 +3295,7 @@ function buildModelOptions(
         label: model.name,
         trailingLabel: model.group ?? model.credentialLabel,
         groupLabel: group.label,
+        filterGroup: group.label,
         ...(model.pricingSummary ? { pricingSummary: model.pricingSummary } : {}),
       });
     }

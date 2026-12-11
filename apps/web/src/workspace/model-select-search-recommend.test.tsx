@@ -205,4 +205,62 @@ describe('NodeQuickEditor model search & recommended pinning', () => {
     fireEvent.mouseLeave(shell);
     expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
   });
+
+  it('搜索框旁展示分组筛选 select（默认全部），支持按分组单独筛选并与搜索联动', () => {
+    const onModelChange = vi.fn();
+    renderEditor(onModelChange);
+    const trigger = screen.getByRole('combobox', { name: /模型：normal-a/ });
+    fireEvent.mouseDown(trigger);
+
+    const popup = document.querySelector('.node-parameter-options') as HTMLElement;
+    const groupSelect = within(popup).getByRole('combobox', { name: '按分组筛选模型' });
+    expect(groupSelect).toHaveValue('');
+    expect([...groupSelect.querySelectorAll('option')].map((option) => option.textContent)).toEqual(
+      ['全部', '灵动分组', '小恐龙分组'],
+    );
+
+    // 选择「小恐龙分组」：仅展示该分组下的模型（包含置顶推荐 happywan-fixed 和常规模型 normal-b）
+    fireEvent.change(groupSelect, { target: { value: '小恐龙分组' } });
+    expect(
+      [...popup.querySelectorAll('.ant-select-item-option-content strong')].map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(['happywan-fixed', 'normal-b']);
+
+    // 分组筛选 + 关键字搜索联动
+    const searchInput = within(popup).getByRole('textbox', { name: '搜索模型' });
+    fireEvent.change(searchInput, { target: { value: 'normal' } });
+    expect(
+      [...popup.querySelectorAll('.ant-select-item-option-content strong')].map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(['normal-b']);
+
+    fireEvent.change(searchInput, { target: { value: 'not-found' } });
+    expect(screen.getByText('未找到匹配模型')).toBeInTheDocument();
+
+    // 切回「全部」与清空搜索恢复全量模型
+    fireEvent.change(searchInput, { target: { value: '' } });
+    fireEvent.change(groupSelect, { target: { value: '' } });
+    expect(
+      [...popup.querySelectorAll('.ant-select-item-option-content strong')].map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(['T4-seedance-2.5', 'happywan-fixed', 'normal-a', 'normal-b']);
+
+    // 选中后重新打开恢复默认「全部」
+    fireEvent.change(groupSelect, { target: { value: '小恐龙分组' } });
+    fireEvent.click(within(popup).getByText('normal-b'));
+    expect(onModelChange).toHaveBeenCalledWith({
+      modelAlias: 'normal-b',
+      credentialId: credB,
+    });
+    fireEvent.mouseDown(trigger);
+    expect(
+      within(document.querySelector('.node-parameter-options') as HTMLElement).getByRole(
+        'combobox',
+        { name: '按分组筛选模型' },
+      ),
+    ).toHaveValue('');
+  });
 });
