@@ -10,6 +10,7 @@ import {
   workspacePreferenceDefaults,
 } from '../state/workspace-preferences';
 import { parseAppRoute } from '../routing';
+import { AccountProvider } from './AccountMenu';
 import { AppNavigation } from './AppNavigation';
 
 describe('AppNavigation', () => {
@@ -196,5 +197,50 @@ describe('AppNavigation', () => {
     await waitFor(() =>
       expect(screen.getByRole('button', { name: '切换主题，当前高对比' })).toHaveFocus(),
     );
+  });
+
+  it('已登录且提供积分时在右上角操作区最左侧显示当前积分并支持点击刷新', async () => {
+    const user = userEvent.setup();
+    const onRefreshCredits = vi.fn();
+    render(
+      <AccountProvider
+        value={{
+          user: {
+            id: 'user-1',
+            role: 'user',
+            status: 'active',
+            createdAt: '2026-01-01T00:00:00Z',
+          },
+          credits: 1250,
+          onRefreshCredits,
+          onRequestLogin: vi.fn(),
+          onLogout: vi.fn(),
+        }}
+      >
+        <AppNavigation route={parseAppRoute('/workspace')} />
+      </AccountProvider>,
+    );
+
+    const actions = document.querySelector('.mc-navigation-actions');
+    expect(actions?.firstElementChild).toHaveTextContent('1,250 积分');
+    const creditsButton = screen.getByRole('button', { name: '当前积分 1,250 积分，点击刷新' });
+    await user.click(creditsButton);
+    expect(onRefreshCredits).toHaveBeenCalledOnce();
+  });
+
+  it('未登录或未提供积分时不展示积分徽章', () => {
+    render(
+      <AccountProvider
+        value={{
+          user: null,
+          credits: 1250,
+          onRequestLogin: vi.fn(),
+          onLogout: vi.fn(),
+        }}
+      >
+        <AppNavigation route={parseAppRoute('/workspace')} />
+      </AccountProvider>,
+    );
+    expect(screen.queryByRole('button', { name: /当前积分/ })).not.toBeInTheDocument();
   });
 });

@@ -53,14 +53,14 @@ const sampleModels: ModelEntry[] = [
     recommendedOrder: 1,
     pricingSummary: {
       billingMode: '按条计费',
-      headline: '¥3.5 – ¥12 / 条',
-      compact: '¥3.5–12/条',
+      headline: '350 – 1200 积分 / 条',
+      compact: '350–1200积分/条',
       tiers: [
-        { label: '480p', price: '¥3.5 / 条' },
-        { label: '720p', price: '¥5.5 / 条' },
-        { label: '1080p', price: '¥12 / 条' },
+        { label: '480p', price: '350 积分 / 条' },
+        { label: '720p', price: '550 积分 / 条' },
+        { label: '1080p', price: '1200 积分 / 条' },
       ],
-      note: '参考视频附加 ¥0.13 – ¥0.31 / 秒',
+      note: '参考视频附加 13 – 31 积分 / 秒',
     },
   },
   {
@@ -74,9 +74,9 @@ const sampleModels: ModelEntry[] = [
     recommendedOrder: 0,
     pricingSummary: {
       billingMode: '按条计费',
-      headline: '¥6.8 / 条',
-      compact: '¥6.8/条',
-      tiers: [{ label: '720p', price: '¥6.8 / 条' }],
+      headline: '680 积分 / 条',
+      compact: '680积分/条',
+      tiers: [{ label: '720p', price: '680 积分 / 条' }],
     },
   },
 ];
@@ -167,8 +167,8 @@ describe('NodeQuickEditor model search & recommended pinning', () => {
     fireEvent.mouseDown(trigger);
 
     const popup = document.querySelector('.node-parameter-options') as HTMLElement;
-    expect(within(popup).getByText('¥3.5–12/条')).toBeInTheDocument();
-    expect(within(popup).getByText('¥6.8/条')).toBeInTheDocument();
+    expect(within(popup).getByText('350–1200积分/条')).toBeInTheDocument();
+    expect(within(popup).getByText('680积分/条')).toBeInTheDocument();
     expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
 
     const happywanOption = within(popup)
@@ -178,19 +178,21 @@ describe('NodeQuickEditor model search & recommended pinning', () => {
 
     const popover = screen.getByRole('tooltip', { name: 'happywan-fixed 价格详情' });
     expect(within(popover).getByText('按条计费')).toBeInTheDocument();
-    expect(within(popover).getByText('¥3.5 – ¥12 / 条')).toBeInTheDocument();
+    expect(within(popover).getByText('当前分组折后参考积分（来源：New API）')).toBeInTheDocument();
+    expect(popover.textContent).not.toMatch(/1\s*元\s*=\s*100/);
+    expect(within(popover).getByText('350 – 1200 积分 / 条')).toBeInTheDocument();
     expect(within(popover).getByText('480p')).toBeInTheDocument();
-    expect(within(popover).getByText('¥3.5 / 条')).toBeInTheDocument();
+    expect(within(popover).getByText('350 积分 / 条')).toBeInTheDocument();
     expect(within(popover).getByText('1080p')).toBeInTheDocument();
-    expect(within(popover).getByText('¥12 / 条')).toBeInTheDocument();
-    expect(within(popover).getByText('参考视频附加 ¥0.13 – ¥0.31 / 秒')).toBeInTheDocument();
+    expect(within(popover).getByText('1200 积分 / 条')).toBeInTheDocument();
+    expect(within(popover).getByText('参考视频附加 13 – 31 积分 / 秒')).toBeInTheDocument();
     expect(within(popover).getByText('实际扣费以 New API 结算为准')).toBeInTheDocument();
 
     const t4Option = within(popup).getByText('T4-seedance-2.5').closest('.node-parameter-option')!;
     fireEvent.mouseEnter(t4Option);
     const nextPopover = screen.getByRole('tooltip', { name: 'T4-seedance-2.5 价格详情' });
     expect(nextPopover.querySelector('.node-parameter-price-headline')).toHaveTextContent(
-      '¥6.8 / 条',
+      '680 积分 / 条',
     );
     expect(within(nextPopover).getByText('720p')).toBeInTheDocument();
 

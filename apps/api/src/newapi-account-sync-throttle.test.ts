@@ -38,6 +38,7 @@ function createService(input: {
     newApiGroupBinding: { findMany },
     newApiIdentity: { updateMany },
     authSession: { updateMany: vi.fn() },
+    user: { findUniqueOrThrow: vi.fn().mockResolvedValue({ id: 'user-1', displayName: '创作者' }) },
     $transaction: (run: (tx: unknown) => Promise<unknown>) => run(prisma),
   };
   const service = new NewApiAccountService({
@@ -326,5 +327,51 @@ describe('New API 登录检查节流同步', () => {
     expect(revokedCase.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({ data: expect.objectContaining({ status: 'revoked' }) }),
     );
+  });
+
+  it('status 按需读取上游 credits，在 TTL 内命中缓存，强制刷新重拉且上游异常时回退缓存', async () => {
+    let clock = now;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    let creditsValue = 730;
+    let shouldFail = false;
+    const { service, account } = createService({
+      localGroups: [],
+      account: async () => {
+        if (shouldFail) throw new NewApiAccountError('upstream_unavailable', '上游暂不可用', 503);
+        return {
+          user: { id: 'external-1' },
+          grant_id: 'grant-1',
+          groups: [],
+          credits: creditsValue,
+        };
+      },
+    });
+
+    // 首次读取刷新积分
+    const first = await service.status('user-1', { refreshCredits: true });
+    expect(first.credits).toBe(730);
+    expect(account).toHaveBeenCalledTimes(1);
+
+    // TTL 内命中缓存不重复请求
+    creditsValue = 680;
+    clock += 2_000;
+    const cached = await service.status('user-1', { refreshCredits: true });
+    expect(cached.credits).toBe(730);
+    expect(account).toHaveBeenCalledTimes(1);
+
+    // 强制刷新绕过 TTL
+    const forced = await service.status('user-1', {
+      refreshCredits: true,
+      forceRefreshCredits: true,
+    });
+    expect(forced.credits).toBe(680);
+    expect(account).toHaveBeenCalledTimes(2);
+
+    // TTL 过期但上游瞬态故障时回退缓存值且不抛错
+    clock += 10_000;
+    shouldFail = true;
+    const fallback = await service.status('user-1', { refreshCredits: true });
+    expect(fallback.credits).toBe(680);
+    expect(account).toHaveBeenCalledTimes(3);
   });
 });

@@ -1,0 +1,48 @@
+import { Coins } from 'lucide-react';
+import './user-credits-badge.css';
+
+export type UserCreditsBadgeProps = {
+  credits?: number;
+  refreshing?: boolean;
+  onRefresh?: () => void;
+  className?: string;
+};
+
+const creditNumberFormatter = new Intl.NumberFormat('zh-CN', {
+  maximumFractionDigits: 2,
+});
+
+/** 格式化当前账号积分数值（千分位，最多保留两位小数）。 */
+export function formatCreditsDisplay(credits: number): string {
+  const normalized = Math.abs(credits) < 1e-9 ? 0 : credits;
+  return creditNumberFormatter.format(normalized);
+}
+
+/** 展示当前登录用户的实时剩余积分，支持点击手动刷新。 */
+export function UserCreditsBadge({
+  credits,
+  refreshing = false,
+  onRefresh,
+  className = '',
+}: UserCreditsBadgeProps) {
+  if (typeof credits !== 'number' || !Number.isFinite(credits)) {
+    return null;
+  }
+  const formatted = formatCreditsDisplay(credits);
+  return (
+    <button
+      type="button"
+      className={['mc-user-credits-badge', refreshing ? 'is-refreshing' : '', className]
+        .filter(Boolean)
+        .join(' ')}
+      aria-label={`当前积分 ${formatted} 积分${onRefresh ? '，点击刷新' : ''}`}
+      title={onRefresh ? '当前积分，点击刷新' : '当前积分'}
+      aria-busy={refreshing || undefined}
+      disabled={!onRefresh || refreshing}
+      onClick={onRefresh}
+    >
+      <Coins size={14} aria-hidden="true" />
+      <span className="mc-user-credits-value">{formatted} 积分</span>
+    </button>
+  );
+}

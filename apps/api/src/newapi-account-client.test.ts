@@ -283,4 +283,41 @@ describe('New API 分组错误边界', () => {
     });
     expect(fetchWriteErr).toHaveBeenCalledOnce();
   });
+
+  it('account() 兼容包含与不包含 credits 的上游响应', async () => {
+    const withCredits = new NewApiAccountClient({
+      issuer: 'https://newapi.example.test',
+      clientId: 'canvas',
+      instanceId: 'test',
+      redirectUri: 'http://localhost/v1/auth/newapi/callback',
+      fetchImpl: vi.fn(async () =>
+        Response.json({
+          user: { id: '42', display_name: '创作者', status: 'active' },
+          grant_id: 'grant-1',
+          groups: ['default'],
+          credits: 1250.5,
+        }),
+      ),
+    });
+    await expect(withCredits.account('synthetic-grant-token')).resolves.toMatchObject({
+      grant_id: 'grant-1',
+      credits: 1250.5,
+    });
+
+    const withoutCredits = new NewApiAccountClient({
+      issuer: 'https://newapi.example.test',
+      clientId: 'canvas',
+      instanceId: 'test',
+      redirectUri: 'http://localhost/v1/auth/newapi/callback',
+      fetchImpl: vi.fn(async () =>
+        Response.json({
+          user: { id: '42', status: 'active' },
+          grant_id: 'grant-1',
+          groups: ['default'],
+        }),
+      ),
+    });
+    const state = await withoutCredits.account('synthetic-grant-token');
+    expect(state.credits).toBeUndefined();
+  });
 });

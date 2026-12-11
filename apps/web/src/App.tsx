@@ -8,7 +8,6 @@ import {
   ImageComparisonCatalogContext,
   type ImageComparisonCatalog,
 } from './workspace/image-comparison-context';
-import { LocalAgentChatPanel } from './workspace/LocalAgentChatPanel';
 import { useAppNotice } from './use-app-notice';
 import { useNodeFocusOffer } from './use-node-focus-offer';
 import { mergeRemoteCanvasRuntime, remoteCanvasMatches } from './canvas-remote-sync';
@@ -203,7 +202,8 @@ import { downloadProjectExport, fetchProjectExport, type ProjectExportKind } fro
 import { ProjectHub } from './ProjectHub';
 import { CommandPalette, type CommandPaletteCommand } from './CommandPalette';
 import { AppNavigation } from './navigation';
-import { AccountMenu, AccountProvider } from './navigation/AccountMenu';
+import { AccountMenu, AccountProvider, useAccountActions } from './navigation/AccountMenu';
+import { UserCreditsBadge } from './navigation/UserCreditsBadge';
 import { ManagementPage } from './management';
 import { AuthenticationPage } from './authentication/AuthenticationPage';
 import { PublicAssetSharePage } from './pages/PublicAssetSharePage';
@@ -255,7 +255,12 @@ import { AppQueryProvider } from './query/client';
 import { createOperationLogId, recordOperationLog } from './operation-log';
 import { SessionLoading } from './startup/SessionLoading';
 import { usePlatformModelCatalogQuery, useCustomGroupsModelQuery } from './query/models';
-import { useAutomaticAccountSync } from './query/account-sync';
+import {
+  fetchNewApiAccount,
+  newApiAccountQueryKey,
+  useAutomaticAccountSync,
+  useNewApiAccountQuery,
+} from './query/account-sync';
 import {
   useCustomApiGroupsStore,
   getCustomApiVisibleForUsers,
@@ -838,6 +843,9 @@ function WorkspaceApp({
   /** 当前新建操作的偏好读取错误，避免被随后的“节点已添加”通知覆盖。 */
   const nodePreferenceNoticeRef = useRef<string | null>(null);
   const queryClient = useQueryClient();
+  const accountActions = useAccountActions();
+  const accountActionsRef = useRef(accountActions);
+  accountActionsRef.current = accountActions;
   const platformModelsQuery = usePlatformModelCatalogQuery(authUser?.id);
   const customApiConfig = useCustomApiGroupsStore((s) => s.config);
   const customGroupsQueries = useCustomGroupsModelQuery(customApiConfig);
@@ -925,8 +933,6 @@ function WorkspaceApp({
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [showAgentConnections, setShowAgentConnections] = useState(false);
   useEffect(() => setShowAgentConnections(false), [projectId, authUser?.id]);
-  const [showLocalAgentChat, setShowLocalAgentChat] = useState(false);
-  useEffect(() => setShowLocalAgentChat(false), [projectId, authUser?.id]);
   const isResourceCollapsed = useWorkspacePreferences((state) => state.isResourcePanelCollapsed);
   const setIsResourceCollapsed = useWorkspacePreferences(
     (state) => state.setResourcePanelCollapsed,
@@ -4403,6 +4409,14 @@ function WorkspaceApp({
         }));
       }
       if (
+        origin === 'live' &&
+        currentRun !== undefined &&
+        isActiveRunStatus(currentRun.status) &&
+        !isActiveRunStatus(run.status)
+      ) {
+        accountActionsRef.current?.onRefreshCredits?.();
+      }
+      if (
         run.status === 'failed' &&
         run.error &&
         run.providerJob?.payload?.refundStatus &&
@@ -6184,13 +6198,20 @@ function WorkspaceApp({
             id="mobile-workspace-menu"
             kind="menu"
             restoreFocusRef={
-              showCommandPalette || showSettings || showAgentConnections || showLocalAgentChat
+              showCommandPalette || showSettings || showAgentConnections
                 ? undefined
                 : mobileMenuTriggerRef
             }
             onClose={() => setShowMobileMenu(false)}
           >
             <div className="topbar-actions">
+              {authUser && (
+                <UserCreditsBadge
+                  credits={accountActions?.credits}
+                  refreshing={accountActions?.creditsRefreshing}
+                  onRefresh={accountActions?.onRefreshCredits}
+                />
+              )}
               <div className="topbar-tool-cluster" aria-label="画布编辑工具">
                 <UiButton
                   type="button"
@@ -6279,19 +6300,6 @@ function WorkspaceApp({
                 }}
               >
                 Agent
-              </UiButton>
-              <UiButton
-                type="button"
-                className="icon-button topbar-text-button"
-                aria-label="打开本地 Agent 聊天"
-                title="本地 Agent 聊天"
-                disabled={!isCanvasReady || isProjectLoading || !authUser}
-                onClick={() => {
-                  setShowMobileMenu(false);
-                  setShowLocalAgentChat(true);
-                }}
-              >
-                本地 Agent
               </UiButton>
               <UiButton
                 type="button"
@@ -6419,14 +6427,6 @@ function WorkspaceApp({
             projectId={projectId}
             open={showAgentConnections}
             onClose={() => setShowAgentConnections(false)}
-          />
-        ) : null}
-        {projectId ? (
-          <LocalAgentChatPanel
-            projectId={projectId}
-            open={showLocalAgentChat}
-            onClose={() => setShowLocalAgentChat(false)}
-            saveCanvas={saveCanvas}
           />
         ) : null}
 
@@ -6951,6 +6951,8 @@ function AppContent() {
   const [authLoading, setAuthLoading] = useState(true);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   useAutomaticAccountSync(authSession?.user.id, !authLoading, setAuthNotice);
+  const accountQuery = useNewApiAccountQuery(authSession?.user.id);
+  const [creditsRefreshing, setCreditsRefreshing] = useState(false);
   /** 监听回调使用最新身份，续期/资料变更不清空同一用户的项目缓存。 */
   const authSessionRef = useRef(authSession);
   authSessionRef.current = authSession;
@@ -7110,13 +7112,43 @@ function AppContent() {
       });
   }, [navigate, queryClient]);
 
+  const handleRefreshCredits = useCallback(() => {
+    const userId = authSessionRef.current?.user.id;
+    const generation = getAuthSessionGeneration();
+    if (!userId) return;
+    setCreditsRefreshing(true);
+    void fetchNewApiAccount(undefined, { forceRefresh: true })
+      .then((updated) => {
+        if (generation !== getAuthSessionGeneration() || authSessionRef.current?.user.id !== userId)
+          return;
+        queryClient.setQueryData(newApiAccountQueryKey(userId), updated);
+      })
+      .catch(() => {
+        // 静默回退现有缓存积分，不打断用户当前画布或页面操作。
+      })
+      .finally(() => {
+        setCreditsRefreshing(false);
+      });
+  }, [queryClient]);
+
   const accountActions = useMemo(
     () => ({
       user: authSession?.user ?? null,
+      credits: accountQuery.data?.credits,
+      creditsRefreshing: creditsRefreshing || accountQuery.isFetching,
+      onRefreshCredits: handleRefreshCredits,
       onRequestLogin: () => handleRequestLogin(),
       onLogout: handleLogout,
     }),
-    [authSession?.user, handleRequestLogin, handleLogout],
+    [
+      accountQuery.data?.credits,
+      accountQuery.isFetching,
+      authSession?.user,
+      creditsRefreshing,
+      handleLogout,
+      handleRefreshCredits,
+      handleRequestLogin,
+    ],
   );
 
   return (

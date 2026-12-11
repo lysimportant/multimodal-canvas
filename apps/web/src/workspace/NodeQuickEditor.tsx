@@ -2705,7 +2705,7 @@ function NodeParameterSelect({
                   </div>
                 )}
                 <div className="node-parameter-price-caption">
-                  当前分组折后参考价（来源：New API）
+                  当前分组折后参考积分（来源：New API）
                 </div>
                 <div className="node-parameter-price-headline">{hoveredPricing.headline}</div>
                 {hoveredPricing.tiers && hoveredPricing.tiers.length > 0 && (

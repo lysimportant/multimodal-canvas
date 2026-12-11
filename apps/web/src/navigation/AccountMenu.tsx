@@ -26,6 +26,9 @@ import './account-menu.css';
 /** 全站账户入口的状态与显式动作；打开菜单不修改会话。 */
 export type AccountActions = {
   user: AuthUser | null;
+  credits?: number;
+  creditsRefreshing?: boolean;
+  onRefreshCredits?: () => void;
   onRequestLogin: () => void;
   onLogout: () => void;
 };

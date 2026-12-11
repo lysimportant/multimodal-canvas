@@ -33,10 +33,16 @@ const bootstrapRepairSchema = z.object({
 
 /** 登录检查与续期触发逐组全量同步的最短间隔；大于 15 分钟访问令牌续期周期，避免每次后台续期串行重拉全部分组，期间仍实时复核上游授权与分组集合变化。 */
 export const AUTH_SYNC_INTERVAL_MS = 30 * 60 * 1_000;
+/** 状态接口轻量读取上游剩余积分的短时内存缓存，避免新增数据库迁移同时减少重复请求。 */
+const CREDITS_CACHE_TTL_MS = 5_000;
 
 /** 稳定身份、加密授权与本人分组映射；所有远端操作限定在部署配置的单个实例。 */
 export class NewApiAccountService {
   private readonly unavailableRecoveries = new Map<string, Promise<NewApiIdentity>>();
+  private readonly creditsCache = new Map<
+    string,
+    { grantId: string; credits: number; fetchedAt: number }
+  >();
 
   get globalStore() {
     return new GlobalStoreAccount(this.options.prisma, this.options.keyring);
@@ -181,6 +187,7 @@ export class NewApiAccountService {
       },
       { maxWait: 30_000, timeout: 30_000 },
     );
+    this.creditsCache.delete(identity.userId);
     try {
       await this.synchronize(identity.userId);
     } catch (error) {
@@ -243,6 +250,7 @@ export class NewApiAccountService {
     }
     if (state.user.id !== identity.externalUserId || state.grant_id !== identity.grantId)
       throw new NewApiAccountError('identity_changed', 'New API 账号已变化，请重新登录', 401);
+    this.recordCredits(userId, identity.grantId, state.credits);
     await this.persistVerifiedGrantExpiry(identity, state.expires_at);
     const upstream = new Set(state.groups.filter((group) => group !== '神秘分组'));
     const local = await this.options.prisma.newApiGroupBinding.findMany({
@@ -297,6 +305,7 @@ export class NewApiAccountService {
     }
     if (state.user.id !== identity.externalUserId || state.grant_id !== identity.grantId)
       throw new NewApiAccountError('identity_changed', 'New API 账号已变化，请重新登录', 401);
+    this.recordCredits(userId, identity.grantId, state.credits);
     await this.persistVerifiedGrantExpiry(identity, state.expires_at);
     const upstream = new Set(state.groups.filter((group) => group !== '神秘分组'));
     const local = await this.options.prisma.newApiGroupBinding.findMany({
@@ -322,6 +331,7 @@ export class NewApiAccountService {
     }
     if (state.user.id !== identity.externalUserId || state.grant_id !== identity.grantId)
       throw new NewApiAccountError('identity_changed', 'New API 账号已变化，请重新登录', 401);
+    this.recordCredits(userId, identity.grantId, state.credits);
     if (!(await this.isSynchronizationCurrent(identity, synchronizedAt)))
       return this.status(userId);
     await this.persistVerifiedGrantExpiry(identity, state.expires_at, synchronizedAt);
@@ -808,9 +818,41 @@ export class NewApiAccountService {
     });
   }
 
+  /** 仅记录与当前有效授权匹配的有限数值积分，不从旧会话串读余额。 */
+  private recordCredits(userId: string, grantId: string, credits: number | undefined): void {
+    if (typeof credits !== 'number' || !Number.isFinite(credits)) return;
+    this.creditsCache.set(userId, { grantId, credits, fetchedAt: Date.now() });
+  }
+
   /** 本人分组状态的公开投影；不返回 grant、Key、指纹、尾号或管理地址。 */
-  async status(userId: string) {
+  async status(
+    userId: string,
+    options?: { refreshCredits?: boolean; forceRefreshCredits?: boolean },
+  ) {
     const identity = await this.identity(userId);
+    let cached = this.creditsCache.get(userId);
+    if (cached && cached.grantId !== identity.grantId) {
+      this.creditsCache.delete(userId);
+      cached = undefined;
+    }
+    if (
+      options?.refreshCredits &&
+      identity.status === 'active' &&
+      (!cached ||
+        options.forceRefreshCredits ||
+        Date.now() - cached.fetchedAt >= CREDITS_CACHE_TTL_MS)
+    ) {
+      try {
+        const token = this.options.keyring.decrypt(identity.encryptedGrant).plaintext;
+        const state = await this.options.client.account(token);
+        if (state.user.id === identity.externalUserId && state.grant_id === identity.grantId) {
+          this.recordCredits(userId, identity.grantId, state.credits);
+          cached = this.creditsCache.get(userId);
+        }
+      } catch {
+        // 积分仅作展示投影，上游瞬态不可用时回退最近一次同一授权的缓存值，不阻塞账号状态读取。
+      }
+    }
     const groups = await this.options.prisma.newApiGroupBinding.findMany({
       where: {
         identityId: identity.id,
@@ -828,6 +870,7 @@ export class NewApiAccountService {
       status: identity.status,
       syncedAt: identity.syncedAt?.toISOString(),
       error: identity.syncError ?? undefined,
+      ...(cached && cached.grantId === identity.grantId ? { credits: cached.credits } : {}),
       groups: groups.map((group) => ({
         group: group.group,
         credentialId: group.credentialId ?? undefined,
@@ -1296,6 +1339,7 @@ export class NewApiAccountService {
 
   /** 撤销立即使本地会话和未发送执行失效；远端失败保留错误以便重试原撤销。 */
   async revoke(userId: string): Promise<void> {
+    this.creditsCache.delete(userId);
     const identity = await this.options.prisma.newApiIdentity.findUnique({ where: { userId } });
     if (
       !identity ||

@@ -12,6 +12,7 @@ export type NewApiAccount = {
   status: string;
   syncedAt?: string;
   error?: string;
+  credits?: number;
   groups: Array<{
     group: string;
     credentialId?: string;
@@ -57,9 +58,15 @@ async function readAccountResponse(response: Response): Promise<NewApiAccount> {
   return account;
 }
 
-export async function fetchNewApiAccount(signal?: AbortSignal): Promise<NewApiAccount> {
+export async function fetchNewApiAccount(
+  signal?: AbortSignal,
+  options?: { forceRefresh?: boolean },
+): Promise<NewApiAccount> {
+  const url = options?.forceRefresh
+    ? `${API_BASE_URL}/v1/account/newapi?refresh=1`
+    : `${API_BASE_URL}/v1/account/newapi`;
   const response = await apiFetch(
-    `${API_BASE_URL}/v1/account/newapi`,
+    url,
     { signal },
     { expectedAuthGeneration: getAuthSessionGeneration(), skipUnauthorized: true },
   );

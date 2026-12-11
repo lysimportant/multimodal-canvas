@@ -108,7 +108,11 @@ export function registerNewApiAccountRoutes(
       ])
       .redirect(new URL(result.returnPath, service.options.webUrl).toString());
   });
-  app.get('/v1/account/newapi', async (request) => service.status(userId(request)));
+  app.get('/v1/account/newapi', async (request) => {
+    const query = request.query as { refresh?: unknown } | undefined;
+    const force = query?.refresh === '1' || query?.refresh === 'true';
+    return service.status(userId(request), { refreshCredits: true, forceRefreshCredits: force });
+  });
   app.get('/v1/account/globalstore/models', async (request, reply) => {
     reply.header('cache-control', 'no-store');
     return service.globalStore.get(userId(request));

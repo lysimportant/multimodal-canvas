@@ -29,6 +29,7 @@ import { PUBLIC_API_CATALOG_URL } from '../workspace/contracts';
 import './app-navigation.css';
 
 import { AccountMenu, useAccountActions } from './AccountMenu';
+import { UserCreditsBadge } from './UserCreditsBadge';
 
 /** 主菜单路由及用于当前页面高亮的元数据。 */
 type NavigationItem = {
@@ -237,6 +238,13 @@ export function AppNavigation({
         </div>
 
         <div className="mc-navigation-actions">
+          {account?.user && !className.includes('mc-canvas-navigation') && (
+            <UserCreditsBadge
+              credits={account.credits}
+              refreshing={account.creditsRefreshing}
+              onRefresh={account.onRefreshCredits}
+            />
+          )}
           {actions}
           <AppLink
             className={`mc-navigation-header-link${route.id === 'contact' ? ' is-active' : ''}`}

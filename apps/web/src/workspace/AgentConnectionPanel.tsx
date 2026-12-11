@@ -269,9 +269,6 @@ function ConnectionSession({
       ].join('\n')
     : '';
 
-  // 桥接程序由浏览器直连本机，不再经由画布 API 中继，因此命令固定为本地模式。
-  const bridgeTemplate = 'node canvas-bridge.js --local --no-token --agent claude';
-
   return (
     <Drawer
       open={!closed}
@@ -399,39 +396,6 @@ function ConnectionSession({
                       />
                       <Button onClick={() => void copy(antigravityTemplate, 'Antigravity 配置')}>
                         复制 Antigravity 配置
-                      </Button>
-                    </>
-                  ),
-                },
-                {
-                  key: 'bridge',
-                  label: 'Canvas Bridge',
-                  children: (
-                    <>
-                      <Typography.Paragraph>
-                        下载桥接程序后，在命令行运行下方命令，本地服务地址为
-                        http://127.0.0.1:17871，然后到画布「本地 Agent」侧栏点连接。命令已带
-                        --no-token，不需要令牌，首次连接会自动记住画布页面来源。
-                      </Typography.Paragraph>
-                      <Button
-                        onClick={() => {
-                          const a = document.createElement('a');
-                          a.href = `${API_BASE_URL.replace(/\/$/, '')}/v1/agent-bridge/download`;
-                          a.download = 'canvas-bridge.js';
-                          a.click();
-                        }}
-                      >
-                        下载桥接程序
-                      </Button>
-                      <Input.TextArea
-                        className="agent-connection-template"
-                        aria-label="桥接程序启动命令"
-                        readOnly
-                        value={bridgeTemplate}
-                        rows={3}
-                      />
-                      <Button onClick={() => void copy(bridgeTemplate, '桥接命令')}>
-                        复制启动命令
                       </Button>
                     </>
                   ),

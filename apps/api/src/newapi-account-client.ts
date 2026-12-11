@@ -63,6 +63,8 @@ export const newApiAccountStateSchema = z.object({
   /** 新版上游返回滚动续期后的权威期限；旧上游省略时保持原期限。 */
   expires_at: z.string().datetime().optional(),
   groups: z.array(z.string().min(1)).max(1024),
+  /** 新版上游按 1 元 = 100 积分投影的当前剩余积分。 */
+  credits: z.number().finite().optional(),
 });
 
 /** 同组管理关系只能恢复原令牌；权限修订不包含余额和价格变动。 */
