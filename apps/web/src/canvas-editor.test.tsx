@@ -1757,10 +1757,10 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
 
       const dialog = await screen.findByRole('dialog');
       expect(dialog).toHaveTextContent('删除分组「待删分组」');
-      const checkbox = within(dialog).getByRole('checkbox', {
-        name: /同时永久删除关联的 1 项素材/,
-      });
-      expect(checkbox).toBeChecked();
+      expect(dialog).toHaveTextContent(
+        '同时永久删除关联的 1 项素材（同步清除本地与 R2 文件，不可恢复）',
+      );
+      expect(within(dialog).queryByRole('checkbox')).not.toBeInTheDocument();
 
       await user.click(within(dialog).getByRole('button', { name: '确认删除' }));
 

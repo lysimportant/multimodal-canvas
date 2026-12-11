@@ -21,6 +21,10 @@
   white-space: nowrap;
 }
 
+.mobile-workspace-panel .mc-user-credits-badge {
+  grid-column: 1 / -1;
+}
+
 .mc-user-credits-badge:hover:not(:disabled),
 .mc-user-credits-badge:focus-visible:not(:disabled) {
   background: var(--mc-surface, #ffffff);

@@ -9,13 +9,13 @@ export type UserCreditsBadgeProps = {
 };
 
 const creditNumberFormatter = new Intl.NumberFormat('zh-CN', {
-  maximumFractionDigits: 2,
+  maximumFractionDigits: 0,
 });
 
-/** 格式化当前账号积分数值（千分位，最多保留两位小数）。 */
+/** 上游已按 1 元 = 100 积分换算；仅四舍五入为整数，并兼容旧 API 的小数积分。 */
 export function formatCreditsDisplay(credits: number): string {
-  const normalized = Math.abs(credits) < 1e-9 ? 0 : credits;
-  return creditNumberFormatter.format(normalized);
+  const rounded = Math.round(credits);
+  return creditNumberFormatter.format(rounded === 0 ? 0 : rounded);
 }
 
 /** 展示当前登录用户的实时剩余积分，支持点击手动刷新。 */

@@ -818,10 +818,15 @@ export class NewApiAccountService {
     });
   }
 
-  /** 仅记录与当前有效授权匹配的有限数值积分，不从旧会话串读余额。 */
+  /** 上游已按 1 元 = 100 积分换算；缓存整数展示投影，不修改上游余额或扣费。 */
   private recordCredits(userId: string, grantId: string, credits: number | undefined): void {
     if (typeof credits !== 'number' || !Number.isFinite(credits)) return;
-    this.creditsCache.set(userId, { grantId, credits, fetchedAt: Date.now() });
+    const rounded = Math.round(credits);
+    this.creditsCache.set(userId, {
+      grantId,
+      credits: rounded === 0 ? 0 : rounded,
+      fetchedAt: Date.now(),
+    });
   }
 
   /** 本人分组状态的公开投影；不返回 grant、Key、指纹、尾号或管理地址。 */

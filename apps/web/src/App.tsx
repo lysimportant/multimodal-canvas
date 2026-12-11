@@ -16,7 +16,7 @@ import { arrangeCanvasNodes } from './canvas-auto-arrange';
 import './workspace/canvas-arrange-button.css';
 import { MobileWorkspacePanel, useMobileWorkspace } from './workspace/MobileWorkspacePanel';
 import { CanvasPersistence, sameCanvasContent, type CanvasSnapshot } from './canvas-persistence';
-import { Alert, App as AntdApp, Checkbox, ConfigProvider, Dropdown, Modal, Typography } from 'antd';
+import { Alert, App as AntdApp, ConfigProvider, Dropdown, Modal, Typography } from 'antd';
 import { Input as UiInput, Button as UiButton, type FilePickerHandle } from '@multimodal-canvas/ui';
 import {
   Archive,
@@ -948,12 +948,10 @@ function WorkspaceApp({
   const [showAgentConnections, setShowAgentConnections] = useState(false);
   useEffect(() => setShowAgentConnections(false), [projectId, authUser?.id]);
   const [deleteConfirmation, setDeleteConfirmation] = useState<PendingCanvasDelete | null>(null);
-  const [deleteAssetsChecked, setDeleteAssetsChecked] = useState(true);
   const [isDeletingSelection, setIsDeletingSelection] = useState(false);
   const deletingSelectionRef = useRef(false);
   useEffect(() => {
     setDeleteConfirmation(null);
-    setDeleteAssetsChecked(true);
     setIsDeletingSelection(false);
     deletingSelectionRef.current = false;
   }, [projectId, authUser?.id]);
@@ -4218,7 +4216,6 @@ function WorkspaceApp({
         removableNodes,
         nodesRef.current,
       );
-      setDeleteAssetsChecked(true);
       setDeleteConfirmation({
         kind: removableNodes.length === 1 ? 'single-node' : 'multi-node',
         nodeIds: removableNodes.map((node) => node.id),
@@ -4255,7 +4252,6 @@ function WorkspaceApp({
         memberNodes,
         nodesRef.current,
       );
-      setDeleteAssetsChecked(true);
       setDeleteConfirmation({
         kind: 'group',
         groupId: group.id,
@@ -4271,7 +4267,7 @@ function WorkspaceApp({
     [isNodeBusy, setNotice],
   );
 
-  /** 确认执行节点或分组删除，并按选项同步清除后端本地与 R2 素材文件。 */
+  /** 确认执行节点或分组删除，并按安全清单同步清除后端本地与 R2 素材文件。 */
   const confirmCanvasDelete = useCallback(async () => {
     const pending = deleteConfirmation;
     if (!pending || deletingSelectionRef.current) return;
@@ -4293,7 +4289,7 @@ function WorkspaceApp({
       }
       const { deletableAssetIds } = collectDeletableNodeAssets(liveTargets, nodesRef.current);
       let deletedAssetCount = 0;
-      if (deleteAssetsChecked && deletableAssetIds.length > 0) {
+      if (deletableAssetIds.length > 0) {
         const deletedIds = await permanentlyDeleteAssetIds(deletableAssetIds);
         deletedAssetCount = deletedIds.length;
         if (
@@ -4374,7 +4370,6 @@ function WorkspaceApp({
     }
   }, [
     authUser?.id,
-    deleteAssetsChecked,
     deleteConfirmation,
     initialProject.id,
     isNodeBusy,
@@ -6269,14 +6264,10 @@ function WorkspaceApp({
               </p>
             )}
             {deleteConfirmation.deletableAssetIds.length > 0 && (
-              <Checkbox
-                checked={deleteAssetsChecked}
-                disabled={isDeletingSelection}
-                onChange={(event) => setDeleteAssetsChecked(event.target.checked)}
-              >
+              <p style={{ margin: 0 }}>
                 同时永久删除关联的 {deleteConfirmation.deletableAssetIds.length}{' '}
                 项素材（同步清除本地与 R2 文件，不可恢复）
-              </Checkbox>
+              </p>
             )}
             {deleteConfirmation.sharedAssetIds.length > 0 && (
               <p style={{ margin: 0, fontSize: 12, color: '#64748b' }}>

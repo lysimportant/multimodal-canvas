@@ -329,49 +329,59 @@ describe('New API 登录检查节流同步', () => {
     );
   });
 
-  it('status 按需读取上游 credits，在 TTL 内命中缓存，强制刷新重拉且上游异常时回退缓存', async () => {
-    let clock = now;
-    vi.spyOn(Date, 'now').mockImplementation(() => clock);
-    let creditsValue = 730;
-    let shouldFail = false;
-    const { service, account } = createService({
-      localGroups: [],
-      account: async () => {
-        if (shouldFail) throw new NewApiAccountError('upstream_unavailable', '上游暂不可用', 503);
-        return {
-          user: { id: 'external-1' },
-          grant_id: 'grant-1',
-          groups: [],
-          credits: creditsValue,
-        };
-      },
-    });
+  it.each([
+    [532, 532],
+    [730.55, 731],
+    [9999999340410.55, 9999999340411],
+    [0.49, 0],
+    [-0.49, 0],
+    [-1250.5, -1250],
+  ])(
+    'status 将上游积分 %s 投影为整数 %s，缓存、刷新及失败回退保持一致',
+    async (upstreamCredits, expectedCredits) => {
+      let clock = now;
+      vi.spyOn(Date, 'now').mockImplementation(() => clock);
+      let creditsValue = upstreamCredits;
+      let shouldFail = false;
+      const { service, account } = createService({
+        localGroups: [],
+        account: async () => {
+          if (shouldFail) throw new NewApiAccountError('upstream_unavailable', '上游暂不可用', 503);
+          return {
+            user: { id: 'external-1' },
+            grant_id: 'grant-1',
+            groups: [],
+            credits: creditsValue,
+          };
+        },
+      });
 
-    // 首次读取刷新积分
-    const first = await service.status('user-1', { refreshCredits: true });
-    expect(first.credits).toBe(730);
-    expect(account).toHaveBeenCalledTimes(1);
+      // 首次读取刷新积分
+      const first = await service.status('user-1', { refreshCredits: true });
+      expect(first.credits).toBe(expectedCredits);
+      expect(account).toHaveBeenCalledTimes(1);
 
-    // TTL 内命中缓存不重复请求
-    creditsValue = 680;
-    clock += 2_000;
-    const cached = await service.status('user-1', { refreshCredits: true });
-    expect(cached.credits).toBe(730);
-    expect(account).toHaveBeenCalledTimes(1);
+      // TTL 内命中缓存不重复请求
+      creditsValue = 680.49;
+      clock += 2_000;
+      const cached = await service.status('user-1', { refreshCredits: true });
+      expect(cached.credits).toBe(expectedCredits);
+      expect(account).toHaveBeenCalledTimes(1);
 
-    // 强制刷新绕过 TTL
-    const forced = await service.status('user-1', {
-      refreshCredits: true,
-      forceRefreshCredits: true,
-    });
-    expect(forced.credits).toBe(680);
-    expect(account).toHaveBeenCalledTimes(2);
+      // 强制刷新绕过 TTL
+      const forced = await service.status('user-1', {
+        refreshCredits: true,
+        forceRefreshCredits: true,
+      });
+      expect(forced.credits).toBe(680);
+      expect(account).toHaveBeenCalledTimes(2);
 
-    // TTL 过期但上游瞬态故障时回退缓存值且不抛错
-    clock += 10_000;
-    shouldFail = true;
-    const fallback = await service.status('user-1', { refreshCredits: true });
-    expect(fallback.credits).toBe(680);
-    expect(account).toHaveBeenCalledTimes(3);
-  });
+      // TTL 过期但上游瞬态故障时回退缓存值且不抛错
+      clock += 10_000;
+      shouldFail = true;
+      const fallback = await service.status('user-1', { refreshCredits: true });
+      expect(fallback.credits).toBe(680);
+      expect(account).toHaveBeenCalledTimes(3);
+    },
+  );
 });

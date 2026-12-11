@@ -199,7 +199,14 @@ describe('AppNavigation', () => {
     );
   });
 
-  it('已登录且提供积分时在右上角操作区最左侧显示当前积分并支持点击刷新', async () => {
+  it.each([
+    [532, '532'],
+    [1250.5, '1,251'],
+    [9999999340410.55, '9,999,999,340,411'],
+    [0.49, '0'],
+    [-0.49, '0'],
+    [-1250.5, '-1,250'],
+  ])('上游积分 %s 显示为整数 %s 并支持点击刷新', async (credits, displayed) => {
     const user = userEvent.setup();
     const onRefreshCredits = vi.fn();
     render(
@@ -211,7 +218,7 @@ describe('AppNavigation', () => {
             status: 'active',
             createdAt: '2026-01-01T00:00:00Z',
           },
-          credits: 1250,
+          credits,
           onRefreshCredits,
           onRequestLogin: vi.fn(),
           onLogout: vi.fn(),
@@ -222,8 +229,10 @@ describe('AppNavigation', () => {
     );
 
     const actions = document.querySelector('.mc-navigation-actions');
-    expect(actions?.firstElementChild).toHaveTextContent('1,250 积分');
-    const creditsButton = screen.getByRole('button', { name: '当前积分 1,250 积分，点击刷新' });
+    expect(actions?.firstElementChild).toHaveTextContent(`${displayed} 积分`);
+    const creditsButton = screen.getByRole('button', {
+      name: `当前积分 ${displayed} 积分，点击刷新`,
+    });
     await user.click(creditsButton);
     expect(onRefreshCredits).toHaveBeenCalledOnce();
   });
