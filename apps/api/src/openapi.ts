@@ -704,6 +704,13 @@ const runResultSchema = {
       description: '结果是否来自明确标记的 Mock/预览路径。',
     },
     asset: runResultAssetSchema,
+    imageAssets: {
+      type: 'array',
+      minItems: 2,
+      maxItems: 4,
+      description: '多图结果，按返回顺序包含首图及其余图片，每张均已归档并固定版本。',
+      items: { ...runResultAssetSchema, required: ['assetId', 'version'] },
+    },
     promptOptimization: {
       type: 'object',
       required: ['promptDocument'],

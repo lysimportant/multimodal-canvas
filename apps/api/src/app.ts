@@ -419,6 +419,7 @@ type PublicRunResult = {
   /** Mock 预览结果必须明确标记，不能被误认为真实供应商输出。 */
   simulated?: boolean;
   asset?: PublicRunResultAsset;
+  imageAssets?: PublicRunResultAsset[];
   /** 仅返回冻结提及元数据，不返回媒体内容、URL 或凭据。 */
   promptMentions?: FrozenPromptMention[];
 };
@@ -5578,6 +5579,9 @@ function toPublicRunRecord(run: RunRecord): PublicRunRecord {
             inputCount: result.inputCount,
             ...(result.simulated !== undefined ? { simulated: result.simulated } : {}),
             ...(result.asset ? { asset: toPublicRunResultAsset(result.asset) } : {}),
+            ...(result.imageAssets
+              ? { imageAssets: result.imageAssets.map(toPublicRunResultAsset) }
+              : {}),
             ...(result.promptMentions && result.promptMentions.length > 0
               ? { promptMentions: result.promptMentions.map((mention) => ({ ...mention })) }
               : {}),

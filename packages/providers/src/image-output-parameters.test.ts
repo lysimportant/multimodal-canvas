@@ -68,6 +68,125 @@ function imageProvider() {
   };
 }
 
+describe('标准同步 Images 批量输出', () => {
+  const first = { url: 'https://cdn.example.test/first.png' };
+  const second = { b64_json: 'dHdv', format: 'jpeg' };
+
+  it.each([false, true])('四张只发一次 POST，按序保留图片及请求元数据 (edit=%s)', async (edit) => {
+    const { provider, fetchImpl } = imageProvider();
+    fetchImpl.mockResolvedValueOnce(
+      Response.json(
+        {
+          data: [first, second, { url: 'https://cdn.example.test/third.png' }, { base64: 'NA==' }],
+          output_format: 'webp',
+          usage: { images: 4 },
+        },
+        { headers: { 'x-request-id': 'synthetic-image-batch' } },
+      ),
+    );
+    const result = await provider.execute({
+      snapshot: imageSnapshot({ n: 4 }, edit),
+      acceptImageBatch: true,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchImpl.mock.calls[0]!;
+    expect(url).toBe(`https://newapi.example.test/v1/images/${edit ? 'edits' : 'generations'}`);
+    expect(init?.method).toBe('POST');
+    const body = edit
+      ? Object.fromEntries((init!.body as FormData).entries())
+      : JSON.parse(init!.body as string);
+    expect(body.n).toBe(edit ? '4' : 4);
+    expect(body).not.toHaveProperty('acceptImageBatch');
+    const meta = { mediaType: 'image', format: 'webp', mimeType: 'image/webp' };
+    expect(result.output).toEqual({ ...meta, kind: 'url', url: first.url });
+    expect(result.additionalImages).toEqual([
+      { ...meta, kind: 'base64', base64: 'dHdv' },
+      { ...meta, kind: 'url', url: 'https://cdn.example.test/third.png' },
+      { ...meta, kind: 'base64', base64: 'NA==' },
+    ]);
+    expect(result.providerJob?.payload).toMatchObject({ requestId: 'synthetic-image-batch' });
+    expect(result.usage).toEqual({ metadata: { images: 4 } });
+  });
+
+  it.each([1, 2, 3])('返回 %i 张时保留逐项格式，单图不新增字段', async (n) => {
+    const { provider, fetchImpl } = imageProvider();
+    const data = [first, second, { url: 'data:image/webp;base64,Mw==' }].slice(0, n);
+    fetchImpl.mockResolvedValueOnce(Response.json({ data }));
+    const result = await provider.execute({
+      snapshot: imageSnapshot({ n }),
+      acceptImageBatch: true,
+    });
+    expect(result.output).toMatchObject({ url: first.url, mimeType: 'image/png' });
+    if (n === 1) expect(result).not.toHaveProperty('additionalImages');
+    else {
+      expect(result.additionalImages).toHaveLength(n - 1);
+      expect(result.additionalImages?.[0]).toMatchObject({
+        mimeType: 'image/jpeg',
+        base64: 'dHdv',
+      });
+      if (n === 3) expect(result.additionalImages?.[1]).toMatchObject({ mimeType: 'image/webp' });
+    }
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([0, 5, 1.5, '2', null])('批量接收时非法 n=%j 在发送前拒绝', async (n) => {
+    const { provider, fetchImpl } = imageProvider();
+    await expect(
+      provider.execute({ snapshot: imageSnapshot({ n }), acceptImageBatch: true }),
+    ).rejects.toMatchObject({ code: 'INVALID_PROVIDER_PARAMETER', retryable: false });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { data: [], code: 'PROVIDER_OUTPUT_CARDINALITY_UNSUPPORTED' },
+    { data: Array(5).fill(first), code: 'PROVIDER_OUTPUT_CARDINALITY_UNSUPPORTED' },
+    { data: [first, { ...first, b64_json: '!' }], code: 'PROVIDER_OUTPUT_BASE64_INVALID' },
+    {
+      data: [first, { ...second, mime_type: 'audio/mpeg' }],
+      code: 'PROVIDER_OUTPUT_MIME_MISMATCH',
+    },
+    { data: [first, null, second], code: undefined },
+  ])('异常响应整批失败，保留请求身份且不重试 %#', async ({ data, code }) => {
+    const { provider, fetchImpl } = imageProvider();
+    fetchImpl.mockResolvedValueOnce(
+      Response.json({ data }, { headers: { 'x-request-id': 'synthetic-bad-batch' } }),
+    );
+    const reportProgress = vi.fn();
+    await expect(
+      provider.execute({
+        snapshot: imageSnapshot({ n: 3 }),
+        acceptImageBatch: true,
+        reportProgress,
+      }),
+    ).rejects.toMatchObject({ code, retryable: false, requestId: 'synthetic-bad-batch' });
+    expect(reportProgress).not.toHaveBeenCalled();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['chat', 'stream'])('开启批量也不放宽 %s 的单图限制', async (path) => {
+    const { provider, fetchImpl } = imageProvider();
+    const snapshot = imageSnapshot(path === 'stream' ? { stream: true } : {});
+    if (path === 'chat') snapshot.modelAlias = 'gemini-3-pro-image-preview';
+    const data = [first, second];
+    const payload = path === 'chat' ? { choices: [{ message: { images: data } }] } : { data };
+    fetchImpl.mockResolvedValueOnce(Response.json(payload));
+    await expect(provider.execute({ snapshot, acceptImageBatch: true })).rejects.toMatchObject({
+      code: 'PROVIDER_OUTPUT_CARDINALITY_UNSUPPORTED',
+      retryable: false,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([undefined, false])('未启用批量接收时仍拒绝多图 (%s)', async (acceptImageBatch) => {
+    const { provider, fetchImpl } = imageProvider();
+    fetchImpl.mockResolvedValueOnce(Response.json({ data: [first, second] }));
+    await expect(
+      provider.execute({ snapshot: imageSnapshot({ n: 2 }), acceptImageBatch }),
+    ).rejects.toMatchObject({ code: 'PROVIDER_OUTPUT_CARDINALITY_UNSUPPORTED', retryable: false });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+});
+
 /** 八种现有比例的预期像素，短边按 16 像素对齐，不依赖被测算法计算期望值。 */
 const cases = [
   ['1k', '1:1', '1024x1024'],

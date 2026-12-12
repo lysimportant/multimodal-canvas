@@ -22,6 +22,7 @@ import {
   type RunSnapshot,
   type RunStatus,
 } from '@multimodal-canvas/domain';
+import { appendImageResultNodes } from './image-result-nodes';
 import { mergeNodeTimings, parseStoredNodeTimings } from './node-timings';
 import type {
   ObservableRequestPromptSendStatus,
@@ -259,7 +260,13 @@ export class WorkerPrismaRunPersistence implements RunPersistence {
           ? { error: { message: input.error } as Prisma.InputJsonValue }
           : {}),
     };
-    if (!input.nodeTimings) {
+    const imageResult =
+      input.status === 'succeeded' &&
+      input.result?.mediaType === 'image' &&
+      (input.result.imageAssets?.length ?? 0) >= 2
+        ? input.result
+        : undefined;
+    if (!input.nodeTimings && !imageResult) {
       return this.prisma.run.update({ where: { id: runId }, data });
     }
     // 时间写入必须单调：在同一事务里锁定 Run 行后再按「最早时刻优先」合并，
@@ -268,8 +275,16 @@ export class WorkerPrismaRunPersistence implements RunPersistence {
       await transaction.$queryRaw`SELECT "id" FROM "runs" WHERE "id" = ${runId}::uuid FOR UPDATE`;
       const current = await transaction.run.findUnique({
         where: { id: runId },
-        select: { nodeTimings: true, snapshot: true },
+        select: {
+          nodeTimings: true,
+          snapshot: true,
+          ...(imageResult ? { projectId: true, result: true } : {}),
+        },
       });
+      if (imageResult && current) {
+        await appendImageResultNodes(transaction, runId, current, imageResult);
+      }
+      if (!input.nodeTimings) return transaction.run.update({ where: { id: runId }, data });
       const existingTimings = parseStoredNodeTimings(current?.nodeTimings);
       const archivedResult = runResultSchema.safeParse(input.providerJob?.payload?.result);
       if (

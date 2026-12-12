@@ -4624,6 +4624,8 @@ function WorkspaceApp({
       if (resultAssetKey && !refreshedResultAssetKeysRef.current.has(resultAssetKey)) {
         refreshedResultAssetKeysRef.current.add(resultAssetKey);
         void loadAssets();
+        // 多图节点由 Worker 同事务创建。只读新修订，沿用现有本地编辑冲突保护。
+        if (origin !== 'restore' && run.result?.imageAssets?.length) void synchronizeRemoteCanvas();
       }
       const hasResultAsset = Boolean(run.result?.asset);
       setNodes((current) => {
@@ -4681,7 +4683,7 @@ function WorkspaceApp({
           : updated;
       });
     },
-    [loadAssets, nodeRunControlStore, setNodes],
+    [loadAssets, nodeRunControlStore, setNodes, synchronizeRemoteCanvas],
   );
 
   /**

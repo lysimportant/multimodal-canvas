@@ -198,6 +198,8 @@ export type ProviderJobUpdate = Partial<ProviderJob> & Pick<ProviderJob, 'provid
 
 /** New API 执行输入，包含已有任务恢复与本地持久化回调。 */
 export type NewApiProviderRequest = MockProviderRequest & {
+  /** 调用方可逐张归档标准同步 Images 响应；不改变请求中的 n。 */
+  acceptImageBatch?: boolean;
   /**
    * 调用方的协作取消信号。信号只终止本地请求、轮询和下载，不会猜测
    * 或伪造供应商的远程取消接口；已提交的视频任务仍通过 `providerJob`
@@ -350,7 +352,7 @@ export type VideoProviderOutput =
 
 export type ProviderOutput = StandardProviderOutput | VideoProviderOutput;
 
-type ImageProviderOutput = Extract<ProviderOutput, { kind: 'url' | 'base64' }> & {
+export type ImageProviderOutput = Extract<ProviderOutput, { kind: 'url' | 'base64' }> & {
   mediaType: 'image';
 };
 
@@ -371,6 +373,8 @@ export type ProviderUsage = {
 export type ProviderExecution<Output extends ProviderOutput = ProviderOutput> = {
   result: RunResult;
   output: Output;
+  /** 首张仍在 output，后续图片按上游顺序排列；单图不返回此字段。 */
+  additionalImages?: ImageProviderOutput[];
   providerJob?: ProviderJobUpdate;
   usage?: ProviderUsage;
 };
@@ -541,6 +545,7 @@ export class NewApiProvider {
     runId,
     attempt,
     onRequestPrompt,
+    acceptImageBatch,
   }: NewApiProviderRequest): Promise<ProviderExecution<StandardProviderOutput>> {
     throwIfProviderSignalAborted(signal);
     const target = snapshot.nodes.find((node) => node.id === snapshot.targetNodeId);
@@ -592,6 +597,17 @@ export class NewApiProvider {
       );
       if (mapping.images.length)
         image2proEditRequest = this.image2proEditRequest(snapshot, mapping);
+    }
+    const imageBatch =
+      acceptImageBatch === true &&
+      selectedImageContract === 'openai-images' &&
+      !image2proEditRequest &&
+      (snapshot.parameters.stream === undefined || snapshot.parameters.stream === false);
+    if (imageBatch) {
+      const { n = 1 } = snapshot.parameters;
+      if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > 4) {
+        throw invalidProviderParameter('image', 'n', '同步图片批量输出仅支持 1–4 的整数');
+      }
     }
     const imageChatRequest =
       target.data.mediaType === 'image' &&
@@ -693,18 +709,22 @@ export class NewApiProvider {
       snapshot.executionBindings?.[snapshot.targetNodeId]?.authority,
     );
     let output: StandardProviderOutput;
+    let additionalImages: ImageProviderOutput[] | undefined;
     try {
-      output =
-        target.data.mediaType === 'text'
-          ? parseTextOutput(response.payload)
-          : target.data.mediaType === 'image'
-            ? imageChatRequest
-              ? parseChatImageOutput(response.payload, snapshot)
-              : parseImageOutput(
-                  response.payload,
-                  image2proEditRequest ? { ...snapshot, parameters: {} } : snapshot,
-                )
-            : parseAudioOutput(response.payload, snapshot);
+      if (imageBatch) {
+        ({ output, additionalImages } = parseImageBatch(response.payload, snapshot));
+      } else if (target.data.mediaType === 'text') {
+        output = parseTextOutput(response.payload);
+      } else if (target.data.mediaType === 'image') {
+        output = imageChatRequest
+          ? parseChatImageOutput(response.payload, snapshot)
+          : parseImageOutput(
+              response.payload,
+              image2proEditRequest ? { ...snapshot, parameters: {} } : snapshot,
+            );
+      } else {
+        output = parseAudioOutput(response.payload, snapshot);
+      }
       await reportProgress?.(100);
       throwIfProviderSignalAborted(signal);
     } catch (error) {
@@ -721,6 +741,7 @@ export class NewApiProvider {
         inputCount: snapshot.inputs.length,
       },
       output,
+      ...(additionalImages ? { additionalImages } : {}),
       ...(response.requestId || response.newApiRequestId
         ? {
             providerJob: {
@@ -4750,15 +4771,44 @@ function extractTextContent(value: unknown): string | undefined {
   return parts.length > 0 ? parts.join('') : undefined;
 }
 
+const mediaCollectionKeys = ['data', 'images', 'output', 'results'] as const;
+
+/** 一次响应只解析一个结果集合，逐项校验通过后才交给调用方，不补发或截断。 */
+function parseImageBatch(
+  payload: unknown,
+  snapshot: RunSnapshot,
+): { output: ImageProviderOutput; additionalImages?: ImageProviderOutput[] } {
+  const items = Array.isArray(payload)
+    ? payload
+    : isRecord(payload)
+      ? mediaCollectionKeys.map((key) => payload[key]).find(Array.isArray)
+      : undefined;
+  if (!items) return { output: parseImageOutput(payload, snapshot) };
+  if (items.length < 1 || items.length > 4) {
+    throw new NewApiProviderError('New API 同步图片响应必须包含 1–4 张图片', {
+      code: 'PROVIDER_OUTPUT_CARDINALITY_UNSUPPORTED',
+      retryable: false,
+    });
+  }
+  const parse = (item: unknown) =>
+    parseImageOutput(payload, snapshot, isRecord(item) ? item : { data: item });
+  const [first, ...rest] = items;
+  return { output: parse(first), ...(rest.length ? { additionalImages: rest.map(parse) } : {}) };
+}
+
 /**
  * 解析同步图片响应，优先返回已收到的内联字节，避免额外下载。
  * @param payload 供应商响应；空内联字段可回退 URL，data 中的远程 URL 不视作编码。
  * @param snapshot 用于沿用请求中的图片格式。
+ * @param item 批量响应中的当前项；省略时仍强制单项归档。
  * @returns 已校验的内联图片或远程 URL。
  * @throws 内联内容损坏或 MIME 不匹配时抛出不可重试错误，不回退 URL。
  */
-function parseImageOutput(payload: unknown, snapshot: RunSnapshot): ImageProviderOutput {
-  const item = firstMediaItem(payload);
+function parseImageOutput(
+  payload: unknown,
+  snapshot: RunSnapshot,
+  item = firstMediaItem(payload),
+): ImageProviderOutput {
   if (!item) throw new NewApiProviderError('New API 图片响应缺少 data[0] 内容');
 
   // New API's image gateway returns `output_format` alongside `data`, while
@@ -5020,7 +5070,7 @@ function firstMediaItem(payload: unknown): Record<string, unknown> | undefined {
     return undefined;
   }
   if (!isRecord(payload)) return undefined;
-  for (const key of ['data', 'images', 'output', 'results']) {
+  for (const key of mediaCollectionKeys) {
     const collection = payload[key];
     if (Array.isArray(collection)) {
       assertSingleMediaResult(collection);

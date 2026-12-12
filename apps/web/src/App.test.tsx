@@ -4200,6 +4200,46 @@ describe('App 运行受理后的结果解绑', () => {
     projectRuns = [oldSucceededRun()];
   });
 
+  it('仅收到四图运行完成事件就同步四个来源节点，保留原节点且不回写画布', async () => {
+    const emit = captureRunEvents();
+    await renderCanvas(0);
+    act(() => emit(acceptedRun()));
+    const imageAssets = [1, 2, 3, 4].map((i) => ({ assetId: `image-${i}`, version: 1 }));
+    canvas.revision += 1;
+    for (const [i, { assetId }] of imageAssets.entries()) {
+      canvas.nodes.push({
+        id: `source-${i}`,
+        type: 'image',
+        position: { x: 540 + (i % 2) * 416, y: 100 + Math.floor(i / 2) * 310 },
+        data: {
+          label: `图 ${i + 1}`,
+          mode: 'source',
+          mediaType: 'image',
+          assetId,
+          contentUrl: `/v1/assets/${assetId}/versions/1/content`,
+          mimeType: 'image/png',
+        },
+      });
+    }
+    const completed = {
+      ...acceptedRun('succeeded', '2026-09-26T00:00:05.000Z'),
+      progress: 100,
+      result: { ...oldSucceededRun().result!, asset: imageAssets[0], imageAssets },
+    };
+    act(() => emit(completed));
+    await waitFor(() => expect(view.canvas!.nodes).toHaveLength(5));
+    act(() => emit(completed));
+    expect(view.canvas!.nodes[0].data).toMatchObject({
+      mode: 'generate',
+      runStatus: 'succeeded',
+      resultAsset: imageAssets[0],
+    });
+    expect(view.canvas!.nodes.slice(1).map((node) => node.data.assetId)).toEqual(
+      imageAssets.map((image) => image.assetId),
+    );
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PATCH')).toBe(false);
+  });
+
   it('受理新运行后立即解绑旧结果，旧资产与运行记录仍然保留', async () => {
     const emit = captureRunEvents();
     await renderCanvas(0);

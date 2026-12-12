@@ -1668,6 +1668,12 @@ export const runResultSchema = z.object({
   /** 明确标记结果来自不证明真实供应商能力的 Mock/预览路径。 */
   simulated: z.boolean().optional(),
   asset: runResultAssetSchema.optional(),
+  /** 多图运行按供应商顺序保存全部归档身份，asset 仍指向首张以兼容单输出下游。 */
+  imageAssets: z
+    .array(runResultAssetSchema.required({ version: true }))
+    .min(2)
+    .max(4)
+    .optional(),
   providerJob: providerJobSchema.optional(),
   /** Mock/预览可回显已解析的冻结提及；不包含媒体内容或临时 URL。 */
   promptMentions: z.array(frozenPromptMentionSchema).optional(),

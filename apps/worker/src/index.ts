@@ -118,6 +118,8 @@ export type ProviderExecution = {
   result: RunResult;
   /** Normalized text/image/audio payload returned by a provider. */
   output?: ProviderOutput;
+  /** 同一次同步图片请求返回的其余图片，仅进入加密暂存和归档。 */
+  additionalImages?: ProviderOutput[];
   providerJob?: Partial<ProviderJob> & Pick<ProviderJob, 'provider'>;
   usage?: ProviderUsage;
 };
@@ -2010,6 +2012,9 @@ export function createRunWorker(options: {
               provider!,
               {
                 snapshot: providerSnapshot,
+                // 只有目标图片节点有多图落点；中间节点继续遵守单输出合同。
+                acceptImageBatch:
+                  node.id === executionSnapshot.targetNodeId && node.data.mediaType === 'image',
                 ...(resolvedMentions?.length ? { resolvedMentions } : {}),
                 providerJob: providerRequestJob,
                 signal: cancellationSignal,
@@ -2314,6 +2319,16 @@ export function createRunWorker(options: {
           ) {
             throw new Error(`provider returned a result for the wrong workflow node: ${node.id}`);
           }
+          const additionalImages = execution.additionalImages;
+          if (
+            additionalImages !== undefined &&
+            (executionResult.mediaType !== 'image' ||
+              node.id !== executionSnapshot.targetNodeId ||
+              !Array.isArray(additionalImages) ||
+              additionalImages.length < 1 ||
+              additionalImages.length > 3)
+          )
+            throw new Error('图片批次与当前目标不匹配');
           const effectiveOutput =
             executionSnapshot.promptOptimization && currentData.provider === 'mock'
               ? {
@@ -2395,7 +2410,13 @@ export function createRunWorker(options: {
             await persistRun('processing', executionProviderJob);
           }
           /** 只重试原输出归档；恢复 URL 不改变资产键、供应商回执和请求提示词身份。 */
-          const archiveCurrentOutput = () =>
+          const archiveKey = createArchiveKey(
+            executionSnapshot,
+            node.id,
+            requestProviderJobId,
+            executionProviderJob,
+          );
+          const archiveCurrentOutput = (imageIndex = 0) =>
             executeWithCancellation(
               () =>
                 options.resultArchiver!({
@@ -2407,12 +2428,8 @@ export function createRunWorker(options: {
                   output,
                   archiveInput,
                   signal: cancellationSignal,
-                  archiveKey: createArchiveKey(
-                    executionSnapshot,
-                    node.id,
-                    requestProviderJobId,
-                    executionProviderJob,
-                  ),
+                  // 首图沿用既有归档身份；恢复任意一张都不会生成第二份资产。
+                  archiveKey: imageIndex === 0 ? archiveKey : `${archiveKey}:image:${imageIndex}`,
                 }),
               cancellationSignal,
             );
@@ -2480,6 +2497,28 @@ export function createRunWorker(options: {
           if (!independent && (!asset || !asset.version)) {
             throw new Error(`result archiver did not return a versioned asset for ${node.id}`);
           }
+          // 串行复用单图的下载、媒体校验和取消边界。全部成功后才发布整组结果。
+          let imageAssets: RunResult['imageAssets'];
+          if (additionalImages && asset?.version) {
+            imageAssets = [
+              { assetId: asset.assetId, version: asset.version, mimeType: asset.mimeType },
+            ];
+            for (const [index, image] of additionalImages.entries()) {
+              if (await cancellationRequested()) throw workerCancellationError();
+              output = normalizeProviderOutput(image, 'image');
+              archiveInput = output && providerOutputToArchiveInput(output, 'image');
+              if (!output || !archiveInput) throw new Error('图片批次存在无效输出');
+              const next = await archiveCurrentOutput(index + 1);
+              if (!next?.version || imageAssets.some((item) => item.assetId === next.assetId))
+                throw new Error('图片批次归档缺少独立的版本资产');
+              imageAssets.push({
+                assetId: next.assetId,
+                version: next.version,
+                mimeType: next.mimeType,
+              });
+            }
+            if (await cancellationRequested()) throw workerCancellationError();
+          }
           activeArchivePhase = false;
           const completedAt = new Date().toISOString();
           const { finalFrame, ...resultAsset } = (asset ?? {}) as RunResultAsset & {
@@ -2497,6 +2536,7 @@ export function createRunWorker(options: {
                 }
               : {}),
             ...(asset ? { asset: resultAsset.assetId ? resultAsset : asset } : {}),
+            ...(imageAssets ? { imageAssets } : {}),
             ...(finalFrame ? { finalFrame } : {}),
           } satisfies RunResult;
           const safeArchivedResult = sanitizeProviderJobPayload({ result: archivedResult })?.result;
@@ -3631,13 +3671,17 @@ function sanitizeProviderResult(value: unknown): Record<string, unknown> | undef
     const scalar = sanitizeProviderScalar(key, value[key]);
     if (scalar !== undefined) output[key] = scalar;
   }
-  if (isRecord(value.asset)) {
-    const asset: Record<string, unknown> = {};
-    for (const key of ['assetId', 'version', 'mimeType', 'sizeBytes', 'sha256'] as const) {
-      const scalar = sanitizeProviderScalar(key, value.asset[key]);
-      if (scalar !== undefined) asset[key] = scalar;
-    }
-    if (Object.keys(asset).length > 0) output.asset = asset;
+  const assetKeys = new Set(['assetId', 'version', 'mimeType', 'sizeBytes', 'sha256']);
+  const asset = sanitizeProviderRecord(value.asset, assetKeys);
+  if (asset) output.asset = asset;
+  if (
+    value.mediaType === 'image' &&
+    Array.isArray(value.imageAssets) &&
+    value.imageAssets.length <= 4
+  ) {
+    const images = value.imageAssets.map((image) => sanitizeProviderRecord(image, assetKeys));
+    const parsed = runResultSchema.shape.imageAssets.safeParse(images);
+    if (parsed.success) output.imageAssets = parsed.data;
   }
   if (Array.isArray(value.promptMentions)) {
     const mentions = value.promptMentions

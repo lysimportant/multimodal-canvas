@@ -196,6 +196,26 @@ describe('Redis result staging', () => {
     }
   });
 
+  it('恢复整批图片顺序，并对所有图片合计应用暂存上限', async () => {
+    const { store, options, values } = setup({ maxBytes: 4 });
+    const batch = execution();
+    const images = ['YQ==', 'Yg==', 'Yw==', 'ZA=='].map((base64) => ({
+      kind: 'base64' as const,
+      mediaType: 'image' as const,
+      base64,
+      mimeType: 'image/png',
+    }));
+    batch.output = images[0];
+    batch.additionalImages = images.slice(1);
+    await store.save(identity(), batch);
+    expect(await createRedisResultStagingStore(options).load(identity())).toEqual(batch);
+    batch.additionalImages[1] = { ...images[2]!, base64: 'Y2M=' };
+    await expect(store.save(identity(), batch)).rejects.toEqual(
+      new ResultStagingError('too_large'),
+    );
+    expect(values.size).toBe(1);
+  });
+
   it('allows result-only executions without inventing output or metadata', async () => {
     const { store } = setup();
     const expected = { result: execution().result };

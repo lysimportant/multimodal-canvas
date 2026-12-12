@@ -147,6 +147,68 @@ describe('API error boundary', () => {
     }
   });
 
+  it('多图运行按归档顺序公开四个版本，不外发内部地址和存储元数据', async () => {
+    const images = [1, 2, 3, 4].map((i) => ({ assetId: `image-${i}`, version: 1 }));
+    const now = '2026-09-25T00:00:00.000Z';
+    const modelAlias = 'Midjourney v8.2-2K';
+    const runService = testRunService(async (projectId) => [
+      {
+        id: 'run-four-images',
+        projectId,
+        targetNodeId: 'target',
+        status: 'succeeded',
+        progress: 100,
+        attempt: 1,
+        provider: 'newapi',
+        modelAlias,
+        createdAt: now,
+        updatedAt: now,
+        snapshot: {
+          projectId,
+          targetNodeId: 'target',
+          canvasRevision: 1,
+          modelAlias,
+          parameters: {},
+          nodes: [],
+          edges: [],
+          inputs: [],
+          submittedAt: now,
+        },
+        result: {
+          provider: 'newapi',
+          targetNodeId: 'target',
+          summary: 'generated',
+          mediaType: 'image',
+          inputCount: 0,
+          asset: images[0],
+          imageAssets: images.map((image) => ({
+            ...image,
+            contentUrl: 'https://internal.example/image',
+            metadata: { private: true },
+          })),
+        },
+      },
+    ]);
+    const app = buildApp({ logger: false, runService });
+    try {
+      const project = await app.inject({
+        method: 'POST',
+        url: '/v1/projects',
+        payload: { name: 'Image batch' },
+      });
+      const response = await app.inject({
+        method: 'GET',
+        url: `/v1/projects/${project.json().project.id}/runs`,
+      });
+      expect(response.statusCode).toBe(200);
+      const { result } = response.json().runs[0];
+      expect(result.asset).toEqual(images[0]);
+      expect(result.imageAssets).toEqual(images);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('publishes only the public run record over SSE, including the summarized snapshot', async () => {
     const internalMarker = 'internal-run-boundary-marker';
     let projectId = '';

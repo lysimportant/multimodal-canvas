@@ -341,9 +341,20 @@ function validateExecution(
   if (!result.success || result.data.targetNodeId !== identity.nodeId) {
     throw new ResultStagingError('invalid_execution');
   }
-  let output: ProviderOutput | undefined;
-  if (value.output !== undefined) {
-    const candidate = value.output;
+  const additional = value.additionalImages;
+  if (
+    additional !== undefined &&
+    (result.data.mediaType !== 'image' ||
+      value.output === undefined ||
+      !Array.isArray(additional) ||
+      additional.length < 1 ||
+      additional.length > 3)
+  )
+    throw new ResultStagingError('invalid_execution');
+  const outputs: ProviderOutput[] = [];
+  const candidates = value.output === undefined ? [] : [value.output, ...(additional ?? [])];
+  let remainingBytes = maxBytes;
+  for (const candidate of candidates) {
     if (
       !isRecord(candidate) ||
       candidate.mediaType !== result.data.mediaType ||
@@ -377,9 +388,11 @@ function validateExecution(
         .replace(/^data:[^;,]+;base64,/i, '')
         .replace(/\s+/g, '');
       const padding = encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0;
-      if (Math.floor((encoded.length * 3) / 4) - padding > maxBytes)
-        throw new ResultStagingError('too_large');
+      remainingBytes -= Math.floor((encoded.length * 3) / 4) - padding;
+    } else {
+      remainingBytes -= Buffer.byteLength(content, 'utf8');
     }
+    if (remainingBytes < 0) throw new ResultStagingError('too_large');
     try {
       const normalized = normalizeProviderOutput(candidate, result.data.mediaType);
       if (!normalized || normalized.kind !== candidate.kind)
@@ -388,7 +401,7 @@ function validateExecution(
       throw new ResultStagingError('invalid_execution');
     }
     // 只校验，不用 normalizer 的 trim/default 改写已经成功返回的原始内容。
-    output = candidate as ProviderOutput;
+    outputs.push(candidate as ProviderOutput);
   }
   let providerJob: ProviderExecution['providerJob'];
   if (value.providerJob !== undefined) {
@@ -409,7 +422,8 @@ function validateExecution(
   }
   return {
     result: result.data,
-    ...(output ? { output } : {}),
+    ...(outputs.length ? { output: outputs[0] } : {}),
+    ...(outputs.length > 1 ? { additionalImages: outputs.slice(1) } : {}),
     ...(providerJob ? { providerJob } : {}),
     ...(usage ? { usage } : {}),
   };

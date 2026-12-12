@@ -1014,6 +1014,55 @@ describe('Worker 中性执行授权', () => {
     expect(f.creationCalls()).toBe(0);
   });
 
+  it('Midjourney 一次请求按顺序归档四图，重放复用全部身份而不重新生成', async () => {
+    const frozen = snapshot('image', true);
+    frozen.modelAlias = 'Midjourney v8.2-2K';
+    frozen.nodes[0]!.data.modelAlias = frozen.modelAlias;
+    frozen.nodes[0]!.data.prompt = 'Synthetic landscape';
+    frozen.executionBindings!.target!.modelAlias = frozen.modelAlias;
+    const f = fixture(frozen);
+    const urls = [1, 2, 3, 4].map((i) => `https://cdn.example.test/private-${i}.png`);
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ data: urls.map((url) => ({ url })) }));
+    const images = urls.map((_, i) => ({
+      assetId: `image-${i}`,
+      version: 1,
+      mimeType: 'image/png',
+    }));
+    const archive = vi.fn<NonNullable<typeof f.options.resultArchiver>>(
+      async ({ archiveInput }) => images[urls.indexOf(archiveInput!.contentUrl!)],
+    );
+    const { execution } = singleSendAuthorization();
+    const updateRun = vi.fn<NonNullable<RunPersistence['updateRun']>>(async () => undefined);
+    f.options.persistence!.updateRun = updateRun;
+    createRunWorker({
+      ...f.options,
+      execution,
+      provider: new NewApiProvider({
+        baseUrl: 'https://provider.example/v1',
+        apiKey: 'synthetic',
+        fetchImpl,
+      }),
+      resultArchiver: archive,
+    });
+    const expected = { status: 'succeeded', result: { asset: images[0], imageAssets: images } };
+    await expect(queueState.processor!(f.job)).resolves.toMatchObject(expected);
+    expect(fetchImpl.mock.calls[0]![0]).toBe('https://provider.example/v1/images/generations');
+    expect(JSON.parse(String(fetchImpl.mock.calls[0]![1]?.body))).toMatchObject({
+      model: frozen.modelAlias,
+      n: 1,
+    });
+    expect(archive.mock.calls.map(([input]) => input.archiveInput!.contentUrl)).toEqual(urls);
+    expect(new Set(archive.mock.calls.map(([input]) => input.archiveKey)).size).toBe(4);
+    expect(updateRun.mock.calls.at(-1)![0]).toMatchObject(expected);
+    expect(f.job.data.providerJob?.payload?.result).toMatchObject(expected.result);
+    expect(JSON.stringify(f.job.data)).not.toContain('cdn.example.test');
+    await expect(queueState.processor!(f.job)).resolves.toMatchObject(expected);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(archive).toHaveBeenCalledTimes(4);
+  });
+
   it('新任务只走执行授权，并从 executionBindings 冻结 Provider 协议', async () => {
     const frozen = snapshot('image', true);
     const f = fixture(frozen);
