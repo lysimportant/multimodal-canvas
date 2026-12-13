@@ -16,7 +16,16 @@ import {
   X,
 } from 'lucide-react';
 import { Checkbox, Popover, Select, Slider, Typography, type SelectProps } from 'antd';
-import { useCallback, useEffect, useId, useRef, useState, type CSSProperties } from 'react';
+import {
+  cloneElement,
+  isValidElement,
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react';
 
 import type {
   Asset,
@@ -226,6 +235,7 @@ type MediaOption = {
 /** 可按模型来源分组的媒体选项。 */
 type QuickOption = MediaOption & {
   groupLabel?: string;
+  searchText?: string;
   filterGroup?: string;
   trailingLabel?: string;
   recommended?: boolean;
@@ -2484,6 +2494,8 @@ function NodeParameterSelect({
   const [customValue, setCustomValue] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedGroup, setSelectedGroup] = useState('');
+  const [selectOpen, setSelectOpen] = useState(false);
+  const activeOptionRef = useRef<{ value: string; query: string; group: string } | null>(null);
   const [hoveredOptionValue, setHoveredOptionValue] = useState<string | undefined>(undefined);
   const [popoverAlignLeft, setPopoverAlignLeft] = useState(false);
   const popupShellRef = useRef<HTMLDivElement | null>(null);
@@ -2527,7 +2539,14 @@ function NodeParameterSelect({
     : entries;
   const visibleEntries = normalizedQuery
     ? groupFilteredEntries.filter((option) =>
-        [option.label, option.description, option.trailingLabel, option.groupLabel]
+        [
+          option.label,
+          option.searchText,
+          option.description,
+          option.trailingLabel,
+          option.groupLabel,
+          option.filterGroup,
+        ]
           .filter(Boolean)
           .some((field) => field!.toLowerCase().includes(normalizedQuery)),
       )
@@ -2546,6 +2565,18 @@ function NodeParameterSelect({
           : visibleEntries.filter((option) => !option.groupLabel),
       )
     : visibleEntries;
+  /** rc-select 锁定打开状态下的 flattenOptions；只重挂选项菜单，保留搜索框焦点。 */
+  const menuKey = JSON.stringify([normalizedQuery, effectiveGroup]);
+  const selectOption = (nextValue: string) => {
+    if (searchable) {
+      setSearchQuery('');
+      setSelectOpen(false);
+    }
+    if (groupFilterable) setSelectedGroup('');
+    activeOptionRef.current = null;
+    setHoveredOptionValue(undefined);
+    onChange(nextValue);
+  };
   return (
     <div
       className={[
@@ -2560,25 +2591,26 @@ function NodeParameterSelect({
       <span className="compact-select-label">{label}</span>
       <Select<string>
         id={selectId}
+        open={searchable ? selectOpen : undefined}
         aria-label={label + '：' + selectionLabel}
         value={selected?.value}
         placeholder={valueFallbackLabel ?? '未设置'}
         disabled={disabled || (!allowCustomValue && !options.some((option) => !option.disabled))}
         options={grouped}
-        onSelect={(nextValue) => {
-          if (searchable) setSearchQuery('');
-          if (groupFilterable) setSelectedGroup('');
-          setHoveredOptionValue(undefined);
-          onChange(nextValue);
-        }}
+        onSelect={selectOption}
         onOpenChange={(nextOpen) => {
+          if (searchable) setSelectOpen(nextOpen);
           if (!nextOpen) {
             if (searchable) setSearchQuery('');
             if (groupFilterable) setSelectedGroup('');
+            activeOptionRef.current = null;
             setHoveredOptionValue(undefined);
           }
         }}
         onActive={(nextValue) => {
+          activeOptionRef.current = nextValue
+            ? { value: nextValue, query: normalizedQuery, group: effectiveGroup }
+            : null;
           updateHoveredOption(nextValue);
         }}
         notFoundContent={
@@ -2641,7 +2673,39 @@ function NodeParameterSelect({
                     placeholder={searchPlaceholder}
                     onChange={(event) => setSearchQuery(event.currentTarget.value)}
                     onKeyDown={(event) => {
-                      if (event.key !== 'Escape') event.stopPropagation();
+                      if (isImeKeyboardEvent(event)) {
+                        event.stopPropagation();
+                        return;
+                      }
+                      if (event.key === 'Escape') {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        setSearchQuery('');
+                        if (groupFilterable) setSelectedGroup('');
+                        activeOptionRef.current = null;
+                        setHoveredOptionValue(undefined);
+                        setSelectOpen(false);
+                        return;
+                      }
+                      if (event.key === 'Enter') {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        const activeOption = activeOptionRef.current;
+                        const nextOption =
+                          activeOption?.query === normalizedQuery &&
+                          activeOption.group === effectiveGroup
+                            ? visibleEntries.find(
+                                (option) => option.value === activeOption.value && !option.disabled,
+                              )
+                            : undefined;
+                        const firstAvailableOption = visibleEntries.find(
+                          (option) => !option.disabled,
+                        );
+                        const option = nextOption ?? firstAvailableOption;
+                        if (option) selectOption(option.value);
+                        return;
+                      }
+                      event.stopPropagation();
                     }}
                   />
                   {searchQuery && (
@@ -2680,7 +2744,7 @@ function NodeParameterSelect({
                 )}
               </div>
             )}
-            {menu}
+            {searchable && isValidElement(menu) ? cloneElement(menu, { key: menuKey }) : menu}
             {hoveredOption && hoveredPricing && (
               <aside
                 className={['node-parameter-price-popover', popoverAlignLeft && 'is-align-left']
@@ -3281,6 +3345,7 @@ function buildModelOptions(
         credentialId: model.credentialId,
       }),
       label: model.name,
+      searchText: model.id,
       trailingLabel: model.group ?? model.credentialLabel,
       description: model.group ?? model.credentialLabel,
       groupLabel: '优先推荐',
@@ -3298,6 +3363,7 @@ function buildModelOptions(
           credentialId: model.credentialId,
         }),
         label: model.name,
+        searchText: model.id,
         trailingLabel: model.group ?? model.credentialLabel,
         groupLabel: group.label,
         filterGroup: group.label,

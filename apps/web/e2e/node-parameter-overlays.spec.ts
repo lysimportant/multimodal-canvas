@@ -114,6 +114,8 @@ async function installFixture(
       return route.abort('blockedbyclient');
     }
     requests.push({ method, path });
+    if (method === 'GET' && path === '/v1/account/newapi')
+      return json(route, { account: { status: 'active', groups: [], credits: 120 } });
     if (method === 'GET' && path === '/v1/auth/me')
       return json(route, { user, expiresAt: new Date(Date.now() + 3_600_000).toISOString() });
     if (method === 'GET' && path === '/v1/projects') return json(route, { projects: [project] });
@@ -474,6 +476,53 @@ for (const presentation of ['快捷', '完整'] as const) {
 }
 
 for (const presentation of ['快捷', '完整'] as const) {
+  test(`${presentation}模型搜索逐字刷新，不依赖失焦，回车只选中匹配模型`, async ({
+    page,
+    baseURL,
+  }) => {
+    const fixture = await installFixture(page, baseURL);
+    if (presentation === '完整') await page.getByRole('button', { name: '打开完整编辑器' }).click();
+    const trigger = page.getByRole('combobox', { name: /^模型：/ });
+    await trigger.click();
+    const search = page.getByRole('textbox', { name: '搜索模型', exact: true });
+    const options = page
+      .getByRole('listbox', { name: '模型选项', exact: true })
+      .getByRole('option');
+    await expect(options).toHaveCount(2);
+    await search.click();
+    await page.keyboard.insertText('验证');
+    await expect(search).toBeFocused();
+    await expect(options).toHaveCount(1);
+    await expect(options.first()).toContainText(longModelName);
+    await page.keyboard.press('Backspace');
+    await page.keyboard.press('Backspace');
+    await expect(options).toHaveCount(2);
+    await search.pressSequentially('SYNTHETIC');
+    await expect(options).toHaveCount(2);
+    await search.pressSequentially('-l');
+    await expect(options).toHaveCount(1);
+    await expect(options.first()).toContainText(longModelName);
+    await search.pressSequentially('x');
+    await expect(page.getByText('未找到匹配模型')).toBeVisible();
+    await search.press('Enter');
+    await expect(search).toBeFocused();
+    await expect(trigger).toHaveAttribute('aria-label', '模型：参数回归模型 · synthetic');
+    await search.press('Backspace');
+    await expect(options).toHaveCount(1);
+    await search.press('Enter');
+    await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    await expect(trigger).toHaveAttribute('aria-label', `模型：${longModelName} · synthetic`);
+    await trigger.click();
+    await expect(search).toHaveValue('');
+    await expect(options).toHaveCount(2);
+    await search.click();
+    await search.press('Escape');
+    await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    await expect(trigger).toBeVisible();
+    expect(fixture.requests.filter((request) => request.method === 'POST')).toEqual([]);
+    expect(fixture.errors).toEqual([]);
+  });
+
   test(`${presentation}模型列表分组只显示一次，切换模型不触发生成`, async ({
     page,
     baseURL,

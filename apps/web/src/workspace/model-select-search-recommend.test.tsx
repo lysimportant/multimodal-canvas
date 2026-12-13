@@ -1,6 +1,7 @@
 import { ConfigProvider } from 'antd';
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { AssetFlowNode } from '../canvas-utils';
@@ -81,19 +82,23 @@ const sampleModels: ModelEntry[] = [
   },
 ];
 
-function renderEditor(onModelChange = vi.fn()) {
+function renderEditor(
+  onModelChange = vi.fn(),
+  models: ModelEntry[] = sampleModels,
+  onRun = vi.fn(),
+) {
   return render(
     <ConfigProvider theme={{ token: { motion: false } }}>
       <NodeQuickEditor
         node={videoNode}
-        models={sampleModels}
+        models={models}
         assets={[]}
         connectedAssets={[]}
         onPromptChange={vi.fn()}
         onModelChange={onModelChange}
         onParametersChange={vi.fn()}
         onInferenceStrengthChange={vi.fn()}
-        onRun={vi.fn()}
+        onRun={onRun}
         busy={false}
       />
     </ConfigProvider>,
@@ -145,6 +150,114 @@ describe('NodeQuickEditor model search & recommended pinning', () => {
       modelAlias: 'happywan-fixed',
       credentialId: credB,
     });
+  });
+
+  it('逐字输入时实时按显示名、模型 ID 和分组过滤', async () => {
+    const models: ModelEntry[] = [
+      {
+        id: 'wire-fast-v2',
+        name: 'Readable Fast',
+        mediaTypes: ['video'],
+        credentialId: credB,
+        group: 'Video Alpha',
+        available: true,
+      },
+      {
+        id: 'another-model',
+        name: 'Another Model',
+        mediaTypes: ['video'],
+        credentialId: credA,
+        group: 'Other Group',
+        available: true,
+      },
+    ];
+    const user = userEvent.setup();
+    renderEditor(vi.fn(), models);
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: /模型：normal-a/ }));
+
+    const visibleLabels = () => {
+      const currentInput = screen.getByRole('textbox', { name: '搜索模型' });
+      const currentShell = currentInput.closest('.node-parameter-popup-shell') as HTMLElement;
+      return [...currentShell.querySelectorAll('.ant-select-item-option-content strong')].map(
+        (element) => element.textContent,
+      );
+    };
+
+    const searchInput = screen.getByRole('textbox', { name: '搜索模型' });
+    await user.type(searchInput, 'Re');
+    expect(searchInput).toHaveValue('Re');
+    expect(visibleLabels()).toEqual(['Readable Fast']);
+
+    fireEvent.change(searchInput, { target: { value: 'wire-fast-v2' } });
+    expect(visibleLabels()).toEqual(['Readable Fast']);
+    fireEvent.change(searchInput, { target: { value: 'Video Alpha' } });
+    expect(visibleLabels()).toEqual(['Readable Fast']);
+  });
+
+  it('按 Enter 选择当前匹配模型的精确凭据绑定，不触发生成', async () => {
+    const onModelChange = vi.fn();
+    const onRun = vi.fn();
+    const models: ModelEntry[] = [
+      {
+        id: 'wire-fast-v2',
+        name: 'Readable Fast',
+        mediaTypes: ['video'],
+        credentialId: credB,
+        group: 'Video Alpha',
+        available: true,
+      },
+    ];
+    const user = userEvent.setup();
+    renderEditor(onModelChange, models, onRun);
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: /模型：normal-a/ }));
+
+    const searchInput = screen.getByRole('textbox', { name: '搜索模型' });
+    await user.type(searchInput, 'wire-fast-v2');
+    expect(
+      [...document.querySelectorAll('.ant-select-item-option-content strong')].map(
+        (element) => element.textContent,
+      ),
+    ).toEqual(['Readable Fast']);
+    await user.keyboard('{Enter}');
+
+    expect(onModelChange).toHaveBeenCalledWith({ modelAlias: 'wire-fast-v2', credentialId: credB });
+    expect(onModelChange).toHaveBeenCalledTimes(1);
+    expect(onRun).not.toHaveBeenCalled();
+    expect(screen.queryByRole('textbox', { name: '搜索模型' })).not.toBeInTheDocument();
+  });
+
+  it('无匹配时 Enter 不选择；IME 组词期间的 Enter 也不选择或关闭', async () => {
+    const onModelChange = vi.fn();
+    const onRun = vi.fn();
+    const user = userEvent.setup();
+    renderEditor(onModelChange, sampleModels, onRun);
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: /模型：normal-a/ }));
+
+    const searchInput = screen.getByRole('textbox', { name: '搜索模型' });
+    await user.type(searchInput, 'not-a-model');
+    await user.keyboard('{Enter}');
+    expect(onModelChange).not.toHaveBeenCalled();
+    expect(searchInput).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '清空搜索' }));
+    fireEvent.compositionStart(searchInput);
+    fireEvent.change(searchInput, { target: { value: 'happywan' } });
+    fireEvent.keyDown(searchInput, {
+      key: 'Enter',
+      code: 'Enter',
+      keyCode: 229,
+      which: 229,
+      isComposing: true,
+    });
+
+    expect(onModelChange).not.toHaveBeenCalled();
+    expect(onRun).not.toHaveBeenCalled();
+    expect(searchInput).toBeInTheDocument();
+    expect(searchInput).toHaveValue('happywan');
+
+    fireEvent.compositionEnd(searchInput, { data: 'happywan' });
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('textbox', { name: '搜索模型' })).not.toBeInTheDocument();
   });
 
   it('无匹配模型时展示空态并支持一键清空搜索', () => {
