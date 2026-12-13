@@ -85,8 +85,7 @@ export function renderVideoPromptReferenceDocument(
         }),
       );
       if (!reference) throw new VideoPromptReferenceMappingError(block);
-      const entityName = block.entityName?.trim() || block.binding?.entityName?.trim();
-      let text = entityName ? `${reference.token}（${entityName}）` : reference.token;
+      let text = reference.token;
       const nextBlock = document.blocks
         .slice(blockIndex + 1)
         .find((next) => (next.type === 'text' ? next.text.length > 0 : !next.executionOnly));

@@ -4,3 +4,25 @@
   gap: 6px;
   padding-inline: 10px;
 }
+
+.topbar-edit-tools {
+  display: flex;
+  position: relative;
+  pointer-events: auto;
+}
+
+.topbar-edit-tools-panel {
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  padding-top: 8px;
+  width: max-content;
+  z-index: 10;
+}
+
+.topbar-edit-tools-panel .topbar-tool-cluster {
+  padding: 5px 8px;
+  border-radius: 12px;
+  box-shadow: 0 5px 18px color-mix(in srgb, var(--mc-shadow) 55%, transparent);
+}

@@ -844,6 +844,11 @@ export function NodeQuickEditor({
         assets={assets}
         onSearchProjectResources={onSearchProjectResources}
         connectedAssets={connectedAssets}
+        imageReferenceContext={
+          node.data.mediaType === 'image'
+            ? { modelAlias: currentModel, imageEditSource }
+            : undefined
+        }
         videoReferenceContext={
           node.data.mediaType === 'video'
             ? {

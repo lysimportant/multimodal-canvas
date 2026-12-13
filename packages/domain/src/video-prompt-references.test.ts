@@ -37,16 +37,16 @@ describe('video prompt references', () => {
       blocks: [
         { type: 'text', text: '使用' },
         { ...mention, entityName: ' 小明 ', binding: { entityName: '不覆盖' } },
-        { type: 'text', text: '和' },
+        { type: 'text', text: '（手写说明）和' },
         { ...mention, mentionId: 'repeat', binding: { entityName: ' 成年小明 ' } },
       ],
     };
     const before = structuredClone(document);
     expect(renderVideoPromptReferenceDocument(document, refs, { modelAlias }).blocks).toEqual([
       { type: 'text', text: '使用' },
-      { type: 'text', text: `${token}（小明）` },
-      { type: 'text', text: '和' },
-      { type: 'text', text: `${token}（成年小明）` },
+      { type: 'text', text: token },
+      { type: 'text', text: '（手写说明）和' },
+      { type: 'text', text: token },
     ]);
     expect(document).toEqual(before);
   });
@@ -85,7 +85,7 @@ describe('video prompt references', () => {
     const document: PromptDocument = {
       version: 1,
       blocks: [
-        mention,
+        { ...mention, entityName: '主角' },
         { ...mention, executionOnly: true, mentionId: 'execution' },
         { type: 'text', text: '' },
         { type: 'text', text: '２人同行' },

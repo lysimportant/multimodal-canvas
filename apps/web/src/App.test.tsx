@@ -1357,6 +1357,7 @@ describe('App 组件库迁移', () => {
     expect(attempts.some((entry) => entry.operationId === requests[0]?.operationId)).toBe(true);
     expect(view.canvas!.busyNodeIds).toEqual(new Set(['a']));
     expect(screen.getByRole('button', { name: '停止' })).toBeEnabled();
+    await userEvent.click(screen.getByRole('button', { name: '画布编辑工具' }));
     await userEvent.click(screen.getByRole('button', { name: '打开命令面板' }));
     expect(screen.getByRole('option', { name: /停止「图片生成节点」/ })).toBeEnabled();
     expect(screen.queryByRole('option', { name: /运行「图片生成节点」/ })).not.toBeInTheDocument();

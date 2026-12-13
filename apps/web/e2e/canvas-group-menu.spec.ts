@@ -209,11 +209,13 @@ for (const zoom of [0.5, 1, 2]) {
     }
     expect(moved.nodes[2]!.position).toEqual(initialCanvas.nodes[2]!.position);
     expect(moved.groups![0]!.position.x).toBeCloseTo(130 + 40 / zoom, 1);
+    await page.getByRole('button', { name: '画布编辑工具', exact: true }).hover();
     await page.getByRole('button', { name: '撤销', exact: true }).click();
     await save(page);
     expect(fixture.canvas().nodes.map((node) => node.position)).toEqual(
       initialCanvas.nodes.map((node) => node.position),
     );
+    await page.getByRole('button', { name: '画布编辑工具', exact: true }).hover();
     await page.getByRole('button', { name: '重做', exact: true }).click();
     await save(page);
     await page.reload({ waitUntil: 'domcontentloaded' });
@@ -361,6 +363,7 @@ for (const viewport of [
     await page.screenshot({ path: testInfo.outputPath('vertical-context-menu.png') });
     await page.keyboard.press('Escape');
     await expect(menu).toHaveCount(0);
+    await page.getByRole('button', { name: '节点工具', exact: true }).hover();
     await page.getByRole('button', { name: '新建分组', exact: true }).click();
     await expect(page.locator('.canvas-group')).toHaveCount(2);
     const newGroup = page.locator('.canvas-group').last();

@@ -60,6 +60,7 @@ import {
 } from './video-recreation-frames';
 import { getImageThumbnailSource, resolveOriginalImageAsset } from './image-thumbnail-cache';
 import { useImageThumbnail } from './use-image-thumbnail';
+import { AudioWaveform } from './AudioWaveform';
 import './artifact-preview.css';
 
 /** 资源预览展示方式：紧凑图标或完整内容。 */
@@ -75,6 +76,8 @@ export type AssetPreviewProps = {
   mode?: AssetPreviewMode;
   /** 画布和资源栏只读展示缩略图；Dialog 和下载始终保留 asset 的原文件地址。 */
   thumbnail?: boolean;
+  /** 仅画布音频节点启用；资源库和弹窗仍使用原生播放器。 */
+  audioWaveform?: boolean;
   /** 是否允许直接点击图片打开预览；节点应在输入编辑器打开后启用，展开按钮始终可用。 */
   mediaClickPreviewEnabled?: boolean;
   /** 覆盖默认点开行为；紧凑缩略图也可打开大图预览。 */
@@ -386,6 +389,7 @@ export function AssetPreview({
   interactive = false,
   mode,
   thumbnail = false,
+  audioWaveform = false,
   mediaClickPreviewEnabled = true,
   allowOpen,
   onLoadStateChange,
@@ -486,6 +490,7 @@ export function AssetPreview({
       kind={kind}
       src={src}
       isThumbnail={!!thumbnailSource}
+      audioWaveform={audioWaveform}
       className={className}
       controls={interactive || previewMode === 'content'}
       allowOpen={allowOpen ?? previewMode === 'content'}
@@ -1355,6 +1360,7 @@ function MediaArtifactPreview({
   kind,
   src,
   isThumbnail = false,
+  audioWaveform,
   className,
   controls,
   allowOpen,
@@ -1369,6 +1375,7 @@ function MediaArtifactPreview({
   kind: 'image' | 'video' | 'audio';
   src: string;
   isThumbnail?: boolean;
+  audioWaveform?: boolean;
   className: string;
   controls: boolean;
   allowOpen: boolean;
@@ -1485,6 +1492,16 @@ function MediaArtifactPreview({
         }}
         onPause={() => setVideoPlaying(false)}
       />
+    ) : audioWaveform ? (
+      <CanvasAudioPlayer
+        key={`${src}:${attempt}`}
+        asset={asset}
+        src={src}
+        playing={videoPlaying}
+        onPlayingChange={setVideoPlaying}
+        onReady={markReady}
+        onError={markError}
+      />
     ) : (
       <audio
         key={`${src}:${attempt}`}
@@ -1570,6 +1587,27 @@ function MediaArtifactPreview({
         </span>
       )}
     </div>
+  );
+}
+
+/** 只有未指定版本的资产才可使用服务端当前波形，冻结版本从播放源解码。 */
+function CanvasAudioPlayer({
+  asset,
+  ...props
+}: Omit<ComponentProps<typeof AudioWaveform>, 'waveformSrc'>) {
+  const contentPath = `/v1/assets/${encodeURIComponent(asset.id)}/content`;
+  const current = !asset.latestVersion && asset.contentUrl === contentPath;
+  const derivative = useAuthenticatedAssetUrl(
+    { ...asset, contentUrl: contentPath.replace(/\/content$/, '/derivatives/waveform') },
+    0,
+    current,
+  );
+  return (
+    <AudioWaveform
+      {...props}
+      asset={asset}
+      waveformSrc={current ? (derivative.loading ? null : derivative.url) : undefined}
+    />
   );
 }
 

@@ -187,6 +187,66 @@ async function captureImages(snapshot: RunSnapshot) {
   return { form, files, record: records[0]! };
 }
 
+/** 捕获图片 JSON/Chat 请求，响应和素材均为合成数据，不访问网络。 */
+async function captureImagePrompt(snapshot: RunSnapshot, baseUrl = 'https://provider.invalid/v1') {
+  const records: RequestPromptRecord[] = [];
+  const isChat = snapshot.modelAlias.startsWith('gemini-');
+  const response = isChat
+    ? {
+        choices: [
+          {
+            message: {
+              content: [
+                { type: 'image_url', image_url: { url: 'https://assets.invalid/result.png' } },
+              ],
+            },
+          },
+        ],
+      }
+    : { data: [{ url: 'https://assets.invalid/result.png' }] };
+  const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(response));
+  await new NewApiProvider({ baseUrl, apiKey: 'test-placeholder', fetchImpl }).execute({
+    snapshot,
+    runId: 'image-prompt-reference-labels',
+    resolvedMentions: resolveProviderMentions(snapshot),
+    onRequestPrompt: (record) => {
+      records.push(record);
+    },
+  });
+  expect(fetchImpl).toHaveBeenCalledTimes(1);
+  return {
+    url: fetchImpl.mock.calls[0]![0],
+    body: fetchImpl.mock.calls[0]![1]!.body,
+    record: records[0]!,
+  };
+}
+
+function markImageMentionsInline(snapshot: RunSnapshot): void {
+  const document = snapshot.nodes[0]!.data.promptDocument!;
+  let mentionIndex = 0;
+  const blocks = document.blocks.map((block) => {
+    if (block.type !== 'mention') return block;
+    const first = mentionIndex++ === 0;
+    return {
+      ...block,
+      inline: true as const,
+      ...(first ? { entityName: '女主', binding: { entityName: '绑定女主' } } : {}),
+    };
+  });
+  const firstMentionIndex = blocks.findIndex((block) => block.type === 'mention');
+  const followingBlock = blocks[firstMentionIndex + 1];
+  if (followingBlock?.type === 'text') {
+    blocks[firstMentionIndex + 1] = {
+      ...followingBlock,
+      text: `（手写括号）${followingBlock.text}`,
+    };
+  }
+  snapshot.nodes[0]!.data.promptDocument = {
+    ...document,
+    blocks,
+  };
+}
+
 /** 捕获视频创建体后用替身 503 终止；不会产生网络请求、轮询或付费重试。 */
 async function captureVideo(
   snapshot: RunSnapshot,
@@ -768,7 +828,7 @@ describe('视频内联引用模型编号', () => {
     ['wan3.0-video', '图1', '图2', '视频1', '音频1'],
     ['MiniMax-H3', '<Picture 1>', '<Picture 2>', '<Video 1>', '<Audio 1>'],
   ])(
-    '%s 显式别名只改变原位置提示词，全部非文本请求字段保持一致',
+    '%s 内联提及只输出编号并保留手写括号，全部非文本请求字段保持一致',
     async (model, first, second, video, audio) => {
       const snapshot = snapshotFor('video');
       snapshot.modelAlias = model!;
@@ -788,14 +848,22 @@ describe('视频内联引用模型编号', () => {
         block.type === 'mention'
           ? {
               ...block,
-              inline: true,
+              inline: true as const,
               ...(block.assetId === 'attached' ? { executionOnly: true as const } : {}),
             }
           : block,
       );
+      const firstMentionIndex = document.blocks.findIndex((block) => block.type === 'mention');
+      const followingBlock = document.blocks[firstMentionIndex + 1];
+      if (followingBlock?.type === 'text') {
+        document.blocks[firstMentionIndex + 1] = {
+          ...followingBlock,
+          text: `（手写括号）${followingBlock.text}`,
+        };
+      }
       const unnamed = await captureVideo(snapshot);
       expect(unnamed.body.prompt).toBe(
-        `${prefix}${first} / ${second} / ${first} / ${video} / ${audio} /  / `,
+        `${prefix}${first}（手写括号） / ${second} / ${first} / ${video} / ${audio} /  / `,
       );
       document.blocks = document.blocks.map((block) => {
         if (block.type !== 'mention') return block;
@@ -815,7 +883,7 @@ describe('视频内联引用模型编号', () => {
       });
       const before = structuredClone(snapshot);
       const named = await captureVideo(snapshot);
-      const prompt = `${prefix}${first}（小明） / ${second}（成年小明） / ${first}（小明） / ${video}（跑步动作） / ${audio}（旁白音色） /  / `;
+      const prompt = `${prefix}${first}（手写括号） / ${second} / ${first} / ${video} / ${audio} /  / `;
       const expectedBody = structuredClone(unnamed.body);
       expectedBody.prompt = prompt;
       if (expectedBody.metadata.content) expectedBody.metadata.content[0].text = prompt;
@@ -1300,6 +1368,107 @@ describe('图片参考资源显式顺序', () => {
       expect(fetchImpl).not.toHaveBeenCalled();
     },
   );
+});
+
+describe('图片正文内联引用编号', () => {
+  it.each([
+    ['gpt-image-1', 'Use Image 3（手写括号） / Image 2 / Image 3 / Image 1 / '],
+    ['gemini-3-pro-image-preview', 'Use Image 3（手写括号） / Image 2 / Image 3 / Image 1 / '],
+    ['doubao-seedream-4-5-251128', 'Use 图3（手写括号） / 图2 / 图3 / 图1 / '],
+  ])('%s 的编号与最终去重、排序后的图片字节和冻结记录一致', async (modelAlias, expectedPrompt) => {
+    const snapshot = snapshotFor('image');
+    snapshot.modelAlias = modelAlias;
+    snapshot.inputs = [linkedInput('alpha', 1, 2), linkedInput('beta', 1, 0)];
+    addMentions(snapshot, [
+      { assetId: 'alpha', assetVersion: 1 },
+      { assetId: 'alpha', assetVersion: 2 },
+      { assetId: 'alpha', assetVersion: 1 },
+      { assetId: 'beta', assetVersion: 1 },
+    ]);
+    markImageMentionsInline(snapshot);
+    expect(
+      snapshot.nodes[0]!.data.promptDocument!.blocks.find((block) => block.type === 'mention'),
+    ).toMatchObject({ entityName: '女主', binding: { entityName: '绑定女主' } });
+    snapshot.nodes[0]!.data.resourceRefs = [
+      reference('beta', 1),
+      reference('alpha', 2),
+      reference('alpha', 1),
+    ];
+
+    const { url, body, record } = await captureImagePrompt(snapshot);
+    const prompt =
+      body instanceof FormData
+        ? String(body.get('prompt'))
+        : modelAlias.startsWith('gemini-')
+          ? (JSON.parse(String(body)).messages[0].content[0].text as string)
+          : (JSON.parse(String(body)).prompt as string);
+    expect(prompt).toBe(expectedPrompt);
+    expect(record.parts).toEqual([
+      {
+        order: 0,
+        ...(modelAlias.startsWith('gemini-') ? { role: 'user' } : {}),
+        text: expectedPrompt,
+      },
+    ]);
+    expect(
+      record.resources.map(({ assetId, assetVersion, sortOrder }) => [
+        assetId,
+        assetVersion,
+        sortOrder,
+      ]),
+    ).toEqual([
+      ['beta', 1, 0],
+      ['alpha', 2, 1],
+      ['alpha', 1, 2],
+    ]);
+
+    if (body instanceof FormData) {
+      expect(url).toBe('https://provider.invalid/v1/images/edits');
+      const files = [...body.getAll('image'), ...body.getAll('image[]')] as File[];
+      expect(await Promise.all(files.map((file) => file.text()))).toEqual([
+        'beta@1',
+        'alpha@2',
+        'alpha@1',
+      ]);
+    } else {
+      expect(url).toBe('https://provider.invalid/v1/chat/completions');
+      const parts = JSON.parse(String(body)).messages[0].content;
+      expect(
+        parts
+          .slice(1)
+          .map((part: { image_url: { url: string } }) =>
+            Buffer.from(part.image_url.url.split(',')[1]!, 'base64').toString(),
+          ),
+      ).toEqual(['beta@1', 'alpha@2', 'alpha@1']);
+    }
+  });
+
+  it('Image2Pro 独立 mask 不占普通图片编号，且请求体与请求记录仍区分 mask', async () => {
+    const snapshot = snapshotFor('image');
+    snapshot.modelAlias = 'gpt-image-2.5-flare';
+    snapshot.inputs = [linkedInput('mask', 1, 0, 'mask'), linkedInput('reference', 2, 1)];
+    addMentions(snapshot, [{ assetId: 'reference', assetVersion: 2 }]);
+    markImageMentionsInline(snapshot);
+
+    const { url, body, record } = await captureImagePrompt(
+      snapshot,
+      'https://api.image2pro.top/v1',
+    );
+
+    expect(url).toBe('https://api.image2pro.top/v1/images/edits');
+    expect(JSON.parse(String(body))).toMatchObject({
+      prompt: 'Use Image 1（手写括号） / ',
+      input_image: ['data:image/png;base64,cmVmZXJlbmNlQDI='],
+      mask: 'data:image/png;base64,bWFza0Ax',
+    });
+    expect(record.parts).toEqual([{ order: 0, text: 'Use Image 1（手写括号） / ' }]);
+    expect(
+      record.resources.map(({ assetId, assetVersion, role }) => [assetId, assetVersion, role]),
+    ).toEqual([
+      ['reference', 2, 'referenceImage'],
+      ['mask', 1, 'mask'],
+    ]);
+  });
 });
 
 describe('视频参考资源显式顺序', () => {

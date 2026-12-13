@@ -1,14 +1,22 @@
 import '@testing-library/jest-dom/vitest';
 
+import { message } from 'antd';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ComponentProps } from 'react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AssetFlowNode } from '../canvas-utils';
 import { getConnectionDropNodePosition } from '../connection-utils';
 import { CanvasContextMenu } from './CanvasContextMenu';
 import { createNodeRunControlStore } from './node-run-control';
+
+const { fetchNodeEchoText } = vi.hoisted(() => ({ fetchNodeEchoText: vi.fn() }));
+
+vi.mock('./node-echo-text', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./node-echo-text')>();
+  return { ...actual, fetchNodeEchoText };
+});
 
 /** 使用实际画布命令契约，未设置的回调保持缺省。 */
 function props(
@@ -60,7 +68,32 @@ function exposeMenuItems() {
   }
 }
 
-afterEach(cleanup);
+/** userEvent.setup 会替换 clipboard；安装 spy 必须在它初始化之后。 */
+function setupUserWithClipboard() {
+  const user = userEvent.setup();
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(window.navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText },
+  });
+  return { user, writeText };
+}
+
+const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(window.navigator, 'clipboard');
+
+beforeEach(() => {
+  fetchNodeEchoText.mockReset();
+  vi.spyOn(message, 'success').mockImplementation(() => undefined as never);
+  vi.spyOn(message, 'error').mockImplementation(() => undefined as never);
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  if (originalClipboardDescriptor)
+    Object.defineProperty(window.navigator, 'clipboard', originalClipboardDescriptor);
+  else Reflect.deleteProperty(window.navigator, 'clipboard');
+});
 
 describe('CanvasContextMenu', () => {
   it('运行节点菜单调用节点停止，并在取消意图提交后显示停止中且禁止重复触发', async () => {
@@ -239,6 +272,220 @@ describe('CanvasContextMenu', () => {
     expect(inputs.onRequestUpload).not.toHaveBeenCalled();
   });
 
+  it('空白画布短视频复刻使用原始画布坐标，选区菜单不提供该命令', async () => {
+    const user = userEvent.setup();
+    const onCreateVideoRecreation = vi.fn();
+    const inputs = props({ onCreateVideoRecreation });
+    render(<CanvasContextMenu {...inputs} />);
+    await user.click(screen.getByRole('menuitem', { name: '新建短视频复刻节点' }));
+    expect(onCreateVideoRecreation).toHaveBeenCalledExactlyOnceWith({ x: 200, y: 100 });
+    expect(inputs.onClose).toHaveBeenCalledExactlyOnceWith('action');
+
+    cleanup();
+    render(
+      <CanvasContextMenu
+        {...props({
+          target: {
+            kind: 'selection',
+            count: 2,
+            clientPosition: { x: 40, y: 80 },
+            flowPosition: { x: 200, y: 100 },
+            returnFocusTo: null,
+          },
+          onCreateVideoRecreation,
+          onAddSelectionGenerateNode: vi.fn(),
+        })}
+      />,
+    );
+    expect(screen.queryByRole('menuitem', { name: '新建短视频复刻节点' })).not.toBeInTheDocument();
+  });
+
+  it('复制文本优先读取文本结果的固定版本，不复制提示词或资源地址', async () => {
+    const { user, writeText } = setupUserWithClipboard();
+    fetchNodeEchoText.mockResolvedValue('最终可见文本');
+    const asset = node({
+      mediaType: 'text',
+      prompt: '备用提示词',
+      resultAsset: { assetId: 'text-result', version: 3, contentUrl: '/latest-text' },
+    });
+    render(
+      <CanvasContextMenu
+        {...props({
+          target: {
+            kind: 'node',
+            node: asset,
+            clientPosition: { x: 40, y: 80 },
+            returnFocusTo: null,
+          },
+        })}
+      />,
+    );
+
+    await user.click(screen.getByRole('menuitem', { name: '复制文本' }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('最终可见文本'));
+    expect(fetchNodeEchoText).toHaveBeenCalledOnce();
+    expect(fetchNodeEchoText.mock.calls[0]?.[0].data.resultAsset?.contentUrl).toBe(
+      '/v1/assets/text-result/versions/3/content',
+    );
+    expect(writeText).not.toHaveBeenCalledWith('备用提示词');
+    expect(message.success).toHaveBeenCalledWith('文本已复制');
+  });
+
+  it('文本结果读取失败明确报错且不降级复制提示词', async () => {
+    const { user, writeText } = setupUserWithClipboard();
+    fetchNodeEchoText.mockRejectedValue(new Error('无法读取当前回显正文'));
+    const asset = node({
+      mediaType: 'text',
+      prompt: '不能降级复制',
+      resultAsset: { assetId: 'text-result', version: 2 },
+    });
+    render(
+      <CanvasContextMenu
+        {...props({
+          target: {
+            kind: 'node',
+            node: asset,
+            clientPosition: { x: 40, y: 80 },
+            returnFocusTo: null,
+          },
+        })}
+      />,
+    );
+
+    await user.click(screen.getByRole('menuitem', { name: '复制文本' }));
+    await waitFor(() => expect(message.error).toHaveBeenCalledWith('无法读取当前回显正文'));
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it('手动输出优先读取手动正文，并从读取对象中排除旧生成结果', async () => {
+    const { user, writeText } = setupUserWithClipboard();
+    fetchNodeEchoText.mockResolvedValue('手动正文');
+    const asset = node({
+      mediaType: 'text',
+      manualOutput: true,
+      assetId: 'manual-body',
+      contentUrl: '/manual-body',
+      resultAsset: { assetId: 'stale-generated-body', version: 8, contentUrl: '/old-result' },
+    });
+    render(
+      <CanvasContextMenu
+        {...props({
+          target: {
+            kind: 'node',
+            node: asset,
+            clientPosition: { x: 40, y: 80 },
+            returnFocusTo: null,
+          },
+        })}
+      />,
+    );
+
+    await user.click(screen.getByRole('menuitem', { name: '复制文本' }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('手动正文'));
+    const readNode = fetchNodeEchoText.mock.calls[0]?.[0];
+    expect(readNode?.data.assetId).toBe('manual-body');
+    expect(readNode?.data.contentUrl).toBe('/manual-body');
+    expect(readNode?.data.resultAsset).toBeUndefined();
+  });
+
+  it.each(['running', 'failed', 'cancelled'] as const)(
+    '%s 运行状态不读取失效旧结果，改复制可见提示词',
+    async (runStatus) => {
+      const { user, writeText } = setupUserWithClipboard();
+      const asset = node({
+        mediaType: 'text',
+        runStatus,
+        prompt: '当前提示词',
+        assetId: undefined,
+        contentUrl: undefined,
+        resultAsset: { assetId: 'stale-result', version: 4 },
+      });
+      render(
+        <CanvasContextMenu
+          {...props({
+            target: {
+              kind: 'node',
+              node: asset,
+              clientPosition: { x: 40, y: 80 },
+              returnFocusTo: null,
+            },
+          })}
+        />,
+      );
+
+      await user.click(screen.getByRole('menuitem', { name: '复制文本' }));
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith('当前提示词'));
+      expect(fetchNodeEchoText).not.toHaveBeenCalled();
+    },
+  );
+
+  it('没有旧版 prompt 时将 promptDocument 渲染为菜单可复制文本', async () => {
+    const { user, writeText } = setupUserWithClipboard();
+    const asset = node({
+      prompt: undefined,
+      promptDocument: { version: 1, blocks: [{ type: 'text', text: '文档中的可见提示词' }] },
+      assetId: undefined,
+      contentUrl: undefined,
+    });
+    render(
+      <CanvasContextMenu
+        {...props({
+          target: {
+            kind: 'node',
+            node: asset,
+            clientPosition: { x: 40, y: 80 },
+            returnFocusTo: null,
+          },
+        })}
+      />,
+    );
+
+    await user.click(screen.getByRole('menuitem', { name: '复制文本' }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('文档中的可见提示词'));
+    expect(fetchNodeEchoText).not.toHaveBeenCalled();
+  });
+
+  it('无文本回显时复制非空提示词，剪贴板失败明确反馈；空节点不显示复制文本', async () => {
+    const { user, writeText } = setupUserWithClipboard();
+    writeText.mockRejectedValueOnce(new Error('denied'));
+    const promptNode = node({
+      prompt: '  用户提示词  ',
+      assetId: undefined,
+      contentUrl: undefined,
+    });
+    render(
+      <CanvasContextMenu
+        {...props({
+          target: {
+            kind: 'node',
+            node: promptNode,
+            clientPosition: { x: 40, y: 80 },
+            returnFocusTo: null,
+          },
+        })}
+      />,
+    );
+    await user.click(screen.getByRole('menuitem', { name: '复制文本' }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('用户提示词'));
+    expect(fetchNodeEchoText).not.toHaveBeenCalled();
+    expect(message.error).toHaveBeenCalledWith('denied');
+
+    cleanup();
+    render(
+      <CanvasContextMenu
+        {...props({
+          target: {
+            kind: 'node',
+            node: node({ prompt: '   ', assetId: undefined, contentUrl: undefined }),
+            clientPosition: { x: 40, y: 80 },
+            returnFocusTo: null,
+          },
+        })}
+      />,
+    );
+    expect(screen.queryByRole('menuitem', { name: '复制文本' })).not.toBeInTheDocument();
+  });
+
   it('保留历史、清理候选的禁用条件，不调用未接入的可选命令', async () => {
     const user = userEvent.setup();
     const inputs = props({
@@ -269,7 +516,6 @@ describe('CanvasContextMenu', () => {
   it.each(['queued', 'preparing', 'running', 'processing', 'cancel_requested'] as const)(
     '%s 节点提供停止入口且防止重复停止，同时仍能查看提示词记录',
     async (runStatus) => {
-      const user = userEvent.setup();
       const asset = node({ runStatus });
       const runControlStore = createNodeRunControlStore();
       runControlStore.set(asset.id, {
@@ -299,7 +545,7 @@ describe('CanvasContextMenu', () => {
       const stopName = runStatus === 'cancel_requested' ? '停止中' : '停止生成';
       const stopWithoutHandler = screen.getByRole('menuitem', { name: stopName });
       expect(stopWithoutHandler).toHaveAttribute('aria-disabled', 'true');
-      await user.click(stopWithoutHandler);
+      fireEvent.click(stopWithoutHandler);
       fireEvent.keyDown(stopWithoutHandler, { key: 'Enter', keyCode: 13, which: 13 });
       expect(onStopNode).not.toHaveBeenCalled();
       expect(inputs.onClose).not.toHaveBeenCalled();
@@ -308,14 +554,14 @@ describe('CanvasContextMenu', () => {
         const item = screen.getByRole('menuitem', { name });
         expect(item).toHaveAttribute('aria-disabled', 'true');
         if (name === '删除节点') {
-          await user.hover(item);
+          fireEvent.pointerEnter(item);
           await waitFor(() =>
             expect(item).toHaveAccessibleDescription(
-              /仅移除节点及连线；项目资源仍保留在右侧资源库/,
+              '弹出确认框删除节点，可一并清理关联素材（当前不可用）',
             ),
           );
         }
-        await user.click(item);
+        fireEvent.click(item);
         fireEvent.keyDown(item, { key: 'Enter', keyCode: 13, which: 13 });
       }
       expect(inputs.onRunNode).not.toHaveBeenCalled();
@@ -326,23 +572,23 @@ describe('CanvasContextMenu', () => {
       const stopWithHandler = screen.getByRole('menuitem', { name: stopName });
       if (runStatus === 'cancel_requested') {
         expect(stopWithHandler).toHaveAttribute('aria-disabled', 'true');
-        await user.click(stopWithHandler);
+        fireEvent.click(stopWithHandler);
         fireEvent.keyDown(stopWithHandler, { key: 'Enter', keyCode: 13, which: 13 });
         expect(onStopNode).not.toHaveBeenCalled();
       } else {
         expect(stopWithHandler).not.toHaveAttribute('aria-disabled', 'true');
-        await user.click(stopWithHandler);
+        fireEvent.click(stopWithHandler);
         expect(onStopNode).toHaveBeenCalledExactlyOnceWith(asset.id);
         expect(inputs.onClose).toHaveBeenCalledExactlyOnceWith('action');
 
         const stopping = screen.getByRole('menuitem', { name: '停止中' });
         expect(stopping).toHaveAttribute('aria-disabled', 'true');
-        await user.click(stopping);
+        fireEvent.click(stopping);
         fireEvent.keyDown(stopping, { key: 'Enter', keyCode: 13, which: 13 });
         expect(onStopNode).toHaveBeenCalledOnce();
       }
 
-      await user.click(screen.getByRole('menuitem', { name: '提示词' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: '提示词' }));
       expect(inputs.onOpenRequestPrompt).toHaveBeenCalledWith(asset.id);
       expect(inputs.onClose).toHaveBeenCalledTimes(runStatus === 'cancel_requested' ? 1 : 2);
       expect(inputs.onClose).toHaveBeenLastCalledWith('action');

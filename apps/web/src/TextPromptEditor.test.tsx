@@ -13,6 +13,61 @@ import { NodeQuickEditor, type NodeQuickEditorProps } from './workspace/NodeQuic
 describe('TextPromptEditor', () => {
   afterEach(cleanup);
 
+  it('图片内联引用按发送顺序显示，切换模型和排序不把编号写入正文', () => {
+    const onDocumentChange = vi.fn();
+    const mention = (version: number, id: string) => ({
+      type: 'mention' as const,
+      mentionId: id,
+      assetId: 'photo',
+      assetVersion: version,
+      mediaType: 'image' as const,
+      label: '同名照片',
+      inline: true as const,
+    });
+    const promptDocument: PromptDocument = {
+      version: 1,
+      blocks: [mention(2, 'a'), { type: 'text', text: '参考' }, mention(1, 'b'), mention(2, 'c')],
+    };
+    const editor = (modelAlias: string, first?: number) => (
+      <TextPromptEditor
+        nodeId="image"
+        value="参考"
+        promptDocument={promptDocument}
+        imageReferenceContext={{ modelAlias }}
+        onDocumentChange={onDocumentChange}
+        connectedAssets={[{ id: 'photo', assetVersion: 1, mediaType: 'image', name: '同名照片' }]}
+        resourceRefs={
+          first
+            ? [
+                {
+                  id: 'ordered:photo',
+                  assetId: 'photo',
+                  assetVersion: first,
+                  mediaType: 'image',
+                  name: '同名照片',
+                },
+              ]
+            : []
+        }
+      />
+    );
+    const view = render(editor('gpt-image-2'));
+    const labels = () =>
+      Array.from(view.container.querySelectorAll('[data-image-label]'), (item) =>
+        item.getAttribute('data-image-label'),
+      );
+    expect(labels()).toEqual(['Image 2', 'Image 1', 'Image 2']);
+    expect(screen.getAllByRole('article')[0]).toHaveAttribute('aria-description', 'Image 1');
+    view.rerender(editor('doubao-seedream-4-5', 2));
+    expect(labels()).toEqual(['图1', '图2', '图1']);
+    view.rerender(editor('gemini-3-pro-image-preview', 2));
+    expect(labels()).toEqual(['Image 1', 'Image 2', 'Image 1']);
+    expect(readInlinePrompt(screen.getByRole('textbox'))).toBe(
+      `${INLINE_REFERENCE}参考${INLINE_REFERENCE}${INLINE_REFERENCE}`,
+    );
+    expect(onDocumentChange).not.toHaveBeenCalled();
+  });
+
   it('preserves a composition draft across a stale parent render and commits once', () => {
     const onChange = vi.fn();
     const view = render(

@@ -15,6 +15,7 @@ describe('胶囊区整理按钮', () => {
         <CanvasNodeToolbar onAddGenerateNode={vi.fn()} onArrangeNodes={arrange} canArrangeNodes />
       </div>,
     );
+    fireEvent.click(screen.getByRole('button', { name: '节点工具' }));
     const button = within(screen.getByRole('group', { name: '节点组' })).getByRole('button', {
       name: '整理画布节点',
     });
@@ -37,6 +38,7 @@ describe('胶囊区整理按钮', () => {
         canArrangeNodes={false}
       />,
     );
+    fireEvent.click(screen.getByRole('button', { name: '节点工具' }));
     const button = screen.getByRole('button', { name: '整理画布节点' });
     expect(button).toBeDisabled();
     fireEvent.click(button);
@@ -45,6 +47,7 @@ describe('胶囊区整理按钮', () => {
 
   it('未提供入口时不显示无效按钮', () => {
     render(<CanvasNodeToolbar onAddGenerateNode={vi.fn()} />);
+    expect(screen.queryByRole('button', { name: '节点工具' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '整理画布节点' })).not.toBeInTheDocument();
   });
 });

@@ -8,7 +8,7 @@ import type {
 import { useMemo } from 'react';
 import { Typography } from 'antd';
 
-import { ResourceMentionEditor } from './ResourceMentionEditor';
+import { ResourceMentionEditor, type ResourceMentionEditorProps } from './ResourceMentionEditor';
 import { projectConnectedPromptDocument } from './resource-mention-sync';
 import type { ConnectedPromptAsset } from './workspace/connected-prompt-assets';
 import {
@@ -29,7 +29,7 @@ type TextPromptEditorProps = {
   /** 当前项目资源，用于 `@` 搜索和提及卡片。 */
   assets?: readonly Asset[];
   connectedAssets?: readonly ConnectedPromptAsset[];
-  /** 仅视频节点启用素材编号；其它媒体仍使用原有引用呈现。 */
+  imageReferenceContext?: ResourceMentionEditorProps['imageReferenceContext'];
   videoReferenceContext?: VideoPromptReferenceContext;
   /** 画布是否正在为当前节点连续添加参考资料。 */
   referencePickActive?: boolean;
@@ -77,6 +77,7 @@ export function TextPromptEditor({
   promptDocument,
   assets,
   connectedAssets,
+  imageReferenceContext,
   videoReferenceContext,
   referencePickActive,
   onReferencePickToggle,
@@ -144,6 +145,7 @@ export function TextPromptEditor({
         onSearchProjectResources={onSearchProjectResources}
         connectedAssets={connectedAssets}
         referenceLabels={referenceLabels}
+        imageReferenceContext={imageReferenceContext}
         onDraftDocumentChange={onDraftDocumentChange}
         referencePickActive={referencePickActive}
         onReferencePickToggle={onReferencePickToggle}

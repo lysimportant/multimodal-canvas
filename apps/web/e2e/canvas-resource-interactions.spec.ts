@@ -23,8 +23,8 @@ const successNodeId = 'successful-share-target';
 const promptText = '保留这段正文，选择文字只建立选区，明确引用才能插入。';
 const poster = readFileSync(new URL('../public/demo/field-study-poster.jpg', import.meta.url));
 
-/** 生成 Chromium 可解码的短静音 WAV，保证音频控件走真实媒体布局。 */
-function silentWav() {
+/** 生成 Chromium 可解码的静音、轻声、重音、静音四段 WAV，保证音频控件走真实媒体布局。 */
+function dynamicWav() {
   const sampleCount = 80_000;
   const bytes = Buffer.alloc(44 + sampleCount * 2);
   bytes.write('RIFF', 0, 'ascii');
@@ -40,10 +40,14 @@ function silentWav() {
   bytes.writeUInt16LE(16, 34);
   bytes.write('data', 36, 'ascii');
   bytes.writeUInt32LE(sampleCount * 2, 40);
+  for (let i = 20_000; i < 60_000; i++) {
+    const amplitude = i < 40_000 ? 2_000 : 24_000;
+    bytes.writeInt16LE(Math.round(amplitude * Math.sin((i * Math.PI) / 10)), 44 + i * 2);
+  }
   return bytes;
 }
 
-const audioBytes = silentWav();
+const audioBytes = dynamicWav();
 const audioAsset: Asset = {
   id: 'synthetic-audio',
   name: '拖动验收音频.wav',
@@ -258,6 +262,8 @@ async function installFixture(
       ? request.postDataJSON()
       : undefined;
     requests.push({ method, path, body });
+    if (method === 'GET' && path === '/v1/account/newapi')
+      return json(route, { account: { status: 'active', groups: [], credits: 120 } });
     if (method === 'GET' && path === '/v1/auth/me') {
       return json(route, { user, expiresAt: new Date(Date.now() + 3_600_000).toISOString() });
     }
@@ -369,6 +375,23 @@ async function installFixture(
     if (['GET', 'HEAD'].includes(method) && content) {
       const asset = assets().find((entry) => entry.id === content[1])!;
       expect(asset).toBeTruthy();
+      // 和本地媒体接口一样，允许浏览器定位到音频中间位置。
+      const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers().range ?? '');
+      if (asset.mediaType === 'audio' && range) {
+        const start = Number(range[1]);
+        const end = range[2]
+          ? Math.min(Number(range[2]), audioBytes.length - 1)
+          : audioBytes.length - 1;
+        return route.fulfill({
+          status: 206,
+          contentType: asset.mimeType,
+          headers: {
+            'accept-ranges': 'bytes',
+            'content-range': `bytes ${start}-${end}/${audioBytes.length}`,
+          },
+          body: audioBytes.subarray(start, end + 1),
+        });
+      }
       return route.fulfill({
         status: 200,
         contentType: asset.mimeType,
@@ -506,34 +529,45 @@ for (const viewport of [
     await dragNode(page, node, point, { x: -90, y: 45 });
     await closeEditor(page);
     const player = node.locator('audio');
-    await expect(player).toHaveClass(/nodrag/);
-    const playPoint = await player.evaluate((element) => {
-      const bounds = element.getBoundingClientRect();
-      const scale = bounds.width / (element as HTMLElement).offsetWidth;
-      return {
-        x: bounds.left + 28 * scale,
-        y: bounds.bottom - 27 * scale,
-        bounds: { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height },
-        scale,
-      };
-    });
-    await test.info().attach('audio-native-control-target', {
-      body: JSON.stringify(playPoint),
-      contentType: 'application/json',
-    });
+    const play = node.getByRole('button', { name: '播放音频' });
+    await expect(play).toHaveClass(/nodrag/);
+    const slider = node.getByRole('slider', { name: '音频播放进度' });
+    await expect(slider).toHaveClass(/nodrag/);
+    await expect(node.locator('.flow-asset-node')).toHaveCSS('border-top-width', '0px');
+    await expect(node.locator('.flow-asset-node')).toHaveCSS('box-shadow', 'none');
+    await expect(node.locator('.audio-waveform')).toHaveCSS('border-top-width', '1px');
+    const bars = node.locator('.audio-waveform-shape path').first();
+    await expect(bars).toBeAttached();
+    const heights = (await bars.getAttribute('d'))!
+      .split('M')
+      .slice(1)
+      .map((part) => Number(part.split('v')[1]));
+    expect(heights).toHaveLength(64);
+    expect(heights[0]).toBeLessThan(heights[20]!);
+    expect(heights[20]).toBeLessThan(heights[40]!);
+    expect(heights[63]).toBe(heights[0]);
     const beforePlayback = await node.boundingBox();
     await page.screenshot({
       path: test.info().outputPath('audio-controls-before-playback.png'),
       animations: 'disabled',
     });
-    await page.mouse.click(playPoint.x, playPoint.y);
+    await play.click();
     await expect(player).toHaveJSProperty('paused', false);
     expect(await node.boundingBox()).toEqual(beforePlayback);
     await closeEditor(page);
-    await page.mouse.click(playPoint.x, playPoint.y);
+    await node.getByRole('button', { name: '暂停音频' }).click();
     await expect(player).toHaveJSProperty('paused', true);
+    await slider.click();
+    await expect
+      .poll(() => player.evaluate((el: HTMLAudioElement) => el.currentTime))
+      .toBeCloseTo(5, 0);
+    await slider.press('End');
+    await expect(player).toHaveJSProperty('currentTime', 10);
+    expect(await node.boundingBox()).toEqual(beforePlayback);
     await closeEditor(page);
-    await node.hover();
+    // 播放与定位不会选中节点；点击播放器留白选中后才展示移动手柄。
+    await node.locator('.audio-waveform').click({ position: { x: 24, y: 12 } });
+    await expect(node).toHaveClass(/selected/);
     const handle = node.getByRole('button', { name: '拖动移动节点', exact: true });
     await expect(handle).toBeVisible();
     const box = (await handle.boundingBox())!;

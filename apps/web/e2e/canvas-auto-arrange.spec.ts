@@ -46,7 +46,13 @@ for (const { name, withEdges, expectedRows } of [
       await expect(page.locator('.react-flow__node')).toHaveCount(61, { timeout: 60_000 });
       const arrange = page.getByRole('button', { name: '整理画布节点', exact: true });
       const topArrange = page.getByRole('button', { name: '整理节点', exact: true });
-      for (const button of [arrange, topArrange]) {
+      for (const button of [topArrange, arrange]) {
+        await page
+          .getByRole('button', {
+            name: button === topArrange ? '画布编辑工具' : '节点工具',
+            exact: true,
+          })
+          .hover();
         await expect(button).toBeVisible();
         await expect(button).toBeEnabled();
         await expect(button).toHaveAttribute('title', /每行最多 5 个/);
@@ -77,15 +83,18 @@ for (const { name, withEdges, expectedRows } of [
       await expect(page.locator('.react-flow__node').first()).toHaveCSS('width', '220px');
       await expect(page.locator('.react-flow__node').first()).toHaveCSS('height', '160px');
       const writes = fixture.counts().canvasWrites;
+      await page.getByRole('button', { name: '画布编辑工具', exact: true }).hover();
       await topArrange.click();
       await settleFrames(page);
       expect(fixture.canvas().nodes).toEqual(arranged.nodes);
       expect(fixture.counts().canvasWrites).toBe(writes);
+      await page.getByRole('button', { name: '画布编辑工具', exact: true }).hover();
       await page.getByRole('button', { name: '撤销', exact: true }).click();
       await expect.poll(() => fixture.canvas().nodes).toEqual(original.nodes);
       expect(fixture.canvas().edges).toEqual(original.edges);
       expect(fixture.canvas().groups ?? []).toEqual(original.groups ?? []);
       await expect(page.getByRole('button', { name: '撤销', exact: true })).toBeDisabled();
+      await page.getByRole('button', { name: '画布编辑工具', exact: true }).hover();
       await page.getByRole('button', { name: '重做', exact: true }).click();
       await expect.poll(() => fixture.canvas().nodes).toEqual(arranged.nodes);
       expect(fixture.canvas().edges).toEqual(original.edges);
@@ -136,6 +145,7 @@ test('整理三节点分叉将父节点放在第一列并居中于第二列的�
   await expect(page.locator('.react-flow__node')).toHaveCount(3, { timeout: 60_000 });
   await expect(page.locator('.react-flow__edge')).toHaveCount(2);
   const writes = fixture.counts().canvasWrites;
+  await page.getByRole('button', { name: '节点工具', exact: true }).hover();
   const arrange = page.getByRole('button', { name: '整理画布节点', exact: true });
   await expect(arrange).toBeEnabled();
   await arrange.click();

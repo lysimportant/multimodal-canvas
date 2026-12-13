@@ -1,4 +1,5 @@
 import {
+  Copy,
   CopyPlus,
   Eraser,
   FileText,
@@ -18,7 +19,7 @@ import {
   WandSparkles,
   type LucideIcon,
 } from 'lucide-react';
-import { Dropdown, Tooltip, type MenuProps } from 'antd';
+import { Dropdown, message, Tooltip, type MenuProps } from 'antd';
 import { useEffect, useId, useState } from 'react';
 import { createPortal } from 'react-dom';
 
@@ -31,7 +32,8 @@ import {
   type ConnectionDropCreateOption,
 } from '../connection-utils';
 import { mediaIcons, mediaLabels } from './contracts';
-import { nodeHasPrompt, type NodeRunTarget } from './fork-generate-node';
+import { nodeHasPrompt, nodePromptText, type NodeRunTarget } from './fork-generate-node';
+import { fetchNodeEchoText, nodeEchoAssetVersion, resultAssetContentUrl } from './node-echo-text';
 import { type NodeRunControlStore, useNodeRunControl } from './node-run-control';
 import type { ClearActionCounts } from './ClearCanvasMenu';
 
@@ -87,6 +89,8 @@ type CanvasContextMenuProps = {
   /** 删除当前多选中的节点（由 App 统一弹出确认框）。 */
   onDeleteSelection?: () => void;
   onAddGenerateNode: (mediaType: MediaType, position: { x: number; y: number }) => void;
+  /** 在空白画布的原始画布坐标创建短视频复刻节点。 */
+  onCreateVideoRecreation?: (position: { x: number; y: number }) => void;
   /** 创建包含选区真实资源引用的节点，不触发生成。 */
   onAddSelectionGenerateNode?: (mediaType: MediaType, position: { x: number; y: number }) => void;
   /** 悬空连线松手后创建节点并立刻连上。 */
@@ -313,6 +317,9 @@ function nodeMenuItems(
   const stoppable = runControl.stoppable || (running && !props.runControlStore);
   const waitingForUpstream = running && !stoppable;
   const stopRequested = runControl.stopRequested || node.data.runStatus === 'cancel_requested';
+  const promptText = nodePromptText(node.data).trim();
+  const textEchoNode = visibleTextEchoNode(node);
+  const canCopyText = Boolean(textEchoNode || promptText);
   return [
     {
       type: 'group',
@@ -395,6 +402,13 @@ function nodeMenuItems(
         ),
       ],
     },
+    ...(canCopyText
+      ? [
+          menuItem('copy-text', Copy, '复制文本', '复制当前节点的用户可见文本', () => {
+            run(() => void copyNodeText(textEchoNode, promptText));
+          }),
+        ]
+      : []),
     { type: 'divider' },
     menuItem(
       'delete',
@@ -465,6 +479,17 @@ function canvasMenuItems(
   }
   return [
     creationGroup,
+    ...(selectedCount === undefined && props.onCreateVideoRecreation
+      ? [
+          menuItem(
+            'create-video-recreation',
+            Play,
+            '新建短视频复刻节点',
+            '在此处创建短视频复刻节点',
+            () => run(() => props.onCreateVideoRecreation!(position)),
+          ),
+        ]
+      : []),
     { type: 'divider' },
     menuItem('upload', Upload, '上传资源', '选择本地文件并加入项目资源', () =>
       run(props.onRequestUpload),
@@ -543,6 +568,55 @@ function canvasMenuItems(
         ]
       : []),
   ];
+}
+
+/** 对齐节点预览的可见结果绑定规则，避免手动正文或旧运行结果被混淆。 */
+function visibleTextEchoNode(node: AssetFlowNode): AssetFlowNode | undefined {
+  if (node.data.mediaType !== 'text') return undefined;
+  const { data } = node;
+  const resultIsCurrent =
+    (data.runStatus === undefined || data.runStatus === 'succeeded') && !data.manualOutput;
+  const displayedResult = resultIsCurrent ? data.resultAsset : undefined;
+
+  if (displayedResult?.assetId) {
+    const version = nodeEchoAssetVersion(node);
+    return version === undefined
+      ? node
+      : {
+          ...node,
+          data: {
+            ...data,
+            resultAsset: {
+              ...displayedResult,
+              contentUrl: resultAssetContentUrl(displayedResult.assetId, version),
+            },
+          },
+        };
+  }
+
+  // AssetNode 只预览带身份和内容地址的来源/手动正文；旧 resultAsset 不得遮蔽它。
+  if (!data.assetId || !data.contentUrl) return undefined;
+  const sourceNode: AssetFlowNode = { ...node, data: { ...data, resultAsset: undefined } };
+  const version = nodeEchoAssetVersion(sourceNode);
+  return version === undefined
+    ? sourceNode
+    : {
+        ...sourceNode,
+        data: { ...sourceNode.data, contentUrl: resultAssetContentUrl(data.assetId, version) },
+      };
+}
+
+/** 复制节点的用户可见文本；正文读取失败不得退回提示词。 */
+async function copyNodeText(echoNode: AssetFlowNode | undefined, promptText: string) {
+  try {
+    let text = promptText;
+    if (echoNode) text = await fetchNodeEchoText(echoNode);
+    if (!navigator.clipboard?.writeText) throw new Error('当前浏览器不允许访问剪贴板');
+    await navigator.clipboard.writeText(text);
+    message.success('文本已复制');
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : '复制文本失败');
+  }
 }
 
 /** 悬空连线菜单保留媒体分组、角色、说明及视频模式，不推断外部 Provider 能力。 */

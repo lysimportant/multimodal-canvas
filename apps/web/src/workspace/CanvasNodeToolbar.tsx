@@ -3,11 +3,9 @@ import { Popover } from 'antd';
 import { mediaTypes, type MediaType } from '@multimodal-canvas/domain';
 import {
   ChevronUp,
-  Clapperboard,
   Group,
   LayoutGrid,
   Maximize2,
-  MousePointer2,
   Redo2,
   Search,
   Undo2,
@@ -26,6 +24,7 @@ import {
 import type { CanvasBackground } from '../app-contract-utils';
 import type { CanvasTheme } from '../state/workspace-preferences';
 import type { CanvasEdgeEffect, CanvasEdgePathStyle } from './canvas-edge-appearance';
+import { CanvasToolFlyout, type NodeToolsMode } from './CanvasToolFlyout';
 import { AppearancePicker } from './AppearancePicker';
 import { ClearCanvasMenu, type ClearActionCounts } from './ClearCanvasMenu';
 import { mediaIcons, mediaLabels } from './contracts';
@@ -35,12 +34,10 @@ import './CanvasNodeToolbar.mobile.css';
 /**
  * 画布底部工具胶囊。
  *
- * 左侧「创建节点」固定为媒体类型按钮；其余操作收成「节点组」与「系统组」，
- * 桌面两组之间用分隔线分开；手机仅显示四个媒体入口与向上展开箭头。
+ * 左侧固定四个媒体入口；桌面把节点工具放在系统组首位，手机仍共用更多工具弹层。
  */
 export function CanvasNodeToolbar({
   onOpenSkillWorkbench,
-  onOpenVideoRecreation,
   onAddGenerateNode,
   onFitView,
   onRequestUpload,
@@ -48,8 +45,6 @@ export function CanvasNodeToolbar({
   onClearEmptyNodes,
   clearCounts,
   onCreateGroup,
-  selectionMode = false,
-  onToggleSelectionMode,
   onArrangeNodes,
   canArrangeNodes = true,
   onUndoCanvas,
@@ -69,8 +64,6 @@ export function CanvasNodeToolbar({
 }: {
   /** 打开所有节点共用的用户技能工作台。 */
   onOpenSkillWorkbench?: () => void;
-  /** 直接创建空复刻节点；分析与生成留给用户显式操作。 */
-  onOpenVideoRecreation?: () => void;
   onAddGenerateNode: (mediaType: MediaType) => void;
   /** 将画布缩放并平移到能完整看到所有节点的位置。 */
   onFitView?: () => void;
@@ -84,10 +77,6 @@ export function CanvasNodeToolbar({
   clearCounts?: ClearActionCounts;
   /** 按当前选区或视口中心创建布局区域组。 */
   onCreateGroup?: () => void;
-  /** 当前是否开启持久鼠标框选模式（拖拽画布空白区域多选节点而非拖动画布）。 */
-  selectionMode?: boolean;
-  /** 切换鼠标框选模式。 */
-  onToggleSelectionMode?: () => void;
   /** 整理全部节点，独立节点每行最多 5 个，相连节点按层级排列，父节点居中；历史记录和保存由 App 统一处理。 */
   onArrangeNodes?: () => void;
   /** 项目装载完成且至少有两个节点时允许整理。 */
@@ -123,10 +112,18 @@ export function CanvasNodeToolbar({
 }) {
   const mobile = useMobileWorkspace();
   const [showMore, setShowMore] = useState(false);
+  const [nodeTools, setNodeTools] = useState<NodeToolsMode>(null);
+  const closeNodeTools = () => {
+    setShowMore(false);
+    setNodeTools(null);
+  };
   const moreId = useId();
   const moreTriggerRef = useRef<HTMLButtonElement>(null);
   const morePanelRef = useRef<HTMLDivElement>(null);
-  useEffect(() => setShowMore(false), [mobile]);
+  useEffect(() => {
+    setShowMore(false);
+    setNodeTools(null);
+  }, [mobile]);
   useEffect(() => {
     if (!showMore) return;
     const frame = requestAnimationFrame(() => morePanelRef.current?.focus());
@@ -159,51 +156,6 @@ export function CanvasNodeToolbar({
     event.stopPropagation();
   };
 
-  if (onToggleSelectionMode) {
-    nodeActions.push(
-      <Button
-        type="button"
-        className={`canvas-node-tool canvas-node-action-tool canvas-selection-mode-tool${selectionMode ? ' is-active' : ''}`}
-        aria-label={selectionMode ? '退出鼠标选择模式' : '鼠标选择模式'}
-        aria-pressed={Boolean(selectionMode)}
-        title={
-          selectionMode
-            ? '鼠标框选模式已开启（拖拽空白处多选节点，点击切回拖拽画布）'
-            : '进入鼠标选择模式（拖拽框选多个节点，不拖动画布）'
-        }
-        key="selection-mode"
-        onPointerDown={stopCanvasEvent}
-        onClick={(event) => {
-          event.stopPropagation();
-          setShowMore(false);
-          onToggleSelectionMode();
-        }}
-      >
-        <MousePointer2 size={16} aria-hidden="true" />
-      </Button>,
-    );
-  }
-
-  if (onOpenVideoRecreation) {
-    nodeActions.push(
-      <Button
-        type="button"
-        className="canvas-node-tool canvas-node-action-tool canvas-video-recreation-tool"
-        aria-label="短视频复刻"
-        title="新建短视频复刻节点"
-        key="video-recreation"
-        onPointerDown={stopCanvasEvent}
-        onClick={(event) => {
-          event.stopPropagation();
-          setShowMore(false);
-          onOpenVideoRecreation();
-        }}
-      >
-        <Clapperboard size={16} aria-hidden="true" />
-      </Button>,
-    );
-  }
-
   if (onRequestUpload) {
     nodeActions.push(
       <Button
@@ -215,7 +167,7 @@ export function CanvasNodeToolbar({
         onPointerDown={stopCanvasEvent}
         onClick={(event) => {
           event.stopPropagation();
-          setShowMore(false);
+          closeNodeTools();
           onRequestUpload();
         }}
       >
@@ -235,7 +187,7 @@ export function CanvasNodeToolbar({
         onPointerDown={stopCanvasEvent}
         onClick={(event) => {
           event.stopPropagation();
-          setShowMore(false);
+          closeNodeTools();
           onCreateGroup();
         }}
       >
@@ -256,7 +208,7 @@ export function CanvasNodeToolbar({
         onPointerDown={stopCanvasEvent}
         onClick={(event) => {
           event.stopPropagation();
-          setShowMore(false);
+          closeNodeTools();
           onArrangeNodes();
         }}
       >
@@ -278,11 +230,11 @@ export function CanvasNodeToolbar({
             : { nodes: 0, edges: 0, groups: 0, emptyNodes: 0, emptyNodeEdges: 0 })
         }
         onClearCanvas={() => {
-          setShowMore(false);
+          closeNodeTools();
           onClearCanvas();
         }}
         onClearEmptyNodes={() => {
-          setShowMore(false);
+          closeNodeTools();
           (onClearEmptyNodes ?? onClearCanvas)();
         }}
       />,
@@ -300,7 +252,7 @@ export function CanvasNodeToolbar({
         onPointerDown={stopCanvasEvent}
         onClick={(event) => {
           event.stopPropagation();
-          setShowMore(false);
+          closeNodeTools();
           onUndoCanvas();
         }}
         disabled={!canUndo}
@@ -321,7 +273,7 @@ export function CanvasNodeToolbar({
         onPointerDown={stopCanvasEvent}
         onClick={(event) => {
           event.stopPropagation();
-          setShowMore(false);
+          closeNodeTools();
           onRedoCanvas();
         }}
         disabled={!canRedo}
@@ -476,34 +428,25 @@ export function CanvasNodeToolbar({
             <ChevronUp size={18} aria-hidden="true" />
           </Button>
         </Popover>
-      ) : (
+      ) : nodeActions.length > 0 || systemActions.length > 0 ? (
         <>
-          {nodeActions.length > 0 ? (
-            <>
-              <span className="canvas-node-tool-divider" aria-hidden="true" />
-              <div
-                className="canvas-node-tool-group canvas-node-action-group"
-                role="group"
-                aria-label="节点组"
-              >
-                {nodeActions}
-              </div>
-            </>
-          ) : null}
-          {systemActions.length > 0 ? (
-            <>
-              <span className="canvas-node-tool-divider" aria-hidden="true" />
-              <div
-                className="canvas-node-tool-group canvas-node-action-group"
-                role="group"
-                aria-label="系统组"
-              >
-                {systemActions}
-              </div>
-            </>
-          ) : null}
+          <span className="canvas-node-tool-divider" aria-hidden="true" />
+          <div
+            className="canvas-node-tool-group canvas-node-action-group"
+            role="group"
+            aria-label="系统组"
+          >
+            {nodeActions.length > 0 && (
+              <CanvasToolFlyout mode={nodeTools} onChange={setNodeTools}>
+                <div className="canvas-node-tool-group" role="group" aria-label="节点组">
+                  {nodeActions}
+                </div>
+              </CanvasToolFlyout>
+            )}
+            {systemActions}
+          </div>
         </>
-      )}
+      ) : null}
     </div>
   );
 }

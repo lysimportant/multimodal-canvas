@@ -111,15 +111,22 @@ describe('workspace modules', () => {
       />,
     );
 
+    const trigger = screen.getByRole('button', { name: '节点工具' });
+    const system = screen.getByRole('group', { name: '系统组' });
+    expect(system.querySelector('button')).toBe(trigger);
+    expect(screen.queryByRole('group', { name: '节点组' })).not.toBeInTheDocument();
+    await user.hover(trigger);
     expect(screen.getByRole('button', { name: '清空' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '画布撤销' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '画布重做' })).toBeEnabled();
     expect(screen.getByRole('group', { name: '创建节点' })).toBeVisible();
     expect(screen.getByRole('group', { name: '节点组' })).toBeVisible();
-    expect(screen.getByRole('group', { name: '系统组' })).toBeVisible();
-    expect(document.querySelectorAll('.canvas-node-tool-divider')).toHaveLength(2);
+    expect(system).toBeVisible();
+    expect(document.querySelectorAll('.canvas-node-tool-divider')).toHaveLength(1);
 
     await user.click(screen.getByRole('button', { name: '上传资产' }));
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    await user.click(trigger);
     await user.click(screen.getByRole('button', { name: '画布重做' }));
     await user.click(screen.getByRole('button', { name: '搜索' }));
     await user.click(screen.getByRole('button', { name: '自动适配缩放' }));

@@ -795,6 +795,7 @@ for (const mediaType of ['text', 'image', 'audio'] as const) {
 
     if (mediaType === 'text') {
       const restoredRevision = fixture.canvas().revision;
+      await page.getByRole('button', { name: '画布编辑工具', exact: true }).hover();
       await page.getByRole('button', { name: '撤销', exact: true }).click();
       await expect.poll(() => readPromptText(prompt)).toBe(originalPrompt);
       await expect(
@@ -805,6 +806,7 @@ for (const mediaType of ['text', 'image', 'audio'] as const) {
       expectResourceRestored(fixture.canvas(), mediaType, primary, retained);
 
       const redoneRevision = fixture.canvas().revision;
+      await page.getByRole('button', { name: '画布编辑工具', exact: true }).hover();
       await page.getByRole('button', { name: '重做', exact: true }).click();
       await expect.poll(() => readPromptText(prompt)).toBe(originalPrompt);
       await expect(
@@ -1358,8 +1360,9 @@ test('Ant Design 命令面板圈定焦点、保护 IME，并在关闭后恢复�
   await page.setViewportSize({ width: 1440, height: 900 });
   const fixture = await installFixture(page, baseURL);
   await page.goto(`/projects/${project.id}`);
-  const trigger = page.getByRole('button', { name: '打开命令面板' });
+  const trigger = page.getByRole('button', { name: '画布编辑工具' });
   await trigger.click();
+  await page.getByRole('button', { name: '打开命令面板' }).click();
   const dialog = page.getByRole('dialog', { name: '命令面板' });
   await expect(dialog).toHaveClass(/ant-modal/);
   const input = dialog.getByRole('searchbox');
@@ -1398,6 +1401,7 @@ test('Ant Design 命令面板圈定焦点、保护 IME，并在关闭后恢复�
   await expect(dialog).toHaveCount(0);
   await expect(trigger).toBeFocused();
   await trigger.click();
+  await page.getByRole('button', { name: '打开命令面板' }).click();
   await expect(dialog).toBeVisible();
   await page.locator('.ant-modal-wrap').click({ position: { x: 8, y: 8 } });
   await expect(dialog).toHaveCount(0);
@@ -1831,11 +1835,13 @@ test('组件库菜单和外观标签独占键盘，不删除节点或穿透撤�
   };
 
   await assertKeysStayInControls(['Delete', 'Backspace', 'Control+z'], 2);
+  await page.getByRole('button', { name: '画布编辑工具', exact: true }).hover();
   await page.getByRole('button', { name: '撤销', exact: true }).click();
   await expect(nodes).toHaveCount(1);
   await expect.poll(() => fixture.canvas().nodes.length).toBe(1);
   await expect(page.getByRole('button', { name: '重做', exact: true })).toBeEnabled();
   await assertKeysStayInControls(['Control+Shift+z', 'Control+y'], 1);
+  await page.getByRole('button', { name: '画布编辑工具', exact: true }).hover();
   await page.getByRole('button', { name: '重做', exact: true }).click();
   await expect(nodes).toHaveCount(2);
   await expect.poll(() => fixture.canvas().nodes.length).toBe(2);

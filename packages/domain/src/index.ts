@@ -12,6 +12,7 @@ import { videoReferenceCapabilitySchema } from './video-reference-capability.js'
 export * from './video-recreation.js';
 export * from './moon-video-contract.js';
 export * from './image-chat-contract.js';
+export * from './image-prompt-references.js';
 export * from './yuanliu-video-contract.js';
 
 export * from './prompt-skills.js';

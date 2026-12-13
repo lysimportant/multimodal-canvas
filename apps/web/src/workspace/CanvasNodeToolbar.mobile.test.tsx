@@ -52,6 +52,11 @@ describe('手机底部胶囊', () => {
     );
     await userEvent.click(screen.getByRole('button', { name: '更多画布工具' }));
     const panel = screen.getByRole('dialog', { name: '更多画布工具' });
+    expect(
+      within(panel).queryByRole('button', { name: /鼠标选择模式|平移与框选|取消框选|短视频复刻/ }),
+    ).not.toBeInTheDocument();
+    expect(within(panel).getAllByRole('button')).toHaveLength(3);
+    expect(within(panel).getByRole('button', { name: '自动适配缩放' })).toBeEnabled();
     expect(within(panel).getByRole('button', { name: '画布撤销' })).toBeDisabled();
     await userEvent.click(within(panel).getByRole('button', { name: '画布撤销' }));
     expect(undo).not.toHaveBeenCalled();
@@ -78,13 +83,17 @@ describe('手机底部胶囊', () => {
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
   });
 
-  it('切回桌面恢复原按钮且不显示箭头，重新进入手机默认收起', async () => {
+  it('切回桌面收纳节点工具且不显示箭头，重新进入手机默认收起', async () => {
     const props = { onAddGenerateNode: vi.fn(), onRequestUpload: vi.fn(), onFitView: vi.fn() };
     const { rerender } = render(<CanvasNodeToolbar {...props} />);
     await userEvent.click(screen.getByRole('button', { name: '更多画布工具' }));
     viewport.mobile = false;
     rerender(<CanvasNodeToolbar {...props} />);
     expect(screen.queryByRole('button', { name: '更多画布工具' })).not.toBeInTheDocument();
+    const trigger = screen.getByRole('button', { name: '节点工具' });
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('button', { name: '上传资产' })).not.toBeInTheDocument();
+    await userEvent.hover(trigger);
     expect(screen.getByRole('button', { name: '上传资产' })).toBeVisible();
     expect(screen.getByRole('button', { name: '自动适配缩放' })).toBeVisible();
     expect(screen.queryByRole('dialog', { name: '更多画布工具' })).not.toBeInTheDocument();

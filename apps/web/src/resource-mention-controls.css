@@ -64,6 +64,25 @@
   object-fit: cover;
 }
 
+/* 用生成内容展示发送编号，避免可编辑 DOM 和复制的正文混入编号。 */
+.resource-mention-inline:has([data-image-label]) {
+  width: auto;
+  background: var(--mc-surface-muted, #edf2ef);
+}
+
+.resource-mention-inline [data-image-label] > :first-child {
+  flex: 0 0 34px;
+  width: 34px;
+}
+
+.resource-mention-inline [data-image-label]::after {
+  content: attr(data-image-label);
+  padding: 0 6px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .resource-mention-inline .resource-mention-token,
 .resource-mention-inline .artifact-preview-media-shell {
   border: 0;

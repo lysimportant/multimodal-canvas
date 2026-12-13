@@ -2,7 +2,7 @@ import '@testing-library/jest-dom/vitest';
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CanvasNodeToolbar } from './CanvasNodeToolbar';
@@ -28,42 +28,133 @@ describe('CanvasNodeToolbar', () => {
     expect(onAddGenerateNode).toHaveBeenCalledTimes(4);
   });
 
-  it('短视频复刻只显示图标并保留可访问名称和提示', () => {
-    render(<CanvasNodeToolbar onAddGenerateNode={vi.fn()} onOpenVideoRecreation={vi.fn()} />);
-    const button = screen.getByRole('button', { name: '短视频复刻' });
-    expect(button).toHaveAttribute('type', 'button');
-    expect(button).toHaveClass(
-      'canvas-node-tool',
-      'canvas-node-action-tool',
-      'canvas-video-recreation-tool',
+  it('桌面胶囊不显示鼠标/手掌和短视频复刻，保留上传、分组与整理', async () => {
+    render(
+      <CanvasNodeToolbar
+        onAddGenerateNode={vi.fn()}
+        onRequestUpload={vi.fn()}
+        onCreateGroup={vi.fn()}
+        onArrangeNodes={vi.fn()}
+      />,
     );
-    expect(button).toHaveAttribute('title', '新建短视频复刻节点');
-    expect(button).toHaveAccessibleName('短视频复刻');
-    expect(button.textContent).toBe('');
-    const icon = button.querySelector('svg.lucide-clapperboard');
-    expect(icon).toHaveAttribute('width', '16');
-    expect(icon).toHaveAttribute('height', '16');
-    expect(icon).toHaveAttribute('aria-hidden', 'true');
+    expect(
+      screen.queryByRole('button', { name: /鼠标选择模式|平移与框选|取消框选|短视频复刻/ }),
+    ).not.toBeInTheDocument();
+    const trigger = screen.getByRole('button', { name: '节点工具' });
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getAllByRole('button')).toHaveLength(5);
+    expect(screen.queryByRole('group', { name: '节点组' })).not.toBeInTheDocument();
+    await userEvent.hover(trigger);
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    const panel = screen.getByRole('dialog', { name: '节点工具' });
+    expect(within(panel).getAllByRole('button')).toHaveLength(3);
+    for (const name of ['上传资产', '新建分组', '整理画布节点']) {
+      expect(screen.getByRole('button', { name })).toBeEnabled();
+    }
   });
 
-  it('短视频复刻直接请求创建节点，不创建普通媒体节点或把事件传给画布', async () => {
+  it('悬停不抢焦点，跨间隔移入浮层保持展开，离开整个区域收起', async () => {
     const user = userEvent.setup();
-    const onOpenVideoRecreation = vi.fn();
+    render(<CanvasNodeToolbar onAddGenerateNode={vi.fn()} onRequestUpload={vi.fn()} />);
+    const media = screen.getByRole('button', { name: '新建文字生成节点' });
+    media.focus();
+    const trigger = screen.getByRole('button', { name: '节点工具' });
+    await user.hover(trigger);
+    expect(media).toHaveFocus();
+    const upload = screen.getByRole('button', { name: '上传资产' });
+    await user.unhover(trigger);
+    await user.hover(upload);
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    await user.unhover(upload);
+    await waitFor(() => expect(trigger).toHaveAttribute('aria-expanded', 'false'));
+    expect(screen.queryByRole('dialog', { name: '节点工具' })).not.toBeInTheDocument();
+  });
+
+  it('清空子菜单留在节点工具内，选择后仅执行对应动作并收起', async () => {
+    const user = userEvent.setup();
+    const clear = vi.fn();
+    const empty = vi.fn();
+    render(
+      <CanvasNodeToolbar
+        onAddGenerateNode={vi.fn()}
+        onClearCanvas={clear}
+        onClearEmptyNodes={empty}
+        clearCounts={{ nodes: 2, edges: 0, groups: 0, emptyNodes: 1, emptyNodeEdges: 0 }}
+      />,
+    );
+    const trigger = screen.getByRole('button', { name: '节点工具' });
+    await user.hover(trigger);
+    const panel = screen.getByRole('dialog', { name: '节点工具' });
+    await user.hover(within(panel).getByRole('button', { name: '清空' }));
+    const item = await within(panel).findByRole('menuitem', { name: /^清空空节点/ });
+    await user.hover(item);
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    expect(clear).not.toHaveBeenCalled();
+    await user.click(item);
+    expect(empty).toHaveBeenCalledOnce();
+    expect(clear).not.toHaveBeenCalled();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it('触屏点击切换，外部点击收起且不触发节点动作', async () => {
+    const upload = vi.fn();
+    render(<CanvasNodeToolbar onAddGenerateNode={vi.fn()} onRequestUpload={upload} />);
+    const trigger = screen.getByRole('button', { name: '节点工具' });
+    const tap = () => {
+      fireEvent.pointerDown(trigger, { pointerType: 'touch' });
+      fireEvent.pointerUp(trigger, { pointerType: 'touch' });
+      fireEvent.click(trigger, { detail: 1 });
+    };
+    tap();
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    tap();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    tap();
+    await userEvent.click(document.body);
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  it('键盘跳过禁用动作，Escape 返回触发器，Tab 离开时收起', async () => {
+    const user = userEvent.setup();
+    render(
+      <CanvasNodeToolbar
+        onAddGenerateNode={vi.fn()}
+        onArrangeNodes={vi.fn()}
+        canArrangeNodes={false}
+        onUndoCanvas={vi.fn()}
+        onOpenSearch={vi.fn()}
+      />,
+    );
+    const trigger = screen.getByRole('button', { name: '节点工具' });
+    trigger.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: '画布撤销' })).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(trigger).toHaveFocus();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    await user.keyboard(' ');
+    await user.tab();
+    expect(screen.getByRole('button', { name: '搜索' })).toHaveFocus();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it('新建分组只触发一次，不创建普通媒体节点或把事件传给画布', async () => {
+    const user = userEvent.setup();
+    const onCreateGroup = vi.fn();
     const onAddGenerateNode = vi.fn();
     const parentClick = vi.fn();
     const parentPointerDown = vi.fn();
     render(
       <div onClick={parentClick} onPointerDown={parentPointerDown}>
-        <CanvasNodeToolbar
-          onAddGenerateNode={onAddGenerateNode}
-          onOpenVideoRecreation={onOpenVideoRecreation}
-        />
+        <CanvasNodeToolbar onAddGenerateNode={onAddGenerateNode} onCreateGroup={onCreateGroup} />
       </div>,
     );
-    const button = screen.getByRole('button', { name: '短视频复刻' });
+    await user.click(screen.getByRole('button', { name: '节点工具' }));
+    const button = screen.getByRole('button', { name: '新建分组' });
     fireEvent.pointerDown(button);
     await user.click(button);
-    expect(onOpenVideoRecreation).toHaveBeenCalledExactlyOnceWith();
+    expect(onCreateGroup).toHaveBeenCalledExactlyOnceWith();
     expect(onAddGenerateNode).not.toHaveBeenCalled();
     expect(parentClick).not.toHaveBeenCalled();
     expect(parentPointerDown).not.toHaveBeenCalled();
@@ -72,17 +163,14 @@ describe('CanvasNodeToolbar', () => {
   it.each([
     { label: 'Enter', key: '{Enter}' },
     { label: 'Space', key: ' ' },
-  ])('短视频复刻可通过 Tab 聚焦并用 $label 创建节点', async ({ key }) => {
+  ])('四个媒体入口后可通过 Tab 聚焦节点工具并用 $label 新建分组', async ({ key }) => {
     const user = userEvent.setup();
-    const onOpenVideoRecreation = vi.fn();
+    const onCreateGroup = vi.fn();
     const onAddGenerateNode = vi.fn();
     const parentClick = vi.fn();
     render(
       <div onClick={parentClick}>
-        <CanvasNodeToolbar
-          onAddGenerateNode={onAddGenerateNode}
-          onOpenVideoRecreation={onOpenVideoRecreation}
-        />
+        <CanvasNodeToolbar onAddGenerateNode={onAddGenerateNode} onCreateGroup={onCreateGroup} />
       </div>,
     );
     for (const name of [
@@ -90,19 +178,22 @@ describe('CanvasNodeToolbar', () => {
       '新建图片生成节点',
       '新建音频生成节点',
       '新建视频生成节点',
-      '短视频复刻',
+      '节点工具',
     ]) {
       await user.tab();
       expect(screen.getByRole('button', { name })).toHaveFocus();
     }
-    expect(onOpenVideoRecreation).not.toHaveBeenCalled();
+    expect(onCreateGroup).not.toHaveBeenCalled();
     await user.keyboard(key);
-    expect(onOpenVideoRecreation).toHaveBeenCalledExactlyOnceWith();
+    expect(screen.getByRole('button', { name: '新建分组' })).toHaveFocus();
+    await user.keyboard(key);
+    expect(screen.queryByRole('dialog', { name: '节点工具' })).not.toBeInTheDocument();
+    expect(onCreateGroup).toHaveBeenCalledExactlyOnceWith();
     expect(onAddGenerateNode).not.toHaveBeenCalled();
     expect(parentClick).not.toHaveBeenCalled();
   });
 
-  it('短视频复刻复用胶囊按钮样式及 hover/focus 提示，不单独覆盖宽度和颜色', () => {
+  it('胶囊工具保留 hover/focus 名称提示', () => {
     const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8').replace(/\s+/g, ' ');
     expect(css).toMatch(/\.canvas-node-tool::after \{[^}]*content: attr\(aria-label\);/);
     expect(css).toMatch(/\.canvas-node-tool:hover::after,[^{]*\{[^}]*opacity: 1;/);
@@ -126,10 +217,13 @@ describe('CanvasNodeToolbar', () => {
         />
       </div>,
     );
+    const trigger = screen.getByRole('button', { name: '节点工具' });
+    await userEvent.click(trigger);
     const upload = screen.getByRole('button', { name: '上传资产' });
     fireEvent.pointerDown(upload);
     await userEvent.click(upload);
     await userEvent.click(screen.getByRole('button', { name: '自动适配缩放' }));
+    await userEvent.click(trigger);
     const undo = screen.getByRole('button', { name: '画布撤销' });
     expect(undo).toBeDisabled();
     await userEvent.click(undo);
@@ -155,31 +249,21 @@ describe('CanvasNodeToolbar', () => {
     expect(capsuleLevel).toBeLessThan(quickEditorLevel);
   });
 
-  it('底部胶囊支持切换鼠标选择模式按钮与激活状态', async () => {
+  it('移除框选和复刻入口后仍可使用技能工作台和搜索', async () => {
     const user = userEvent.setup();
-    const onToggleSelectionMode = vi.fn();
-    const { rerender } = render(
+    const onOpenSkillWorkbench = vi.fn();
+    const onOpenSearch = vi.fn();
+    render(
       <CanvasNodeToolbar
         onAddGenerateNode={vi.fn()}
-        selectionMode={false}
-        onToggleSelectionMode={onToggleSelectionMode}
+        onOpenSkillWorkbench={onOpenSkillWorkbench}
+        onOpenSearch={onOpenSearch}
       />,
     );
-    const enterButton = screen.getByRole('button', { name: '鼠标选择模式' });
-    expect(enterButton).toHaveAttribute('aria-pressed', 'false');
-    expect(enterButton).not.toHaveClass('is-active');
-    await user.click(enterButton);
-    expect(onToggleSelectionMode).toHaveBeenCalledOnce();
-
-    rerender(
-      <CanvasNodeToolbar
-        onAddGenerateNode={vi.fn()}
-        selectionMode
-        onToggleSelectionMode={onToggleSelectionMode}
-      />,
-    );
-    const exitButton = screen.getByRole('button', { name: '退出鼠标选择模式' });
-    expect(exitButton).toHaveAttribute('aria-pressed', 'true');
-    expect(exitButton).toHaveClass('is-active');
+    expect(screen.queryByRole('group', { name: '节点组' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '技能工作台' }));
+    await user.click(screen.getByRole('button', { name: '搜索' }));
+    expect(onOpenSkillWorkbench).toHaveBeenCalledOnce();
+    expect(onOpenSearch).toHaveBeenCalledOnce();
   });
 });

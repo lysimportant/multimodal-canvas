@@ -1,0 +1,137 @@
+/* 仅播放器带边框，节点外壳保持透明，保留拖动留白、端口和悬浮工具栏。 */
+.react-flow__node .flow-asset-node[data-media-type='audio']:is(:hover, .is-selected),
+.flow-asset-node[data-media-type='audio']:is([data-render-detail], .is-selected),
+.flow-asset-node[data-media-type='audio'] > :is(.flow-node-preview, .flow-node-placeholder),
+.flow-asset-node[data-media-type='audio'] :is(.artifact-preview-state, .artifact-preview-loading) {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+
+.flow-asset-node[data-media-type='audio'].is-selected
+  :is(.flow-node-external-label, .flow-node-placeholder, .flow-node-summary) {
+  color: var(--mc-accent-strong);
+}
+
+.flow-asset-node[data-media-type='audio'] .artifact-preview-audio-shell {
+  padding: 0 12px;
+  box-sizing: border-box;
+}
+
+.audio-waveform {
+  align-items: center;
+  background: color-mix(in srgb, var(--mc-surface) 94%, transparent);
+  border: 1px solid color-mix(in srgb, var(--mc-accent) 38%, var(--mc-border));
+  border-radius: 20px;
+  box-sizing: border-box;
+  display: flex;
+  gap: 13px;
+  height: min(76%, 132px);
+  min-height: 84px;
+  padding: 14px 16px;
+  width: 100%;
+}
+
+.flow-asset-node.is-selected .audio-waveform {
+  border-color: var(--mc-accent-strong);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--mc-accent) 18%, transparent);
+}
+
+.flow-asset-node[data-media-type='audio'] > .flow-node-placeholder:not(.is-error) {
+  background: var(--mc-surface);
+  border: 1px solid var(--mc-border-strong);
+  border-radius: 20px;
+  margin: auto 12px;
+  flex: 0 1 112px;
+  width: calc(100% - 24px);
+}
+
+.audio-waveform-play {
+  align-items: center;
+  background: var(--mc-accent-strong);
+  border: none;
+  border-radius: 50%;
+  color: var(--mc-surface);
+  cursor: pointer;
+  display: inline-flex;
+  flex: 0 0 38px;
+  height: 38px;
+  justify-content: center;
+  padding: 0;
+}
+
+.audio-waveform-play:hover,
+.is-selected .audio-waveform-play {
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--mc-accent) 22%, transparent);
+}
+
+.audio-waveform-play:focus-visible,
+.audio-waveform-body:has(input:focus-visible) {
+  outline: 2px solid var(--mc-accent);
+  outline-offset: 3px;
+}
+
+.audio-waveform-body {
+  flex: 1;
+  height: calc(100% - 20px);
+  margin-bottom: 18px;
+  position: relative;
+  color: var(--mc-accent-strong);
+}
+
+.audio-waveform-shape,
+.audio-waveform-body input {
+  height: 100%;
+  inset: 0;
+  margin: 0;
+  position: absolute;
+  width: 100%;
+}
+
+.audio-waveform-shape {
+  align-items: center;
+  display: flex;
+  opacity: 0.52;
+  pointer-events: none;
+}
+
+.audio-waveform-shape.is-played {
+  opacity: 1;
+}
+
+.audio-waveform-shape :is(svg, img) {
+  height: 100%;
+  width: 100%;
+}
+
+.audio-waveform-body input {
+  cursor: pointer;
+  opacity: 0;
+  touch-action: pan-y;
+}
+
+.audio-waveform-track {
+  background: currentColor;
+  border-radius: 2px;
+  height: 3px;
+  width: 100%;
+}
+
+.audio-waveform-cursor {
+  background: currentColor;
+  position: absolute;
+  width: 2px;
+  inset-block: 0;
+}
+
+.audio-waveform-time {
+  color: var(--mc-text-muted);
+  display: flex;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  justify-content: space-between;
+  left: 0;
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+}

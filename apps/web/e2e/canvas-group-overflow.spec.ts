@@ -267,6 +267,7 @@ for (const { zoom, includeEmpty } of [
     const before = await measure(page);
     await page.screenshot({ path: testInfo.outputPath('before-arrange.png') });
     const samplesPromise = sampleScrollFrames(page);
+    await page.getByRole('button', { name: '节点工具', exact: true }).hover();
     await page.getByRole('button', { name: '整理画布节点', exact: true }).click();
     await expect.poll(fixture.writes).toBe(1);
     const after = await measure(page);

@@ -1,3 +1,63 @@
+/* 桌面两端与分隔线两侧共用同一留白，避免旧三段式间距叠加。 */
+.canvas-node-tools:not(.is-mobile) {
+  --capsule-gutter: 14px;
+  gap: var(--capsule-gutter);
+  padding-inline: var(--capsule-gutter);
+  width: max-content;
+}
+
+.canvas-node-tools:not(.is-mobile) > .canvas-node-tool-divider {
+  margin: 0;
+}
+
+.desktop-node-tools {
+  display: flex;
+  pointer-events: auto;
+  position: relative;
+}
+
+.desktop-node-tools-trigger[aria-expanded='true'] {
+  background: var(--mc-accent-soft, #edf7f2);
+  border-color: var(--mc-accent, #18794e);
+  color: var(--mc-accent-strong, #12613e);
+}
+
+.desktop-node-tools-trigger[aria-expanded='true']::before,
+.desktop-node-tools-trigger[aria-expanded='true']::after {
+  content: none;
+}
+
+.desktop-node-tools-panel {
+  background: var(--mc-surface, #fff);
+  border: 1px solid var(--mc-border, #dce3e7);
+  border-radius: 999px;
+  bottom: calc(100% + 12px);
+  box-shadow: 0 5px 18px rgb(20 34 28 / 14%);
+  display: flex;
+  left: 50%;
+  padding: 6px 8px;
+  position: absolute;
+  transform: translateX(-50%);
+  width: max-content;
+  z-index: 7;
+}
+
+/* 透明桥接区覆盖到触发器，斜向移向首尾动作时也不会穿透画布。 */
+.desktop-node-tools-panel::before {
+  content: '';
+  height: 14px;
+  inset-inline: 0;
+  position: absolute;
+  top: 100%;
+}
+
+.canvas-node-tools .desktop-node-tools-panel .canvas-node-tool {
+  flex: 0 0 34px;
+  height: 34px;
+  padding: 0;
+  width: 34px;
+}
+
 /* 手机只保留四个媒体入口和展开箭头，不再依赖横向滚动寻找动作。 */
 .canvas-node-tools.is-mobile {
   bottom: calc(10px + env(safe-area-inset-bottom, 0px));

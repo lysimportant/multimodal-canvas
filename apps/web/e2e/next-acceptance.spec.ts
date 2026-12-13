@@ -493,6 +493,7 @@ test('分组：整组移动、外框缩放、一次撤销及保存刷新保持�
   await save(page);
   expect(fixture.canvas().groups![0]!.width).toBeGreaterThan(movedWidth);
   expect(fixture.canvas().nodes[0]!.position).toEqual(memberPosition);
+  await page.getByRole('button', { name: '节点工具', exact: true }).hover();
   await page.getByRole('button', { name: '画布撤销', exact: true }).click();
   await save(page);
   expect(fixture.canvas().groups![0]!.width).toBe(movedWidth);
@@ -512,18 +513,21 @@ test('分组：整组移动、外框缩放、一次撤销及保存刷新保持�
 test('清空：hover 预览、取消无副作用、仅空模板删除及一次撤销', async ({ page }) => {
   const fixture = await installFixture(page);
   await openCanvas(page);
+  await page.getByRole('button', { name: '节点工具', exact: true }).hover();
   await page.getByRole('button', { name: '清空', exact: true }).hover();
   const clearEmpty = page.getByRole('menuitem', { name: /清空空节点/ });
   await expect(clearEmpty).toContainText('1 节点');
   page.once('dialog', (dialog) => dialog.dismiss());
   await clearEmpty.click();
   await expect(page.locator('.react-flow__node')).toHaveCount(3);
+  await page.getByRole('button', { name: '节点工具', exact: true }).hover();
   await page.getByRole('button', { name: '清空', exact: true }).hover();
   page.once('dialog', (dialog) => dialog.accept());
   await clearEmpty.click();
   await expect(page.locator('.react-flow__node')).toHaveCount(2);
   await expect(page.locator('.react-flow__node[data-id="filled-text"]')).toBeVisible();
   await expect(page.locator('.canvas-group')).toHaveCount(1);
+  await page.getByRole('button', { name: '节点工具', exact: true }).hover();
   await page.getByRole('button', { name: '画布撤销', exact: true }).click();
   await expect(page.locator('.react-flow__node')).toHaveCount(3);
   expect(fixture.errors).toEqual([]);
@@ -603,6 +607,7 @@ test('联合流程：分组模型默认、生成、摘要、分组、清理、�
   await page.setViewportSize({ width: 1920, height: 1080 });
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
   await openCanvas(page);
+  await page.getByRole('button', { name: '节点工具', exact: true }).hover();
   await page.getByRole('button', { name: '新建分组', exact: true }).click();
   await expect(page.locator('.canvas-group')).toHaveCount(2);
   await page.getByRole('button', { name: '打开设置', exact: true }).click();
@@ -659,10 +664,12 @@ test('联合流程：分组模型默认、生成、摘要、分组、清理、�
     30,
     20,
   );
+  await page.getByRole('button', { name: '节点工具', exact: true }).hover();
   await page.getByRole('button', { name: '清空', exact: true }).hover();
   page.once('dialog', (dialog) => dialog.accept());
   await page.getByRole('menuitem', { name: /清空空节点/ }).click();
   await expect(page.locator('.react-flow__node')).toHaveCount(3);
+  await page.getByRole('button', { name: '节点工具', exact: true }).hover();
   await page.getByRole('button', { name: '画布撤销', exact: true }).click();
   await expect(page.locator('.react-flow__node')).toHaveCount(4);
   await save(page);
@@ -811,6 +818,7 @@ for (const zoom of [0.25, 1, 2]) {
       moved.nodes.map((entry) => entry.position),
     );
     await page.screenshot({ path: testInfo.outputPath(`group-${zoom * 100}.png`) });
+    await page.getByRole('button', { name: '节点工具', exact: true }).hover();
     await page.getByRole('button', { name: '画布撤销', exact: true }).click();
     await save(page);
     expect(fixture.canvas().groups).toEqual(moved.groups);

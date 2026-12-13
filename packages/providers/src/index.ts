@@ -28,6 +28,9 @@ import {
   precheckVideoGenerationInputs,
   parseVideoReferenceCapability,
   degradeInlinePromptMentions,
+  imagePromptReferenceLabel,
+  mentionDisplayName,
+  promptDocumentSchema,
   renderPromptDocument,
   buildVideoPromptReferences,
   renderVideoPromptReferenceDocument,
@@ -594,6 +597,7 @@ export class NewApiProvider {
         target.data.prompt,
         target.data.promptDocument,
         resolvedMentions,
+        'separate-mask',
       );
       if (mapping.images.length)
         image2proEditRequest = this.image2proEditRequest(snapshot, mapping);
@@ -1009,6 +1013,7 @@ export class NewApiProvider {
       nodePrompt,
       nodePromptDocument,
       resolvedMentions,
+      'separate-mask',
     );
     const references = mapping.images.filter((input) => input.role !== 'mask');
     const masks = mapping.images.filter((input) => input.role === 'mask');
@@ -6304,6 +6309,11 @@ type ImageSourceInput = RunInputSnapshot & {
   assetVersion?: number;
 };
 
+function frozenImageVersionKey(input: ImageSourceInput): string | undefined {
+  const assetId = input.sourceAssetId ?? input.snapshot.data.assetId;
+  return assetId && input.assetVersion ? `${assetId}\0${input.assetVersion}` : undefined;
+}
+
 /** 图片接口发送的文字和已按资产版本去重的原图。 */
 type ImageGenerationMapping = {
   /** 发送给图片接口的主提示词。 */
@@ -6320,6 +6330,7 @@ type ImageGenerationMapping = {
  * @param nodePrompt 节点提示词。
  * @param nodePromptDocument 结构化提示词文档。
  * @param resolvedMentions Worker 水合的冻结资源内容。
+ * @param layout 独立蒙版字段不占参考图编号；其余协议沿用实际图片数组。
  * @returns 已按官方图像契约分组的输入。
  */
 function mapImageGenerationInputs(
@@ -6328,6 +6339,7 @@ function mapImageGenerationInputs(
   nodePrompt: string | undefined,
   nodePromptDocument?: PromptDocument,
   resolvedMentions?: readonly ResolvedMention[],
+  layout: 'image-array' | 'separate-mask' = 'image-array',
 ): ImageGenerationMapping {
   const promptInputs: RunInputSnapshot[] = [];
   const images: ImageSourceInput[] = [];
@@ -6365,12 +6377,12 @@ function mapImageGenerationInputs(
     }
   }
 
-  images.push(...imageMentionInputs(snapshot, nodePromptDocument, resolvedMentions));
+  const mentionInputs = imageMentionInputs(snapshot, nodePromptDocument, resolvedMentions);
+  images.push(...mentionInputs.values());
   const uniqueImages: ImageSourceInput[] = [];
   const imagesByVersion = new Map<string, ImageSourceInput>();
   for (const input of images) {
-    const assetId = input.sourceAssetId ?? input.snapshot.data.assetId;
-    const key = assetId && input.assetVersion ? `${assetId}\0${input.assetVersion}` : undefined;
+    const key = frozenImageVersionKey(input);
     const previous = key ? imagesByVersion.get(key) : undefined;
     if (previous) {
       if (
@@ -6388,21 +6400,72 @@ function mapImageGenerationInputs(
     uniqueImages.push(input);
   }
 
-  const promptSource = resolvePromptSource(
+  const orderedImages = orderResourceReferenceInputs(
     snapshot,
-    label,
-    nodePrompt,
-    'image',
-    nodePromptDocument,
+    uniqueImages,
+    (input) => input.assetVersion,
   );
+  const references =
+    layout === 'separate-mask'
+      ? orderedImages.filter((input) => input.role !== 'mask')
+      : orderedImages;
+  const promptSource =
+    nodePromptDocument !== undefined
+      ? {
+          value: renderImagePrompt(snapshot, nodePromptDocument, mentionInputs, references),
+          explicit: true,
+        }
+      : resolvePromptSource(snapshot, label, nodePrompt, 'image');
   const connectedPrompt = promptInputs.map((input) => inputTextValue(input, 'image')).join('\n');
   return {
     prompt:
       promptSource.explicit && connectedPrompt
         ? `${promptSource.value}\n${connectedPrompt}`
         : connectedPrompt || promptSource.value,
-    images: orderResourceReferenceInputs(snapshot, uniqueImages, (input) => input.assetVersion),
+    images: orderedImages,
   };
+}
+
+/** 只为正文内联块编号；用已验证的冻结版本匹配实际发送位置。 */
+function renderImagePrompt(
+  snapshot: RunSnapshot,
+  document: PromptDocument,
+  mentionInputs: ReadonlyMap<number, ImageSourceInput>,
+  references: readonly ImageSourceInput[],
+): string {
+  const indices = new Map<string, number>();
+  references.forEach((input, index) => {
+    const key = frozenImageVersionKey(input);
+    if (key) indices.set(key, index + 1);
+  });
+  // 校验原文档，不把生成的编号计入用户正文长度上限。
+  const { blocks } = promptDocumentSchema.parse(document);
+  return blocks
+    .map((block, blockOrder) => {
+      if (block.type === 'text') return block.text;
+      if (block.executionOnly) return '';
+      if (!block.inline) return mentionDisplayName(block);
+      const input = mentionInputs.get(blockOrder);
+      const key = input && frozenImageVersionKey(input);
+      const index = key ? indices.get(key) : undefined;
+      if (index === undefined) {
+        throw promptMentionMappingError(
+          snapshot,
+          block,
+          'RESOURCE_MENTION_RESOLUTION_INVALID',
+          '内联提及没有对应的实际发送图片',
+        );
+      }
+      const token = imagePromptReferenceLabel(snapshot.modelAlias, index);
+      const nextBlock = blocks
+        .slice(blockOrder + 1)
+        .find((next) => (next.type === 'text' ? next.text.length > 0 : !next.executionOnly));
+      // 避免“图1”紧邻“2人”时变成“图12人”，不改写用户文本块。
+      return nextBlock?.type === 'text' && /^\p{Decimal_Number}/u.test(nextBlock.text)
+        ? `${token} `
+        : token;
+    })
+    .join('');
 }
 
 /**
@@ -6410,14 +6473,14 @@ function mapImageGenerationInputs(
  * @param snapshot 含冻结提及身份的运行快照。
  * @param document 目标节点的结构化提示词；文字顺序仍由原文档渲染。
  * @param resolvedMentions Worker 按冻结版本读取的进程内内容。
- * @returns 按提及顺序排列的图片输入，后续与连线统一去重。
+ * @returns 以正文块位置为键的图片输入，按提及顺序与连线统一去重。
  * @throws 非图片提及、缺失水合、重复身份、孤儿内容或冻结身份不一致时阻止请求。
  */
 function imageMentionInputs(
   snapshot: RunSnapshot,
   document: PromptDocument | undefined,
   resolvedMentions: readonly ResolvedMention[] | undefined,
-): ImageSourceInput[] {
+): Map<number, ImageSourceInput> {
   const targetNodeId = snapshot.targetNodeId;
   const frozenById = new Map<string, FrozenPromptMention>();
   const resolvedById = new Map<string, ResolvedMention>();
@@ -6446,7 +6509,7 @@ function imageMentionInputs(
     resolvedById.set(resolved.mentionId, resolved);
   }
   const seen = new Set<string>();
-  const inputs: ImageSourceInput[] = [];
+  const inputs = new Map<number, ImageSourceInput>();
   for (const [blockOrder, block] of (document?.blocks ?? []).entries()) {
     if (block.type === 'text') continue;
     if (seen.has(block.mentionId)) {
@@ -6496,7 +6559,7 @@ function imageMentionInputs(
     // 复用媒体 URL/MIME 校验，标签仅供提示词引用，不替代二进制图片。
     mentionContentPart(snapshot, resolved);
     const nodeId = `mention:${resolved.mentionId}`;
-    inputs.push({
+    inputs.set(blockOrder, {
       nodeId,
       role: 'imageEdit',
       sortOrder: blockOrder,

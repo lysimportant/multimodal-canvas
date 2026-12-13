@@ -1345,7 +1345,7 @@ describe('AssetNode result presentation', () => {
     expect(container.querySelector('video')).not.toHaveAttribute('controls');
   });
 
-  it('资源侧栏来源音频的留白可拖动，原生播放控件单独隔离拖动', () => {
+  it('来源音频节点仅播放器带边框，波形和播放控件隔离操作，留白可拖动', () => {
     const { container } = renderNode(
       makeNode({
         mediaType: 'audio',
@@ -1358,11 +1358,18 @@ describe('AssetNode result presentation', () => {
     const shell = container.querySelector('.artifact-preview-audio-shell')!;
     const audio = shell.querySelector('audio')!;
     expect(shell.closest('.nodrag, .nopan')).toBeNull();
-    expect(audio).toHaveAttribute('controls');
-    expect(audio).toHaveClass('nodrag', 'nopan', 'nowheel');
+    expect(shell.closest('.flow-asset-node')).toHaveAttribute('data-media-type', 'audio');
+    expect(audio).not.toHaveAttribute('controls');
+    const play = screen.getByRole('button', { name: '播放音频' });
+    const slider = screen.getByRole('slider', { name: '音频播放进度' });
+    for (const control of [play, slider]) expect(control).toHaveClass('nodrag', 'nopan', 'nowheel');
     const pointerDown = vi.fn();
-    container.addEventListener('pointerdown', pointerDown);
+    const parent = container.parentElement!;
+    parent.addEventListener('pointerdown', pointerDown);
     try {
+      fireEvent.pointerDown(play);
+      fireEvent.pointerDown(slider);
+      expect(pointerDown).not.toHaveBeenCalled();
       fireEvent.pointerDown(shell, { button: 0, pointerId: 1, pointerType: 'mouse' });
       expect(pointerDown).toHaveBeenCalledOnce();
       const move = screen.getByRole('button', { name: '拖动移动节点' });
@@ -1370,7 +1377,7 @@ describe('AssetNode result presentation', () => {
       fireEvent.pointerDown(move, { button: 0, pointerId: 2, pointerType: 'mouse' });
       expect(pointerDown).toHaveBeenCalledTimes(2);
     } finally {
-      container.removeEventListener('pointerdown', pointerDown);
+      parent.removeEventListener('pointerdown', pointerDown);
     }
   });
 

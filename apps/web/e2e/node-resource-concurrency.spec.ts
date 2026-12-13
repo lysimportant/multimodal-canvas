@@ -1055,6 +1055,7 @@ test('连接选项排版无重叠，单点流星沿真实连线运动并持久�
   scenario,
 }, testInfo) => {
   await openProject(page);
+  await page.getByRole('button', { name: '画布编辑工具', exact: true }).hover();
   await page.locator('.topbar').getByRole('button', { name: '外观', exact: true }).click();
   await page.getByRole('tab', { name: '连接', exact: true }).click();
   const picker = page.locator('.appearance-antd-popover');

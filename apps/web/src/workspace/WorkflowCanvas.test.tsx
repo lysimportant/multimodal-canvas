@@ -434,11 +434,13 @@ describe('WorkflowCanvas context menu', () => {
     expect(props.onRunNode).not.toHaveBeenCalled();
   });
 
-  it('底部复刻入口直接创建节点，不要求先选择来源或调用生成', async () => {
+  it('空白处右键在对应画布坐标创建复刻节点，不要求先选择来源或调用生成', async () => {
     const props = createProps({ onRecreateVideo: vi.fn() });
     render(<WorkflowCanvas {...props} />);
-    await userEvent.click(screen.getByRole('button', { name: '短视频复刻' }));
-    expect(props.onRecreateVideo).toHaveBeenCalledExactlyOnceWith();
+    expect(screen.queryByRole('button', { name: '短视频复刻' })).not.toBeInTheDocument();
+    fireEvent.contextMenu(screen.getByTestId('canvas-pane'), { clientX: 460, clientY: 280 });
+    await userEvent.click(screen.getByRole('menuitem', { name: '新建短视频复刻节点' }));
+    expect(props.onRecreateVideo).toHaveBeenCalledExactlyOnceWith(undefined, { x: 360, y: 230 });
     expect(props.onRunNode).not.toHaveBeenCalled();
     expect(props.onAddGenerateNode).not.toHaveBeenCalled();
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
@@ -3808,7 +3810,46 @@ describe('WorkflowCanvas 拖动左侧 x 与底部 y 全屏对齐虚线', () => {
     expect(screen.queryByTestId('canvas-bottom-alignment-guide')).not.toBeInTheDocument();
   });
 
-  it('底部鼠标选择模式按钮可持续切换框选模式，多选节点时展示批量操作条并可一键删除', async () => {
+  it.each(['Control', 'Meta'])('%s 临时框选，提前松键不截断拖动，松鼠标恢复平移', (key) => {
+    render(<WorkflowCanvas {...createProps()} />);
+    const canvas = screen.getByRole('region', { name: '工作流画布' });
+    const pane = screen.getByTestId('canvas-pane');
+    const down = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+    down.preventDefault(); // React Flow 的 multiSelectionKeyCode 已处理修饰键。
+    fireEvent(canvas, down);
+    expect(reactFlowMock.storeProps).toMatchObject({ selectionOnDrag: true, panOnDrag: [1] });
+    fireEvent(pane, new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+    fireEvent.keyUp(window, { key });
+    expect(reactFlowMock.storeProps).toMatchObject({ selectionOnDrag: true, panOnDrag: [1] });
+    fireEvent(pane, new MouseEvent('pointerup', { bubbles: true, button: 0 }));
+    expect(reactFlowMock.storeProps).toMatchObject({ selectionOnDrag: false, panOnDrag: [0, 1] });
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+    fireEvent.keyDown(canvas, { key });
+    fireEvent(window, new Event('blur'));
+    expect(reactFlowMock.storeProps).toMatchObject({ selectionOnDrag: false, panOnDrag: [0, 1] });
+  });
+
+  it('提示词中按 Ctrl 不切换编辑器或画布手势，画布按住 Ctrl 可连续框选', () => {
+    render(
+      <WorkflowCanvas {...createProps({ nodes: [generateNode], selectedNode: generateNode })} />,
+    );
+    const editor = screen.getByLabelText('提示词');
+    fireEvent.keyDown(editor, { key: 'Control', ctrlKey: true });
+    expect(editor).toBeVisible();
+    expect(reactFlowMock.storeProps.selectionOnDrag).toBe(false);
+    fireEvent.keyUp(editor, { key: 'Control' });
+    const pane = screen.getByTestId('canvas-pane');
+    fireEvent.keyDown(pane, { key: 'Control', ctrlKey: true });
+    for (let i = 0; i < 2; i++) {
+      fireEvent(pane, new MouseEvent('pointerdown', { bubbles: true, button: 0, ctrlKey: true }));
+      fireEvent(pane, new MouseEvent('pointerup', { bubbles: true, button: 0, ctrlKey: true }));
+      expect(reactFlowMock.storeProps.selectionOnDrag).toBe(true);
+    }
+    fireEvent.keyUp(window, { key: 'Control' });
+    expect(reactFlowMock.storeProps.selectionOnDrag).toBe(false);
+  });
+
+  it('无胶囊选择按钮，Ctrl 框选后恢复平移，多选节点时展示批量操作条并可一键删除', async () => {
     const user = userEvent.setup();
     const onDeleteSelection = vi.fn();
     const nodes = [sourceNode, generateNode].map((node) => ({ ...node, selected: true }));
@@ -3821,21 +3862,24 @@ describe('WorkflowCanvas 拖动左侧 x 与底部 y 全屏对齐虚线', () => {
     const canvas = screen.getByRole('region', { name: '工作流画布' });
     const pane = screen.getByTestId('canvas-pane');
 
-    const toggle = screen.getByRole('button', { name: '鼠标选择模式' });
-    await user.click(toggle);
-    expect(canvas).toHaveClass('is-pointer-selecting', 'is-selection-mode');
+    expect(screen.queryByRole('button', { name: '平移与框选' })).not.toBeInTheDocument();
+    fireEvent.keyDown(pane, { key: 'Control', ctrlKey: true });
+    expect(canvas).toHaveClass('is-pointer-selecting');
     expect(reactFlowMock.storeProps).toMatchObject({
       selectionOnDrag: true,
       panOnDrag: [1],
     });
 
-    // 在持久鼠标选择模式下框选结束后仍保持选择模式，不自动弹出遮挡菜单
-    fireEvent(pane, new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+    // 不弹出 Tab 的引用菜单；恢复平移时保留已经选中的节点。
+    fireEvent(pane, new MouseEvent('pointerdown', { bubbles: true, button: 0, ctrlKey: true }));
+    fireEvent.keyUp(window, { key: 'Control' });
+    expect(canvas).toHaveClass('is-pointer-selecting', 'is-selection-mode');
     const end = reactFlowMock.storeProps.onSelectionEnd as React.MouseEventHandler;
     act(() => end({ clientX: 720, clientY: 410 } as React.MouseEvent));
     fireEvent(pane, new MouseEvent('pointerup', { bubbles: true, button: 0 }));
     expect(screen.queryByRole('menu', { name: '引用选中节点新建' })).not.toBeInTheDocument();
-    expect(canvas).toHaveClass('is-pointer-selecting');
+    expect(canvas).not.toHaveClass('is-pointer-selecting');
+    expect(reactFlowMock.storeProps).toMatchObject({ selectionOnDrag: false, panOnDrag: [0, 1] });
 
     // 多选操作条直接显示选中数量并可一键触发批量删除
     const toolbar = screen.getByRole('toolbar', { name: '多选节点操作' });
@@ -3843,7 +3887,9 @@ describe('WorkflowCanvas 拖动左侧 x 与底部 y 全屏对齐虚线', () => {
     await user.click(within(toolbar).getByRole('button', { name: '删除选中的 2 个节点' }));
     expect(onDeleteSelection).toHaveBeenCalledOnce();
 
-    // 按 Esc 退出鼠标选择模式，恢复左键拖拽画布
+    // 再次按住 Ctrl 可重新进入，也可按 Esc 取消。
+    fireEvent.keyDown(pane, { key: 'Control', ctrlKey: true });
+    expect(canvas).toHaveClass('is-pointer-selecting');
     fireEvent.keyDown(canvas, { key: 'Escape' });
     expect(canvas).not.toHaveClass('is-pointer-selecting');
     expect(reactFlowMock.storeProps).toMatchObject({

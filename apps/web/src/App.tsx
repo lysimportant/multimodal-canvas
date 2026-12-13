@@ -240,6 +240,7 @@ import { runStatusLabel } from './workspace/AssetNode';
 import { ResourcePanel } from './workspace/ResourcePanel';
 import { canvasAssetSeeds, useProjectAssets } from './use-project-assets';
 import { SettingsPanel } from './workspace/SettingsPanel';
+import { TopbarEditTools } from './workspace/CanvasToolFlyout';
 import { AppearancePicker } from './workspace/AppearancePicker';
 import { WorkflowCanvas } from './workspace/WorkflowCanvas';
 import {
@@ -5812,14 +5813,15 @@ function WorkspaceApp({
 
   /** 无来源时直接创建空草稿；从视频节点发起时仍冻结该节点的回显版本。 */
   const handleCreateVideoRecreationNode = useCallback(
-    async (sourceNodeId?: string) => {
+    async (sourceNodeId?: string, requestedPosition?: { x: number; y: number }) => {
       if (!projectId) return;
       if (!sourceNodeId) {
         const count = nodesRef.current.length;
-        const position = canvasCenterPositionRef.current ?? {
-          x: 100 + (count % 3) * 250,
-          y: 100 + Math.floor(count / 3) * 220,
-        };
+        const position = requestedPosition ??
+          canvasCenterPositionRef.current ?? {
+            x: 100 + (count % 3) * 250,
+            y: 100 + Math.floor(count / 3) * 220,
+          };
         const child = createGenerateNode('video', position, {
           label: createUniqueNodeLabel(
             '短视频复刻',
@@ -6441,66 +6443,71 @@ function WorkspaceApp({
                   onRefresh={accountActions?.onRefreshCredits}
                 />
               )}
-              <div className="topbar-tool-cluster" aria-label="画布编辑工具">
-                <UiButton
-                  type="button"
-                  className="icon-button command-palette-trigger"
-                  ref={commandPaletteTriggerRef}
-                  aria-label="打开命令面板"
-                  title="命令面板（Ctrl/Cmd+K）"
-                  onClick={() => {
-                    setShowMobileMenu(false);
-                    setShowCommandPalette(true);
-                  }}
-                >
-                  <Search size={16} aria-hidden="true" />
-                  <span className="command-palette-trigger-label">命令</span>
-                </UiButton>
-                <span className="topbar-tool-divider" aria-hidden="true" />
-                <UiButton
-                  type="button"
-                  className="icon-button"
-                  aria-label="撤销"
-                  title="撤销"
-                  onClick={undoCanvas}
-                  disabled={historyRef.current.past.length === 0}
-                >
-                  <Undo2 size={16} />
-                </UiButton>
-                <UiButton
-                  type="button"
-                  className="icon-button"
-                  aria-label="重做"
-                  title="重做"
-                  onClick={redoCanvas}
-                  disabled={historyRef.current.future.length === 0}
-                >
-                  <Redo2 size={16} />
-                </UiButton>
-                <span className="topbar-tool-divider" aria-hidden="true" />
-                <UiButton
-                  type="button"
-                  className="icon-button canvas-arrange-trigger"
-                  aria-label="整理节点"
-                  title="整理全部节点：从左到右排列，独立节点每行最多 5 个，相连节点按层级排列，父节点居中；保留分组，可撤销"
-                  onClick={arrangeCanvas}
-                  disabled={!isCanvasReady || isProjectLoading || nodes.length < 2}
-                >
-                  <LayoutGrid size={16} aria-hidden="true" />
-                  <span>整理</span>
-                </UiButton>
-                <AppearancePicker
-                  placement="top"
-                  canvasTheme={canvasTheme}
-                  onThemeChange={setCanvasTheme}
-                  canvasBackground={canvasBackground}
-                  onBackgroundChange={setCanvasBackground}
-                  canvasEdgePathStyle={canvasEdgePathStyle}
-                  onEdgePathStyleChange={setCanvasEdgePathStyle}
-                  canvasEdgeEffect={canvasEdgeEffect}
-                  onEdgeEffectChange={setCanvasEdgeEffect}
-                />
-              </div>
+              <TopbarEditTools
+                mobile={isMobileWorkspace}
+                commandPaletteOpen={showCommandPalette}
+                triggerRef={commandPaletteTriggerRef}
+              >
+                <div className="topbar-tool-cluster" aria-label="画布编辑工具">
+                  <UiButton
+                    type="button"
+                    className="icon-button command-palette-trigger"
+                    aria-label="打开命令面板"
+                    title="命令面板（Ctrl/Cmd+K）"
+                    onClick={() => {
+                      setShowMobileMenu(false);
+                      setShowCommandPalette(true);
+                    }}
+                  >
+                    <Search size={16} aria-hidden="true" />
+                    <span className="command-palette-trigger-label">命令</span>
+                  </UiButton>
+                  <span className="topbar-tool-divider" aria-hidden="true" />
+                  <UiButton
+                    type="button"
+                    className="icon-button"
+                    aria-label="撤销"
+                    title="撤销"
+                    onClick={undoCanvas}
+                    disabled={historyRef.current.past.length === 0}
+                  >
+                    <Undo2 size={16} />
+                  </UiButton>
+                  <UiButton
+                    type="button"
+                    className="icon-button"
+                    aria-label="重做"
+                    title="重做"
+                    onClick={redoCanvas}
+                    disabled={historyRef.current.future.length === 0}
+                  >
+                    <Redo2 size={16} />
+                  </UiButton>
+                  <span className="topbar-tool-divider" aria-hidden="true" />
+                  <UiButton
+                    type="button"
+                    className="icon-button canvas-arrange-trigger"
+                    aria-label="整理节点"
+                    title="整理全部节点：从左到右排列，独立节点每行最多 5 个，相连节点按层级排列，父节点居中；保留分组，可撤销"
+                    onClick={arrangeCanvas}
+                    disabled={!isCanvasReady || isProjectLoading || nodes.length < 2}
+                  >
+                    <LayoutGrid size={16} aria-hidden="true" />
+                    <span>整理</span>
+                  </UiButton>
+                  <AppearancePicker
+                    placement="top"
+                    canvasTheme={canvasTheme}
+                    onThemeChange={setCanvasTheme}
+                    canvasBackground={canvasBackground}
+                    onBackgroundChange={setCanvasBackground}
+                    canvasEdgePathStyle={canvasEdgePathStyle}
+                    onEdgePathStyleChange={setCanvasEdgePathStyle}
+                    canvasEdgeEffect={canvasEdgeEffect}
+                    onEdgeEffectChange={setCanvasEdgeEffect}
+                  />
+                </div>
+              </TopbarEditTools>
               <UiButton
                 type="button"
                 className="icon-button topbar-text-button"

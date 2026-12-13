@@ -1002,6 +1002,7 @@ export function AssetNode({
       className={`flow-asset-node ${data.mode !== 'source' ? 'flow-generate-node' : ''} ${selected ? 'is-selected' : ''} ${enabled ? '' : 'is-disabled'}`}
       aria-disabled={!enabled}
       inert={batchView?.hidden || undefined}
+      data-media-type={data.mediaType}
       data-batch-root={batchView?.rootNodeId}
       data-render-detail={renderDetail}
       data-selection-mode={selectionMode}
@@ -1026,7 +1027,7 @@ export function AssetNode({
           return;
         if (
           (event.target as Element).closest(
-            '.flow-node-prompt-button, .flow-node-batch-toggle, .flow-node-external-label',
+            '.flow-node-prompt-button, .flow-node-batch-toggle, .flow-node-external-label, .audio-waveform .nodrag',
           )
         )
           return;
@@ -1836,6 +1837,7 @@ export function AssetNode({
         <div className="flow-node-preview">
           <AssetPreview
             asset={previewAsset}
+            audioWaveform={data.mediaType === 'audio'}
             thumbnail
             className="flow-node-preview-content"
             mode="content"

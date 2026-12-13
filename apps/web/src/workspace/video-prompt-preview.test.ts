@@ -180,7 +180,7 @@ describe('视频输入正文预览', () => {
     expect(document).toEqual(before);
   });
 
-  it('连线素材先占编号，保留当前引用实体名', () => {
+  it('连线素材先占编号，预览不自动追加引用实体名', () => {
     expect(
       previewVideoPrompt({ version: 1, blocks: [{ ...image, entityName: '主角' }] }, context, [
         {
@@ -191,7 +191,7 @@ describe('视频输入正文预览', () => {
           videoInputBindings: [{ nodeId: 'scene-node', role: 'referenceImage', sortOrder: 0 }],
         },
       ]),
-    ).toBe('图2（主角）');
+    ).toBe('图2');
   });
 
   it('缺少版本和占位资源不产生虚假提交正文；未知模型仍按编号预览', () => {

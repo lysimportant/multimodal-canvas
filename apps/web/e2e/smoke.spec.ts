@@ -1653,7 +1653,7 @@ test('keeps mobile header and node tools inside the viewport', async ({ page }) 
 
     const chrome = [
       page.locator('.resource-filter-field'),
-      page.locator('.topbar-tool-cluster'),
+      page.getByRole('button', { name: '画布编辑工具' }),
       page.locator('.canvas-node-tools'),
     ];
     for (const container of chrome) {
@@ -1686,6 +1686,7 @@ test('keeps mobile header and node tools inside the viewport', async ({ page }) 
       );
     }
 
+    await page.getByRole('button', { name: '画布编辑工具' }).hover();
     const toolCluster = page.locator('.topbar-tool-cluster');
     const commandButton = toolCluster.getByRole('button', { name: '打开命令面板' });
     await commandButton.focus();
@@ -1965,6 +1966,7 @@ for (const width of [1440, 1024, 390]) {
     await expect(node).toHaveAttribute('aria-disabled', 'false');
     await node.getByRole('button', { name: /^删除节点：/ }).click();
     await expect(page.locator('.flow-generate-node')).toHaveCount(0);
+    await page.getByRole('button', { name: '节点工具', exact: true }).hover();
     await page.getByRole('button', { name: '画布撤销', exact: true }).click();
     await expect(page.locator('.flow-generate-node')).toHaveCount(1);
     expect(errors).toEqual([]);

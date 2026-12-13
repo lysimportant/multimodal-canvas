@@ -735,6 +735,21 @@ async function renderCanvas() {
   return { user };
 }
 
+/** 桌面节点操作收纳在右侧复合按钮内，按实际悬停路径访问。 */
+async function nodeTool(user: ReturnType<typeof userEvent.setup>, name: string) {
+  await user.hover(screen.getByRole('button', { name: '节点工具' }));
+  return screen.findByRole('button', { name });
+}
+
+/** 顶栏编辑操作共用一个浮层。 */
+async function editTool(user: ReturnType<typeof userEvent.setup>, name: string) {
+  const trigger = screen.getByRole('button', { name: '画布编辑工具' });
+  if (trigger.getAttribute('aria-expanded') !== 'true') await user.hover(trigger);
+  return within(await screen.findByRole('dialog', { name: '画布编辑工具' })).getByRole('button', {
+    name,
+  });
+}
+
 /** 从默认收起的资源抽屉添加测试图片；先悬停展开，不绕过隐藏控件命中限制。 */
 async function addReferenceAsset(user: Awaited<ReturnType<typeof renderCanvas>>['user']) {
   const panel = screen.getByRole('complementary', { name: '项目资源' });
@@ -1624,7 +1639,8 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
   it('画布背景菜单可打开、切换并持久化选择', async () => {
     const { user } = await renderCanvas();
 
-    const trigger = screen.getAllByRole('button', { name: '外观' })[0];
+    expect(screen.queryByRole('button', { name: '整理节点' })).not.toBeInTheDocument();
+    const trigger = await editTool(user, '外观');
     await user.click(trigger);
 
     await waitFor(() =>
@@ -1674,7 +1690,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const { user } = await renderCanvas();
 
     // 空组：没有选区时在视口中心创建固定尺寸区域。
-    await user.click(screen.getByRole('button', { name: '新建分组' }));
+    await user.click(await nodeTool(user, '新建分组'));
     const group = await screen.findByRole('button', { name: /^组 1/ });
     expect(group).toBeTruthy();
     expect(within(group).getByText('0')).toBeTruthy();
@@ -1686,7 +1702,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const textNode = findNodeByLabel('文字生成节点')!;
     await user.click(imageNode);
     await user.keyboard('{Control>}a{/Control}');
-    await user.click(screen.getByRole('button', { name: '新建分组' }));
+    await user.click(await nodeTool(user, '新建分组'));
 
     await waitFor(() => expect(screen.getByRole('button', { name: /^组 2/ })).toBeInTheDocument());
     expect(screen.getAllByText('2').length).toBeGreaterThan(0);
@@ -1789,7 +1805,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     await user.click(screen.getByRole('button', { name: '新建文字生成节点' }));
     await user.click(screen.getByRole('button', { name: '新建图片生成节点' }));
     fireEvent.keyDown(window, { key: 'a', ctrlKey: true });
-    await user.click(screen.getByRole('button', { name: '新建分组' }));
+    await user.click(await nodeTool(user, '新建分组'));
     await waitFor(() => expect(document.querySelectorAll('.canvas-group')).toHaveLength(1));
 
     fireEvent.keyDown(window, { key: 'c', ctrlKey: true });
@@ -1817,9 +1833,9 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
   it('清空菜单在 hover 后展开，取消确认不改变任何内容', async () => {
     const { user } = await renderCanvas();
     await user.click(screen.getByRole('button', { name: '新建图片生成节点' }));
-    await user.click(screen.getByRole('button', { name: '新建分组' }));
+    await user.click(await nodeTool(user, '新建分组'));
 
-    await user.hover(screen.getByRole('button', { name: '清空' }));
+    await user.hover(await nodeTool(user, '清空'));
     const clearCanvasItem = await screen.findByRole('menuitem', { name: /清空画布/ });
     expect(clearCanvasItem).toHaveTextContent('1 节点');
     expect(clearCanvasItem).toHaveTextContent('1 组');
@@ -1846,7 +1862,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const node = persistedNode('text');
     const running = createRestoredRun(node, { status: 'running', includeAsset: false });
     act(() => emitRun(running));
-    await user.hover(screen.getByRole('button', { name: '清空' }));
+    await user.hover(await nodeTool(user, '清空'));
     await user.click(await screen.findByRole('menuitem', { name: /清空画布/ }));
     await screen.findByText(/正在运行或保存，暂不能清空画布/);
     expect(screen.queryByRole('dialog', { name: '清空画布' })).not.toBeInTheDocument();
@@ -1863,7 +1879,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
         .slice(requestsBeforeCompletion)
         .some(([input]) => /\/v1\/assets(?:\?|$)/.test(String(input))),
     ).toBe(true);
-    await user.hover(screen.getByRole('button', { name: '清空' }));
+    await user.hover(await nodeTool(user, '清空'));
     await user.click(await screen.findByRole('menuitem', { name: /清空画布/ }));
     const dialog = await findClearCanvasConfirmation();
     expect(dialog).toHaveTextContent('运行或保存中的节点不能清空');
@@ -1888,7 +1904,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
         status: 'running',
         includeAsset: false,
       });
-      await user.hover(screen.getByRole('button', { name: '清空' }));
+      await user.hover(await nodeTool(user, '清空'));
       const clearEmpty = await screen.findByRole('menuitem', { name: /清空空节点/ });
       expect(clearEmpty).toHaveTextContent('2 节点');
       await user.click(clearEmpty);
@@ -1923,7 +1939,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const node = findNodeByLabel('文字生成节点')!;
     await user.click(node);
     expect(screen.getByRole('region', { name: /设置$/ })).toBeVisible();
-    const clearButton = screen.getByRole('button', { name: '清空' });
+    const tools = screen.getByRole('button', { name: '节点工具' });
     await user.click(within(node).getByRole('button', { name: '查看节点信息' }));
     await user.click(
       within(await screen.findByRole('dialog', { name: '节点信息' })).getByRole('button', {
@@ -1932,7 +1948,8 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     );
     await waitFor(() => expect(screen.getByRole('dialog', { name: '生成提示词' })).toBeVisible());
     // 模拟弹窗存续期间触发画布操作，验证它随所属节点删除而关闭。
-    fireEvent.click(clearButton);
+    fireEvent.click(tools);
+    fireEvent.click(await screen.findByRole('button', { name: '清空', hidden: true }));
     fireEvent.click(await screen.findByRole('menuitem', { name: /清空空节点/, hidden: true }));
     const confirm = await screen.findByRole('dialog', { name: '清空空节点' });
     await user.click(within(confirm).getByRole('button', { name: '确认清理' }));
@@ -1961,7 +1978,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
       }
       return apiImplementation(input, init);
     });
-    const clearButton = screen.getByRole('button', { name: '清空' });
+    const tools = screen.getByRole('button', { name: '节点工具' });
     await user.click(within(node).getByRole('button', { name: '查看节点信息' }));
     await user.click(
       within(await screen.findByRole('dialog', { name: '节点信息' })).getByRole('button', {
@@ -1970,7 +1987,8 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     );
     await waitFor(() => expect(resolvePrompt).toBeDefined());
     await waitFor(() => expect(screen.getByRole('dialog', { name: '生成提示词' })).toBeVisible());
-    fireEvent.click(clearButton);
+    fireEvent.click(tools);
+    fireEvent.click(await screen.findByRole('button', { name: '清空', hidden: true }));
     fireEvent.click(await screen.findByRole('menuitem', { name: /清空画布/, hidden: true }));
     const confirm = await findClearCanvasConfirmation();
     await user.click(within(confirm).getByRole('button', { name: '确认清空' }));
@@ -1999,7 +2017,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     await user.keyboard('{Escape}');
 
     await waitFor(() => expect(flowNodes()).toHaveLength(2));
-    await user.hover(screen.getByRole('button', { name: '清空' }));
+    await user.hover(await nodeTool(user, '清空'));
     const clearEmptyItem = await screen.findByRole('menuitem', { name: /清空空节点/ });
     // 只有一个空模板是候选：已填写提示词的节点被保留。
     expect(clearEmptyItem).toHaveTextContent('1 节点');
@@ -2035,7 +2053,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     await user.keyboard('{Escape}');
 
     await waitFor(() => expect(flowNodes()).toHaveLength(3));
-    await user.hover(screen.getByRole('button', { name: '清空' }));
+    await user.hover(await nodeTool(user, '清空'));
     const clearEmptyItem = await screen.findByRole('menuitem', { name: /清空空节点/ });
     // 两个没有任何内容的模板都是候选；有上游输入的文字节点必须保留。
     expect(clearEmptyItem).toHaveTextContent('2 节点');
@@ -2189,11 +2207,11 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     await user.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(flowNodes()).toHaveLength(0));
 
-    await user.click(screen.getByRole('button', { name: '撤销' }));
+    await user.click(await editTool(user, '撤销'));
     await waitFor(() => expect(flowNodes()).toHaveLength(1));
     expect(findNodeByLabel('音频生成节点')).toBeTruthy();
 
-    await user.click(screen.getByRole('button', { name: '重做' }));
+    await user.click(await editTool(user, '重做'));
     await waitFor(() => expect(flowNodes()).toHaveLength(0));
   });
 
@@ -2498,12 +2516,12 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     await waitFor(() => expect(flowNodes()).toHaveLength(2));
     expect(screen.getAllByTestId('flow-edge')).toHaveLength(1);
 
-    await user.click(screen.getByRole('button', { name: '撤销' }));
+    await user.click(await editTool(user, '撤销'));
     await waitFor(() => expect(flowNodes()).toHaveLength(1));
     expect(screen.queryAllByTestId('flow-edge')).toHaveLength(0);
     expect(findNodeByLabel('reference.png')).toBeTruthy();
 
-    await user.click(screen.getByRole('button', { name: '重做' }));
+    await user.click(await editTool(user, '重做'));
     await waitFor(() => expect(flowNodes()).toHaveLength(2));
     expect(screen.getAllByTestId('flow-edge')).toHaveLength(1);
     expect(findNodeByLabel('reference.png')).toBeTruthy();
@@ -2777,7 +2795,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const source = findNodeByLabel('文字生成节点')!;
     const sourceId = source.getAttribute('data-id')!;
     await user.click(source);
-    await user.click(screen.getByRole('button', { name: '新建分组' }));
+    await user.click(await nodeTool(user, '新建分组'));
     await user.click(source);
     await fillSelectedPrompt(user, '写一篇介绍');
     await user.click(
@@ -2812,9 +2830,9 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     );
   });
   it('空画布的整理节点按钮不可用', async () => {
-    await renderCanvas();
-    expect(screen.getByRole('button', { name: '整理节点' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: '整理画布节点' })).toBeDisabled();
+    const { user } = await renderCanvas();
+    expect(await editTool(user, '整理节点')).toBeDisabled();
+    expect(await nodeTool(user, '整理画布节点')).toBeDisabled();
   });
 
   it('整理节点保留尺寸、内容和连线，重复整理不新增历史，并可一次撤销重做', async () => {
@@ -2877,11 +2895,11 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     ];
     const original = structuredClone(canvas);
     const { user } = await renderCanvas();
-    const arrange = screen.getByRole('button', { name: '整理节点' });
+    const arrange = await editTool(user, '整理节点');
     await waitFor(() => expect(arrange).toBeEnabled());
     expect(arrange).toHaveAttribute('title', expect.stringContaining('每行最多 5 个'));
     expect(arrange).toHaveAttribute('title', expect.stringContaining('相连节点按层级排列'));
-    await user.click(screen.getByRole('button', { name: '整理画布节点' }));
+    await user.click(await nodeTool(user, '整理画布节点'));
     await waitFor(() =>
       expect(canvas.nodes.map((node) => node.position)).not.toEqual(
         original.nodes.map((node) => node.position),
@@ -2902,11 +2920,11 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
       original.nodes.map(({ position: _position, ...node }) => node),
     );
     expect(canvas.edges).toEqual(original.edges);
-    await user.click(arrange);
-    await user.click(screen.getByRole('button', { name: '撤销' }));
+    await user.click(await editTool(user, '整理节点'));
+    await user.click(await editTool(user, '撤销'));
     await waitFor(() => expect(canvas.nodes).toEqual(original.nodes));
-    expect(screen.getByRole('button', { name: '撤销' })).toBeDisabled();
-    await user.click(screen.getByRole('button', { name: '重做' }));
+    expect(await editTool(user, '撤销')).toBeDisabled();
+    await user.click(await editTool(user, '重做'));
     await waitFor(() => expect(canvas.nodes.map((node) => node.position)).toEqual(positions));
     expect(canvas.edges).toEqual(original.edges);
     expect(nodeRunRequestCounts.size).toBe(0);
@@ -2938,7 +2956,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     }));
     const original = structuredClone(canvas);
     const { user } = await renderCanvas();
-    await user.click(screen.getByRole('button', { name: '整理节点' }));
+    await user.click(await editTool(user, '整理节点'));
     await waitFor(() =>
       expect(canvas.nodes.map((node) => node.position)).not.toEqual(
         original.nodes.map((node) => node.position),
@@ -2988,7 +3006,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     }));
     const original = structuredClone(canvas);
     const { user } = await renderCanvas();
-    await user.click(screen.getByRole('button', { name: '整理节点' }));
+    await user.click(await editTool(user, '整理节点'));
     await waitFor(() =>
       expect(canvas.nodes.map((node) => node.position)).not.toEqual(
         original.nodes.map((node) => node.position),
@@ -3043,7 +3061,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     }));
     const original = structuredClone(canvas);
     const { user } = await renderCanvas();
-    await user.click(screen.getByRole('button', { name: '整理节点' }));
+    await user.click(await editTool(user, '整理节点'));
     await waitFor(() =>
       expect(canvas.nodes.map((node) => node.position)).not.toEqual(
         original.nodes.map((node) => node.position),
@@ -3090,10 +3108,10 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     ];
     const original = structuredClone(canvas);
     const { user } = await renderCanvas();
-    await user.click(screen.getByRole('button', { name: '整理节点' }));
+    await user.click(await editTool(user, '整理节点'));
     expect(await screen.findByText(/分组“超宽节点组”无法/)).toBeVisible();
     expect(canvas).toEqual(original);
-    expect(screen.getByRole('button', { name: '撤销' })).toBeDisabled();
+    expect(await editTool(user, '撤销')).toBeDisabled();
     expect(nodeRunRequestCounts.size).toBe(0);
   });
   it('胶囊整理保留跨组连线和手动归属，组框包含成员且可一起撤销重做', async () => {
@@ -3163,7 +3181,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     }));
     const original = structuredClone(canvas);
     const { user } = await renderCanvas();
-    await user.click(screen.getByRole('button', { name: '整理画布节点' }));
+    await user.click(await nodeTool(user, '整理画布节点'));
     await waitFor(() =>
       expect(canvas.groups?.[0]?.position).not.toEqual(original.groups?.[0]?.position),
     );
@@ -3195,13 +3213,13 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
       original.nodes.map(({ position: _position, ...node }) => node),
     );
     expect(arranged.edges).toEqual(original.edges);
-    await user.click(screen.getByRole('button', { name: '整理节点' }));
-    await user.click(screen.getByRole('button', { name: '撤销' }));
+    await user.click(await editTool(user, '整理节点'));
+    await user.click(await editTool(user, '撤销'));
     await waitFor(() => expect(canvas.groups).toEqual(original.groups));
     expect(canvas.nodes).toEqual(original.nodes);
     expect(canvas.edges).toEqual(original.edges);
-    expect(screen.getByRole('button', { name: '撤销' })).toBeDisabled();
-    await user.click(screen.getByRole('button', { name: '重做' }));
+    expect(await editTool(user, '撤销')).toBeDisabled();
+    await user.click(await editTool(user, '重做'));
     await waitFor(() => expect(canvas.groups).toEqual(arranged.groups));
     expect(canvas.nodes).toEqual(arranged.nodes);
     expect(canvas.edges).toEqual(original.edges);

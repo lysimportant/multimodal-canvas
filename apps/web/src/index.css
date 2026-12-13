@@ -1539,7 +1539,7 @@ h2 {
 }
 
 .canvas-area.is-pointer-selecting .react-flow__pane {
-  cursor: default;
+  cursor: crosshair;
 }
 
 .canvas-selection-bar {

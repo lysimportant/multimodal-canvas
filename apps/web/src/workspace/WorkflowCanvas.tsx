@@ -102,6 +102,7 @@ import {
   type NodeResizeHandler,
 } from './AssetNode';
 import { CanvasNodeToolbar } from './CanvasNodeToolbar';
+import { useMobileWorkspace } from './MobileWorkspacePanel';
 import { CanvasPerformanceContext, LARGE_CANVAS_NODE_COUNT } from './canvas-render-detail';
 import {
   CanvasEdgeAppearanceProvider,
@@ -208,7 +209,7 @@ type QuickEditorLayout = {
   ready: boolean;
 };
 
-/** 默认左键/中键平移；Tab 框选期间只保留中键，数组不随指针帧重建。 */
+/** 默认左键/中键平移；框选期间只保留中键，数组不随指针帧重建。 */
 const FLOW_PAN_ON_DRAG = [0, 1];
 const FLOW_SELECTION_PAN_ON_DRAG = [1];
 /** 跨平台修饰键点击使用 React Flow 的增减选择语义。 */
@@ -327,7 +328,7 @@ export type WorkflowCanvasProps = {
    */
   onEditImage?: (sourceNodeId: string) => void;
   /** 创建视频复刻草稿，仅引用已存在的视频版本。 */
-  onRecreateVideo?: (sourceNodeId?: string) => void;
+  onRecreateVideo?: (sourceNodeId?: string, position?: { x: number; y: number }) => void;
   /** 保存专属节点分析状态和人物绑定；同时由App重建引用提示词。 */
   onVideoRecreationChange?: (config: VideoRecreationConfig, nodeId: string) => void | Promise<void>;
   /** 从悬空连线创建生成节点并立刻连到拖线起点。 */
@@ -622,10 +623,18 @@ export function WorkflowCanvas({
   /** 单次 Tab 锁存一次框选，松鼠标或取消后恢复默认平移。 */
   const [tabSelectionActive, setTabSelectionActive] = useState(false);
   const tabSelectionActiveRef = useRef(false);
-  /** 底部胶囊「鼠标选择模式」开启后持久保持框选，方便连续多选并一键删除；再次点击或按 Esc 切回拖拽画布。 */
-  const [pointerSelectionMode, setPointerSelectionMode] = useState(false);
-  const pointerSelectionModeRef = useRef(false);
-  const isDragSelectionActive = pointerSelectionMode || tabSelectionActive;
+  /** 拖动开始后锁定框选至松开鼠标。单独按住 Ctrl/Meta 不隐藏编辑器，也不拦截节点点击。 */
+  const [modifierSelectionDragging, setModifierSelectionDragging] = useState(false);
+  const [modifierHeld, setModifierHeld] = useState(false);
+  const mobile = useMobileWorkspace();
+  const isDragSelectionActive = modifierSelectionDragging || tabSelectionActive;
+  const selectionOnDrag = isDragSelectionActive || modifierHeld;
+  // React Flow 的鼠标按键数组不限制触摸平移，手机框选需显式关闭它。
+  const panOnDrag = !selectionOnDrag
+    ? FLOW_PAN_ON_DRAG
+    : mobile
+      ? false
+      : FLOW_SELECTION_PAN_ON_DRAG;
   /** 手势进行时再次按 Tab 不截断指针；取消时不弹创建菜单。 */
   const selectionGesture = useRef<{
     target: HTMLElement;
@@ -645,6 +654,8 @@ export function WorkflowCanvas({
     selectionGesture.current = null;
     tabSelectionActiveRef.current = false;
     setTabSelectionActive(false);
+    setModifierSelectionDragging(false);
+    setModifierHeld(false);
     if (gesture) {
       // 先让 React Flow 清理自己的自动平移 RAF，单独清 store 会遗留循环。
       gesture.target.dispatchEvent(
@@ -656,31 +667,26 @@ export function WorkflowCanvas({
     flowStore.setState({ userSelectionActive: false, userSelectionRect: null });
   }, [flowStore]);
 
-  const togglePointerSelectionMode = useCallback(() => {
-    cancelSelectionGesture();
-    const next = !pointerSelectionModeRef.current;
-    pointerSelectionModeRef.current = next;
-    setPointerSelectionMode(next);
-    if (next) {
-      setContextMenu(null);
-      setReferenceTargetId(null);
-      setReferencePickMessage(null);
-    }
-  }, [cancelSelectionGesture]);
-
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (referenceTargetRef.current) return;
       if (event.key === 'Escape') {
-        if (tabSelectionActiveRef.current || selectionGesture.current) {
-          cancelSelectionGesture();
-          return;
+        if (selectionOnDrag || selectionGesture.current) cancelSelectionGesture();
+        return;
+      }
+      if (event.key === 'Control' || event.key === 'Meta') {
+        // React Flow 会为增减选择先 preventDefault；这里仍须同步空白处框选。
+        const target = event.target instanceof Element ? event.target : document.activeElement;
+        if (
+          !event.repeat &&
+          !event.isComposing &&
+          !target?.closest(
+            'input, textarea, select, [contenteditable="true"], [role="dialog"], [role="menu"], [role="listbox"]',
+          )
+        ) {
+          setModifierHeld(true);
         }
-        if (pointerSelectionModeRef.current && !contextMenu) {
-          pointerSelectionModeRef.current = false;
-          setPointerSelectionMode(false);
-          return;
-        }
+        return;
       }
       if (
         event.key !== 'Tab' ||
@@ -708,33 +714,41 @@ export function WorkflowCanvas({
       tabSelectionActiveRef.current = !tabSelectionActiveRef.current;
       setTabSelectionActive(tabSelectionActiveRef.current);
     };
+    const handleKeyUp = (event: KeyboardEvent) => {
+      if (event.key === 'Control' || event.key === 'Meta')
+        setModifierHeld(event.ctrlKey || event.metaKey);
+    };
     window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
     window.addEventListener('blur', cancelSelectionGesture);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
       window.removeEventListener('blur', cancelSelectionGesture);
     };
-  }, [cancelSelectionGesture, contextMenu]);
+  }, [cancelSelectionGesture, selectionOnDrag]);
 
   /** 按下时锁定本次手势，只有库实际完成非空框选才按入口决定是否弹出菜单。 */
-  const handleSelectionPointerDown = useCallback((event: ReactPointerEvent<HTMLElement>) => {
-    const target = event.target as HTMLElement;
-    if (target.classList.contains('react-flow__pane') && event.button === 0)
-      canvasAreaRef.current?.focus({ preventScroll: true });
-    const viaTab = tabSelectionActiveRef.current;
-    if (
-      (!viaTab && !pointerSelectionModeRef.current) ||
-      event.button !== 0 ||
-      event.isPrimary === false
-    )
-      return;
-    if (!target.closest('.react-flow__pane')) return;
-    selectionGesture.current = { target, pointerId: event.pointerId, viaTab };
-    setContextMenu(null);
-  }, []);
-  /** 空框或点击也会消费本次 Tab 框选；持久鼠标选择模式保持开启直到用户切换或按 Esc。 */
+  const handleSelectionPointerDown = useCallback(
+    (event: ReactPointerEvent<HTMLElement>) => {
+      const target = event.target as HTMLElement;
+      if (target.classList.contains('react-flow__pane') && event.button === 0)
+        canvasAreaRef.current?.focus({ preventScroll: true });
+      const viaTab = tabSelectionActiveRef.current;
+      if (!selectionOnDrag || event.button !== 0 || event.isPrimary === false) return;
+      if (!target.classList.contains('react-flow__pane')) return;
+      // 按下后锁定到松鼠标，提前松开 Ctrl 也不会在半途切成平移。
+      if (!viaTab) setModifierSelectionDragging(true);
+      selectionGesture.current = { target, pointerId: event.pointerId, viaTab };
+      setContextMenu(null);
+    },
+    [selectionOnDrag],
+  );
+  /** 空框或点击也消费本次框选；修饰键仍按住时可以继续框选。 */
   const handleSelectionPointerUp = useCallback(() => {
+    if (!selectionGesture.current) return;
     selectionGesture.current = null;
+    setModifierSelectionDragging(false);
     tabSelectionActiveRef.current = false;
     setTabSelectionActive(false);
   }, []);
@@ -1820,7 +1834,7 @@ export function WorkflowCanvas({
   return (
     <section
       ref={canvasAreaRef}
-      className={`canvas-area${quickEditorNode ? ' has-quick-editor' : ''}${draggingNodeIdsKey !== '[]' ? ' is-node-dragging' : ''}${viewportMoving.current ? ' is-viewport-moving' : ''}${tabSelectionActive ? ' is-tab-selecting' : ''}${pointerSelectionMode ? ' is-pointer-selecting' : ''}${suppressNodeInteractions ? ' is-selection-mode' : ''}${referenceTargetId ? ' is-reference-picking' : ''}`}
+      className={`canvas-area${quickEditorNode ? ' has-quick-editor' : ''}${draggingNodeIdsKey !== '[]' ? ' is-node-dragging' : ''}${viewportMoving.current ? ' is-viewport-moving' : ''}${tabSelectionActive ? ' is-tab-selecting' : ''}${selectionOnDrag ? ' is-pointer-selecting' : ''}${suppressNodeInteractions ? ' is-selection-mode' : ''}${referenceTargetId ? ' is-reference-picking' : ''}`}
       data-reference-target={referenceTargetId ?? undefined}
       data-edge-path-style={edgePathStyle}
       data-edge-effect={edgeEffect}
@@ -1899,7 +1913,6 @@ export function WorkflowCanvas({
         )}
       <CanvasNodeToolbar
         onOpenSkillWorkbench={onOpenSkillWorkbench}
-        onOpenVideoRecreation={onRecreateVideo ? () => onRecreateVideo() : undefined}
         onAddGenerateNode={handleAddGenerateNode}
         onFitView={handleFitView}
         onRequestUpload={onRequestUpload}
@@ -1909,8 +1922,6 @@ export function WorkflowCanvas({
         onArrangeNodes={onArrangeNodes}
         canArrangeNodes={canArrangeNodes}
         onCreateGroup={onCreateGroup}
-        selectionMode={pointerSelectionMode}
-        onToggleSelectionMode={togglePointerSelectionMode}
         onUndoCanvas={onUndoCanvas}
         onRedoCanvas={onRedoCanvas}
         onOpenSearch={onOpenSearch}
@@ -2014,15 +2025,11 @@ export function WorkflowCanvas({
                                                   onPaneContextMenu={handlePaneContextMenu}
                                                   onSelectionContextMenu={handlePaneContextMenu}
                                                   selectionKeyCode={null}
-                                                  selectionOnDrag={isDragSelectionActive}
+                                                  selectionOnDrag={selectionOnDrag}
                                                   nodesDraggable={!referenceTargetId}
                                                   nodesConnectable={!referenceTargetId}
                                                   elementsSelectable={!referenceTargetId}
-                                                  panOnDrag={
-                                                    isDragSelectionActive
-                                                      ? FLOW_SELECTION_PAN_ON_DRAG
-                                                      : FLOW_PAN_ON_DRAG
-                                                  }
+                                                  panOnDrag={panOnDrag}
                                                   onSelectionEnd={handleSelectionEnd}
                                                   multiSelectionKeyCode={FLOW_MULTI_SELECTION_KEYS}
                                                   onPaneClick={handlePaneClick}
@@ -2145,6 +2152,9 @@ export function WorkflowCanvas({
           onDeleteNode={(nodeId) => onDeleteNode?.(nodeId)}
           onDeleteSelection={onDeleteSelection}
           onAddGenerateNode={onAddGenerateNode}
+          onCreateVideoRecreation={
+            onRecreateVideo ? (position) => onRecreateVideo(undefined, position) : undefined
+          }
           onAddSelectionGenerateNode={onAddSelectionGenerateNode}
           onAddConnectedGenerateNode={onAddConnectedGenerateNode}
           onRequestUpload={onRequestUpload}

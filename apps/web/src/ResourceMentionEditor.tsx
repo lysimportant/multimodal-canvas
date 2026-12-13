@@ -43,6 +43,7 @@ import type {
 } from '@multimodal-canvas/domain';
 import {
   getEffectivePromptDocument,
+  imagePromptReferenceLabel,
   defaultResourceDisplayName,
   mentionDisplayName,
   promptDocumentSchema,
@@ -62,6 +63,7 @@ import { ReferenceResourceDialog } from './ReferenceResourceDialog';
 import { AssetPreview } from './workspace/AssetPreview';
 import { CameraCaptureDialog } from './workspace/CameraCaptureDialog';
 import type { ConnectedPromptAsset } from './workspace/connected-prompt-assets';
+import type { ImageEditSourcePreview } from './workspace/image-edit-source-preview';
 import { resultAssetContentUrl } from './workspace/node-echo-text';
 import { ASSET_DRAG_TYPE, formatBytes, mediaLabels } from './workspace/contracts';
 import './resource-mention-hover.css';
@@ -93,6 +95,7 @@ export type ResourceMentionEditorProps = {
   resourceRefs?: readonly NodeResourceRef[];
   /** 父层实际发送编号，仅用于无障碍描述；键为 JSON.stringify([assetId, assetVersion])。 */
   referenceLabels?: ReadonlyMap<string, readonly string[]>;
+  imageReferenceContext?: { modelAlias?: string; imageEditSource?: ImageEditSourcePreview };
   /** 回传完整资源条顺序；同步保存错误显示在编辑警告区，不修改正文或连线。 */
   onResourceReorder?: (resources: readonly { assetId: string; assetVersion?: number }[]) => void;
   /** 原子移除指定版本的连线和引用；文档保留全部文字，失败可同步抛错。 */
@@ -177,6 +180,7 @@ export function ResourceMentionEditor({
   connectedAssets = [],
   referencePickActive = false,
   referenceLabels,
+  imageReferenceContext,
   onReferencePickToggle,
   resourceRefs = [],
   onResourceReorder,
@@ -1258,6 +1262,43 @@ export function ResourceMentionEditor({
     [ranges],
   );
 
+  const imageLabels = useMemo(() => {
+    if (!imageReferenceContext) return;
+    const { modelAlias, imageEditSource } = imageReferenceContext;
+    const images = new Set<string>();
+    if (imageEditSource) {
+      if (!imageEditSource.version || imageEditSource.versionUnavailable) return;
+      images.add(resourceIdentity(imageEditSource.assetId, imageEditSource.version));
+    }
+    for (const asset of connectedAssets) {
+      if (asset.mediaType !== 'image') continue;
+      if (!asset.assetVersion || asset.versionUnavailable) return;
+      images.add(resourceIdentity(asset.id, asset.assetVersion));
+    }
+    for (const { mention } of mentionRanges) {
+      if (mention.mediaType !== 'image') continue;
+      if (!mention.assetVersion || mention.placeholder || mention.placeholderReason) return;
+      images.add(resourceIdentity(mention.assetId, mention.assetVersion));
+    }
+    // 仅显式排序和挂载可前置图片；旧别名不改变实际发送顺序。
+    const ordered = new Set<string>();
+    if (resourceRefs.some((ref) => ref.attached || ref.id.startsWith('ordered:'))) {
+      for (const ref of resourceRefs) {
+        if (ref.mediaType !== 'image') continue;
+        if (ref.attached && !ref.assetVersion) return;
+        const key = resourceIdentity(ref.assetId, ref.assetVersion);
+        if (ref.attached || images.has(key)) ordered.add(key);
+      }
+    }
+    for (const key of images) ordered.add(key);
+    return new Map(
+      Array.from(ordered, (key, i) => [
+        key,
+        { index: i + 1, label: imagePromptReferenceLabel(modelAlias, i + 1) },
+      ]),
+    );
+  }, [imageReferenceContext, connectedAssets, mentionRanges, resourceRefs]);
+
   const stripItems = useMemo(() => {
     const entries = nodeSearchEntries.map((entry) => ({
       key: entry.key,
@@ -1271,6 +1312,12 @@ export function ResourceMentionEditor({
           resourceIdentity(range.mention.assetId, range.mention.assetVersion) === entry.key,
       )?.mention.mentionId,
     }));
+    if (imageLabels) {
+      return entries.sort(
+        (a, b) =>
+          (imageLabels.get(a.key)?.index ?? Infinity) - (imageLabels.get(b.key)?.index ?? Infinity),
+      );
+    }
     const order = new Map(
       resourceRefs.map((reference, index) => [
         resourceIdentity(reference.assetId, reference.assetVersion),
@@ -1280,7 +1327,7 @@ export function ResourceMentionEditor({
     return entries.sort(
       (left, right) => (order.get(left.key) ?? Infinity) - (order.get(right.key) ?? Infinity),
     );
-  }, [nodeSearchEntries, mentionRanges, resourceRefs]);
+  }, [nodeSearchEntries, mentionRanges, resourceRefs, imageLabels]);
 
   /**
    * 只回传完整资源条的新顺序，等待父层保存；不修改正文或提前更新序号。
@@ -1614,6 +1661,8 @@ export function ResourceMentionEditor({
           <Camera size={18} aria-hidden="true" />
         </UiButton>
         {stripItems.map((item, index) => {
+          const imageReference = imageLabels?.get(item.key);
+          const order = imageReference?.index ?? index + 1;
           const mention = mentionRanges.find(
             (range) => range.mention.mentionId === item.mentionId,
           )?.mention;
@@ -1627,9 +1676,9 @@ export function ResourceMentionEditor({
               className={`resource-mention-thumb${unavailableReason ? ' is-missing' : ''}${draggedResourceKey === item.key ? ' is-reordering' : ''}`}
               role="article"
               aria-label={`参考资源 ${index + 1}：${item.name}`}
-              aria-description={referenceLabels
-                ?.get(resourceIdentity(item.assetId, item.assetVersion))
-                ?.join(' / ')}
+              aria-description={
+                imageReference?.label ?? referenceLabels?.get(item.key)?.join(' / ')
+              }
               data-mention-id={item.mentionId}
               data-resource-key={item.key}
               draggable={Boolean(onResourceReorder) && !disabled}
@@ -1707,8 +1756,8 @@ export function ResourceMentionEditor({
                   <MentionMediaIcon mediaType={item.mediaType} />
                 )}
               </UiButton>
-              <span className="resource-mention-thumb-order" aria-label={`引用顺序 ${index + 1}`}>
-                {index + 1}
+              <span className="resource-mention-thumb-order" aria-label={`引用顺序 ${order}`}>
+                {order}
               </span>
               <UiButton
                 type="button"
@@ -1753,6 +1802,9 @@ export function ResourceMentionEditor({
           resetKey={inputResetKey}
           atoms={mentionRanges.map(({ mention, start }) => {
             const asset = resolveMentionAsset(mention, assets, connectedAssets);
+            const key = resourceIdentity(mention.assetId, mention.assetVersion);
+            const imageLabel =
+              mention.inline && !mention.executionOnly ? imageLabels?.get(key)?.label : undefined;
             return {
               id: mention.mentionId,
               start,
@@ -1786,9 +1838,8 @@ export function ResourceMentionEditor({
                   <span
                     className="resource-mention-token"
                     data-mention-id={mention.mentionId}
-                    aria-description={referenceLabels
-                      ?.get(resourceIdentity(mention.assetId, mention.assetVersion))
-                      ?.join(' / ')}
+                    aria-description={imageLabel ?? referenceLabels?.get(key)?.join(' / ')}
+                    data-image-label={imageLabel}
                   >
                     <MentionPreview asset={asset} mediaType={mention.mediaType} thumbnail />
                   </span>

@@ -252,6 +252,8 @@ async function fixture(
     if (method === 'POST' && !/^\/v1\/assets\/[^/]+\/access-url$/.test(path)) postPaths.push(path);
     if (method === 'GET' && /^\/v1\/assets\/clip\/versions\/\d+\/content$/.test(path))
       sourceContentRequests.push({ path, resourceType: req.resourceType() });
+    if (method === 'GET' && path === '/v1/account/newapi')
+      return json(route, { account: { status: 'active', groups: [], credits: 120 } });
     if (method === 'GET' && path === '/v1/auth/me')
       return json(route, { user, expiresAt: new Date(Date.now() + 3600000).toISOString() });
     if (path === '/v1/settings/ai')
@@ -514,9 +516,9 @@ async function fixture(
   };
 }
 /**
- * 从工具栏创建空草稿，点击节点后在专用 Dialog 绑定来源；历史回显另验证冻结版本入口。
+ * 从画布空白处右键菜单创建空草稿，点击节点后在专用 Dialog 绑定来源；历史回显另验证冻结版本入口。
  * @param page 已安装隔离 API Mock 的浏览器页面。
- * @param fromFrozenSource 是否从保存了旧版本的视频节点创建，默认走工具栏草稿流程。
+ * @param fromFrozenSource 是否从保存了旧版本的视频节点创建，默认走右键菜单草稿流程。
  * @returns 已绑定来源的复刻节点；不执行分析或生成。
  */
 async function createNode(page: Page, fromFrozenSource = false) {
@@ -528,10 +530,8 @@ async function createNode(page: Page, fromFrozenSource = false) {
     await source.hover();
     await source.getByRole('button', { name: '复刻短视频：参考短视频', exact: true }).click();
   } else {
-    await page
-      .getByRole('group', { name: '节点组', exact: true })
-      .getByRole('button', { name: '短视频复刻', exact: true })
-      .click();
+    const entry = await openRecreationEntry(page);
+    await entry.click();
     await expect(page.getByRole('dialog')).toHaveCount(0);
   }
   const node = page
@@ -561,8 +561,15 @@ async function clickRecreationNode(page: Page, node: Locator) {
   await expect(dialog).toBeVisible();
   return dialog;
 }
-/** 在当前视口实际可点到的画布空白处取消节点选择。 */
-async function clickEmptyPane(page: Page) {
+/** 从画布空白处打开菜单，不触发创建或模型请求。 */
+async function openRecreationEntry(page: Page) {
+  await clickEmptyPane(page, 'right');
+  return page
+    .getByRole('menu', { name: '画布操作', exact: true })
+    .getByRole('menuitem', { name: '新建短视频复刻节点', exact: true });
+}
+/** 在当前视口实际可点到的画布空白处取消选择或打开右键菜单。 */
+async function clickEmptyPane(page: Page, button: 'left' | 'right' = 'left') {
   const point = await page.locator('.react-flow__pane').evaluate((pane) => {
     const bounds = pane.getBoundingClientRect();
     for (const yRatio of [0.2, 0.35, 0.5, 0.65, 0.8]) {
@@ -574,7 +581,7 @@ async function clickEmptyPane(page: Page) {
     }
     throw new Error('当前视口没有可点击的画布空白位置');
   });
-  await page.mouse.click(point.x, point.y);
+  await page.mouse.click(point.x, point.y, { button });
 }
 /** 只点击重开既有节点的专用 Dialog，不重新绑定、分析或生成。 */
 async function openRecreation(page: Page, id: string) {
@@ -855,7 +862,7 @@ for (const viewport of [
       viewport.width +
       '×' +
       viewport.height +
-      ' 工具栏建草稿、节点专用三栏 Dialog 和明确分析生成',
+      ' 空白处右键建草稿、节点专用三栏 Dialog 和明确分析生成',
     async ({ page }, info) => {
       await page.setViewportSize(viewport);
       const ctx = await fixture(page);
@@ -866,15 +873,15 @@ for (const viewport of [
       await page.mouse.move(0, 0);
       await expect(source).not.toHaveClass(/\bselected\b/);
       expect(await source.evaluate((element) => element.matches(':hover'))).toBe(false);
-      const entry = page
-        .getByRole('group', { name: '节点组', exact: true })
-        .getByRole('button', { name: '短视频复刻', exact: true });
+      await expect(
+        page
+          .locator('.canvas-node-tools')
+          .getByRole('button', { name: /短视频复刻|平移与框选|取消框选|鼠标选择模式/ }),
+      ).toHaveCount(0);
+      const entry = await openRecreationEntry(page);
       await expect(entry).toBeVisible();
       await expect(entry).toBeInViewport({ ratio: 1 });
-      await expect(entry).toHaveText('');
-      await expect(entry).toHaveAttribute('title', '新建短视频复刻节点');
-      await expect(entry.locator('svg.lucide-clapperboard')).toBeVisible();
-      expect(await entry.evaluate((element) => element.matches(':hover'))).toBe(false);
+      await expect(entry).toBeEnabled();
       await expect(
         page.getByRole('group', { name: '创建节点', exact: true }).getByRole('button'),
       ).toHaveCount(4);
