@@ -33,9 +33,9 @@ describe('HomePage', () => {
     expect(hero).toHaveClass('mc-home-hero-immersive');
     expect(hero.querySelector('.mc-home-hero-overlay')).toBeVisible();
     expect(screen.getByRole('heading', { level: 1, name: 'LoveTV' })).toBeVisible();
-    expect(hero.querySelector('.mc-home-kicker img')).toHaveAttribute(
+    expect(screen.getByRole('link', { name: 'LoveTV 主页' }).querySelector('img')).toHaveAttribute(
       'src',
-      '/brand/lovetv-icon-192.png',
+      '/brand/lovetv-mascot.webp',
     );
     expect(screen.getByRole('link', { name: /进入工作台/ })).toHaveAttribute('href', '/workspace');
     expect(screen.getByRole('link', { name: '继续「雨夜短片」' })).toHaveAttribute(
@@ -44,8 +44,12 @@ describe('HomePage', () => {
     );
 
     const preview = screen.getByLabelText('多模态生成工作流预览');
-    expect(preview).toHaveClass('mc-home-workflow-preview-fullbleed');
-    expect(hero).toContainElement(preview);
+    expect(preview).toHaveAttribute('id', 'home-demo-media');
+    expect(hero).not.toContainElement(preview);
+    expect(within(hero).getByRole('link', { name: '查看演示' })).toHaveAttribute(
+      'href',
+      '#home-demo-media',
+    );
     expect(within(preview).getByText(/自然观察，微距视角/)).toBeVisible();
     expect(within(preview).getByRole('img', { name: /自然观察演示素材/ })).toHaveAttribute(
       'src',
@@ -53,7 +57,7 @@ describe('HomePage', () => {
     );
     expect(within(preview).getByRole('link', { name: '查看自然观察演示视频' })).toHaveAttribute(
       'href',
-      '#home-demo-media',
+      '#home-demo-video',
     );
     const video = screen.getByLabelText('自然观察演示视频');
     expect(video).toHaveAttribute('controls');
@@ -61,18 +65,16 @@ describe('HomePage', () => {
     expect(video).not.toHaveAttribute('autoplay');
 
     for (const number of ['01', '02', '03', '04']) {
-      expect(screen.getByText(number)).toBeVisible();
+      expect(
+        within(screen.getByRole('region', { name: '创作功能' })).getByText(number),
+      ).toBeVisible();
     }
     expect(screen.getByText('LOVE TV / PUBLIC DEMO')).toBeVisible();
-    expect(hero.querySelector(':scope > .mc-home-scene-caption')).toHaveTextContent(
-      '公开素材 · 独立演示',
-    );
-    expect(screen.getByRole('heading', { name: '连接 API，也接住参考资料。' })).toBeVisible();
-    expect(screen.getByRole('heading', { name: 'AI 生成图片，也生成视频。' })).toBeVisible();
-    expect(screen.getByRole('heading', { name: '短视频复刻，分析和生成分开确认。' })).toBeVisible();
-    expect(
-      screen.getByRole('heading', { name: '提示词 Skill 可复用，版本管理可回看。' }),
-    ).toBeVisible();
+    expect(preview).toHaveTextContent('公开素材 · 独立演示');
+    expect(screen.getByRole('heading', { name: '多模态画布' })).toBeVisible();
+    expect(screen.getByRole('heading', { name: '图像与视频生成' })).toBeVisible();
+    expect(screen.getByRole('heading', { name: '短视频复刻' })).toBeVisible();
+    expect(screen.getByRole('heading', { name: '提示词与版本管理' })).toBeVisible();
     expect(screen.getByText('LoveTV 会自动调用 API 或开始生成吗？')).toBeVisible();
 
     const gallery = screen.getByLabelText('LoveTV 生成作品预览');
@@ -87,7 +89,28 @@ describe('HomePage', () => {
 
     render(<HomePage />);
 
-    expect(screen.getByLabelText('LoveTV 生成作品预览')).toHaveTextContent('公开演示与私有占位');
+    expect(screen.getByLabelText('LoveTV 生成作品预览')).toHaveTextContent('原创插画与公开样片');
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('插画支持双向循环，显影画面同步且不请求账户数据', async () => {
+    const user = userEvent.setup();
+    const fetcher = vi.fn<typeof fetch>();
+    vi.stubGlobal('fetch', fetcher);
+    const { container } = render(<HomePage />);
+    const picker = screen.getByRole('group', { name: '切换首页插画' });
+    expect(picker).toHaveTextContent('月下独行');
+    await user.click(within(picker).getByRole('button', { name: '上一幅插画' }));
+    expect(picker).toHaveTextContent('极光之境');
+    const images = container.querySelectorAll('.mc-home-vista');
+    expect(images).toHaveLength(2);
+    for (const image of images) expect(image).toHaveAttribute('src', '/demo/vista-aurora.webp');
+    const next = within(picker).getByRole('button', { name: '下一幅插画' });
+    next.focus();
+    await user.keyboard('{Enter}');
+    expect(picker).toHaveTextContent('月下独行');
+    await user.keyboard(' ');
+    expect(picker).toHaveTextContent('暮色山谷');
     expect(fetcher).not.toHaveBeenCalled();
   });
 
@@ -109,7 +132,7 @@ describe('HomePage', () => {
     expect(reveal).toHaveAttribute('aria-hidden', 'true');
     expect(reveal).toHaveAttribute('inert');
     expect(reveal?.querySelector('.mc-home-reveal-field')).not.toBeNull();
-    expect(reveal?.querySelector('image')).toHaveAttribute('href', '/demo/field-study-poster.jpg');
+    expect(reveal?.querySelector('img')).toHaveAttribute('src', '/demo/vista-moon.webp');
     expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
     expect(screen.getAllByRole('link', { name: '进入工作台' })).toHaveLength(1);
     expect(container.querySelector('.mc-home-pointer')?.children).toHaveLength(0);

@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowRight, FileImage, Film, GitBranch, Layers3 } from 'lucide-react';
+import { ArrowRight, GitBranch, Play } from 'lucide-react';
 import type { MouseEvent } from 'react';
 import { AppLink, appPaths } from '../routing';
 
@@ -18,21 +18,12 @@ export function HomeHeroCopy({ continueProject, onNavigate, reveal = false }: Ho
   const Heading = reveal ? 'div' : 'h1';
   return (
     <div className="mc-home-hero-copy mc-home-hero-overlay">
-      <p className="mc-home-kicker">
-        <img src="/brand/lovetv-icon-192.png" alt="" aria-hidden="true" />
-        CREATE WITH CONTEXT.
-      </p>
+      <p className="mc-home-kicker">AI MULTIMODAL CANVAS</p>
       <Heading id={reveal ? undefined : 'mc-home-title'} className="mc-home-title">
-        LoveTV
-        <span className="mc-home-title-period" aria-hidden="true">
-          .
-        </span>
+        LoveTV<span aria-hidden="true">.</span>
       </Heading>
-      <p className="mc-home-lead">
-        连接已授权的 API，在同一张画布组织提示词与参考资料。
-        <br />
-        生成图片和视频，复刻整条短视频，并用 Skill 与版本记录继续迭代。
-      </p>
+      <p className="mc-home-tagline">一张画布，从灵感到成片。</p>
+      <p className="mc-home-lead">连接文字、图片与声音，用 AI 创作图像和视频。</p>
       <div className="mc-home-hero-actions">
         <AppLink
           className="mc-home-primary-action"
@@ -42,7 +33,7 @@ export function HomeHeroCopy({ continueProject, onNavigate, reveal = false }: Ho
           进入工作台 <ArrowRight size={17} aria-hidden="true" />
         </AppLink>
         <a className="mc-home-text-action" href="#home-demo-media">
-          查看演示 <ArrowDown size={16} aria-hidden="true" />
+          <Play size={15} fill="currentColor" aria-hidden="true" /> 查看演示
         </a>
       </div>
       {continueProject && continueHref && (
@@ -56,32 +47,6 @@ export function HomeHeroCopy({ continueProject, onNavigate, reveal = false }: Ho
           <ArrowRight size={15} aria-hidden="true" />
         </AppLink>
       )}
-      <dl className="mc-home-hero-facts">
-        <div>
-          <dt>
-            <GitBranch size={14} aria-hidden="true" /> API
-          </dt>
-          <dd>连接</dd>
-        </div>
-        <div>
-          <dt>
-            <FileImage size={14} aria-hidden="true" /> 图像
-          </dt>
-          <dd>生成</dd>
-        </div>
-        <div>
-          <dt>
-            <Film size={14} aria-hidden="true" /> 视频
-          </dt>
-          <dd>生成</dd>
-        </div>
-        <div>
-          <dt>
-            <Layers3 size={14} aria-hidden="true" /> 版本
-          </dt>
-          <dd>回看</dd>
-        </div>
-      </dl>
     </div>
   );
 }

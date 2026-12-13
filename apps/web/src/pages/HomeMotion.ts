@@ -2,7 +2,7 @@ import { useEffect, useRef, type RefObject } from 'react';
 
 /** 输入、原生媒体和弹层保留自身交互；普通正文也可以揭示隐藏画面。 */
 const pointerExclusion =
-  'input, textarea, select, video, audio, [contenteditable], [role="dialog"], .mc-home-motion-control';
+  'a, button, input, textarea, select, video, audio, [contenteditable], [role="dialog"], .mc-home-motion-control';
 
 /**
  * 管理首页装饰的生命周期。指针使用单次 RAF 写入 CSS，不随每次移动更新 React 状态。
@@ -32,59 +32,6 @@ export function useHomeMotion(enabled: boolean): RefObject<HTMLDivElement | null
     let pointerInside = false;
     let longTasks: number[] = [];
 
-    /** 从节点实际边界计算连接线，确保缩放、窄屏和长文案不会产生悬空连线。 */
-    const syncConnections = () => {
-      const preview = root.querySelector<HTMLElement>('.mc-home-workflow-preview');
-      const mini = root.querySelector<HTMLElement>('.mc-home-mini-canvas');
-      /** 连接两侧端点；仅修改装饰线，不改变节点尺寸。 */
-      const connect = (
-        container: HTMLElement | null,
-        sourceSelector: string,
-        targetSelector: string,
-        lineSelector: string,
-        vertical: boolean,
-      ) => {
-        const source = container?.querySelector<HTMLElement>(sourceSelector);
-        const target = container?.querySelector<HTMLElement>(targetSelector);
-        const line = container?.querySelector<HTMLElement>(lineSelector);
-        if (!container || !source || !target || !line) return;
-        const bounds = container.getBoundingClientRect();
-        const start = source.getBoundingClientRect();
-        const end = target.getBoundingClientRect();
-        const x = vertical ? start.left + start.width / 2 : start.right;
-        const y = vertical ? start.bottom : start.top + start.height / 2;
-        const destinationX = vertical ? end.left + end.width / 2 : end.left;
-        const destinationY = vertical ? end.top : end.top + end.height / 2;
-        line.style.left = `${x - bounds.left}px`;
-        line.style.top = `${y - bounds.top}px`;
-        line.style.right = 'auto';
-        line.style.bottom = 'auto';
-        const length = Math.hypot(destinationX - x, destinationY - y);
-        line.style.width = `${length}px`;
-        line.style.setProperty('--home-line-length', `${length}px`);
-        line.style.transform = `rotate(${Math.atan2(destinationY - y, destinationX - x)}rad)`;
-      };
-      connect(
-        preview,
-        '.node-prompt .mc-home-node-port',
-        '.node-image',
-        '.line-prompt-image',
-        true,
-      );
-      connect(preview, '.node-image .mc-home-node-port', '.node-video', '.line-image-video', true);
-      connect(mini, '.mini-node-text', '.mini-node-target', '.edge-one', false);
-      connect(mini, '.mini-node-image', '.mini-node-target', '.edge-two', false);
-      connect(mini, '.mini-node-audio', '.mini-node-target', '.edge-three', false);
-    };
-    const resize =
-      typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(syncConnections);
-    root
-      .querySelectorAll(
-        '.mc-home-workflow-preview, .mc-home-flow-node, .mc-home-mini-canvas, .mini-node',
-      )
-      .forEach((element) => resize?.observe(element));
-    hero?.addEventListener('animationend', syncConnections);
-    syncConnections();
     /** 取消指针帧并清除场景的局部响应；不改变正文和入口的位置。 */
     const hidePointer = () => {
       pointerInside = false;
@@ -104,8 +51,9 @@ export function useHomeMotion(enabled: boolean): RefObject<HTMLDivElement | null
       frame = 0;
       if (!pointerInside || !pointer || !hero) return;
       const bounds = hero.getBoundingClientRect();
-      const x = pointerX - bounds.left;
-      const y = pointerY - bounds.top;
+      // 让圆环与裁剪中心落在同一像素，避免小数坐标导致边框抖动。
+      const x = Math.round(pointerX - bounds.left);
+      const y = Math.round(pointerY - bounds.top);
       pointer.style.transform = `translate3d(${x}px, ${y}px, 0)`;
       hero.style.setProperty('--home-pointer-x', `${x}px`);
       hero.style.setProperty('--home-pointer-y', `${y}px`);
@@ -186,8 +134,6 @@ export function useHomeMotion(enabled: boolean): RefObject<HTMLDivElement | null
       hidePointer();
       root.dataset.homeMotion = 'static';
       intersection?.disconnect();
-      resize?.disconnect();
-      hero?.removeEventListener('animationend', syncConnections);
       performanceObserver?.disconnect();
       reduced.removeEventListener('change', sync);
       fine.removeEventListener('change', sync);

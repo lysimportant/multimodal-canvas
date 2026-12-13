@@ -27,6 +27,10 @@ window.__mountHome();
   );
   await page.goto('/__home-check');
   await expect(page.getByRole('heading', { level: 1, name: 'LoveTV' })).toBeVisible();
+  await expect(page.locator('.mc-home-hero > .mc-home-vista')).toHaveJSProperty(
+    'naturalWidth',
+    2560,
+  );
   await expect(page.locator('.node-image img')).toHaveJSProperty('naturalWidth', 960);
 }
 
@@ -51,7 +55,10 @@ test('homepage has stable desktop layouts, real image pixels and working entry p
       const output = document.querySelector('.node-video')!.getBoundingClientRect();
       const caption = document.querySelector('.mc-home-scene-caption')!.getBoundingClientRect();
       const imageElement = document.querySelector<HTMLImageElement>('.node-image img')!;
-      const brandIcon = document.querySelector<HTMLImageElement>('.mc-home-kicker img')!;
+      const brandIcon = document.querySelector<HTMLImageElement>('.mc-navigation-brand-mark')!;
+      const vista = document
+        .querySelector('.mc-home-hero > .mc-home-vista')!
+        .getBoundingClientRect();
       const galleryTiles = [...document.querySelectorAll<HTMLElement>('.mc-home-gallery-tile')].map(
         (tile) => tile.getBoundingClientRect(),
       );
@@ -68,6 +75,8 @@ test('homepage has stable desktop layouts, real image pixels and working entry p
         ),
       );
       return {
+        artworkCoversHero: vista.width === hero.width && vista.height === hero.height,
+        copyClearOfSubject: copy.right < hero.left + hero.width * 0.65 && copy.bottom < caption.top,
         nextSectionVisible: hero.bottom < innerHeight - 25,
         copyImageOverlap:
           copy.right > image.left && copy.bottom > image.top && image.bottom > copy.top,
@@ -80,6 +89,8 @@ test('homepage has stable desktop layouts, real image pixels and working entry p
       };
     });
     expect(geometry).toMatchObject({
+      artworkCoversHero: true,
+      copyClearOfSubject: true,
       nextSectionVisible: true,
       copyImageOverlap: false,
       horizontalOverflow: false,
@@ -294,6 +305,9 @@ test('circular reveal exposes hidden pixels only inside the moving lens', async 
   await page.locator('.node-image img').evaluate((image: HTMLImageElement) => image.decode());
   await page.mouse.move(10, 10);
   const before = await page.screenshot({ path: testInfo.outputPath('home-reveal-base.png') });
+  // 在独立空白页比较像素，避免截图解码与遍历触发被测页的长任务降级。
+  const comparison = await page.context().newPage();
+  await page.bringToFront();
   const reports = [];
   for (const position of [
     { name: 'network', x: 755, y: 420 },
@@ -308,7 +322,7 @@ test('circular reveal exposes hidden pixels only inside the moving lens', async 
     const after = await page.screenshot({
       path: testInfo.outputPath(`home-reveal-${position.name}.png`),
     });
-    const difference = await page.evaluate(
+    const difference = await comparison.evaluate(
       async ({ before, after, x, y }) => {
         /** 由浏览器标准图片解码和 Canvas API 比较截图，避免额外的 PNG 解析依赖。 */
         const pixels = async (base64: string) => {
@@ -353,6 +367,7 @@ test('circular reveal exposes hidden pixels only inside the moving lens', async 
     expect(difference.changedOutside).toBe(0);
     reports.push({ ...position, ...difference });
   }
+  await comparison.close();
   const reportPath = testInfo.outputPath('home-reveal-pixels.json');
   await writeFile(reportPath, JSON.stringify(reports, null, 2));
   await testInfo.attach('home-reveal-pixels.json', {
@@ -553,6 +568,10 @@ test('the application home route stays usable through repeated visits without cr
   for (let index = 0; index < 3; index += 1) {
     await page.goto('/');
     await expect(page.getByRole('heading', { level: 1, name: 'LoveTV' })).toBeVisible();
+    await expect(page.locator('.mc-home-hero > .mc-home-vista')).toHaveJSProperty(
+      'naturalWidth',
+      2560,
+    );
     await expect(page.locator('.node-image img')).toHaveJSProperty('naturalWidth', 960);
     await page.getByRole('link', { name: '查看演示', exact: true }).click();
     await expect(page.getByLabel('自然观察演示视频', { exact: true })).toBeInViewport();

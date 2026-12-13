@@ -1,23 +1,18 @@
 import { Button } from '@multimodal-canvas/ui';
 import { Collapse, Tooltip } from 'antd';
 import {
-  ArrowDown,
   ArrowRight,
-  Check,
-  FileCode2,
-  FileImage,
-  Film,
-  Focus,
-  KeyRound,
+  ChevronLeft,
+  ChevronRight,
+  Clapperboard,
   Layers3,
-  MoveUpRight,
-  RefreshCcw,
-  SlidersHorizontal,
   Sparkles,
+  Workflow,
+  Images,
+  Play,
   Type,
 } from 'lucide-react';
 import { useState } from 'react';
-
 import { AppLink, appPaths, type AppRoute } from '../routing';
 import { HOME_FAQ_ITEMS } from '../seo/site-content';
 import { HomeDemoMedia } from './HomeDemoMedia';
@@ -26,57 +21,78 @@ import { HomeGallery, useHomeGeneratedGallery } from './HomeGallery';
 import { useHomeMotion } from './HomeMotion';
 import { HomeHeroCopy, type HomeHeroCopyProps } from './HomeHeroCopy';
 import { HomeRevealField } from './HomeRevealField';
+import { homeScenes } from './home-scenes';
 import { PageFrame } from './PageFrame';
-
 import './home-page.css';
 import './home-faq.css';
 
-/** 首页路由，用于保持公共导航的选中状态。 */
 const homeRoute: AppRoute = { id: 'home', pathname: '/' };
-
-/** 首页入口数据；继续项目只提供现有路由，不创建项目或触发生成。 */
 export type HomePageProps = Omit<HomeHeroCopyProps, 'reveal'>;
-
-/** 首页公共 FAQ 文案；与 site-content.ts 的 FAQPage JSON-LD 共用单一定义。 */
 export const homeFaqItems = HOME_FAQ_ITEMS;
 
-/** 展示公开演示、当前账户生成缩略图与工作台入口；不会触发生成或公开私有资源。 */
+const features = [
+  {
+    icon: Workflow,
+    title: '多模态画布',
+    copy: '接入已授权的 API，用连线组织文字、图片、音频和视频参考。',
+  },
+  {
+    icon: Images,
+    title: '图像与视频生成',
+    copy: '在节点里选模型、调参数，从一张参考图开始设计下一个镜头。',
+  },
+  {
+    icon: Clapperboard,
+    title: '短视频复刻',
+    copy: '先分析原片，再逐个绑定角色与商品，确认后生成新版本。',
+  },
+  {
+    icon: Layers3,
+    title: '提示词与版本管理',
+    copy: '复用提示词 Skill，回看每次生成使用的素材、参数和结果。',
+  },
+];
+
 export function HomePage({ continueProject, onNavigate }: HomePageProps) {
-  /** 本次页面访问的动效开关；系统减少动态效果设置始终优先。 */
   const [motionEnabled, setMotionEnabled] = useState(true);
   const motionRoot = useHomeMotion(motionEnabled);
   const galleryState = useHomeGeneratedGallery();
-  /** 两层复用同一场景标识和素材说明，圆圈经过边缘文字时仍保持可读。 */
-  const sceneTitle = (
-    <span>
-      <Focus size={14} aria-hidden="true" /> CREATIVE WORKSPACE
-    </span>
-  );
-  const sceneCaption = (
-    <div className="mc-home-scene-caption">
-      <span>演示项目 / FIELD STUDY</span>
-      <span>公开素材 · 独立演示</span>
-    </div>
-  );
+  const [index, setIndex] = useState(0);
+  const scene = homeScenes[index]!;
+  const changeScene = (delta: number) =>
+    setIndex((current) => (current + delta + homeScenes.length) % homeScenes.length);
 
   return (
     <PageFrame route={homeRoute} onNavigate={onNavigate} mainClassName="mc-home-page">
       <div ref={motionRoot} className="mc-home-experience" data-home-motion="static">
         <section className="mc-home-hero mc-home-hero-immersive" aria-labelledby="mc-home-title">
-          <div className="mc-home-scene-grid" aria-hidden="true">
-            {Array.from({ length: 9 }, (_, index) => (
-              <i key={index} style={{ left: `${(index + 1) * 10}%` }} />
-            ))}
-            {Array.from({ length: 5 }, (_, index) => (
-              <b key={index} style={{ top: `${(index + 1) * 16.66}%` }} />
-            ))}
-          </div>
-          <div className="mc-home-scene-topline">
-            {sceneTitle}
+          <img
+            className="mc-home-vista"
+            src={scene.src}
+            style={{ objectPosition: scene.focus }}
+            fetchPriority="high"
+            alt=""
+          />
+          <HomeHeroCopy continueProject={continueProject} onNavigate={onNavigate} />
+          <div className="mc-home-scene-caption">
+            <div className="mc-home-scene-picker" role="group" aria-label="切换首页插画">
+              <button type="button" aria-label="上一幅插画" onClick={() => changeScene(-1)}>
+                <ChevronLeft size={18} />
+              </button>
+              <button type="button" aria-label="下一幅插画" onClick={() => changeScene(1)}>
+                <ChevronRight size={18} />
+              </button>
+              <span aria-live="polite" aria-atomic="true">
+                <b>{String(index + 1).padStart(2, '0')}</b> /{' '}
+                {String(homeScenes.length).padStart(2, '0')}
+                <i />
+                {scene.name}
+              </span>
+            </div>
             <div className="mc-home-motion-control">
               <Tooltip
                 title={motionEnabled ? '关闭动态效果' : '开启动态效果'}
-                placement="bottomRight"
+                placement="topRight"
                 trigger={['hover', 'focus']}
               >
                 <Button
@@ -91,202 +107,67 @@ export function HomePage({ continueProject, onNavigate }: HomePageProps) {
               </Tooltip>
             </div>
           </div>
-          <HomeHeroCopy continueProject={continueProject} onNavigate={onNavigate} />
-          <div
-            className="mc-home-workflow-preview mc-home-workflow-preview-fullbleed"
-            aria-label="多模态生成工作流预览"
-          >
-            <div className="mc-home-flow-line line-prompt-image" aria-hidden="true">
-              <i />
-            </div>
-            <div className="mc-home-flow-line line-image-video" aria-hidden="true">
-              <i />
-            </div>
-            <article className="mc-home-flow-node node-prompt">
-              <header>
-                <span>
-                  <Type size={13} aria-hidden="true" /> 01 / 构思
-                </span>
-                <i aria-hidden="true" />
-              </header>
-              <p>
-                自然观察，微距视角。
-                <br />
-                记录花瓣间的光影与细微运动。
-              </p>
-              <span className="mc-home-node-port" aria-hidden="true" />
-            </article>
-            <article className="mc-home-flow-node node-image">
-              <header>
-                <span>
-                  <FileImage size={13} aria-hidden="true" /> 02 / 参考画面
-                </span>
-                <span className="mc-home-node-type">IMAGE</span>
-              </header>
-              <HomeDemoImage alt="自然观察演示素材：阳光下的花朵近景" priority />
-              <footer>
-                <span>field-study.jpg</span>
-                <span>960 × 540</span>
-              </footer>
-              <span className="mc-home-node-port" aria-hidden="true" />
-            </article>
-            <a
-              className="mc-home-flow-node node-video"
-              href="#home-demo-media"
-              aria-label="查看自然观察演示视频"
-            >
-              <span className="mc-home-video-symbol">
-                <Film size={19} aria-hidden="true" />
-              </span>
-              <span>
-                <strong>自然观察 / 镜头 01</strong>
-                <small>VIDEO · 5 秒公开样片</small>
-              </span>
-              <MoveUpRight size={18} aria-hidden="true" />
-            </a>
-          </div>
-          {sceneCaption}
           <div className="mc-home-reveal-layer" aria-hidden="true" inert>
-            <HomeRevealField />
-            <div className="mc-home-scene-topline">{sceneTitle}</div>
+            <HomeRevealField scene={scene} />
             <HomeHeroCopy continueProject={continueProject} reveal />
-            {sceneCaption}
           </div>
           <span className="mc-home-pointer" aria-hidden="true" />
         </section>
         <section
           className="mc-home-capabilities mc-page-container"
-          aria-labelledby="capabilities-title"
+          aria-label="创作功能"
+          data-home-reveal
         >
-          <div className="mc-home-section-heading" data-home-reveal>
-            <div>
-              <p className="mc-home-eyebrow">CREATE WITH CONTEXT</p>
-              <h2 id="capabilities-title">从 API 到成片，每一步都有上下文。</h2>
+          {features.map(({ icon: Icon, title, copy }, i) => (
+            <article key={title}>
+              <div>
+                <Icon size={25} strokeWidth={1.6} aria-hidden="true" />
+                <span className="mc-home-feature-number">{String(i + 1).padStart(2, '0')}</span>
+              </div>
+              <h2>{title}</h2>
+              <p>{copy}</p>
+            </article>
+          ))}
+        </section>
+        <section
+          className="mc-home-workflow-preview mc-page-container"
+          id="home-demo-media"
+          aria-label="多模态生成工作流预览"
+          data-home-reveal
+        >
+          <div className="mc-home-demo-copy">
+            <p className="mc-home-eyebrow">WORKFLOW DEMO</p>
+            <h2>自然观察</h2>
+            <p>从一段描述和一张参考图，构思一支微距短片。</p>
+            <div className="node-prompt">
+              <Type size={17} aria-hidden="true" />
+              自然观察，微距视角。记录花瓣间细微的光影变化。
             </div>
-            <span>
-              01 — 04 <ArrowDown size={18} aria-hidden="true" />
-            </span>
-          </div>
-          <article className="mc-home-feature-row" data-home-reveal>
-            <span className="mc-home-feature-number">01</span>
-            <div className="mc-home-feature-copy">
-              <p>API + REFERENCES</p>
-              <h3>连接 API，也接住参考资料。</h3>
-              <span>使用当前账户已授权的服务，把提示词、图片、音频和视频参考放在同一张画布。</span>
-            </div>
-            <div className="mc-home-mini-canvas" aria-label="多参考输入画布示例">
-              <span className="mini-node mini-node-text">
-                <KeyRound size={15} aria-hidden="true" /> API 与模型
-              </span>
-              <span className="mini-node mini-node-image">
-                <FileImage size={15} aria-hidden="true" /> 图片参考
-              </span>
-              <span className="mini-node mini-node-audio">
-                <Film size={15} aria-hidden="true" /> 视频参考
-              </span>
-              <span className="mini-node mini-node-target">
-                <Sparkles size={18} aria-hidden="true" /> AI 生成结果
-              </span>
-              <i className="mini-edge edge-one" aria-hidden="true" />
-              <i className="mini-edge edge-two" aria-hidden="true" />
-              <i className="mini-edge edge-three" aria-hidden="true" />
-            </div>
-          </article>
-          <article className="mc-home-feature-row" id="home-demo-media" data-home-reveal>
-            <span className="mc-home-feature-number">02</span>
-            <div className="mc-home-feature-copy">
-              <p>IMAGE + VIDEO</p>
-              <h3>AI 生成图片，也生成视频。</h3>
-              <span>在目标节点确认提示词、参考资料和参数后再提交；首页演示不会创建任务。</span>
-              <small>自然观察 / 本地公开演示样片</small>
-            </div>
-            <HomeDemoMedia />
-          </article>
-          <article className="mc-home-feature-row" data-home-reveal>
-            <span className="mc-home-feature-number">03</span>
-            <div className="mc-home-feature-copy">
-              <p>VIDEO RECREATION</p>
-              <h3>短视频复刻，分析和生成分开确认。</h3>
-              <span>冻结原视频与参考资源版本，逐角色绑定人物；分析完成后再决定是否生成成片。</span>
-            </div>
-            <div className="mc-home-model-console" aria-label="模型配置示例">
-              <header>
-                <RefreshCcw size={17} aria-hidden="true" />
-                <strong>整条短视频复刻</strong>
-                <span>显式操作</span>
-              </header>
-              <dl>
-                <div>
-                  <dt>原视频</dt>
-                  <dd>
-                    冻结资源版本 <Film size={15} aria-hidden="true" />
-                  </dd>
-                </div>
-                <div>
-                  <dt>人物与商品</dt>
-                  <dd>
-                    逐项绑定 <FileImage size={15} aria-hidden="true" />
-                  </dd>
-                </div>
-                <div>
-                  <dt>最终成片</dt>
-                  <dd>
-                    单独确认生成 <SlidersHorizontal size={15} aria-hidden="true" />
-                  </dd>
-                </div>
-              </dl>
-              <footer>
-                <Check size={14} aria-hidden="true" /> 更换绑定不会自动重复分析或生成
-              </footer>
-            </div>
-          </article>
-          <article className="mc-home-feature-row" data-home-reveal>
-            <span className="mc-home-feature-number">04</span>
-            <div className="mc-home-feature-copy">
-              <p>SKILL + VERSIONS</p>
-              <h3>提示词 Skill 可复用，版本管理可回看。</h3>
+            <div className="node-image">
+              <HomeDemoImage alt="自然观察演示素材：阳光下的花朵近景" />
               <span>
-                先预览 Skill 的优化结果，再采用到草稿；资源、输入和设置按运行记录继续迭代。
+                参考画面<small>960 × 540</small>
               </span>
             </div>
-            <div className="mc-home-asset-ledger" aria-label="演示资源列表">
-              <header>
-                <FileCode2 size={17} aria-hidden="true" />
-                <strong>创作记录</strong>
-                <span>Skill + 版本</span>
-              </header>
-              <div>
-                <Type size={18} aria-hidden="true" />
-                <span>
-                  提示词 Skill<small>预览后采用到草稿，可继续编辑</small>
-                </span>
-                <FileCode2 size={16} aria-hidden="true" />
-              </div>
-              <div>
-                <Layers3 size={18} aria-hidden="true" />
-                <span>
-                  资源与运行版本<small>回看已确认的输入、设置与生成结果</small>
-                </span>
-                <Layers3 size={16} aria-hidden="true" />
-              </div>
-            </div>
-          </article>
+            <a className="node-video" href="#home-demo-video" aria-label="查看自然观察演示视频">
+              <Play size={15} aria-hidden="true" />
+              查看样片 <ArrowRight size={15} aria-hidden="true" />
+            </a>
+          </div>
+          <div className="mc-home-player" id="home-demo-video">
+            <HomeDemoMedia />
+            <p>公开素材 · 独立演示，播放不会创建生成任务。</p>
+          </div>
         </section>
         <section
           className="mc-home-gallery-section mc-page-container"
           aria-labelledby="home-gallery-title"
           data-home-reveal
         >
-          <div className="mc-home-section-heading">
-            <div>
-              <p className="mc-home-eyebrow">PRIVATE BY DEFAULT</p>
-              <h2 id="home-gallery-title">生成结果，只在该看的地方出现。</h2>
-            </div>
-            <span>当前会话 · 只读预览</span>
-          </div>
-          <p className="mc-home-section-intro">
-            登录后，首页只从当前账户可见的一页资源中随机选择带生成来源的图片或视频缩略图；退出、换号或离开首页会立即停止旧请求。
-          </p>
+          <p className="mc-home-eyebrow">GALLERY</p>
+          <h2 id="home-gallery-title">
+            {galleryState.status === 'anonymous' ? '灵感画廊' : '我的作品'}
+          </h2>
           <HomeGallery state={galleryState} />
         </section>
         <section
@@ -295,8 +176,8 @@ export function HomePage({ continueProject, onNavigate }: HomePageProps) {
           data-home-reveal
         >
           <div className="mc-home-faq-heading">
+            <p className="mc-home-eyebrow">FAQ</p>
             <h2 id="home-faq-title">常见问题</h2>
-            <p>这里说明首页会做什么，也说明哪些操作不会自动发生。</p>
           </div>
           <Collapse
             className="mc-home-faq-list"
@@ -311,10 +192,7 @@ export function HomePage({ continueProject, onNavigate }: HomePageProps) {
         </section>
         <section className="mc-home-final-cta" data-home-reveal>
           <div className="mc-page-container">
-            <div>
-              <p className="mc-home-eyebrow">YOUR NEXT CREATION</p>
-              <h2>把下一次生成，留在有上下文的画布里。</h2>
-            </div>
+            <h2>下一帧，由你创作。</h2>
             <AppLink
               className="mc-home-primary-action"
               to={appPaths.workspace}

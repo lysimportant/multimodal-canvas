@@ -15,6 +15,7 @@ import {
   type ImageThumbnailSource,
 } from '../workspace/image-thumbnail-cache';
 import { useImageThumbnail } from '../workspace/use-image-thumbnail';
+import { homeScenes } from './home-scenes';
 import { HomeDemoImage } from './HomeDemoImage';
 
 /** 首页只读取一页近期资源，避免为了装饰画廊遍历当前用户的完整资源库。 */
@@ -234,7 +235,7 @@ export function HomeGallery({ state }: { state: HomeGalleryState }) {
       alternates[index] ??
       (primary.length > 1 ? (primary[(index + 1) % primary.length] ?? null) : null),
   }));
-  const publicOnly = state.status !== 'ready';
+  const anonymous = state.status === 'anonymous';
   const statusCopy = {
     anonymous: '登录后可显示你自己的生成缩略图',
     loading: '正在读取当前账户的生成缩略图',
@@ -247,28 +248,43 @@ export function HomeGallery({ state }: { state: HomeGalleryState }) {
     <div className="mc-home-gallery" aria-label="LoveTV 生成作品预览">
       <header>
         <span>
-          {publicOnly ? (
+          {!anonymous ? (
             <LockKeyhole size={15} aria-hidden="true" />
           ) : (
             <FileImage size={15} aria-hidden="true" />
           )}
-          {publicOnly ? '公开演示与私有占位' : '你的生成结果'}
+          {anonymous ? '原创插画与公开样片' : '你的生成结果'}
         </span>
         <small>{statusCopy}</small>
       </header>
       <div className="mc-home-gallery-grid">
-        {state.status === 'anonymous' ? (
-          <div
-            className="mc-home-gallery-tile is-public"
-            role="img"
-            aria-label="公开自然观察演示画面"
-          >
-            <HomeDemoImage alt="" />
-          </div>
-        ) : null}
-        {slots.slice(state.status === 'anonymous' ? 1 : 0).map((slot, index) => (
-          <HomeGalleryTile key={(slot.primary?.id ?? 'placeholder') + '-' + index} {...slot} />
-        ))}
+        {anonymous ? (
+          <>
+            {homeScenes.map((scene) => (
+              <div
+                key={scene.src}
+                className="mc-home-gallery-tile is-public"
+                role="img"
+                aria-label={`原创插画，${scene.name}`}
+              >
+                <img loading="lazy" src={scene.src} alt="" />
+                <span>{scene.name}</span>
+              </div>
+            ))}
+            <div
+              className="mc-home-gallery-tile is-public"
+              role="img"
+              aria-label="公开自然观察演示画面"
+            >
+              <HomeDemoImage alt="" />
+              <span>自然观察</span>
+            </div>
+          </>
+        ) : (
+          slots.map((slot, index) => (
+            <HomeGalleryTile key={(slot.primary?.id ?? 'placeholder') + '-' + index} {...slot} />
+          ))
+        )}
       </div>
     </div>
   );
