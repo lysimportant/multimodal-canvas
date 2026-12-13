@@ -73,6 +73,18 @@ describe('画布草稿合并落盘', () => {
     expect(serialize).toHaveBeenCalledTimes(1);
   });
 
+  it('显式选择同步落盘，立即 pagehide 不回写先前的待保存快照', () => {
+    const serialize = vi.fn(() => 'previous');
+    const hook = renderHook(() => useCanvasDraft('model-selection', serialize, vi.fn()));
+    act(() => {
+      hook.result.current(() => 'manual');
+      window.dispatchEvent(new Event('pagehide'));
+      vi.runAllTimers();
+    });
+    expect(localStorage.getItem('model-selection')).toBe('manual');
+    expect(serialize).not.toHaveBeenCalled();
+  });
+
   it('页面进入后台立即保存，尚未恢复时不覆盖旧草稿', () => {
     localStorage.setItem('a', 'existing');
     const hook = renderHook(

@@ -952,7 +952,7 @@
   grid-row: 3;
 }
 
-/* 请求中与加载中双层自底向上波浪动效：真实起伏波峰遮罩 + 底部深色渐变，文案与图标通过 isolation 保持在最上层。 */
+/* 素材加载时的双层波浪。生成卡片在下方单独排除，不绘制遮罩或分界线。 */
 :is(
   .flow-node-runtime-state:not(.is-error),
   .artifact-preview-loading,
@@ -1060,6 +1060,12 @@
     color-mix(in srgb, var(--mc-accent, #18794e) 28%, transparent) 50%,
     color-mix(in srgb, var(--mc-accent, #18794e) 12%, transparent) 100%
   );
+}
+
+.flow-node-runtime-state.flow-node-generation-card::before,
+.flow-node-runtime-state.flow-node-generation-card::after {
+  animation: none;
+  content: none;
 }
 
 /* 迷你缩略图仅保留居中旋转图标，不叠加波浪以免遮挡视野。 */

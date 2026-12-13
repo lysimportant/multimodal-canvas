@@ -70,7 +70,7 @@ const reactFlowMock = vi.hoisted(() => ({
   setState: vi.fn(),
   storeProps: {} as Record<string, unknown>,
   onNodesChange: undefined as WorkflowCanvasProps['onNodesChange'] | undefined,
-  setCenter: vi.fn(),
+  setCenter: vi.fn<(x: number, y: number, options: { zoom: number; duration: number }) => void>(),
   fitView: vi.fn(() => Promise.resolve(true)),
   onMoveStart: undefined as (() => void) | undefined,
   onMove: undefined as OnMove | undefined,
@@ -248,7 +248,7 @@ vi.mock('@xyflow/react', async (importOriginal) => {
               key={node.id}
               data-testid={`canvas-node-${node.id}`}
               data-id={node.id}
-              className="react-flow__node"
+              className={`react-flow__node${(node.draggable ?? nodesDraggable ?? true) ? ' nopan' : ''}`}
               tabIndex={0}
               onClick={(event) => onNodeClick?.(event, node)}
               onMouseEnter={(event) => onNodeMouseEnter?.(event, node)}
@@ -414,6 +414,135 @@ afterEach(() => {
   reactFlowMock.onConnectStart = undefined;
   reactFlowMock.onConnectEnd = undefined;
   vi.restoreAllMocks();
+});
+
+describe('WorkflowCanvas 点击聚焦', () => {
+  function setupFocus({ zoom = 0.35, width = 1000, height = 720, nodes = [sourceNode] } = {}) {
+    reactFlowMock.getZoom.mockReturnValue(zoom);
+    reactFlowMock.getNodesBounds.mockReturnValue({ x: 100, y: 200, width: 300, height: 200 });
+    reactFlowMock.nodeProbe = () => (
+      <>
+        <div>
+          <svg viewBox="0 0 20 20" aria-hidden="true">
+            <path data-testid="node-body-icon" d="M0 0h20v20H0z" />
+          </svg>
+          <span>节点正文</span>
+        </div>
+        <button type="button">节点内控件</button>
+        <div className="nodrag nopan nowheel">
+          <span>节点内交互区域</span>
+        </div>
+        <span className="react-flow__handle">连接点</span>
+      </>
+    );
+    const props = createProps({ nodes });
+    const user = userEvent.setup();
+    render(<WorkflowCanvas {...props} />);
+    vi.spyOn(screen.getByTestId('react-flow'), 'getBoundingClientRect').mockReturnValue(
+      createMockRect(40, 70, width, height),
+    );
+    const node = screen.getByTestId(`canvas-node-${sourceNode.id}`);
+    return { props, user, node, body: within(node).getByText('节点正文') };
+  }
+
+  it.each([0.358, 0.305])('缩放为 %s 时单击 nopan 节点外壳内的正文 SVG 可聚焦', async (zoom) => {
+    const { props, user, node } = setupFocus({ zoom });
+    expect(node).toHaveClass('react-flow__node', 'nopan');
+    await user.click(within(node).getByTestId('node-body-icon'));
+    expect(props.onNodeSelect).toHaveBeenCalledExactlyOnceWith(sourceNode);
+    expect(reactFlowMock.setCenter).toHaveBeenCalledOnce();
+    const [x, y, options] = reactFlowMock.setCenter.mock.calls[0];
+    expect(x).toBe(250);
+    expect(y).toBeCloseTo(287.27);
+    expect(options).toEqual({ zoom: 1.1, duration: 220 });
+  });
+
+  it.each([0.85, 1, 1.6])('缩放为 %s 时照常选择，视口保持原位', async (zoom) => {
+    const { props, user, body } = setupFocus({ zoom });
+    await user.click(body);
+    expect(props.onNodeSelect).toHaveBeenCalledExactlyOnceWith(sourceNode);
+    expect(reactFlowMock.getNodesBounds).not.toHaveBeenCalled();
+    expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
+  });
+
+  it('小屏幕的大节点保留左上区域与可读比例，减少动态效果时不做过渡', async () => {
+    const { user, body } = setupFocus({ width: 320, height: 360 });
+    reactFlowMock.getNodesBounds.mockReturnValue({ x: 100, y: 200, width: 900, height: 700 });
+    const previousMatchMedia = window.matchMedia;
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query === '(prefers-reduced-motion: reduce)',
+    }));
+    try {
+      await user.click(body);
+    } finally {
+      vi.stubGlobal('matchMedia', previousMatchMedia);
+    }
+    expect(reactFlowMock.setCenter).toHaveBeenCalledExactlyOnceWith(236, 328, {
+      zoom: 1,
+      duration: 0,
+    });
+  });
+
+  it('视口或节点尚未测量时只执行选择', async () => {
+    const { props, user, body } = setupFocus({ width: 0 });
+    await user.click(body);
+    expect(props.onNodeSelect).toHaveBeenCalledExactlyOnceWith(sourceNode);
+    expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
+  });
+
+  it('控件、连接点、非主键、合成点击和组合键都不触发聚焦', async () => {
+    const { user, node } = setupFocus();
+    const icon = within(node).getByTestId('node-body-icon');
+    await user.click(within(node).getByRole('button', { name: '节点内控件' }));
+    await user.click(within(node).getByText('节点内交互区域'));
+    await user.click(within(node).getByText('连接点'));
+    await user.pointer({ keys: '[MouseRight]', target: icon });
+    fireEvent.click(icon);
+    for (const key of ['Control', 'Meta', 'Shift', 'Alt']) {
+      await user.keyboard(`{${key}>}`);
+      await user.click(icon);
+      await user.keyboard(`{/${key}}`);
+    }
+    expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
+  });
+
+  it('拖动后即使指针回到原处、框选、取消手势或开始连线，尾随点击也不聚焦', async () => {
+    const { user, body } = setupFocus();
+    const down = { keys: '[MouseLeft>]', target: body, coords: { x: 20, y: 20 } };
+    const up = { keys: '[/MouseLeft]', target: body, coords: { x: 20, y: 20 } };
+    await user.pointer([down, { target: body, coords: { x: 45, y: 20 } }, up]);
+    expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
+
+    const pane = screen.getByTestId('canvas-pane');
+    fireEvent.pointerEnter(screen.getByRole('region', { name: '工作流画布' }));
+    fireEvent.keyDown(pane, { key: 'Tab' });
+    await user.pointer([down, up]);
+    expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
+    fireEvent.keyDown(pane, { key: 'Escape' });
+
+    await user.pointer(down);
+    fireEvent.pointerCancel(body);
+    await user.pointer(up);
+    expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
+
+    await user.pointer(down);
+    act(() => {
+      reactFlowMock.onConnectStart?.(new MouseEvent('mousedown'), {
+        nodeId: sourceNode.id,
+        handleType: 'source',
+      });
+    });
+    await user.pointer(up);
+    expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
+  });
+
+  it('已有多选时单击仍走选择回调且不移动视口', async () => {
+    const selectedSource = { ...sourceNode, selected: true };
+    const { props, user, body } = setupFocus({ nodes: [selectedSource, generateNode] });
+    await user.click(body);
+    expect(props.onNodeSelect).toHaveBeenCalledExactlyOnceWith(selectedSource);
+    expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
+  });
 });
 
 describe('WorkflowCanvas context menu', () => {

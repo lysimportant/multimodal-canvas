@@ -90,8 +90,9 @@ for (const width of [320, 390, 600]) {
   });
 }
 
-test('键盘可关闭手机面板，切到桌面恢复悬浮栏且回到手机不会粘住', async ({ page }) => {
-  const trigger = page.getByRole('button', { name: '节点操作：图片 00', exact: true });
+test('手机面板支持键盘关闭，桌面悬停和选中显示对应操作，切回手机保持收起', async ({ page }) => {
+  const node = page.locator('.react-flow__node[data-id="thumb-node-0"]');
+  const trigger = node.getByRole('button', { name: '节点操作：图片 00', exact: true });
   await trigger.focus();
   await page.keyboard.press('Enter');
   const panel = page.getByRole('dialog', { name: '节点操作：图片 00', exact: true });
@@ -101,15 +102,48 @@ test('键盘可关闭手机面板，切到桌面恢复悬浮栏且回到手机�
   await expect(panel).toBeHidden();
   await expect(trigger).toBeFocused();
   await trigger.tap();
+  await expect(panel).toBeVisible();
   await page.setViewportSize({ width: 1280, height: 900 });
   await expect(panel).toBeHidden();
   await expect(page.locator('.flow-node-mobile-trigger')).toHaveCount(0);
-  const node = page.locator('.react-flow__node[data-id="thumb-node-0"]');
-  await node.hover();
-  await expect(node.getByRole('group', { name: '节点操作：图片 00' })).toBeVisible();
-  await expect(node.getByRole('button', { name: '拖动移动节点' })).toBeVisible();
+
+  const preview = node.locator('.flow-node-preview');
+  const shortcuts = node.getByRole('group', { name: '节点快捷操作：图片 00', exact: true });
+  const toolbar = node.getByRole('group', {
+    name: '节点操作：图片 00',
+    exact: true,
+    includeHidden: true,
+  });
+  await preview.hover();
+  await expect(node).not.toHaveClass(/\bselected\b/);
+  await expect(shortcuts).toBeVisible();
+  const infoShortcut = shortcuts.getByRole('button', { name: '右上快捷操作：信息', exact: true });
+  await expect(infoShortcut).toBeVisible();
+  await infoShortcut.hover();
+  await expect(toolbar).toBeHidden();
+
+  await preview.click();
+  await expect(node).toHaveClass(/\bselected\b/);
+  await expect(toolbar).toBeVisible();
+  for (const name of [
+    '重命名节点：图片 00',
+    '查看节点信息',
+    '查看生成提示词：图片 00',
+    '停用节点',
+    '上传到节点：图片 00',
+    '下载图片',
+    '修改图片：图片 00',
+    '删除节点：图片 00',
+  ]) {
+    await expect(toolbar.getByRole('button', { name, exact: true })).toBeVisible();
+  }
+  const dragHandle = toolbar.getByRole('button', { name: '拖动移动节点', exact: true });
+  await expect(dragHandle).toBeVisible();
+  await expect(dragHandle).toBeEnabled();
+
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(trigger).toHaveAttribute('aria-expanded', 'false');
   await expect(panel).toBeHidden();
   await expect(node.locator('.flow-node-header')).toHaveCount(0);
+  await expect(shortcuts).toHaveCount(0);
 });

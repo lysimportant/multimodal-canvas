@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import userEvent from '@testing-library/user-event';
 import { Button } from '@multimodal-canvas/ui';
 import type { ComponentProps, DragEvent } from 'react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderPromptDocument, resolveImageOutputParameters } from '@multimodal-canvas/domain';
 import type {
   Asset,
@@ -421,6 +421,11 @@ async function changedConfirmation(kind: '画布' | '节点') {
   return content.closest('[role="dialog"]') as HTMLElement;
 }
 
+beforeAll(async () => {
+  // 在用例开始前预加载真实工作区模块，避免首次编译计入单个用例的超时。
+  await Promise.all([import('./AppRouteShell'), import('./CanvasApplication')]);
+});
+
 beforeEach(() => {
   window.history.replaceState(null, '', '/projects/' + project.id);
   window.localStorage.clear();
@@ -450,6 +455,173 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   useWorkspacePreferences.setState(workspacePreferenceDefaults);
+});
+
+describe('App 手选模型刷新恢复', () => {
+  const nodeId = 'model-node';
+  const old = { modelAlias: 'image-model', credentialId: 'group-default' };
+  const manual = { modelAlias: old.modelAlias, credentialId: 'group-manual' };
+  const newest = { modelAlias: old.modelAlias, credentialId: 'group-newest' };
+  const external = { modelAlias: old.modelAlias, credentialId: 'group-external' };
+  const key = `multimodal-canvas:canvas:${session.user.id}:${project.id}`;
+
+  function documentWith(selection = old, revision = 1): CanvasDocument {
+    return {
+      revision,
+      nodes: [imageNode(nodeId, selection.modelAlias, selection.credentialId)],
+      edges: [],
+    };
+  }
+
+  async function openProject(projectId = project.id) {
+    window.history.replaceState(null, '', `/projects/${projectId}`);
+    const app = render(<App />);
+    await screen.findByRole('region', { name: '测试画布' });
+    await waitFor(() => expect(view.canvas?.nodes.some((node) => node.id === nodeId)).toBe(true));
+    return app;
+  }
+
+  function choose(selection: typeof manual) {
+    act(() => view.canvas!.onModelChange(selection, nodeId));
+  }
+
+  function expectSelection(selection: typeof manual) {
+    expect(view.canvas!.nodes.find((node) => node.id === nodeId)?.data).toMatchObject(selection);
+  }
+
+  function readDraft() {
+    return JSON.parse(localStorage.getItem(key)!) as CanvasDocument;
+  }
+
+  beforeEach(() => {
+    canvas = documentWith();
+  });
+
+  it('手选同名模型的另一个凭据后立即刷新，落盘并恢复完整选择', async () => {
+    const app = await openProject();
+    choose(manual);
+    expect(readDraft().nodes[0].data).toMatchObject(manual);
+    expect(canvas.nodes[0].data).toMatchObject(old);
+    app.unmount();
+    view.canvas = null;
+    await openProject();
+    expectSelection(manual);
+    expect(localStorage.getItem(key + ':conflict-backup')).toBeNull();
+  });
+
+  it('已发出的旧保存响应晚于手选时，用新修订写入最新模型和凭据', async () => {
+    const app = await openProject();
+    const api = fetchMock.getMockImplementation()!;
+    const response = pendingResponse();
+    let submitted: CanvasDocument | undefined;
+    fetchMock.mockImplementation((input, init) => {
+      if (String(input).endsWith('/canvas') && init?.method === 'PATCH' && !submitted) {
+        submitted = JSON.parse(String(init.body)) as CanvasDocument;
+        return response.promise;
+      }
+      return api(input, init);
+    });
+    choose(manual);
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    await waitFor(() => expect(submitted?.nodes[0].data).toMatchObject(manual));
+    choose(newest);
+    canvas = { ...submitted!, revision: 2 };
+    await act(async () => response.resolve(json({ canvas })));
+    expect(readDraft()).toMatchObject({ revision: 2, nodes: [{ data: newest }] });
+    app.unmount();
+    view.canvas = null;
+    await openProject();
+    expectSelection(newest);
+  });
+
+  it.each([true, false])(
+    '刷新时旧保存先到达服务端：%s，恢复最新模型并继续保存',
+    async (alreadySaved) => {
+      const app = await openProject();
+      const api = fetchMock.getMockImplementation()!;
+      const response = pendingResponse();
+      const submissions: CanvasDocument[] = [];
+      fetchMock.mockImplementation((input, init) => {
+        if (String(input).endsWith('/canvas') && init?.method === 'PATCH') {
+          const body = JSON.parse(String(init.body)) as CanvasDocument;
+          submissions.push(body);
+          if (submissions.length === 1) return response.promise;
+          if (body.revision !== canvas.revision)
+            return Promise.resolve(json({ revision: canvas.revision }, 409));
+        }
+        return api(input, init);
+      });
+      choose(manual);
+      fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+      await waitFor(() => expect(submissions[0]?.nodes[0].data).toMatchObject(manual));
+      choose(newest);
+      app.unmount();
+      view.canvas = null;
+      const commitOldRequest = () => {
+        canvas = { ...submissions[0]!, revision: 2 };
+        response.resolve(json({ canvas }));
+      };
+      if (alreadySaved) await act(async () => commitOldRequest());
+      await openProject();
+      expectSelection(newest);
+      if (!alreadySaved) await act(async () => commitOldRequest());
+      await waitFor(() =>
+        expect(submissions.at(-1)).toMatchObject({ revision: 2, nodes: [{ data: newest }] }),
+      );
+      expect(canvas).toMatchObject({ revision: 3, nodes: [{ data: newest }] });
+      expect(localStorage.getItem(key + ':conflict-backup')).toBeNull();
+    },
+  );
+
+  it('项目默认值晚到时供新建节点使用，保留当前节点的显式选择和凭据', async () => {
+    const api = fetchMock.getMockImplementation()!;
+    const defaults = pendingResponse();
+    fetchMock.mockImplementation((input, init) =>
+      String(input).endsWith('/models/defaults')
+        ? defaults.promise.then((response) => response.clone())
+        : api(input, init),
+    );
+    const app = await openProject();
+    choose(manual);
+    app.unmount();
+    view.canvas = null;
+    await openProject();
+    expectSelection(manual);
+    const createBeforeDefaults = view.canvas!.onAddGenerateNode;
+    await act(async () =>
+      defaults.resolve(json({ defaults: { image: old }, resolvedDefaults: { image: old } })),
+    );
+    await waitFor(() => expect(view.canvas!.onAddGenerateNode).not.toBe(createBeforeDefaults));
+    act(() => view.canvas!.onAddGenerateNode('image', { x: 400, y: 100 }));
+    expect(view.canvas!.nodes.find((node) => node.id !== nodeId)?.data).toMatchObject(old);
+    expectSelection(manual);
+  });
+
+  it('另一个项目的同名节点与草稿隔离，外部新修订保留冲突备份', async () => {
+    const app = await openProject();
+    choose(manual);
+    app.unmount();
+    view.canvas = null;
+    const api = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((input, init) =>
+      String(input).endsWith(`/projects/${secondProject.id}/canvas`) && !init?.method
+        ? Promise.resolve(json({ canvas: documentWith(external) }))
+        : api(input, init),
+    );
+    const second = await openProject(secondProject.id);
+    expectSelection(external);
+    expect(readDraft().nodes[0].data).toMatchObject(manual);
+    second.unmount();
+    view.canvas = null;
+    canvas = documentWith(external, 2);
+    await openProject();
+    expectSelection(external);
+    const backupKey = localStorage.getItem(key + ':conflict-backup')!;
+    expect(JSON.parse(localStorage.getItem(backupKey)!)).toMatchObject({
+      revision: 1,
+      nodes: [{ data: manual }],
+    });
+  });
 });
 
 describe('App 失败节点的真实请求说明', () => {
@@ -3565,16 +3737,31 @@ describe('App 节点参数提交', () => {
         { type: 'position', id: selectedNode.id, position: { x: 720, y: 480 }, dragging: false },
       ]),
     );
+    const movedNode = view.canvas!.nodes.find((candidate) => candidate.id === node.id)!;
+    expect(movedNode.position).toEqual({ x: 720, y: 480 });
     expect(view.canvas!.onRunNode).toBe(runFromCanvas);
     await act(async () => runFromCanvas(selectedNode, 'newNode'));
 
     const child = view.canvas!.nodes.find((candidate) => candidate.id !== node.id);
     expect(child).toBeDefined();
     expect(child!.position.x).toBeGreaterThan(720);
-    expect(child!.position.y).toBe(480);
+    expect(movedNode.height).toBeGreaterThan(0);
+    expect(child!.height).toBeGreaterThan(0);
+    expect(child!.height).not.toBe(movedNode.height);
+    expect(child!.position.y + child!.height! / 2).toBe(
+      movedNode.position.y + movedNode.height! / 2,
+    );
     expect(child!.data.modelAlias).toBe('exact-image-model');
     expect(child!.data.credentialId).toBe('synthetic-image-credential');
     expect(child!.data.parameters).toEqual({ size: '2160x3840', providerOption: 'preserved' });
+    expect(canvas.nodes.find((candidate) => candidate.id === node.id)?.position).toEqual({
+      x: 720,
+      y: 480,
+    });
+    expect(canvas.nodes.find((candidate) => candidate.id === child!.id)).toMatchObject({
+      position: child!.position,
+      data: { parameters: child!.data.parameters },
+    });
     expect(
       resolveImageOutputParameters(child!.data.parameters ?? {}, child!.data.modelAlias),
     ).toEqual(
@@ -3844,17 +4031,44 @@ describe('App 历史与共享保存快照', () => {
     expect(view.canvas!.nodes[0].width).toBe(500);
   });
 
+  const linkedTextEdge = {
+    id: 'ab',
+    sourceNodeId: 'empty-one',
+    targetNodeId: 'empty-two',
+    sourceHandle: 'output:content',
+    targetHandle: 'input:content',
+    order: 0,
+  };
+
+  it('多选删除仅有连线的空节点无需确认，连线同删且可撤销还原', async () => {
+    canvas.edges = [linkedTextEdge];
+    await renderCanvas(1);
+    const originalNodes = view.canvas!.nodes.map(({ id, position }) => ({ id, position }));
+    const originalEdges = view.canvas!.edges;
+    expect(originalNodes.map((node) => node.id)).toEqual(['empty-one', 'empty-two']);
+    expect(originalEdges.map((edge) => edge.id)).toEqual([linkedTextEdge.id]);
+    act(() =>
+      view.canvas!.onNodesChange(
+        originalNodes.map(({ id }) => ({ type: 'select', id, selected: true })),
+      ),
+    );
+
+    fireEvent.keyDown(window, { key: 'Delete' });
+    await waitFor(() => expect(view.canvas!.nodes).toHaveLength(0));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(view.canvas!.edges).toHaveLength(0);
+
+    act(() => view.canvas!.onUndoCanvas?.());
+    expect(view.canvas!.nodes.map(({ id, position }) => ({ id, position }))).toEqual(originalNodes);
+    expect(view.canvas!.edges).toEqual(originalEdges);
+  });
+
   it('多选拖动与删除恢复节点、连线和组成员，整组移动和解散也可撤销', async () => {
-    canvas.edges = [
-      {
-        id: 'ab',
-        sourceNodeId: 'empty-one',
-        targetNodeId: 'empty-two',
-        sourceHandle: 'output:content',
-        targetHandle: 'input:content',
-        order: 0,
-      },
-    ];
+    // 给连线目标增加自身内容，让多选删除进入确认流程。
+    canvas.nodes = canvas.nodes.map((node) =>
+      node.id === 'empty-two' ? { ...node, data: { ...node.data, prompt: '测试保留内容' } } : node,
+    );
+    canvas.edges = [linkedTextEdge];
     canvas.groups = [
       {
         id: 'group-a',
@@ -3887,8 +4101,14 @@ describe('App 历史与共享保存快照', () => {
     act(() => view.canvas!.onUndoCanvas?.());
     expect(view.canvas!.nodes.map((node) => node.position)).toEqual(positions);
     act(() => view.canvas!.onRedoCanvas?.());
+    expect(view.canvas!.nodes.map((node) => node.position)).toEqual([
+      { x: 203, y: 153 },
+      { x: 203, y: 153 },
+    ]);
     fireEvent.keyDown(window, { key: 'Delete' });
     expect(await screen.findByRole('dialog')).toHaveTextContent('删除选中的 2 个节点');
+    expect(view.canvas!.nodes).toHaveLength(2);
+    expect(view.canvas!.edges).toHaveLength(1);
     await userEvent.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(view.canvas!.nodes).toHaveLength(0));
     expect(view.canvas!.edges).toHaveLength(0);

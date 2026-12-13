@@ -13,13 +13,13 @@ type PendingDraft = { key: string; serialize: () => string };
  * @param key 当前用户与项目隔离的草稿键；恢复完成前传 null，不写空画布。
  * @param serialize 捕获当前画布的序列化函数，调用方用 useCallback 稳定非画布更新。
  * @param onError 本地存储失败时报告错误，不静默宣称保存成功。
- * @returns 无。项目切换、卸载、pagehide 和进入后台立即保存最后一次快照。
+ * @returns 显式编辑可立即提交最新快照。项目切换、卸载、pagehide 和进入后台也会刷新待写快照。
  */
 export function useCanvasDraft(
   key: string | null,
   serialize: () => string,
   onError: (error: unknown) => void,
-): void {
+): (serialize: () => string) => void {
   const pending = useRef<PendingDraft | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const deadline = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -61,4 +61,13 @@ export function useCanvasDraft(
     deadline.current ??= setTimeout(flush, CANVAS_DRAFT_MAX_WAIT_MS);
     return () => clearTimeout(timer.current);
   }, [key, serialize, flush]);
+
+  return useCallback(
+    (serializeNow: () => string) => {
+      if (!key) return;
+      pending.current = { key, serialize: serializeNow };
+      flush();
+    },
+    [key, flush],
+  );
 }

@@ -1949,36 +1949,38 @@ function NodeStateContent({
   icon: ReactNode;
 }) {
   if (state === 'running') {
+    const label = isRecovering
+      ? '获取原任务资源中…'
+      : status === 'archiving' || status === 'cancel_requested'
+        ? runStatusLabel(status)
+        : '生成中';
     return (
       <div
-        className="flow-node-placeholder flow-node-runtime-state"
+        className="flow-node-placeholder flow-node-runtime-state flow-node-generation-card"
         role="status"
         aria-live="polite"
       >
-        <LoaderCircle className="spin" size={22} aria-hidden="true" />
-        <span>
-          {isRecovering ? '获取原任务资源中…' : status ? nodeRunStatusLabel(status) : '请求中'}
-        </span>
-        {typeof progress === 'number' ? (
-          <span className="flow-node-progress" aria-label={`运行进度 ${progress}%`}>
-            {progress}%
-          </span>
-        ) : null}
-        {stoppable ? (
-          <Button
-            type="button"
-            className="button button-secondary flow-node-stop nodrag nopan"
-            onClick={() => void onStop?.()}
-            disabled={stopRequested}
-            title="仅在请求尚未发送到上游时停止"
-          >
-            {stopRequested ? (
-              <LoaderCircle className="spin" size={13} aria-hidden="true" />
-            ) : (
-              <Square size={13} aria-hidden="true" />
-            )}
-            {stopRequested ? '停止中' : '停止'}
-          </Button>
+        <span className="flow-node-generation-label">{label}</span>
+        {typeof progress === 'number' || stoppable ? (
+          <div className="flow-node-generation-details">
+            {typeof progress === 'number' ? (
+              <span className="flow-node-progress" aria-label={`运行进度 ${progress}%`}>
+                {progress}%
+              </span>
+            ) : null}
+            {stoppable ? (
+              <Button
+                type="button"
+                className="button button-secondary flow-node-stop nodrag nopan"
+                onClick={() => void onStop?.()}
+                disabled={stopRequested}
+                title="仅在请求尚未发送到上游时停止"
+              >
+                <Square size={13} aria-hidden="true" />
+                {stopRequested ? '停止中' : '停止'}
+              </Button>
+            ) : null}
+          </div>
         ) : null}
       </div>
     );

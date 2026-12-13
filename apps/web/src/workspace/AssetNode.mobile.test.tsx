@@ -24,20 +24,22 @@ vi.mock('./MobileWorkspacePanel', async (importOriginal) => ({
 }));
 vi.mock('@xyflow/react', () => ({
   useStore: (selector: (state: unknown) => unknown) =>
-    selector({ transform: [0, 0, 0.5], width: 390, height: 844 }),
+    selector({ transform: [0, 0, 0.5], width: 390, height: 844, nodes: [] }),
   useNodeConnections: () => [],
   useUpdateNodeInternals: () => () => {},
   Handle: () => null,
   Position: { Top: 'top', Right: 'right', Bottom: 'bottom', Left: 'left' },
 }));
-vi.mock('./AssetPreview', () => ({ AssetPreview: () => <div>资源预览</div> }));
 
 afterEach(() => {
   cleanup();
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 beforeEach(() => {
   viewport.mobile = true;
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('禁止真实请求')));
   vi.stubEnv('NODE_ENV', 'development');
 });
 
@@ -92,8 +94,19 @@ describe('手机节点操作面板', () => {
     expect(trigger).toHaveClass('ant-btn');
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
     expect(trigger.style.getPropertyValue('--flow-node-inverse-zoom')).toBe('2');
-    expect(within(node).getAllByRole('button')).toHaveLength(1);
+    const edit = within(node).getByRole('button', { name: '编辑节点名称：手机图片' });
+    expect(within(node).getAllByRole('button', { name: /^节点操作：/ })).toEqual([trigger]);
+    expect(trigger).toHaveAttribute('aria-haspopup', 'dialog');
+    expect(within(node).getAllByRole('button')).toHaveLength(2);
+    await userEvent.click(edit);
+    const input = within(node).getByRole('textbox', { name: '编辑节点名称' });
+    expect(input).toHaveFocus();
+    fireEvent.change(input, { target: { value: '行内改名' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(view.actions.rename).toHaveBeenCalledExactlyOnceWith('mobile-node', '行内改名');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
     fireEvent.mouseEnter(node);
+    expect(node.querySelectorAll('.flow-node-mobile-trigger')).toHaveLength(1);
     expect(node.querySelector('.flow-node-header')).toBeNull();
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     await userEvent.click(trigger);
@@ -108,6 +121,35 @@ describe('手机节点操作面板', () => {
     expect(within(panel).queryByRole('button', { name: '拖动移动节点' })).not.toBeInTheDocument();
     expect(within(panel).getByText('关闭面板后，按住卡片即可移动节点')).toBeVisible();
     expect(view.actions.select).not.toHaveBeenCalled();
+  });
+
+  it('视频播放按钮独立于唯一的节点菜单，播放不打开面板或选中节点', async () => {
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
+    vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
+    const contentUrl = 'https://assets.example/synthetic.mp4';
+    const view = fixture({
+      mediaType: 'video',
+      label: '手机视频',
+      runStatus: 'succeeded',
+      resultAsset: { assetId: 'synthetic-video', version: 1, mimeType: 'video/mp4', contentUrl },
+    });
+    const node = within(view.container);
+    const trigger = node.getByRole('button', { name: '节点操作：手机视频' });
+    expect(node.getAllByRole('button', { name: /^节点操作：/ })).toEqual([trigger]);
+    const video = view.container.querySelector('video');
+    expect(video).not.toHaveAttribute('src');
+    await userEvent.click(node.getByRole('button', { name: '播放视频' }));
+    expect(play).toHaveBeenCalledOnce();
+    expect(video).toHaveAttribute('src', contentUrl);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(view.actions.select).not.toHaveBeenCalled();
+    expect(view.actions.rename).not.toHaveBeenCalled();
+    await userEvent.click(trigger);
+    const panel = screen.getByRole('dialog', { name: '节点操作：手机视频' });
+    expect(within(panel).getByRole('button', { name: '下载视频' })).toBeEnabled();
+    expect(play).toHaveBeenCalledOnce();
   });
 
   it('键盘打开、Escape 和关闭按钮均可返回入口焦点', async () => {

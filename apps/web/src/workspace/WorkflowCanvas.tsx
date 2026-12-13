@@ -62,6 +62,7 @@ import type { CanvasTheme } from '../state/workspace-preferences';
 import type { AssetFlowNode, FlowEdge } from '../canvas-utils';
 import { getNewNodeDimensions } from '../canvas-utils';
 import { isNodeInViewport } from './viewport-visibility';
+import { CLICK_FOCUS_ZOOM_THRESHOLD, getCanvasClickFocus } from './canvas-click-focus';
 import { emptyNodeRunRecords, NodeRunStoreProvider } from './node-run-context';
 import { collectConnectedPromptAssets } from './connected-prompt-assets';
 import { isActiveRunStatus } from './empty-node-rules';
@@ -171,6 +172,30 @@ const NATIVE_CONTEXT_MENU_SELECTOR = [
   'audio',
   'video',
 ].join(',');
+
+const CLICK_FOCUS_EXCLUDED_TARGET = [
+  NATIVE_CONTEXT_MENU_SELECTOR,
+  '[role="button"], [role="link"], [role="slider"], [role="switch"]',
+  'label, summary, .nodrag, .nopan, .nowheel',
+  '.react-flow__handle, .react-flow__resize-control, .react-flow__edge, .react-flow__node-toolbar',
+  '.flow-node-external-label, .artifact-preview-video-player',
+].join(',');
+const CLICK_FOCUS_MOVE_TOLERANCE = 4;
+
+function getClickFocusNode(target: EventTarget) {
+  if (!(target instanceof Element)) return null;
+  const node = target.closest<HTMLElement>('.react-flow__node[data-id]');
+  if (!node) return null;
+  // React Flow 会给可拖动节点的外壳添加 nopan，只有外壳内部的控件才排除聚焦。
+  const control = target.closest(CLICK_FOCUS_EXCLUDED_TARGET);
+  return control && control !== node && node.contains(control) ? null : node;
+}
+
+function hasClickFocusModifier(
+  event: Pick<ReactMouseEvent, 'altKey' | 'ctrlKey' | 'metaKey' | 'shiftKey'>,
+) {
+  return event.altKey || event.ctrlKey || event.metaKey || event.shiftKey;
+}
 
 // Large persisted canvases must be able to fit below React Flow's default 0.5 zoom.
 const FIT_VIEW_MIN_ZOOM = 0.25;
@@ -542,6 +567,13 @@ export function WorkflowCanvas({
   const canvasBoundsRef = useRef<CanvasViewportBounds | null>(null);
   /** 视口动画期间只切换装饰层，不广播 React 状态或改变节点几何。 */
   const viewportMoving = useRef(false);
+  const clickFocusPress = useRef<{
+    node: HTMLElement;
+    pointerId: number;
+    x: number;
+    y: number;
+    released: boolean;
+  } | null>(null);
   const connectionStartRef = useRef<ConnectionStartSnapshot | null>(null);
   /** 吞掉拖线松手后紧随而来的 pane click，避免菜单刚弹出就被关掉。 */
   const suppressPaneClickRef = useRef(false);
@@ -916,6 +948,7 @@ export function WorkflowCanvas({
   );
   /** 连线起点只写 ref；已选输出端起拖时冻结画布顺序的可见选区。 */
   const handleConnectStart = useCallback<OnConnectStart>((_event, params) => {
+    clickFocusPress.current = null;
     const { nodes, batchViews } = nodeActionsRef.current;
     const selectedSources =
       params.handleType === 'source'
@@ -970,6 +1003,7 @@ export function WorkflowCanvas({
     focusedRecreationNodeRef.current = null;
     setEditorClosedByDrag(true);
     suppressNextNodeClickRef.current = true;
+    clickFocusPress.current = null;
     if (suppressClickTimerRef.current !== null) {
       window.clearTimeout(suppressClickTimerRef.current);
       suppressClickTimerRef.current = null;
@@ -1198,6 +1232,7 @@ export function WorkflowCanvas({
 
   /** 手势开始时先刷新边界，再切换装饰层；后续移动无需同步布局。 */
   const handleViewportMoveStart = useCallback(() => {
+    clickFocusPress.current = null;
     reportCanvasCenter();
     viewportMoving.current = true;
     canvasAreaRef.current?.classList.add('is-viewport-moving');
@@ -1375,6 +1410,77 @@ export function WorkflowCanvas({
     }
   }, []);
 
+  const clickFocusBlocked = useCallback(() => {
+    const flow = flowStore.getState();
+    return (
+      suppressNodeInteractions ||
+      selectionOnDrag ||
+      tabSelectionActiveRef.current ||
+      selectionGesture.current !== null ||
+      viewportMoving.current ||
+      connectionStartRef.current !== null ||
+      flow.userSelectionActive ||
+      flow.nodesSelectionActive ||
+      flow.connection?.inProgress ||
+      Boolean(flow.connectionClickStartHandle)
+    );
+  }, [flowStore, selectionOnDrag, suppressNodeInteractions]);
+
+  const trackClickFocusMotion = useCallback((event: ReactPointerEvent<HTMLElement>) => {
+    const press = clickFocusPress.current;
+    if (
+      press &&
+      (event.pointerId !== press.pointerId ||
+        hasClickFocusModifier(event) ||
+        Math.hypot(event.clientX - press.x, event.clientY - press.y) > CLICK_FOCUS_MOVE_TOLERANCE)
+    ) {
+      clickFocusPress.current = null;
+    }
+  }, []);
+
+  const handleClickFocusPointerUp = useCallback(
+    (event: ReactPointerEvent<HTMLElement>) => {
+      trackClickFocusMotion(event);
+      const press = clickFocusPress.current;
+      if (!press) return;
+      if (event.button !== 0 || getClickFocusNode(event.target) !== press.node) {
+        clickFocusPress.current = null;
+        return;
+      }
+      press.released = true;
+    },
+    [trackClickFocusMotion],
+  );
+
+  const focusClickedNode = useCallback(
+    (event: ReactMouseEvent, nodeId: string) => {
+      const press = clickFocusPress.current;
+      clickFocusPress.current = null;
+      if (
+        !press?.released ||
+        press.node.dataset.id !== nodeId ||
+        getClickFocusNode(event.target) !== press.node ||
+        event.defaultPrevented ||
+        event.button !== 0 ||
+        event.detail !== 1 ||
+        hasClickFocusModifier(event) ||
+        clickFocusBlocked()
+      ) {
+        return;
+      }
+
+      const zoom = getZoom();
+      if (!Number.isFinite(zoom) || zoom <= 0 || zoom >= CLICK_FOCUS_ZOOM_THRESHOLD) return;
+      const viewport = flowStore.getState().domNode ?? canvasAreaRef.current;
+      if (!viewport) return;
+      const focus = getCanvasClickFocus(getNodesBounds([nodeId]), viewport.getBoundingClientRect());
+      if (!focus) return;
+      const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      void setCenter(focus.x, focus.y, { zoom: focus.zoom, duration: reduceMotion ? 0 : 220 });
+    },
+    [clickFocusBlocked, flowStore, getNodesBounds, getZoom, setCenter],
+  );
+
   /** 保持 React Flow 节点包装器的点击回调引用稳定，选择仍交给当前 App 回调。 */
   const handleNodeClick = useCallback(
     (event: ReactMouseEvent, node: AssetFlowNode) => {
@@ -1383,6 +1489,7 @@ export function WorkflowCanvas({
         return;
       }
       selectNodeByData(node.data, event);
+      focusClickedNode(event, node.id);
       if (event.ctrlKey || event.metaKey || event.shiftKey) return;
       setEditorClosedByDrag(false);
       if (node.data.videoRecreation || node.data.videoRecreationDraft) {
@@ -1396,7 +1503,7 @@ export function WorkflowCanvas({
         setRecreationDialogNodeId(null);
       }
     },
-    [selectNodeByData],
+    [focusClickedNode, selectNodeByData],
   );
 
   /** App 的内联动作保持最新语义，但不因坐标刷新而广播整个节点树。 */
@@ -1864,10 +1971,26 @@ export function WorkflowCanvas({
         pointerInsideCanvas.current = true;
       }}
       onPointerLeave={() => {
+        clickFocusPress.current = null;
         pointerInsideCanvas.current = false;
       }}
       onClickCapture={handleReferenceClick}
       onPointerDownCapture={(event) => {
+        const node = getClickFocusNode(event.target);
+        clickFocusPress.current =
+          node &&
+          event.button === 0 &&
+          event.isPrimary !== false &&
+          !hasClickFocusModifier(event) &&
+          !clickFocusBlocked()
+            ? {
+                node,
+                pointerId: event.pointerId,
+                x: event.clientX,
+                y: event.clientY,
+                released: false,
+              }
+            : null;
         if (
           referenceTargetId &&
           event.target instanceof Element &&
@@ -1878,7 +2001,12 @@ export function WorkflowCanvas({
         }
         handleSelectionPointerDown(event);
       }}
+      onPointerMoveCapture={trackClickFocusMotion}
+      onPointerUpCapture={handleClickFocusPointerUp}
       onPointerUp={handleSelectionPointerUp}
+      onPointerCancelCapture={() => {
+        clickFocusPress.current = null;
+      }}
       onPointerCancel={cancelSelectionGesture}
       onContextMenu={(event) => {
         if (!shouldKeepNativeContextMenu(event.target)) event.preventDefault();

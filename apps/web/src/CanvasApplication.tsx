@@ -278,7 +278,36 @@ const PROJECT_STORAGE_KEY = 'multimodal-canvas:project-id';
 const CANVAS_DRAFT_KEY_PREFIX = 'multimodal-canvas:canvas';
 
 type CanvasApiDocument = CanvasDocument;
-type LocalCanvasDraft = CanvasDocument;
+/** 只写入本机草稿，记录上一页可能已提交但尚未确认的画布内容。 */
+type LocalCanvasDraft = CanvasDocument & { pendingWrites?: readonly CanvasDocument[] };
+
+function matchesPendingCanvasWrite(
+  remote: CanvasDocument,
+  revision: number,
+  pendingWrites: readonly CanvasDocument[],
+): boolean {
+  return (
+    remote.revision === revision + 1 &&
+    pendingWrites.some(
+      (write) =>
+        write.revision === revision && remoteCanvasMatches(remote, fromCanvasDocument(write)),
+    )
+  );
+}
+
+function readLocalCanvasDraft(encoded: string): LocalCanvasDraft {
+  const draft = JSON.parse(encoded) as LocalCanvasDraft;
+  if (!Array.isArray(draft.pendingWrites)) return { ...draft, pendingWrites: undefined };
+  return {
+    ...draft,
+    pendingWrites: draft.pendingWrites.filter(
+      (write) =>
+        write?.revision === draft.revision &&
+        Array.isArray(write.nodes) &&
+        Array.isArray(write.edges),
+    ),
+  };
+}
 
 type PendingCanvasDelete = {
   kind: 'single-node' | 'multi-node' | 'group';
@@ -938,6 +967,7 @@ export function WorkspaceApp({
   const canvasDirtyRef = useRef(false);
   const saveRequestRef = useRef<Promise<void> | null>(null);
   const savingSnapshotRef = useRef<CanvasSnapshot | null>(null);
+  const pendingCanvasWritesRef = useRef<readonly CanvasDocument[]>([]);
   const canvasSyncRequestRef = useRef(0);
   const expectedCanvasRevisionRef = useRef(0);
   const canvasConflictRef = useRef<CanvasApiDocument | null>(null);
@@ -2097,6 +2127,51 @@ export function WorkspaceApp({
     [queueLatestCanvas],
   );
 
+  const serializeCanvasDraft = useCallback((snapshot: CanvasSnapshot, revision: number) => {
+    const encoded = persistenceRef.current.capture(snapshot).serialize(revision);
+    const pendingWrites = pendingCanvasWritesRef.current;
+    // 保留既有草稿正文与惰性编码，只在存在未确认 PATCH 时加上本机恢复信息。
+    return pendingWrites.length
+      ? `${encoded.slice(0, -1)},"pendingWrites":${JSON.stringify(pendingWrites)}}`
+      : encoded;
+  }, []);
+  const serializeDraft = useCallback(
+    () => serializeCanvasDraft({ nodes, edges, groups }, canvasRevision),
+    [nodes, edges, groups, canvasRevision, serializeCanvasDraft],
+  );
+  const writeDraftImmediately = useCanvasDraft(
+    isCanvasReady && projectId && !unreadableCanvasDraft
+      ? canvasDraftKey(projectId, authUser?.id)
+      : null,
+    serializeDraft,
+    (error) =>
+      setNotice({
+        kind: 'error',
+        message:
+          '本地草稿保存失败：' +
+          (error instanceof Error ? error.message : '浏览器存储不可用') +
+          '；请手动保存到项目',
+      }),
+  );
+  const checkpointCanvasDraft = useCallback(() => {
+    writeDraftImmediately(() =>
+      serializeCanvasDraft(currentCanvasSnapshot(), canvasRevisionRef.current),
+    );
+  }, [currentCanvasSnapshot, serializeCanvasDraft, writeDraftImmediately]);
+
+  const acknowledgeCanvasSave = useCallback(
+    (revision: number, dirty: boolean) => {
+      pendingCanvasWritesRef.current = pendingCanvasWritesRef.current.filter(
+        (write) => write.revision >= revision,
+      );
+      canvasRevisionRef.current = revision;
+      setCanvasRevision(revision);
+      canvasDirtyRef.current = dirty;
+      checkpointCanvasDraft();
+    },
+    [checkpointCanvasDraft],
+  );
+
   /** 接纳远端文档时同步 refs，避免同一轮保存或事件读取旧图。 */
   const applyRemoteCanvas = useCallback(
     (document: CanvasApiDocument, options?: { revealNewNodes?: boolean }) => {
@@ -2125,6 +2200,7 @@ export function WorkspaceApp({
       seedAssets(canvasAssetSeeds(next.nodes));
       setSelectedNodeId((id) => (next.nodes.some((node) => node.id === id) ? id : null));
       setSelectedGroupId((id) => (next.groups.some((group) => group.id === id) ? id : null));
+      pendingCanvasWritesRef.current = [];
       canvasRevisionRef.current = document.revision;
       setCanvasRevision(document.revision);
       canvasDirtyRef.current = false;
@@ -2204,6 +2280,20 @@ export function WorkspaceApp({
         if (savingSnapshotRef.current && remoteCanvasMatches(remote, savingSnapshotRef.current))
           return;
         if (remoteCanvasLoadRef.current) return;
+        if (
+          !saveRequestRef.current &&
+          !awaitingRemoteCanvasRef.current &&
+          matchesPendingCanvasWrite(
+            remote,
+            canvasRevisionRef.current,
+            pendingCanvasWritesRef.current,
+          )
+        ) {
+          const dirty = !remoteCanvasMatches(remote, currentCanvasSnapshot());
+          acknowledgeCanvasSave(remote.revision, dirty);
+          setSaveState(dirty ? '有未保存更改' : '已保存到项目');
+          return;
+        }
         const editor =
           document.activeElement instanceof HTMLElement &&
           Boolean(
@@ -2238,6 +2328,7 @@ export function WorkspaceApp({
       }
     },
     [
+      acknowledgeCanvasSave,
       applyRemoteCanvas,
       currentCanvasSnapshot,
       isCanvasReady,
@@ -2255,6 +2346,7 @@ export function WorkspaceApp({
       remoteCanvasLoadRef.current = null;
       ++canvasSyncRequestRef.current;
       expectedCanvasRevisionRef.current = 0;
+      pendingCanvasWritesRef.current = [];
       canvasConflictRef.current = null;
       awaitingRemoteCanvasRef.current = false;
       setUnreadableCanvasDraft(false);
@@ -2300,13 +2392,24 @@ export function WorkspaceApp({
         localStorage.setItem(PROJECT_STORAGE_KEY, currentProjectId);
         const draftKey = canvasDraftKey(currentProjectId, authUser?.id);
         expectedCanvasRevisionRef.current = result.canvas.revision;
-        let localDraft: CanvasApiDocument | undefined;
+        let localDraft: LocalCanvasDraft | undefined;
+        let recoveredDraft = false;
         try {
           const stored = localStorage.getItem(draftKey);
           if (stored) {
-            const candidate = JSON.parse(stored) as CanvasApiDocument;
-            if (!remoteCanvasMatches(result.canvas, fromCanvasDocument(candidate)))
+            const candidate = readLocalCanvasDraft(stored);
+            if (!remoteCanvasMatches(result.canvas, fromCanvasDocument(candidate))) {
               localDraft = candidate;
+              recoveredDraft =
+                candidate.revision === result.canvas.revision ||
+                matchesPendingCanvasWrite(
+                  result.canvas,
+                  candidate.revision,
+                  candidate.pendingWrites ?? [],
+                );
+              if (candidate.revision === result.canvas.revision)
+                pendingCanvasWritesRef.current = candidate.pendingWrites ?? [];
+            }
           }
         } catch {
           setUnreadableCanvasDraft(true);
@@ -2315,7 +2418,7 @@ export function WorkspaceApp({
             message: '本地草稿无法读取；已保留原始记录，请勿清理浏览器数据',
           });
         }
-        if (localDraft) {
+        if (localDraft && !recoveredDraft) {
           try {
             backupCanvasDraft(JSON.stringify(localDraft), currentProjectId);
             localStorage.setItem(draftKey, JSON.stringify(result.canvas));
@@ -2324,7 +2427,10 @@ export function WorkspaceApp({
             // 备份未落盘前继续保留本地内容，自动同步入口会重试。
           }
         }
-        const loaded = localDraft ?? result.canvas;
+        const loaded =
+          recoveredDraft && localDraft
+            ? { ...localDraft, revision: result.canvas.revision }
+            : (localDraft ?? result.canvas);
         canvasRevisionRef.current = loaded.revision;
         setCanvasRevision(loaded.revision);
         const flowCanvas = fromCanvasDocument(loaded);
@@ -2345,7 +2451,9 @@ export function WorkspaceApp({
         historyRef.current = new CanvasHistory();
         resizingNodeIdsRef.current.clear();
         canvasDirtyRef.current = Boolean(localDraft);
-        if (localDraft) {
+        if (recoveredDraft) {
+          setSaveState('已恢复本地草稿');
+        } else if (localDraft) {
           presentCanvasConflict(result.canvas);
           setSaveState('最新画布同步失败，本地内容已保留，正在自动重试');
           queueLatestCanvas(2000);
@@ -2416,25 +2524,6 @@ export function WorkspaceApp({
     );
   }, [initialProject, loadProjectCanvas, refreshProjects]);
 
-  const serializeDraft = useCallback(
-    () => persistenceRef.current.capture({ nodes, edges, groups }).serialize(canvasRevision),
-    [nodes, edges, canvasRevision, groups],
-  );
-  useCanvasDraft(
-    isCanvasReady && projectId && !unreadableCanvasDraft
-      ? canvasDraftKey(projectId, authUser?.id)
-      : null,
-    serializeDraft,
-    (error) =>
-      setNotice({
-        kind: 'error',
-        message:
-          '本地草稿保存失败：' +
-          (error instanceof Error ? error.message : '浏览器存储不可用') +
-          '；请手动保存到项目',
-      }),
-  );
-
   const saveCanvas = useCallback(async () => {
     if (!projectId) return;
     const lifecycle = runPollingLifecycleRef.current;
@@ -2457,10 +2546,15 @@ export function WorkspaceApp({
       const snapshot = persistenceRef.current.capture(currentCanvasSnapshot());
       savingSnapshotRef.current = snapshot.source;
       setSaveState('保存中');
+      const body = snapshot.serialize(canvasRevisionRef.current);
+      const write = JSON.parse(body) as CanvasDocument;
+      const previousWrites = pendingCanvasWritesRef.current;
+      // 至多保留上一个未确认提交和本次提交，避免重复网络故障让草稿无限增长。
+      pendingCanvasWritesRef.current = [...previousWrites.slice(-1), write];
       const response = await apiFetch(`${API_BASE_URL}/v1/projects/${projectId}/canvas`, {
         method: 'PATCH',
         headers: { 'content-type': 'application/json' },
-        body: snapshot.serialize(canvasRevisionRef.current),
+        body,
       });
       const result = (await response.json().catch(() => ({}))) as {
         canvas?: CanvasApiDocument;
@@ -2474,6 +2568,7 @@ export function WorkspaceApp({
       )
         return;
       if (response.status === 409) {
+        pendingCanvasWritesRef.current = previousWrites;
         awaitingRemoteCanvasRef.current = true;
         expectedCanvasRevisionRef.current = Math.max(
           expectedCanvasRevisionRef.current,
@@ -2508,13 +2603,18 @@ export function WorkspaceApp({
             queueLatestCanvas();
             return;
           }
-          if (!remoteCanvasMatches(latestResult.canvas, snapshot.source)) {
+          const current = currentCanvasSnapshot();
+          if (
+            !remoteCanvasMatches(latestResult.canvas, snapshot.source) &&
+            !matchesPendingCanvasWrite(latestResult.canvas, write.revision, previousWrites)
+          ) {
             presentCanvasConflict(latestResult.canvas);
             return;
           }
-          canvasRevisionRef.current = latestResult.canvas.revision;
-          setCanvasRevision(latestResult.canvas.revision);
-          canvasDirtyRef.current = !snapshot.matches(currentCanvasSnapshot());
+          acknowledgeCanvasSave(
+            latestResult.canvas.revision,
+            !remoteCanvasMatches(latestResult.canvas, current),
+          );
           canvasConflictRef.current = null;
           awaitingRemoteCanvasRef.current = false;
           setSaveState(canvasDirtyRef.current ? '有未保存更改' : '已保存到项目');
@@ -2531,9 +2631,7 @@ export function WorkspaceApp({
         return;
       }
       if (!response.ok || !result.canvas) throw new Error(result.error ?? '画布保存失败');
-      canvasRevisionRef.current = result.canvas.revision;
-      setCanvasRevision(result.canvas.revision);
-      canvasDirtyRef.current = !snapshot.matches(currentCanvasSnapshot());
+      acknowledgeCanvasSave(result.canvas.revision, !snapshot.matches(currentCanvasSnapshot()));
       if (awaitingRemoteCanvasRef.current) {
         queueLatestCanvas();
         return;
@@ -2549,7 +2647,13 @@ export function WorkspaceApp({
         savingSnapshotRef.current = null;
       }
     }
-  }, [projectId, currentCanvasSnapshot, presentCanvasConflict, queueLatestCanvas]);
+  }, [
+    acknowledgeCanvasSave,
+    projectId,
+    currentCanvasSnapshot,
+    presentCanvasConflict,
+    queueLatestCanvas,
+  ]);
 
   /** 切换远端前保存独立恢复副本；备份失败时不替换页面中的任何内容。 */
   const loadRemoteAfterBackup = useCallback(async () => {
@@ -2792,7 +2896,7 @@ export function WorkspaceApp({
       }
     }, 400);
     return () => window.clearTimeout(timer);
-  }, [edges, groups, isCanvasReady, nodes, projectId, saveCanvas]);
+  }, [canvasRevision, edges, groups, isCanvasReady, nodes, projectId, saveCanvas]);
 
   const createNodeForAsset = useCallback(
     (asset: Asset, position: { x: number; y: number }): AssetFlowNode => {
@@ -3658,30 +3762,32 @@ export function WorkspaceApp({
   /** 显式选模型时同时补齐缺失参数并记忆本机偏好；已有节点参数与历史数据保留。 */
   const pruneIncompatibleTargetEdges = useCallback(
     (nodeId: string, nextData: AssetFlowNode['data']) => {
-      setEdges((current) =>
-        current.filter((edge) => {
-          if (edge.target !== nodeId) return true;
-          const source = nodesRef.current.find((node) => node.id === edge.source);
-          const target = nodesRef.current.find((node) => node.id === nodeId);
-          if (!source || !target || !edge.sourceHandle || !edge.targetHandle) return false;
-          return isPortConnectionAllowed(
-            {
-              id: source.id,
-              type: source.data.mediaType,
-              position: source.position,
-              data: source.data,
-            },
-            edge.sourceHandle,
-            {
-              id: target.id,
-              type: target.data.mediaType,
-              position: target.position,
-              data: nextData,
-            },
-            edge.targetHandle,
-          );
-        }),
-      );
+      const current = edgesRef.current;
+      const next = current.filter((edge) => {
+        if (edge.target !== nodeId) return true;
+        const source = nodesRef.current.find((node) => node.id === edge.source);
+        const target = nodesRef.current.find((node) => node.id === nodeId);
+        if (!source || !target || !edge.sourceHandle || !edge.targetHandle) return false;
+        return isPortConnectionAllowed(
+          {
+            id: source.id,
+            type: source.data.mediaType,
+            position: source.position,
+            data: source.data,
+          },
+          edge.sourceHandle,
+          {
+            id: target.id,
+            type: target.data.mediaType,
+            position: target.position,
+            data: nextData,
+          },
+          edge.targetHandle,
+        );
+      });
+      if (next.length === current.length) return;
+      edgesRef.current = next;
+      setEdges(next);
     },
     [setEdges],
   );
@@ -3734,6 +3840,7 @@ export function WorkspaceApp({
       );
       updateNodeDataAndMarkDownstreamStale(targetNodeId, () => nextData);
       pruneIncompatibleTargetEdges(targetNodeId, nextData);
+      checkpointCanvasDraft();
       if (authUser && targetNode.data.mode !== 'source') {
         try {
           writeNodeModelPreference(
@@ -3752,6 +3859,7 @@ export function WorkspaceApp({
     },
     [
       authUser,
+      checkpointCanvasDraft,
       modelCatalog,
       pruneIncompatibleTargetEdges,
       rememberHistory,

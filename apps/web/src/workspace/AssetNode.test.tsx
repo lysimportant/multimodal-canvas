@@ -244,6 +244,53 @@ function mockThumbnail(width: number, height: number) {
   });
 }
 
+function mockRecreationPlayback() {
+  const previewUrl = 'https://assets.example/clip-v2-preview.mp4';
+  mockThumbnail(640, 360);
+  vi.spyOn(auth, 'readAuthSession').mockReturnValue({
+    user: { id: 'synthetic-recreation', role: 'user', createdAt: '2026-01-01T00:00:00Z' },
+  });
+  const access = vi
+    .spyOn(auth, 'apiFetch')
+    .mockImplementation(async () => Response.json({ url: previewUrl, playback: 'preview' }));
+  const directFetch = vi.fn().mockRejectedValue(new Error('不应直接下载视频'));
+  vi.stubGlobal('fetch', directFetch);
+  const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
+  vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
+
+  return async (container: HTMLElement) => {
+    const video = container.querySelector<HTMLVideoElement>('.flow-node-preview video')!;
+    await waitFor(() => expect(video).toHaveAttribute('poster', 'blob:node-thumbnail'));
+    expect(vi.mocked(thumbnails.acquireImageThumbnail).mock.calls[0]?.[0].url).toBe(
+      'http://localhost:3000/v1/assets/clip/derivatives/poster?version=2',
+    );
+    expect(video).toHaveAttribute('preload', 'none');
+    expect(video).not.toHaveAttribute('src');
+    expect(access).not.toHaveBeenCalled();
+    expect(play).not.toHaveBeenCalled();
+
+    fireEvent.click(within(container).getByRole('button', { name: '播放视频' }));
+    await waitFor(() => expect(play).toHaveBeenCalledOnce());
+    expect(video).toHaveAttribute('src', previewUrl);
+    expect(access).toHaveBeenCalledOnce();
+    const [url, init] = access.mock.calls[0]!;
+    expect(url).toBe('http://localhost:3000/v1/assets/clip/access-url');
+    expect(init?.method).toBe('POST');
+    expect(JSON.parse(String(init?.body))).toEqual({ version: 2, playback: 'preview' });
+
+    fireEvent.loadedMetadata(video);
+    fireEvent.play(video);
+    fireEvent.pause(video);
+    fireEvent.click(within(container).getByRole('button', { name: '播放视频' }));
+    expect(play).toHaveBeenCalledTimes(2);
+    expect(video).toHaveAttribute('src', previewUrl);
+    expect(thumbnails.acquireImageThumbnail).toHaveBeenCalledOnce();
+    expect(access).toHaveBeenCalledOnce();
+    expect(directFetch).not.toHaveBeenCalled();
+    expect(fetchNodeAssetDownload).not.toHaveBeenCalled();
+  };
+}
+
 describe('生成资源不设限时销毁', () => {
   it('即使结果携带历史 expiresAt/retentionHours 元数据也不展示销毁入口且允许正常操作', () => {
     const editImage = vi.fn();
@@ -335,21 +382,14 @@ describe('AssetNode result presentation', () => {
         bindings: [],
       },
     });
+    const checkPlayback = mockRecreationPlayback();
     const view = renderNode(node);
     const badge = view.container.querySelector('.flow-node-recreation-badge');
     expect(badge).toHaveTextContent('短视频复刻');
     expect(badge?.querySelector('.lucide-clapperboard')).not.toBeNull();
     expect(badge?.closest('.flow-node-floating-controls')).toBeNull();
     expect(view.container.querySelector('.flow-asset-node')).not.toHaveClass('is-selected');
-    expect(view.container.querySelector('.flow-node-preview video')).not.toHaveAttribute('src');
-    vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
-    fireEvent.click(screen.getByRole('button', { name: '播放视频' }));
-    await waitFor(() =>
-      expect(view.container.querySelector('.flow-node-preview video')).toHaveAttribute(
-        'src',
-        'http://localhost:3000/v1/assets/clip/versions/2/content',
-      ),
-    );
+    await checkPlayback(view.container);
     view.unmount();
     const ordinary = renderNode(makeNode({ mediaType: 'video' }));
     expect(ordinary.container.querySelector('.flow-node-recreation-badge')).toBeNull();
@@ -405,16 +445,9 @@ describe('AssetNode result presentation', () => {
           </div>
         </NodeResizeStartContext.Provider>
       );
+      const checkPlayback = mockRecreationPlayback();
       const view = render(scene(node.data));
-      expect(view.container.querySelector('.flow-node-preview video')).not.toHaveAttribute('src');
-      vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
-      fireEvent.click(screen.getByRole('button', { name: '播放视频' }));
-      await waitFor(() =>
-        expect(view.container.querySelector('.flow-node-preview video')).toHaveAttribute(
-          'src',
-          'http://localhost:3000/v1/assets/clip/versions/2/content',
-        ),
-      );
+      await checkPlayback(view.container);
       const resultAsset = {
         assetId: 'generated-result',
         version: 3,
@@ -2113,18 +2146,34 @@ describe('AssetNode result presentation', () => {
     await waitFor(() => expect(screen.getByLabelText('运行成功')).toBeInTheDocument());
   });
 
-  it('shows progress instead of a success placeholder while a run is active', () => {
-    renderNode(makeNode({ runStatus: 'processing', runProgress: 48 }));
+  it.each([
+    ['text', 'queued'],
+    ['image', 'preparing'],
+    ['audio', 'running'],
+    ['video', 'processing'],
+  ] as const)('%s 节点在 %s 阶段显示静态生成卡片和真实进度', (mediaType, runStatus) => {
+    renderNode(makeNode({ mediaType, runStatus, runProgress: 48 }));
 
-    expect(screen.getByRole('status')).toHaveTextContent('请求中');
-    expect(screen.getByLabelText('运行进度 48%')).toHaveTextContent('48%');
+    const card = screen.getByRole('status');
+    expect(card).toHaveClass('flow-node-generation-card');
+    expect(card).toHaveAttribute('aria-live', 'polite');
+    expect(within(card).getByText('生成中')).toHaveClass('flow-node-generation-label');
+    expect(card.querySelector('.spin, .audio-waveform')).not.toBeInTheDocument();
+    expect(within(card).getByLabelText('运行进度 48%')).toHaveTextContent('48%');
     expect(screen.queryByLabelText('运行成功')).not.toBeInTheDocument();
+  });
+
+  it('取消请求保持独立状态，未提供进度时不显示百分比', () => {
+    renderNode(makeNode({ runStatus: 'cancel_requested' }));
+    expect(screen.getByRole('status')).toHaveTextContent(/^取消中$/);
+    expect(screen.queryByLabelText(/^运行进度/)).not.toBeInTheDocument();
   });
 
   it('供应商结果归档期间显示归档中而不是停留在请求中', () => {
     renderNode(makeNode({ runStatus: 'archiving', runProgress: 95 }));
 
     expect(screen.getByRole('status')).toHaveTextContent('归档中');
+    expect(screen.getByRole('status')).not.toHaveTextContent('生成中');
     expect(screen.getByLabelText('归档中')).toBeInTheDocument();
     expect(screen.queryByText('请求中')).not.toBeInTheDocument();
     expect(screen.queryByLabelText('运行成功')).not.toBeInTheDocument();
@@ -2146,11 +2195,12 @@ describe('AssetNode result presentation', () => {
       </NodeRunControlStoreContext.Provider>,
     );
 
-    expect(screen.getByRole('status')).toHaveTextContent('请求中');
+    expect(screen.getByRole('status')).toHaveTextContent('生成中');
     expect(screen.queryByText('上一次运行失败')).not.toBeInTheDocument();
 
     act(() => runControlStore.clear(node.id));
     expect(screen.getByRole('alert')).toHaveTextContent('上一次运行失败');
+    expect(screen.getByRole('alert')).not.toHaveClass('flow-node-generation-card');
   });
 
   it('运行占位的停止按钮只调用当前节点处理器，并在停止意图提交后禁用', async () => {
@@ -2176,6 +2226,8 @@ describe('AssetNode result presentation', () => {
 
     act(() => runControlStore.set(node.id, { stoppable: true, stopRequested: true }));
     expect(screen.getByRole('button', { name: '停止中' })).toBeDisabled();
+    expect(screen.getByLabelText('运行进度 48%')).toHaveTextContent('48%');
+    expect(screen.getByRole('status').querySelector('.spin')).not.toBeInTheDocument();
   });
 
   it('shows the generation error and invokes the optional retry callback', async () => {
