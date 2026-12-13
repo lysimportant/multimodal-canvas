@@ -1,6 +1,5 @@
 import type { ProjectResourceSearch } from '../project-resource-search';
 import {
-  ChevronDown,
   Expand,
   EyeOff,
   GitFork,
@@ -25,6 +24,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type ReactNode,
 } from 'react';
 
 import type {
@@ -44,6 +44,7 @@ import {
   displayVideoMode,
   ImageOutputParameterError,
   isGeminiChatImageModel,
+  isMidjourneyModel,
   normalizeImageOutputParameters,
   parseVideoReferenceCapability,
   resolveImageOutputParameters,
@@ -63,6 +64,7 @@ import {
 } from '@multimodal-canvas/ui';
 import type { AssetFlowNode } from '../canvas-utils';
 import { TextPromptEditor } from '../TextPromptEditor';
+import { MidjourneyAdjuster, midjourneySummary } from './MidjourneyAdjuster';
 import { VideoPromptPreview } from './VideoPromptPreview';
 import { VideoRecreationPanel } from './VideoRecreationPanel';
 import { VideoRecreationSourcePicker } from './VideoRecreationSourcePicker';
@@ -253,15 +255,8 @@ const imageSizeParameterAliases = ['size', 'image_size', 'imageSize', 'resolutio
 /** 供应商质量兼容字段；新编辑会把真实质量收敛到 quality。 */
 const imageQualityParameterAliases = ['quality', 'image_quality', 'imageQuality'] as const;
 
-const videoResolutionOptions: MediaOption[] = [
-  '360p',
-  '480p',
-  '720p',
-  '768p',
-  '1080p',
-  '1440p',
-  '2160p',
-].map((value) => ({ value, label: value }));
+const commonVideoResolutions = ['480p', '720p', '768p', '1080p', '2k', '4k'];
+const hiddenVideoResolutionPattern = /^(360|1440|2160)p$/i;
 
 const aspectRatioOptions: MediaOption[] = [
   { value: '1:1', label: '1:1', description: '方形', previewAspectRatio: '1 / 1' },
@@ -272,6 +267,13 @@ const aspectRatioOptions: MediaOption[] = [
   { value: '3:2', label: '3:2', description: '摄影横向', previewAspectRatio: '3 / 2' },
   { value: '2:3', label: '2:3', description: '摄影竖向', previewAspectRatio: '2 / 3' },
   { value: '21:9', label: '21:9', description: '超宽屏', previewAspectRatio: '21 / 9' },
+];
+
+const midjourneyRatios: MediaOption[] = [
+  ...['1:1', '2:3', '3:2', '9:16', '16:9', '3:4', '4:3', '21:9'].map((value) =>
+    aspectRatioOptions.find((option) => option.value === value)!,
+  ),
+  { value: 'auto', label: 'Auto' },
 ];
 
 const aspectRatioDescriptions: Record<string, string> = Object.fromEntries(
@@ -545,6 +547,10 @@ export function NodeQuickEditor({
     }
   })();
   const currentModel = storedModelAlias;
+  const showMidjourney =
+    node.data.mediaType === 'image' &&
+    node.data.mode === 'generate' &&
+    isMidjourneyModel(currentModel);
   const currentModelIsMissing =
     Boolean(currentModel) &&
     !availableModels.some(
@@ -1007,7 +1013,19 @@ export function NodeQuickEditor({
       </div>
     );
 
-  const mediaParameterEditor = (
+  const mediaParameterEditor = showMidjourney ? (
+    <MidjourneyAdjuster
+      key={node.id}
+      value={parameters.midjourney}
+      disabled={!onParametersChange}
+      onChange={(value) => {
+        const next = { ...parameters };
+        if (Object.keys(value).length) next.midjourney = value;
+        else delete next.midjourney;
+        onParametersChange?.(next);
+      }}
+    />
+  ) : (
     <div className="node-quick-editor-media-settings">
       {imageEditSource ? (
         <Checkbox
@@ -1026,33 +1044,19 @@ export function NodeQuickEditor({
           role="group"
           aria-label="媒体参数"
         >
-          <NodeParameterSelect
+          <ParameterButtonGroup
             label="图片分辨率"
             value={mediaOptions.imageResolutionValue}
-            valueFallbackLabel={mediaOptions.imageResolutionValue ? '其他' : undefined}
             options={mediaOptions.resolution}
             onChange={(value) => updateImageParameter('size', value)}
-            className="node-quick-editor-select-group"
-            placement={topPopupPlacement}
-            optionLayout="grid"
-          />
-          <QuickOptionMenu
-            label="图片比例"
-            value={mediaOptions.imageAspectRatioValue}
-            options={mediaOptions.aspectRatio}
-            placement={topPopupPlacement}
-            aspectOptions
-            onChange={(value) => updateImageParameter('aspectRatio', value)}
           />
           {mediaOptions.hasNativeImageQuality && (
-            <NodeParameterSelect
+            <CustomizableParameterGroup
+              key={`${node.id}:${currentModel}`}
               label="生成质量"
-              allowCustomValue
               value={imageOutputParameters?.quality ?? readNativeImageQuality(parameters) ?? ''}
               options={[{ value: '', label: '未设置' }, ...mediaOptions.quality]}
               onChange={(value) => updateImageParameter('quality', value)}
-              className="node-quick-editor-select-group"
-              placement={topPopupPlacement}
             />
           )}
           <p
@@ -1075,31 +1079,22 @@ export function NodeQuickEditor({
             role="group"
             aria-label="媒体参数"
           >
-            <NodeParameterSelect
+            <CustomizableParameterGroup
+              key={`${node.id}:${currentModel}`}
               label="视频清晰度"
-              allowCustomValue
-              value={normalizeCurrentOptionValue(
-                parameters.resolution ?? parameters.video_resolution ?? parameters.videoResolution,
-              )}
+              value={mediaOptions.videoResolutionValue}
               options={mediaOptions.resolution}
-              onChange={(value) => updateVideoParameter('resolution', value)}
-              className="node-quick-editor-select-group"
-              placement={topPopupPlacement}
-              optionLayout="grid"
-            />
-            <QuickOptionMenu
-              label="视频比例"
-              value={storedAspectRatio}
-              options={mediaOptions.aspectRatio}
-              placement={topPopupPlacement}
-              aspectOptions
-              onChange={(value) => updateVideoParameter('aspectRatio', value)}
+              onChange={(value) =>
+                updateVideoParameter(
+                  'resolution',
+                  resolveVideoResolutionValue(value, mediaOptions.resolution),
+                )
+              }
             />
             <VideoDurationControl
               value={durationDraft}
               issue={durationIssue}
               inputDisabled={!onParametersChange}
-              placement={topPopupPlacement}
               onChange={(value) => {
                 setDurationDraft(value);
                 if (value === '') updateVideoParameter('duration', undefined);
@@ -1110,7 +1105,7 @@ export function NodeQuickEditor({
                   updateVideoParameter('duration', Number(value));
               }}
             />
-            <NodeParameterSelect
+            <ParameterButtonGroup<VideoCompletionAction>
               label="完成后"
               value={resolveVideoCompletionAction(node.data)}
               options={[
@@ -1120,14 +1115,10 @@ export function NodeQuickEditor({
                 { value: 'append_image_node', label: '追加图片节点' },
                 { value: 'fill_designated_image_node', label: '填入指定空节点' },
               ]}
-              onChange={(value) =>
-                onCompletionActionChange?.((value || 'none') as VideoCompletionAction)
-              }
-              className="node-quick-editor-select-group"
-              placement={topPopupPlacement}
+              onChange={(value) => onCompletionActionChange?.(value)}
             />
             {resolveVideoCompletionAction(node.data) === 'fill_designated_image_node' ? (
-              <NodeParameterSelect
+              <ParameterButtonGroup
                 label="填充目标"
                 value={node.data.completionTargetNodeId ?? ''}
                 options={[
@@ -1135,8 +1126,6 @@ export function NodeQuickEditor({
                   ...emptyImageNodes.map((item) => ({ value: item.id, label: item.label })),
                 ]}
                 onChange={(value) => onCompletionTargetNodeIdChange?.(value || undefined)}
-                className="node-quick-editor-select-group"
-                placement={topPopupPlacement}
               />
             ) : null}
           </div>
@@ -1168,15 +1157,13 @@ export function NodeQuickEditor({
               }
             />
           </label>
-          <NodeParameterSelect
+          <CustomizableParameterGroup
+            key={`${node.id}:${currentModel}`}
             label="音频格式"
-            allowCustomValue
             value={normalizeCurrentOptionValue(parameters.response_format)}
             options={getAudioFormatOptions(parameters.response_format, selectedModel)}
             onChange={(value) => updateParameter('response_format', value)}
             disabled={!onParametersChange}
-            className="node-quick-editor-select-group"
-            placement={topPopupPlacement}
           />
           <label className="compact-select node-quick-editor-select-group">
             <span className="compact-select-label">语速</span>
@@ -1218,7 +1205,8 @@ export function NodeQuickEditor({
     </div>
   );
 
-  /** 摘要仅展示已保存值；未设置项不假装已提交模型默认参数。 */
+  // MJ 的 S/W/C 初始值只用于显示，打开或收起面板不会保存参数。
+  const mjSummary = showMidjourney ? midjourneySummary(parameters.midjourney) : undefined;
   const summaryItems = getMediaSummary(node.data.mediaType, parameters, {
     ...mediaOptions,
     imageResolutionValue:
@@ -1228,13 +1216,21 @@ export function NodeQuickEditor({
     isRecreation && node.data.mediaType === 'video'
       ? [summaryItems[0]!, summaryItems[2]!, summaryItems[1]!]
       : summaryItems;
-  /** 容器级 Popover 为秒数及 Select 提供库层级上下文，避免子浮层落到参数页下面。 */
+  /** 所有媒体参数在同一浮层内直接编辑。 */
   const mediaSummary =
     node.data.mediaType === 'text' ? null : (
       <Popover
         trigger={isRecreation ? ['hover', 'click'] : ['click']}
         placement={dialogOpen ? 'bottomRight' : 'topRight'}
-        align={{ overflow: { adjustX: true, adjustY: true, shiftX: true } }}
+        align={{
+          overflow: {
+            adjustX: true,
+            adjustY: true,
+            shiftX: true,
+            // 常规面板在翻转后仍可纵向平移，MJ 保留独立的居中定位。
+            ...(!showMidjourney && { shiftY: true }),
+          },
+        }}
         open={mediaSettingsOpen}
         onOpenChange={setMediaSettingsOpen}
         arrow={false}
@@ -1243,7 +1239,13 @@ export function NodeQuickEditor({
           container: { padding: 0, background: 'transparent', boxShadow: 'none' },
         }}
         getPopupContainer={nodePopupContainer}
-        classNames={{ root: 'node-quick-editor-parameter-overlay' }}
+        classNames={{
+          root: showMidjourney
+            ? 'node-quick-editor-parameter-overlay mj-adjuster-overlay'
+            : node.data.mediaType === 'video'
+              ? 'node-quick-editor-parameter-overlay node-video-parameter-overlay'
+              : 'node-quick-editor-parameter-overlay',
+        }}
         destroyOnHidden
         content={
           <div
@@ -1256,7 +1258,7 @@ export function NodeQuickEditor({
               if (isImeKeyboardEvent(event)) event.stopPropagation();
             }}
             onKeyDown={(event) => {
-              // 子 Select/秒数先拦截自己的 Escape；剩下的按键只关闭参数页并归还焦点。
+              // Escape 只关闭参数页并将焦点归还给触发按钮。
               if (event.key !== 'Escape' || isImeKeyboardEvent(event)) return;
               event.preventDefault();
               event.stopPropagation();
@@ -1270,11 +1272,29 @@ export function NodeQuickEditor({
                 <X size={15} aria-hidden="true" />
               </Button>
             </div>
+            {(node.data.mediaType === 'image' || node.data.mediaType === 'video') && (
+              <AspectRatioButtons
+                key={`${node.id}:${currentModel}`}
+                label={node.data.mediaType === 'image' ? '图片比例' : '视频比例'}
+                value={
+                  node.data.mediaType === 'image'
+                    ? mediaOptions.imageAspectRatioValue
+                    : normalizeCurrentOptionValue(storedAspectRatio)
+                }
+                options={showMidjourney ? midjourneyRatios : mediaOptions.aspectRatio}
+                midjourney={showMidjourney}
+                disabled={showMidjourney && !onParametersChange}
+                onChange={(value) => {
+                  if (node.data.mediaType === 'image') updateImageParameter('aspectRatio', value);
+                  else updateVideoParameter('aspectRatio', value);
+                }}
+              />
+            )}
             {mediaParameterEditor}
             {node.data.mediaType === 'video' && (
               // 转换语法器：默认按模型匹配，可手动覆盖；仅影响当前节点的编号写法。
-              <div className="node-quick-editor-reference-syntax" aria-label="素材编号语法">
-                <NodeParameterSelect
+              <div className="node-quick-editor-reference-syntax">
+                <ParameterButtonGroup<VideoReferenceSyntax | ''>
                   label="素材编号语法"
                   value={node.data.videoReferenceSyntax ?? ''}
                   options={[
@@ -1286,12 +1306,8 @@ export function NodeQuickEditor({
                     ...videoReferenceSyntaxOptions,
                   ]}
                   onChange={(value) =>
-                    onVideoReferenceSyntaxChange?.(
-                      value === '' ? undefined : (value as VideoReferenceSyntax),
-                    )
+                    onVideoReferenceSyntaxChange?.(value === '' ? undefined : value)
                   }
-                  className="node-quick-editor-select-group"
-                  placement={topPopupPlacement}
                 />
               </div>
             )}
@@ -1324,13 +1340,20 @@ export function NodeQuickEditor({
         <Button
           ref={mediaSettingsTriggerRef}
           type="button"
-          className="node-quick-editor-summary-button"
+          className={
+            showMidjourney
+              ? 'node-quick-editor-summary-button mj-summary'
+              : 'node-quick-editor-summary-button'
+          }
           aria-expanded={mediaSettingsOpen}
           aria-label={isRecreation ? '视频参数' : '媒体参数'}
-          title={visibleSummaryItems.map((item) => item.label + '：' + item.value).join(' · ')}
+          title={
+            mjSummary ??
+            visibleSummaryItems.map((item) => item.label + '：' + item.value).join(' · ')
+          }
         >
           <SlidersHorizontal size={15} aria-hidden="true" />
-          <span>{visibleSummaryItems.map((item) => item.value).join(' · ')}</span>
+          <span>{mjSummary ?? visibleSummaryItems.map((item) => item.value).join(' · ')}</span>
         </Button>
       </Popover>
     );
@@ -1861,11 +1884,7 @@ function getMediaSummary(
         ? [
             {
               label: '清晰度',
-              value: getOptionLabel(
-                parameters.resolution ?? parameters.video_resolution ?? parameters.videoResolution,
-                options.resolution,
-                '未设置',
-              ),
+              value: getOptionLabel(options.videoResolutionValue, options.resolution, '未设置'),
             },
           ]
         : []),
@@ -2141,30 +2160,22 @@ function nodePopupContainer(trigger: HTMLElement): HTMLElement {
 
 /**
  * 视频滑块提供 5–45 秒快捷编辑，输入框可保存其它秒数；适用范围交给上游。
- * value 为实际保存值，历史空值、范围外值和自动 -1 不因打开浮卡而改写。
- * hover 不抢焦点；键盘进入后聚焦滑块，Escape 只关闭本层并归还焦点。
+ * 滑块仅展示参考起点，打开面板时不改写历史值、空值或自动时长。
  */
 function VideoDurationControl({
   value,
   issue,
   inputDisabled,
-  placement = 'topLeft',
   onChange,
 }: {
   value: string;
   issue?: string;
   inputDisabled: boolean;
-  placement?: 'topLeft' | 'bottomLeft';
   onChange: (value: string) => void;
 }) {
-  const popupId = useId();
   const inputId = useId();
-  const [open, setOpen] = useState(false);
-  const [pinned, setPinned] = useState(false);
-  const triggerRef = useRef<HTMLButtonElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
-  const focusOnOpenRef = useRef(false);
-  const sliderInteractingRef = useRef(false);
+  const descriptionId = issue ? `${inputId}-hint ${inputId}-issue` : `${inputId}-hint`;
   const automatic = value === '-1';
   const sliderMin = VIDEO_DURATION_RANGE.min;
   const sliderMax = VIDEO_DURATION_RANGE.max;
@@ -2184,251 +2195,132 @@ function VideoDurationControl({
         : outsideSlider
           ? '已保存 ' + value + ' 秒，超出滑块范围；保留原值，拖动后才修改。'
           : '拖动或使用方向键调整，每次 1 秒。';
-  /** 首次键盘打开时等 portal 挂载再聚焦滑块；hover 打开不执行此步骤。 */
-  const focusSlider = (container: HTMLDivElement | null) => {
-    if (!container || !focusOnOpenRef.current) return;
-    focusOnOpenRef.current = false;
-    container
-      .querySelector<HTMLElement>('[role="slider"]:not([aria-disabled="true"])')
-      ?.focus({ preventScroll: true });
-  };
-
-  /** 仅关闭时长浮层，不提交新值，也不关闭媒体参数页或完整编辑器。 */
-  const close = () => {
-    setOpen(false);
-    setPinned(false);
-    focusOnOpenRef.current = false;
-    sliderInteractingRef.current = false;
-  };
-
   return (
     <div
-      className="node-parameter-select compact-select node-quick-editor-select-group"
+      role="group"
+      aria-label="视频时长"
+      className="node-quick-editor-duration-card"
+      ref={(container) => {
+        contentRef.current = container;
+        // Slider 未提供描述与校验属性的透传接口，把它们放到实际可聚焦的手柄上。
+        const handle = container?.querySelector<HTMLElement>('[role="slider"]');
+        handle?.setAttribute('aria-invalid', String(Boolean(issue)));
+        handle?.setAttribute('aria-describedby', descriptionId);
+      }}
       onKeyDown={(event) => {
-        if (!open) return;
-        if (isImeKeyboardEvent(event)) {
-          event.stopPropagation();
-          return;
-        }
-        if (event.key === 'Escape') {
-          event.preventDefault();
-          event.stopPropagation();
-          close();
-          triggerRef.current?.focus({ preventScroll: true });
-        } else if (contentRef.current?.contains(event.target as Node)) {
-          // 方向键、Home/End 和 Tab 交给组件库滑块，不触发画布快捷键。
-          event.stopPropagation();
-        }
+        // 滑杆方向键和输入键留在本组，Escape 交给生成参数面板。
+        if (event.key !== 'Escape') event.stopPropagation();
       }}
     >
-      <span className="compact-select-label">时长（秒）</span>
-      <Popover
-        open={open}
-        trigger={pinned ? ['click'] : ['hover', 'click']}
-        placement={placement}
-        mouseEnterDelay={0.1}
-        mouseLeaveDelay={0.18}
-        onOpenChange={(nextOpen) => {
-          if (nextOpen) setOpen(true);
-          else close();
+      <div className="node-quick-editor-duration-heading">
+        <strong>视频时长</strong>
+        <output htmlFor={inputId} aria-live="polite">
+          {selectionLabel}
+        </output>
+        <Input
+          type="number"
+          step="any"
+          aria-label="自定义时长（秒）"
+          aria-invalid={Boolean(issue)}
+          aria-describedby={descriptionId}
+          value={value}
+          disabled={inputDisabled}
+          onChange={(event) => onChange(event.currentTarget.value)}
+        />
+      </div>
+      <div
+        className="node-quick-editor-duration-range"
+        onClickCapture={(event) => {
+          // 点击历史值的参考圆点同样属于显式选择；轨道点击由 Slider 计算位置。
+          if (
+            !inputDisabled &&
+            String(sliderValue) !== value &&
+            (event.target as HTMLElement).closest('[role="slider"]')
+          )
+            onChange(String(sliderValue));
         }}
-        getPopupContainer={nodePopupContainer}
-        classNames={{ root: 'node-quick-editor-duration-popover' }}
-        styles={{ root: { pointerEvents: 'auto' } }}
-        destroyOnHidden
-        content={
-          <div
-            id={popupId}
-            role="dialog"
-            aria-label="视频时长"
-            className="node-quick-editor-duration-card"
-            ref={(container) => {
-              contentRef.current = container;
-              // Slider 未提供描述与校验属性的透传接口，把它们放到实际可聚焦的手柄上。
-              const handle = container?.querySelector<HTMLElement>('[role="slider"]');
-              handle?.setAttribute('aria-invalid', String(Boolean(issue)));
-              handle?.setAttribute(
-                'aria-describedby',
-                [inputId + '-hint', issue ? inputId + '-issue' : undefined]
-                  .filter(Boolean)
-                  .join(' '),
-              );
-              focusSlider(container);
-            }}
-            onFocusCapture={() => setPinned(true)}
-            onBlur={(event) => {
-              // Slider 拖动开始时会暂时 blur，结束后恢复手柄焦点。
-              if (sliderInteractingRef.current && !event.relatedTarget) return;
-              if (
-                !event.currentTarget.contains(event.relatedTarget) &&
-                event.relatedTarget !== triggerRef.current
-              )
-                close();
-            }}
-          >
-            <div className="node-quick-editor-duration-heading">
-              <span>视频时长</span>
-              <output htmlFor={inputId} aria-live="polite">
-                {selectionLabel}
-              </output>
-            </div>
-            <Input
-              type="number"
-              step="any"
-              aria-label="自定义时长（秒）"
-              value={value}
-              disabled={inputDisabled}
-              onChange={(event) => onChange(event.currentTarget.value)}
-            />
-            <div
-              className="node-quick-editor-duration-range"
-              onMouseDownCapture={(event) => {
-                sliderInteractingRef.current =
-                  !inputDisabled && Boolean((event.target as HTMLElement).closest('.ant-slider'));
-              }}
-              onTouchStartCapture={(event) => {
-                sliderInteractingRef.current =
-                  !inputDisabled && Boolean((event.target as HTMLElement).closest('.ant-slider'));
-              }}
-              onClickCapture={(event) => {
-                // 点击历史值的参考圆点同样属于显式选择；轨道点击由 Slider 计算位置。
-                if (
-                  !inputDisabled &&
-                  String(sliderValue) !== value &&
-                  (event.target as HTMLElement).closest('[role="slider"]')
-                )
-                  onChange(String(sliderValue));
-              }}
-              onKeyDownCapture={(event) => {
-                if (isImeKeyboardEvent(event)) {
-                  event.stopPropagation();
-                  return;
-                }
-                if (
-                  inputDisabled ||
-                  (fixedDuration && !outsideSlider) ||
-                  !(event.target as HTMLElement).closest('[role="slider"]')
-                )
-                  return;
-                // 参考值已在端点时 Slider 不触发 change，仍保存用户显式选中的端点。
-                if (event.key === 'Home' || event.key === 'End') {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  onChange(String(event.key === 'Home' ? sliderMin : sliderMax));
-                }
-              }}
-            >
-              <Slider
-                id={inputId}
-                min={sliderMin}
-                max={sliderMax}
-                step={1}
-                value={sliderValue}
-                tooltip={{ open: false }}
-                ariaLabelForHandle="视频时长（秒）"
-                ariaValueTextFormatterForHandle={() =>
-                  fixedDuration && !outsideSlider
-                    ? selectionLabel
-                    : selectionLabel + '，滑块参考起点 ' + sliderValue + ' 秒'
-                }
-                disabled={inputDisabled}
-                onChange={(nextValue) => onChange(String(nextValue))}
-                onChangeComplete={() => {
-                  sliderInteractingRef.current = false;
-                  if (!inputDisabled)
-                    contentRef.current
-                      ?.querySelector<HTMLElement>('[role="slider"]')
-                      ?.focus({ preventScroll: true });
-                }}
-              />
-              <div className="node-quick-editor-duration-scale" aria-hidden="true">
-                {[5, 10, 15, 20, 25, 30, 35, 40, 45]
-                  .filter((seconds, index, values) => values.indexOf(seconds) === index)
-                  .map((seconds) => (
-                    <span key={seconds}>{seconds}</span>
-                  ))}
-              </div>
-            </div>
-            <div className="node-quick-editor-duration-hints">
-              <span>
-                {sliderMin}–{sliderMax} 秒 · 新建默认 {sliderDefault} 秒
-              </span>
-              <small id={inputId + '-hint'}>{hint}</small>
-              {issue && (
-                <small
-                  id={inputId + '-issue'}
-                  className="node-quick-editor-duration-issue"
-                  role="status"
-                >
-                  {issue}
-                </small>
-              )}
-            </div>
-            <div className="node-quick-editor-duration-actions">
-              {
-                <Button
-                  type="button"
-                  variant="ghost"
-                  aria-label="自动时长"
-                  aria-pressed={automatic}
-                  disabled={inputDisabled}
-                  title="由模型根据输入决定时长"
-                  onClick={() => {
-                    onChange('-1');
-                    close();
-                    triggerRef.current?.focus({ preventScroll: true });
-                  }}
-                >
-                  自动时长
-                </Button>
-              }
-              <Button
-                type="button"
-                variant="ghost"
-                disabled={inputDisabled || value === ''}
-                title="删除显式时长参数，由上游处理未设置值"
-                onClick={() => {
-                  onChange('');
-                  close();
-                  triggerRef.current?.focus({ preventScroll: true });
-                }}
-              >
-                清除时长
-              </Button>
-            </div>
-          </div>
-        }
-      >
-        <Button
-          ref={triggerRef}
-          type="button"
-          className="node-quick-editor-duration-trigger"
-          aria-label={'时长（秒）：' + selectionLabel}
-          aria-haspopup="dialog"
-          aria-expanded={open}
-          aria-controls={open ? popupId : undefined}
-          onClick={(event) => {
-            // hover 后第一次点击固定卡片，再次点击才收起，避免移动过来就关掉。
-            const nextOpen = !open || !pinned;
-            focusOnOpenRef.current = nextOpen && event.detail === 0;
-            setOpen(nextOpen);
-            setPinned(nextOpen);
-            if (nextOpen) focusSlider(contentRef.current);
-          }}
-          onKeyDown={(event) => {
-            if (event.key !== 'ArrowDown' || isImeKeyboardEvent(event)) return;
+        onKeyDownCapture={(event) => {
+          if (isImeKeyboardEvent(event)) {
+            event.stopPropagation();
+            return;
+          }
+          if (
+            inputDisabled ||
+            (fixedDuration && !outsideSlider) ||
+            !(event.target as HTMLElement).closest('[role="slider"]')
+          )
+            return;
+          // 参考值已在端点时 Slider 不触发 change，仍保存用户显式选中的端点。
+          if (event.key === 'Home' || event.key === 'End') {
             event.preventDefault();
             event.stopPropagation();
-            focusOnOpenRef.current = true;
-            setOpen(true);
-            setPinned(true);
-            focusSlider(contentRef.current);
+            onChange(String(event.key === 'Home' ? sliderMin : sliderMax));
+          }
+        }}
+      >
+        <Slider
+          id={inputId}
+          min={sliderMin}
+          max={sliderMax}
+          step={1}
+          value={sliderValue}
+          tooltip={{ open: false }}
+          ariaLabelForHandle="视频时长（秒）"
+          ariaValueTextFormatterForHandle={() =>
+            fixedDuration && !outsideSlider
+              ? selectionLabel
+              : selectionLabel + '，滑块参考起点 ' + sliderValue + ' 秒'
+          }
+          disabled={inputDisabled}
+          onChange={(nextValue) => onChange(String(nextValue))}
+          onChangeComplete={() => {
+            if (!inputDisabled)
+              contentRef.current
+                ?.querySelector<HTMLElement>('[role="slider"]')
+                ?.focus({ preventScroll: true });
           }}
+        />
+        <div className="node-quick-editor-duration-scale" aria-hidden="true">
+          {[5, 10, 15, 20, 25, 30, 35, 40, 45]
+            .filter((seconds, index, values) => values.indexOf(seconds) === index)
+            .map((seconds) => (
+              <span key={seconds}>{seconds}</span>
+            ))}
+        </div>
+      </div>
+      <div className="node-quick-editor-duration-hints">
+        <span>
+          {sliderMin}–{sliderMax} 秒 · 新建默认 {sliderDefault} 秒
+        </span>
+        <small id={inputId + '-hint'}>{hint}</small>
+        {issue && (
+          <small id={inputId + '-issue'} className="node-quick-editor-duration-issue" role="status">
+            {issue}
+          </small>
+        )}
+      </div>
+      <div className="node-quick-editor-duration-actions">
+        <Button
+          type="button"
+          variant="ghost"
+          aria-label="自动时长"
+          aria-pressed={automatic}
+          disabled={inputDisabled}
+          title="由模型根据输入决定时长"
+          onClick={() => onChange('-1')}
         >
-          <span>{selectionLabel}</span>
-          <ChevronDown size={12} aria-hidden="true" />
+          自动时长
         </Button>
-      </Popover>
+        <Button
+          type="button"
+          variant="ghost"
+          disabled={inputDisabled || value === ''}
+          title="删除显式时长参数，由上游处理未设置值"
+          onClick={() => onChange('')}
+        >
+          清除时长
+        </Button>
+      </div>
     </div>
   );
 }
@@ -2471,14 +2363,12 @@ function AspectRatioPreview({ ratio }: { ratio?: string }) {
 function NodeParameterSelect({
   label,
   value,
-  valueFallbackLabel,
   options,
   onChange,
   className,
   disabled,
   placement = 'topLeft',
   optionLayout = 'list',
-  aspectOptions = false,
   allowCustomValue = false,
   showOptionValue = false,
   searchable = false,
@@ -2487,14 +2377,12 @@ function NodeParameterSelect({
 }: {
   label: string;
   value?: string;
-  valueFallbackLabel?: string;
   options: QuickOption[];
   onChange: (value: string) => void;
   className?: string;
   disabled?: boolean;
   placement?: SelectProps<string>['placement'];
   optionLayout?: 'list' | 'grid';
-  aspectOptions?: boolean;
   allowCustomValue?: boolean;
   /** 推理档位等枚举同时展示原始请求值，保留已有可访问名称。 */
   showOptionValue?: boolean;
@@ -2529,7 +2417,7 @@ function NodeParameterSelect({
   const hoveredPricing = hoveredOption?.pricingSummary;
   const selectionLabel = selected
     ? [selected.label, selected.trailingLabel].filter(Boolean).join(' · ')
-    : (valueFallbackLabel ?? '未设置');
+    : '未设置';
   const entries = options.map((option) => ({
     ...option,
     title: option.description ? option.label + ' · ' + option.description : option.label,
@@ -2593,14 +2481,7 @@ function NodeParameterSelect({
   };
   return (
     <div
-      className={[
-        'node-parameter-select',
-        aspectOptions ? 'node-quick-editor-option-group' : 'compact-select',
-        aspectOptions && 'node-parameter-aspect-select',
-        className,
-      ]
-        .filter(Boolean)
-        .join(' ')}
+      className={['node-parameter-select', 'compact-select', className].filter(Boolean).join(' ')}
     >
       <span className="compact-select-label">{label}</span>
       <Select<string>
@@ -2608,7 +2489,7 @@ function NodeParameterSelect({
         open={searchable ? selectOpen : undefined}
         aria-label={label + '：' + selectionLabel}
         value={selected?.value}
-        placeholder={valueFallbackLabel ?? '未设置'}
+        placeholder="未设置"
         disabled={disabled || (!allowCustomValue && !options.some((option) => !option.disabled))}
         options={grouped}
         onSelect={selectOption}
@@ -2632,29 +2513,18 @@ function NodeParameterSelect({
         }
         virtual={false}
         styles={{
-          popup: { root: { pointerEvents: 'auto', ...(aspectOptions && { minWidth: 0 }) } },
+          popup: { root: { pointerEvents: 'auto' } },
         }}
         placement={placement}
         getPopupContainer={nodePopupContainer}
         popupMatchSelectWidth={false}
         classNames={{
           popup: {
-            root: ['node-parameter-options', aspectOptions && 'node-parameter-aspect-options']
-              .filter(Boolean)
-              .join(' '),
+            root: 'node-parameter-options',
             list: optionLayout === 'grid' ? 'node-parameter-grid' : undefined,
           },
         }}
-        labelRender={() =>
-          aspectOptions && selected ? (
-            <span className="node-parameter-aspect-selection">
-              <AspectRatioPreview ratio={selected.previewAspectRatio} />
-              <span>{selectionLabel}</span>
-            </span>
-          ) : (
-            selectionLabel
-          )
-        }
+        labelRender={() => selectionLabel}
         popupRender={(menu) => (
           <div
             className="node-parameter-popup-shell"
@@ -2844,7 +2714,6 @@ function NodeParameterSelect({
               else updateHoveredOption(undefined);
             }}
           >
-            {aspectOptions && <AspectRatioPreview ratio={option.data.previewAspectRatio} />}
             <span className="node-quick-editor-option-copy">
               <span className="node-parameter-option-title">
                 <strong>{option.data.label}</strong>
@@ -2874,33 +2743,153 @@ function NodeParameterSelect({
   );
 }
 
-/** 比例沿用相同 Select 交互，同时保留可视化比例预览和供应商说明。 */
-function QuickOptionMenu({
+/** 短枚举直接点选。旧值未匹配时只显示状态，不代选或写回档位。 */
+function ParameterButtonGroup<T extends string>({
   label,
   value,
   options,
   onChange,
-  placement = 'topLeft',
-  aspectOptions = false,
+  disabled,
+  children,
 }: {
   label: string;
-  value?: unknown;
-  options: QuickOption[];
-  onChange: (value: string) => void;
-  placement?: SelectProps<string>['placement'];
-  aspectOptions?: boolean;
+  value: T;
+  options: readonly { value: T; label: string; description?: string; disabled?: boolean }[];
+  disabled?: boolean;
+  children?: ReactNode;
+  onChange: (value: T) => void;
 }) {
   return (
-    <NodeParameterSelect
+    <div className="node-parameter-choices" role="group" aria-label={label}>
+      <strong>{label}</strong>
+      {!options.some((option) => option.value === value) && (
+        <span>{value ? '其他' : '未设置'}</span>
+      )}
+      <div className="node-parameter-choice-buttons">
+        {options.map((option) => (
+          <button
+            key={option.value}
+            type="button"
+            aria-label={option.label}
+            aria-pressed={option.value === value}
+            disabled={disabled || option.disabled}
+            onClick={() => onChange(option.value)}
+          >
+            {option.label}
+            {option.description && <small>{option.description}</small>}
+          </button>
+        ))}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+/** 目录选项和手动输入共用同一个保存回调及禁用条件。 */
+function CustomizableParameterGroup({
+  label,
+  value,
+  options,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  options: MediaOption[];
+  disabled?: boolean;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <ParameterButtonGroup
       label={label}
-      value={normalizeCurrentOptionValue(value)}
+      value={value}
       options={options}
+      disabled={disabled}
       onChange={onChange}
-      placement={placement}
-      aspectOptions={aspectOptions}
-      allowCustomValue
-      optionLayout="grid"
-    />
+    >
+      <CustomParameterValue label={label} disabled={disabled} onChange={onChange} />
+    </ParameterButtonGroup>
+  );
+}
+
+/** 比例直接在生成参数内修改。自定义草稿仅在明确采用时写入。 */
+function AspectRatioButtons({
+  label,
+  value,
+  options,
+  midjourney,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  value?: string;
+  options: MediaOption[];
+  midjourney: boolean;
+  disabled: boolean;
+  onChange: (value: string) => void;
+}) {
+  const selected = value || (midjourney ? 'auto' : '');
+  return (
+    <div className="node-parameter-ratios">
+      <strong>{midjourney ? '比例' : label}</strong>
+      <div className="node-parameter-ratio-buttons" role="group" aria-label={label}>
+        {options.map((option) => (
+          <button
+            key={option.value}
+            type="button"
+            aria-label={option.label}
+            aria-pressed={selected === option.value}
+            autoFocus={midjourney && selected === option.value}
+            disabled={disabled || option.disabled}
+            title={option.description}
+            onClick={() => onChange(option.value)}
+          >
+            <AspectRatioPreview ratio={option.previewAspectRatio} />
+            {option.label}
+          </button>
+        ))}
+      </div>
+      {!midjourney && <CustomParameterValue label={label} onChange={onChange} />}
+    </div>
+  );
+}
+
+function CustomParameterValue({
+  label,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  disabled?: boolean;
+  onChange: (value: string) => void;
+}) {
+  const [customValue, setCustomValue] = useState('');
+  const applyCustomValue = () => {
+    if (disabled || !customValue.trim()) return;
+    onChange(customValue.trim());
+    setCustomValue('');
+  };
+  return (
+    <div className="node-parameter-custom-value">
+      <Input
+        aria-label={`自定义${label}`}
+        disabled={disabled}
+        placeholder="输入上游参数值"
+        value={customValue}
+        onChange={(event) => setCustomValue(event.currentTarget.value)}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') return;
+          event.stopPropagation();
+          if (event.key === 'Enter' && !isImeKeyboardEvent(event)) {
+            event.preventDefault();
+            applyCustomValue();
+          }
+        }}
+      />
+      <Button type="button" disabled={disabled || !customValue.trim()} onClick={applyCustomValue}>
+        采用参数
+      </Button>
+    </div>
   );
 }
 
@@ -2914,6 +2903,15 @@ export function applyNodeGenerationDefaults(
 ): AssetFlowNode['data'] {
   const mediaType = data.mediaType;
   const parameters = readNodeMediaParameters(data);
+  // MJ 版本之间保留已有设置，切换出 MJ 图片生成时才清除专属参数。
+  if (
+    parameters.midjourney !== undefined &&
+    (mediaType !== 'image' ||
+      data.mode !== 'generate' ||
+      !isMidjourneyModel(data.modelAlias ?? model?.id))
+  ) {
+    delete parameters.midjourney;
+  }
   if (data.videoRecreationDraft || data.videoRecreation) return { ...data, parameters };
   if (
     mediaType === 'video' &&
@@ -3004,6 +3002,40 @@ function mergeOptions(...sources: readonly MediaOption[][]): MediaOption[] {
   );
 }
 
+/** 仅 2K、4K 忽略大小写。显示统一大写，写入保留目录首个声明的拼写。 */
+function resolveVideoResolutionValue(value: string, options: MediaOption[]): string {
+  if (!/^[24]k$/i.test(value)) return value;
+  const key = value.toLowerCase();
+  return options.find((option) => option.value.toLowerCase() === key)?.value ?? key;
+}
+
+function getVideoResolutionOptions(
+  declared: MediaOption[],
+  current: string,
+  includeCommon: boolean,
+) {
+  const choices = new Map<string, MediaOption>();
+  for (const option of declared) {
+    if (hiddenVideoResolutionPattern.test(option.value)) continue;
+    const isK = /^[24]k$/i.test(option.value);
+    const key = isK ? option.value.toLowerCase() : option.value;
+    if (!choices.has(key)) {
+      choices.set(key, isK ? { ...option, label: key.toUpperCase() } : option);
+    }
+  }
+  // 新节点仅按目录原顺序选默认值，不从常用按钮推断。
+  if (!includeCommon) return [...choices.values()];
+  const common = commonVideoResolutions.map(
+    (value) =>
+      choices.get(value) ?? { value, label: value.endsWith('k') ? value.toUpperCase() : value },
+  );
+  const options = mergeOptions(common, [...choices.values()]);
+  // 旧档位仅保留原值回显和手动输入，2160p 不转换为 4K。
+  return hiddenVideoResolutionPattern.test(current)
+    ? options
+    : ensureCurrentOption(options, resolveVideoResolutionValue(current, options), 'resolution');
+}
+
 /** 目录提供建议，常用选项和已保存参数始终可以发送给上游。 */
 function getMediaOptions(
   model: ModelEntry | undefined,
@@ -3037,27 +3069,27 @@ function getMediaOptions(
       parameters.aspectRatio ?? parameters.aspect_ratio ?? parameters.ratio,
     ) || imageAspectRatioForSize(compatibleImageOutput?.size);
   const imageResolutionValue = imageResolutionOptionValue(compatibleImageOutput);
+  const storedVideoResolution = normalizeCurrentOptionValue(
+    parameters.resolution ?? parameters.video_resolution ?? parameters.videoResolution,
+  );
   const resolution =
     mediaType === 'image'
       ? imageResolutionTiers
-      : ensureCurrentOption(
-          mergeOptions(
-            readCapabilityOptions(
-              roots,
-              [
-                'resolution',
-                'resolutions',
-                'videoResolution',
-                'video_resolution',
-                'quality',
-                'qualities',
-              ],
+      : getVideoResolutionOptions(
+          readCapabilityOptions(
+            roots,
+            [
               'resolution',
-            ) ?? [],
-            allowLegacyFallback ? videoResolutionOptions : [],
-          ),
-          parameters.resolution ?? parameters.video_resolution ?? parameters.videoResolution,
-          'resolution',
+              'resolutions',
+              'videoResolution',
+              'video_resolution',
+              'quality',
+              'qualities',
+            ],
+            'resolution',
+          ) ?? [],
+          storedVideoResolution,
+          allowLegacyFallback,
         );
   const aspectRatio = ensureCurrentOption(
     mergeOptions(
@@ -3099,6 +3131,7 @@ function getMediaOptions(
   return {
     quality,
     videoResolutionSupported: true,
+    videoResolutionValue: resolveVideoResolutionValue(storedVideoResolution, resolution),
     resolution,
     aspectRatio,
     duration,

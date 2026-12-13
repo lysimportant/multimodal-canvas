@@ -689,18 +689,18 @@ test('目录能力不限制视频模型和 15、30、17 秒参数，只有明确
   await root.click();
   const editor = page.getByRole('region', { name: '待生成节点生成设置' });
   await editor.getByRole('button', { name: '媒体参数', exact: true }).click();
-  const duration = page.getByRole('button', { name: /^时长（秒）：/ });
-  await expect(duration).toHaveAccessibleName('时长（秒）：未设置');
-  await duration.click();
-  const card = page.getByRole('dialog', { name: '视频时长', exact: true });
-  const seconds = card.getByRole('slider', { name: '视频时长（秒）', exact: true });
+  const panel = page.getByRole('region', { name: '生成参数', exact: true });
+  const duration = panel.getByRole('group', { name: '视频时长', exact: true });
+  const input = duration.getByRole('spinbutton', { name: '自定义时长（秒）', exact: true });
+  await expect(input).toHaveValue('');
+  const seconds = duration.getByRole('slider', { name: '视频时长（秒）', exact: true });
   await expect(page.getByRole('option', { name: '16 秒', exact: true })).toHaveCount(0);
   await expect(seconds).toHaveClass(/ant-slider-handle/);
   await expect(seconds).toHaveAttribute('aria-valuemin', '5');
-  await expect(seconds).toHaveAttribute('aria-valuemax', '30');
+  await expect(seconds).toHaveAttribute('aria-valuemax', '45');
   await expect(seconds).toHaveAttribute('aria-orientation', 'horizontal');
   await expect(seconds).toHaveAttribute('aria-valuenow', '10');
-  await expect(card.getByRole('button', { name: '清除时长', exact: true })).toBeDisabled();
+  await expect(duration.getByRole('button', { name: '清除时长', exact: true })).toBeDisabled();
   await seconds.press('Home');
   for (let second = 5; second < 15; second++) {
     await seconds.press('ArrowRight');
@@ -709,7 +709,7 @@ test('目录能力不限制视频模型和 15、30、17 秒参数，只有明确
   await expect(seconds).toHaveAttribute('aria-valuenow', '15');
   expect(fixture.submissions).toHaveLength(0);
   await seconds.press('Escape');
-  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
   await editor.getByRole('button', { name: '生成', exact: true }).click();
   await expect(page.getByText('待生成节点 已完成', { exact: true })).toBeVisible();
   expect(fixture.submissions).toHaveLength(1);
@@ -721,21 +721,21 @@ test('目录能力不限制视频模型和 15、30、17 秒参数，只有明确
     inferenceStrength: 'future-effort',
   });
   await editor.getByRole('button', { name: '媒体参数', exact: true }).click();
-  await duration.click();
   await seconds.press('End');
+  await expect(seconds).toHaveAttribute('aria-valuenow', '45');
+  await input.fill('30');
   await expect(seconds).toHaveAttribute('aria-valuenow', '30');
   await expect(seconds).toHaveAttribute('aria-invalid', 'false');
   await expect(editor.getByRole('button', { name: '生成', exact: true })).toBeEnabled();
   await page.screenshot({ path: testInfo.outputPath('video-open-seconds.png') });
   expect(fixture.submissions).toHaveLength(1);
   await seconds.press('Escape');
-  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
   await editor.getByRole('button', { name: '生成', exact: true }).click();
   await expect.poll(() => fixture.submissions.length).toBe(2);
   await expect(page.getByText('待生成节点 已完成', { exact: true })).toBeVisible();
   expect(fixture.submissions[1]!.body.parameters).toMatchObject({ duration: 30 });
   await editor.getByRole('button', { name: '媒体参数', exact: true }).click();
-  await duration.click();
   await seconds.press('Home');
   for (let second = 5; second < 17; second++) await seconds.press('ArrowRight');
   await expect(seconds).toHaveAttribute('aria-valuenow', '17');
@@ -743,7 +743,7 @@ test('目录能力不限制视频模型和 15、30、17 秒参数，只有明确
   expect(fixture.submissions).toHaveLength(2);
   await page.screenshot({ path: testInfo.outputPath('video-slider-seconds.png') });
   await seconds.press('Escape');
-  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
   await editor.getByRole('button', { name: '生成', exact: true }).click();
   await expect.poll(() => fixture.submissions.length).toBe(3);
   await expect(page.getByText('待生成节点 已完成', { exact: true })).toBeVisible();
@@ -759,8 +759,7 @@ test('目录能力不限制视频模型和 15、30、17 秒参数，只有明确
   await page.reload();
   await root.click();
   await editor.getByRole('button', { name: '媒体参数', exact: true }).click();
-  await expect(duration).toHaveAccessibleName('时长（秒）：17 秒');
-  await duration.click();
+  await expect(input).toHaveValue('17');
   await expect(seconds).toHaveAttribute('aria-valuenow', '17');
   expect(fixture.canvas().nodes[0].data.parameters).toEqual({
     ...preservedParameters,

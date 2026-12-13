@@ -662,6 +662,8 @@ describe('非图片参数的出站字段', () => {
     { model: 'wan3.0-video-prime', resolution: '720P', expected: '720P', topLevel: true },
     { model: 'MiniMax-H3', resolution: '768P', expected: '768P', topLevel: false },
     { model: 'minimax-h3', resolution: '1080P', expected: '1080P', topLevel: false },
+    { model: 'wan3.0-video', resolution: '4k', expected: '4K', topLevel: true },
+    { model: 'MiniMax-H3', resolution: '2k', expected: '2K', topLevel: false },
     { model: 'seedance-2-0-official', resolution: '4K', expected: '4k', topLevel: false },
     { model: 'seedance-2-0-fast-official', resolution: '720P', expected: '720p', topLevel: false },
     {
@@ -670,7 +672,7 @@ describe('非图片参数的出站字段', () => {
       expected: '1080p',
       topLevel: false,
     },
-  ])('$model 按已实现插件合同写入清晰度、比例与秒数', async (testCase) => {
+  ])('$model 按已实现插件合同写入清晰度、比例与秒数（$resolution）', async (testCase) => {
     const { provider, fetchImpl, onProviderJob } = videoHarness('newapi-video-v1');
     await provider.execute({
       snapshot: snapshotFor(
@@ -721,6 +723,99 @@ describe('非图片参数的出站字段', () => {
       ratio: '16:9',
       metadata: { input: { media: [], negative_prompt: 'No captions.' } },
     });
+  });
+});
+
+describe('Seedance 视频清晰度序列化', () => {
+  describe.each(['seedance-2-0-official', 'doubao-seedance-2-5-260628'])('%s', (model) => {
+    it.each([
+      ['4K', '4k'],
+      ['2K', '2k'],
+      ['360p', '360p'],
+      ['1440p', '1440p'],
+      ['2160p', '2160p'],
+    ])('标准视频请求将 %s 发送为 %s', async (resolution, expected) => {
+      const { provider, fetchImpl, onProviderJob } = videoHarness('newapi-video-v1');
+      const snapshot = snapshotFor(
+        'video',
+        { resolution, aspectRatio: '9:16', duration: 8 },
+        model,
+      );
+
+      await provider.execute({ snapshot, onProviderJob });
+
+      expect(fetchImpl.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
+        ['https://newapi.example/v1/videos', 'POST'],
+        ['https://newapi.example/v1/videos/synthetic-task', 'GET'],
+      ]);
+      expect(requestBody(fetchImpl.mock.calls[0]?.[1])).toEqual({
+        model,
+        prompt: 'Describe a calm coastal scene.',
+        seconds: '8',
+        duration: 8,
+        metadata: {
+          content: [{ type: 'text', text: 'Describe a calm coastal scene.' }],
+          resolution: expected,
+          ratio: '9:16',
+        },
+      });
+      expect(snapshot.parameters).toStrictEqual({ resolution, aspectRatio: '9:16', duration: 8 });
+    });
+  });
+});
+
+describe.each([
+  ['2K', '2k'],
+  ['4K', '4k'],
+])('S4 Seedance 视频清晰度 %s → %s', (resolution, expected) => {
+  const prompt = 'Describe a calm coastal scene.';
+  const content = [{ type: 'text', text: prompt }];
+
+  it.each([
+    {
+      name: '标准版旧协议顶层清晰度',
+      contract: 'legacy-v1',
+      model: 'doubao-seedance-2-0-260128',
+      path: '/videos/generations',
+      parameters: { resolution, duration: 8, aspectRatio: '9:16' },
+      expectedFields: { resolution: expected, aspect_ratio: '9:16' },
+    },
+    {
+      name: 'Moon 2.5 官方别名的 metadata 清晰度',
+      contract: 'newapi-video-v1',
+      model: 'seedance-2-5-official',
+      path: '/videos',
+      parameters: { resolution, duration: 8, aspectRatio: '9:16' },
+      expectedFields: { seconds: '8', metadata: { content, resolution: expected, ratio: '9:16' } },
+    },
+    {
+      name: '标准版显式 metadata 覆盖映射清晰度',
+      contract: 'newapi-video-v1',
+      model: 'doubao-seedance-2-5-260628',
+      path: '/videos',
+      parameters: {
+        resolution: '1080p',
+        duration: 8,
+        aspectRatio: '9:16',
+        metadata: { resolution, vendor_flag: false },
+      },
+      expectedFields: {
+        seconds: '8',
+        metadata: { content, resolution: expected, ratio: '9:16', vendor_flag: false },
+      },
+    },
+  ] as const)('$name', async ({ contract, model, path, parameters, expectedFields }) => {
+    const { provider, fetchImpl, onProviderJob } = videoHarness(contract);
+    const snapshot = snapshotFor('video', parameters, model);
+    const original = structuredClone(snapshot);
+
+    await provider.execute({ snapshot, onProviderJob });
+
+    const posts = fetchImpl.mock.calls.filter(([, init]) => init?.method === 'POST');
+    expect(posts).toHaveLength(1);
+    expect(posts[0]?.[0]).toBe(`https://newapi.example/v1${path}`);
+    expect(requestBody(posts[0]?.[1])).toEqual({ model, prompt, duration: 8, ...expectedFields });
+    expect(snapshot).toStrictEqual(original);
   });
 });
 

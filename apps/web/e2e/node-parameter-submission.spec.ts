@@ -33,6 +33,7 @@ type ParameterScenario = {
   referenceAudio?: boolean;
   referenceVideo?: boolean;
   videoSourceNode?: boolean;
+  completionImageTarget?: boolean;
   additionalModels?: {
     id: string;
     name: string;
@@ -162,6 +163,23 @@ async function installFixture(
                     assetId: referenceId,
                     mimeType: referenceMimeType,
                     contentUrl: `/v1/assets/${referenceId}/versions/3/content`,
+                  },
+                },
+              ]
+            : []),
+          ...(scenario.completionImageTarget
+            ? [
+                {
+                  id: 'completion-image-target',
+                  type: 'image',
+                  position: { x: 20, y: 220 },
+                  width: 240,
+                  height: 180,
+                  data: {
+                    label: '末帧空图片节点',
+                    mediaType: 'image',
+                    mode: 'generate',
+                    enabled: true,
                   },
                 },
               ]
@@ -510,17 +528,63 @@ async function choose(page: Page, label: string, option: RegExp) {
   await page.getByRole('option', { name: option }).click();
 }
 
-/** 打开独立时长浮卡并校验固定滑轨合同；只读取控件，不触发参数保存。 */
-async function openDuration(page: Page, limits = { min: 5, max: 45 }) {
-  const trigger = page.getByRole('button', { name: /^时长（秒）：/ });
-  await trigger.click();
-  const card = page.getByRole('dialog', { name: '视频时长', exact: true });
+function aspectRatioButton(page: Page, label: '图片比例' | '视频比例', name: string) {
+  return page
+    .getByRole('region', { name: '生成参数', exact: true })
+    .getByRole('group', { name: label, exact: true })
+    .getByRole('button', { name, exact: true });
+}
+
+/** 直接在参数卡中选择比例，保持参数卡开启。 */
+async function chooseAspectRatio(page: Page, label: '图片比例' | '视频比例', name: string) {
+  const button = aspectRatioButton(page, label, name);
+  await button.click();
+  await expect(button).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('region', { name: '生成参数', exact: true })).toBeVisible();
+  await expect(page.getByRole('listbox', { name: `${label}选项`, exact: true })).toHaveCount(0);
+}
+
+function imageResolutionGroup(page: Page) {
+  return page
+    .getByRole('region', { name: '生成参数', exact: true })
+    .getByRole('group', { name: '图片分辨率', exact: true });
+}
+
+async function chooseImageResolution(page: Page, tier: '1K' | '2K' | '4K') {
+  const button = imageResolutionGroup(page).getByRole('button', { name: tier, exact: true });
+  await button.click();
+  await expect(button).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByLabel('请求尺寸')).toHaveText(tier);
+}
+
+function parameterGroup(page: Page, name: string) {
+  return page
+    .getByRole('region', { name: '生成参数', exact: true })
+    .getByRole('group', { name, exact: true });
+}
+
+function parameterButton(page: Page, group: string, name: string) {
+  return parameterGroup(page, group).getByRole('button', { name, exact: true });
+}
+
+async function chooseParameterButton(page: Page, group: string, name: string) {
+  const button = parameterButton(page, group, name);
+  await button.click();
+  await expect(button).toHaveAttribute('aria-pressed', 'true');
+}
+
+/** 校验参数面板内的固定滑轨合同，读取控件时不触发保存。 */
+async function readDuration(page: Page) {
+  const card = parameterGroup(page, '视频时长');
+  const output = card.locator('output');
+  const input = card.getByRole('spinbutton', { name: '自定义时长（秒）', exact: true });
   const slider = card.getByRole('slider', { name: '视频时长（秒）', exact: true });
   await expect(card).toBeVisible();
+  await card.scrollIntoViewIfNeeded();
   await expect(card).toBeInViewport({ ratio: 1 });
   await expect(slider).toHaveClass(/ant-slider-handle/);
-  await expect(slider).toHaveAttribute('aria-valuemin', String(limits.min));
-  await expect(slider).toHaveAttribute('aria-valuemax', String(limits.max));
+  await expect(slider).toHaveAttribute('aria-valuemin', '5');
+  await expect(slider).toHaveAttribute('aria-valuemax', '45');
   await expect(slider).toHaveAttribute('aria-orientation', 'horizontal');
   await expect(slider).toBeInViewport({ ratio: 1 });
   await expect
@@ -534,7 +598,7 @@ async function openDuration(page: Page, limits = { min: 5, max: 45 }) {
       }),
     )
     .toBe(true);
-  return { trigger, card, slider };
+  return { output, input, card, slider };
 }
 
 /** 从 Slider 手柄拖至轨道内侧，返回实际产生的整数秒数；不注入 value 或事件。 */
@@ -549,7 +613,7 @@ async function dragDuration(page: Page, slider: Locator) {
   await page.mouse.move(bounds.x + bounds.width / 2, centerY);
   await page.mouse.down();
   try {
-    await page.mouse.move(trackLeft + trackWidth * 0.72, centerY, { steps: 16 });
+    await page.mouse.move(trackLeft + trackWidth * 0.5, centerY, { steps: 16 });
   } finally {
     await page.mouse.up();
   }
@@ -566,7 +630,7 @@ test.describe('节点参数保存回显', () => {
   test.describe.configure({ timeout: 90_000 });
 
   for (const presentation of ['快捷', '完整'] as const) {
-    test(`${presentation}图片全部比例与像素档位连续选择后保存刷新提交`, async ({
+    test(`${presentation}图片历史像素比例与三档分辨率连续选择后保存刷新提交`, async ({
       page,
       baseURL,
     }, testInfo) => {
@@ -589,24 +653,30 @@ test.describe('节点参数保存回显', () => {
         ['2:3', '688x1024'],
         ['21:9', '1024x432'],
       ]) {
-        await choose(page, '图片比例', new RegExp(`^${ratio}(?:\\s|$)`));
-        await expect(page.getByRole('combobox', { name: `图片比例：${ratio}` })).toBeVisible();
+        await chooseAspectRatio(page, '图片比例', ratio!);
         await expect
           .poll(() => fixture.canvas().nodes[0]!.data.parameters)
           .toEqual({ size, quality: 'high', seed: 0 });
-        await page.getByRole('button', { name: '媒体参数', exact: true }).click();
         await expect(page.getByRole('button', { name: '媒体参数', exact: true })).toHaveAttribute(
           'title',
-          `分辨率：${size!.replace('x', ' × ')} · 比例：${ratio}`,
+          `分辨率：1K · 比例：${ratio}`,
         );
-        await openParameters(page);
       }
-      for (const size of ['2048x880', '3072x1312', '3840x1648']) {
-        await choose(page, '图片分辨率', new RegExp(`^${size.replace('x', '\\s*×\\s*')}(?:\\s|$)`));
-        await expect(page.getByRole('combobox', { name: '图片比例：21:9' })).toBeVisible();
+      await expect(imageResolutionGroup(page).getByRole('button')).toHaveText(['1K', '2K', '4K']);
+      for (const tier of ['2K', '1K', '4K'] as const) {
+        await chooseImageResolution(page, tier);
+        await expect(aspectRatioButton(page, '图片比例', '21:9')).toHaveAttribute(
+          'aria-pressed',
+          'true',
+        );
         await expect
           .poll(() => fixture.canvas().nodes[0]!.data.parameters)
-          .toEqual({ size, quality: 'high', seed: 0 });
+          .toStrictEqual({
+            size: tier,
+            aspectRatio: '21:9',
+            quality: 'high',
+            seed: 0,
+          });
       }
       await page.screenshot({
         path: testInfo.outputPath(`image-ratio-${presentation}.png`),
@@ -619,17 +689,24 @@ test.describe('节点参数保存回显', () => {
       await selectNode(page);
       await expect(page.getByRole('button', { name: '媒体参数', exact: true })).toHaveAttribute(
         'title',
-        '分辨率：3840 × 1648 · 比例：21:9',
+        '分辨率：4K · 比例：21:9',
       );
       await openParameters(page);
-      await expect(page.getByRole('combobox', { name: '图片比例：21:9' })).toBeVisible();
-      await expect(page.getByLabel('请求像素')).toHaveText('3840 × 1648');
+      await expect(aspectRatioButton(page, '图片比例', '21:9')).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+      await expect(
+        imageResolutionGroup(page).getByRole('button', { name: '4K', exact: true }),
+      ).toHaveAttribute('aria-pressed', 'true');
+      await expect(page.getByLabel('请求尺寸')).toHaveText('4K');
       expect(fixture.submissions).toHaveLength(0);
       await page.getByRole('button', { name: '媒体参数', exact: true }).click();
       await page.getByRole('button', { name: '生成', exact: true }).click();
       await expect.poll(() => fixture.submissions.length).toBe(1);
       expect(fixture.submissions[0]!.parameters).toEqual({
-        size: '3840x1648',
+        size: '4K',
+        aspectRatio: '21:9',
         quality: 'high',
         seed: 0,
         prompt: 'Create a scene with soft light.',
@@ -637,6 +714,131 @@ test.describe('节点参数保存回显', () => {
       expect(fixture.errors).toEqual([]);
     });
   }
+
+  test('视频完成后直接选动作，指定填充目标保存刷新并在切换动作后清除', async ({
+    page,
+    baseURL,
+  }) => {
+    const parameters = { resolution: '720p', aspectRatio: '16:9', duration: 10 };
+    const fixture = await installFixture(page, baseURL, {
+      mediaType: 'video',
+      modelAlias: 'wan3.0-video',
+      videoMode: 'omni_reference',
+      parameters,
+      completionImageTarget: true,
+    });
+    await openParameters(page);
+    const panel = page.getByRole('region', { name: '生成参数', exact: true });
+    const actions = panel.getByRole('group', { name: '完成后', exact: true });
+    const target = panel.getByRole('group', { name: '填充目标', exact: true });
+    const unspecified = target.getByRole('button', { name: '未指定', exact: true });
+    const imageTarget = target.getByRole('button', { name: '末帧空图片节点', exact: true });
+    const videoData = () =>
+      fixture.canvas().nodes.find((node) => node.id === 'parameter-node')!.data;
+    const action = (name: string) => actions.getByRole('button', { name, exact: true });
+    const fillTarget = action('填入指定空节点');
+    await expect(actions.getByRole('button')).toHaveText([
+      '不提取末帧',
+      '预览末帧',
+      '创建末帧图片',
+      '追加图片节点',
+      '填入指定空节点',
+    ]);
+    await expect(action('不提取末帧')).toHaveAttribute('aria-pressed', 'true');
+    await expect(target).toHaveCount(0);
+    expect(fixture.patches).toHaveLength(0);
+
+    const preview = action('预览末帧');
+    await preview.press('Enter');
+    await expect(preview).toBeFocused();
+    await expect(preview).toHaveAttribute('aria-pressed', 'true');
+    await expect(panel).toBeVisible();
+    await expect(page.getByRole('listbox', { name: '完成后选项', exact: true })).toHaveCount(0);
+    await expect(target).toHaveCount(0);
+    await expect.poll(() => videoData().completionAction).toBe('preview_final_frame');
+
+    await fillTarget.click();
+    await expect(fillTarget).toHaveAttribute('aria-pressed', 'true');
+    await expect(preview).toHaveAttribute('aria-pressed', 'false');
+    await expect(unspecified).toHaveAttribute('aria-pressed', 'true');
+    await expect(imageTarget).toHaveAttribute('aria-pressed', 'false');
+    await imageTarget.click();
+    await expect(imageTarget).toHaveAttribute('aria-pressed', 'true');
+    await expect(unspecified).toHaveAttribute('aria-pressed', 'false');
+    await expect(panel).toBeVisible();
+    await expect.poll(videoData).toMatchObject({
+      completionAction: 'fill_designated_image_node',
+      completionTargetNodeId: 'completion-image-target',
+    });
+
+    await page.reload();
+    await selectNode(page);
+    await openParameters(page);
+    await expect(fillTarget).toHaveAttribute('aria-pressed', 'true');
+    await expect(imageTarget).toHaveAttribute('aria-pressed', 'true');
+
+    const append = action('追加图片节点');
+    await append.click();
+    await expect(append).toHaveAttribute('aria-pressed', 'true');
+    await expect(fillTarget).toHaveAttribute('aria-pressed', 'false');
+    await expect(panel).toBeVisible();
+    await expect(target).toHaveCount(0);
+    await expect.poll(() => videoData().completionAction).toBe('append_image_node');
+    expect(videoData()).not.toHaveProperty('completionTargetNodeId');
+
+    await fillTarget.click();
+    await expect(unspecified).toHaveAttribute('aria-pressed', 'true');
+    await expect.poll(() => videoData().completionAction).toBe('fill_designated_image_node');
+    expect(videoData()).not.toHaveProperty('completionTargetNodeId');
+    expect(videoData().parameters).toStrictEqual(parameters);
+    expect(fixture.submissions).toHaveLength(0);
+    expect(fixture.errors).toEqual([]);
+  });
+
+  test('视频素材编号语法按钮保存手动选择，刷新回显，恢复自动时清除覆盖', async ({
+    page,
+    baseURL,
+  }) => {
+    const parameters = { resolution: '720p', aspectRatio: '16:9', duration: 10 };
+    const fixture = await installFixture(page, baseURL, {
+      mediaType: 'video',
+      modelAlias: 'mt-h3',
+      referenceImage: true,
+      parameters,
+    });
+    const data = () => fixture.canvas().nodes[0]!.data;
+    const panel = page.getByRole('region', { name: '生成参数', exact: true });
+    const group = panel.getByRole('group', { name: '素材编号语法', exact: true });
+    const automatic = group.getByRole('button', { name: '自动（H3：<Picture 1>）', exact: true });
+    const seedance = group.getByRole('button', { name: 'Seedance：图 1', exact: true });
+    await openParameters(page);
+    await expect(automatic).toHaveAttribute('aria-pressed', 'true');
+    await expect(seedance).toHaveAttribute('aria-pressed', 'false');
+    expect(fixture.patches).toHaveLength(0);
+
+    await seedance.click();
+    await expect(seedance).toHaveAttribute('aria-pressed', 'true');
+    await expect(automatic).toHaveAttribute('aria-pressed', 'false');
+    await expect(panel).toBeVisible();
+    await expect.poll(() => data().videoReferenceSyntax).toBe('seedance');
+
+    await page.reload();
+    await selectNode(page);
+    await openParameters(page);
+    await expect(seedance).toHaveAttribute('aria-pressed', 'true');
+    await automatic.click();
+    await expect(automatic).toHaveAttribute('aria-pressed', 'true');
+    await expect(seedance).toHaveAttribute('aria-pressed', 'false');
+    await expect.poll(data).not.toHaveProperty('videoReferenceSyntax');
+
+    await page.reload();
+    await selectNode(page);
+    await openParameters(page);
+    await expect(automatic).toHaveAttribute('aria-pressed', 'true');
+    expect(data().parameters).toStrictEqual(parameters);
+    expect(fixture.submissions).toHaveLength(0);
+    expect(fixture.errors).toEqual([]);
+  });
 
   for (const alias of ['video_resolution', 'videoResolution']) {
     test(`视频 ${alias} 与字符串自动时长打开刷新不改原值`, async ({ page, baseURL }) => {
@@ -656,8 +858,15 @@ test.describe('节点参数保存回显', () => {
           /清晰度：1080p · 比例：21:9 · 时长：自动/i,
         );
         await openParameters(page);
-        await expect(page.getByRole('combobox', { name: /^视频清晰度：1080p$/i })).toBeVisible();
-        await expect(page.getByRole('combobox', { name: '视频比例：21:9' })).toBeVisible();
+        await expect(aspectRatioButton(page, '视频比例', '21:9')).toHaveAttribute(
+          'aria-pressed',
+          'true',
+        );
+        await expect(parameterButton(page, '视频清晰度', '1080p')).toHaveAttribute(
+          'aria-pressed',
+          'true',
+        );
+        await expect(parameterGroup(page, '视频时长').locator('output')).toHaveText('自动');
         await page.getByRole('button', { name: '媒体参数', exact: true }).click();
       }
       expect(fixture.canvas().nodes[0]!.data.parameters).toEqual(parameters);
@@ -689,7 +898,7 @@ test.describe('节点参数保存回显', () => {
         '清晰度：720p · 比例：21:9 · 时长：0s',
       );
       await openParameters(page);
-      await expect(page.getByRole('button', { name: '时长（秒）：0 秒' })).toBeVisible();
+      await expect(parameterGroup(page, '视频时长').locator('output')).toHaveText('0 秒');
       await expect(page.getByRole('button', { name: '生成', exact: true })).toBeDisabled();
       await page.getByRole('button', { name: '媒体参数', exact: true }).click();
     }
@@ -708,14 +917,16 @@ test.describe('节点参数保存回显', () => {
     });
     await openParameters(page);
     for (const format of ['mp3', 'opus', 'aac', 'flac', 'wav', 'pcm']) {
-      await choose(page, '音频格式', new RegExp(`^${format}$`, 'i'));
+      await chooseParameterButton(page, '音频格式', format.toUpperCase());
       await expect
         .poll(() => fixture.canvas().nodes[0]!.data.parameters?.response_format)
         .toBe(format);
-      await expect(
-        page.getByRole('combobox', { name: `音频格式：${format.toUpperCase()}` }),
-      ).toBeVisible();
     }
+    await chooseParameterButton(page, '音频格式', '未设置');
+    await expect
+      .poll(() => fixture.canvas().nodes[0]!.data.parameters)
+      .not.toHaveProperty('response_format');
+    await chooseParameterButton(page, '音频格式', 'PCM');
     await page.getByRole('spinbutton', { name: '语速', exact: true }).fill('0');
     await expect.poll(() => fixture.canvas().nodes[0]!.data.parameters?.speed).toBe(0);
     await page.getByRole('button', { name: '媒体参数', exact: true }).click();
@@ -729,6 +940,9 @@ test.describe('节点参数保存回显', () => {
       'title',
       '音色：custom-voice · 格式：PCM · 语速：0x',
     );
+    await openParameters(page);
+    await expect(parameterButton(page, '音频格式', 'PCM')).toHaveAttribute('aria-pressed', 'true');
+    await page.getByRole('button', { name: '媒体参数', exact: true }).click();
     await page.getByRole('button', { name: '生成', exact: true }).click();
     await expect.poll(() => fixture.submissions.length).toBe(1);
     expect(fixture.submissions[0]!.parameters).toEqual({
@@ -800,17 +1014,40 @@ test.describe('节点参数保存回显', () => {
       capabilities: { quality: ['high'] },
     });
     await openParameters(page);
-    await expect(page.getByRole('combobox', { name: '图片分辨率：8k' })).toBeVisible();
-    await expect(page.getByRole('combobox', { name: '图片比例：panorama' })).toBeVisible();
+    await expect(aspectRatioButton(page, '图片比例', 'panorama')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    await expect(imageResolutionGroup(page).getByText('其他', { exact: true })).toBeVisible();
+    await expect(imageResolutionGroup(page).locator('button[aria-pressed="true"]')).toHaveCount(0);
     expect(fixture.patches).toHaveLength(0);
-    await choose(page, '生成质量', /^high$/i);
+    await expect(parameterButton(page, '生成质量', '未设置')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    await chooseParameterButton(page, '生成质量', 'HIGH');
     const parameters = { resolution: '8k', aspect_ratio: 'panorama', seed: 0, quality: 'high' };
     await expect.poll(() => fixture.canvas().nodes[0]!.data.parameters).toEqual(parameters);
+    await chooseParameterButton(page, '生成质量', '未设置');
+    await expect
+      .poll(() => fixture.canvas().nodes[0]!.data.parameters)
+      .toStrictEqual({
+        resolution: '8k',
+        aspect_ratio: 'panorama',
+        seed: 0,
+      });
+    await chooseParameterButton(page, '生成质量', 'HIGH');
+    await expect.poll(() => fixture.canvas().nodes[0]!.data.parameters).toStrictEqual(parameters);
     await page.reload();
     await selectNode(page);
     await openParameters(page);
-    await expect(page.getByRole('combobox', { name: '图片分辨率：8k' })).toBeVisible();
-    await expect(page.getByRole('combobox', { name: '图片比例：panorama' })).toBeVisible();
+    await expect(aspectRatioButton(page, '图片比例', 'panorama')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    await expect(imageResolutionGroup(page).getByText('其他', { exact: true })).toBeVisible();
+    await expect(imageResolutionGroup(page).locator('button[aria-pressed="true"]')).toHaveCount(0);
+    await expect(parameterButton(page, '生成质量', 'HIGH')).toHaveAttribute('aria-pressed', 'true');
     await page.getByRole('button', { name: '媒体参数', exact: true }).click();
     await page.getByRole('button', { name: '生成', exact: true }).click();
     await expect.poll(() => fixture.submissions.length).toBe(1);
@@ -865,38 +1102,32 @@ for (const viewport of [
           capabilities: {
             resolution: ['2k'],
             duration: [60],
+            ...(scenario.ratio === 'auto' ? { aspectRatios: ['auto'] } : {}),
             mentionMediaTypes: ['image', 'video', 'audio'],
           },
         });
         const node = page.locator('.react-flow__node[data-id="parameter-node"]');
         const originalBounds = (await node.boundingBox())!;
-        await expect(page.getByRole('button', { name: '生成', exact: true })).toBeDisabled();
+        expect(fixture.canvas().nodes[0]!.data.videoMode).toBe('text_to_video');
         expect(fixture.patches).toHaveLength(0);
+        expect(fixture.submissions).toHaveLength(0);
         await page.getByRole('button', { name: '切换到全能参考', exact: true }).click();
         await expect.poll(() => fixture.canvas().nodes[0]!.data.videoMode).toBe('omni_reference');
         await openParameters(page);
-        await page.getByRole('button', { name: '移除不支持的参数', exact: true }).click();
-        await expect(page.getByRole('button', { name: '生成', exact: true })).toBeDisabled();
-        const { trigger, slider, card } = await openDuration(page, {
-          min: scenario.referenceType === 'video' ? 5 : 4,
-          max: 30,
-        });
-        await expect(card.getByRole('button', { name: '自动时长', exact: true })).toHaveCount(0);
+        const { slider, card, output } = await readDuration(page);
+        await expect(output).toHaveText('7.25 秒');
+        await expect(card.getByRole('button', { name: '自动时长', exact: true })).toBeEnabled();
         await slider.press('Home');
-        for (let step = Number(await slider.getAttribute('aria-valuenow')); step < 8; step += 1)
-          await slider.press('ArrowRight');
+        for (let step = 5; step < 8; step += 1) await slider.press('ArrowRight');
         await expect(slider).toHaveAttribute('aria-valuenow', '8');
-        await trigger.click();
-        await choose(page, '视频清晰度', new RegExp(scenario.resolution, 'i'));
-        await choose(
-          page,
-          '视频比例',
-          scenario.ratio === 'auto' ? /^auto$/ : new RegExp(scenario.ratio),
-        );
+        await chooseParameterButton(page, '视频清晰度', scenario.resolution);
+        await chooseAspectRatio(page, '视频比例', scenario.ratio);
         const parameters = {
           duration: 8,
           resolution: scenario.resolution,
           aspectRatio: scenario.ratio,
+          size: '720p',
+          quality: 'high',
         };
         await expect.poll(() => fixture.canvas().nodes[0]!.data.parameters).toEqual(parameters);
         await expect(page.getByRole('button', { name: '生成', exact: true })).toBeEnabled();
@@ -910,9 +1141,14 @@ for (const viewport of [
         await page.reload();
         await selectNode(page);
         await openParameters(page);
-        await expect(page.getByRole('button', { name: /^时长（秒）：8/ })).toBeVisible();
-        await expect(page.getByRole('combobox', { name: /^视频清晰度：/ })).toHaveAccessibleName(
-          new RegExp(scenario.resolution, 'i'),
+        await expect(output).toHaveText('8 秒');
+        await expect(parameterButton(page, '视频清晰度', scenario.resolution)).toHaveAttribute(
+          'aria-pressed',
+          'true',
+        );
+        await expect(aspectRatioButton(page, '视频比例', scenario.ratio)).toHaveAttribute(
+          'aria-pressed',
+          'true',
         );
         expect(fixture.canvas().nodes[0]!.data.videoMode).toBe('omni_reference');
         expect(fixture.submissions).toHaveLength(0);
@@ -939,10 +1175,10 @@ for (const viewport of [
     }
 
     for (const scenario of [
-      { modelAlias: 'Yuan-Seedance-2.0-HD', seconds: 10, values: [5, 10, 15] },
-      { modelAlias: 'Yuan-Seedance-2.5-YL1', seconds: 30, values: [30] },
+      { modelAlias: 'Yuan-Seedance-2.0-HD', seconds: 10 },
+      { modelAlias: 'Yuan-Seedance-2.5-YL1', seconds: 30 },
     ]) {
-      test(`${scenario.modelAlias} 保留非法旧秒数，明确选择离散时长后刷新并提交`, async ({
+      test(`${scenario.modelAlias} 保留历史秒数，直接输入新时长后刷新并提交`, async ({
         page,
         baseURL,
       }, testInfo) => {
@@ -952,32 +1188,24 @@ for (const viewport of [
           parameters: { resolution: '720p', aspectRatio: '16:9', seconds: 7 },
         });
         await openParameters(page);
-        await expect(page.getByRole('button', { name: '生成', exact: true })).toBeDisabled();
+        const { input, slider } = await readDuration(page);
+        await expect(input).toHaveValue('7');
+        await expect(slider).toHaveAttribute('aria-valuenow', '7');
+        await expect(page.getByRole('button', { name: '生成', exact: true })).toBeEnabled();
         expect(fixture.patches).toHaveLength(0);
-        await page.getByRole('combobox', { name: /^时长（秒）：/ }).click();
-        await expect(page.getByRole('slider', { name: '视频时长（秒）', exact: true })).toHaveCount(
-          0,
-        );
-        for (const value of scenario.values)
-          await expect(
-            page.getByRole('option', { name: new RegExp(`^${value}(?:\\s|$)`) }),
-          ).toBeVisible();
-        await page
-          .getByRole('option', { name: new RegExp(`^${scenario.seconds}(?:\\s|$)`) })
-          .click();
+        await input.fill(String(scenario.seconds));
+        await expect(slider).toHaveAttribute('aria-valuenow', String(scenario.seconds));
         const parameters = { resolution: '720p', aspectRatio: '16:9', duration: scenario.seconds };
         await expect.poll(() => fixture.canvas().nodes[0]!.data.parameters).toEqual(parameters);
         await expect(page.getByRole('button', { name: '生成', exact: true })).toBeEnabled();
         await page.screenshot({
-          path: testInfo.outputPath('yuan-discrete-duration.png'),
+          path: testInfo.outputPath('yuan-inline-duration.png'),
           animations: 'disabled',
         });
         await page.reload();
         await selectNode(page);
         await openParameters(page);
-        await expect(page.getByRole('combobox', { name: /^时长（秒）：/ })).toHaveAccessibleName(
-          `时长（秒）：${scenario.seconds}`,
-        );
+        await expect(input).toHaveValue(String(scenario.seconds));
         expect(fixture.submissions).toHaveLength(0);
         await page.getByRole('button', { name: '媒体参数', exact: true }).click();
         await page.getByRole('button', { name: '生成', exact: true }).click();
@@ -1002,29 +1230,30 @@ for (const viewport of [
     test.describe.configure({ timeout: 60_000 });
 
     for (const presentation of ['快捷', '完整'] as const) {
-      test(`${presentation}编辑器显示完整分辨率，改比例后保存官方 size 并保持刷新`, async ({
+      test(`${presentation}编辑器显示历史像素档位，改比例后保存官方 size 并保持刷新`, async ({
         page,
         baseURL,
       }, testInfo) => {
         const fixture = await installFixture(page, baseURL, {
-          parameters: { quality: '4k', aspectRatio: '21:9' },
+          parameters: { size: '3840x1648' },
         });
         const node = page.locator('.react-flow__node[data-id="parameter-node"]');
         const initialBounds = (await node.boundingBox())!;
         if (presentation === '完整')
           await page.getByRole('button', { name: '打开完整编辑器' }).click();
         await openParameters(page);
-        await expect(page.getByLabel('请求像素')).toHaveText('3840 × 1648');
+        await expect(page.getByLabel('请求尺寸')).toHaveText('4K');
         await expect(
-          page.getByRole('combobox', { name: /^图片分辨率：3840\s*×\s*1648$/ }),
-        ).toBeVisible();
-        await expect(page.getByRole('region', { name: '生成参数' })).not.toContainText(
-          /\b[1-4]K\b/i,
-        );
+          imageResolutionGroup(page).getByRole('button', { name: '4K', exact: true }),
+        ).toHaveAttribute('aria-pressed', 'true');
         expect(fixture.patches).toHaveLength(0);
         expect(fixture.submissions).toHaveLength(0);
-        await choose(page, '图片比例', /9:16/);
-        await expect(page.getByLabel('请求像素')).toHaveText('2160 × 3840');
+        await expect(aspectRatioButton(page, '图片比例', '21:9')).toHaveAttribute(
+          'aria-pressed',
+          'true',
+        );
+        await chooseAspectRatio(page, '图片比例', '9:16');
+        await expect(page.getByLabel('请求尺寸')).toHaveText('4K');
         await expect
           .poll(() => fixture.canvas().nodes[0]!.data.parameters)
           .toEqual({ size: '2160x3840' });
@@ -1052,12 +1281,13 @@ for (const viewport of [
         await page.reload();
         await selectNode(page);
         await openParameters(page);
-        await expect(page.getByLabel('请求像素')).toHaveText('2160 × 3840');
+        await expect(page.getByLabel('请求尺寸')).toHaveText('4K');
         await expect(
-          page.getByRole('combobox', { name: /^图片分辨率：2160\s*×\s*3840$/ }),
-        ).toBeVisible();
-        await expect(page.getByRole('region', { name: '生成参数' })).not.toContainText(
-          /\b[1-4]K\b/i,
+          imageResolutionGroup(page).getByRole('button', { name: '4K', exact: true }),
+        ).toHaveAttribute('aria-pressed', 'true');
+        await expect(aspectRatioButton(page, '图片比例', '9:16')).toHaveAttribute(
+          'aria-pressed',
+          'true',
         );
         expect(fixture.submissions).toHaveLength(1);
         expect(fixture.errors).toEqual([]);
@@ -1069,8 +1299,8 @@ for (const viewport of [
       const fixture = await installFixture(page, baseURL, { parameters, nativeQuality: true });
       await openParameters(page);
       await expect(
-        page.getByRole('combobox', { name: /^图片分辨率：2160\s*×\s*3840$/ }),
-      ).toBeVisible();
+        imageResolutionGroup(page).getByRole('button', { name: '4K', exact: true }),
+      ).toHaveAttribute('aria-pressed', 'true');
       expect(fixture.patches).toHaveLength(0);
       await page.getByRole('button', { name: '媒体参数', exact: true }).click();
       await page.getByRole('button', { name: '生成', exact: true }).click();
@@ -1084,14 +1314,14 @@ for (const viewport of [
       expect(fixture.errors).toEqual([]);
     });
 
-    test('已知模型不支持的历史组合不静默改写，用户改比例后才可生成', async ({
+    test('无法换算像素的历史比例不静默改写，用户改比例后才可生成', async ({
       page,
       baseURL,
     }, testInfo) => {
-      const parameters = { quality: '4k', aspectRatio: '1:1' };
+      const parameters = { quality: '4k', aspectRatio: '1:10000' };
       const fixture = await installFixture(page, baseURL, { parameters });
       await openParameters(page);
-      await expect(page.getByText(/总像素范围/)).toBeVisible();
+      await expect(page.getByText(/比例过于极端/)).toBeVisible();
       await expect(page.getByRole('button', { name: '生成', exact: true })).toBeDisabled();
       expect(fixture.canvas().nodes[0]!.data.parameters).toEqual(parameters);
       expect(fixture.patches).toHaveLength(0);
@@ -1100,13 +1330,19 @@ for (const viewport of [
         path: testInfo.outputPath('unsupported-image-parameters.png'),
         animations: 'disabled',
       });
-      await choose(page, '图片比例', /21:9/);
-      await expect(page.getByLabel('请求像素')).toHaveText('3840 × 1648');
+      await chooseAspectRatio(page, '图片比例', '21:9');
+      await expect(page.getByLabel('请求尺寸')).toHaveText('4K');
+      await expect
+        .poll(() => fixture.canvas().nodes[0]!.data.parameters)
+        .toStrictEqual({ size: '3840x1648' });
       await expect(page.getByRole('button', { name: '生成', exact: true })).toBeEnabled();
       expect(fixture.errors).toEqual([]);
     });
 
-    test('像素分辨率清除旧别名，真实质量保持独立且目录 max 原值提交', async ({ page, baseURL }) => {
+    test('分辨率档位清除旧像素别名，真实质量保持独立且目录 max 原值提交', async ({
+      page,
+      baseURL,
+    }) => {
       const fixture = await installFixture(page, baseURL, {
         parameters: {
           size: '1024x1024',
@@ -1117,16 +1353,30 @@ for (const viewport of [
         nativeQuality: true,
       });
       await openParameters(page);
-      await choose(page, '图片分辨率', /2048\s*×\s*2048/);
-      await choose(page, '图片比例', /9:16/);
-      await choose(page, '图片分辨率', /2160\s*×\s*3840/);
-      await choose(page, '生成质量', /^MAX$/);
-      await expect(page.getByLabel('请求像素')).toHaveText('2160 × 3840');
+      await chooseImageResolution(page, '2K');
+      await expect
+        .poll(() => fixture.canvas().nodes[0]!.data.parameters)
+        .toStrictEqual({
+          size: '2K',
+          aspectRatio: '1:1',
+          quality: 'high',
+        });
+      await chooseAspectRatio(page, '图片比例', '9:16');
+      await chooseImageResolution(page, '4K');
+      await chooseParameterButton(page, '生成质量', 'MAX');
+      await expect
+        .poll(() => fixture.canvas().nodes[0]!.data.parameters)
+        .toStrictEqual({
+          size: '4K',
+          aspectRatio: '9:16',
+          quality: 'max',
+        });
       await page.getByRole('button', { name: '媒体参数', exact: true }).click();
       await page.getByRole('button', { name: '生成', exact: true }).click();
       await expect.poll(() => fixture.submissions.length).toBe(1);
       expect(fixture.submissions[0]!.parameters).toEqual({
-        size: '2160x3840',
+        size: '4K',
+        aspectRatio: '9:16',
         quality: 'max',
         prompt: 'Create a scene with soft light.',
       });
@@ -1192,8 +1442,8 @@ for (const viewport of [
         if (presentation === '完整')
           await page.getByRole('button', { name: '打开完整编辑器' }).click();
         await openParameters(page);
-        const { trigger, card, slider } = await openDuration(page);
-        await expect(trigger).toHaveAccessibleName('时长（秒）：10 秒');
+        const { output, card, slider } = await readDuration(page);
+        await expect(output).toHaveText('10 秒');
         await expect(slider).toHaveAttribute('aria-valuenow', '10');
         await expect(slider).toHaveAttribute('aria-invalid', 'false');
         expect(fixture.patches).toHaveLength(0);
@@ -1206,7 +1456,7 @@ for (const viewport of [
         await expect
           .poll(() => fixture.canvas().nodes[0]!.data.parameters?.duration)
           .toBe(draggedSeconds);
-        await expect(trigger).toHaveAccessibleName(`时长（秒）：${draggedSeconds} 秒`);
+        await expect(output).toHaveText(`${draggedSeconds} 秒`);
         await slider.press('Home');
         await expect(slider).toHaveAttribute('aria-valuenow', '5');
         await slider.press('ArrowRight');
@@ -1217,17 +1467,16 @@ for (const viewport of [
           await slider.press(seconds === 5 ? 'Home' : 'End');
           await slider.press(seconds === 5 ? 'ArrowLeft' : 'ArrowRight');
           await expect(slider).toHaveAttribute('aria-valuenow', String(seconds));
-          await expect(trigger).toHaveAccessibleName(`时长（秒）：${seconds} 秒`);
+          await expect(output).toHaveText(`${seconds} 秒`);
           await expect
             .poll(() => fixture.canvas().nodes[0]!.data.parameters?.duration)
             .toBe(seconds);
           await slider.press('Escape');
           await expect(card).toBeHidden();
-          await expect(trigger).toBeFocused();
-          await expect(page.getByRole('region', { name: '生成参数' })).toBeVisible();
+          await expect(page.getByRole('button', { name: '媒体参数', exact: true })).toBeFocused();
+          await expect(page.getByRole('region', { name: '生成参数' })).toBeHidden();
           if (presentation === '完整')
             await expect(page.locator('.node-quick-editor-dialog')).toBeVisible();
-          await page.getByRole('button', { name: '媒体参数', exact: true }).click();
           await page.getByRole('button', { name: '生成', exact: true }).click();
           await expect.poll(() => fixture.submissions.length).toBe(seconds === 5 ? 1 : 2);
           expect(fixture.submissions.at(-1)).toMatchObject({
@@ -1237,21 +1486,21 @@ for (const viewport of [
           });
           expect(fixture.submissions.at(-1)!.parameters).not.toHaveProperty('quality');
           await openParameters(page);
-          await openDuration(page);
+          await readDuration(page);
         }
 
         await page.reload();
         await selectNode(page);
         await openParameters(page);
-        await openDuration(page);
+        await readDuration(page);
         await expect(slider).toHaveAttribute('aria-valuenow', '45');
-        await expect(trigger).toHaveAccessibleName('时长（秒）：45 秒');
+        await expect(output).toHaveText('45 秒');
         expect(fixture.submissions).toHaveLength(2);
         expect(fixture.errors).toEqual([]);
       });
     }
 
-    test('4–15 秒模型仍显示 5–45 滑轨，45 秒保存刷新后明确阻止提交', async ({
+    test('MiniMax 时长保存刷新后，零秒草稿阻止提交，键盘修正后可生成', async ({
       page,
       baseURL,
     }, testInfo) => {
@@ -1261,26 +1510,28 @@ for (const viewport of [
         parameters: { resolution: '768p', aspectRatio: '16:9', duration: 10 },
       });
       await openParameters(page);
-      const { trigger, card, slider } = await openDuration(page);
-      await expect(slider).toHaveAccessibleDescription(/当前模型支持 4–15 秒/);
+      const { output, input, slider } = await readDuration(page);
       await slider.press('End');
       await expect(slider).toHaveAttribute('aria-valuenow', '45');
-      await expect(trigger).toHaveAccessibleName('时长（秒）：45 秒');
-      await expect(slider).toHaveAttribute('aria-invalid', 'true');
-      await expect(card.getByRole('status').filter({ hasText: '4 至 15 秒' })).toBeVisible();
-      await expect(page.getByRole('button', { name: '生成', exact: true })).toBeDisabled();
+      await expect(output).toHaveText('45 秒');
+      await expect(slider).toHaveAttribute('aria-invalid', 'false');
       await expect.poll(() => fixture.canvas().nodes[0]!.data.parameters?.duration).toBe(45);
       expect(fixture.submissions).toHaveLength(0);
 
       await page.reload();
       await selectNode(page);
       await openParameters(page);
-      await openDuration(page);
+      await readDuration(page);
       await expect(slider).toHaveAttribute('aria-valuenow', '45');
+      await expect(input).toHaveValue('45');
+      await input.fill('0');
+      await expect(input).toHaveAttribute('aria-invalid', 'true');
       await expect(slider).toHaveAttribute('aria-invalid', 'true');
+      await expect(slider).toHaveAccessibleDescription(/视频时长必须为正数秒/);
       await expect(page.getByRole('button', { name: '生成', exact: true })).toBeDisabled();
+      expect(fixture.canvas().nodes[0]!.data.parameters?.duration).toBe(45);
       await page.screenshot({
-        path: testInfo.outputPath('video-duration-unsupported-30s.png'),
+        path: testInfo.outputPath('video-duration-invalid-draft.png'),
         animations: 'disabled',
       });
       expect(fixture.submissions).toHaveLength(0);
@@ -1290,7 +1541,7 @@ for (const viewport of [
       await expect(slider).toHaveAttribute('aria-invalid', 'false');
       await expect(page.getByRole('button', { name: '生成', exact: true })).toBeEnabled();
       await slider.press('Escape');
-      await page.getByRole('button', { name: '媒体参数', exact: true }).click();
+      await expect(page.getByRole('button', { name: '媒体参数', exact: true })).toBeFocused();
       await page.getByRole('button', { name: '生成', exact: true }).click();
       await expect.poll(() => fixture.submissions.length).toBe(1);
       expect(fixture.submissions[0]!.parameters).toEqual({
@@ -1320,8 +1571,8 @@ for (const viewport of [
         const label = duration === undefined ? '未设置' : `${duration} 秒`;
         const reference = duration === undefined ? '10' : '5';
         await openParameters(page);
-        const { trigger, card, slider } = await openDuration(page);
-        await expect(trigger).toHaveAccessibleName(`时长（秒）：${label}`);
+        const { output, card, slider } = await readDuration(page);
+        await expect(output).toHaveText(`${label}`);
         await expect(slider).toHaveAttribute('aria-valuenow', reference);
         await expect(slider).toHaveAttribute(
           'aria-valuetext',
@@ -1340,18 +1591,18 @@ for (const viewport of [
         });
         await slider.press('Escape');
         await expect(card).toBeHidden();
-        await expect(trigger).toBeFocused();
+        await expect(page.getByRole('button', { name: '媒体参数', exact: true })).toBeFocused();
 
         await page.reload();
         await selectNode(page);
         await openParameters(page);
-        await openDuration(page);
-        await expect(trigger).toHaveAccessibleName(`时长（秒）：${label}`);
+        await readDuration(page);
+        await expect(output).toHaveText(`${label}`);
         await expect(slider).toHaveAttribute('aria-valuenow', reference);
         expect(fixture.canvas().nodes[0]!.data.parameters).toEqual(parameters);
         expect(fixture.patches).toHaveLength(0);
         await slider.press('Escape');
-        await page.getByRole('button', { name: '媒体参数', exact: true }).click();
+        await expect(page.getByRole('button', { name: '媒体参数', exact: true })).toBeFocused();
         await page.getByRole('button', { name: '生成', exact: true }).click();
         await expect.poll(() => fixture.submissions.length).toBe(1);
         expect(fixture.submissions[0]!.parameters).toEqual({
@@ -1373,9 +1624,9 @@ for (const viewport of [
         parameters,
       });
       await openParameters(page);
-      const { trigger, card, slider } = await openDuration(page);
+      const { output, card, slider } = await readDuration(page);
       const automatic = card.getByRole('button', { name: '自动时长', exact: true });
-      await expect(trigger).toHaveAccessibleName('时长（秒）：自动');
+      await expect(output).toHaveText('自动');
       await expect(slider).toHaveAttribute('aria-valuenow', '10');
       await expect(slider).toHaveAttribute('aria-valuetext', '自动，滑块参考起点 10 秒');
       await expect(slider).toHaveAccessibleDescription(/当前为自动时长.*拖动后改用固定秒数/);
@@ -1393,23 +1644,23 @@ for (const viewport of [
       });
 
       await openParameters(page);
-      await openDuration(page);
+      await readDuration(page);
       await slider.press('Home');
       await slider.press('ArrowRight');
       await expect(slider).toHaveAttribute('aria-valuenow', '6');
       await expect(automatic).toHaveAttribute('aria-pressed', 'false');
-      await expect(trigger).toHaveAccessibleName('时长（秒）：6 秒');
+      await expect(output).toHaveText('6 秒');
       await expect.poll(() => fixture.canvas().nodes[0]!.data.parameters?.duration).toBe(6);
       await automatic.click();
       await expect.poll(() => fixture.canvas().nodes[0]!.data.parameters?.duration).toBe(-1);
-      await expect(trigger).toHaveAccessibleName('时长（秒）：自动');
-      await openDuration(page);
+      await expect(output).toHaveText('自动');
+      await readDuration(page);
       await expect(automatic).toHaveAttribute('aria-pressed', 'true');
       await slider.press('Home');
       await slider.press('ArrowRight');
       await expect.poll(() => fixture.canvas().nodes[0]!.data.parameters?.duration).toBe(6);
       await slider.press('Escape');
-      await page.getByRole('button', { name: '媒体参数', exact: true }).click();
+      await expect(page.getByRole('button', { name: '媒体参数', exact: true })).toBeFocused();
       await page.getByRole('button', { name: '生成', exact: true }).click();
       await expect.poll(() => fixture.submissions.length).toBe(2);
       expect(fixture.submissions[1]!.parameters).toEqual({
@@ -1420,7 +1671,7 @@ for (const viewport of [
       await page.reload();
       await selectNode(page);
       await openParameters(page);
-      await openDuration(page);
+      await readDuration(page);
       await expect(slider).toHaveAttribute('aria-valuenow', '6');
       await expect(automatic).toHaveAttribute('aria-pressed', 'false');
       expect(fixture.errors).toEqual([]);
@@ -1433,10 +1684,10 @@ for (const viewport of [
         parameters: { resolution: '720p', aspectRatio: '16:9', duration: 10 },
       });
       await openParameters(page);
-      const { trigger, card, slider } = await openDuration(page);
+      const { output, card, slider } = await readDuration(page);
       expect(fixture.patches).toHaveLength(0);
       await card.getByRole('button', { name: '清除时长', exact: true }).click();
-      await expect(trigger).toHaveAccessibleName('时长（秒）：未设置');
+      await expect(output).toHaveText('未设置');
       await expect
         .poll(() => fixture.canvas().nodes[0]!.data.parameters)
         .toEqual({
@@ -1448,14 +1699,14 @@ for (const viewport of [
       await page.reload();
       await selectNode(page);
       await openParameters(page);
-      await openDuration(page);
+      await readDuration(page);
       await expect(slider).toHaveAttribute('aria-valuenow', '10');
       await expect(slider).toHaveAttribute('aria-valuetext', '未设置，滑块参考起点 10 秒');
       await expect(card.getByRole('button', { name: '清除时长', exact: true })).toBeDisabled();
       expect(fixture.patches).toHaveLength(savedPatches);
       expect(fixture.canvas().nodes[0]!.data.parameters).not.toHaveProperty('duration');
       await slider.press('Escape');
-      await page.getByRole('button', { name: '媒体参数', exact: true }).click();
+      await expect(page.getByRole('button', { name: '媒体参数', exact: true })).toBeFocused();
       await page.getByRole('button', { name: '生成', exact: true }).click();
       await expect.poll(() => fixture.submissions.length).toBe(1);
       expect(fixture.submissions[0]!.parameters).toEqual({
@@ -1467,22 +1718,20 @@ for (const viewport of [
     });
 
     for (const directory of [
-      { id: 'supported', label: '目录支持 10', durations: [5, 10, 30], issue: undefined },
+      { id: 'supported', label: '目录支持 10', durations: [5, 10, 30] },
       {
         id: 'restricted',
         label: '目录仅支持 4/8/12',
         durations: [4, 8, 12],
-        issue: '当前模型仅支持 4、8、12 秒',
       },
       {
         id: 'empty',
         label: '目录时长枚举为空',
         durations: [],
-        issue: '当前模型未声明可用的视频时长',
       },
     ]) {
       for (const operation of ['新建', '明确切换模型'] as const) {
-        test(`${operation}在${directory.label}时仍保存数字 10，刷新后遵守目录提交合同`, async ({
+        test(`${operation}在${directory.label}时仍保存数字 10，刷新后按原值提交`, async ({
           page,
           baseURL,
         }, testInfo) => {
@@ -1537,25 +1786,19 @@ for (const viewport of [
           expect(savedPatches).toBeGreaterThan(0);
           expect(typeof savedNode.data.parameters!.duration).toBe('number');
           await openParameters(page);
-          const { trigger, card, slider } = await openDuration(page);
-          await expect(trigger).toHaveAccessibleName('时长（秒）：10 秒');
+          const { output, slider } = await readDuration(page);
+          await expect(output).toHaveText('10 秒');
           await expect(slider).toHaveAttribute('aria-valuenow', '10');
-          await expect(slider).toHaveAttribute('aria-invalid', String(Boolean(directory.issue)));
-          if (directory.issue) {
-            await expect(card.getByRole('status').filter({ hasText: directory.issue })).toHaveText(
-              directory.issue,
-            );
-            await expect(page.getByRole('button', { name: '生成', exact: true })).toBeDisabled();
-          }
+          await expect(slider).toHaveAttribute('aria-invalid', 'false');
           expect(fixture.submissions).toHaveLength(0);
 
           await page.reload();
           await selectNode(page, savedNode.id);
           await openParameters(page);
-          await openDuration(page);
-          await expect(trigger).toHaveAccessibleName('时长（秒）：10 秒');
+          await readDuration(page);
+          await expect(output).toHaveText('10 秒');
           await expect(slider).toHaveAttribute('aria-valuenow', '10');
-          await expect(slider).toHaveAttribute('aria-invalid', String(Boolean(directory.issue)));
+          await expect(slider).toHaveAttribute('aria-invalid', 'false');
           expect(fixture.canvas().nodes[0]!.data.parameters).toEqual(savedNode.data.parameters);
           expect(fixture.patches).toHaveLength(savedPatches);
           await page.screenshot({
@@ -1565,22 +1808,17 @@ for (const viewport of [
             animations: 'disabled',
           });
           await slider.press('Escape');
-          await page.getByRole('button', { name: '媒体参数', exact: true }).click();
-          if (directory.issue) {
-            await expect(page.getByRole('button', { name: '生成', exact: true })).toBeDisabled();
-            expect(fixture.submissions).toHaveLength(0);
-          } else {
-            await expect(page.getByRole('button', { name: '生成', exact: true })).toBeEnabled();
-            await page.getByRole('button', { name: '生成', exact: true }).click();
-            await expect.poll(() => fixture.submissions.length).toBe(1);
-            expect(fixture.submissions[0]).toMatchObject({ modelAlias: targetModel, credentialId });
-            expect(fixture.submissions[0]!.parameters).toEqual({
-              resolution: '720p',
-              aspectRatio: '16:9',
-              duration: 10,
-              prompt: 'Create a scene with soft light.',
-            });
-          }
+          await expect(page.getByRole('button', { name: '媒体参数', exact: true })).toBeFocused();
+          await expect(page.getByRole('button', { name: '生成', exact: true })).toBeEnabled();
+          await page.getByRole('button', { name: '生成', exact: true }).click();
+          await expect.poll(() => fixture.submissions.length).toBe(1);
+          expect(fixture.submissions[0]).toMatchObject({ modelAlias: targetModel, credentialId });
+          expect(fixture.submissions[0]!.parameters).toEqual({
+            resolution: '720p',
+            aspectRatio: '16:9',
+            duration: 10,
+            prompt: 'Create a scene with soft light.',
+          });
           expect(fixture.errors).toEqual([]);
         });
       }
@@ -1606,8 +1844,8 @@ for (const viewport of [
         });
       const savedPatches = fixture.patches.length;
       await openParameters(page);
-      const { trigger, card, slider } = await openDuration(page);
-      await expect(trigger).toHaveAccessibleName('时长（秒）：自动');
+      const { output, card, slider } = await readDuration(page);
+      await expect(output).toHaveText('自动');
       await expect(slider).toHaveAttribute('aria-valuenow', '10');
       await expect(slider).toHaveAttribute('aria-valuetext', '自动，滑块参考起点 10 秒');
       await expect(card.getByRole('button', { name: '自动时长', exact: true })).toHaveAttribute(
@@ -1618,13 +1856,13 @@ for (const viewport of [
       await page.reload();
       await selectNode(page);
       await openParameters(page);
-      await openDuration(page);
-      await expect(trigger).toHaveAccessibleName('时长（秒）：自动');
+      await readDuration(page);
+      await expect(output).toHaveText('自动');
       expect(fixture.canvas().nodes[0]!.data.parameters?.duration).toBe(-1);
       expect(fixture.patches).toHaveLength(savedPatches);
       expect(fixture.submissions).toHaveLength(0);
       await slider.press('Escape');
-      await page.getByRole('button', { name: '媒体参数', exact: true }).click();
+      await expect(page.getByRole('button', { name: '媒体参数', exact: true })).toBeFocused();
       await page.getByRole('button', { name: '切换到全能参考', exact: true }).click();
       await expect
         .poll(() => fixture.canvas().nodes[0]!.data)
@@ -1634,11 +1872,11 @@ for (const viewport of [
         });
       await expect(page.getByRole('combobox', { name: /^生成模式：/ })).toHaveCount(0);
       await openParameters(page);
-      await openDuration(page);
+      await readDuration(page);
       await slider.press('Home');
       for (let step = 0; step < 5; step++) await slider.press('ArrowRight');
       await expect.poll(() => fixture.canvas().nodes[0]!.data.parameters?.duration).toBe(10);
-      await expect(trigger).toHaveAccessibleName('时长（秒）：10 秒');
+      await expect(output).toHaveText('10 秒');
       await expect(card.getByRole('button', { name: '自动时长', exact: true })).toHaveAttribute(
         'aria-pressed',
         'false',
@@ -1648,7 +1886,7 @@ for (const viewport of [
         animations: 'disabled',
       });
       await slider.press('Escape');
-      await page.getByRole('button', { name: '媒体参数', exact: true }).click();
+      await expect(page.getByRole('button', { name: '媒体参数', exact: true })).toBeFocused();
       await page.getByRole('button', { name: '生成', exact: true }).click();
       await expect.poll(() => fixture.submissions.length).toBe(1);
       expect(fixture.submissions[0]).toMatchObject({
@@ -1659,7 +1897,7 @@ for (const viewport of [
       expect(fixture.errors).toEqual([]);
     });
 
-    test('小写 minimax-h3 清除必填时长后标记无效，刷新仍禁止生成且零提交', async ({
+    test('小写 minimax-h3 清除时长后保存空值，刷新后提交不补默认时长', async ({
       page,
       baseURL,
     }, testInfo) => {
@@ -1668,9 +1906,8 @@ for (const viewport of [
         modelAlias: 'minimax-h3',
         parameters: { resolution: '768p', aspectRatio: '16:9', duration: 10 },
       });
-      const issue = 'Moon MiniMax H3 必须选择 4 至 15 秒的视频时长';
       await openParameters(page);
-      const { trigger, card, slider } = await openDuration(page);
+      const { output, card, slider } = await readDuration(page);
       await expect(page.getByRole('button', { name: '生成', exact: true })).toBeEnabled();
       expect(fixture.patches).toHaveLength(0);
       await card.getByRole('button', { name: '清除时长', exact: true }).click();
@@ -1682,28 +1919,35 @@ for (const viewport of [
         });
       const savedPatches = fixture.patches.length;
       expect(savedPatches).toBeGreaterThan(0);
-      await openDuration(page);
-      await expect(trigger).toHaveAccessibleName('时长（秒）：未设置');
+      await readDuration(page);
+      await expect(output).toHaveText('未设置');
       await expect(slider).toHaveAttribute('aria-valuenow', '10');
-      await expect(slider).toHaveAttribute('aria-invalid', 'true');
-      await expect(card.getByRole('status').filter({ hasText: issue })).toHaveText(issue);
-      await expect(page.getByRole('button', { name: '生成', exact: true })).toBeDisabled();
+      await expect(slider).toHaveAttribute('aria-invalid', 'false');
+      await expect(page.getByRole('button', { name: '生成', exact: true })).toBeEnabled();
       expect(fixture.submissions).toHaveLength(0);
 
       await page.reload();
       await selectNode(page);
       await openParameters(page);
-      await openDuration(page);
-      await expect(trigger).toHaveAccessibleName('时长（秒）：未设置');
-      await expect(slider).toHaveAttribute('aria-invalid', 'true');
-      await expect(slider).toHaveAccessibleDescription(new RegExp(issue));
-      await expect(page.getByRole('button', { name: '生成', exact: true })).toBeDisabled();
+      await readDuration(page);
+      await expect(output).toHaveText('未设置');
+      await expect(slider).toHaveAttribute('aria-invalid', 'false');
+      await expect(page.getByRole('button', { name: '生成', exact: true })).toBeEnabled();
       expect(fixture.canvas().nodes[0]!.data.parameters).not.toHaveProperty('duration');
       expect(fixture.patches).toHaveLength(savedPatches);
       expect(fixture.submissions).toHaveLength(0);
       await page.screenshot({
-        path: testInfo.outputPath('video-duration-minimax-required-cleared.png'),
+        path: testInfo.outputPath('video-duration-minimax-cleared.png'),
         animations: 'disabled',
+      });
+      await slider.press('Escape');
+      await expect(page.getByRole('button', { name: '媒体参数', exact: true })).toBeFocused();
+      await page.getByRole('button', { name: '生成', exact: true }).click();
+      await expect.poll(() => fixture.submissions.length).toBe(1);
+      expect(fixture.submissions[0]!.parameters).toEqual({
+        resolution: '768p',
+        aspectRatio: '16:9',
+        prompt: 'Create a scene with soft light.',
       });
       expect(fixture.errors).toEqual([]);
     });
@@ -1727,7 +1971,7 @@ for (const viewport of [
           },
         });
         await openParameters(page);
-        const { trigger, slider } = await openDuration(page);
+        const { output, slider } = await readDuration(page);
         await expect(slider).toHaveAttribute('aria-valuenow', String(legacy.seconds));
         await expect(slider).toHaveAttribute('aria-valuetext', /滑块参考起点/);
         expect(fixture.patches).toHaveLength(0);
@@ -1737,7 +1981,7 @@ for (const viewport of [
           await slider.click();
         }
         await expect(slider).toHaveAttribute('aria-valuenow', String(legacy.seconds));
-        await expect(trigger).toHaveAccessibleName(`时长（秒）：${legacy.seconds} 秒`);
+        await expect(output).toHaveText(`${legacy.seconds} 秒`);
         await expect(slider).toHaveAttribute('aria-valuetext', `${legacy.seconds} 秒`);
         await expect
           .poll(() => fixture.canvas().nodes[0]!.data.parameters?.duration)
@@ -1747,12 +1991,12 @@ for (const viewport of [
         await page.reload();
         await selectNode(page);
         await openParameters(page);
-        await openDuration(page);
-        await expect(trigger).toHaveAccessibleName(`时长（秒）：${legacy.seconds} 秒`);
+        await readDuration(page);
+        await expect(output).toHaveText(`${legacy.seconds} 秒`);
         await expect(slider).toHaveAttribute('aria-valuenow', String(legacy.seconds));
         expect(fixture.patches).toHaveLength(savedPatches);
         await slider.press('Escape');
-        await page.getByRole('button', { name: '媒体参数', exact: true }).click();
+        await expect(page.getByRole('button', { name: '媒体参数', exact: true })).toBeFocused();
         await page.getByRole('button', { name: '生成', exact: true }).click();
         await expect.poll(() => fixture.submissions.length).toBe(1);
         expect(fixture.submissions[0]!.parameters).toEqual({
@@ -1772,16 +2016,16 @@ for (const viewport of [
         parameters: { resolution: '720p', aspectRatio: '16:9', duration: 5 },
       });
       await openParameters(page);
-      await choose(page, '视频清晰度', /1080P/);
-      await choose(page, '视频比例', /9:16/);
-      const { slider, trigger } = await openDuration(page);
+      await chooseParameterButton(page, '视频清晰度', '1080p');
+      await chooseAspectRatio(page, '视频比例', '9:16');
+      const { slider, output } = await readDuration(page);
       await slider.press('Home');
       for (let step = 0; step < 5; step++) await slider.press('ArrowRight');
       await expect(slider).toHaveAttribute('aria-valuenow', '10');
-      await expect(trigger).toHaveAccessibleName('时长（秒）：10 秒');
+      await expect(output).toHaveText('10 秒');
       await expect.poll(() => fixture.canvas().nodes[0]!.data.parameters?.duration).toBe(10);
       await slider.press('Escape');
-      await page.getByRole('button', { name: '媒体参数', exact: true }).click();
+      await expect(page.getByRole('button', { name: '媒体参数', exact: true })).toBeFocused();
       await page.getByRole('button', { name: '生成', exact: true }).click();
       await expect.poll(() => fixture.submissions.length).toBe(1);
       expect(fixture.submissions[0]!.parameters).toEqual({

@@ -1639,14 +1639,14 @@ test('对象预览与项目图片搜索弹窗可交互，显式生成的图片�
 
   const summary = editor.getByRole('button', { name: '视频参数', exact: true });
   await summary.click();
-  const duration = page.getByRole('button', { name: /^时长（秒）：/ });
-  await duration.click();
-  const durationDialog = page.getByRole('dialog', { name: '视频时长', exact: true });
-  await durationDialog.getByRole('spinbutton', { name: '自定义时长（秒）', exact: true }).fill('7');
-  await durationDialog
-    .getByRole('spinbutton', { name: '自定义时长（秒）', exact: true })
-    .press('Escape');
-  await expect(durationDialog).toBeHidden();
+  const panel = page.getByRole('region', { name: '生成参数', exact: true });
+  const duration = panel.getByRole('group', { name: '视频时长', exact: true });
+  const seconds = duration.getByRole('spinbutton', { name: '自定义时长（秒）', exact: true });
+  await seconds.fill('7');
+  await expect(seconds).toHaveValue('7');
+  await seconds.press('Escape');
+  await expect(panel).toBeHidden();
+  await expect(summary).toBeFocused();
   await expect(editor).toBeVisible();
 
   await role.getByRole('button', { name: '搜索主角替换资源', exact: true }).click();

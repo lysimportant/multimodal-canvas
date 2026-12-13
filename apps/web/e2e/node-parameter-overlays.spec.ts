@@ -241,126 +241,69 @@ async function expectSingleLineOptions(list: Locator, wrappingDescriptions: stri
   ).toEqual([]);
 }
 
-/** 用浏览器几何验证两列、固定图标槽及完整文本，不以 CSS 声明代替实际排版。 */
-async function expectAspectLayout(list: Locator) {
-  await expect(list).toBeInViewport({ ratio: 1 });
-  await list.evaluate(async (element) => {
-    const popup = element.closest('.node-parameter-aspect-options');
-    if (!popup) throw new Error('比例菜单未使用独立浮层');
-    await Promise.all(
-      popup
-        .getAnimations({ subtree: true })
-        .filter((animation) => animation.effect?.getComputedTiming().iterations !== Infinity)
-        .map((animation) => animation.finished),
-    );
-  });
-  const listWidth = await list.evaluate((element) => {
-    const popup = element.closest('.node-parameter-aspect-options')!;
-    const bounds = popup.getBoundingClientRect();
-    const style = getComputedStyle(popup);
-    const scale = bounds.width / Number.parseFloat(style.width);
-    const horizontalInsets =
-      Number.parseFloat(style.paddingLeft) +
-      Number.parseFloat(style.paddingRight) +
-      Number.parseFloat(style.borderLeftWidth) +
-      Number.parseFloat(style.borderRightWidth);
-    return {
-      actual: element.getBoundingClientRect().width,
-      expected: bounds.width - horizontalInsets * scale,
-    };
-  });
-  expect(Math.abs(listWidth.actual - listWidth.expected)).toBeLessThanOrEqual(1);
-  const options = list.getByRole('option');
-  const measurements = await options.evaluateAll((elements) =>
-    elements.map((element) => {
-      const bounds = element.getBoundingClientRect();
-      const style = getComputedStyle(element);
-      const scaleX = bounds.width / Number.parseFloat(style.width);
-      const scaleY = bounds.height / Number.parseFloat(style.height);
-      const icon = element.querySelector('.node-quick-editor-aspect-icon');
-      const preview = element.querySelector('.node-quick-editor-aspect-preview');
-      const copy = element.querySelector('.node-quick-editor-option-copy');
-      const iconBounds = icon?.getBoundingClientRect();
-      const previewBounds = preview?.getBoundingClientRect();
-      const copyBounds = copy?.getBoundingClientRect();
-      const drawing = preview?.querySelector('rect')?.getBoundingClientRect();
-      const ratio = /^(\d+):(\d+)$/.exec(element.querySelector('strong')?.textContent ?? '');
+/** 量实际绘制的边界，确认比例按钮在参数卡内完整铺开。 */
+async function expectAspectLayout(group: Locator) {
+  await expect(group).toBeInViewport({ ratio: 1 });
+  const buttons = group.getByRole('button');
+  const measurements = await buttons.evaluateAll((elements) => {
+    const groupBounds = elements[0]!
+      .parentElement!.closest('[role="group"]')!
+      .getBoundingClientRect();
+    return elements.map((element) => {
+      const { left, right, top, bottom, width, height } = element.getBoundingClientRect();
+      const label = element.getAttribute('aria-label') ?? element.textContent ?? '';
+      const text = document.createRange();
+      text.selectNodeContents(element);
       return {
-        label: element.textContent,
-        x: bounds.x,
-        y: bounds.y,
-        width: bounds.width,
-        height: bounds.height / scaleY,
-        icon: iconBounds && {
-          width: iconBounds.width / scaleX,
-          height: iconBounds.height / scaleY,
-          right: iconBounds.right,
-        },
-        previewFits:
-          Boolean(iconBounds && previewBounds) &&
-          previewBounds!.x >= iconBounds!.x - 1 &&
-          previewBounds!.right <= iconBounds!.right + 1 &&
-          previewBounds!.y >= iconBounds!.y - 1 &&
-          previewBounds!.bottom <= iconBounds!.bottom + 1,
-        copy: copyBounds && { left: copyBounds.x - bounds.x, x: copyBounds.x },
-        drawingRatio: drawing && drawing.width / drawing.height,
-        expectedRatio: ratio ? Number(ratio[1]) / Number(ratio[2]) : undefined,
-        clippedText: Array.from(element.querySelectorAll('strong, small')).flatMap((text) => {
-          const range = document.createRange();
-          range.selectNodeContents(text);
-          const rects = Array.from(range.getClientRects());
-          return text.scrollWidth > text.clientWidth + 1 ||
-            text.scrollHeight > text.clientHeight + 1 ||
-            rects.some(
-              (rect) =>
-                rect.x < bounds.x - 1 ||
-                rect.right > bounds.right + 1 ||
-                rect.y < bounds.y - 1 ||
-                rect.bottom > bounds.bottom + 1,
-            )
-            ? [text.textContent]
-            : [];
-        }),
+        label,
+        left,
+        right,
+        top,
+        bottom,
+        width,
+        height,
+        withinGroup:
+          left >= groupBounds.left - 1 &&
+          right <= groupBounds.right + 1 &&
+          top >= groupBounds.top - 1 &&
+          bottom <= groupBounds.bottom + 1,
+        clipsLabel: Array.from(text.getClientRects()).some(
+          (rect) => rect.left < left - 1 || rect.right > right + 1 || rect.bottom > bottom + 1,
+        ),
       };
-    }),
-  );
+    });
+  });
   expect(measurements.length).toBeGreaterThanOrEqual(6);
-  expect(new Set(measurements.map((option) => Math.round(option.x))).size).toBe(2);
-  const widths = measurements.map((option) => option.width);
-  expect(Math.max(...widths) - Math.min(...widths)).toBeLessThanOrEqual(1);
-  for (let index = 0; index < measurements.length; index += 2) {
-    const left = measurements[index]!;
-    const right = measurements[index + 1];
-    if (right) {
-      expect(right.y).toBeCloseTo(left.y, 0);
-      expect(right.x).toBeGreaterThan(left.x + left.width - 1);
+  for (const [index, button] of measurements.entries()) {
+    expect(button.width, button.label).toBeGreaterThan(0);
+    expect(button.height, button.label).toBeGreaterThan(0);
+    expect(button.withinGroup, button.label).toBe(true);
+    expect(button.clipsLabel, button.label).toBe(false);
+    for (const other of measurements.slice(index + 1)) {
+      const overlaps =
+        Math.min(button.right, other.right) - Math.max(button.left, other.left) > 1 &&
+        Math.min(button.bottom, other.bottom) - Math.max(button.top, other.top) > 1;
+      expect(overlaps, `${button.label} / ${other.label}`).toBe(false);
     }
-    if (index > 0) expect(left.y).toBeGreaterThan(measurements[index - 2]!.y);
   }
-  for (const option of measurements) {
-    expect(option.height, option.label ?? '').toBeGreaterThanOrEqual(55.9);
-    expect(option.icon, option.label ?? '').toBeDefined();
-    expect(option.icon!.width).toBeCloseTo(44, 1);
-    expect(option.icon!.height).toBeCloseTo(32, 1);
-    expect(option.previewFits, option.label ?? '').toBe(true);
-    expect(option.copy!.x).toBeGreaterThan(option.icon!.right);
-    expect(option.copy!.left).toBeCloseTo(measurements[0]!.copy!.left, 1);
-    expect(option.clippedText, option.label ?? '').toEqual([]);
-    if (option.expectedRatio !== undefined)
-      expect(option.drawingRatio, option.label ?? '').toBeCloseTo(option.expectedRatio, 2);
-  }
-  await expectSingleLineOptions(list, ['由模型根据提示词和素材决定']);
 }
 
-/** 读取选中控件 SVG 的真实矩形尺寸，确认缩小图标槽后仍保留原始横纵比例。 */
-async function expectSelectedAspectPreview(field: Locator, horizontal: number, vertical: number) {
-  const drawing = field.locator('.node-quick-editor-aspect-preview rect');
+async function expectAspectPreview(button: Locator, expectedRatio: number) {
+  const drawing = button.locator('.node-quick-editor-aspect-preview rect');
   await expect(drawing).toBeVisible();
   const ratio = await drawing.evaluate((element) => {
     const bounds = element.getBoundingClientRect();
     return bounds.width / bounds.height;
   });
-  expect(ratio).toBeCloseTo(horizontal / vertical, 2);
+  expect(ratio).toBeCloseTo(expectedRatio, 2);
+}
+
+async function expectAspectSelected(group: Locator, name: string) {
+  await expect(group.getByRole('button', { name, exact: true })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await expect(group.locator('button[aria-pressed="true"]')).toHaveCount(1);
 }
 
 test.afterEach(async ({ page }, testInfo) => {
@@ -368,28 +311,27 @@ test.afterEach(async ({ page }, testInfo) => {
 });
 
 for (const presentation of ['快捷', '完整'] as const) {
-  test(`${presentation}参数页的秒数浮卡不被父面板遮挡，滑块、自动及清除可操作`, async ({
+  test(`${presentation}参数页内嵌时长支持键盘、自动和清除，Escape 关闭参数页`, async ({
     page,
     baseURL,
   }, testInfo) => {
     const fixture = await installFixture(page, baseURL);
     const panel = await openParameters(page, presentation);
-    const trigger = panel.getByRole('button', { name: /^时长（秒）：/ });
-    await trigger.click();
-    const card = page.getByRole('dialog', { name: '视频时长', exact: true });
+    const card = panel.getByRole('group', { name: '视频时长', exact: true });
+    const input = card.getByRole('spinbutton', { name: '自定义时长（秒）', exact: true });
     const slider = card.getByRole('slider', { name: '视频时长（秒）', exact: true });
     const automatic = card.getByRole('button', { name: '自动时长', exact: true });
     const clear = card.getByRole('button', { name: '清除时长', exact: true });
     await expect(slider).toHaveClass(/ant-slider-handle/);
     await expect(slider).toHaveAttribute('aria-valuemin', '5');
-    await expect(slider).toHaveAttribute('aria-valuemax', '30');
+    await expect(slider).toHaveAttribute('aria-valuemax', '45');
     await expect(slider).toHaveAttribute('aria-orientation', 'horizontal');
     await expect(slider).toHaveAttribute('aria-valuenow', '5');
-    for (const control of [slider, automatic, clear]) await expectUnobstructed(control);
+    for (const control of [slider, input, automatic, clear]) await expectUnobstructed(control);
     await page.screenshot({ path: testInfo.outputPath('duration-open.png'), fullPage: true });
     await slider.press('End');
-    await expect(slider).toHaveAttribute('aria-valuenow', '30');
-    await expect.poll(() => fixture.parameters()?.duration).toBe(30);
+    await expect(slider).toHaveAttribute('aria-valuenow', '45');
+    await expect.poll(() => fixture.parameters()?.duration).toBe(45);
     await expect(panel).toBeVisible();
     await slider.press('Home');
     await expect(slider).toHaveAttribute('aria-valuenow', '5');
@@ -401,23 +343,22 @@ for (const presentation of ['快捷', '完整'] as const) {
     await expect.poll(() => fixture.parameters()?.duration).toBe(12);
     await automatic.click();
     await expect.poll(() => fixture.parameters()?.duration).toBe(-1);
-    await expect(trigger).toHaveAccessibleName('时长（秒）：自动');
-    await trigger.click();
+    await expect(input).toHaveValue('-1');
+    await expect(panel).toBeVisible();
     await expect(slider).toHaveAttribute('aria-valuenow', '10');
     await expect(automatic).toHaveAttribute('aria-pressed', 'true');
     await clear.click();
     await expect.poll(() => fixture.parameters()?.duration).toBeUndefined();
-    await expect(trigger).toHaveAccessibleName('时长（秒）：未设置');
-    await trigger.click();
+    await expect(input).toHaveValue('');
+    await expect(panel).toBeVisible();
     await expect(slider).toHaveAttribute('aria-valuenow', '10');
     await expect(clear).toBeDisabled();
     await slider.press('Home');
     for (let second = 5; second < 12; second++) await slider.press('ArrowRight');
     await expect.poll(() => fixture.parameters()?.duration).toBe(12);
     await slider.press('Escape');
-    await expect(card).toBeHidden();
-    await expect(trigger).toBeFocused();
-    await expect(panel).toBeVisible();
+    await expect(panel).toBeHidden();
+    await expect(page.getByRole('button', { name: '媒体参数', exact: true })).toBeFocused();
     if (presentation === '完整')
       await expect(page.locator('.node-quick-editor-dialog')).toBeVisible();
     expect(fixture.errors).toEqual([]);
@@ -425,46 +366,54 @@ for (const presentation of ['快捷', '完整'] as const) {
   });
 
   for (const modelAlias of ['wan3.0-video', 'minimax-h3']) {
-    test(`${presentation} ${modelAlias} 固定比例与短说明不换行，清晰度仍紧凑排列`, async ({
+    test(`${presentation} ${modelAlias} 参数卡内直接选择比例，清晰度仍紧凑排列`, async ({
       page,
       baseURL,
     }, testInfo) => {
       const fixture = await installFixture(page, baseURL, modelAlias);
       const panel = await openParameters(page, presentation);
-      await panel.getByRole('combobox', { name: /^视频比例：/ }).click();
-      const ratios = page.getByRole('listbox', { name: '视频比例选项', exact: true });
-      await expectSingleLineOptions(ratios, ['由模型根据提示词和素材决定']);
+      const ratios = panel.getByRole('group', { name: '视频比例', exact: true });
+      await expectAspectSelected(ratios, '16:9');
       if (modelAlias === 'minimax-h3') {
-        for (const label of ['16:9', '21:9', '摄影横向', '标准横向', '超宽屏'])
-          await expect(ratios.getByText(label, { exact: true })).toBeVisible();
+        for (const name of ['16:9', '21:9', '3:2', '4:3'])
+          await expect(ratios.getByRole('button', { name, exact: true })).toBeVisible();
       }
       await page.screenshot({ path: testInfo.outputPath('ratios-open.png'), fullPage: true });
-      const target = ratios.getByRole('option', {
-        name: modelAlias === 'minimax-h3' ? /^21:9/ : /^自动比例/,
-      });
+      const name = modelAlias === 'minimax-h3' ? '21:9' : '自动比例';
+      const target = ratios.getByRole('button', { name, exact: true });
       await expectUnobstructed(target);
       await target.click();
+      await expectAspectSelected(ratios, name);
+      await expect(panel).toBeVisible();
+      await expect(page.getByRole('listbox', { name: '视频比例选项', exact: true })).toHaveCount(0);
       await expect
         .poll(() => fixture.parameters()?.aspectRatio)
         .toBe(modelAlias === 'minimax-h3' ? '21:9' : 'adaptive');
-      await panel.getByRole('combobox', { name: /^视频清晰度：/ }).click();
-      const resolutions = page.getByRole('listbox', { name: '视频清晰度选项', exact: true });
-      await expectSingleLineOptions(resolutions);
-      const rows = await resolutions
-        .getByRole('option')
-        .evaluateAll((options) =>
-          options.map((option) => Math.round(option.getBoundingClientRect().y)),
-        );
-      expect(rows).toHaveLength(3);
-      expect(new Set(rows).size).toBe(1);
-      await resolutions.getByRole('option', { name: /^1080p/i }).click();
-      await expect.poll(() => fixture.parameters()?.resolution).toBe('1080p');
-      await panel.getByRole('combobox', { name: /^视频清晰度：/ }).click();
-      await expect(resolutions).toBeVisible();
-      await page.keyboard.press('Escape');
-      await expect(resolutions).toBeHidden();
+      const resolutions = panel.getByRole('group', { name: '视频清晰度', exact: true });
+      const options = resolutions.getByRole('button', { name: /^\d+[pk]$/i });
+      await expect(options).toHaveText(['480p', '720p', '768p', '1080p', '2K', '4K']);
+      await expect(resolutions).toBeInViewport({ ratio: 1 });
+      const optionsFit = await options.evaluateAll((buttons) =>
+        buttons.every((button) => button.scrollWidth <= button.clientWidth + 1),
+      );
+      expect(optionsFit).toBe(true);
+      const initialResolution = resolutions.getByRole('button', {
+        name: modelAlias === 'minimax-h3' ? '768p' : '720p',
+        exact: true,
+      });
+      const highDefinition = resolutions.getByRole('button', { name: '1080p', exact: true });
+      await expect(initialResolution).toHaveAttribute('aria-pressed', 'true');
+      await expectUnobstructed(highDefinition);
+      await highDefinition.press('Enter');
+      await expect(highDefinition).toBeFocused();
+      await expect(highDefinition).toHaveAttribute('aria-pressed', 'true');
+      await expect(initialResolution).toHaveAttribute('aria-pressed', 'false');
       await expect(panel).toBeVisible();
-      await page.keyboard.press('Escape');
+      await expect(page.getByRole('listbox', { name: '视频清晰度选项', exact: true })).toHaveCount(
+        0,
+      );
+      await expect.poll(() => fixture.parameters()?.resolution).toBe('1080p');
+      await highDefinition.press('Escape');
       await expect(panel).toBeHidden();
       await expect(page.getByRole('button', { name: '媒体参数', exact: true })).toBeFocused();
       if (presentation === '完整')
@@ -474,6 +423,36 @@ for (const presentation of ['快捷', '完整'] as const) {
     });
   }
 }
+
+test('历史 2160p 视频保留摘要和保存值，修改比例并刷新后仍为旧档', async ({ page, baseURL }) => {
+  const initial = { resolution: '2160p', aspectRatio: '16:9', duration: 5 };
+  const fixture = await installFixture(page, baseURL, 'wan3.0-video', 'video', initial);
+  const summary = page.getByRole('button', { name: '媒体参数', exact: true });
+  await expect(summary).toHaveText('2160p · 16:9 · 5s');
+  const panel = await openParameters(page, '快捷');
+  const resolutions = panel.getByRole('group', { name: '视频清晰度', exact: true });
+  await expect(resolutions.getByRole('button', { name: '2160p', exact: true })).toHaveCount(0);
+  await expect(resolutions.getByRole('button', { name: '4K', exact: true })).toHaveAttribute(
+    'aria-pressed',
+    'false',
+  );
+  expect(fixture.parameters()).toStrictEqual(initial);
+  expect(fixture.requests.filter((request) => request.method === 'PATCH')).toEqual([]);
+
+  const ratios = panel.getByRole('group', { name: '视频比例', exact: true });
+  await ratios.getByRole('button', { name: '9:16', exact: true }).click();
+  await expectAspectSelected(ratios, '9:16');
+  const saved = { ...initial, aspectRatio: '9:16' };
+  await expect.poll(() => fixture.parameters()).toStrictEqual(saved);
+  await expect(summary).toHaveText('2160p · 9:16 · 5s');
+
+  await page.reload();
+  await selectParameterNode(page);
+  await expect(summary).toHaveText('2160p · 9:16 · 5s');
+  expect(fixture.parameters()).toStrictEqual(saved);
+  expect(fixture.errors).toEqual([]);
+  expect(fixture.requests.filter((request) => request.method === 'POST')).toEqual([]);
+});
 
 for (const presentation of ['快捷', '完整'] as const) {
   test(`${presentation}模型搜索逐字刷新，不依赖失焦，回车只选中匹配模型`, async ({
@@ -571,99 +550,134 @@ test('模型长名称保持单列完整换行，不受短枚举排版影响', as
 
 for (const width of [1440, 1366]) {
   for (const presentation of ['快捷', '完整'] as const) {
-    test(
-      width + ' PC ' + presentation + '图片四档像素分辨率等宽，末项换行不拉满',
-      async ({ page, baseURL }, info) => {
-        await page.setViewportSize({ width, height: 900 });
-        const fixture = await installFixture(page, baseURL, 'synthetic-image', 'image');
-        const panel = await openParameters(page, presentation);
-        await panel.getByRole('combobox', { name: /^图片分辨率：/ }).click();
-        const list = page.getByRole('listbox', { name: '图片分辨率选项', exact: true });
-        const options = list.getByRole('option');
-        await expect(options).toHaveCount(4);
-        await expectSingleLineOptions(list);
-        const widths = await options.evaluateAll((elements) =>
-          elements.map((element) => element.getBoundingClientRect().width),
-        );
-        expect(Math.max(...widths) - Math.min(...widths)).toBeLessThanOrEqual(1);
-        await page.screenshot({
-          path: info.outputPath('image-resolution-four-options.png'),
-          animations: 'disabled',
-        });
-        const largestSize = list.getByRole('option', { name: /^3840\s*×\s*2160/ });
-        await expectUnobstructed(largestSize);
-        await largestSize.click();
-        await expect.poll(() => fixture.parameters()?.size).toBe('3840x2160');
-        await expect(panel.getByRole('combobox', { name: /^图片分辨率：/ })).toHaveAccessibleName(
-          '图片分辨率：3840 × 2160',
-        );
-        expect(fixture.errors).toEqual([]);
-        expect(fixture.requests.filter((request) => request.method === 'POST')).toEqual([]);
-      },
-    );
+    test(`${width} PC ${presentation}图片三档分辨率直接选择并按档位保存`, async ({
+      page,
+      baseURL,
+    }, info) => {
+      await page.setViewportSize({ width, height: 900 });
+      const fixture = await installFixture(page, baseURL, 'synthetic-image', 'image', {
+        aspectRatio: '16:9',
+      });
+      const panel = await openParameters(page, presentation);
+      const group = panel.getByRole('group', { name: '图片分辨率', exact: true });
+      const tiers = ['1K', '2K', '4K'];
+      const buttons = group.getByRole('button');
+      await expect(buttons).toHaveText(tiers);
+      await expect(group.getByText('未设置', { exact: true })).toBeVisible();
+      await expect(group.locator('button[aria-pressed="true"]')).toHaveCount(0);
+      expect(fixture.requests.filter((request) => request.method === 'PATCH')).toEqual([]);
+      await expect(group).toBeInViewport({ ratio: 1 });
+      const bounds = await buttons.evaluateAll((elements) =>
+        elements.map((element) => {
+          const { x, y, width } = element.getBoundingClientRect();
+          return { x, y, width };
+        }),
+      );
+      expect(new Set(bounds.map(({ y }) => Math.round(y))).size).toBe(1);
+      const widths = bounds.map(({ width }) => width);
+      expect(Math.max(...widths) - Math.min(...widths)).toBeLessThanOrEqual(1);
+      expect(bounds[1]!.x).toBeGreaterThan(bounds[0]!.x + bounds[0]!.width);
+      expect(bounds[2]!.x).toBeGreaterThan(bounds[1]!.x + bounds[1]!.width);
+      await page.screenshot({
+        path: info.outputPath('image-resolution-three-tiers.png'),
+        animations: 'disabled',
+      });
+      for (const tier of tiers) {
+        const button = group.getByRole('button', { name: tier, exact: true });
+        await expectUnobstructed(button);
+        await button.click();
+        await expect(button).toHaveAttribute('aria-pressed', 'true');
+        await expect(group.locator('button[aria-pressed="true"]')).toHaveCount(1);
+        await expect(panel.getByLabel('请求尺寸')).toHaveText(tier);
+        await expect(panel).toBeVisible();
+        await expect(
+          page.getByRole('listbox', { name: '图片分辨率选项', exact: true }),
+        ).toHaveCount(0);
+        await expect
+          .poll(() => fixture.parameters())
+          .toStrictEqual({ size: tier, aspectRatio: '16:9' });
+      }
+      expect(fixture.errors).toEqual([]);
+      expect(fixture.requests.filter((request) => request.method === 'POST')).toEqual([]);
+    });
   }
 }
 
-test('固定图片模型的比例禁用说明完整换行，灰色图标及键盘保留原参数', async ({
-  page,
-  baseURL,
-}, info) => {
+test('固定图片的历史尺寸在打开参数卡和键盘浏览比例时保持原样', async ({ page, baseURL }) => {
   const fixture = await installFixture(page, baseURL, 'gpt-image-1', 'image', {
     size: '1024x1024',
   });
   const panel = await openParameters(page, '快捷');
-  const trigger = panel.getByRole('combobox', { name: '图片比例：1:1', exact: true });
-  await trigger.click();
-  const ratios = page.getByRole('listbox', { name: '图片比例选项', exact: true });
-  const disabled = ratios.getByRole('option', { name: /^9:16/ });
-  await expect(disabled).toHaveAttribute('aria-disabled', 'true');
-  await disabled.scrollIntoViewIfNeeded();
-  const description = disabled.locator('small');
-  await expect(description).toHaveText('当前模型不支持此比例对应的像素尺寸');
-  await page.locator('.node-parameter-aspect-options:visible').screenshot({
-    path: info.outputPath('aspect-disabled-description.png'),
-    animations: 'disabled',
-  });
-  const text = await description.evaluate((element) => {
-    const range = document.createRange();
-    range.selectNodeContents(element);
-    const option = element.closest('[role="option"]')!.getBoundingClientRect();
-    const rects = Array.from(range.getClientRects());
-    return {
-      lines: rects.length,
-      clipped:
-        element.scrollWidth > element.clientWidth + 1 ||
-        element.scrollHeight > element.clientHeight + 1 ||
-        rects.some(
-          (rect) =>
-            rect.x < option.x - 1 ||
-            rect.right > option.right + 1 ||
-            rect.y < option.y - 1 ||
-            rect.bottom > option.bottom + 1,
-        ),
-    };
-  });
-  expect(text.lines).toBeGreaterThan(1);
-  expect(text.clipped).toBe(false);
-  const colors = await disabled.evaluate((element) => ({
-    option: getComputedStyle(element).color,
-    icon: getComputedStyle(element.querySelector('.node-quick-editor-aspect-preview rect')!).stroke,
-  }));
-  expect(colors.icon).toBe(colors.option);
-  await disabled.click({ force: true });
-  await expect(trigger).toHaveAccessibleName('图片比例：1:1');
-  await trigger.press('ArrowDown');
-  const selected = ratios.getByRole('option', { name: /^1:1/ });
-  await expect(selected).toHaveAttribute('aria-selected', 'true');
-  await expect(trigger).toHaveAttribute(
-    'aria-activedescendant',
-    (await selected.getAttribute('id'))!,
-  );
-  await trigger.press('Escape');
-  await expect(ratios).toBeHidden();
-  await expect(trigger).toBeFocused();
+  const ratios = panel.getByRole('group', { name: '图片比例', exact: true });
+  await expectAspectSelected(ratios, '1:1');
+  await ratios.getByRole('button', { name: '1:1', exact: true }).focus();
+  await page.keyboard.press('Tab');
+  await expect(ratios.locator('button:focus')).toHaveCount(1);
+  await expectAspectSelected(ratios, '1:1');
+  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await expect(page.getByRole('button', { name: '媒体参数', exact: true })).toBeFocused();
   expect(fixture.parameters()).toEqual({ size: '1024x1024' });
   expect(fixture.requests.filter((request) => request.method === 'PATCH')).toEqual([]);
+  expect(fixture.errors).toEqual([]);
+  expect(fixture.requests.filter((request) => request.method === 'POST')).toEqual([]);
+});
+
+test('完整图片编辑器按已有像素尺寸换算比例，键盘选择后保存并刷新回显', async ({
+  page,
+  baseURL,
+}) => {
+  const fixture = await installFixture(page, baseURL, 'synthetic-image', 'image', {
+    size: '1024x1024',
+  });
+  const panel = await openParameters(page, '完整');
+  const ratios = panel.getByRole('group', { name: '图片比例', exact: true });
+  await expectAspectSelected(ratios, '1:1');
+  expect(fixture.requests.filter((request) => request.method === 'PATCH')).toEqual([]);
+
+  await ratios.getByRole('button', { name: '16:9', exact: true }).click();
+  await expectAspectSelected(ratios, '16:9');
+  await expect(panel).toBeVisible();
+  await expect.poll(() => fixture.parameters()).toStrictEqual({ size: '1024x576' });
+
+  const portrait = ratios.getByRole('button', { name: '9:16', exact: true });
+  await portrait.press('Enter');
+  await expect(portrait).toBeFocused();
+  await expectAspectSelected(ratios, '9:16');
+  await expect(panel).toBeVisible();
+  await expect.poll(() => fixture.parameters()).toStrictEqual({ size: '576x1024' });
+
+  await page.reload();
+  await selectParameterNode(page);
+  await openParameters(page, '完整');
+  await expectAspectSelected(ratios, '9:16');
+  expect(fixture.parameters()).toStrictEqual({ size: '576x1024' });
+  expect(fixture.errors).toEqual([]);
+  expect(fixture.requests.filter((request) => request.method === 'POST')).toEqual([]);
+});
+
+test('Midjourney 参数卡顶部直接选择比例并在刷新后保留独立 MJ 参数', async ({ page, baseURL }) => {
+  const midjourney = { stylize: 150, chaos: 10 };
+  const fixture = await installFixture(page, baseURL, 'Midjourney v8.2-2K', 'image', {
+    size: '2K',
+    aspectRatio: '16:9',
+    midjourney,
+  });
+  const panel = await openParameters(page, '快捷');
+  const ratios = panel.getByRole('group', { name: '图片比例', exact: true });
+  await expectAspectSelected(ratios, '16:9');
+  await ratios.getByRole('button', { name: '9:16', exact: true }).click();
+  await expectAspectSelected(ratios, '9:16');
+  await expect(panel).toBeVisible();
+  await expect(page.getByRole('listbox', { name: '图片比例选项', exact: true })).toHaveCount(0);
+  await expect
+    .poll(() => fixture.parameters())
+    .toEqual({ size: '2K', aspectRatio: '9:16', midjourney });
+  await page.reload();
+  await selectParameterNode(page);
+  await openParameters(page, '快捷');
+  await expectAspectSelected(ratios, '9:16');
+  expect(fixture.parameters()?.midjourney).toEqual(midjourney);
   expect(fixture.errors).toEqual([]);
   expect(fixture.requests.filter((request) => request.method === 'POST')).toEqual([]);
 });
@@ -675,7 +689,7 @@ for (const viewport of [
   for (const presentation of ['快捷', '完整'] as const) {
     for (const mediaType of ['image', 'video'] as const) {
       const mediaLabel = mediaType === 'image' ? '图片' : '视频';
-      test(`${viewport.width}×${viewport.height} ${presentation}${mediaLabel}比例双列左图右文，保存及键盘不改变节点尺寸`, async ({
+      test(`${viewport.width}×${viewport.height} ${presentation}${mediaLabel}比例按钮布局完整，保存及键盘不改变节点尺寸`, async ({
         page,
         baseURL,
       }, info) => {
@@ -689,85 +703,53 @@ for (const viewport of [
         );
         const node = page.locator('.react-flow__node[data-id="parameter-node"]');
         const initialBounds = (await node.boundingBox())!;
-        let panel = await openParameters(page, presentation);
-        let trigger = panel.getByRole('combobox', { name: new RegExp(`^${mediaLabel}比例：`) });
-        let field = panel.locator('.node-parameter-select').filter({
-          has: page.getByRole('combobox', { name: new RegExp(`^${mediaLabel}比例：`) }),
-        });
-        await expect(trigger).toHaveAccessibleName(`${mediaLabel}比例：未设置`);
-        await expect(field.getByText('未设置', { exact: true })).toBeVisible();
-        await expect(field.locator('.node-quick-editor-aspect-preview')).toHaveCount(0);
+        const panel = await openParameters(page, presentation);
+        const ratios = panel.getByRole('group', { name: `${mediaLabel}比例`, exact: true });
+        const landscape = ratios.getByRole('button', { name: '16:9', exact: true });
+        const portrait = ratios.getByRole('button', { name: '9:16', exact: true });
+        await expect(ratios.locator('button[aria-pressed="true"]')).toHaveCount(0);
         expect(fixture.requests.filter((request) => request.method === 'PATCH')).toEqual([]);
-        await trigger.click();
-        const ratios = page.getByRole('listbox', { name: `${mediaLabel}比例选项`, exact: true });
         await expectAspectLayout(ratios);
         if (mediaType === 'video') {
-          const automatic = ratios.getByRole('option', { name: /^自动比例/ });
-          expect(
-            await automatic
-              .locator('.node-quick-editor-aspect-preview rect')
-              .evaluate((element) => getComputedStyle(element).strokeDasharray),
-          ).not.toBe('none');
+          const automatic = ratios.getByRole('button', { name: '自动比例', exact: true });
+          await expect(automatic).toBeVisible();
+          await expect(automatic.locator('.node-quick-editor-aspect-preview rect')).not.toHaveCSS(
+            'stroke-dasharray',
+            'none',
+          );
         }
         await page.screenshot({
-          path: info.outputPath('aspect-two-columns-open.png'),
+          path: info.outputPath('aspect-buttons.png'),
           animations: 'disabled',
           fullPage: true,
         });
-        const landscape = ratios.getByRole('option', { name: /^16:9/ });
         await expectUnobstructed(landscape);
         await landscape.click();
-        await expect(ratios).toBeHidden();
-        await expect(trigger).toHaveAccessibleName(`${mediaLabel}比例：16:9`);
-        await expect(
-          field.locator('.node-parameter-aspect-selection').getByText('16:9', { exact: true }),
-        ).toBeVisible();
-        await expect(field.locator('.node-quick-editor-aspect-icon')).toHaveCount(1);
-        await expectSelectedAspectPreview(field, 16, 9);
-        await expect
-          .poll(() =>
-            mediaType === 'image' ? fixture.parameters()?.size : fixture.parameters()?.aspectRatio,
-          )
-          .toBe(mediaType === 'image' ? '1024x576' : '16:9');
-        await trigger.press('ArrowDown');
-        await expect(ratios).toBeVisible();
-        await expect(field.locator('.ant-select-content-has-value')).toHaveCSS('opacity', '1');
-        await page.screenshot({
-          path: info.outputPath('aspect-selected-open.png'),
-          animations: 'disabled',
-          fullPage: true,
-        });
-        await page.locator('.node-parameter-aspect-options:visible').screenshot({
-          path: info.outputPath('aspect-popup.png'),
-          animations: 'disabled',
-        });
-        await trigger.press('ArrowDown');
-        await trigger.press('Enter');
-        await expect(ratios).toBeHidden();
-        await expect(trigger).toHaveAccessibleName(`${mediaLabel}比例：9:16`);
-        await expect
-          .poll(() =>
-            mediaType === 'image' ? fixture.parameters()?.size : fixture.parameters()?.aspectRatio,
-          )
-          .toBe(mediaType === 'image' ? '576x1024' : '9:16');
-        await trigger.press('ArrowDown');
-        await expect(ratios.getByRole('option', { name: /^9:16/ })).toHaveAttribute(
-          'aria-selected',
-          'true',
-        );
-        await trigger.press('Escape');
-        await expect(ratios).toBeHidden();
-        await expect(trigger).toBeFocused();
+        await expectAspectSelected(ratios, '16:9');
+        await expectAspectPreview(landscape, 16 / 9);
         await expect(panel).toBeVisible();
+        await expect(
+          page.getByRole('listbox', { name: `${mediaLabel}比例选项`, exact: true }),
+        ).toHaveCount(0);
+        await expect.poll(() => fixture.parameters()).toStrictEqual({ aspectRatio: '16:9' });
+        await portrait.focus();
+        await expect(portrait).toBeFocused();
+        await page.keyboard.press('Enter');
+        await expectAspectSelected(ratios, '9:16');
+        await expectAspectPreview(portrait, 9 / 16);
+        await expect(landscape).toHaveAttribute('aria-pressed', 'false');
+        await expect(panel).toBeVisible();
+        await expect(portrait).toBeFocused();
+        await expect.poll(() => fixture.parameters()).toStrictEqual({ aspectRatio: '9:16' });
+        await page.keyboard.press('Escape');
+        await expect(panel).toBeHidden();
+        await expect(page.getByRole('button', { name: '媒体参数', exact: true })).toBeFocused();
         await page.reload();
         await selectParameterNode(page);
-        panel = await openParameters(page, presentation);
-        trigger = panel.getByRole('combobox', { name: `${mediaLabel}比例：9:16`, exact: true });
-        field = panel.locator('.node-parameter-select').filter({
-          has: page.getByRole('combobox', { name: `${mediaLabel}比例：9:16`, exact: true }),
-        });
-        await expect(trigger).toBeVisible();
-        await expectSelectedAspectPreview(field, 9, 16);
+        await openParameters(page, presentation);
+        await expectAspectSelected(ratios, '9:16');
+        expect(fixture.parameters()).toStrictEqual({ aspectRatio: '9:16' });
+        await expectAspectPreview(portrait, 9 / 16);
         await page.screenshot({
           path: info.outputPath('aspect-selected-restored.png'),
           animations: 'disabled',

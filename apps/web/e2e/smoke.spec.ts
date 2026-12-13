@@ -2443,7 +2443,7 @@ test('未设类型默认时新节点沿用同类模型及凭据，刷新后保�
 test('模型目录首个有效清晰度比例和默认 10 秒写入新节点，保存刷新与生成提交保持一致', async ({
   page,
 }) => {
-  /** 清晰度比例采用目录首项，时长固定默认 10 秒；保存与提交不得改成目录首个秒数。 */
+  /** 清晰度跳过目录旧档后采用首项，比例采用目录首项，时长默认 10 秒。 */
   await page.route('**/v1/models*', (route) =>
     json(route, {
       models: [
@@ -2453,7 +2453,7 @@ test('模型目录首个有效清晰度比例和默认 10 秒写入新节点，�
           credentialId: fixtureCredentialId,
           mediaTypes: ['video'],
           capabilities: {
-            resolutions: ['360p', '720p', '2160p'],
+            resolutions: ['360p', '1440p', '2160p', '720p'],
             aspectRatios: ['1:1', '4:3', '16:9'],
             durations: [2, 6, 10],
           },
@@ -2472,9 +2472,27 @@ test('模型目录首个有效清晰度比例和默认 10 秒写入新节点，�
   await focusCanvas(page);
   await page.getByRole('button', { name: '新建视频生成节点' }).click();
   const editor = page.locator('.node-quick-editor');
-  await expect(editor.getByRole('button', { name: '媒体参数', exact: true })).toHaveText(
-    '360p · 1:1 · 10s',
-  );
+  const summary = editor.getByRole('button', { name: '媒体参数', exact: true });
+  const panel = page.getByRole('region', { name: '生成参数', exact: true });
+  const resolutions = panel.getByRole('group', { name: '视频清晰度', exact: true });
+  const defaultResolution = resolutions.getByRole('button', { name: '720p', exact: true });
+  const defaultRatio = panel
+    .getByRole('group', { name: '视频比例', exact: true })
+    .getByRole('button', { name: '1:1', exact: true });
+  await expect(summary).toHaveText('720p · 1:1 · 10s');
+  await summary.click();
+  await expect(resolutions.getByRole('button', { name: /^\d+[pk]$/i })).toHaveText([
+    '480p',
+    '720p',
+    '768p',
+    '1080p',
+    '2K',
+    '4K',
+  ]);
+  await expect(defaultResolution).toHaveAttribute('aria-pressed', 'true');
+  await expect(defaultRatio).toHaveAttribute('aria-pressed', 'true');
+  await panel.getByRole('button', { name: '收起媒体参数', exact: true }).click();
+  await expect(panel).toBeHidden();
   const saved = page.waitForResponse((response) => {
     if (
       response.request().method() !== 'PATCH' ||
@@ -2490,15 +2508,18 @@ test('模型目录首个有效清晰度比例和默认 10 秒写入新节点，�
   const savedCanvas = ((await (await saved).json()) as { canvas: CanvasDocument }).canvas;
   const savedNode = savedCanvas.nodes.at(-1)!;
   expect(savedNode.data.parameters).toEqual({
-    resolution: '360p',
+    resolution: '720p',
     aspectRatio: '1:1',
     duration: 10,
   });
   await page.reload();
   await page.locator('.flow-generate-node').last().click();
-  await expect(editor.getByRole('button', { name: '媒体参数', exact: true })).toHaveText(
-    '360p · 1:1 · 10s',
-  );
+  await expect(summary).toHaveText('720p · 1:1 · 10s');
+  await summary.click();
+  await expect(defaultResolution).toHaveAttribute('aria-pressed', 'true');
+  await expect(defaultRatio).toHaveAttribute('aria-pressed', 'true');
+  await panel.getByRole('button', { name: '收起媒体参数', exact: true }).click();
+  await expect(panel).toBeHidden();
   const submitted = page.waitForRequest(
     (request) =>
       request.method() === 'POST' &&
@@ -2709,18 +2730,18 @@ test('四类节点都可以填写提示词、运行并显示对应结果预览',
     }
     if (mediaType === '视频') {
       await page.getByRole('button', { name: '媒体参数', exact: true }).click();
-      await page.getByRole('button', { name: '时长（秒）：10 秒', exact: true }).click();
-      const slider = page
-        .getByRole('dialog', { name: '视频时长', exact: true })
+      const durationPanel = page.getByRole('region', { name: '生成参数', exact: true });
+      const slider = durationPanel
+        .getByRole('group', { name: '视频时长', exact: true })
         .getByRole('slider', { name: '视频时长（秒）', exact: true });
-      await expect(slider).toHaveAttribute('aria-invalid', 'true');
-      await expect(page.getByRole('button', { name: '生成', exact: true })).toBeDisabled();
+      await expect(slider).toHaveAttribute('aria-valuenow', '10');
+      await expect(slider).toHaveAttribute('aria-invalid', 'false');
       await slider.press('Home');
       for (let second = 5; second < 8; second++) await slider.press('ArrowRight');
       await expect(slider).toHaveAttribute('aria-valuenow', '8');
       await expect(slider).toHaveAttribute('aria-invalid', 'false');
       await slider.press('Escape');
-      await page.keyboard.press('Escape');
+      await expect(durationPanel).toBeHidden();
     }
     await page.getByRole('button', { name: '生成', exact: true }).click();
     if (audioRunRequest) {
@@ -2817,16 +2838,22 @@ test('PC 音频参数显式输入、保存恢复并提交，桌面截图无布�
   await editor.locator('textarea').fill('Playwright 音频参数保存恢复');
   await editor.getByRole('button', { name: '媒体参数', exact: true }).click();
   await expect(voice).toHaveValue('');
-  await expect(voice).toHaveAttribute('required', '');
+  await expect(voice).not.toHaveAttribute('required');
   await expect(speed).toHaveValue('');
-  await expect(editor.getByRole('combobox', { name: '音频格式：MP3' })).toBeVisible();
-  await expect(run).toBeDisabled();
+  const panel = editor.getByRole('region', { name: '生成参数', exact: true });
+  const formats = panel.getByRole('group', { name: '音频格式', exact: true });
+  const mp3 = formats.getByRole('button', { name: 'MP3', exact: true });
+  const wav = formats.getByRole('button', { name: 'WAV', exact: true });
+  await expect(mp3).toHaveAttribute('aria-pressed', 'true');
+  await expect(run).toBeEnabled();
   await voice.fill(syntheticVoice);
-  await editor.getByRole('combobox', { name: /^音频格式：/ }).click();
-  await editor.getByRole('option', { name: 'WAV', exact: true }).click();
+  await wav.click();
+  await expect(wav).toHaveAttribute('aria-pressed', 'true');
+  await expect(mp3).toHaveAttribute('aria-pressed', 'false');
   await speed.fill('4.001');
-  await expect(speed).toHaveAttribute('aria-invalid', 'true');
-  await expect(run).toBeDisabled();
+  await expect(speed).toHaveValue('4.001');
+  await expect(speed).toHaveAttribute('aria-invalid', 'false');
+  await expect(run).toBeEnabled();
   await speed.fill('0.25');
   await expect(run).toBeEnabled();
   await speed.fill('4');
@@ -2856,14 +2883,14 @@ test('PC 音频参数显式输入、保存恢复并提交，桌面截图无布�
   await nodeByLabel(page, '音频生成节点').click();
   await editor.getByRole('button', { name: '媒体参数', exact: true }).click();
   await expect(voice).toHaveValue(syntheticVoice);
-  await expect(editor.getByRole('combobox', { name: '音频格式：WAV' })).toBeVisible();
+  await expect(wav).toHaveAttribute('aria-pressed', 'true');
+  await expect(mp3).toHaveAttribute('aria-pressed', 'false');
   await expect(speed).toHaveValue('1.25');
   await expect(run).toBeEnabled();
 
-  /** 音频参数按两列排列，语速换行，同时保留较长音色的可编辑宽度。 */
-  const panel = editor.getByRole('region', { name: '生成参数' });
+  /** 音色、格式组和语速各占一行，按钮保留在参数面板宽度内。 */
   const boxes = [];
-  for (const control of [voice, editor.getByRole('combobox', { name: /^音频格式：/ }), speed]) {
+  for (const control of [voice, formats, speed]) {
     await control.scrollIntoViewIfNeeded();
     const box = await control.boundingBox();
     const panelBox = await panel.boundingBox();
@@ -2873,10 +2900,11 @@ test('PC 音频参数显式输入、保存恢复并提交，桌面截图无布�
     boxes.push(box!);
   }
   expect(boxes[0].width).toBeCloseTo(boxes[1].width, 0);
-  expect(boxes[0].y).toBeCloseTo(boxes[1].y, 0);
+  expect(boxes[2].width).toBeCloseTo(boxes[1].width, 0);
+  expect(boxes[1].y).toBeGreaterThan(boxes[0].y + boxes[0].height);
   expect(boxes[2].y).toBeGreaterThan(boxes[1].y + boxes[1].height);
-  expect(boxes[0].x + boxes[0].width).toBeLessThan(boxes[1].x);
-  expect(boxes[0].x).toBeCloseTo(boxes[2].x, 0);
+  expect(boxes[0].x).toBeCloseTo(boxes[1].x, 0);
+  expect(boxes[2].x).toBeCloseTo(boxes[1].x, 0);
   /** 保留可直接查看的 PNG 文件，附件引用文件而不内嵌截图字节。 */
   const audioScreenshotPath = testInfo.outputPath('audio-desktop.png');
   await page.screenshot({ path: audioScreenshotPath, fullPage: false, animations: 'disabled' });
@@ -2887,7 +2915,7 @@ test('PC 音频参数显式输入、保存恢复并提交，桌面截图无布�
 
   await voice.fill('   ');
   await expect(voice).toHaveValue('');
-  await expect(run).toBeDisabled();
+  await expect(run).toBeEnabled();
   await voice.fill(syntheticVoice);
   const submittedRequest = page.waitForRequest(
     (request) =>
@@ -2974,26 +3002,30 @@ for (const model of [
     const panel = page.getByRole('region', { name: '生成参数', exact: true });
     if (model === 'minimax-h3' || model === 'MiniMax-H3') {
       // 合成目录没有声明能力，两个别名都展示通用参数，模式不由模型名决定。
-      await panel.getByRole('combobox', { name: /^视频清晰度：/ }).click();
-      const resolutions = page.getByRole('listbox', { name: '视频清晰度选项', exact: true });
-      for (const label of ['360p', '480p', '720p', '768p', '1080p', '1440p', '2160p']) {
-        await expect(resolutions.getByRole('option', { name: label, exact: true })).toBeEnabled();
+      const resolutions = panel.getByRole('group', { name: '视频清晰度', exact: true });
+      const commonResolutions = ['480p', '720p', '768p', '1080p', '2K', '4K'];
+      const shortcuts = resolutions.getByRole('button', { name: /^\d+[pk]$/i });
+      await expect(shortcuts).toHaveText(commonResolutions);
+      for (const label of commonResolutions) {
+        await expect(resolutions.getByRole('button', { name: label, exact: true })).toBeEnabled();
       }
-      await resolutions.getByRole('option', { name: '2160p', exact: true }).click();
-      await expect(panel.getByRole('combobox', { name: '视频清晰度：2160p' })).toBeVisible();
-      await panel.getByRole('combobox', { name: /^视频比例：/ }).click();
-      const ratios = page.getByRole('listbox', { name: '视频比例选项', exact: true });
-      for (const ratio of ['16:9', '9:16', '1:1', '2:3', '3:2', '3:4', '4:3', '21:9', '自动比例']) {
-        await expect(ratios.getByRole('option', { name: new RegExp(`^${ratio}`) })).toBeEnabled();
+      const highDefinition = resolutions.getByRole('button', { name: '4K', exact: true });
+      await highDefinition.click();
+      await expect(highDefinition).toHaveAttribute('aria-pressed', 'true');
+      await expect(panel).toBeVisible();
+      const ratios = panel.getByRole('group', { name: '视频比例', exact: true });
+      for (const name of ['16:9', '9:16', '1:1', '2:3', '3:2', '3:4', '4:3', '21:9', '自动比例']) {
+        const ratio = ratios.getByRole('button', { name, exact: true });
+        await expect(ratio).toBeVisible();
+        await expect(ratio).toBeEnabled();
       }
-      await page.keyboard.press('Escape');
-      await expect.poll(() => savedVideos.at(-1)?.parameters?.resolution).toBe('2160p');
+      await expect(page.getByRole('listbox', { name: '视频比例选项', exact: true })).toHaveCount(0);
+      await expect.poll(() => savedVideos.at(-1)?.parameters?.resolution).toBe('4k');
     } else if (model === 'wan3.0-video') {
-      const duration = panel.getByRole('button', { name: /^时长（秒）：/ });
-      await expect(duration).toHaveAccessibleName('时长（秒）：10 秒');
-      await duration.click();
-      const card = page.getByRole('dialog', { name: '视频时长', exact: true });
-      const slider = card.getByRole('slider', { name: '视频时长（秒）', exact: true });
+      const duration = panel.getByRole('group', { name: '视频时长', exact: true });
+      const input = duration.getByRole('spinbutton', { name: '自定义时长（秒）', exact: true });
+      await expect(input).toHaveValue('10');
+      const slider = duration.getByRole('slider', { name: '视频时长（秒）', exact: true });
       await expect(slider).toBeVisible();
       await expect(slider).toHaveAttribute('aria-valuemin', '5');
       await expect(slider).toHaveAttribute('aria-valuemax', '45');
@@ -3006,12 +3038,15 @@ for (const model of [
             (node) => node.data.parameters?.duration === -1,
           ),
       );
-      await card.getByRole('button', { name: '自动时长', exact: true }).click();
+      const automatic = duration.getByRole('button', { name: '自动时长', exact: true });
+      await automatic.click();
       const automaticCanvas = (
         (await (await savedAutomaticDuration).json()) as { canvas: CanvasDocument }
       ).canvas;
       expect(automaticCanvas.nodes.at(-1)?.data.parameters?.duration).toBe(-1);
-      await expect(duration).toHaveAccessibleName('时长（秒）：自动');
+      await expect(input).toHaveValue('-1');
+      await expect(automatic).toHaveAttribute('aria-pressed', 'true');
+      await expect(panel).toBeVisible();
     }
 
     await expectOmniOnly(editor);
@@ -3100,8 +3135,11 @@ test('Moon 视频合同只允许已映射模式提交 Mock 生成', async ({ pag
   const grokEditor = await createVideoNode('grok-v1.5-video');
   await grokEditor.getByRole('button', { name: '媒体参数', exact: true }).click();
   const settings = page.getByRole('region', { name: '生成参数', exact: true });
-  await settings.getByRole('combobox', { name: /^视频清晰度：/ }).click();
-  await page.getByRole('option', { name: '1080P', exact: true }).click();
+  const fullHd = settings
+    .getByRole('group', { name: '视频清晰度', exact: true })
+    .getByRole('button', { name: '1080p', exact: true });
+  await fullHd.click();
+  await expect(fullHd).toHaveAttribute('aria-pressed', 'true');
   const grokRun = grokEditor.getByRole('button', { name: '生成', exact: true });
   await expect(grokRun).toBeEnabled();
   const grokResponse = page.waitForResponse(
@@ -3111,7 +3149,10 @@ test('Moon 视频合同只允许已映射模式提交 Mock 生成', async ({ pag
   );
   await grokRun.click();
   const grokRequest = (await grokResponse).request().postDataJSON() as Record<string, unknown>;
-  expect(grokRequest.modelAlias).toBe('grok-v1.5-video');
+  expect(grokRequest).toMatchObject({
+    modelAlias: 'grok-v1.5-video',
+    parameters: { resolution: '1080p' },
+  });
   expect(runRequests).toHaveLength(2);
 
   const model = grokEditor.getByRole('combobox', { name: /^模型：/ });
@@ -3148,19 +3189,20 @@ test('PC 视频仅显示清晰度比例时长，新建保存刷新与提交不�
   await editor.getByRole('button', { name: '媒体参数', exact: true }).click();
   await expect(width).toHaveCount(0);
   await expect(height).toHaveCount(0);
-  await expect(run).toBeDisabled();
-  await panel.getByRole('button', { name: '时长（秒）：10 秒', exact: true }).click();
-  const card = page.getByRole('dialog', { name: '视频时长', exact: true });
-  const slider = card.getByRole('slider', { name: '视频时长（秒）', exact: true });
+  await expect(run).toBeEnabled();
+  const duration = panel.getByRole('group', { name: '视频时长', exact: true });
+  const input = duration.getByRole('spinbutton', { name: '自定义时长（秒）', exact: true });
+  const slider = duration.getByRole('slider', { name: '视频时长（秒）', exact: true });
   await expect(slider).toHaveAttribute('aria-valuenow', '10');
-  await expect(slider).toHaveAttribute('aria-invalid', 'true');
-  await page.screenshot({ path: testInfo.outputPath('video-default-10-unsupported.png') });
+  await expect(slider).toHaveAttribute('aria-invalid', 'false');
+  await page.screenshot({ path: testInfo.outputPath('video-default-10.png') });
   await slider.press('Home');
   for (let second = 5; second < 8; second++) await slider.press('ArrowRight');
   await expect(slider).toHaveAttribute('aria-valuenow', '8');
   await expect(slider).toHaveAttribute('aria-invalid', 'false');
   await expect(run).toBeEnabled();
   await slider.press('Escape');
+  await expect(panel).toBeHidden();
   const savedDimensions = page.waitForResponse((response) => {
     if (
       response.request().method() !== 'PATCH' ||
@@ -3184,15 +3226,23 @@ test('PC 视频仅显示清晰度比例时长，新建保存刷新与提交不�
   await editor.getByRole('button', { name: '媒体参数', exact: true }).click();
   await expect(width).toHaveCount(0);
   await expect(height).toHaveCount(0);
-  await expect(panel.getByRole('button', { name: '时长（秒）：8 秒', exact: true })).toBeVisible();
-  await expect(panel.getByRole('combobox', { name: '视频清晰度：360p' })).toBeVisible();
-  await expect(panel.getByRole('combobox', { name: '视频比例：1:1' })).toBeVisible();
+  await expect(input).toHaveValue('8');
+  await expect(
+    panel
+      .getByRole('group', { name: '视频清晰度', exact: true })
+      .getByRole('button', { name: '480p', exact: true }),
+  ).toHaveAttribute('aria-pressed', 'true');
+  await expect(
+    panel
+      .getByRole('group', { name: '视频比例', exact: true })
+      .getByRole('button', { name: '1:1', exact: true }),
+  ).toHaveAttribute('aria-pressed', 'true');
   await testInfo.attach('video-dimensions-desktop-1440x1000', {
     body: await page.screenshot({ fullPage: false, animations: 'disabled' }),
     contentType: 'image/png',
   });
 
-  await expect(panel.getByRole('button', { name: '时长（秒）：8 秒', exact: true })).toBeVisible();
+  await expect(input).toHaveValue('8');
   await expect(run).toBeEnabled();
   const submittedRequest = page.waitForRequest(
     (request) =>
@@ -3203,7 +3253,7 @@ test('PC 视频仅显示清晰度比例时长，新建保存刷新与提交不�
   expect((await submittedRequest).postDataJSON().parameters).toEqual({
     prompt: 'Playwright 视频参数',
     duration: 8,
-    resolution: '360p',
+    resolution: '480p',
     aspectRatio: '1:1',
   });
   await expect(page.getByRole('status').filter({ hasText: '视频生成节点 已完成' })).toBeVisible();
@@ -3236,69 +3286,56 @@ for (const viewport of [
     const editor = page.locator('.node-quick-editor');
     await editor.getByRole('textbox', { name: '提示词' }).fill('镜头缓缓掠过山间，晨光照亮林梢。');
     const summary = editor.getByRole('button', { name: '媒体参数', exact: true });
-    await expect(summary).toHaveText('360p · 1:1 · 10s');
+    await expect(summary).toHaveText('480p · 1:1 · 10s');
     const panel = page.getByRole('region', { name: '生成参数', exact: true });
     await expect(panel).toBeHidden();
     const before = await editor.boundingBox();
     await summary.click();
     await expect(panel).toBeVisible();
     expect((await editor.boundingBox())!.height).toBeCloseTo(before!.height, 0);
-    /** PC 参数按两列排列，时长换行；基础移动验收仍要求不溢出。 */
-    const resolution = panel.getByRole('combobox', { name: /视频清晰度/ });
-    const ratio = panel.getByRole('combobox', { name: /视频比例：/ });
-    const duration = panel.getByRole('button', { name: /^时长（秒）：/ });
-    if (viewport.width >= 1024) {
-      /** Select 的 combobox 是带内边距的内部输入；按外层参数格核验动画后的对齐。 */
-      await expect(async () => {
-        const controlBoxes = await Promise.all(
-          [resolution, ratio, duration].map((control) =>
-            control.evaluate((element) => {
-              const { x, y, width, height } = element
-                .closest('.node-parameter-select')!
-                .getBoundingClientRect();
-              return { x, y, width, height };
-            }),
-          ),
-        );
-        expect(Math.abs(controlBoxes[0]!.y - controlBoxes[1]!.y)).toBeLessThanOrEqual(3);
-        expect(controlBoxes[2]!.y).toBeGreaterThan(controlBoxes[1]!.y + controlBoxes[1]!.height);
-        expect(controlBoxes[0]!.x + controlBoxes[0]!.width).toBeLessThan(controlBoxes[1]!.x);
-        expect(controlBoxes[0]!.x).toBeCloseTo(controlBoxes[2]!.x, 0);
-      }).toPass({ timeout: 5_000 });
-    }
-    await resolution.click();
-    const resolutionMenu = page.getByRole('listbox', { name: '视频清晰度选项', exact: true });
-    await expect(resolutionMenu).toBeVisible();
-    /** 点击后向上展示，菜单无需撑大参数页且可直接点击。 */
+    const ratios = panel.getByRole('group', { name: '视频比例', exact: true });
+    await expect(ratios.getByRole('button', { name: '1:1', exact: true })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    const resolution = panel.getByRole('group', { name: '视频清晰度', exact: true });
+    const duration = panel.getByRole('group', { name: '视频时长', exact: true });
+    const hd = resolution.getByRole('button', { name: '720p', exact: true });
+    const slider = duration.getByRole('slider', { name: '视频时长（秒）', exact: true });
+    /** 三组直接显示在参数卡内，纵向排列且横向不溢出。 */
     await expect(async () => {
-      const [menuBox, triggerTop] = await Promise.all([
-        resolutionMenu.boundingBox(),
-        resolution.evaluate((element) => element.closest('.ant-select')!.getBoundingClientRect().y),
-      ]);
-      expect(menuBox!.y + menuBox!.height).toBeLessThanOrEqual(triggerTop);
-      expect(menuBox!.x).toBeGreaterThanOrEqual(0);
-      expect(menuBox!.x + menuBox!.width).toBeLessThanOrEqual(viewport.width);
+      const [panelBox, ratioBox, resolutionBox, durationBox] = await Promise.all(
+        [panel, ratios, resolution, duration].map((control) => control.boundingBox()),
+      );
+      expect(ratioBox!.y + ratioBox!.height).toBeLessThanOrEqual(resolutionBox!.y + 1);
+      expect(resolutionBox!.y + resolutionBox!.height).toBeLessThanOrEqual(durationBox!.y + 1);
+      for (const box of [ratioBox!, resolutionBox!, durationBox!]) {
+        expect(box.x).toBeGreaterThanOrEqual(Math.max(panelBox!.x - 1, 0));
+        expect(box.x + box.width).toBeLessThanOrEqual(
+          Math.min(panelBox!.x + panelBox!.width + 1, viewport.width),
+        );
+      }
     }).toPass({ timeout: 5_000 });
+    await hd.click();
+    await expect(hd).toHaveAttribute('aria-pressed', 'true');
+    await expect(panel).toBeVisible();
+    await expect(page.getByRole('listbox', { name: '视频清晰度选项', exact: true })).toHaveCount(0);
     await page.screenshot({
-      path: testInfo.outputPath('parameters-hover-upward.png'),
+      path: testInfo.outputPath('parameters-inline-video.png'),
       animations: 'disabled',
     });
-    await resolutionMenu.getByRole('option', { name: '720p', exact: true }).click();
-    await panel.getByRole('combobox', { name: /视频比例：/ }).click();
-    await page
-      .getByRole('listbox', { name: '视频比例选项', exact: true })
-      .getByRole('option', { name: /^16:9/ })
-      .click();
-    await duration.click();
-    const slider = page
-      .getByRole('dialog', { name: '视频时长', exact: true })
-      .getByRole('slider', { name: '视频时长（秒）', exact: true });
+    const wideRatio = ratios.getByRole('button', { name: '16:9', exact: true });
+    await wideRatio.click();
+    await expect(wideRatio).toHaveAttribute('aria-pressed', 'true');
+    await expect(panel).toBeVisible();
+    await expect(page.getByRole('listbox', { name: '视频比例选项', exact: true })).toHaveCount(0);
     await slider.press('Home');
     for (let second = 5; second < 8; second++) await slider.press('ArrowRight');
     await expect(slider).toHaveAttribute('aria-valuenow', '8');
     await slider.press('Escape');
+    await expect(panel).toBeHidden();
+    await expect(summary).toBeFocused();
     await page.mouse.move(1, 1);
-    await panel.getByRole('button', { name: '收起媒体参数' }).click();
     await expect(summary).toHaveText('720p · 16:9 · 8s');
     for (const theme of ['明亮', '深色']) {
       await selectTheme(page, theme);

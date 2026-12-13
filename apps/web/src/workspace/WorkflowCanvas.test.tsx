@@ -14,6 +14,7 @@ import {
   type InternalNode,
   type IsValidConnection,
   type OnMove,
+  type Viewport,
 } from '@xyflow/react';
 import { memo, useContext } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -74,7 +75,8 @@ const reactFlowMock = vi.hoisted(() => ({
   fitView: vi.fn(() => Promise.resolve(true)),
   onMoveStart: undefined as (() => void) | undefined,
   onMove: undefined as OnMove | undefined,
-  onMoveEnd: undefined as (() => void) | undefined,
+  onMoveEnd: undefined as ((event?: null, viewport?: Viewport) => void) | undefined,
+  publishViewport: undefined as ((viewport: Viewport) => void) | undefined,
   onConnectStart: undefined as
     ((event: MouseEvent, params: Record<string, unknown>) => void) | undefined,
   onConnectEnd: undefined as
@@ -92,20 +94,37 @@ const reactFlowMock = vi.hoisted(() => ({
 vi.mock('@xyflow/react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@xyflow/react')>();
   const React = await import('react');
+  const getState = () => ({
+    transform: [reactFlowMock.viewportX, reactFlowMock.viewportY, reactFlowMock.viewportZoom] as [
+      number,
+      number,
+      number,
+    ],
+    domNode: reactFlowMock.domNode,
+    snapToGrid: reactFlowMock.snapToGrid,
+    snapGrid: reactFlowMock.snapGrid,
+    nodes: reactFlowMock.nodes,
+    nodeLookup: reactFlowMock.nodeLookup,
+    panZoom: true,
+    fitViewQueued: false,
+  });
+  type StoreState = ReturnType<typeof getState>;
+  const listeners = new Set<(state: StoreState, previous: StoreState) => void>();
   const storeApi = {
     setState: reactFlowMock.setState,
-    getState: () => ({
-      transform: [reactFlowMock.viewportX, reactFlowMock.viewportY, reactFlowMock.viewportZoom] as [
-        number,
-        number,
-        number,
-      ],
-      domNode: reactFlowMock.domNode,
-      snapToGrid: reactFlowMock.snapToGrid,
-      snapGrid: reactFlowMock.snapGrid,
-      nodes: reactFlowMock.nodes,
-      nodeLookup: reactFlowMock.nodeLookup,
-    }),
+    getState,
+    subscribe: (listener: (state: StoreState, previous: StoreState) => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+  reactFlowMock.publishViewport = ({ x, y, zoom }) => {
+    const previous = getState();
+    reactFlowMock.viewportX = x;
+    reactFlowMock.viewportY = y;
+    reactFlowMock.viewportZoom = zoom;
+    const next = getState();
+    listeners.forEach((listener) => listener(next, previous));
   };
 
   function ReactFlow({
@@ -141,6 +160,8 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     defaultEdgeOptions,
     edgeTypes,
     minZoom,
+    fitView,
+    defaultViewport,
     fitViewOptions,
     deleteKeyCode,
     children,
@@ -161,7 +182,7 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     onPaneClick?: () => void;
     onMoveStart?: () => void;
     onMove?: OnMove;
-    onMoveEnd?: () => void;
+    onMoveEnd?: (event?: null, viewport?: Viewport) => void;
     onPaneContextMenu?: React.MouseEventHandler<HTMLDivElement>;
     onSelectionContextMenu?: React.MouseEventHandler<HTMLDivElement>;
     selectionOnDrag?: boolean;
@@ -184,6 +205,8 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     connectionLineComponent?: React.ComponentType<ConnectionLineComponentProps>;
     isValidConnection?: IsValidConnection;
     minZoom?: number;
+    fitView?: boolean;
+    defaultViewport?: Viewport;
     fitViewOptions?: { minZoom?: number };
     deleteKeyCode?: string | null;
     children?: React.ReactNode;
@@ -229,6 +252,8 @@ vi.mock('@xyflow/react', async (importOriginal) => {
         data-edge-types={Object.keys(edgeTypes ?? {}).join(',')}
         data-default-edge-style={JSON.stringify(defaultEdgeOptions?.style ?? null)}
         data-fit-view-min-zoom={String(minZoom)}
+        data-auto-fit-view={String(fitView)}
+        data-default-viewport={JSON.stringify(defaultViewport)}
         data-fit-view-options={JSON.stringify(fitViewOptions ?? null)}
         data-library-delete-key={String(deleteKeyCode)}
       >
@@ -303,6 +328,7 @@ vi.mock('@xyflow/react', async (importOriginal) => {
 });
 
 import { WorkflowCanvas, type WorkflowCanvasProps } from './WorkflowCanvas';
+import { readCanvasViewport, writeCanvasViewport } from './canvas-viewport-memory';
 
 const generateNode = {
   id: 'node-generate',
@@ -416,6 +442,68 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe('WorkflowCanvas 视口记忆', () => {
+  it('优先恢复视口，无记录的项目自动适配，切回时恢复切出前的值', () => {
+    const initial = { x: -310, y: 40, zoom: 0.35 };
+    const latest = { x: 220, y: -80, zoom: 1.1 };
+    writeCanvasViewport('viewport-project-a', initial);
+    const props = createProps({ viewportMemoryKey: 'viewport-project-a' });
+    const view = render(<WorkflowCanvas {...props} />);
+    expect(screen.getByTestId('react-flow')).toHaveAttribute('data-auto-fit-view', 'false');
+    expect(screen.getByTestId('react-flow')).toHaveAttribute(
+      'data-default-viewport',
+      JSON.stringify(initial),
+    );
+    act(() => reactFlowMock.publishViewport?.(latest));
+    view.rerender(<WorkflowCanvas {...props} viewportMemoryKey="viewport-project-b" />);
+    expect(readCanvasViewport('viewport-project-a')).toEqual(latest);
+    expect(screen.getByTestId('react-flow')).toHaveAttribute('data-auto-fit-view', 'true');
+    expect(screen.getByTestId('react-flow')).not.toHaveAttribute('data-default-viewport');
+    const other = { x: 11, y: 22, zoom: 0.75 };
+    act(() => reactFlowMock.publishViewport?.(other));
+    view.rerender(<WorkflowCanvas {...props} />);
+    expect(readCanvasViewport('viewport-project-b')).toEqual(other);
+    expect(screen.getByTestId('react-flow')).toHaveAttribute('data-auto-fit-view', 'false');
+    expect(screen.getByTestId('react-flow')).toHaveAttribute(
+      'data-default-viewport',
+      JSON.stringify(latest),
+    );
+  });
+
+  it('移动结束、隐藏、失焦、pagehide 和卸载时保存最后有效视口', () => {
+    const key = 'viewport-lifecycle';
+    const props = createProps({ viewportMemoryKey: key });
+    const view = render(<WorkflowCanvas {...props} />);
+    const first = { x: 30, y: -50, zoom: 0.6 };
+    act(() => reactFlowMock.onMoveEnd?.(null, first));
+    expect(readCanvasViewport(key)).toEqual(first);
+
+    const next = { x: 31, y: -51, zoom: 0.7 };
+    act(() => reactFlowMock.publishViewport?.(next));
+    expect(readCanvasViewport(key)).toEqual(first);
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    fireEvent(document, new Event('visibilitychange'));
+    expect(readCanvasViewport(key)).toEqual(next);
+
+    const blurred = { x: 32, y: -52, zoom: 0.8 };
+    act(() => reactFlowMock.publishViewport?.(blurred));
+    fireEvent(window, new Event('blur'));
+    expect(readCanvasViewport(key)).toEqual(blurred);
+
+    const hidden = { x: 33, y: -53, zoom: 1.1 };
+    act(() => reactFlowMock.publishViewport?.(hidden));
+    fireEvent(window, new Event('pagehide'));
+    expect(readCanvasViewport(key)).toEqual(hidden);
+
+    const beforeUnmount = { x: 34, y: -54, zoom: 1.2 };
+    act(() => reactFlowMock.publishViewport?.(beforeUnmount));
+    act(() => reactFlowMock.publishViewport?.({ x: Infinity, y: 0, zoom: 1 }));
+    act(() => reactFlowMock.publishViewport?.({ x: 10, y: 10, zoom: 3 }));
+    view.unmount();
+    expect(readCanvasViewport(key)).toEqual(beforeUnmount);
+  });
+});
+
 describe('WorkflowCanvas 点击聚焦', () => {
   function setupFocus({ zoom = 0.35, width = 1000, height = 720, nodes = [sourceNode] } = {}) {
     reactFlowMock.getZoom.mockReturnValue(zoom);
@@ -455,6 +543,48 @@ describe('WorkflowCanvas 点击聚焦', () => {
     expect(x).toBe(250);
     expect(y).toBeCloseTo(287.27);
     expect(options).toEqual({ zoom: 1.1, duration: 220 });
+  });
+
+  it.each(['prompt', 'recreation'])('低缩放首次只选中和放大，第二次才打开 %s', async (type) => {
+    const node = {
+      ...generateNode,
+      selected: false,
+      ...(type === 'recreation' && { type: 'video' }),
+      data: {
+        ...generateNode.data,
+        ...(type === 'recreation' && { mediaType: 'video', videoRecreationDraft: true }),
+      },
+    } as AssetFlowNode;
+    const user = userEvent.setup();
+    reactFlowMock.getZoom.mockReturnValue(0.35);
+    reactFlowMock.nodeProbe = () => <span>可点击正文</span>;
+    const props = createProps({ nodes: [node] });
+    const screenView = render(<WorkflowCanvas {...props} />);
+    vi.spyOn(screen.getByTestId('react-flow'), 'getBoundingClientRect').mockReturnValue(
+      createMockRect(0, 0, 1000, 720),
+    );
+    const body = screen.getByText('可点击正文');
+    await user.click(body);
+    expect(props.onNodeSelect).toHaveBeenCalledExactlyOnceWith(node);
+    expect(reactFlowMock.setCenter).toHaveBeenCalledOnce();
+    screenView.rerender(<WorkflowCanvas {...props} selectedNode={node} />);
+    expect(document.querySelector('.quick-editor-overlay')).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: /短视频复刻/ })).not.toBeInTheDocument();
+
+    await user.keyboard('{Alt>}');
+    await user.click(body);
+    await user.keyboard('{/Alt}');
+    expect(document.querySelector('.quick-editor-overlay')).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: /短视频复刻/ })).not.toBeInTheDocument();
+
+    reactFlowMock.getZoom.mockReturnValue(1.1);
+    await user.click(body);
+    expect(reactFlowMock.setCenter).toHaveBeenCalledOnce();
+    if (type === 'recreation') {
+      await waitFor(() => expect(screen.getByRole('dialog', { name: /短视频复刻/ })).toBeVisible());
+    } else {
+      await waitFor(() => expect(document.querySelector('.quick-editor-overlay')).toBeVisible());
+    }
   });
 
   it.each([0.85, 1, 1.6])('缩放为 %s 时照常选择，视口保持原位', async (zoom) => {

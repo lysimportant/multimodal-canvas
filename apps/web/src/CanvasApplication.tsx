@@ -223,6 +223,7 @@ import { SettingsPanel } from './workspace/SettingsPanel';
 import { TopbarEditTools } from './workspace/CanvasToolFlyout';
 import { AppearancePicker } from './workspace/AppearancePicker';
 import { WorkflowCanvas } from './workspace/WorkflowCanvas';
+import { canvasViewportMemoryKey } from './workspace/canvas-viewport-memory';
 import {
   createNodeRunControlStore,
   type NodeRunControlStore,
@@ -958,6 +959,16 @@ export function WorkspaceApp({
   );
   const [canvasRevision, setCanvasRevision] = useState(0);
   const [isCanvasReady, setIsCanvasReady] = useState(false);
+  const [hydratedViewportMemoryKey, setHydratedViewportMemoryKey] = useState<string>();
+  const currentViewportMemoryKey = canvasViewportMemoryKey(authUser?.id, projectId);
+  const viewportMemoryKey =
+    isCanvasReady &&
+    !isProjectLoading &&
+    projectId === route.projectId &&
+    projectId === initialProject.id &&
+    currentViewportMemoryKey === hydratedViewportMemoryKey
+      ? currentViewportMemoryKey
+      : undefined;
   const settingsTriggerRef = useRef<HTMLButtonElement>(null);
   const commandPaletteTriggerRef = useRef<HTMLButtonElement>(null);
   const uploadInputRef = useRef<FilePickerHandle>(null);
@@ -2220,6 +2231,7 @@ export function WorkspaceApp({
           }));
         }
       }
+      setHydratedViewportMemoryKey(canvasViewportMemoryKey(authUser?.id, projectId));
       setSaveState('已同步外部更新');
     },
     [
@@ -2340,6 +2352,7 @@ export function WorkspaceApp({
 
   const loadProjectCanvas = useCallback(
     async (requestedProjectId?: string, project?: ProjectSummary) => {
+      setHydratedViewportMemoryKey(undefined);
       setIsCanvasReady(false);
       setIsProjectLoading(true);
       clearTimeout(latestCanvasRetryRef.current);
@@ -2451,6 +2464,7 @@ export function WorkspaceApp({
         historyRef.current = new CanvasHistory();
         resizingNodeIdsRef.current.clear();
         canvasDirtyRef.current = Boolean(localDraft);
+        setHydratedViewportMemoryKey(canvasViewportMemoryKey(authUser?.id, currentProjectId));
         if (recoveredDraft) {
           setSaveState('已恢复本地草稿');
         } else if (localDraft) {
@@ -2488,6 +2502,7 @@ export function WorkspaceApp({
             historyRef.current = new CanvasHistory();
             resizingNodeIdsRef.current.clear();
             canvasDirtyRef.current = true;
+            setHydratedViewportMemoryKey(canvasViewportMemoryKey(authUser?.id, fallbackProjectId));
           }
         } catch {
           setUnreadableCanvasDraft(true);
@@ -7144,6 +7159,7 @@ export function WorkspaceApp({
           />
           <WorkflowCanvas
             projectId={projectId ?? undefined}
+            {...(viewportMemoryKey ? { viewportMemoryKey } : {})}
             promptSkills={skillLibraryQuery.data ?? []}
             skillLibraryLoading={skillLibraryQuery.isPending}
             skillLibraryError={

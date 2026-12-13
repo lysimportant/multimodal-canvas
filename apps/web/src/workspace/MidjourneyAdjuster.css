@@ -1,0 +1,190 @@
+/* 覆盖浮层库按触发器写入的行内坐标，避免窄屏或上下空间不足时翻转出界。 */
+.ant-popover.mj-adjuster-overlay {
+  position: fixed !important;
+  inset: 0 !important;
+  width: fit-content;
+  height: fit-content;
+  margin: auto;
+  transform: none !important;
+}
+
+.mj-adjuster-overlay .node-quick-editor-parameter-popover {
+  width: min(472px, calc(100vw - 28px));
+  max-height: min(80dvh, calc(100dvh - 32px));
+  padding: 16px;
+}
+
+.node-quick-editor-settings .node-quick-editor-summary-button.mj-summary {
+  width: auto;
+  max-width: 100%;
+  padding-inline: 10px;
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+}
+.node-quick-editor-settings .mj-summary span {
+  display: inline;
+}
+.mj-adjuster-overlay .node-parameter-ratio-buttons {
+  display: grid;
+  grid-template-columns: repeat(9, minmax(0, 1fr));
+}
+
+.mj-adjuster {
+  color: var(--mc-text);
+  font-size: 13px;
+}
+.mj-advanced legend {
+  display: block;
+  color: var(--mc-text-strong);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 0;
+  margin-bottom: 8px;
+}
+.mj-adjuster button {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  color: var(--mc-text-muted);
+  padding: 0;
+  font: inherit;
+  cursor: pointer;
+  background: transparent;
+}
+.mj-adjuster button:hover {
+  color: var(--mc-text-strong);
+  background: var(--mc-surface-muted);
+}
+.mj-adjuster button[aria-pressed='true'] {
+  color: var(--mc-accent-strong);
+  background: color-mix(in srgb, var(--mc-accent) 12%, var(--mc-surface));
+  border-color: color-mix(in srgb, var(--mc-accent) 60%, transparent);
+  font-weight: 600;
+}
+.mj-advanced {
+  display: grid;
+  gap: 10px;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+.mj-row {
+  display: grid;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.mj-row:first-of-type:is(label) {
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 16px;
+}
+.mj-slider {
+  grid-template-columns: 1fr auto;
+  gap: 0;
+}
+.mj-adjuster input:not([type='range']) {
+  box-sizing: border-box;
+  min-width: 0;
+  height: 32px;
+  border: 1px solid var(--mc-border);
+  border-radius: 7px;
+  background: var(--mc-surface-soft);
+  font: inherit;
+  color: var(--mc-text);
+  padding: 0 8px;
+}
+.mj-slider input[type='number'] {
+  text-align: right;
+  width: 68px;
+  height: 24px;
+  padding: 0 2px;
+  appearance: textfield;
+  background: transparent;
+  border-color: transparent;
+  font-variant-numeric: tabular-nums;
+}
+.mj-slider input[type='number']::placeholder {
+  color: var(--mc-text);
+  opacity: 1;
+}
+.mj-slider input::-webkit-inner-spin-button {
+  appearance: none;
+}
+.mj-slider input[type='range'] {
+  grid-column: 1 / -1;
+  appearance: none;
+  width: 100%;
+  min-width: 0;
+  height: 24px;
+  margin: 0;
+  cursor: pointer;
+  /* 圆点中心只在轨道两端各内缩一个半径的区间内移动。 */
+  --mj-thumb-size: 14px;
+  --mj-fill: calc(var(--mj-thumb-size) / 2 + (100% - var(--mj-thumb-size)) * var(--mj-progress));
+  background: linear-gradient(
+      to right,
+      var(--mc-accent) var(--mj-fill),
+      var(--mc-border-strong) var(--mj-fill)
+    )
+    center / 100% 3px no-repeat;
+}
+.mj-slider input[type='range']::-webkit-slider-thumb {
+  appearance: none;
+  background: white;
+  width: var(--mj-thumb-size);
+  height: var(--mj-thumb-size);
+  border-radius: 50%;
+  box-shadow:
+    0 1px 4px #0004,
+    0 0 0 1px #0002;
+}
+.mj-slider input[type='range']::-moz-range-thumb {
+  background: white;
+  width: var(--mj-thumb-size);
+  height: var(--mj-thumb-size);
+  border-radius: 50%;
+  border: 0;
+  box-shadow:
+    0 1px 4px #0004,
+    0 0 0 1px #0002;
+}
+.mj-segments {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  background: var(--mc-surface-soft);
+  padding: 3px;
+  border-radius: 9px;
+}
+.mj-segments button {
+  min-height: 32px;
+}
+.mj-adjuster :is(button, input):focus-visible {
+  outline: 2px solid var(--mc-accent);
+  outline-offset: 0;
+}
+.mj-adjuster :disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+@media (max-width: 420px) {
+  .mj-adjuster-overlay .node-parameter-ratio-buttons {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 480px) {
+  .mj-adjuster-overlay .node-quick-editor-parameter-popover {
+    padding: 12px;
+  }
+  .mj-adjuster input:not([type='range']) {
+    font-size: 16px;
+  }
+  .mj-segments button {
+    min-height: 36px;
+  }
+}

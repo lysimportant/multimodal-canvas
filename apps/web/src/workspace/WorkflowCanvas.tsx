@@ -23,6 +23,7 @@ import {
   type OnConnectStartParams,
   type OnEdgesChange,
   type OnMove,
+  type Viewport,
   type OnNodesChange,
 } from '@xyflow/react';
 import { FileText, Group, LayoutGrid, Trash2, Upload } from 'lucide-react';
@@ -63,6 +64,7 @@ import type { AssetFlowNode, FlowEdge } from '../canvas-utils';
 import { getNewNodeDimensions } from '../canvas-utils';
 import { isNodeInViewport } from './viewport-visibility';
 import { CLICK_FOCUS_ZOOM_THRESHOLD, getCanvasClickFocus } from './canvas-click-focus';
+import { readCanvasViewport, writeCanvasViewport } from './canvas-viewport-memory';
 import { emptyNodeRunRecords, NodeRunStoreProvider } from './node-run-context';
 import { collectConnectedPromptAssets } from './connected-prompt-assets';
 import { isActiveRunStatus } from './empty-node-rules';
@@ -199,6 +201,11 @@ function hasClickFocusModifier(
 
 // Large persisted canvases must be able to fit below React Flow's default 0.5 zoom.
 const FIT_VIEW_MIN_ZOOM = 0.25;
+
+function isValidCanvasViewport({ x, y, zoom }: Viewport) {
+  return Number.isFinite(x) && Number.isFinite(y) && zoom >= FIT_VIEW_MIN_ZOOM && zoom <= 2;
+}
+
 /** 静态配置不随拖动重建，避免 React Flow 对每个新引用分别广播全图 store。 */
 const FLOW_FIT_VIEW_OPTIONS = { padding: 0.3, maxZoom: 1.1, minZoom: FIT_VIEW_MIN_ZOOM };
 /** 新连线保留既有默认路径与静止外观。 */
@@ -253,6 +260,8 @@ const REFERENCE_PICK_NOTICE =
 export type WorkflowCanvasProps = {
   /** 当前项目用于创建独立 Skill 优化任务。 */
   projectId?: string;
+  /** 当前画布的视口记忆键，省略时保持默认首次适配。 */
+  viewportMemoryKey?: string;
   /** 由用户级目录提供的内置与自定义技能。 */
   promptSkills?: NodeQuickEditorProps['promptSkills'];
   /** 技能工作台可从画布工具栏或节点编辑器打开。 */
@@ -441,8 +450,13 @@ export type WorkflowCanvasProps = {
   onOpenProjectHub: () => void;
 };
 
-export function WorkflowCanvas({
+export function WorkflowCanvas(props: WorkflowCanvasProps) {
+  return <WorkflowCanvasSession key={props.viewportMemoryKey} {...props} />;
+}
+
+function WorkflowCanvasSession({
   projectId,
+  viewportMemoryKey,
   promptSkills,
   onOpenSkillWorkbench,
   skillLibraryError,
@@ -551,6 +565,46 @@ export function WorkflowCanvas({
   useCanvasPageZoomLock();
   const { screenToFlowPosition, getNodesBounds, getZoom, setCenter, fitView } = useReactFlow();
   const flowStore = useStoreApi();
+  const [initialViewport] = useState(() => {
+    const saved =
+      viewportMemoryKey === undefined ? undefined : readCanvasViewport(viewportMemoryKey);
+    return saved && isValidCanvasViewport(saved) ? saved : undefined;
+  });
+  const latestViewport = useRef(initialViewport);
+  const persistViewport = useCallback(() => {
+    if (viewportMemoryKey !== undefined && latestViewport.current) {
+      writeCanvasViewport(viewportMemoryKey, latestViewport.current);
+    }
+  }, [viewportMemoryKey]);
+  useLayoutEffect(() => {
+    if (viewportMemoryKey === undefined) return;
+    // 在 React Flow 清理 store 前保存最后有效快照。逐帧只记录，不写存储。
+    const unsubscribe = flowStore.subscribe((state, previous) => {
+      if (
+        !state.panZoom ||
+        state.fitViewQueued ||
+        (state.transform === previous.transform &&
+          state.panZoom === previous.panZoom &&
+          state.fitViewQueued === previous.fitViewQueued)
+      )
+        return;
+      const [x, y, zoom] = state.transform;
+      const viewport = { x, y, zoom };
+      if (isValidCanvasViewport(viewport)) latestViewport.current = viewport;
+    });
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') persistViewport();
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', persistViewport);
+    return () => {
+      unsubscribe();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', persistViewport);
+      persistViewport();
+    };
+  }, [flowStore, persistViewport, viewportMemoryKey]);
+  const [focusOnlyNodeId, setFocusOnlyNodeId] = useState<string | null>(null);
   const [recreationDialogNodeId, setRecreationDialogNodeId] = useState<string | null>(null);
   /** 发生节点拖动后关闭提示词输入框，松手不再自动弹出，直到用户再次点击节点聚焦时才重新打开。 */
   const [editorClosedByDrag, setEditorClosedByDrag] = useState(false);
@@ -878,6 +932,9 @@ export function WorkflowCanvas({
     const nextSelectedId = selectedNode?.id ?? null;
     const prevSelectedId = previousSelectedIdRef.current;
     previousSelectedIdRef.current = nextSelectedId;
+    if (nextSelectedId !== prevSelectedId) {
+      setFocusOnlyNodeId((current) => (current === nextSelectedId ? current : null));
+    }
     if (isNodeDragging) {
       setEditorClosedByDrag(true);
     } else if (nextSelectedId !== prevSelectedId) {
@@ -898,6 +955,7 @@ export function WorkflowCanvas({
     !isNodeDragging &&
     !editorClosedByDrag &&
     editorCandidate &&
+    editorCandidate.id !== focusOnlyNodeId &&
     !batchProjection.views.get(editorCandidate.id)?.hidden
       ? editorCandidate
       : null;
@@ -1238,14 +1296,22 @@ export function WorkflowCanvas({
     canvasAreaRef.current?.classList.add('is-viewport-moving');
   }, [reportCanvasCenter]);
   /** 视口停止后校准最终中心，覆盖移动期间容器位置发生变化的情况。 */
-  const handleViewportMoveEnd = useCallback(() => {
-    viewportMoving.current = false;
-    canvasAreaRef.current?.classList.remove('is-viewport-moving');
-    reportCanvasCenter();
-  }, [reportCanvasCenter]);
+  const handleViewportMoveEnd = useCallback(
+    (_event: MouseEvent | TouchEvent | null, viewport?: Viewport) => {
+      viewportMoving.current = false;
+      canvasAreaRef.current?.classList.remove('is-viewport-moving');
+      reportCanvasCenter();
+      if (viewportMemoryKey !== undefined && viewport && isValidCanvasViewport(viewport)) {
+        latestViewport.current = viewport;
+      }
+      persistViewport();
+    },
+    [persistViewport, reportCanvasCenter, viewportMemoryKey],
+  );
   useEffect(() => {
-    window.addEventListener('blur', handleViewportMoveEnd);
-    return () => window.removeEventListener('blur', handleViewportMoveEnd);
+    const handleBlur = () => handleViewportMoveEnd(null);
+    window.addEventListener('blur', handleBlur);
+    return () => window.removeEventListener('blur', handleBlur);
   }, [handleViewportMoveEnd]);
 
   const handleCenterNode = useCallback(
@@ -1452,33 +1518,37 @@ export function WorkflowCanvas({
     [trackClickFocusMotion],
   );
 
-  const focusClickedNode = useCallback(
+  const consumePlainNodeClick = useCallback(
     (event: ReactMouseEvent, nodeId: string) => {
       const press = clickFocusPress.current;
       clickFocusPress.current = null;
-      if (
-        !press?.released ||
-        press.node.dataset.id !== nodeId ||
-        getClickFocusNode(event.target) !== press.node ||
-        event.defaultPrevented ||
-        event.button !== 0 ||
-        event.detail !== 1 ||
-        hasClickFocusModifier(event) ||
-        clickFocusBlocked()
-      ) {
-        return;
-      }
+      return Boolean(
+        press?.released &&
+        press.node.dataset.id === nodeId &&
+        getClickFocusNode(event.target) === press.node &&
+        !event.defaultPrevented &&
+        event.button === 0 &&
+        event.detail === 1 &&
+        !hasClickFocusModifier(event) &&
+        !clickFocusBlocked(),
+      );
+    },
+    [clickFocusBlocked],
+  );
 
+  const focusClickedNode = useCallback(
+    (nodeId: string) => {
       const zoom = getZoom();
-      if (!Number.isFinite(zoom) || zoom <= 0 || zoom >= CLICK_FOCUS_ZOOM_THRESHOLD) return;
+      if (!Number.isFinite(zoom) || zoom <= 0 || zoom >= CLICK_FOCUS_ZOOM_THRESHOLD) return false;
       const viewport = flowStore.getState().domNode ?? canvasAreaRef.current;
-      if (!viewport) return;
+      if (!viewport) return false;
       const focus = getCanvasClickFocus(getNodesBounds([nodeId]), viewport.getBoundingClientRect());
-      if (!focus) return;
+      if (!focus) return false;
       const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
       void setCenter(focus.x, focus.y, { zoom: focus.zoom, duration: reduceMotion ? 0 : 220 });
+      return true;
     },
-    [clickFocusBlocked, flowStore, getNodesBounds, getZoom, setCenter],
+    [flowStore, getNodesBounds, getZoom, setCenter],
   );
 
   /** 保持 React Flow 节点包装器的点击回调引用稳定，选择仍交给当前 App 回调。 */
@@ -1489,7 +1559,16 @@ export function WorkflowCanvas({
         return;
       }
       selectNodeByData(node.data, event);
-      focusClickedNode(event, node.id);
+      const plainClick = consumePlainNodeClick(event, node.id);
+      if (focusOnlyNodeId === node.id) {
+        if (!plainClick) return;
+        setFocusOnlyNodeId(null);
+      } else if (plainClick && focusClickedNode(node.id)) {
+        setFocusOnlyNodeId(node.id);
+        focusedRecreationNodeRef.current = node.id;
+        setRecreationDialogNodeId(null);
+        return;
+      }
       if (event.ctrlKey || event.metaKey || event.shiftKey) return;
       setEditorClosedByDrag(false);
       if (node.data.videoRecreation || node.data.videoRecreationDraft) {
@@ -1503,7 +1582,7 @@ export function WorkflowCanvas({
         setRecreationDialogNodeId(null);
       }
     },
-    [focusClickedNode, selectNodeByData],
+    [consumePlainNodeClick, focusClickedNode, focusOnlyNodeId, selectNodeByData],
   );
 
   /** App 的内联动作保持最新语义，但不因坐标刷新而广播整个节点树。 */
@@ -2182,7 +2261,8 @@ export function WorkflowCanvas({
                                                   onSelectionEnd={handleSelectionEnd}
                                                   multiSelectionKeyCode={FLOW_MULTI_SELECTION_KEYS}
                                                   onPaneClick={handlePaneClick}
-                                                  fitView
+                                                  defaultViewport={initialViewport}
+                                                  fitView={!initialViewport}
                                                   zoomOnPinch
                                                   minZoom={FIT_VIEW_MIN_ZOOM}
                                                   fitViewOptions={FLOW_FIT_VIEW_OPTIONS}

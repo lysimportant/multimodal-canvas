@@ -46,6 +46,8 @@ import {
   videoFamilyForModel,
   videoModeForPromptMentions,
   isGeminiChatImageModel,
+  isMidjourneyModel,
+  applyMidjourneyPrompt,
   yuanliuVideoContractForModel,
   resolveYuanliuVideoParameters,
   moonVideoContractForModel,
@@ -5489,6 +5491,8 @@ function providerParameters(
     prompt: _prompt,
     // `input` 是 provider-neutral 的音频提示词别名，会在下方映射到接口字段，不能重复透传。
     input: _input,
+    // Midjourney 使用最终提示词承载画布参数，不发送内部对象。
+    midjourney: _midjourney,
     ...providerParameters
   } = parameters;
   if (
@@ -6417,11 +6421,14 @@ function mapImageGenerationInputs(
         }
       : resolvePromptSource(snapshot, label, nodePrompt, 'image');
   const connectedPrompt = promptInputs.map((input) => inputTextValue(input, 'image')).join('\n');
+  const prompt =
+    promptSource.explicit && connectedPrompt
+      ? `${promptSource.value}\n${connectedPrompt}`
+      : connectedPrompt || promptSource.value;
   return {
-    prompt:
-      promptSource.explicit && connectedPrompt
-        ? `${promptSource.value}\n${connectedPrompt}`
-        : connectedPrompt || promptSource.value,
+    prompt: isMidjourneyModel(snapshot.modelAlias)
+      ? applyMidjourneyPrompt(prompt, snapshot.parameters.midjourney)
+      : prompt,
     images: orderedImages,
   };
 }
@@ -6973,6 +6980,19 @@ function endpointReferenceContent(
   });
 }
 
+/** Moon 官方家族来自精确合同，通用 Seedance 家族还需匹配标准型号命名。 */
+function usesLowercaseSeedanceKResolution(
+  modelAlias: string,
+  family: ReturnType<typeof videoFamilyForModel>,
+): boolean {
+  if (family === 'moon-seedance-2' || family === 'moon-seedance-2.5-official') return true;
+  if (family !== 'seedance-2' && family !== 'seedance-2.5') return false;
+  // 家族解析也接受第三方别名供素材编号使用，协议转换仅覆盖官方命名。
+  return /^(?:doubao-seedance-2-[05](?:-(?:fast|mini))?-\d{6}|seedance-2-0(?:-(?:fast|mini))?-official)$/i.test(
+    modelAlias.trim(),
+  );
+}
+
 /** 合并开放参数与既有视频协议映射，用户扩展字段、假值及额外媒体不被丢弃。 */
 function openVideoRequestBody(
   snapshot: RunSnapshot,
@@ -7019,9 +7039,8 @@ function openVideoRequestBody(
   const mappedMetadata = isRecord(mapped.metadata) ? mapped.metadata : {};
   const parameterMetadata = isRecord(parameters.metadata) ? parameters.metadata : {};
   const metadata = { ...mappedMetadata, ...parameterMetadata };
-  const strictMetadataRoles = ['moon-minimax-h3', 'minimax-h3'].includes(
-    videoFamilyForModel(snapshot.modelAlias),
-  );
+  const family = videoFamilyForModel(snapshot.modelAlias);
+  const strictMetadataRoles = family === 'moon-minimax-h3' || family === 'minimax-h3';
   const mappedContent = Array.isArray(mappedMetadata.content)
     ? normalizeVideoMetadataContent(mappedMetadata.content, strictMetadataRoles)
     : [];
@@ -7069,6 +7088,13 @@ function openVideoRequestBody(
   }
   if (extra.length)
     metadata.content = [...(Array.isArray(metadata.content) ? metadata.content : []), ...extra];
+  // 对最终出站对象的两个协议位置应用相同的大小写约定。
+  if (usesLowercaseSeedanceKResolution(snapshot.modelAlias, family)) {
+    for (const fields of [body, metadata]) {
+      if (fields.resolution === '2K' || fields.resolution === '4K')
+        fields.resolution = fields.resolution.toLowerCase();
+    }
+  }
   if (Object.keys(metadata).length) body.metadata = metadata;
   return body;
 }

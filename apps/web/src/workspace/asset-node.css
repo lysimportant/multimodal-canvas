@@ -190,20 +190,35 @@
   overflow: hidden;
 }
 
-/* 上下对称的轨道让主文案始终位于卡片中心，进度和停止按钮不挤动它。 */
-.flow-asset-node > .flow-node-placeholder.flow-node-runtime-state.flow-node-generation-card {
-  background: linear-gradient(
-    135deg,
-    color-mix(in srgb, var(--mc-accent) 16%, var(--mc-surface)),
-    var(--mc-surface-muted) 52%,
-    color-mix(in srgb, var(--mc-accent) 9%, var(--mc-surface))
-  );
-  color: var(--mc-text);
+/* 渐变直接绘制在生成卡片上，中心保持文字和进度所需的对比度。 */
+.flow-node-generation-card {
+  --generation-gradient: linear-gradient(125deg, #81d6bf, #d8f4ec 43%, #dce7fc 62%, #9daef1);
+}
+
+:is([data-theme='dark'], [data-theme='midnight']) .flow-node-generation-card {
+  --generation-gradient: linear-gradient(125deg, #12665e, #19393f 43%, #232e4b 62%, #51488d);
+}
+
+/* 覆盖音频占位的固定高度、边距和底色，仅在生成时铺满节点。 */
+.flow-asset-node[data-media-type]
+  > .flow-node-placeholder.flow-node-runtime-state.flow-node-generation-card {
+  background: var(--generation-gradient);
+  border: 0;
+  border-radius: inherit;
+  box-sizing: border-box;
+  color: var(--mc-text-strong);
   display: grid;
+  flex: 1 1 0;
   gap: 4px;
-  grid-template-rows: 1fr auto 1fr;
+  grid-template-rows: minmax(0, 1fr) auto minmax(0, 1fr);
   justify-items: center;
+  margin: 0;
   padding: 4px;
+  width: 100%;
+}
+
+.flow-node-generation-card .flow-node-progress {
+  color: inherit;
 }
 
 .flow-node-generation-label {

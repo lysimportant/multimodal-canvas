@@ -73,9 +73,55 @@ function selectPopup(group: HTMLElement) {
   return within(list!);
 }
 
-/** 时长浮卡独立于库 Select，按可访问名称查询真实 portal 内容。 */
-function durationCard() {
-  return within(screen.getByRole('dialog', { name: '视频时长' }));
+/** 比例按钮直接位于生成参数卡中。 */
+function ratioButtons(label: '图片比例' | '视频比例' = '图片比例') {
+  const panel = screen.getByRole('region', { name: '生成参数' });
+  return within(within(panel).getByRole('group', { name: label }));
+}
+
+/** 图片分辨率直接在生成参数卡内选择。 */
+function imageResolutionButtons() {
+  const panel = screen.getByRole('region', { name: '生成参数' });
+  return within(within(panel).getByRole('group', { name: '图片分辨率' }));
+}
+
+function expectImageResolution(displayValue: string) {
+  const tiers = imageResolutionButtons();
+  if (displayValue === '其他' || displayValue === '未设置') {
+    expect(tiers.getByText(displayValue, { exact: true })).toBeInTheDocument();
+    expect(tiers.queryAllByRole('button', { pressed: true })).toHaveLength(0);
+    return;
+  }
+  expect(tiers.getByRole('button', { name: displayValue, pressed: true })).toBeInTheDocument();
+  expect(tiers.getAllByRole('button', { pressed: true })).toHaveLength(1);
+}
+
+function parameterChoices(name: string) {
+  const panel = screen.getByRole('region', { name: '生成参数' });
+  return within(within(panel).getByRole('group', { name }));
+}
+
+function durationControls() {
+  return parameterChoices('视频时长');
+}
+
+function expectDuration(label: string) {
+  expect(durationControls().getByText(label, { selector: 'output' })).toBeInTheDocument();
+}
+
+function expectVideoResolution(label: string) {
+  const choices = parameterChoices('视频清晰度');
+  if (label === '未设置' || label === '其他') {
+    expect(choices.getByText(label, { exact: true })).toBeInTheDocument();
+    expect(choices.queryAllByRole('button', { pressed: true })).toHaveLength(0);
+    return;
+  }
+  expect(choices.getByRole('button', { name: label, pressed: true })).toBeInTheDocument();
+}
+
+function expectParameterPanelWithoutDropdowns(panel: HTMLElement) {
+  expect(within(panel).queryByRole('combobox')).not.toBeInTheDocument();
+  expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
 }
 
 /** 为 JSDOM 提供轨道尺寸，用真实指针事件验证 Slider 的连续数值回写。 */
@@ -536,6 +582,188 @@ describe('NodeQuickEditor', () => {
     expect(runGroup).not.toContainElement(expand);
     expect(screen.getAllByRole('combobox', { name: /^模型：/ })).toHaveLength(1);
   });
+
+  it.each(['MJ-v7', 'channel-7/Midjourney v8.2-2K', 'midjourney-v9', 'niji-8'])(
+    'Midjourney %s 在生成参数顶部保留九种比例，生成参数保留高级设置且默认画质 1 不写回',
+    async (modelAlias) => {
+      const user = userEvent.setup();
+      const changed = vi.fn();
+      renderRaw(
+        <StatefulImageEditor
+          modelAlias={modelAlias}
+          initialParameters={{}}
+          onParametersChange={changed}
+        />,
+      );
+      expect(screen.queryByRole('button', { name: 'MJ 参数调节器' })).toBeNull();
+      const trigger = screen.getByRole('button', { name: '媒体参数' });
+      expect(trigger).toHaveTextContent('S100 · W0 · C0');
+      expect(trigger).toHaveAttribute('aria-expanded', 'false');
+      await user.click(trigger);
+      const panel = within(screen.getByRole('region', { name: '生成参数' }));
+      const ratios = within(panel.getByRole('group', { name: '图片比例' })).getAllByRole('button');
+      expect(ratios).toHaveLength(9);
+      const labels = ['1:1', '2:3', '3:2', '9:16', '16:9', '3:4', '4:3', '21:9', 'Auto'];
+      labels.forEach((label, index) => {
+        expect(ratios[index]).toHaveAccessibleName(label);
+        expect(ratios[index].querySelector('svg rect')).not.toBeNull();
+      });
+      expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+      const advanced = within(panel.getByRole('group', { name: '高级设置' }));
+      expect(advanced.getByRole('textbox', { name: '个性化风格 P 值' })).toHaveValue('');
+      expect(
+        advanced.getAllByRole('slider').map((item) => item.getAttribute('aria-label')),
+      ).toEqual(['风格化程度', '怪异度', '多样性']);
+      expect(
+        advanced.getAllByRole('slider').map((item) => (item as HTMLInputElement).value),
+      ).toEqual(['100', '0', '0']);
+      expect(advanced.getAllByRole('button').map((item) => item.textContent)).toEqual([
+        '标准',
+        '原始',
+        '高清',
+        '草稿',
+        '0.25',
+        '0.5',
+        '1',
+        '2',
+      ]);
+      expect(advanced.getByRole('button', { name: '1' })).toHaveAttribute('aria-pressed', 'true');
+      expect(advanced.getByRole('button', { name: '标准' })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+      expect(panel.queryByLabelText('MJ 参数预览')).toBeNull();
+      expect(panel.queryByRole('combobox')).toBeNull();
+      expect(changed).not.toHaveBeenCalled();
+    },
+  );
+
+  it('Midjourney 比例走通用写入，保留历史设置和自定义参数，滑杆更新收起摘要', async () => {
+    const user = userEvent.setup();
+    const changed = vi.fn();
+    const base = { size: '2K', custom: 'keep' };
+    const previous = { seed: 42, profile: 'abc', quality: 0.5, stylize: 0 };
+    renderRaw(
+      <StatefulImageEditor
+        modelAlias="MJ-v7"
+        initialParameters={{ ...base, midjourney: previous }}
+        onParametersChange={changed}
+      />,
+    );
+    const trigger = screen.getByRole('button', { name: '媒体参数' });
+    expect(trigger).toHaveTextContent('S0 · W0 · C0');
+    expect(screen.queryByRole('group', { name: '图片比例' })).not.toBeInTheDocument();
+    await user.click(trigger);
+    const panel = within(screen.getByRole('region', { name: '生成参数' }));
+    const ratios = within(panel.getByRole('group', { name: '图片比例' }));
+    expect(panel.getByRole('button', { name: '0.5' })).toHaveAttribute('aria-pressed', 'true');
+    await user.click(ratios.getByRole('button', { name: '16:9' }));
+    expect(changed).toHaveBeenCalledExactlyOnceWith({
+      ...base,
+      aspectRatio: '16:9',
+      midjourney: previous,
+    });
+    expect(ratios.getByRole('button', { name: '16:9', pressed: true })).toBeVisible();
+    await user.click(ratios.getByRole('button', { name: '9:16' }));
+    expect(changed).toHaveBeenLastCalledWith({
+      ...base,
+      aspectRatio: '9:16',
+      midjourney: previous,
+    });
+    expect(ratios.getByRole('button', { name: '9:16', pressed: true })).toBeVisible();
+    expect(ratios.getByRole('button', { name: '16:9', pressed: false })).toBeVisible();
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    fireEvent.change(panel.getByLabelText('个性化风格 P 值'), { target: { value: 'new-code' } });
+    fireEvent.change(panel.getByRole('slider', { name: '风格化程度' }), {
+      target: { value: '725' },
+    });
+    fireEvent.change(panel.getByLabelText('怪异度数值'), { target: { value: '3000' } });
+    fireEvent.change(panel.getByRole('slider', { name: '多样性' }), { target: { value: '37' } });
+    fireEvent.click(panel.getByRole('button', { name: '0.25' }));
+    expect(changed).toHaveBeenLastCalledWith({
+      ...base,
+      aspectRatio: '9:16',
+      midjourney: {
+        seed: 42,
+        profile: 'new-code',
+        quality: 0.25,
+        stylize: 725,
+        weird: 3000,
+        chaos: 37,
+      },
+    });
+    fireEvent.click(panel.getByRole('button', { name: '收起媒体参数' }));
+    expect(trigger).toHaveTextContent('S725 · W3000 · C37');
+  });
+
+  it('Midjourney 历史冲突按标准显示，模式互斥，切换其他模型清除专属参数', () => {
+    const changed = vi.fn();
+    const base = { aspectRatio: '3:2', custom: 42 };
+    const initial = {
+      ...base,
+      midjourney: { raw: true, draft: true, resolution: 'hd', profile: 'p' },
+    };
+    renderRaw(
+      <StatefulImageEditor
+        modelAlias="niji-8"
+        initialParameters={initial}
+        onParametersChange={changed}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '媒体参数' }));
+    const group = within(screen.getByRole('group', { name: '模式' }));
+    expect(group.getByRole('button', { pressed: true })).toHaveTextContent('标准');
+    expect(changed).not.toHaveBeenCalled();
+    for (const [label, flags] of [
+      ['原始', { raw: true }],
+      ['高清', { resolution: 'hd' }],
+      ['草稿', { draft: true }],
+      ['标准', {}],
+    ] as const) {
+      fireEvent.click(group.getByRole('button', { name: label }));
+      expect(group.getByRole('button', { pressed: true })).toHaveTextContent(label);
+      expect(changed).toHaveBeenLastCalledWith({ ...base, midjourney: { profile: 'p', ...flags } });
+    }
+    expect(
+      applyNodeGenerationDefaults({ ...imageNode.data, parameters: initial }, undefined).parameters,
+    ).toEqual(base);
+    expect(
+      applyNodeGenerationDefaults(
+        { ...imageNode.data, modelAlias: 'MJ-v7', parameters: initial },
+        undefined,
+      ).parameters,
+    ).toEqual(initial);
+  });
+
+  it.each([false, true])(
+    'Midjourney 完整编辑器=%s 键盘打开，Escape 仅收起参数并回焦',
+    async (expanded) => {
+      const changed = vi.fn();
+      renderRaw(
+        <StatefulImageEditor
+          modelAlias="MJ-v9"
+          initialParameters={{}}
+          onParametersChange={changed}
+        />,
+      );
+      if (expanded) await userEvent.click(screen.getByRole('button', { name: '打开完整编辑器' }));
+      const trigger = screen.getByRole('button', { name: '媒体参数' });
+      trigger.focus();
+      await userEvent.keyboard('{Enter}');
+      const panel = screen.getByRole('region', { name: '生成参数' });
+      await waitFor(() => expect(panel).toBeVisible());
+      const profile = within(panel).getByLabelText('个性化风格 P 值');
+      profile.focus();
+      fireEvent.keyDown(profile, { key: 'Escape', isComposing: true });
+      expect(trigger).toHaveAttribute('aria-expanded', 'true');
+      await userEvent.keyboard('{Escape}');
+      expect(trigger).toHaveFocus();
+      expect(trigger).toHaveAttribute('aria-expanded', 'false');
+      expect(changed).not.toHaveBeenCalled();
+      if (expanded) expect(screen.getByRole('button', { name: '关闭编辑器' })).toBeVisible();
+    },
+  );
 
   it('同名模型按本人分组保留独立身份，选中后提交分组凭据', async () => {
     const actor = userEvent.setup();
@@ -1320,9 +1548,8 @@ describe('NodeQuickEditor', () => {
     expect(screen.getAllByRole('textbox', { name: '提示词' })).toHaveLength(1);
 
     await user.click(summary);
-    const duration = screen.getByRole('button', { name: '时长（秒）：8.5 秒' });
-    await user.click(duration);
-    fireEvent.change(screen.getByRole('spinbutton', { name: '自定义时长（秒）' }), {
+    expectDuration('8.5 秒');
+    fireEvent.change(durationControls().getByRole('spinbutton', { name: '自定义时长（秒）' }), {
       target: { value: '42.25' },
     });
     expect(onParametersChange).toHaveBeenLastCalledWith({
@@ -1339,9 +1566,11 @@ describe('NodeQuickEditor', () => {
     });
     expect(summary).toHaveAttribute('title', '清晰度：1080p · 时长：未设置 · 比例：9:16');
     await user.hover(summary);
-    expect(await screen.findByRole('button', { name: '时长（秒）：未设置' })).toBeInTheDocument();
-    expect(screen.getByRole('combobox', { name: '视频清晰度：1080p' })).toBeInTheDocument();
-    expect(screen.getByRole('combobox', { name: '视频比例：9:16' })).toBeInTheDocument();
+    await waitFor(() => expectDuration('未设置'));
+    expectVideoResolution('1080p');
+    expect(
+      ratioButtons('视频比例').getByRole('button', { name: '9:16', pressed: true }),
+    ).toBeInTheDocument();
     const generate = screen.getByRole('button', { name: '生成' });
     expect(generate).toBeEnabled();
     await user.click(generate);
@@ -1618,9 +1847,7 @@ describe('NodeQuickEditor', () => {
         })}
       />,
     );
-    const trigger = screen.getByRole('button', { name: '时长（秒）：未设置' });
-    await user.click(trigger);
-    const card = screen.getByRole('dialog', { name: '视频时长' });
+    const card = screen.getByRole('group', { name: '视频时长' });
     const slider = within(card).getByRole('slider', { name: '视频时长（秒）' });
     await waitFor(() => expect(slider).toBeVisible());
     expect(slider.closest('.ant-slider')).toBeInTheDocument();
@@ -1653,7 +1880,7 @@ describe('NodeQuickEditor', () => {
         duration: seconds,
       });
       expect(slider).toHaveAttribute('aria-valuenow', String(seconds));
-      expect(trigger).toHaveAccessibleName('时长（秒）：' + seconds + ' 秒');
+      expectDuration(seconds + ' 秒');
       expect(within(card).getByText(seconds + ' 秒', { selector: 'output' })).toBeVisible();
       expect(card).toBeVisible();
       expect(screen.getByRole('button', { name: '生成' })).toBeEnabled();
@@ -1664,16 +1891,16 @@ describe('NodeQuickEditor', () => {
       resolution: '720p',
       aspectRatio: '16:9',
     });
-    expect(screen.queryByRole('dialog', { name: '视频时长' })).not.toBeInTheDocument();
-    expect(trigger).toHaveAccessibleName('时长（秒）：未设置');
-    expect(trigger).toHaveFocus();
+    expect(card).toBeVisible();
+    expectDuration('未设置');
+
     expect(screen.getByRole('button', { name: '生成' })).toBeEnabled();
-    await user.click(trigger);
-    expect(durationCard().getByRole('slider', { name: '视频时长（秒）' })).toHaveAttribute(
+
+    expect(durationControls().getByRole('slider', { name: '视频时长（秒）' })).toHaveAttribute(
       'aria-valuenow',
       '10',
     );
-    expect(durationCard().getByRole('button', { name: '清除时长' })).toBeDisabled();
+    expect(durationControls().getByRole('button', { name: '清除时长' })).toBeDisabled();
     expect(onParametersChange).toHaveBeenCalledTimes(6);
   });
 
@@ -1694,15 +1921,13 @@ describe('NodeQuickEditor', () => {
       onRunNewNode: vi.fn(),
     });
     render(<NodeQuickEditor {...props} />);
-    const trigger = screen.getByRole('button', { name: '时长（秒）：' + saved + ' 秒' });
     expect(screen.getByRole('button', { name: '生成' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '新节点' })).toBeDisabled();
     await user.click(screen.getByRole('button', { name: '生成' }));
     await user.click(screen.getByRole('button', { name: '新节点' }));
     expect(props.onRun).not.toHaveBeenCalled();
     expect(props.onRunNewNode).not.toHaveBeenCalled();
-    await user.click(trigger);
-    const card = screen.getByRole('dialog', { name: '视频时长' });
+    const card = screen.getByRole('group', { name: '视频时长' });
     const slider = within(card).getByRole('slider', { name: '视频时长（秒）' });
     await waitFor(() => expect(slider).toBeVisible());
     expect(slider).toHaveAttribute('aria-valuenow', '10');
@@ -1716,7 +1941,7 @@ describe('NodeQuickEditor', () => {
       duration: 12,
       resolution: '720p',
     });
-    expect(durationCard().getByRole('slider', { name: '视频时长（秒）' })).toHaveAttribute(
+    expect(durationControls().getByRole('slider', { name: '视频时长（秒）' })).toHaveAttribute(
       'aria-invalid',
       'false',
     );
@@ -1759,9 +1984,7 @@ describe('NodeQuickEditor', () => {
           })}
         />,
       );
-      const trigger = screen.getByRole('button', { name: '时长（秒）：' + label });
-      await user.click(trigger);
-      const card = screen.getByRole('dialog', { name: '视频时长' });
+      const card = screen.getByRole('group', { name: '视频时长' });
       const slider = within(card).getByRole('slider', { name: '视频时长（秒）' });
       await waitFor(() => expect(slider).toBeVisible());
       expect(within(card).getByText(label, { selector: 'output' })).toBeVisible();
@@ -1784,13 +2007,14 @@ describe('NodeQuickEditor', () => {
       act(() => slider.focus());
       expect(slider).toHaveFocus();
       expect(onParametersChange).not.toHaveBeenCalled();
+      const trigger = screen.getByRole('button', { name: '媒体参数' });
       await user.keyboard('{Escape}');
-      expect(screen.queryByRole('dialog', { name: '视频时长' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('group', { name: '视频时长' })).not.toBeInTheDocument();
       expect(trigger).toHaveFocus();
-      expect(trigger).toHaveAccessibleName('时长（秒）：' + label);
       expect(onParametersChange).not.toHaveBeenCalled();
       await user.click(trigger);
-      const referenceSlider = durationCard().getByRole('slider', { name: '视频时长（秒）' });
+      expectDuration(label);
+      const referenceSlider = durationControls().getByRole('slider', { name: '视频时长（秒）' });
       await waitFor(() => expect(referenceSlider).toBeVisible());
       await user.click(referenceSlider);
       expect(onParametersChange).toHaveBeenCalledOnce();
@@ -1798,9 +2022,9 @@ describe('NodeQuickEditor', () => {
         resolution: '720p',
         duration: reference,
       });
-      expect(trigger).toHaveAccessibleName('时长（秒）：' + reference + ' 秒');
+      expectDuration(reference + ' 秒');
       expect(referenceSlider).toHaveAttribute('aria-invalid', 'false');
-      expect(screen.getByRole('dialog', { name: '视频时长' })).toBeVisible();
+      expect(screen.getByRole('group', { name: '视频时长' })).toBeVisible();
       expect(screen.getByRole('button', { name: '生成' })).toBeEnabled();
       await user.click(referenceSlider);
       expect(onParametersChange).toHaveBeenCalledOnce();
@@ -1815,7 +2039,6 @@ describe('NodeQuickEditor', () => {
   )(
     '历史时长 $saved 按 $key 显式保存 $seconds 秒，IME 按键不保存',
     async ({ saved, key, seconds }) => {
-      const user = userEvent.setup();
       const onParametersChange = vi.fn();
       render(
         <NodeQuickEditor
@@ -1832,11 +2055,9 @@ describe('NodeQuickEditor', () => {
           })}
         />,
       );
-      const trigger = screen.getByRole('button', { name: /^时长（秒）：/ });
-      trigger.focus();
-      await user.keyboard('{ArrowDown}');
-      const slider = durationCard().getByRole('slider', { name: '视频时长（秒）' });
+      const slider = durationControls().getByRole('slider', { name: '视频时长（秒）' });
       await waitFor(() => expect(slider).toBeVisible());
+      act(() => slider.focus());
       expect(slider).toHaveFocus();
       for (const ime of [{ isComposing: true }, { keyCode: 229 }]) {
         fireEvent.keyDown(slider, { key, code: key, ...ime });
@@ -1847,15 +2068,15 @@ describe('NodeQuickEditor', () => {
       expect(onParametersChange).toHaveBeenLastCalledWith({ duration: seconds });
       expect(slider).toHaveAttribute('aria-valuenow', String(seconds));
       expect(slider).toHaveFocus();
-      expect(trigger).toHaveAccessibleName('时长（秒）：' + seconds + ' 秒');
-      expect(screen.getByRole('dialog', { name: '视频时长' })).toBeVisible();
+      expectDuration(seconds + ' 秒');
+      expect(screen.getByRole('group', { name: '视频时长' })).toBeVisible();
       expect(fireEvent.keyDown(slider, { key, code: key })).toBe(true);
       expect(onParametersChange).toHaveBeenCalledOnce();
     },
   );
 
   it.each(['快捷', '完整'] as const)(
-    '%s参数页向秒数及比例选择器传递主题层级，portal 不进入滚动容器',
+    '%s参数卡时长浮层沿用主题层级，比例直接点选，portal 不进入滚动容器',
     async (presentation) => {
       const user = userEvent.setup();
       const onParametersChange = vi.fn();
@@ -1872,35 +2093,20 @@ describe('NodeQuickEditor', () => {
       const panel = screen.getByRole('region', { name: '生成参数' });
       const parentLayer = panel.closest<HTMLElement>('.node-quick-editor-parameter-overlay')!;
       expect(parentLayer.parentElement).toBe(container);
-      await user.click(within(panel).getByRole('button', { name: '时长（秒）：未设置' }));
-      const durationLayer = screen
-        .getByRole('dialog', { name: '视频时长' })
-        .closest<HTMLElement>('.node-quick-editor-duration-popover')!;
-      expect(durationLayer.parentElement).toBe(container);
-      expect(Number(durationLayer.style.zIndex)).toBeGreaterThan(2000);
-      expect(Number(durationLayer.style.zIndex)).toBeGreaterThan(Number(parentLayer.style.zIndex));
-      await waitFor(() => expect(durationLayer).toBeVisible());
-      setDurationSlider(durationCard().getByRole('slider', { name: '视频时长（秒）' }), 45);
+      const duration = within(panel).getByRole('group', { name: '视频时长' });
+      expect(duration.closest('.ant-popover')).toBe(parentLayer);
+      await waitFor(() => expect(duration).toBeVisible());
+      setDurationSlider(durationControls().getByRole('slider', { name: '视频时长（秒）' }), 45);
       expect(onParametersChange).toHaveBeenLastCalledWith({ duration: 45 });
-      expect(screen.getByRole('dialog', { name: '视频时长' })).toBeVisible();
+      expect(screen.getByRole('group', { name: '视频时长' })).toBeVisible();
       expect(panel).toBeVisible();
-      await user.click(within(panel).getByRole('combobox', { name: '视频比例：未设置' }));
-      const options = screen.getByRole('listbox', { name: '视频比例选项' });
-      const selectLayer = options.closest<HTMLElement>('.ant-select-dropdown')!;
-      expect(selectLayer.parentElement).toBe(container);
-      expect(Number(selectLayer.style.zIndex)).toBeGreaterThan(2000);
-      expect(Number(selectLayer.style.zIndex)).toBeGreaterThan(Number(parentLayer.style.zIndex));
-      await user.click(within(options).getByRole('option', { name: '4:3 标准横向' }));
+      const ratio = ratioButtons('视频比例').getByRole('button', { name: '4:3' });
+      await user.click(ratio);
       expect(onParametersChange).toHaveBeenLastCalledWith({ aspectRatio: '4:3' });
       expect(panel).toBeVisible();
-      const ratio = within(panel).getByRole('combobox', { name: '视频比例：未设置' });
-      await user.click(ratio);
-      await waitFor(() => expect(screen.getByRole('listbox')).toBeVisible());
-      fireEvent.keyDown(ratio, { key: 'Escape', keyCode: 27, which: 27 });
-      await waitFor(() => expect(screen.queryByRole('listbox')).not.toBeInTheDocument());
-      expect(panel).toBeVisible();
-      fireEvent.keyDown(ratio, { key: 'Escape', keyCode: 27, which: 27 });
-      expect(screen.queryByRole('region', { name: '生成参数' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+      await user.keyboard('{Escape}');
+      expect(panel).not.toBeInTheDocument();
       expect(screen.getByRole('button', { name: '媒体参数' })).toHaveFocus();
       if (presentation === '完整') expect(container).toBeVisible();
       expect(props.onRun).not.toHaveBeenCalled();
@@ -1921,7 +2127,7 @@ describe('NodeQuickEditor', () => {
         .closest('.node-quick-editor-parameter-overlay'),
     ).toHaveClass('ant-popover-placement-topRight');
 
-    // 切换到放大编辑 Dialog：顶栏参数页、内部子浮层与顶栏下拉均改为向下展开
+    // 放大编辑的参数面板向下展开，时长控件直接位于其中。
     await user.click(screen.getByRole('button', { name: '打开完整编辑器' }));
     const dialog = screen.getByRole('dialog');
     await user.click(within(dialog).getByRole('button', { name: '媒体参数' }));
@@ -1930,18 +2136,13 @@ describe('NodeQuickEditor', () => {
     expect(paramOverlay.parentElement).toBe(dialog);
     expect(paramOverlay).toHaveClass('ant-popover-placement-bottomRight');
 
-    await user.click(within(panel).getByRole('button', { name: '时长（秒）：未设置' }));
-    expect(
-      screen
-        .getByRole('dialog', { name: '视频时长' })
-        .closest('.node-quick-editor-duration-popover'),
-    ).toHaveClass('ant-popover-placement-bottomLeft');
+    expect(within(panel).getByRole('group', { name: '视频时长' }).closest('.ant-popover')).toBe(
+      paramOverlay,
+    );
 
-    await user.click(within(panel).getByRole('combobox', { name: '视频比例：未设置' }));
-    expect(
-      screen.getByRole('listbox', { name: '视频比例选项' }).closest('.ant-select-dropdown'),
-    ).toHaveClass('ant-select-dropdown-placement-bottomLeft');
-
+    await user.click(ratioButtons('视频比例').getByRole('button', { name: '16:9' }));
+    expect(panel).toBeVisible();
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
     await user.click(within(panel).getByRole('button', { name: '收起媒体参数' }));
 
     expect(within(dialog).getByRole('status', { name: '全能参考' })).toBeInTheDocument();
@@ -1996,10 +2197,7 @@ describe('NodeQuickEditor', () => {
           })}
         />,
       );
-      const trigger = screen.getByRole('button', { name: '时长（秒）：10 秒' });
-      expect(trigger).toBeEnabled();
-      await user.click(trigger);
-      const card = screen.getByRole('dialog', { name: '视频时长' });
+      const card = screen.getByRole('group', { name: '视频时长' });
       const slider = within(card).getByRole('slider', { name: '视频时长（秒）' });
       await waitFor(() => expect(slider).toBeVisible());
       expect(slider).toHaveAttribute('aria-valuenow', '10');
@@ -2015,56 +2213,42 @@ describe('NodeQuickEditor', () => {
         await user.click(button);
       }
       expect(card).toBeVisible();
-      expect(trigger).toHaveAccessibleName('时长（秒）：10 秒');
+      expectDuration('10 秒');
     },
   );
 
-  it('时长 hover 浮卡不抢焦点，鼠标移入卡片可操作，离开后收起', async () => {
+  it('视频时长随参数面板直接显示，悬停和移出不抢焦点或创建浮层', async () => {
     const user = userEvent.setup();
     const onParametersChange = vi.fn();
-    render(<NodeQuickEditor {...makeProps({ node: videoNode, onParametersChange })} />);
-    const trigger = screen.getByRole('button', { name: '时长（秒）：未设置' });
-    trigger.focus();
-    expect(screen.queryByRole('slider', { name: '视频时长（秒）' })).not.toBeInTheDocument();
-
-    await user.hover(trigger);
-    const card = await screen.findByRole('dialog', { name: '视频时长' });
-    await waitFor(() => expect(card).toBeVisible());
+    renderRaw(<NodeQuickEditor {...makeProps({ node: videoNode, onParametersChange })} />);
+    const trigger = screen.getByRole('button', { name: '媒体参数' });
+    expect(screen.queryByRole('group', { name: '视频时长' })).not.toBeInTheDocument();
+    await user.click(trigger);
+    const panel = screen.getByRole('region', { name: '生成参数' });
+    const group = within(panel).getByRole('group', { name: '视频时长' });
+    const slider = within(group).getByRole('slider', { name: '视频时长（秒）' });
+    await waitFor(() => expect(slider).toBeVisible());
+    act(() => trigger.focus());
+    await user.hover(group);
+    await user.unhover(group);
+    expect(slider).toBeVisible();
     expect(trigger).toHaveFocus();
-    expect(trigger).toHaveAttribute('aria-controls', card.id);
-    expect(within(card).getByRole('slider', { name: '视频时长（秒）' })).toBeVisible();
-    expect(card.closest('.ant-popover')?.parentElement).toBe(document.body);
-    await user.hover(card);
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 220));
-    });
-    expect(card).toBeVisible();
-    await user.unhover(card);
-    await waitFor(() =>
-      expect(screen.queryByRole('dialog', { name: '视频时长' })).not.toBeInTheDocument(),
-    );
-    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('dialog', { name: '视频时长' })).not.toBeInTheDocument();
+    expect(group.closest('.ant-popover')).toBe(panel.closest('.ant-popover'));
     expect(onParametersChange).not.toHaveBeenCalled();
   });
 
-  it('hover 后点击固定时长浮卡，再次点击或外点才收起', async () => {
+  it('时长跟随参数面板点击开关，外点关闭后重新打开直接显示', async () => {
     const user = userEvent.setup();
-    render(<NodeQuickEditor {...makeProps({ node: videoNode, onParametersChange: vi.fn() })} />);
-    const trigger = screen.getByRole('button', { name: '时长（秒）：未设置' });
-    await user.hover(trigger);
-    await screen.findByRole('dialog', { name: '视频时长' });
-    await user.click(trigger);
-    await user.unhover(trigger);
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 220));
-    });
-    expect(screen.getByRole('dialog', { name: '视频时长' })).toBeVisible();
-    await user.click(trigger);
-    expect(screen.queryByRole('dialog', { name: '视频时长' })).not.toBeInTheDocument();
-    await user.click(trigger);
-    await waitFor(() => expect(screen.getByRole('dialog', { name: '视频时长' })).toBeVisible());
-    await user.click(document.body);
-    expect(screen.queryByRole('dialog', { name: '视频时长' })).not.toBeInTheDocument();
+    renderRaw(<NodeQuickEditor {...makeProps({ node: videoNode, onParametersChange: vi.fn() })} />);
+    const trigger = screen.getByRole('button', { name: '媒体参数' });
+    for (const close of ['toggle', 'outside'] as const) {
+      await user.click(trigger);
+      const slider = durationControls().getByRole('slider', { name: '视频时长（秒）' });
+      await waitFor(() => expect(slider).toBeVisible());
+      await user.click(close === 'toggle' ? trigger : document.body);
+      expect(screen.queryByRole('group', { name: '视频时长' })).not.toBeInTheDocument();
+    }
   });
 
   it('滑块连续回写和移走鼠标不关闭卡片、不重挂控件或丢失焦点', async () => {
@@ -2091,16 +2275,14 @@ describe('NodeQuickEditor', () => {
       );
     }
     render(<ControlledDuration />);
-    const trigger = screen.getByRole('button', { name: '时长（秒）：8 秒' });
-    await user.hover(trigger);
-    const card = await screen.findByRole('dialog', { name: '视频时长' });
+    const card = await screen.findByRole('group', { name: '视频时长' });
     const slider = within(card).getByRole('slider', { name: '视频时长（秒）' });
     await waitFor(() => expect(slider).toBeVisible());
     await user.click(slider);
     expect(slider).toHaveFocus();
     for (const seconds of [9, 10, 17, 45]) {
       setDurationSlider(slider, seconds);
-      expect(durationCard().getByRole('slider', { name: '视频时长（秒）' })).toBe(slider);
+      expect(durationControls().getByRole('slider', { name: '视频时长（秒）' })).toBe(slider);
       expect(slider).toHaveAttribute('aria-valuenow', String(seconds));
       expect(slider).toHaveFocus();
       expect(card).toBeVisible();
@@ -2109,7 +2291,7 @@ describe('NodeQuickEditor', () => {
       9, 10, 17, 45,
     ]);
     expect(onParametersChange).toHaveBeenLastCalledWith({ resolution: '720p', duration: 45 });
-    expect(trigger).toHaveAccessibleName('时长（秒）：45 秒');
+    expectDuration('45 秒');
     await user.click(slider);
     expect(onParametersChange).toHaveBeenCalledTimes(4);
     await user.unhover(slider);
@@ -2122,73 +2304,80 @@ describe('NodeQuickEditor', () => {
     expect(card).toBeVisible();
     expect(props.onRun).not.toHaveBeenCalled();
     await user.tab();
-    expect(durationCard().getByRole('button', { name: '自动时长' })).toHaveFocus();
+    expect(durationControls().getByRole('button', { name: '自动时长' })).toHaveFocus();
     await user.tab();
     expect(within(card).getByRole('button', { name: '清除时长' })).toHaveFocus();
     await user.tab({ shift: true });
-    expect(durationCard().getByRole('button', { name: '自动时长' })).toHaveFocus();
+    expect(durationControls().getByRole('button', { name: '自动时长' })).toHaveFocus();
     await user.tab({ shift: true });
     expect(slider).toHaveFocus();
     await user.tab();
-    expect(durationCard().getByRole('button', { name: '自动时长' })).toHaveFocus();
+    expect(durationControls().getByRole('button', { name: '自动时长' })).toHaveFocus();
     await user.tab();
     expect(within(card).getByRole('button', { name: '清除时长' })).toHaveFocus();
     await user.tab();
-    expect(screen.queryByRole('dialog', { name: '视频时长' })).not.toBeInTheDocument();
+    expect(card).toBeVisible();
+    expect(
+      within(screen.getByRole('group', { name: '完成后' })).getByRole('button', {
+        name: '不提取末帧',
+      }),
+    ).toHaveFocus();
     expect(onParametersChange).toHaveBeenCalledTimes(4);
   });
 
-  it.each(['{Enter}', ' ', '{ArrowDown}'])(
-    '时长支持键盘 %s 首次打开聚焦滑块、Tab 清除和 Escape 归还焦点',
+  it.each(['{Enter}', ' '])(
+    '时长支持从键盘 %s 打开参数面板、Tab 清除和 Escape 归还焦点',
     async (key) => {
       const user = userEvent.setup();
       const onParametersChange = vi.fn();
       const props = makeProps({ node: videoNode, onParametersChange });
-      render(<NodeQuickEditor {...props} />);
-      const trigger = screen.getByRole('button', { name: '时长（秒）：未设置' });
+      renderRaw(<NodeQuickEditor {...props} />);
+      const trigger = screen.getByRole('button', { name: '媒体参数' });
       trigger.focus();
       await user.keyboard(key);
-      const slider = durationCard().getByRole('slider', { name: '视频时长（秒）' });
+      const slider = durationControls().getByRole('slider', { name: '视频时长（秒）' });
       await waitFor(() => expect(slider).toBeVisible());
-      await waitFor(() => expect(slider).toHaveFocus());
+      act(() => slider.focus());
+      expect(slider).toHaveFocus();
       expect(slider).toHaveAttribute('aria-valuenow', '10');
       expect(onParametersChange).not.toHaveBeenCalled();
       setDurationSlider(slider, 12);
       expect(onParametersChange).toHaveBeenLastCalledWith({ duration: 12 });
       expect(slider).toHaveFocus();
-      expect(screen.getByRole('dialog', { name: '视频时长' })).toBeVisible();
+      expect(screen.getByRole('group', { name: '视频时长' })).toBeVisible();
       await user.tab();
-      expect(durationCard().getByRole('button', { name: '自动时长' })).toHaveFocus();
+      expect(durationControls().getByRole('button', { name: '自动时长' })).toHaveFocus();
       await user.tab();
-      expect(durationCard().getByRole('button', { name: '清除时长' })).toHaveFocus();
+      expect(durationControls().getByRole('button', { name: '清除时长' })).toHaveFocus();
       await user.tab({ shift: true });
-      expect(durationCard().getByRole('button', { name: '自动时长' })).toHaveFocus();
+      expect(durationControls().getByRole('button', { name: '自动时长' })).toHaveFocus();
       await user.tab({ shift: true });
       expect(slider).toHaveFocus();
       await user.keyboard('{Escape}');
-      expect(screen.queryByRole('dialog', { name: '视频时长' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('group', { name: '视频时长' })).not.toBeInTheDocument();
       expect(trigger).toHaveFocus();
       expect(screen.getByRole('button', { name: '媒体参数' })).toHaveAttribute(
         'aria-expanded',
-        'true',
+        'false',
       );
-      await user.keyboard('{ArrowDown}');
-      expect(durationCard().getByRole('slider', { name: '视频时长（秒）' })).toHaveFocus();
+      await user.keyboard(key);
+      const reopenedSlider = durationControls().getByRole('slider', { name: '视频时长（秒）' });
+      await waitFor(() => expect(reopenedSlider).toBeVisible());
+      act(() => reopenedSlider.focus());
       await user.tab();
-      expect(durationCard().getByRole('button', { name: '自动时长' })).toHaveFocus();
+      expect(durationControls().getByRole('button', { name: '自动时长' })).toHaveFocus();
       await user.tab();
-      expect(durationCard().getByRole('button', { name: '清除时长' })).toHaveFocus();
+      expect(durationControls().getByRole('button', { name: '清除时长' })).toHaveFocus();
       await user.keyboard('{Enter}');
       expect(onParametersChange).toHaveBeenNthCalledWith(2, {});
-      expect(screen.queryByRole('dialog', { name: '视频时长' })).not.toBeInTheDocument();
-      expect(trigger).toHaveAccessibleName('时长（秒）：未设置');
-      expect(trigger).toHaveFocus();
+      expect(screen.getByRole('group', { name: '视频时长' })).toBeVisible();
+      expectDuration('未设置');
       expect(props.onRun).not.toHaveBeenCalled();
     },
   );
 
   it.each(['快捷', '完整'] as const)(
-    '%s编辑器中时长滑块 Escape 只关闭本层，IME Escape 不关闭',
+    '%s编辑器中时长滑块 Escape 关闭参数面板，IME Escape 不关闭',
     async (presentation) => {
       const user = userEvent.setup();
       const onParametersChange = vi.fn();
@@ -2198,9 +2387,8 @@ describe('NodeQuickEditor', () => {
         await user.click(screen.getByRole('button', { name: '媒体参数' }));
       }
       const editorDialog = presentation === '完整' ? screen.getByRole('dialog') : undefined;
-      const trigger = screen.getByRole('button', { name: '时长（秒）：未设置' });
-      await user.click(trigger);
-      const card = screen.getByRole('dialog', { name: '视频时长' });
+      const card = screen.getByRole('group', { name: '视频时长' });
+      const trigger = screen.getByRole('button', { name: '媒体参数' });
       if (editorDialog) expect(card.closest('.ant-popover')?.parentElement).toBe(editorDialog);
       const slider = within(card).getByRole('slider', { name: '视频时长（秒）' });
       await waitFor(() => expect(slider).toBeVisible());
@@ -2212,18 +2400,14 @@ describe('NodeQuickEditor', () => {
         expect(onParametersChange).not.toHaveBeenCalled();
       }
       await user.keyboard('{Escape}');
-      expect(screen.queryByRole('dialog', { name: '视频时长' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('group', { name: '视频时长' })).not.toBeInTheDocument();
       expect(trigger).toHaveFocus();
       if (editorDialog) expect(editorDialog).toBeVisible();
-      else
-        expect(screen.getByRole('button', { name: '媒体参数' })).toHaveAttribute(
-          'aria-expanded',
-          'true',
-        );
+      expect(trigger).toHaveAttribute('aria-expanded', 'false');
     },
   );
 
-  it('Wan3 以独立按钮保存 -1 自动时长，滑动保留浮卡而自动或清除会关闭', async () => {
+  it('Wan3 以独立按钮保存 -1 自动时长，滑动、自动和清除均保持参数面板打开', async () => {
     const user = userEvent.setup();
     const onParametersChange = vi.fn();
     render(
@@ -2237,20 +2421,17 @@ describe('NodeQuickEditor', () => {
         })}
       />,
     );
-    const trigger = screen.getByRole('button', { name: '时长（秒）：2 秒' });
-    await user.click(trigger);
+    await waitFor(() => expect(screen.getByRole('group', { name: '视频时长' })).toBeVisible());
     expect(onParametersChange).not.toHaveBeenCalled();
-    expect(durationCard().getByRole('slider', { name: '视频时长（秒）' })).toHaveAttribute(
+    expect(durationControls().getByRole('slider', { name: '视频时长（秒）' })).toHaveAttribute(
       'aria-valuenow',
       '5',
     );
-    await user.click(durationCard().getByRole('button', { name: '自动时长', pressed: false }));
+    await user.click(durationControls().getByRole('button', { name: '自动时长', pressed: false }));
     expect(onParametersChange).toHaveBeenLastCalledWith({ duration: -1 });
-    expect(screen.queryByRole('dialog', { name: '视频时长' })).not.toBeInTheDocument();
-    expect(trigger).toHaveAccessibleName('时长（秒）：自动');
-    expect(trigger).toHaveFocus();
-    await user.click(trigger);
-    const slider = durationCard().getByRole('slider', { name: '视频时长（秒）' });
+    expect(screen.getByRole('group', { name: '视频时长' })).toBeVisible();
+    expectDuration('自动');
+    const slider = durationControls().getByRole('slider', { name: '视频时长（秒）' });
     await waitFor(() => expect(slider).toBeVisible());
     expect(slider).toHaveAttribute('aria-valuenow', '10');
     expect(slider).toHaveAttribute('aria-valuemin', '5');
@@ -2258,22 +2439,21 @@ describe('NodeQuickEditor', () => {
     expect(slider).toHaveAttribute('role', 'slider');
     expect(slider).toHaveAttribute('aria-valuetext', '自动，滑块参考起点 10 秒');
     expect(slider).toHaveAttribute('aria-invalid', 'false');
-    expect(durationCard().getByRole('button', { name: '自动时长', pressed: true })).toBeEnabled();
+    expect(
+      durationControls().getByRole('button', { name: '自动时长', pressed: true }),
+    ).toBeEnabled();
     expect(screen.getByRole('button', { name: '生成' })).toBeEnabled();
     setDurationSlider(slider, 11);
     expect(onParametersChange).toHaveBeenLastCalledWith({ duration: 11 });
-    expect(screen.getByRole('dialog', { name: '视频时长' })).toBeVisible();
-    expect(trigger).toHaveAccessibleName('时长（秒）：11 秒');
-    await user.click(durationCard().getByRole('button', { name: '自动时长', pressed: false }));
+    expect(screen.getByRole('group', { name: '视频时长' })).toBeVisible();
+    expectDuration('11 秒');
+    await user.click(durationControls().getByRole('button', { name: '自动时长', pressed: false }));
     expect(onParametersChange).toHaveBeenLastCalledWith({ duration: -1 });
-    expect(screen.queryByRole('dialog', { name: '视频时长' })).not.toBeInTheDocument();
-    expect(trigger).toHaveFocus();
-    await user.click(trigger);
-    await user.click(durationCard().getByRole('button', { name: '清除时长' }));
+    expect(screen.getByRole('group', { name: '视频时长' })).toBeVisible();
+    await user.click(durationControls().getByRole('button', { name: '清除时长' }));
     expect(onParametersChange).toHaveBeenLastCalledWith({});
-    expect(screen.queryByRole('dialog', { name: '视频时长' })).not.toBeInTheDocument();
-    expect(trigger).toHaveAccessibleName('时长（秒）：未设置');
-    expect(trigger).toHaveFocus();
+    expect(screen.getByRole('group', { name: '视频时长' })).toBeVisible();
+    expectDuration('未设置');
   });
 
   it('点击参数按钮打开面板，点选清晰度后外点关闭', async () => {
@@ -2285,14 +2465,113 @@ describe('NodeQuickEditor', () => {
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
     await user.click(trigger);
     expect(trigger).toHaveAttribute('aria-expanded', 'true');
-    await user.click(screen.getByRole('combobox', { name: '视频清晰度：未设置' }));
-    await user.click(screen.getByRole('option', { name: '360p' }));
-    expect(onParametersChange).toHaveBeenCalledWith({ resolution: '360p' });
-    await waitFor(() =>
-      expect(screen.getByRole('combobox', { name: '视频清晰度：未设置' })).toHaveFocus(),
-    );
+    const panel = screen.getByRole('region', { name: '生成参数' });
+    const choice = parameterChoices('视频清晰度').getByRole('button', {
+      name: '1080p',
+      pressed: false,
+    });
+    await user.click(choice);
+    expect(onParametersChange).toHaveBeenCalledWith({ resolution: '1080p' });
+    expect(choice).toHaveFocus();
+    expectParameterPanelWithoutDropdowns(panel);
     await user.click(screen.getByRole('textbox', { name: '提示词' }));
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it.each([
+    { resolutions: ['2160p', '360p', '1440p', '480p'], expected: '480p' },
+    { resolutions: ['1440p', '360p', '2160p'], expected: undefined },
+  ])('目录清晰度 $resolutions 移除旧档位按钮并跳过新建默认', ({ resolutions, expected }) => {
+    const model = {
+      id: 'video-resolution-model',
+      name: '视频清晰度模型',
+      mediaTypes: ['video'],
+      capabilities: { resolutions },
+    } satisfies NodeQuickEditorProps['models'][number];
+    const data = applyNodeGenerationDefaults({ ...videoNode.data, modelAlias: model.id }, model);
+    const onParametersChange = vi.fn();
+    render(
+      <NodeQuickEditor
+        {...makeProps({ node: { ...videoNode, data }, models: [model], onParametersChange })}
+      />,
+    );
+    const choices = parameterChoices('视频清晰度');
+    for (const name of ['360p', '1440p', '2160p']) {
+      expect(choices.queryByRole('button', { name })).not.toBeInTheDocument();
+    }
+    expect(data.parameters?.resolution).toBe(expected);
+    expectVideoResolution(expected ?? '未设置');
+    expect(onParametersChange).not.toHaveBeenCalled();
+  });
+
+  it.each(['360p', '1440p', '2160p'])(
+    '历史视频清晰度 %s 回显原值，修改比例时不改写',
+    async (resolution) => {
+      const onParametersChange = vi.fn();
+      const parameters = { resolution, duration: 10 };
+      render(
+        <NodeQuickEditor
+          {...makeProps({
+            node: { ...videoNode, data: { ...videoNode.data, parameters } },
+            onParametersChange,
+          })}
+        />,
+      );
+      const summary = screen.getByRole('button', { name: '媒体参数' });
+      expect(summary).toHaveTextContent(resolution);
+      expect(summary).toHaveAttribute('title', expect.stringContaining(`清晰度：${resolution}`));
+      const choices = parameterChoices('视频清晰度');
+      expect(choices.queryByRole('button', { name: resolution })).not.toBeInTheDocument();
+      expect(choices.queryByRole('button', { pressed: true })).not.toBeInTheDocument();
+      expect(onParametersChange).not.toHaveBeenCalled();
+      await userEvent.setup().click(ratioButtons('视频比例').getByRole('button', { name: '16:9' }));
+      expect(onParametersChange).toHaveBeenCalledExactlyOnceWith({
+        resolution,
+        duration: 10,
+        aspectRatio: '16:9',
+      });
+      expect(parameters).toEqual({ resolution, duration: 10 });
+    },
+  );
+
+  it.each([
+    { source: '目录', resolutions: ['2K', '2k', '4K', '4k'], expected: ['2K', '4K'] },
+    { source: '内置', resolutions: [], expected: ['2k', '4k'] },
+  ])('$source 2K、4K 清晰度以大写去重显示，按来源值写入', async ({ resolutions, expected }) => {
+    const user = userEvent.setup();
+    const onParametersChange = vi.fn();
+    const modelId = 'video-k-resolution-model';
+    const props = makeProps({
+      node: { ...videoNode, data: { ...videoNode.data, modelAlias: modelId } },
+      models: [
+        { id: modelId, name: '视频模型', mediaTypes: ['video'], capabilities: { resolutions } },
+      ],
+      onParametersChange,
+    });
+    const { rerender } = render(<NodeQuickEditor {...props} />);
+    const choices = parameterChoices('视频清晰度');
+    expect(onParametersChange).not.toHaveBeenCalled();
+    for (const [index, label] of ['2K', '4K'].entries()) {
+      const buttons = choices.getAllByRole('button', { name: new RegExp(`^${label}$`, 'i') });
+      expect(buttons).toHaveLength(1);
+      expect(buttons[0]).toHaveAccessibleName(label);
+      expect(buttons[0]).toHaveAttribute('aria-pressed', 'false');
+      await user.click(buttons[0]!);
+      expect(onParametersChange).toHaveBeenNthCalledWith(index + 1, {
+        resolution: expected[index],
+      });
+      rerender(
+        <NodeQuickEditor
+          {...props}
+          node={{
+            ...props.node,
+            data: { ...props.node.data, parameters: { resolution: expected[index] } },
+          }}
+        />,
+      );
+      expectVideoResolution(label);
+    }
+    expect(onParametersChange).toHaveBeenCalledTimes(2);
   });
 
   it('点击打开后 Escape 会关闭参数页，不抢走提示词焦点', async () => {
@@ -2316,18 +2595,16 @@ describe('NodeQuickEditor', () => {
       renderRaw(<NodeQuickEditor {...makeProps({ node: videoNode, onParametersChange })} />);
       const trigger = screen.getByRole('button', { name: '媒体参数' });
       await user.click(trigger);
-      const select = screen.getByRole('combobox', { name: '视频清晰度：未设置' });
-      await user.click(select);
-      await waitFor(() => expect(screen.getByRole('listbox')).toBeVisible());
-      fireEvent.keyDown(select, { key: 'Enter', keyCode: 13, which: 13, ...composition });
-      fireEvent.keyDown(select, { key: 'Escape', keyCode: 27, which: 27, ...composition });
-      expect(screen.getByRole('listbox')).toBeVisible();
+      const input = parameterChoices('视频清晰度').getByRole('textbox', {
+        name: '自定义视频清晰度',
+      });
+      act(() => input.focus());
+      fireEvent.keyDown(input, { key: 'Enter', keyCode: 13, which: 13, ...composition });
+      fireEvent.keyDown(input, { key: 'Escape', keyCode: 27, which: 27, ...composition });
       expect(trigger).toHaveAttribute('aria-expanded', 'true');
+      expect(input).toHaveFocus();
       expect(onParametersChange).not.toHaveBeenCalled();
-      fireEvent.keyDown(select, { key: 'Escape', keyCode: 27, which: 27 });
-      await waitFor(() => expect(screen.queryByRole('listbox')).not.toBeInTheDocument());
-      expect(trigger).toHaveAttribute('aria-expanded', 'true');
-      fireEvent.keyDown(select, { key: 'Escape', keyCode: 27, which: 27 });
+      fireEvent.keyDown(input, { key: 'Escape', keyCode: 27, which: 27 });
       expect(trigger).toHaveAttribute('aria-expanded', 'false');
       expect(trigger).toHaveFocus();
     },
@@ -2353,8 +2630,7 @@ describe('NodeQuickEditor', () => {
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
   });
 
-  it('展示事务中保存的模型参数和默认 10 秒，悬停菜单向上定位且 Escape 只关闭当前参数菜单', async () => {
-    const user = userEvent.setup();
+  it('展示事务中保存的模型参数和默认 10 秒，直接回显清晰度且 Escape 关闭参数面板', async () => {
     const catalog: NodeQuickEditorProps['models'] = [
       {
         id: 'video-model',
@@ -2378,32 +2654,23 @@ describe('NodeQuickEditor', () => {
     render(<NodeQuickEditor {...makeProps({ node, models: catalog, onParametersChange })} />);
     expect(node.data.parameters?.duration).toBe(10);
     expect(screen.getByRole('button', { name: '媒体参数' })).toHaveTextContent('480p · 1:1 · 10s');
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: '时长（秒）：10 秒' })).toBeVisible(),
-    );
+    const panel = screen.getByRole('region', { name: '生成参数' });
+    await waitFor(() => expect(panel).toBeVisible());
+    expectDuration('10 秒');
     expect(screen.getByRole('button', { name: '生成' })).toBeEnabled();
     expect(screen.getByRole('button', { name: '生成' })).toHaveAttribute('title', '生成');
-    const resolution = screen.getByRole('combobox', { name: '视频清晰度：480p' });
-    const root = resolution.parentElement!;
-    vi.spyOn(root, 'getBoundingClientRect').mockReturnValue({
-      top: 500,
-      bottom: 552,
-      left: 200,
-      right: 300,
-      width: 100,
-      height: 52,
-      x: 200,
-      y: 500,
-      toJSON: () => ({}),
+    expectVideoResolution('480p');
+    const resolution = parameterChoices('视频清晰度').getByRole('button', {
+      name: '480p',
+      pressed: true,
     });
-    await user.click(resolution);
-    const menu = screen.getByRole('listbox');
-    expect(menu.closest('.ant-select-dropdown')?.parentElement).toBe(document.body);
-    expect(within(menu).getByRole('option', { name: '480p', selected: true })).toBeInTheDocument();
-    resolution.focus();
-    fireEvent.keyDown(document.activeElement!, { key: 'Escape', keyCode: 27, which: 27 });
-    await waitFor(() => expect(screen.getByRole('region', { name: '生成参数' })).toBeVisible());
-    expect(resolution).toHaveAttribute('aria-expanded', 'false');
+    expect(panel.closest('.ant-popover')?.parentElement).toBe(document.body);
+    expect(panel.closest('.ant-popover')).toHaveClass('ant-popover-placement-topRight');
+    expectParameterPanelWithoutDropdowns(panel);
+    act(() => resolution.focus());
+    fireEvent.keyDown(resolution, { key: 'Escape', keyCode: 27, which: 27 });
+    expect(panel).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '媒体参数' })).toHaveFocus();
     expect(onParametersChange).not.toHaveBeenCalled();
   });
 
@@ -2430,32 +2697,155 @@ describe('NodeQuickEditor', () => {
     };
     render(<NodeQuickEditor {...makeProps({ node, models: catalog, onParametersChange })} />);
     expect(screen.queryByText('默认值')).not.toBeInTheDocument();
-    expect(screen.getByRole('combobox', { name: '图片分辨率：未设置' })).toBeInTheDocument();
+    expectImageResolution('未设置');
     expect(onParametersChange).not.toHaveBeenCalled();
-    const resolutionGroup = screen.getByText('图片分辨率').parentElement!;
-    await user.click(within(resolutionGroup).getByRole('combobox'));
-    expect(selectPopup(resolutionGroup).getByRole('option', { name: '1K' })).toBeInTheDocument();
-    await user.click(selectPopup(resolutionGroup).getByRole('option', { name: '1K' }));
+    await user.click(imageResolutionButtons().getByRole('button', { name: '1K', pressed: false }));
     expect(onParametersChange).toHaveBeenCalledExactlyOnceWith({ size: '1K' });
   });
 
-  it('比例通过真实 Select 支持键盘和点击，收起参数页会移除 portal', async () => {
+  it.each([
+    { node: imageNode, label: '图片比例', count: 8 },
+    { node: videoNode, label: '视频比例', count: 9 },
+  ])('$label在生成参数顶部可直接点选、保持打开且回显保存结果', async ({ node, label, count }) => {
     const user = userEvent.setup();
     const onParametersChange = vi.fn();
-    render(<NodeQuickEditor {...makeProps({ onParametersChange })} />);
-    const trigger = screen.getByRole('combobox', { name: '图片比例：未设置' });
-    trigger.focus();
-    fireEvent.keyDown(trigger, { key: 'ArrowDown', keyCode: 40, which: 40 });
-    expect(trigger).toHaveAttribute('aria-expanded', 'true');
-    expect(screen.getAllByRole('option')).toHaveLength(8);
-    expect(screen.getByRole('listbox').closest('.ant-select-dropdown')?.parentElement).toBe(
-      document.body,
-    );
-    fireEvent.keyDown(trigger, { key: 'Enter', keyCode: 13, which: 13 });
-    expect(onParametersChange).toHaveBeenCalledWith({ aspectRatio: '1:1' });
+    const props = makeProps({ node, onParametersChange });
+    const { rerender } = renderRaw(<NodeQuickEditor {...props} />);
+    const trigger = screen.getByRole('button', { name: '媒体参数' });
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('group', { name: label })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /^(图片|视频)?比例(?:：|$)/ }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('combobox', { name: /^(图片|视频)比例/ })).not.toBeInTheDocument();
     await user.click(trigger);
-    await user.click(screen.getByRole('button', { name: '收起媒体参数' }));
-    await waitFor(() => expect(screen.queryByRole('listbox')).not.toBeInTheDocument());
+    const panel = screen.getByRole('region', { name: '生成参数' });
+    const group = within(panel).getByRole('group', { name: label });
+    const ratios = within(group);
+    const otherField =
+      label === '图片比例'
+        ? within(panel).getByRole('group', { name: '图片分辨率' })
+        : within(panel).getByRole('group', { name: '视频清晰度' });
+    expect(group.compareDocumentPosition(otherField) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(
+      0,
+    );
+    expect(ratios.getAllByRole('button')).toHaveLength(count);
+    const first = ratios.getByRole('button', { name: '4:3', pressed: false });
+    first.focus();
+    await user.keyboard('{Enter}');
+    expect(onParametersChange).toHaveBeenLastCalledWith({ aspectRatio: '4:3' });
+    rerender(
+      <NodeQuickEditor
+        {...props}
+        node={{ ...props.node, data: { ...props.node.data, parameters: { aspectRatio: '4:3' } } }}
+      />,
+    );
+    expect(ratios.getByRole('button', { name: '4:3', pressed: true })).toBeVisible();
+    await user.click(ratios.getByRole('button', { name: '16:9', pressed: false }));
+    expect(onParametersChange).toHaveBeenLastCalledWith({ aspectRatio: '16:9' });
+    rerender(
+      <NodeQuickEditor
+        {...props}
+        node={{ ...props.node, data: { ...props.node.data, parameters: { aspectRatio: '16:9' } } }}
+      />,
+    );
+    expect(ratios.getByRole('button', { name: '16:9', pressed: true })).toBeVisible();
+    expect(ratios.getByRole('button', { name: '4:3', pressed: false })).toBeVisible();
+    expect(panel).toBeVisible();
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    await user.click(within(panel).getByRole('button', { name: '收起媒体参数' }));
+    expect(screen.queryByRole('group', { name: label })).not.toBeInTheDocument();
+    await user.click(trigger);
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole('group', { name: label })).getByRole('button', {
+          name: '16:9',
+          pressed: true,
+        }),
+      ).toBeVisible(),
+    );
+  });
+
+  it('视频完成后直接选择五个末帧动作，只有填入指定空节点时显示目标', async () => {
+    const user = userEvent.setup();
+    const onCompletionActionChange = vi.fn();
+    const onCompletionTargetNodeIdChange = vi.fn();
+    const targetNode = { id: 'node_empty_image', label: '空图片目标' };
+    const actions = [
+      ['预览末帧', 'preview_final_frame'],
+      ['创建末帧图片', 'create_asset'],
+      ['追加图片节点', 'append_image_node'],
+      ['填入指定空节点', 'fill_designated_image_node'],
+      ['不提取末帧', 'none'],
+    ] as const;
+
+    function StatefulCompletionEditor() {
+      const [completionAction, setCompletionAction] = useState<
+        (typeof actions)[number][1] | undefined
+      >();
+      const [completionTargetNodeId, setCompletionTargetNodeId] = useState<string>();
+      return (
+        <NodeQuickEditor
+          {...makeProps({
+            node: {
+              ...videoNode,
+              data: { ...videoNode.data, completionAction, completionTargetNodeId },
+            },
+            emptyImageNodes: [targetNode],
+            onCompletionActionChange: (value) => {
+              onCompletionActionChange(value);
+              setCompletionAction(value);
+            },
+            onCompletionTargetNodeIdChange: (value) => {
+              onCompletionTargetNodeIdChange(value);
+              setCompletionTargetNodeId(value);
+            },
+          })}
+        />
+      );
+    }
+
+    renderRaw(<StatefulCompletionEditor />);
+    const trigger = screen.getByRole('button', { name: '媒体参数' });
+    await user.click(trigger);
+    const panel = screen.getByRole('region', { name: '生成参数' });
+    const buttons = within(within(panel).getByRole('group', { name: '完成后' }));
+    expect(buttons.getAllByRole('button')).toHaveLength(5);
+    await waitFor(() =>
+      expect(buttons.getByRole('button', { name: '不提取末帧', pressed: true })).toBeVisible(),
+    );
+    expectParameterPanelWithoutDropdowns(panel);
+    expect(within(panel).queryByRole('group', { name: '填充目标' })).not.toBeInTheDocument();
+    expect(onCompletionActionChange).not.toHaveBeenCalled();
+    expect(onCompletionTargetNodeIdChange).not.toHaveBeenCalled();
+
+    for (const [label, value] of actions) {
+      await user.click(buttons.getByRole('button', { name: label, pressed: false }));
+      expect(buttons.getByRole('button', { name: label, pressed: true })).toBeVisible();
+      expect(buttons.getAllByRole('button', { pressed: true })).toHaveLength(1);
+      expect(panel).toBeVisible();
+      expect(trigger).toHaveAttribute('aria-expanded', 'true');
+      expectParameterPanelWithoutDropdowns(panel);
+
+      if (value === 'fill_designated_image_node') {
+        const targets = parameterChoices('填充目标');
+        expect(targets.getByRole('button', { name: '未指定', pressed: true })).toBeVisible();
+        await user.click(targets.getByRole('button', { name: targetNode.label, pressed: false }));
+        expect(onCompletionTargetNodeIdChange).toHaveBeenCalledExactlyOnceWith(targetNode.id);
+        expect(
+          targets.getByRole('button', { name: targetNode.label, pressed: true }),
+        ).toBeVisible();
+        expect(buttons.getByRole('button', { name: label, pressed: true })).toBeVisible();
+        expect(panel).toBeVisible();
+        await user.click(targets.getByRole('button', { name: '未指定', pressed: false }));
+        expect(onCompletionTargetNodeIdChange).toHaveBeenNthCalledWith(2, undefined);
+        expect(targets.getByRole('button', { name: '未指定', pressed: true })).toBeVisible();
+      } else {
+        expect(within(panel).queryByRole('group', { name: '填充目标' })).not.toBeInTheDocument();
+      }
+    }
+    expect(onCompletionActionChange.mock.calls).toEqual(actions.map(([, value]) => [value]));
+    expect(onCompletionTargetNodeIdChange).toHaveBeenCalledTimes(2);
   });
 
   it('按节点媒体类型筛选模型，并保留目录中缺失的当前覆盖值', async () => {
@@ -2960,24 +3350,20 @@ describe('NodeQuickEditor', () => {
       />,
     );
     expect(screen.getByLabelText('请求尺寸')).toHaveTextContent(displayValue);
-    expect(
-      screen.getByRole('combobox', {
-        name: '图片分辨率：' + (/^[124]k$/i.test(quality) ? quality.toUpperCase() : '其他'),
-      }),
-    ).toBeInTheDocument();
+    expectImageResolution(displayValue);
     expect(screen.queryByText('生成质量')).not.toBeInTheDocument();
     expect(onParametersChange).not.toHaveBeenCalled();
     expect(parameters).toEqual({ quality, aspectRatio });
   });
 
   it.each([
-    [{}, '未设置', '未设置'],
-    [{ size: 'auto' }, '其他', '其他'],
-    [{ aspectRatio: '9:16' }, '未设置', '未设置'],
-    [{ size: '2K', aspectRatio: '16:9' }, '2K', '2K'],
-    [{ resolution: '1536x1024' }, '其他', '其他'],
-    [{ imageQuality: '4k', aspect_ratio: '21:9' }, '4K', '4K'],
-  ])('未设置、自动尺寸和历史别名只读显示档位 %j', (parameters, displayValue, label) => {
+    [{}, '未设置'],
+    [{ size: 'auto' }, '其他'],
+    [{ aspectRatio: '9:16' }, '未设置'],
+    [{ size: '2K', aspectRatio: '16:9' }, '2K'],
+    [{ resolution: '1536x1024' }, '其他'],
+    [{ imageQuality: '4k', aspect_ratio: '21:9' }, '4K'],
+  ])('未设置、自动尺寸和历史别名只读显示档位 %j', (parameters, displayValue) => {
     const onParametersChange = vi.fn();
     render(
       <NodeQuickEditor
@@ -2988,13 +3374,7 @@ describe('NodeQuickEditor', () => {
       />,
     );
     expect(screen.getByLabelText('请求尺寸')).toHaveTextContent(displayValue);
-    if (displayValue !== '未设置') {
-      expect(screen.getByRole('combobox', { name: '图片分辨率：' + label })).toBeInTheDocument();
-    }
-    if (label === '其他') {
-      const group = screen.getByText('图片分辨率').parentElement!;
-      expect(group.querySelector('.ant-select-placeholder')).toHaveTextContent('其他');
-    }
+    expectImageResolution(displayValue);
     expect(onParametersChange).not.toHaveBeenCalled();
   });
 
@@ -3048,12 +3428,12 @@ describe('NodeQuickEditor', () => {
       ],
     });
     const { rerender } = render(<NodeQuickEditor {...props} />);
-    const qualityGroup = screen.getByText('生成质量').parentElement!;
-    await user.click(within(qualityGroup).getByRole('combobox'));
-    expect(selectPopup(qualityGroup).queryByRole('option', { name: /4K/ })).not.toBeInTheDocument();
-    expect(selectPopup(qualityGroup).getByRole('option', { name: 'XHIGH' })).toBeInTheDocument();
-    expect(selectPopup(qualityGroup).getByRole('option', { name: 'MAX' })).toBeInTheDocument();
-    await user.click(selectPopup(qualityGroup).getByRole('option', { name: 'HIGH' }));
+    const qualityChoices = parameterChoices('生成质量');
+    expectParameterPanelWithoutDropdowns(screen.getByRole('region', { name: '生成参数' }));
+    expect(qualityChoices.queryByRole('button', { name: /4K/ })).not.toBeInTheDocument();
+    expect(qualityChoices.getByRole('button', { name: 'XHIGH' })).toBeInTheDocument();
+    expect(qualityChoices.getByRole('button', { name: 'MAX' })).toBeInTheDocument();
+    await user.click(qualityChoices.getByRole('button', { name: 'HIGH' }));
     expect(onParametersChange).toHaveBeenCalledWith({
       size: '4K',
       aspectRatio: '9:16',
@@ -3069,8 +3449,10 @@ describe('NodeQuickEditor', () => {
       />,
     );
     expect(screen.getByLabelText('请求尺寸')).toHaveTextContent('4K');
-    expect(screen.getByRole('combobox', { name: '图片分辨率：4K' })).toBeInTheDocument();
-    expect(screen.getByRole('combobox', { name: '生成质量：HIGH' })).toBeInTheDocument();
+    expectImageResolution('4K');
+    expect(
+      parameterChoices('生成质量').getByRole('button', { name: 'HIGH', pressed: true }),
+    ).toBeInTheDocument();
   });
 
   it('无质量声明时隐藏生成质量，选择 2K 保持比例并保存协议档位', async () => {
@@ -3083,20 +3465,17 @@ describe('NodeQuickEditor', () => {
       />,
     );
     expect(screen.queryByText('生成质量')).not.toBeInTheDocument();
-    const resolutionGroup = screen.getByText('图片分辨率').parentElement!;
-    await user.click(within(resolutionGroup).getByRole('combobox'));
-    expect(
-      selectPopup(resolutionGroup).queryByRole('option', { name: /3K|3072/ }),
-    ).not.toBeInTheDocument();
-    expect(selectPopup(resolutionGroup).getAllByRole('option')).toHaveLength(3);
-    await user.click(selectPopup(resolutionGroup).getByRole('option', { name: '2K' }));
+    const tiers = imageResolutionButtons();
+    expect(tiers.queryByRole('button', { name: /3K|3072/ })).not.toBeInTheDocument();
+    expect(tiers.getAllByRole('button')).toHaveLength(3);
+    await user.click(tiers.getByRole('button', { name: '2K' }));
     expect(onParametersChange).toHaveBeenCalledExactlyOnceWith({
       size: '2K',
       aspectRatio: '16:9',
       seed: 0,
       providerOption: false,
     });
-    expect(screen.getByRole('combobox', { name: '图片分辨率：2K' })).toBeInTheDocument();
+    expectImageResolution('2K');
     expect(screen.getByLabelText('请求尺寸')).toHaveTextContent('2K');
     expect(screen.queryByText('生成质量')).not.toBeInTheDocument();
   });
@@ -3118,17 +3497,16 @@ describe('NodeQuickEditor', () => {
         ]}
       />,
     );
-    const resolutionGroup = screen.getByText('图片分辨率').parentElement!;
-    await user.click(within(resolutionGroup).getByRole('combobox'));
-    const options = selectPopup(resolutionGroup).getAllByRole('option');
+    const tiers = imageResolutionButtons();
+    const options = tiers.getAllByRole('button');
     expect(options.map((option) => option.textContent)).toEqual(['1K', '2K', '4K']);
-    await user.click(selectPopup(resolutionGroup).getByRole('option', { name: '4K' }));
+    await user.click(tiers.getByRole('button', { name: '4K' }));
     expect(onParametersChange).toHaveBeenLastCalledWith({
       size: '4K',
       aspectRatio: '16:9',
       providerOption: false,
     });
-    expect(screen.getByRole('combobox', { name: '图片分辨率：4K' })).toBeInTheDocument();
+    expectImageResolution('4K');
   });
 
   it.each([
@@ -3140,7 +3518,7 @@ describe('NodeQuickEditor', () => {
   ])('图片模型 %s 从历史像素切换 K 档后保留比例，连续切比例不改写 K 档', async (modelAlias) => {
     const user = userEvent.setup();
     const onParametersChange = vi.fn();
-    render(
+    renderRaw(
       <StatefulImageEditor
         modelAlias={modelAlias}
         initialParameters={{ size: '1152x2048', quality: 'high', seed: 0, custom: false }}
@@ -3157,13 +3535,20 @@ describe('NodeQuickEditor', () => {
         ]}
       />,
     );
-    const resolutionGroup = screen.getByText('图片分辨率').parentElement!;
-    const ratioGroup = screen.getByText('图片比例').parentElement!;
+    const trigger = screen.getByRole('button', { name: '媒体参数' });
+    await user.click(trigger);
+    const panel = screen.getByRole('region', { name: '生成参数' });
+    const tiers = imageResolutionButtons();
+    const ratioGroup = within(panel).getByRole('group', { name: '图片比例' });
+    expect(within(panel).queryByRole('combobox', { name: /^图片分辨率/ })).not.toBeInTheDocument();
     for (const tier of ['1K', '2K', '4K']) {
-      await user.click(within(resolutionGroup).getByRole('combobox'));
-      const option = selectPopup(resolutionGroup).getByRole('option', { name: tier });
-      expect(option).toHaveTextContent(new RegExp('^' + tier + '$'));
-      await user.click(option);
+      const button = tiers.getByRole('button', { name: tier, pressed: false });
+      expect(button).toHaveTextContent(new RegExp('^' + tier + '$'));
+      await user.click(button);
+      expectImageResolution(tier);
+      expect(panel).toBeVisible();
+      expect(trigger).toHaveAttribute('aria-expanded', 'true');
+      expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
       expect(onParametersChange).toHaveBeenLastCalledWith({
         size: tier,
         aspectRatio: '9:16',
@@ -3173,8 +3558,7 @@ describe('NodeQuickEditor', () => {
       });
       expect(screen.getByLabelText('请求尺寸')).toHaveTextContent(new RegExp('^' + tier + '$'));
     }
-    await user.click(within(ratioGroup).getByRole('combobox'));
-    await user.click(selectPopup(ratioGroup).getByRole('option', { name: /^16:9/ }));
+    await user.click(within(ratioGroup).getByRole('button', { name: /^16:9/ }));
     expect(onParametersChange).toHaveBeenLastCalledWith({
       size: '4K',
       aspectRatio: '16:9',
@@ -3182,8 +3566,8 @@ describe('NodeQuickEditor', () => {
       seed: 0,
       custom: false,
     });
-    expect(screen.getByRole('combobox', { name: '图片分辨率：4K' })).toBeInTheDocument();
-    expect(screen.getByRole('combobox', { name: '图片比例：16:9' })).toBeInTheDocument();
+    expectImageResolution('4K');
+    expect(ratioButtons().getByRole('button', { name: '16:9', pressed: true })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '媒体参数' })).toHaveAttribute(
       'title',
       '分辨率：4K · 比例：16:9',
@@ -3203,9 +3587,8 @@ describe('NodeQuickEditor', () => {
           models={[{ id: modelAlias, name: modelAlias, mediaTypes: ['image'] }]}
         />,
       );
-      const resolutionGroup = screen.getByText('图片分辨率').parentElement!;
-      await user.click(within(resolutionGroup).getByRole('combobox'));
-      await user.click(selectPopup(resolutionGroup).getByRole('option', { name: '1K' }));
+      const tiers = imageResolutionButtons();
+      await user.click(tiers.getByRole('button', { name: '1K' }));
       expect(onParametersChange).toHaveBeenCalledExactlyOnceWith({
         size: '1K',
         aspectRatio: '1:1',
@@ -3232,19 +3615,22 @@ describe('NodeQuickEditor', () => {
         ]}
       />,
     );
-    const qualityGroup = screen.getByText('生成质量').parentElement!;
-    await user.click(within(qualityGroup).getByRole('combobox'));
-    expect(selectPopup(qualityGroup).getAllByRole('option')).toHaveLength(2);
+    const qualityChoices = parameterChoices('生成质量');
     expect(
-      selectPopup(qualityGroup).queryByRole('option', { name: /^(AUTO|LOW|MEDIUM)$/ }),
+      qualityChoices.getAllByRole('button').filter((button) => button.hasAttribute('aria-pressed')),
+    ).toHaveLength(2);
+    expect(
+      qualityChoices.queryByRole('button', { name: /^(AUTO|LOW|MEDIUM)$/ }),
     ).not.toBeInTheDocument();
-    await user.click(selectPopup(qualityGroup).getByRole('option', { name: '未设置' }));
+    await user.click(qualityChoices.getByRole('button', { name: '未设置' }));
     expect(onParametersChange).toHaveBeenCalledExactlyOnceWith({
       size: '1152x2048',
       seed: 0,
       providerOption: false,
     });
-    expect(screen.getByRole('combobox', { name: '生成质量：未设置' })).toBeInTheDocument();
+    expect(
+      parameterChoices('生成质量').getByRole('button', { name: '未设置', pressed: true }),
+    ).toBeInTheDocument();
     expect(screen.getByLabelText('请求尺寸')).toHaveTextContent('2K');
   });
 
@@ -3270,29 +3656,22 @@ describe('NodeQuickEditor', () => {
       />,
     );
 
-    const resolutionGroup = screen.getByText('图片分辨率').parentElement!;
-    await user.click(within(resolutionGroup).getByRole('combobox'));
+    const tiers = imageResolutionButtons();
     for (const tier of ['1K', '2K', '4K']) {
-      expect(selectPopup(resolutionGroup).getByRole('option', { name: tier })).toBeInTheDocument();
+      expect(tiers.getByRole('button', { name: tier })).toBeInTheDocument();
     }
-    expect(
-      selectPopup(resolutionGroup).queryByRole('option', { name: /3K|3072/ }),
-    ).not.toBeInTheDocument();
-    expect(
-      selectPopup(resolutionGroup).queryByRole('option', { name: '自动' }),
-    ).not.toBeInTheDocument();
+    expect(tiers.queryByRole('button', { name: /3K|3072/ })).not.toBeInTheDocument();
+    expect(tiers.queryByRole('button', { name: '自动' })).not.toBeInTheDocument();
 
-    const ratioGroup = screen.getByText('图片比例').parentElement!;
-    await user.click(within(ratioGroup).getByRole('combobox'));
+    const ratioGroup = screen.getByRole('group', { name: '图片比例' });
     for (const ratio of ['1:1', '16:9']) {
       expect(
-        selectPopup(ratioGroup).getByRole('option', { name: new RegExp(ratio) }),
+        within(ratioGroup).getByRole('button', { name: new RegExp(ratio) }),
       ).not.toHaveAttribute('aria-disabled', 'true');
     }
 
-    const qualityGroup = screen.getByText('生成质量').parentElement!;
-    await user.click(within(qualityGroup).getByRole('combobox'));
-    await user.click(selectPopup(qualityGroup).getByRole('option', { name: /^auto$/i }));
+    const qualityChoices = parameterChoices('生成质量');
+    await user.click(qualityChoices.getByRole('button', { name: /^auto$/i }));
     expect(onParametersChange).toHaveBeenCalledOnce();
     expect(onParametersChange).toHaveBeenCalledWith({ quality: 'auto' });
     expect(onParametersChange.mock.lastCall?.[0]).not.toHaveProperty('size');
@@ -3312,9 +3691,8 @@ describe('NodeQuickEditor', () => {
         onParametersChange={onParametersChange}
       />,
     );
-    const qualityGroup = screen.getByText('生成质量').parentElement!;
-    await user.click(within(qualityGroup).getByRole('combobox'));
-    await user.click(selectPopup(qualityGroup).getByRole('option', { name: '未设置' }));
+    const qualityChoices = parameterChoices('生成质量');
+    await user.click(qualityChoices.getByRole('button', { name: '未设置' }));
     expect(onParametersChange).toHaveBeenCalledExactlyOnceWith({
       size: '1152x2048',
       seed: 0,
@@ -3323,9 +3701,8 @@ describe('NodeQuickEditor', () => {
     expect(screen.queryByText('生成质量')).not.toBeInTheDocument();
     expect(screen.getByLabelText('请求尺寸')).toHaveTextContent('2K');
 
-    const ratioGroup = screen.getByText('图片比例').parentElement!;
-    await user.click(within(ratioGroup).getByRole('combobox'));
-    await user.click(selectPopup(ratioGroup).getByRole('option', { name: /^1:1/ }));
+    const ratioGroup = screen.getByRole('group', { name: '图片比例' });
+    await user.click(within(ratioGroup).getByRole('button', { name: /^1:1/ }));
     expect(onParametersChange).toHaveBeenLastCalledWith({
       size: '2048x2048',
       seed: 0,
@@ -3334,8 +3711,7 @@ describe('NodeQuickEditor', () => {
     expect(screen.queryByText('生成质量')).not.toBeInTheDocument();
   });
 
-  it('Gemini 图片只显示 1K、2K、4K 尺寸，不显示 GPT Image 的质量控件', async () => {
-    const user = userEvent.setup();
+  it('Gemini 图片只显示 1K、2K、4K 尺寸，不显示 GPT Image 的质量控件', () => {
     render(
       <NodeQuickEditor
         {...makeProps({
@@ -3355,19 +3731,15 @@ describe('NodeQuickEditor', () => {
       />,
     );
 
-    const resolutionGroup = screen.getByText('图片分辨率').parentElement!;
-    await user.click(within(resolutionGroup).getByRole('combobox'));
+    const tiers = imageResolutionButtons();
     for (const tier of ['1K', '2K', '4K']) {
-      expect(selectPopup(resolutionGroup).getByRole('option', { name: tier })).toBeInTheDocument();
+      expect(tiers.getByRole('button', { name: tier })).toBeInTheDocument();
     }
-    expect(
-      selectPopup(resolutionGroup).queryByRole('option', { name: /3K|3072/ }),
-    ).not.toBeInTheDocument();
+    expect(tiers.queryByRole('button', { name: /3K|3072/ })).not.toBeInTheDocument();
     expect(screen.queryByText('生成质量')).not.toBeInTheDocument();
   });
 
-  it('目录显式声明 sizes:auto 时尺寸菜单仍只有固定三档', async () => {
-    const user = userEvent.setup();
+  it('目录显式声明 sizes:auto 时分辨率仍只有固定三档', () => {
     render(
       <NodeQuickEditor
         {...makeProps({
@@ -3383,13 +3755,12 @@ describe('NodeQuickEditor', () => {
       />,
     );
 
-    const resolutionGroup = screen.getByText('图片分辨率').parentElement!;
-    await user.click(within(resolutionGroup).getByRole('combobox'));
-    expect(
-      selectPopup(resolutionGroup)
-        .getAllByRole('option')
-        .map((option) => option.textContent),
-    ).toEqual(['1K', '2K', '4K']);
+    const tiers = imageResolutionButtons();
+    expect(tiers.getAllByRole('button').map((option) => option.textContent)).toEqual([
+      '1K',
+      '2K',
+      '4K',
+    ]);
   });
 
   it('修改分辨率保存 K 档和比例，清除旧像素别名并保留原生质量与未知字段', async () => {
@@ -3409,9 +3780,8 @@ describe('NodeQuickEditor', () => {
       node: { ...imageNode, data: { ...imageNode.data, parameters } },
     });
     const { rerender } = render(<NodeQuickEditor {...props} />);
-    const resolutionGroup = screen.getByText('图片分辨率').parentElement!;
-    await user.click(within(resolutionGroup).getByRole('combobox'));
-    await user.click(selectPopup(resolutionGroup).getByRole('option', { name: '4K' }));
+    const tiers = imageResolutionButtons();
+    await user.click(tiers.getByRole('button', { name: '4K' }));
     expect(onParametersChange).toHaveBeenCalledWith({
       size: '4K',
       aspectRatio: '1:1',
@@ -3458,9 +3828,8 @@ describe('NodeQuickEditor', () => {
     expect(screen.getByRole('button', { name: '生成' })).toBeEnabled();
     expect(screen.getByRole('button', { name: '新节点' })).toBeEnabled();
     expect(onParametersChange).not.toHaveBeenCalled();
-    const ratioGroup = screen.getByText('图片比例').parentElement!;
-    await user.click(within(ratioGroup).getByRole('combobox'));
-    await user.click(selectPopup(ratioGroup).getByRole('option', { name: /21:9/ }));
+    const ratioGroup = screen.getByRole('group', { name: '图片比例' });
+    await user.click(within(ratioGroup).getByRole('button', { name: /21:9/ }));
     expect(onParametersChange).toHaveBeenCalledWith({
       size: '1024x432',
       providerOption: 'preserved',
@@ -3481,8 +3850,7 @@ describe('NodeQuickEditor', () => {
     expect(props.onRunNewNode).not.toHaveBeenCalled();
   });
 
-  it('图片模型编辑旧 K 档的比例时保存档位和比例，不换算像素', async () => {
-    const user = userEvent.setup();
+  it('图片模型编辑旧 K 档的比例时保存档位和比例，不换算像素', () => {
     const onParametersChange = vi.fn();
     render(
       <NodeQuickEditor
@@ -3504,46 +3872,26 @@ describe('NodeQuickEditor', () => {
       />,
     );
 
-    const resolutionGroup = screen.getByText('图片分辨率').parentElement as HTMLElement;
-    const ratioGroup = screen.getByText('图片比例').parentElement as HTMLElement;
+    const tiers = imageResolutionButtons();
+    const ratioGroup = screen.getByRole('group', { name: '图片比例' });
     const mediaOptions = screen.getByRole('group', { name: '媒体参数' });
 
     expect(mediaOptions).toHaveClass('node-quick-editor-media-options');
     expect(mediaOptions).toHaveAttribute('data-columns', '2');
-    expect(mediaOptions.querySelectorAll('.node-quick-editor-option-group')).toHaveLength(1);
+    expect(screen.getByRole('region', { name: '生成参数' })).toContainElement(ratioGroup);
     expect(screen.queryByText('图片尺寸')).not.toBeInTheDocument();
-    expect(
-      within(resolutionGroup).getByRole('combobox', { name: '图片分辨率：2K' }),
-    ).toBeInTheDocument();
-    await user.click(within(ratioGroup).getByRole('combobox'));
-    expect(selectPopup(ratioGroup).getAllByRole('option')).toHaveLength(8);
-    fireEvent.keyDown(within(ratioGroup).getByRole('combobox'), {
-      key: 'Escape',
-      keyCode: 27,
-      which: 27,
-    });
+    expectImageResolution('2K');
+    expect(within(ratioGroup).getAllByRole('button')).toHaveLength(8);
+    expect(tiers.getByRole('button', { name: '4K' })).toBeInTheDocument();
+    expect(tiers.queryByRole('button', { name: /3K|3072/ })).not.toBeInTheDocument();
 
-    expect(within(resolutionGroup).getByRole('combobox')).toHaveAttribute('aria-expanded', 'false');
-    await user.click(within(resolutionGroup).getByRole('combobox'));
-    expect(
-      selectPopup(resolutionGroup).getByRole('option', {
-        name: '2K',
-        selected: true,
-      }),
-    ).toBeInTheDocument();
-    expect(selectPopup(resolutionGroup).getByRole('option', { name: '4K' })).toBeInTheDocument();
-    expect(
-      selectPopup(resolutionGroup).queryByRole('option', { name: /3K|3072/ }),
-    ).not.toBeInTheDocument();
-    if (within(ratioGroup).getByRole('combobox').getAttribute('aria-expanded') !== 'true')
-      await user.click(within(ratioGroup).getByRole('combobox'));
-    expect(selectPopup(ratioGroup).queryByText('自动比例')).not.toBeInTheDocument();
-    expect(
-      selectPopup(ratioGroup).getByRole('option', { name: /1:1/, selected: false }),
-    ).toHaveAttribute('aria-selected', 'false');
-    if (within(ratioGroup).getByRole('combobox').getAttribute('aria-expanded') !== 'true')
-      await user.click(within(ratioGroup).getByRole('combobox'));
-    fireEvent.click(selectPopup(ratioGroup).getByRole('option', { name: /9:16/ }));
+    expect(within(ratioGroup).queryByRole('button', { name: '自动比例' })).not.toBeInTheDocument();
+    expect(within(ratioGroup).getByRole('button', { name: /1:1/, pressed: false })).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
+
+    fireEvent.click(within(ratioGroup).getByRole('button', { name: /9:16/ }));
 
     expect(onParametersChange).toHaveBeenCalledTimes(1);
     expect(onParametersChange).toHaveBeenCalledWith({
@@ -3635,15 +3983,14 @@ describe('NodeQuickEditor', () => {
           onParametersChange={onParametersChange}
         />,
       );
-      const ratioGroup = screen.getByText('图片比例').parentElement!;
+      const ratioGroup = screen.getByRole('group', { name: '图片比例' });
       const ratios = ['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3', '21:9'];
       const selectedTier = ({ 1024: '1K', 2048: '2K', 3840: '4K' } as const)[
         longEdge as 1024 | 2048 | 3840
       ];
       for (const [index, ratio] of ratios.entries()) {
-        await user.click(within(ratioGroup).getByRole('combobox'));
         await user.click(
-          selectPopup(ratioGroup).getByRole('option', {
+          within(ratioGroup).getByRole('button', {
             name: new RegExp('^' + ratio + '(?:\\s|$)'),
           }),
         );
@@ -3654,7 +4001,7 @@ describe('NodeQuickEditor', () => {
           providerOption: 'preserved',
         });
         expect(
-          within(ratioGroup).getByRole('combobox', { name: '图片比例：' + ratio }),
+          within(ratioGroup).getByRole('button', { name: ratio, pressed: true }),
         ).toBeInTheDocument();
         expect(screen.getByLabelText('请求尺寸')).toHaveTextContent(selectedTier ?? '其他');
         expect(screen.getByRole('button', { name: '媒体参数' })).toHaveAttribute(
@@ -3662,9 +4009,8 @@ describe('NodeQuickEditor', () => {
           `分辨率：${selectedTier ?? '其他'} · 比例：${ratio}`,
         );
       }
-      await user.click(within(ratioGroup).getByRole('combobox'));
       expect(
-        selectPopup(ratioGroup).getByRole('option', { name: /^21:9/, selected: true }),
+        within(ratioGroup).getByRole('button', { name: /^21:9/, pressed: true }),
       ).toBeInTheDocument();
     },
     30000,
@@ -3687,6 +4033,15 @@ describe('NodeQuickEditor', () => {
     [{ size: 'auto' }, '未设置'],
   ])('图片比例恢复 %j 时保持明确的自定义值，不模糊识别相邻像素', (parameters, ratio) => {
     const onParametersChange = vi.fn();
+    const expectRestoredRatio = () => {
+      if (ratio === '未设置') {
+        expect(ratioButtons().queryByRole('button', { pressed: true })).not.toBeInTheDocument();
+      } else {
+        expect(
+          ratioButtons().getByRole('button', { name: ratio, pressed: true }),
+        ).toBeInTheDocument();
+      }
+    };
     const { unmount } = render(
       <NodeQuickEditor
         {...makeProps({
@@ -3695,7 +4050,7 @@ describe('NodeQuickEditor', () => {
         })}
       />,
     );
-    expect(screen.getByRole('combobox', { name: '图片比例：' + ratio })).toBeInTheDocument();
+    expectRestoredRatio();
     expect(screen.getByRole('button', { name: '媒体参数' })).toHaveAttribute(
       'title',
       expect.stringContaining('比例：' + ratio),
@@ -3710,7 +4065,7 @@ describe('NodeQuickEditor', () => {
         })}
       />,
     );
-    expect(screen.getByRole('combobox', { name: '图片比例：' + ratio })).toBeInTheDocument();
+    expectRestoredRatio();
     expect(onParametersChange).not.toHaveBeenCalled();
   });
 
@@ -3770,15 +4125,14 @@ describe('NodeQuickEditor', () => {
           ]}
         />,
       );
-      const qualityGroup = screen.getByText('生成质量').parentElement!;
-      await user.click(within(qualityGroup).getByRole('combobox'));
-      await user.click(selectPopup(qualityGroup).getByRole('option', { name: /^high$/i }));
+      const qualityChoices = parameterChoices('生成质量');
+      await user.click(qualityChoices.getByRole('button', { name: /^high$/i }));
       expect(onParametersChange).toHaveBeenCalledExactlyOnceWith(expected);
       const displayedResolution = /^(1K|2K|4K)$/.test(resolution) ? resolution : '其他';
+      expectImageResolution(displayedResolution);
       expect(
-        screen.getByRole('combobox', { name: '图片分辨率：' + displayedResolution }),
+        ratioButtons().getByRole('button', { name: ratio, pressed: true }),
       ).toBeInTheDocument();
-      expect(screen.getByRole('combobox', { name: '图片比例：' + ratio })).toBeInTheDocument();
       expect(screen.getByRole('button', { name: '媒体参数' })).toHaveAttribute(
         'title',
         `分辨率：${displayedResolution} · 比例：${ratio}`,
@@ -3814,14 +4168,18 @@ describe('NodeQuickEditor', () => {
           onParametersChange={onParametersChange}
         />,
       );
-      const ratioGroup = screen.getByText('图片比例').parentElement!;
-      await user.click(within(ratioGroup).getByRole('combobox'));
       const customRatio = screen.getByRole('textbox', { name: '自定义图片比例' });
       await user.type(customRatio, 'auto');
-      await user.click(screen.getByRole('button', { name: '采用参数' }));
+      await user.click(
+        within(customRatio.closest('.node-parameter-custom-value')!).getByRole('button', {
+          name: '采用参数',
+        }),
+      );
       expect(onParametersChange).toHaveBeenCalledExactlyOnceWith(expected);
-      expect(screen.getByRole('combobox', { name: '图片比例：auto' })).toBeInTheDocument();
-      expect(screen.getByRole('combobox', { name: '图片分辨率：其他' })).toBeInTheDocument();
+      expect(
+        ratioButtons().getByRole('button', { name: 'auto', pressed: true }),
+      ).toBeInTheDocument();
+      expectImageResolution('其他');
       expect(screen.getByLabelText('请求尺寸')).toHaveTextContent('其他');
       expect(screen.getByRole('button', { name: '媒体参数' })).toHaveAttribute(
         'title',
@@ -3847,34 +4205,35 @@ describe('NodeQuickEditor', () => {
         ]}
       />,
     );
-    const ratioGroup = screen.getByText('图片比例').parentElement!;
-    await user.click(within(ratioGroup).getByRole('combobox'));
-    await user.click(selectPopup(ratioGroup).getByRole('option', { name: /^1\.5:1/ }));
+    const ratioGroup = screen.getByRole('group', { name: '图片比例' });
+    await user.click(within(ratioGroup).getByRole('button', { name: /^1\.5:1/ }));
     expect(onParametersChange).toHaveBeenLastCalledWith({
       size: '1024x688',
       aspectRatio: '1.5:1',
       seed: 0,
     });
-    expect(screen.getByRole('combobox', { name: '图片比例：1.5:1' })).toBeInTheDocument();
-    const qualityGroup = screen.getByText('生成质量').parentElement!;
-    await user.click(within(qualityGroup).getByRole('combobox'));
-    await user.click(selectPopup(qualityGroup).getByRole('option', { name: /^high$/i }));
+    expect(
+      ratioButtons().getByRole('button', { name: '1.5:1', pressed: true }),
+    ).toBeInTheDocument();
+    const qualityChoices = parameterChoices('生成质量');
+    await user.click(qualityChoices.getByRole('button', { name: /^high$/i }));
     expect(onParametersChange).toHaveBeenLastCalledWith({
       size: '1024x688',
       aspectRatio: '1.5:1',
       quality: 'high',
       seed: 0,
     });
-    const resolutionGroup = screen.getByText('图片分辨率').parentElement!;
-    await user.click(within(resolutionGroup).getByRole('combobox'));
-    await user.click(selectPopup(resolutionGroup).getByRole('option', { name: '2K' }));
+    const tiers = imageResolutionButtons();
+    await user.click(tiers.getByRole('button', { name: '2K' }));
     expect(onParametersChange).toHaveBeenLastCalledWith({
       size: '2K',
       aspectRatio: '1.5:1',
       quality: 'high',
       seed: 0,
     });
-    expect(screen.getByRole('combobox', { name: '图片比例：1.5:1' })).toBeInTheDocument();
+    expect(
+      ratioButtons().getByRole('button', { name: '1.5:1', pressed: true }),
+    ).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '媒体参数' })).toHaveAttribute(
       'title',
       '分辨率：2K · 比例：1.5:1',
@@ -3905,13 +4264,11 @@ describe('NodeQuickEditor', () => {
       />,
     );
     expect(screen.getByRole('button', { name: '媒体参数' })).toHaveTextContent(label);
-    if (label === '自动')
-      expect(screen.getByRole('button', { name: '时长（秒）：自动' })).toBeInTheDocument();
+    if (label === '自动') expectDuration('自动');
     else if (label === '0s') {
-      expect(screen.getByRole('button', { name: '时长（秒）：0 秒' })).toBeInTheDocument();
+      expectDuration('0 秒');
       expect(screen.getByRole('button', { name: '生成' })).toBeDisabled();
-    } else
-      expect(screen.getByRole('combobox', { name: '视频清晰度：' + label })).toBeInTheDocument();
+    } else expectVideoResolution(label);
     expect(onParametersChange).not.toHaveBeenCalled();
   });
 
@@ -3955,11 +4312,10 @@ describe('NodeQuickEditor', () => {
       />,
     );
 
-    const resolutionGroup = screen.getByText('图片分辨率').parentElement!;
-    await user.click(within(resolutionGroup).getByRole('combobox'));
-    const options = selectPopup(resolutionGroup).getAllByRole('option');
+    const tiers = imageResolutionButtons();
+    const options = tiers.getAllByRole('button');
     expect(options.map((option) => option.textContent)).toEqual(['1K', '2K', '4K']);
-    await user.click(selectPopup(resolutionGroup).getByRole('option', { name: '2K' }));
+    await user.click(tiers.getByRole('button', { name: '2K' }));
     expect(onParametersChange).toHaveBeenCalledWith({ size: '2K' });
   });
 
@@ -4083,13 +4439,16 @@ describe('NodeQuickEditor', () => {
 
     const mediaOptions = screen.getByRole('group', { name: '媒体参数' });
     expect(mediaOptions).toHaveAttribute('data-columns', '2');
+    expectParameterPanelWithoutDropdowns(screen.getByRole('region', { name: '生成参数' }));
     expect(screen.getByRole('textbox', { name: '音色' })).toHaveValue('');
     expect(screen.getByRole('textbox', { name: '音色' })).not.toBeRequired();
     expect(screen.getByRole('textbox', { name: '音色' })).not.toHaveAttribute(
       'aria-invalid',
       'true',
     );
-    expect(screen.getByRole('combobox', { name: '音频格式：未设置' })).toBeInTheDocument();
+    expect(
+      parameterChoices('音频格式').getByRole('button', { name: '未设置', pressed: true }),
+    ).toBeInTheDocument();
     expect(screen.getByRole('spinbutton', { name: '语速' })).toHaveValue(null);
     expect(screen.getByRole('spinbutton', { name: '语速' })).not.toHaveAttribute('min');
     expect(screen.getByRole('spinbutton', { name: '语速' })).not.toHaveAttribute('max');
@@ -4111,9 +4470,8 @@ describe('NodeQuickEditor', () => {
         node={makeAudioNode({ voice: 'alloy', response_format: 'wav', speed: 2 })}
       />,
     );
-    const formatGroup = screen.getByText('音频格式').parentElement as HTMLElement;
-    await user.click(within(formatGroup).getByRole('combobox'));
-    await user.click(selectPopup(formatGroup).getByRole('option', { name: '未设置' }));
+    const formatChoices = parameterChoices('音频格式');
+    await user.click(formatChoices.getByRole('button', { name: '未设置' }));
     expect(onParametersChange).toHaveBeenLastCalledWith({ voice: 'alloy', speed: 2 });
     rerender(
       <NodeQuickEditor {...props} node={makeAudioNode(onParametersChange.mock.lastCall?.[0])} />,
@@ -4123,7 +4481,9 @@ describe('NodeQuickEditor', () => {
     rerender(
       <NodeQuickEditor {...props} node={makeAudioNode(onParametersChange.mock.lastCall?.[0])} />,
     );
-    expect(screen.getByRole('combobox', { name: '音频格式：未设置' })).toBeInTheDocument();
+    expect(
+      parameterChoices('音频格式').getByRole('button', { name: '未设置', pressed: true }),
+    ).toBeInTheDocument();
     expect(screen.getByRole('spinbutton', { name: '语速' })).toHaveValue(null);
     expect(screen.getByRole('button', { name: '生成' })).toBeEnabled();
     fireEvent.click(screen.getByRole('button', { name: '生成' }));
@@ -4140,12 +4500,13 @@ describe('NodeQuickEditor', () => {
           {...makeProps({ onParametersChange, node: makeAudioNode({ voice: 'alloy' }) })}
         />,
       );
-      const formatGroup = screen.getByText('音频格式').parentElement as HTMLElement;
-      await user.click(within(formatGroup).getByRole('combobox'));
-      expect(selectPopup(formatGroup).getAllByRole('option')).toHaveLength(7);
-      await user.click(
-        selectPopup(formatGroup).getByRole('option', { name: format.toUpperCase() }),
-      );
+      const formatChoices = parameterChoices('音频格式');
+      expect(
+        formatChoices
+          .getAllByRole('button')
+          .filter((button) => button.hasAttribute('aria-pressed')),
+      ).toHaveLength(7);
+      await user.click(formatChoices.getByRole('button', { name: format.toUpperCase() }));
       expect(onParametersChange).toHaveBeenCalledWith({
         voice: 'alloy',
         response_format: format,
@@ -4181,7 +4542,9 @@ describe('NodeQuickEditor', () => {
     );
     rerender(<NodeQuickEditor {...props} node={{ ...audioNode, id: 'second-audio' }} />);
     expect(screen.getByRole('textbox', { name: '音色' })).toHaveValue('');
-    expect(screen.getByRole('combobox', { name: '音频格式：未设置' })).toBeInTheDocument();
+    expect(
+      parameterChoices('音频格式').getByRole('button', { name: '未设置', pressed: true }),
+    ).toBeInTheDocument();
     expect(screen.getByRole('spinbutton', { name: '语速' })).toHaveValue(null);
     expect(onParametersChange).not.toHaveBeenCalled();
     rerender(<NodeQuickEditor {...props} node={imageNode} />);
@@ -4194,7 +4557,9 @@ describe('NodeQuickEditor', () => {
   it('未提供保存回调时音频控件禁用，不制造无法持久化的编辑', () => {
     render(<NodeQuickEditor {...makeProps({ node: makeAudioNode({ voice: 'alloy' }) })} />);
     expect(screen.getByRole('textbox', { name: '音色' })).toBeDisabled();
-    expect(screen.getByRole('combobox', { name: '音频格式：未设置' })).toBeDisabled();
+    expect(
+      parameterChoices('音频格式').getByRole('button', { name: '未设置', pressed: true }),
+    ).toBeDisabled();
     expect(screen.getByRole('spinbutton', { name: '语速' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '生成' })).toBeEnabled();
   });
@@ -4248,7 +4613,9 @@ describe('NodeQuickEditor', () => {
         expect(screen.getByText(videoModeLabels[videoMode])).toBeInTheDocument();
         expect(screen.getByRole('button', { name: '切换到全能参考' })).toBeInTheDocument();
       }
-      expect(screen.getByRole('combobox', { name: /视频比例：16:9/ })).toBeInTheDocument();
+      expect(
+        ratioButtons('视频比例').getByRole('button', { name: '16:9', pressed: true }),
+      ).toBeInTheDocument();
       expect(onParametersChange).not.toHaveBeenCalled();
       expect(onVideoModeChange).not.toHaveBeenCalled();
       expect(node.data.parameters).toEqual({
@@ -4280,14 +4647,17 @@ describe('NodeQuickEditor', () => {
           })}
         />,
       );
-      await user.click(screen.getByRole('combobox', { name: /^视频比例：16:9/ }));
-      await user.click(screen.getByRole('option', { name: /^自动比例/ }));
+      await waitFor(() =>
+        expect(
+          ratioButtons('视频比例').getByRole('button', { name: '16:9', pressed: true }),
+        ).toBeVisible(),
+      );
+      await user.click(ratioButtons('视频比例').getByRole('button', { name: '自动比例' }));
       expect(onParametersChange).toHaveBeenCalledWith({ duration: 8, aspectRatio: 'adaptive' });
     },
   );
 
   it('Wan3 保留 -1 自动时长和 adaptive 比例', async () => {
-    const user = userEvent.setup();
     render(
       <NodeQuickEditor
         {...makeProps({
@@ -4305,16 +4675,18 @@ describe('NodeQuickEditor', () => {
       />,
     );
     expect(screen.getByRole('button', { name: '生成' })).toBeEnabled();
-    expect(screen.getByRole('combobox', { name: /视频比例：自动比例/ })).toBeInTheDocument();
-    const durationGroup = screen.getByText('时长（秒）').parentElement as HTMLElement;
-    await user.click(within(durationGroup).getByRole('button'));
-    const slider = durationCard().getByRole('slider', { name: '视频时长（秒）' });
+    expect(
+      ratioButtons('视频比例').getByRole('button', { name: '自动比例', pressed: true }),
+    ).toBeInTheDocument();
+    const slider = durationControls().getByRole('slider', { name: '视频时长（秒）' });
     await waitFor(() => expect(slider).toBeVisible());
     expect(slider).toHaveAttribute('aria-valuenow', '10');
     expect(slider).toHaveAttribute('aria-valuemin', '5');
     expect(slider).toHaveAttribute('aria-valuemax', '45');
     expect(slider).toHaveAttribute('aria-valuetext', '自动，滑块参考起点 10 秒');
-    expect(durationCard().getByRole('button', { name: '自动时长', pressed: true })).toBeEnabled();
+    expect(
+      durationControls().getByRole('button', { name: '自动时长', pressed: true }),
+    ).toBeEnabled();
   });
 
   it('Doubao Seedance 2.0 历史模式切换到全能参考时保留可手动指定的比例', async () => {
@@ -4344,7 +4716,9 @@ describe('NodeQuickEditor', () => {
     expect(onParametersChange).not.toHaveBeenCalled();
     expect(onVideoModeChange).toHaveBeenCalledWith('omni_reference');
     await user.click(screen.getByRole('button', { name: '媒体参数' }));
-    expect(screen.getByRole('combobox', { name: /视频比例：16:9/ })).toBeInTheDocument();
+    expect(
+      ratioButtons('视频比例').getByRole('button', { name: '16:9', pressed: true }),
+    ).toBeInTheDocument();
   });
 
   it('为视频节点回传清晰度、比例和秒数，并保留已存尺寸参数', async () => {
@@ -4365,82 +4739,66 @@ describe('NodeQuickEditor', () => {
       />,
     );
 
-    const resolutionGroup = screen.getByText('视频清晰度').parentElement as HTMLElement;
-    const ratioGroup = screen.getByText('视频比例').parentElement as HTMLElement;
-    const durationGroup = screen.getByText('时长（秒）').parentElement as HTMLElement;
+    const resolutionChoices = parameterChoices('视频清晰度');
+    const ratioGroup = screen.getByRole('group', { name: '视频比例' });
     const mediaOptions = screen.getByRole('group', { name: '媒体参数' });
 
     expect(mediaOptions).toHaveClass('node-quick-editor-media-options');
     expect(mediaOptions).toHaveAttribute('data-columns', '2');
-    expect(mediaOptions.querySelectorAll('.node-quick-editor-option-group')).toHaveLength(1);
+    expect(screen.getByRole('region', { name: '生成参数' })).toContainElement(ratioGroup);
     expect(screen.queryByText('视频尺寸')).not.toBeInTheDocument();
-    await user.click(within(resolutionGroup).getByRole('combobox'));
-    expect(selectPopup(resolutionGroup).getAllByRole('option')).toHaveLength(7);
-    fireEvent.keyDown(within(resolutionGroup).getByRole('combobox'), {
-      key: 'Escape',
-      keyCode: 27,
-      which: 27,
-    });
-    await user.click(within(ratioGroup).getByRole('combobox'));
-    expect(selectPopup(ratioGroup).getAllByRole('option')).toHaveLength(9);
-    fireEvent.keyDown(within(ratioGroup).getByRole('combobox'), {
-      key: 'Escape',
-      keyCode: 27,
-      which: 27,
-    });
-    await user.click(within(durationGroup).getByRole('button'));
-    const slider = durationCard().getByRole('slider', { name: '视频时长（秒）' });
+    expect(
+      resolutionChoices
+        .getAllByRole('button')
+        .filter((button) => button.hasAttribute('aria-pressed')),
+    ).toHaveLength(6);
+    expect(within(ratioGroup).getAllByRole('button')).toHaveLength(9);
+
+    const slider = durationControls().getByRole('slider', { name: '视频时长（秒）' });
     await waitFor(() => expect(slider).toBeVisible());
     expect(slider).toHaveAttribute('aria-valuemin', '5');
     expect(slider).toHaveAttribute('aria-valuemax', '45');
     expect(slider).toHaveAttribute('role', 'slider');
     expect(slider).toHaveAttribute('aria-valuenow', '5');
-    expect(durationCard().getByText('4 秒', { selector: 'output' })).toBeVisible();
+    expect(durationControls().getByText('4 秒', { selector: 'output' })).toBeVisible();
     expect(onParametersChange).not.toHaveBeenCalled();
-    fireEvent.keyDown(within(durationGroup).getByRole('button'), {
-      key: 'Escape',
-      keyCode: 27,
-      which: 27,
-    });
 
+    expectParameterPanelWithoutDropdowns(screen.getByRole('region', { name: '生成参数' }));
     expect(
-      within(resolutionGroup).getByRole('combobox', { name: '视频清晰度：720p' }),
-    ).toHaveAttribute('aria-expanded', 'false');
-    await user.click(within(resolutionGroup).getByRole('combobox'));
-    expect(
-      selectPopup(resolutionGroup).getByRole('option', { name: '720p', selected: true }),
+      resolutionChoices.getByRole('button', { name: '720p', pressed: true }),
     ).toBeInTheDocument();
-    expect(selectPopup(resolutionGroup).getByRole('option', { name: '360p' })).toBeInTheDocument();
-    expect(selectPopup(resolutionGroup).getByRole('option', { name: '768p' })).toBeInTheDocument();
-    expect(selectPopup(resolutionGroup).getByRole('option', { name: '2160p' })).toBeInTheDocument();
-    if (within(ratioGroup).getByRole('combobox').getAttribute('aria-expanded') !== 'true')
-      await user.click(within(ratioGroup).getByRole('combobox'));
-    expect(selectPopup(ratioGroup).getByText('自动比例')).toBeInTheDocument();
-    expect(
-      selectPopup(ratioGroup).getByRole('option', { name: /1:1/, selected: false }),
-    ).toHaveAttribute('aria-selected', 'false');
-    await user.click(within(durationGroup).getByRole('button'));
-    expect(durationCard().getByRole('slider', { name: '视频时长（秒）' })).toHaveAttribute(
+    for (const name of ['360p', '1440p', '2160p']) {
+      expect(resolutionChoices.queryByRole('button', { name })).not.toBeInTheDocument();
+    }
+    for (const name of ['480p', '768p', '1080p', '2K', '4K']) {
+      expect(resolutionChoices.getByRole('button', { name, pressed: false })).toBeInTheDocument();
+    }
+
+    expect(within(ratioGroup).getByRole('button', { name: '自动比例' })).toBeInTheDocument();
+    expect(within(ratioGroup).getByRole('button', { name: /1:1/, pressed: false })).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
+    expect(durationControls().getByRole('slider', { name: '视频时长（秒）' })).toHaveAttribute(
       'aria-valuenow',
       '5',
     );
-    expect(within(durationGroup).getByRole('button')).toHaveAccessibleName('时长（秒）：4 秒');
-    if (within(ratioGroup).getByRole('combobox').getAttribute('aria-expanded') !== 'true')
-      await user.click(within(ratioGroup).getByRole('combobox'));
-    const ratioButton = selectPopup(ratioGroup).getByRole('option', { name: /16:9/ });
+    expectDuration('4 秒');
+
+    const ratioButton = within(ratioGroup).getByRole('button', { name: /16:9/ });
     const ratioPreview = ratioButton.querySelector('.node-quick-editor-aspect-preview');
     expect(ratioPreview).toBeInTheDocument();
     const ratioShape = ratioPreview!.querySelector('rect')!;
     expect(
       Number(ratioShape.getAttribute('width')) / Number(ratioShape.getAttribute('height')),
     ).toBeCloseTo(16 / 9);
-    expect(ratioButton).toHaveAttribute('title', '16:9 · 横屏');
+    expect(ratioButton).toHaveAccessibleName('16:9');
+    expect(ratioButton).toHaveAttribute('title', '横屏');
 
     await user.click(ratioButton);
-    await user.click(within(durationGroup).getByRole('button'));
-    await waitFor(() => expect(screen.getByRole('dialog', { name: '视频时长' })).toBeVisible());
-    setDurationSlider(durationCard().getByRole('slider', { name: '视频时长（秒）' }), 10);
-    expect(screen.getByRole('dialog', { name: '视频时长' })).toBeVisible();
+    await waitFor(() => expect(screen.getByRole('group', { name: '视频时长' })).toBeVisible());
+    setDurationSlider(durationControls().getByRole('slider', { name: '视频时长（秒）' }), 10);
+    expect(screen.getByRole('group', { name: '视频时长' })).toBeVisible();
 
     expect(onParametersChange).toHaveBeenNthCalledWith(1, {
       size: '1920x1080',
@@ -4495,10 +4853,11 @@ describe('NodeQuickEditor', () => {
     });
     const { unmount } = render(<NodeQuickEditor {...props} />);
     expect(onParametersChange).not.toHaveBeenCalled();
-    await user.click(screen.getByRole('combobox', { name: '视频清晰度：720p' }));
-    const menu = screen.getByRole('listbox');
-    expect(menu.closest('.node-parameter-grid')).not.toBeNull();
-    await user.click(within(menu).getByRole('option', { name: '768p' }));
+    const panel = screen.getByRole('region', { name: '生成参数' });
+    const choices = parameterChoices('视频清晰度');
+    expectVideoResolution('720p');
+    await user.click(choices.getByRole('button', { name: '768p', pressed: false }));
+    expectParameterPanelWithoutDropdowns(panel);
     expect(onParametersChange).toHaveBeenCalledWith({ ...legacy, resolution: '768p' });
     expect(legacy.resolution).toBe('720p');
     const parameters = JSON.parse(JSON.stringify(onParametersChange.mock.lastCall?.[0]));
@@ -4509,7 +4868,7 @@ describe('NodeQuickEditor', () => {
         node={{ ...videoNode, data: { ...videoNode.data, parameters } }}
       />,
     );
-    expect(screen.getByRole('combobox', { name: '视频清晰度：768p' })).toBeInTheDocument();
+    expectVideoResolution('768p');
     expect(screen.queryByRole('spinbutton', { name: '宽度（像素）' })).not.toBeInTheDocument();
     expect(screen.queryByRole('spinbutton', { name: '高度（像素）' })).not.toBeInTheDocument();
     expect(parameters).toEqual({ ...legacy, resolution: '768p' });
@@ -4553,9 +4912,8 @@ describe('NodeQuickEditor', () => {
       />,
     );
 
-    const resolutionGroup = screen.getByText('视频清晰度').parentElement as HTMLElement;
-    await user.click(within(resolutionGroup).getByRole('combobox'));
-    const option = selectPopup(resolutionGroup).getByRole('option', { name: '768p' });
+    const resolutionChoices = parameterChoices('视频清晰度');
+    const option = resolutionChoices.getByRole('button', { name: '768p' });
     expect(option).toBeInTheDocument();
     await user.click(option);
     expect(onParametersChange).toHaveBeenCalledExactlyOnceWith({ resolution: '768p' });
@@ -5035,10 +5393,11 @@ describe('用户选择由上游判断模型能力', () => {
     });
     render(<NodeQuickEditor {...props} />);
     const user = userEvent.setup();
-    await user.click(screen.getByRole('combobox', { name: '视频清晰度：未设置' }));
-    await user.type(screen.getByRole('textbox', { name: '自定义视频清晰度' }), 'future-8k');
+    const choices = parameterChoices('视频清晰度');
+    expectVideoResolution('未设置');
+    await user.type(choices.getByRole('textbox', { name: '自定义视频清晰度' }), 'future-8k');
     expect(props.onParametersChange).not.toHaveBeenCalled();
-    await user.click(screen.getByRole('button', { name: '采用参数' }));
+    await user.click(choices.getByRole('button', { name: '采用参数' }));
     expect(props.onParametersChange).toHaveBeenLastCalledWith({
       custom: true,
       duration: 8.5,
@@ -5069,22 +5428,34 @@ describe('用户选择由上游判断模型能力', () => {
       } as AssetFlowNode,
       onVideoReferenceSyntaxChange,
     });
-    render(<NodeQuickEditor {...props} />);
-    const selector = screen.getByRole('combobox', {
-      name: '素材编号语法：自动（H3：<Picture 1>）',
-    });
-    expect(selector).toHaveAttribute('aria-label', '素材编号语法：自动（H3：<Picture 1>）');
+    const { rerender } = render(<NodeQuickEditor {...props} />);
+    const choices = parameterChoices('素材编号语法');
+    expect(
+      choices.getByRole('button', { name: '自动（H3：<Picture 1>）', pressed: true }),
+    ).toBeInTheDocument();
     const user = userEvent.setup();
-    await user.click(selector);
-    await user.click(screen.getByRole('option', { name: 'Seedance：图 1' }));
+    await user.click(choices.getByRole('button', { name: 'Seedance：图 1', pressed: false }));
     expect(onVideoReferenceSyntaxChange).toHaveBeenCalledWith('seedance');
+    rerender(
+      <NodeQuickEditor
+        {...props}
+        node={{ ...props.node, data: { ...props.node.data, videoReferenceSyntax: 'seedance' } }}
+      />,
+    );
+    expect(
+      choices.getByRole('button', { name: 'Seedance：图 1', pressed: true }),
+    ).toBeInTheDocument();
+    await user.click(
+      choices.getByRole('button', { name: '自动（H3：<Picture 1>）', pressed: false }),
+    );
+    expect(onVideoReferenceSyntaxChange).toHaveBeenNthCalledWith(2, undefined);
+    expectParameterPanelWithoutDropdowns(screen.getByRole('region', { name: '生成参数' }));
   });
 
   it('自定义秒数输入可保存小数和滑块范围之外的数值，不触发生成', async () => {
     const props = makeProps({ node: videoNode, onParametersChange: vi.fn() });
     render(<NodeQuickEditor {...props} />);
-    await userEvent.setup().click(screen.getByRole('button', { name: '时长（秒）：未设置' }));
-    fireEvent.change(durationCard().getByRole('spinbutton', { name: '自定义时长（秒）' }), {
+    fireEvent.change(durationControls().getByRole('spinbutton', { name: '自定义时长（秒）' }), {
       target: { value: '45.25' },
     });
     expect(props.onParametersChange).toHaveBeenLastCalledWith({ duration: 45.25 });
