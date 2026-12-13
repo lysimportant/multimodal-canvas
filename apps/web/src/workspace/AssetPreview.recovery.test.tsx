@@ -38,7 +38,7 @@ function mockAuthorization() {
 /** 等待异步授权结束，并读取当前媒体元素而非已经卸载的上一份元素。 */
 async function currentMedia(container: HTMLElement, kind: 'image' | 'video' | 'audio') {
   const selector = kind === 'image' ? 'img' : kind;
-  await waitFor(() => expect(container.querySelector(selector)).not.toBeNull());
+  await waitFor(() => expect(container.querySelector(selector)).toHaveAttribute('src'));
   return container.querySelector(selector)!;
 }
 
@@ -47,6 +47,7 @@ beforeEach(() => {
     user: { id: 'preview-recovery-user', role: 'user', createdAt: '2026-01-01' },
   });
   vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
+  vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
 });
 
 afterEach(() => {
@@ -65,7 +66,11 @@ describe('受保护资源回显恢复', () => {
       fireEvent.error(await currentMedia(container, kind));
       const recovered = await currentMedia(container, kind);
       expect(recovered).toHaveAttribute('src', 'https://assets.example/attempt-2');
-      expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({ version: 2, mode: 'proxy' });
+      expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual(
+        kind === 'video'
+          ? { version: 2, mode: 'proxy', playback: 'preview' }
+          : { version: 2, mode: 'proxy' },
+      );
       fireEvent.error(recovered);
       expect(screen.getByRole('alert')).toHaveTextContent('加载失败');
       await act(async () => {});
@@ -75,7 +80,9 @@ describe('受保护资源回显恢复', () => {
         'src',
         'https://assets.example/attempt-3',
       );
-      expect(JSON.parse(fetch.mock.calls[2][1].body)).toEqual({ version: 2 });
+      expect(JSON.parse(fetch.mock.calls[2][1].body)).toEqual(
+        kind === 'video' ? { version: 2, playback: 'preview' } : { version: 2 },
+      );
     },
   );
 
@@ -116,7 +123,9 @@ describe('受保护资源回显恢复', () => {
         'src',
         'https://assets.example/attempt-3',
       );
-      expect(JSON.parse(fetch.mock.calls[2][1].body)).toEqual({ version: 2 });
+      expect(JSON.parse(fetch.mock.calls[2][1].body)).toEqual(
+        kind === 'video' ? { version: 2, playback: 'preview' } : { version: 2 },
+      );
     },
   );
 
@@ -162,7 +171,11 @@ describe('受保护资源回显恢复', () => {
       'src',
       'https://assets.example/attempt-4',
     );
-    expect(JSON.parse(fetch.mock.calls[3][1].body)).toEqual({ version: 2, mode: 'proxy' });
+    expect(JSON.parse(fetch.mock.calls[3][1].body)).toEqual({
+      version: 2,
+      mode: 'proxy',
+      playback: 'preview',
+    });
   });
 
   it('外部资源失败不向本站发起授权，也不自动重复读取', () => {

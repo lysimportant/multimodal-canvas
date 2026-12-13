@@ -7,7 +7,7 @@ Build 只构建；Start 构建本轮镜像、启动并执行迁移；Stop 保留
 .PARAMETER EnvFile
 显式私有配置文件，默认为仓库 .env.compose；不自动读取开发 .env，不创建或改写任何环境文件。
 .PARAMETER Neon
-叠加 compose.neon.yaml，使用该文件中 DATABASE_URL 指向的外部数据库。
+已移除的选项，指定时会报错；此入口仅支持内置 PostgreSQL。
 .PARAMETER Server
 启用公网 HTTPS 网关；MC_DOMAIN 与 CANVAS_WEB_URL 必须对应同一域名。
 .PARAMETER NewApiUserId
@@ -119,6 +119,7 @@ $previousDisable = [Environment]::GetEnvironmentVariable('COMPOSE_DISABLE_ENV_FI
 $locationChanged = $false
 $exitCode = 0
 try {
+  if ($PSBoundParameters.ContainsKey('Neon')) { throw '已移除 -Neon。此入口仅支持内置 PostgreSQL；外部数据库须先单独迁移。' }
   if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw '此入口仅支持 Windows；Linux/macOS 使用 scripts/docker.sh。' }
   $workspace = Split-Path $PSScriptRoot -Parent
   if (-not [IO.Path]::IsPathRooted($EnvFile)) { $EnvFile = Join-Path $workspace $EnvFile }
@@ -135,7 +136,6 @@ try {
   [Environment]::SetEnvironmentVariable('COMPOSE_ENV_FILES', $null, 'Process')
   [Environment]::SetEnvironmentVariable('COMPOSE_DISABLE_ENV_FILE', '1', 'Process')
   $compose = @('--context', $script:Context, 'compose', '--env-file', $EnvFile, '-p', 'multimodal-canvas-app', '-f', 'compose.yaml')
-  if ($Neon) { $compose += @('-f', 'compose.neon.yaml') }
   if ($Server -or $Action -in @('Stop', 'Status')) { $compose += @('--profile', 'server') }
   Invoke-Docker ($compose + @('config', '--quiet'))
   switch ($Action) {
@@ -144,6 +144,21 @@ try {
       Write-Host '镜像构建完成，未启动服务或执行迁移。'
     }
     'Start' {
+      $containers = Invoke-Docker ($compose + @('ps', '--all', '--format', '{{.Service}} {{.ID}}')) -Capture
+      $runtimeContainers = @(
+        foreach ($container in $containers -split '\r?\n') {
+          if ($container -match '^(api|worker|migrate) ([a-f0-9]+)$') { $Matches[2] }
+        }
+      )
+      if ($runtimeContainers.Count -gt 0) {
+        $externalDatabase = Invoke-Docker (@('--context', $script:Context, 'inspect', '--format', '{{range .Config.Env}}{{if and (gt (len .) 13) (eq (slice . 0 13) `DATABASE_URL=`)}}external{{end}}{{end}}') + $runtimeContainers) -Capture
+        if ($externalDatabase.Trim()) { throw '已有 Canvas 容器配置外部 DATABASE_URL；请先迁移并核验数据，再启动内置 PostgreSQL。' }
+      }
+      $composeEnvironment = Invoke-Docker ($compose + @('config', '--environment')) -Capture
+      if ($composeEnvironment -cmatch '(?m)^DATABASE_URL=[^\r\n]') {
+        throw '检测到外部 DATABASE_URL 配置；请核验数据库迁移并移除该设置后再启动。'
+      }
+      Remove-Variable composeEnvironment
       $configuration = (Invoke-Docker ($compose + @('config', '--format', 'json')) -Capture) | ConvertFrom-Json
       $webUrl = $configuration.services.api.environment.CANVAS_WEB_URL
       if ($Server -and (-not $configuration.services.gateway.environment.MC_DOMAIN -or $webUrl -cne "https://$($configuration.services.gateway.environment.MC_DOMAIN)")) {

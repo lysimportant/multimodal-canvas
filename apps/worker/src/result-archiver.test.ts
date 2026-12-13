@@ -1,9 +1,11 @@
 import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import type { PrismaClient } from '@prisma/client';
 import type { ProviderJob, RunResult, RunSnapshot } from '@multimodal-canvas/domain';
 
 import {
+  createWorkerVideoMirror,
   describeArchiveFailureStage,
   PrismaResultAssetArchiver,
   ResultUrlUnavailableError,
@@ -1161,6 +1163,8 @@ describe('PrismaResultAssetArchiver', () => {
 
   it('downloads and archives a generated video with ffprobe metadata', async () => {
     const blob = createBlobStore();
+    const putFile = vi.fn(async () => undefined);
+    const videoMirror = { ...createBlobStore(), putFile };
     const rows: Record<string, unknown>[] = [];
     const prisma = fakePrisma(async (data) => {
       rows.push(data);
@@ -1187,6 +1191,7 @@ describe('PrismaResultAssetArchiver', () => {
     );
     const archiver = new PrismaResultAssetArchiver(prisma, {
       blobStore: blob,
+      videoMirror,
       fetchImpl,
       metadataExtractor: new WorkerFfprobeMediaMetadataExtractor({ binary: 'ffprobe', runner }),
     });
@@ -1220,6 +1225,9 @@ describe('PrismaResultAssetArchiver', () => {
     });
 
     expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(putFile).toHaveBeenCalledTimes(1);
+    expect(putFile).toHaveBeenCalledWith(blob.puts[0].key, expect.any(String), 8, 'video/mp4');
+    expect(archived?.metadata?.videoMirror).toBe('hk-v1');
     expect(runner).toHaveBeenCalledWith(
       'ffprobe',
       expect.arrayContaining(['-show_format', '-show_streams']),
@@ -1238,6 +1246,243 @@ describe('PrismaResultAssetArchiver', () => {
         frameRate: 30,
       },
     });
+  });
+
+  it('stores a trusted video preview beside the poster without changing the source', async () => {
+    const blob = createBlobStore();
+    const rows: Record<string, unknown>[] = [];
+    const prisma = fakePrisma(async (data) => {
+      rows.push(data);
+    });
+    const source = Buffer.alloc(1024, 3);
+    const previewContent = Buffer.from('synthetic-faststart-mp4');
+    const ffprobeRunner = vi.fn().mockResolvedValue(
+      JSON.stringify({
+        format: { format_name: 'mov,mp4', duration: '20', size: String(source.byteLength) },
+        streams: [
+          { codec_type: 'video', codec_name: 'h264', width: 1920, height: 1080 },
+          { codec_type: 'audio', codec_name: 'aac', channels: 2 },
+        ],
+      }),
+    );
+    const videoPreviewGenerator = {
+      generate: vi.fn(async (input) => {
+        expect(input.sizeBytes).toBe(source.byteLength);
+        expect(input.probe).toEqual({
+          durationSeconds: 20,
+          width: 1920,
+          height: 1080,
+          audioStreamCount: 1,
+        });
+        return { mimeType: 'video/mp4' as const, content: previewContent };
+      }),
+    };
+    const archiver = new PrismaResultAssetArchiver(prisma, {
+      blobStore: blob,
+      metadataExtractor: new WorkerFfprobeMediaMetadataExtractor({ runner: ffprobeRunner }),
+      derivativeGenerator: {
+        generate: vi.fn(async () => [
+          { kind: 'poster' as const, mimeType: 'image/jpeg', content: Buffer.from('poster') },
+        ]),
+      },
+      videoPreviewGenerator,
+    });
+    const videoSnapshot: RunSnapshot = {
+      ...snapshot,
+      targetNodeId: 'node_video_preview',
+      nodes: [
+        {
+          id: 'node_video_preview',
+          type: 'video',
+          position: { x: 0, y: 0 },
+          data: { label: 'Generated video', mediaType: 'video', mode: 'generate' },
+        },
+      ],
+    };
+
+    const archived = await archiver.archive({
+      runId: 'video-preview-metadata',
+      snapshot: videoSnapshot,
+      providerJob,
+      result: { ...result, targetNodeId: 'node_video_preview', mediaType: 'video' },
+      archiveInput: {
+        mediaType: 'video',
+        mimeType: 'video/mp4',
+        content: source,
+        metadata: { derivatives: { preview: { sha256: 'provider-forged' } } },
+      },
+    });
+
+    const expectedPreview = {
+      mimeType: 'video/mp4',
+      sizeBytes: previewContent.byteLength,
+      sha256: createHash('sha256').update(previewContent).digest('hex'),
+    };
+    expect(archived?.metadata).toMatchObject({
+      derivatives: { poster: { mimeType: 'image/jpeg' }, preview: expectedPreview },
+    });
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({
+      metadata: { derivatives: { poster: { mimeType: 'image/jpeg' }, preview: expectedPreview } },
+    });
+    expect(rows[1]).toMatchObject({
+      metadata: { derivatives: { poster: { mimeType: 'image/jpeg' }, preview: expectedPreview } },
+    });
+    expect(blob.puts[0]?.content.equals(source)).toBe(true);
+    expect(blob.puts.map(({ key }) => key)).toEqual([
+      expect.stringMatching(/\/v1-[a-f0-9]+$/),
+      expect.stringMatching(/\.derivatives\/poster$/),
+      expect.stringMatching(/\.derivatives\/preview$/),
+    ]);
+    expect(blob.puts[2]).toMatchObject({
+      content: previewContent,
+      contentType: 'video/mp4',
+    });
+    expect(ffprobeRunner).toHaveBeenCalledOnce();
+    expect(videoPreviewGenerator.generate).toHaveBeenCalledOnce();
+  });
+
+  it('keeps video archiving successful when preview generation fails', async () => {
+    const blob = createBlobStore();
+    const source = Buffer.alloc(1024, 3);
+    const archiver = new PrismaResultAssetArchiver(
+      fakePrisma(async () => undefined),
+      {
+        blobStore: blob,
+        metadataExtractor: {
+          extract: vi.fn(async () => ({})),
+          extractWithVideoPreviewProbe: vi.fn(async () => ({
+            metadata: {},
+            videoProbe: {
+              durationSeconds: 20,
+              width: 1920,
+              height: 1080,
+              audioStreamCount: 0,
+            },
+          })),
+        },
+        videoPreviewGenerator: {
+          generate: vi.fn().mockRejectedValue(new Error('synthetic ffmpeg failure')),
+        },
+      },
+    );
+    const videoSnapshot: RunSnapshot = {
+      ...snapshot,
+      targetNodeId: 'node_video_preview_failure',
+      nodes: [
+        {
+          id: 'node_video_preview_failure',
+          type: 'video',
+          position: { x: 0, y: 0 },
+          data: { label: 'Generated video', mediaType: 'video', mode: 'generate' },
+        },
+      ],
+    };
+
+    const archived = await archiver.archive({
+      runId: 'video-preview-failure',
+      snapshot: videoSnapshot,
+      providerJob,
+      result: { ...result, targetNodeId: 'node_video_preview_failure', mediaType: 'video' },
+      archiveInput: {
+        mediaType: 'video',
+        mimeType: 'video/mp4',
+        content: source,
+        metadata: { derivatives: { preview: { sha256: 'provider-forged' } } },
+      },
+    });
+
+    expect(archived?.sizeBytes).toBe(source.byteLength);
+    expect(archived?.metadata).not.toHaveProperty('derivatives.preview');
+    expect(blob.puts).toHaveLength(1);
+    expect(blob.puts[0]?.content.equals(source)).toBe(true);
+  });
+
+  it('reuses the archived preview on an idempotent archive retry', async () => {
+    const blob = createBlobStore();
+    const source = Buffer.from('synthetic-video');
+    const state = statefulPrisma();
+    const videoPreviewGenerator = {
+      generate: vi.fn(async () => ({
+        mimeType: 'video/mp4' as const,
+        content: Buffer.from('preview'),
+      })),
+    };
+    const archiver = new PrismaResultAssetArchiver(state.prisma, {
+      blobStore: blob,
+      metadataExtractor: {
+        extract: vi.fn(async () => ({})),
+        extractWithVideoPreviewProbe: vi.fn(async () => ({
+          metadata: {},
+          videoProbe: {
+            durationSeconds: 20,
+            width: 1920,
+            height: 1080,
+            audioStreamCount: 0,
+          },
+        })),
+      },
+      videoPreviewGenerator,
+    });
+    const videoSnapshot: RunSnapshot = {
+      ...snapshot,
+      targetNodeId: 'node_video_preview_retry',
+      nodes: [
+        {
+          id: 'node_video_preview_retry',
+          type: 'video',
+          position: { x: 0, y: 0 },
+          data: { label: 'Generated video', mediaType: 'video', mode: 'generate' },
+        },
+      ],
+    };
+    const request = {
+      runId: 'video-preview-idempotency',
+      snapshot: videoSnapshot,
+      providerJob,
+      result: { ...result, targetNodeId: 'node_video_preview_retry', mediaType: 'video' as const },
+      archiveInput: { mediaType: 'video' as const, mimeType: 'video/mp4', content: source },
+    };
+
+    const first = await archiver.archive(request);
+    const retry = await archiver.archive(request);
+
+    expect(first?.metadata).toHaveProperty('derivatives.preview');
+    expect(retry?.metadata).toHaveProperty('derivatives.preview');
+    expect(videoPreviewGenerator.generate).toHaveBeenCalledOnce();
+    expect(state.transactions).toBe(1);
+    expect(blob.puts.map(({ key }) => key)).toEqual([
+      expect.stringMatching(/\/v1-[a-f0-9]+$/),
+      expect.stringMatching(/\.derivatives\/preview$/),
+    ]);
+  });
+
+  it('keeps R2 usable on mirror failure and never trusts a provider mirror flag', async () => {
+    expect(createWorkerVideoMirror({})).toBeUndefined();
+    expect(() => createWorkerVideoMirror({ OSS_VIDEO_ENABLED: 'true' })).toThrow('香港视频副本');
+    const blob = createBlobStore();
+    const videoMirror = createBlobStore();
+    const put = vi.spyOn(videoMirror, 'put').mockRejectedValue(new Error('offline'));
+    const archiver = new PrismaResultAssetArchiver(statefulPrisma().prisma, {
+      blobStore: blob,
+      videoMirror,
+    });
+    const archived = await archiver.archive({
+      runId: 'video-fallback',
+      snapshot,
+      providerJob,
+      result: { ...result, mediaType: 'video' },
+      archiveInput: {
+        mediaType: 'video',
+        mimeType: 'video/mp4',
+        content: Buffer.from('synthetic-video'),
+        metadata: { videoMirror: 'hk-v1' },
+      },
+    });
+    expect(archived?.assetId).toBeTruthy();
+    expect(archived?.metadata?.videoMirror).toBeUndefined();
+    expect(put).toHaveBeenCalledOnce();
+    expect(blob.puts).toHaveLength(1);
   });
 
   it('removes the blob if the database transaction fails', async () => {

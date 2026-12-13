@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Asset } from '@multimodal-canvas/domain';
 import { clearAuthSession, persistAuthSession } from '../auth-client';
-import { AssetViewerDialog } from './AssetPreview';
+import { AssetPreview, AssetViewerDialog } from './AssetPreview';
 
 const originalCreateObjectUrl = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
 const originalRevokeObjectUrl = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL');
@@ -54,6 +54,7 @@ beforeEach(() => {
     user: { id: 'video-preview-user', role: 'user', createdAt: '2026-01-01T00:00:00Z' },
   });
   vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
+  vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
   Object.defineProperty(URL, 'createObjectURL', {
     configurable: true,
     value: vi.fn(() => 'blob:cached-preview-video'),
@@ -74,64 +75,54 @@ afterEach(() => {
 });
 
 describe('视频 Dialog 本地缓存', () => {
-  it.each([20, 0])('资源大小为 %i 时先播放签名地址，关闭后缓存并复用', async (sizeBytes) => {
-    const asset = { ...videoAsset(`preview-stream-first-${sizeBytes}`), sizeBytes };
-    const cache = fakeCacheStorage();
-    let completeDownload!: (value: Response) => void;
-    const fetcher = vi.fn((input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-      const url = String(input);
-      if (url.endsWith('/access-url'))
-        return Promise.resolve(
-          Response.json({
-            url: 'https://assets.example/signed-video.mp4',
-            expiresAt: new Date(Date.now() + 300_000).toISOString(),
-          }),
-        );
-      if (init?.method === 'HEAD')
-        return Promise.resolve(new Response(null, { headers: { 'content-length': '17' } }));
-      return new Promise((resolve) => (completeDownload = resolve));
-    });
-    vi.stubGlobal('fetch', fetcher);
-    const onOpenChange = vi.fn();
-    const view = render(<AssetViewerDialog asset={asset} open onOpenChange={onOpenChange} />);
-    const video = await waitFor(() => {
-      const element = screen.getByRole('dialog').querySelector('video');
-      expect(element).not.toBeNull();
-      return element!;
-    });
-    expect(video).toHaveAttribute('src', 'https://assets.example/signed-video.mp4');
-    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'GET')).toHaveLength(0);
+  it.each([20, 0])(
+    '资源大小为 %i 时只流式播放，反复触发元数据和关闭后不额外读取整片',
+    async (sizeBytes) => {
+      const asset = { ...videoAsset(`preview-stream-first-${sizeBytes}`), sizeBytes };
+      const cache = fakeCacheStorage();
 
-    Object.defineProperties(video, {
-      videoWidth: { configurable: true, value: 1920 },
-      videoHeight: { configurable: true, value: 1080 },
-    });
-    fireEvent.loadedMetadata(video);
-    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(sizeBytes ? 2 : 3));
-    expect(video).toHaveAttribute('src', 'https://assets.example/signed-video.mp4');
+      const fetcher = vi.fn((input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const url = String(input);
+        if (url.endsWith('/access-url'))
+          return Promise.resolve(
+            Response.json({
+              url: 'https://assets.example/signed-video.mp4',
+              expiresAt: new Date(Date.now() + 300_000).toISOString(),
+            }),
+          );
+        if (init?.method === 'HEAD')
+          return Promise.resolve(new Response(null, { headers: { 'content-length': '17' } }));
+        throw new Error('禁止后台下载原片');
+      });
+      vi.stubGlobal('fetch', fetcher);
+      const onOpenChange = vi.fn();
+      const view = render(<AssetViewerDialog asset={asset} open onOpenChange={onOpenChange} />);
+      const video = await waitFor(() => {
+        const element = screen.getByRole('dialog').querySelector('video');
+        expect(element).not.toBeNull();
+        return element!;
+      });
+      expect(video).toHaveAttribute('src', 'https://assets.example/signed-video.mp4');
+      expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'GET')).toHaveLength(0);
 
-    view.rerender(<AssetViewerDialog asset={asset} open={false} onOpenChange={onOpenChange} />);
-    await act(async () =>
-      completeDownload(
-        new Response('cached-video-body', { headers: { 'content-type': 'video/mp4' } }),
-      ),
-    );
-    await waitFor(() => expect(cache.get(cacheName)?.size).toBe(1));
+      Object.defineProperties(video, {
+        videoWidth: { configurable: true, value: 1920 },
+        videoHeight: { configurable: true, value: 1080 },
+      });
+      fireEvent.loadedMetadata(video);
+      fireEvent.loadedMetadata(video);
+      fireEvent.play(video);
+      await act(async () => {});
+      expect(video).toHaveAttribute('src', 'https://assets.example/signed-video.mp4');
+      view.rerender(<AssetViewerDialog asset={asset} open={false} onOpenChange={onOpenChange} />);
+      await act(async () => {});
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(fetcher.mock.calls[0]?.[1]?.method).toBe('POST');
+      expect(cache.get(cacheName)?.size ?? 0).toBe(0);
+    },
+  );
 
-    view.rerender(<AssetViewerDialog asset={asset} open onOpenChange={onOpenChange} />);
-    await waitFor(() =>
-      expect(screen.getByRole('dialog').querySelector('video')).toHaveAttribute(
-        'src',
-        'blob:cached-preview-video',
-      ),
-    );
-    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'HEAD')).toHaveLength(
-      sizeBytes ? 1 : 2,
-    );
-    expect(fetcher.mock.calls.filter(([, init]) => init?.method !== 'HEAD')).toHaveLength(2);
-  });
-
-  it.each([20, 0])('本地缓存命中且资源大小为 %i 时只校验读取权限', async (sizeBytes) => {
+  it.each([20, 0])('轻量预览优先于本地原片缓存，资源大小为 %i', async (sizeBytes) => {
     const asset = { ...videoAsset(`preview-cache-hit-${sizeBytes}`), sizeBytes };
     const entries = fakeCacheStorage();
     entries.set(
@@ -143,9 +134,14 @@ describe('视频 Dialog 本地缓存', () => {
         ],
       ]),
     );
-    const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      expect(init?.method).toBe('HEAD');
-      return new Response(null);
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(init?.method).toBe('POST');
+      expect(JSON.parse(String(init?.body))).toEqual({ version: 4, playback: 'preview' });
+      return Response.json({
+        url: 'https://assets.example/preview.mp4',
+        playback: 'preview',
+        expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      });
     });
     vi.stubGlobal('fetch', fetcher);
     render(<AssetViewerDialog asset={asset} open onOpenChange={vi.fn()} />);
@@ -153,10 +149,244 @@ describe('视频 Dialog 本地缓存', () => {
     await waitFor(() =>
       expect(screen.getByRole('dialog').querySelector('video')).toHaveAttribute(
         'src',
-        'blob:cached-preview-video',
+        'https://assets.example/preview.mp4',
       ),
     );
     expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(fetcher.mock.calls[0]?.[1]?.method).toBe('HEAD');
+    expect(fetcher.mock.calls[0]?.[1]?.method).toBe('POST');
+  });
+
+  it('显式切换原画才重新签名，并在同一视频元素上恢复进度与播放', async () => {
+    const asset = videoAsset('switch-video-quality');
+    fakeCacheStorage();
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { version?: number; playback?: string };
+      return Response.json({
+        url:
+          body.playback === 'preview'
+            ? 'https://assets.example/preview.mp4'
+            : 'https://assets.example/original.mp4',
+        playback: body.playback === 'preview' ? 'preview' : 'original',
+        expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      });
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(async function (
+      this: HTMLMediaElement,
+    ) {
+      Object.defineProperty(this, 'paused', { configurable: true, value: false });
+    });
+    render(<AssetViewerDialog asset={asset} open onOpenChange={vi.fn()} />);
+    const video = await waitFor(() => {
+      const element = screen.getByRole('dialog').querySelector('video');
+      expect(element).toHaveAttribute('src', 'https://assets.example/preview.mp4');
+      return element as HTMLVideoElement;
+    });
+    Object.defineProperties(video, { videoWidth: { value: 1920 }, videoHeight: { value: 1080 } });
+    Object.defineProperty(video, 'currentTime', { configurable: true, writable: true, value: 12 });
+    Object.defineProperty(video, 'paused', { configurable: true, value: false });
+    fireEvent.loadedMetadata(video);
+    fireEvent.click(screen.getByRole('button', { name: '切换原画' }));
+
+    await waitFor(() =>
+      expect(video).toHaveAttribute('src', 'https://assets.example/original.mp4'),
+    );
+    video.currentTime = 0;
+    play.mockClear();
+    fireEvent.loadedMetadata(video);
+    expect(screen.getByRole('dialog').querySelector('video')).toBe(video);
+    expect(video.currentTime).toBe(12);
+    expect(play).toHaveBeenCalled();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String(fetcher.mock.calls[0]?.[1]?.body))).toEqual({
+      version: 4,
+      playback: 'preview',
+    });
+    expect(JSON.parse(String(fetcher.mock.calls[1]?.[1]?.body))).toEqual({ version: 4 });
+  });
+
+  it('旧服务端响应视为原画且不展示虚假的切换入口', async () => {
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      Response.json({ url: 'https://assets.example/original.mp4' }),
+    );
+    vi.stubGlobal('fetch', fetcher);
+    render(
+      <AssetViewerDialog asset={videoAsset('legacy-video-quality')} open onOpenChange={vi.fn()} />,
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('dialog').querySelector('video')).toHaveAttribute(
+        'src',
+        'https://assets.example/original.mp4',
+      ),
+    );
+    expect(screen.queryByRole('button', { name: /切换/ })).not.toBeInTheDocument();
+    expect(JSON.parse(String(fetcher.mock.calls[0]?.[1]?.body))).toEqual({
+      version: 4,
+      playback: 'preview',
+    });
+  });
+});
+
+describe('画布视频轻量播放', () => {
+  it.each(['先播放', '直接放大'])('%s 在签名前不设置视频源，放大复用同一个元素', async (action) => {
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const asset = videoAsset('canvas-preview-only');
+    const play = vi.mocked(HTMLMediaElement.prototype.play).mockImplementation(async function (
+      this: HTMLMediaElement,
+    ) {
+      expect(this).toHaveAttribute('src', 'https://assets.example/canvas-preview.mp4');
+      Object.defineProperty(this, 'paused', { configurable: true, value: false });
+    });
+    let authorize!: (response: Response) => void;
+    const fetcher = vi.fn(
+      (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Promise<Response>((resolve) => {
+          authorize = resolve;
+        }),
+    );
+    vi.stubGlobal('fetch', fetcher);
+    const view = render(<AssetPreview asset={asset} thumbnail interactive allowOpen />);
+    const video = view.container.querySelector('video')!;
+    const open = screen.getByRole('button', { name: '预览视频：测试视频' });
+    expect(fetcher).not.toHaveBeenCalled();
+    fireEvent.click(action === '先播放' ? screen.getByRole('button', { name: '播放视频' }) : open);
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    expect(String(fetcher.mock.calls[0]?.[0])).toMatch(/\/access-url$/);
+    expect(JSON.parse(String(fetcher.mock.calls[0]?.[1]?.body))).toEqual({
+      version: 4,
+      playback: 'preview',
+    });
+    expect(video).not.toHaveAttribute('src');
+    expect(play).not.toHaveBeenCalled();
+    if (action === '直接放大') {
+      expect(screen.getByRole('dialog').querySelector('video')).toBe(video);
+      expect(video.preload).toBe('auto');
+    }
+    await act(async () =>
+      authorize(
+        Response.json({
+          url: 'https://assets.example/canvas-preview.mp4',
+          playback: 'preview',
+        }),
+      ),
+    );
+    expect(video).toHaveAttribute('src', 'https://assets.example/canvas-preview.mp4');
+    expect(play).toHaveBeenCalledOnce();
+    if (action === '先播放') fireEvent.click(open);
+    expect(screen.getByRole('dialog').querySelector('video')).toBe(video);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '关闭预览' })));
+    await waitFor(() => expect(view.container.querySelector('video')).toBe(video));
+    expect(video).toHaveAttribute('src', 'https://assets.example/canvas-preview.mp4');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['节点内', '放大'])('%s 暂停切换原画时加载元数据并且保持暂停与进度', async (location) => {
+    const asset = videoAsset('paused-quality-switch');
+    let signOriginal!: (result: Response) => void;
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (JSON.parse(String(init?.body)).playback === 'preview') {
+        return Response.json({ url: 'https://assets.example/preview.mp4', playback: 'preview' });
+      }
+      return new Promise<Response>((resolve) => {
+        signOriginal = resolve;
+      });
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const { container } = render(<AssetPreview asset={asset} mode="content" />);
+    const video = container.querySelector('video')!;
+    expect(video.preload).toBe('none');
+    await waitFor(() => expect(video).toHaveAttribute('src', 'https://assets.example/preview.mp4'));
+    if (location === '放大') {
+      fireEvent.click(screen.getByRole('button', { name: '预览视频：测试视频' }));
+      expect(screen.getByRole('dialog').querySelector('video')).toBe(video);
+    }
+    const play = vi.mocked(HTMLMediaElement.prototype.play);
+    play.mockClear();
+    Object.defineProperties(video, {
+      videoWidth: { value: 1920 },
+      videoHeight: { value: 1080 },
+      duration: { value: 20 },
+      paused: { value: true },
+    });
+    video.currentTime = 8;
+    fireEvent.click(screen.getByRole('button', { name: '切换原画' }));
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+    expect(video).toHaveAttribute('src', 'https://assets.example/preview.mp4');
+    fireEvent.loadedMetadata(video);
+    expect(video.preload).toBe(location === '放大' ? 'auto' : 'metadata');
+    await act(async () =>
+      signOriginal(Response.json({ url: 'https://assets.example/original.mp4' })),
+    );
+    expect(video).toHaveAttribute('src', 'https://assets.example/original.mp4');
+    expect(video.preload).toBe(location === '放大' ? 'auto' : 'metadata');
+    video.currentTime = 0;
+    let currentSrc = 'https://assets.example/preview.mp4';
+    Object.defineProperty(video, 'currentSrc', { get: () => currentSrc });
+    fireEvent.loadedMetadata(video);
+    expect(video.currentTime).toBe(0);
+    currentSrc = 'https://assets.example/original.mp4';
+    fireEvent.loadedMetadata(video);
+    expect(video.currentTime).toBe(8);
+    expect(video.paused).toBe(true);
+    expect(play).not.toHaveBeenCalled();
+    expect(fetcher.mock.calls.map(([, request]) => JSON.parse(String(request?.body)))).toEqual([
+      { version: 4, playback: 'preview' },
+      { version: 4 },
+    ]);
+  });
+});
+
+describe('视频节点按需播放', () => {
+  it('离屏不读取封面，封面缺失仍可播放，授权迟到不在后台播放', async () => {
+    let notify!: (entries: Partial<IntersectionObserverEntry>[]) => void;
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        constructor(callback: typeof notify) {
+          notify = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
+    let sign!: (result: Response) => void;
+    const signed = new Promise<Response>((resolve) => {
+      sign = resolve;
+    });
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/access-url')) return signed;
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const { container } = render(
+      <AssetPreview asset={videoAsset('no-poster')} thumbnail interactive />,
+    );
+    const video = container.querySelector('video')!;
+    expect(fetcher).not.toHaveBeenCalled();
+    await act(async () => notify([{ isIntersecting: true }]));
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(String(fetcher.mock.calls[0]?.[0])).toMatch(/derivatives\/poster\?version=4$/);
+    expect(video).not.toHaveAttribute('src');
+    fireEvent.click(screen.getByRole('button', { name: '播放视频' }));
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+    await act(async () => notify([{ isIntersecting: false }]));
+    await act(async () => sign(Response.json({ url: 'https://assets.example/stream.mp4' })));
+    await waitFor(() => expect(video).toHaveAttribute('src', 'https://assets.example/stream.mp4'));
+    expect(play).not.toHaveBeenCalled();
+    await act(async () => notify([{ isIntersecting: true }]));
+    fireEvent.click(screen.getByRole('button', { name: '播放视频' }));
+    expect(play).toHaveBeenCalledTimes(1);
+    vi.mocked(video.pause).mockClear();
+    await act(async () => notify([{ isIntersecting: false }]));
+    expect(video.pause).toHaveBeenCalledOnce();
+    expect(fetcher.mock.calls.some(([url]) => String(url).endsWith('/content'))).toBe(false);
   });
 });

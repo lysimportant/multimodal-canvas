@@ -51,7 +51,7 @@ export function HomeDemoMedia() {
           controls
           muted
           playsInline
-          preload="metadata"
+          preload="none"
           poster="/demo/field-study-poster.jpg"
           src="/demo/field-study.mp4"
           width="960"

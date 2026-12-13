@@ -5,7 +5,6 @@ import {
   initialVideoRecreationPreviews,
   loadFrozenVideo,
   MAX_CACHED_VIDEO_BYTES,
-  warmFrozenVideoCache,
   type VideoRecreationFrameBatch,
   type VideoRecreationPreviewItem,
 } from './video-recreation-frames';
@@ -218,7 +217,7 @@ describe('原视频截帧 batch', () => {
     ]);
   });
 
-  it('后台缓存不等待预览组件存活，切换账户后不能读到旧账户视频', async () => {
+  it('同一冻结版本并发取帧只下载一次，切换账户后不能读到旧账户视频', async () => {
     auth.persistAuthSession({
       user: { id: 'owner-a', role: 'user', createdAt: '2025-01-01T00:00:00.000Z' },
     });
@@ -226,9 +225,12 @@ describe('原视频截帧 batch', () => {
     vi.mocked(auth.apiFetch).mockImplementationOnce(
       () => new Promise((resolve) => (releaseDownload = resolve)),
     );
-    warmFrozenVideoCache(source, 20);
+    const first = loadFrozenVideo(source, new AbortController().signal);
+    const second = loadFrozenVideo(source, new AbortController().signal);
     await vi.waitFor(() => expect(auth.apiFetch).toHaveBeenCalledTimes(1));
     releaseDownload(new Response('cached video', { headers: { 'content-type': 'video/mp4' } }));
+    expect(await first).toBe(await second);
+    expect(auth.apiFetch).toHaveBeenCalledTimes(1);
     await vi.waitFor(() =>
       expect(videoCaches.get('multimodal-canvas:video:v1:owner-a')?.size).toBe(1),
     );
@@ -247,36 +249,31 @@ describe('原视频截帧 batch', () => {
     );
   });
 
-  it('未知大小的视频先读取长度再缓存，超出上限时不下载正文', async () => {
+  it('共享读取独立取消，最后一个消费者退出后中止；超大文件不进入缓存', async () => {
     auth.persistAuthSession({
       user: { id: 'owner-size-check', role: 'user', createdAt: '2025-01-01T00:00:00.000Z' },
     });
-    vi.mocked(auth.apiFetch).mockImplementation(async (_url, init) =>
-      init?.method === 'HEAD'
-        ? new Response(null, { headers: { 'content-length': '22' } })
-        : new Response('isolated video fixture', { headers: { 'content-type': 'video/mp4' } }),
-    );
-    warmFrozenVideoCache(source);
-    await vi.waitFor(() =>
-      expect(videoCaches.get('multimodal-canvas:video:v1:owner-size-check')?.size).toBe(1),
-    );
-    expect(vi.mocked(auth.apiFetch).mock.calls.map(([, init]) => init?.method)).toEqual([
-      'HEAD',
-      undefined,
-    ]);
-
-    const oversized = { assetId: 'oversized-video', assetVersion: 1 };
-    vi.mocked(auth.apiFetch)
-      .mockClear()
-      .mockResolvedValue(
-        new Response(null, {
-          headers: { 'content-length': String(MAX_CACHED_VIDEO_BYTES + 1) },
-        }),
-      );
-    warmFrozenVideoCache(oversized);
+    const first = new AbortController();
+    const second = new AbortController();
+    vi.mocked(auth.apiFetch).mockImplementationOnce(() => new Promise(() => {}));
+    const a = loadFrozenVideo(source, first.signal);
+    const b = loadFrozenVideo(source, second.signal);
     await vi.waitFor(() => expect(auth.apiFetch).toHaveBeenCalledTimes(1));
-    expect(vi.mocked(auth.apiFetch).mock.calls[0]?.[1]).toMatchObject({ method: 'HEAD' });
-    expect(videoCaches.get('multimodal-canvas:video:v1:owner-size-check')?.size).toBe(1);
+    const signal = vi.mocked(auth.apiFetch).mock.calls[0]![1]!.signal!;
+    first.abort();
+    await expect(a).rejects.toMatchObject({ name: 'AbortError' });
+    expect(signal.aborted).toBe(false);
+    second.abort();
+    await expect(b).rejects.toMatchObject({ name: 'AbortError' });
+    expect(signal.aborted).toBe(true);
+    const large = new Blob(['test']);
+    Object.defineProperty(large, 'size', { value: MAX_CACHED_VIDEO_BYTES + 1 });
+    vi.mocked(auth.apiFetch).mockResolvedValueOnce({
+      ok: true,
+      blob: async () => large,
+    } as Response);
+    expect(await loadFrozenVideo(source, new AbortController().signal)).toBe(large);
+    expect(videoCaches.get('multimodal-canvas:video:v1:owner-size-check')?.size).toBe(0);
   });
 
   it('没有画面定位不读取视频；旧出现时间可回退且不冒充模型preview', async () => {

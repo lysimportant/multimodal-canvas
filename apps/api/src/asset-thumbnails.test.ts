@@ -545,6 +545,94 @@ describe('缩略图 HTTP 合同', () => {
   });
 });
 
+describe('固定版本海报 HTTP 合同', () => {
+  it('仅返回当前匹配版本海报，历史/非法版本拒绝且不读取源文件', async () => {
+    vi.stubEnv('API_JWT_SECRET', 'synthetic-poster-version-secret');
+    vi.stubEnv('API_AUTH_TOKEN', '');
+    const auth = new TestAuthContext();
+    const owner = await auth.session({ email: 'poster-owner@example.test' });
+    const other = await auth.session({ email: 'poster-other@example.test' });
+    const store = new MemoryAssetStore();
+    const asset = await store.create({
+      name: 'poster-source.png',
+      ownerId: owner.user.id,
+      mediaType: 'image',
+      mimeType: 'image/png',
+      content: Buffer.from('synthetic-original-v1'),
+      derivatives: {
+        poster: { mimeType: 'image/jpeg', content: Buffer.from('synthetic-poster-v1') },
+      },
+    });
+    await store.createVersion(asset.id, { content: Buffer.from('synthetic-original-v2') });
+    await store.putDerivative(
+      asset.id,
+      'poster',
+      { mimeType: 'image/jpeg', content: Buffer.from('synthetic-poster-v2') },
+      { ownerId: owner.user.id },
+    );
+    const app = buildApp({ logger: false, ...auth.appOptions, assetStore: store });
+    const url = `/v1/assets/${asset.id}/derivatives/poster`;
+    const ownerHeaders = { authorization: `Bearer ${owner.accessToken}` };
+    const getSource = vi.spyOn(store, 'get');
+    const getVersion = vi.spyOn(store, 'getVersionContent');
+    const getDerivative = vi.spyOn(store, 'getDerivative');
+    const getDerivativeForVersion = vi.spyOn(store, 'getDerivativeForVersion');
+
+    try {
+      expect((await app.inject({ url: `${url}?version=2` })).statusCode).toBe(401);
+      expect(
+        (
+          await app.inject({
+            url: `${url}?version=2`,
+            headers: { authorization: `Bearer ${other.accessToken}` },
+          })
+        ).statusCode,
+      ).toBe(404);
+
+      const current = await app.inject({ url: `${url}?version=2`, headers: ownerHeaders });
+      expect(current.statusCode).toBe(200);
+      expect(current.body).toBe('synthetic-poster-v2');
+      expect(current.headers['cache-control']).toBe('private, no-store');
+      expect(getDerivativeForVersion).toHaveBeenCalledWith(asset.id, 'poster', 2, {
+        ownerId: owner.user.id,
+      });
+
+      getDerivativeForVersion.mockClear();
+      const historical = await app.inject({ url: `${url}?version=1`, headers: ownerHeaders });
+      expect(historical.statusCode).toBe(404);
+      expect(historical.headers['cache-control']).toBe('private, no-store');
+      expect(getDerivativeForVersion).toHaveBeenCalledWith(asset.id, 'poster', 1, {
+        ownerId: owner.user.id,
+      });
+      expect(getDerivative).not.toHaveBeenCalled();
+
+      for (const version of ['0', '-1', '1.5', 'nope', '9007199254740992']) {
+        const invalid = await app.inject({
+          url: `${url}?version=${version}`,
+          headers: ownerHeaders,
+        });
+        expect(invalid.statusCode).toBe(400);
+        expect(invalid.headers['cache-control']).toBe('private, no-store');
+      }
+      const repeated = await app.inject({
+        url: `${url}?version=1&version=2`,
+        headers: ownerHeaders,
+      });
+      expect(repeated.statusCode).toBe(400);
+      expect(repeated.headers['cache-control']).toBe('private, no-store');
+
+      const legacy = await app.inject({ url, headers: ownerHeaders });
+      expect(legacy.statusCode).toBe(200);
+      expect(legacy.body).toBe('synthetic-poster-v2');
+      expect(legacy.headers['cache-control']).toBe('private, no-store');
+      expect(getSource).not.toHaveBeenCalled();
+      expect(getVersion).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 describe('会话隔离、容量恢复与兼容入口', () => {
   it('Cookie 登录访问新路径；未登录、跨账户、删除与 logout 后缓存命中均不能绕过授权', async () => {
     vi.stubEnv('API_JWT_SECRET', 'synthetic-cookie-thumbnail-secret');

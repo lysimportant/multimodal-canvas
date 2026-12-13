@@ -324,7 +324,7 @@ describe('AssetNode result presentation', () => {
     expect(onResizeStart).not.toHaveBeenCalled();
   });
 
-  it('复刻节点未选中且未悬浮时保留独立标识与下一步提示，普通视频不显示', () => {
+  it('复刻节点未选中且未悬浮时保留独立标识与下一步提示，普通视频不显示', async () => {
     const node = makeNode({
       mediaType: 'video',
       label: '短视频复刻',
@@ -341,9 +341,14 @@ describe('AssetNode result presentation', () => {
     expect(badge?.querySelector('.lucide-clapperboard')).not.toBeNull();
     expect(badge?.closest('.flow-node-floating-controls')).toBeNull();
     expect(view.container.querySelector('.flow-asset-node')).not.toHaveClass('is-selected');
-    expect(view.container.querySelector('.flow-node-preview video')).toHaveAttribute(
-      'src',
-      'http://localhost:3000/v1/assets/clip/versions/2/content',
+    expect(view.container.querySelector('.flow-node-preview video')).not.toHaveAttribute('src');
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
+    fireEvent.click(screen.getByRole('button', { name: '播放视频' }));
+    await waitFor(() =>
+      expect(view.container.querySelector('.flow-node-preview video')).toHaveAttribute(
+        'src',
+        'http://localhost:3000/v1/assets/clip/versions/2/content',
+      ),
     );
     view.unmount();
     const ordinary = renderNode(makeNode({ mediaType: 'video' }));
@@ -379,7 +384,7 @@ describe('AssetNode result presentation', () => {
     { label: '视频', mimeType: 'video/mp4', element: 'video', extension: 'mp4' },
   ])(
     '复刻生成成功后在原节点回显$label，媒体加载不改变用户尺寸',
-    ({ mimeType, element, extension }) => {
+    async ({ mimeType, element, extension }) => {
       const node = makeNode({
         mediaType: 'video',
         label: '短视频复刻',
@@ -401,9 +406,14 @@ describe('AssetNode result presentation', () => {
         </NodeResizeStartContext.Provider>
       );
       const view = render(scene(node.data));
-      expect(view.container.querySelector('.flow-node-preview video')).toHaveAttribute(
-        'src',
-        'http://localhost:3000/v1/assets/clip/versions/2/content',
+      expect(view.container.querySelector('.flow-node-preview video')).not.toHaveAttribute('src');
+      vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
+      fireEvent.click(screen.getByRole('button', { name: '播放视频' }));
+      await waitFor(() =>
+        expect(view.container.querySelector('.flow-node-preview video')).toHaveAttribute(
+          'src',
+          'http://localhost:3000/v1/assets/clip/versions/2/content',
+        ),
       );
       const resultAsset = {
         assetId: 'generated-result',
@@ -415,6 +425,10 @@ describe('AssetNode result presentation', () => {
       view.rerender(scene({ ...node.data, runStatus: 'succeeded', resultAsset }));
 
       const media = view.container.querySelector(`.flow-node-preview ${element}`)!;
+      if (element === 'video') {
+        expect(media).not.toHaveAttribute('src');
+        fireEvent.click(screen.getByRole('button', { name: '播放视频' }));
+      }
       expect(media).toHaveAttribute('src', resultAsset.contentUrl);
       if (element === 'img') {
         Object.defineProperties(media, {
@@ -1561,6 +1575,8 @@ describe('AssetNode result presentation', () => {
   });
 
   it('来源视频仍保持直接点击预览', async () => {
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
+    vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
     renderNode(
       makeNode({
         mediaType: 'video',

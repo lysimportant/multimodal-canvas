@@ -2,6 +2,10 @@
 <#
 .SYNOPSIS
 Builds amd64 Docker images locally and packages them for manual FTP upload.
+.PARAMETER Database
+Use Auto for an existing deployment or Local for a first deployment with built-in PostgreSQL.
+.PARAMETER Gateway
+Use Auto to keep the existing gateway mode, or select On or Off for the server command.
 .EXAMPLE
 .\deploy-server.bat
 
@@ -9,7 +13,10 @@ The server's .env.compose is authoritative and is excluded from the archive.
 This script only creates local files. Upload and server startup are manual.
 #>
 [CmdletBinding()]
-param()
+param(
+  [ValidateSet('Auto', 'Local', 'Neon')][string]$Database = 'Auto',
+  [ValidateSet('Auto', 'On', 'Off')][string]$Gateway = 'Auto'
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -65,6 +72,7 @@ function Assert-LocalDocker {
 }
 
 try {
+  if ($Database -eq 'Neon') { throw 'Neon is no longer supported. Migrate and verify the data separately before deploying with built-in PostgreSQL.' }
   if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'Use this entry on Windows.' }
   foreach ($command in @('docker.exe', 'tar.exe')) {
     if (-not (Get-Command $command -CommandType Application -ErrorAction SilentlyContinue)) {
@@ -118,14 +126,14 @@ try {
       }
     }
 
-    Copy-Item -LiteralPath 'compose.yaml', 'compose.neon.yaml' -Destination $stage
+    Copy-Item -LiteralPath 'compose.yaml' -Destination $stage
     Copy-Item -LiteralPath 'docker\Caddyfile', 'docker\logging.caddy' -Destination (Join-Path $stage 'docker')
     Copy-Item -LiteralPath 'scripts\deploy-server-apply.sh' -Destination (Join-Path $stage 'scripts')
 
     Write-Host 'Saving Docker images; this may take several minutes...'
     Invoke-Checked 'docker.exe' (@('image', 'save', '-o', (Join-Path $stage 'images.tar')) + $images) 'Cannot save Docker images'
     Write-Host 'Compressing deployment archive...'
-    Invoke-Checked 'tar.exe' @('-czf', $partialArchive, '-C', $stage, 'images.tar', 'compose.yaml', 'compose.neon.yaml', 'docker', 'scripts') 'Cannot create deployment archive'
+    Invoke-Checked 'tar.exe' @('-czf', $partialArchive, '-C', $stage, 'images.tar', 'compose.yaml', 'docker', 'scripts') 'Cannot create deployment archive'
     Move-Item -LiteralPath $partialArchive -Destination $archive
     $stagePath = [IO.Path]::GetFullPath($stage)
     $outputPrefix = [IO.Path]::GetFullPath($outputDirectory).TrimEnd('\') + '\'
@@ -141,10 +149,12 @@ try {
   $sizeGb = [math]::Round((Get-Item -LiteralPath $archive).Length / 1GB, 2)
   $checksumName = "$archiveName.sha256"
   [IO.File]::WriteAllText((Join-Path $outputDirectory $checksumName), "$hash  $archiveName`n", [Text.Encoding]::ASCII)
+  $databaseMode = if ($Database -eq 'Local') { 'Local' } else { 'Auto' }
+  $gatewayMode = @{ On = 'On'; Off = 'Off'; Auto = 'Auto' }[$Gateway]
   $serverCommand = @(
     "cd '$remoteProject' &&",
     "sha256sum -c '$checksumName' &&",
-    "tar -xOzf '$archiveName' scripts/deploy-server-apply.sh | bash -s -- '$archiveName'"
+    "tar -xOzf '$archiveName' scripts/deploy-server-apply.sh | bash -s -- '$archiveName' '$databaseMode' '$gatewayMode'"
   ) -join "`n"
   $instructions = Join-Path $outputDirectory "$id-server-commands.txt"
   [IO.File]::WriteAllText($instructions, "$serverCommand`n", [Text.Encoding]::ASCII)

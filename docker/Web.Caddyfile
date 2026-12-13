@@ -27,6 +27,17 @@
 			flush_interval -1
 		}
 	}
+	# Vite 默认将构建资源写入 /assets，并在扩展名前附加 8 位内容指纹。
+	# 仅真实存在且非 HTML 的指纹文件走强缓存；缺失文件仍落入原 SPA 回退。
+	@viteHashedAsset {
+		path_regexp viteHashedAsset ^/assets/([^/]+/)*[^/]+-[A-Za-z0-9_-]{8}\.[A-Za-z0-9]+$
+		not path_regexp htmlDocument (?i)\.html?$
+		file
+	}
+	handle @viteHashedAsset {
+		header Cache-Control "public, max-age=31536000, immutable"
+		file_server
+	}
 	handle {
 		@private not path / /index.html /contact /contact/ /contact/index.html /assets/* /brand/* /demo/* /robots.txt /sitemap.xml /site.webmanifest
 		header @private X-Robots-Tag "noindex, nofollow"

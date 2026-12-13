@@ -208,6 +208,8 @@ export type BuildAppOptions = {
   assetOrphanPruneEnabled?: boolean;
   /** 默认 direct；proxy 仅返回受资源、所有者和有效期约束的 API 下载路径。 */
   s3DownloadMode?: S3DownloadMode;
+  /** 请求已通过归属、原件和版本校验。地区只决定传输路径。 */
+  videoMirror?: import('./video-mirror').VideoMirror;
   projectStore?: ProjectStore;
   runService?: RunService;
   /** 本地 Agent 桥接程序打包文件路径；缺省 apps/api/dist/bridge/index.js。 */
@@ -4738,12 +4740,16 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         .object({
           expiresInSeconds: z.number().int().min(30).max(900).optional(),
           mode: z.literal('proxy').optional(),
-          version: z.number().int().min(1).optional(),
+          playback: z.literal('preview').optional(),
+          version: z.number().int().min(1).max(2147483647).optional(),
           derivative: z.enum(['thumbnail', 'poster', 'waveform', 'final_frame']).optional(),
         })
         .strict()
         .safeParse(request.body ?? {});
-      if (!result.success || (result.data.version !== undefined && result.data.derivative)) {
+      if (
+        !result.success ||
+        ((result.data.version !== undefined || result.data.playback) && result.data.derivative)
+      ) {
         return reply.code(400).send({ error: 'invalid asset access URL request' });
       }
 
@@ -4772,6 +4778,60 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
 
       const expiresIn = result.data.expiresInSeconds ?? 300;
       const expiresAt = Date.now() + expiresIn * 1000;
+      const playback = result.data.playback;
+      const playbackVersion = result.data.version ?? asset.latestVersion;
+      const issue = (url: string, quality: 'preview' | 'original' = 'original') =>
+        reply.header('cache-control', 'private, no-store').send({
+          url,
+          expiresAt: new Date(expiresAt).toISOString(),
+          ...(playback ? { playback: quality } : {}),
+        });
+      if (playback && asset.mediaType !== 'video')
+        return reply.code(400).send({ error: 'invalid video playback request' });
+      if (playback && playbackVersion && asset.status === 'ready') {
+        const preview = await assetStore
+          .getVideoPreviewSource?.(asset.id, playbackVersion, scope)
+          .catch(() => undefined);
+        if (preview) {
+          const direct =
+            s3DownloadMode === 'direct' && result.data.mode !== 'proxy'
+              ? await preview.sign?.(expiresIn).catch(() => undefined)
+              : undefined;
+          if (direct) return issue(direct, 'preview');
+          const token = createAssetAccessToken(
+            {
+              resource: `asset:${asset.id}:preview:${playbackVersion}`,
+              assetId: asset.id,
+              ...(scope.ownerId ? { ownerId: scope.ownerId } : {}),
+              expiresAt,
+            },
+            assetAccessSecret,
+          );
+          return issue(
+            `/v1/assets/${encodeURIComponent(asset.id)}/versions/${playbackVersion}/preview?access_token=${encodeURIComponent(token)}`,
+            'preview',
+          );
+        }
+      }
+      if (
+        options.videoMirror &&
+        request.headers['cf-ipcountry'] === 'CN' &&
+        result.data.mode !== 'proxy' &&
+        !result.data.derivative &&
+        asset.mediaType === 'video' &&
+        asset.status === 'ready' &&
+        asset.latestVersion === 1 &&
+        (result.data.version ?? 1) === 1 &&
+        asset.metadata?.generated === true &&
+        asset.metadata?.videoMirror === 'hk-v1' &&
+        asset.sha256 &&
+        /^[0-9a-f]{64}$/.test(asset.sha256)
+      ) {
+        const url = await options.videoMirror
+          .sign(asset.id, asset.sha256, asset.sizeBytes, expiresIn)
+          .catch(() => undefined);
+        if (url) return issue(url);
+      }
       if (s3DownloadMode === 'direct' && result.data.mode !== 'proxy') {
         const nativeUrl = await assetStore.createPresignedGetUrl?.(
           request.params.assetId,
@@ -4782,8 +4842,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           },
           scope,
         );
-        if (nativeUrl)
-          return reply.send({ url: nativeUrl, expiresAt: new Date(expiresAt).toISOString() });
+        if (nativeUrl) return issue(nativeUrl);
       }
       const token = createAssetAccessToken(
         {
@@ -4795,12 +4854,29 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         assetAccessSecret,
       );
       const path = accessPath(request.params.assetId, result.data);
-      return reply.send({
-        url: `${path}?access_token=${encodeURIComponent(token)}`,
-        expiresAt: new Date(expiresAt).toISOString(),
-      });
+      return issue(`${path}?access_token=${encodeURIComponent(token)}`);
     },
   );
+
+  app.route<{ Params: { assetId: string; version: string } }>({
+    method: ['GET', 'HEAD'],
+    url: '/v1/assets/:assetId/versions/:version/preview',
+    handler: async (request, reply) => {
+      const version = Number(request.params.version);
+      if (
+        !/^[1-9]\d*$/.test(request.params.version) ||
+        !Number.isSafeInteger(version) ||
+        version > 2147483647
+      )
+        return reply.code(400).send({ error: 'invalid video version' });
+      const source = await assetStore.getVideoPreviewSource?.(
+        request.params.assetId,
+        version,
+        assetScope(requestPrincipals, request),
+      );
+      return sendAssetContent(request, reply, source, 'video/mp4', 'video preview not found');
+    },
+  });
 
   app.route<{ Params: { assetId: string } }>({
     method: ['GET', 'HEAD'],
@@ -4968,6 +5044,30 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     async (request, reply) => {
       if (!['thumbnail', 'poster', 'waveform', 'final_frame'].includes(request.params.kind)) {
         return reply.code(404).send({ error: 'derivative not found' });
+      }
+      const query = new URL(request.url, 'http://localhost').searchParams;
+      const requestedVersions = request.params.kind === 'poster' ? query.getAll('version') : [];
+      if (request.params.kind === 'poster') {
+        reply.header('cache-control', 'private, no-store');
+      }
+      if (requestedVersions.length > 0) {
+        const rawVersion = requestedVersions[0];
+        if (requestedVersions.length !== 1 || !rawVersion || !/^\d+$/.test(rawVersion)) {
+          return reply.code(400).send({ error: 'invalid asset version' });
+        }
+        const version = Number(rawVersion);
+        if (!Number.isSafeInteger(version) || version < 1) {
+          return reply.code(400).send({ error: 'invalid asset version' });
+        }
+        const scope = assetScope(requestPrincipals, request);
+        const derivative = await assetStore.getDerivativeForVersion?.(
+          request.params.assetId,
+          request.params.kind,
+          version,
+          scope,
+        );
+        if (!derivative) return reply.code(404).send({ error: 'derivative not found' });
+        return reply.type(derivative.mimeType).send(derivative.content);
       }
       // 已签名地址保留现有存储衍生图合同；新版前端使用 Cookie/Bearer 会话进入版本感知缓存。
       if (
@@ -5268,6 +5368,11 @@ function accessPath(assetId: string, options: AccessUrlRequest): string {
 }
 
 function assetContentResource(pathname: string): string | undefined {
+  const preview = /^\/v1\/assets\/([^/]+)\/versions\/([1-9]\d*)\/preview$/.exec(pathname);
+  if (preview) {
+    const assetId = decodePathSegment(preview[1]);
+    return assetId ? `asset:${assetId}:preview:${preview[2]}` : undefined;
+  }
   const content = /^\/v1\/assets\/([^/]+)\/content$/.exec(pathname);
   if (content) {
     const assetId = decodePathSegment(content[1]);

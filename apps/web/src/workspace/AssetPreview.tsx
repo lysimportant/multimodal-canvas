@@ -19,6 +19,7 @@ import {
   useContext,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -52,16 +53,18 @@ import { formatAssetFileSize } from './asset-file-size';
 import { ImagePreviewStage } from './ImagePreviewStage';
 import { ImageComparisonCatalogContext } from './image-comparison-context';
 import { ImageComparisonPicker } from './ImageComparisonPicker';
-import { MediaPreviewPlayer } from './MediaPreviewPlayer';
+import { MediaPreviewPlayer, type VideoPlaybackMode } from './MediaPreviewPlayer';
+import { loadCachedFrozenVideo, MAX_CACHED_VIDEO_BYTES } from './video-recreation-frames';
 import {
-  loadCachedFrozenVideo,
-  MAX_CACHED_VIDEO_BYTES,
-  warmFrozenVideoCache,
-} from './video-recreation-frames';
-import { getImageThumbnailSource, resolveOriginalImageAsset } from './image-thumbnail-cache';
+  getImageThumbnailSource,
+  getVideoPosterSource,
+  resolveOriginalImageAsset,
+} from './image-thumbnail-cache';
 import { useImageThumbnail } from './use-image-thumbnail';
+import { useThumbnailVisibility } from './use-thumbnail-visibility';
 import { AudioWaveform } from './AudioWaveform';
 import './artifact-preview.css';
+import './video-playback-quality.css';
 
 /** 资源预览展示方式：紧凑图标或完整内容。 */
 export type AssetPreviewMode = 'compact' | 'content';
@@ -92,9 +95,11 @@ export type AssetPreviewProps = {
 };
 
 type ArtifactKind = MediaType | 'file';
+type PlaybackTransition = { source: string; currentTime: number; wasPlaying: boolean };
 
 /** 已授权地址的共享结果；只保存短期签名，不读取或缓存资源内容。 */
-type AssetAccessUrl = { url: string };
+type AssetPlayback = 'preview' | 'original';
+type AssetAccessUrl = { url: string; playback: AssetPlayback };
 /** 共享签名请求及其当前消费者；无消费者的未完成请求会被取消。 */
 type AssetAccessUrlEntry = {
   promise: Promise<AssetAccessUrl>;
@@ -116,6 +121,7 @@ let unsubscribeAssetAccessUrlAuth: (() => void) | undefined;
 function assetAccessUrlRequest(
   asset: Asset,
   proxy = false,
+  playback: AssetPlayback = 'original',
 ): {
   body: Record<string, unknown>;
   key: string;
@@ -135,10 +141,11 @@ function assetAccessUrlRequest(
     : derivativeMatch
       ? `derivative:${derivativeMatch[1]}`
       : 'current';
+  if (playback === 'preview') body.playback = 'preview';
   if (proxy) body.mode = 'proxy';
   return {
     body,
-    key: `${getAuthSessionGeneration()}:${asset.id}:${scope}:${proxy ? 'proxy' : 'default'}`,
+    key: `${getAuthSessionGeneration()}:${asset.id}:${scope}:${playback}:${proxy ? 'proxy' : 'default'}`,
     reusable: Boolean(versionMatch),
   };
 }
@@ -206,7 +213,7 @@ function acquireAssetAccessUrl(
       refs: 0,
       reusableUntil: Infinity,
       usedAt: now,
-      promise: Promise.resolve({ url: '' }),
+      promise: Promise.resolve({ url: '', playback: 'original' }),
     };
     next.promise = apiFetch(
       `${API_BASE_URL}/v1/assets/${encodeURIComponent(asset.id)}/access-url`,
@@ -221,6 +228,7 @@ function acquireAssetAccessUrl(
         const result = (await response.json().catch(() => ({}))) as {
           url?: string;
           expiresAt?: string;
+          playback?: AssetPlayback;
         };
         if (!response.ok || !result.url) throw new Error(`产物访问授权失败（${response.status}）`);
         if (generation !== getAuthSessionGeneration())
@@ -234,7 +242,10 @@ function acquireAssetAccessUrl(
               )
             : Date.now();
         next.reusableUntil = reusableUntil;
-        return { url: resolveUploadUrl(result.url, API_BASE_URL) };
+        return {
+          url: resolveUploadUrl(result.url, API_BASE_URL),
+          playback: (result.playback === 'preview' ? 'preview' : 'original') as AssetPlayback,
+        };
       })
       .catch((error: unknown) => {
         if (assetAccessUrlCache.get(request.key) === next) assetAccessUrlCache.delete(request.key);
@@ -274,13 +285,17 @@ function acquireAssetAccessUrl(
 }
 
 /** 当前账户的 API 资源需要短期签名；外部地址不向本站申请授权。 */
-function requiresAssetAuthorization(asset: Asset): boolean {
+function isApiAsset(asset: Asset): boolean {
   const url = asset.contentUrl ? resolveUploadUrl(asset.contentUrl, API_BASE_URL) : '';
   return (
-    Boolean(readAuthSession()) &&
+    Boolean(url) &&
     isApiResultUrl(url) &&
     new URL(url, window.location.href).pathname.includes('/v1/assets/')
   );
+}
+
+function requiresAssetAuthorization(asset: Asset): boolean {
+  return Boolean(readAuthSession()) && isApiAsset(asset);
 }
 
 /**
@@ -294,8 +309,11 @@ function useAuthenticatedAssetUrl(
   asset: Asset,
   reloadKey: number,
   sign = true,
+  playback: AssetPlayback = 'original',
+  keepPreviousOnPlaybackSwitch = false,
 ): {
   url: string;
+  playback: AssetPlayback;
   loading: boolean;
   error?: string;
   recover: (mediaErrorCode?: number) => boolean;
@@ -307,17 +325,24 @@ function useAuthenticatedAssetUrl(
   );
   const fallback = asset.contentUrl ? resolveUploadUrl(asset.contentUrl, API_BASE_URL) : '';
   const protectedAsset = sign && requiresAssetAuthorization(asset);
-  const resourceIdentity = `${generation}:${asset.id}:${fallback}:${reloadKey}`;
+  const awaitVideoAuthorization = resolveArtifactKind(asset) === 'video' && isApiAsset(asset);
+  const baseIdentity = `${generation}:${asset.id}:${fallback}:${reloadKey}`;
+  const resourceIdentity = `${baseIdentity}:${playback}`;
   const [proxyIdentity, setProxyIdentity] = useState<string>();
   const recovery = useRef<string | undefined>(undefined);
   const proxy = proxyIdentity === resourceIdentity;
   const request = useMemo(
-    () => assetAccessUrlRequest(asset, proxy),
-    [asset.contentUrl, asset.id, generation, proxy],
+    () => assetAccessUrlRequest(asset, proxy, playback),
+    [asset.contentUrl, asset.id, generation, playback, proxy],
   );
   const identity = `${generation}:${request.key}:${fallback}:${reloadKey}`;
-  const [resolved, setResolved] = useState<AssetAccessUrl & { identity: string; error?: string }>();
-  const scopeKey = assetAccessUrlRequest(asset).key;
+  const [resolved, setResolved] = useState<
+    AssetAccessUrl & { identity: string; baseIdentity: string; error?: string }
+  >();
+  const [lastGood, setLastGood] = useState<
+    AssetAccessUrl & { baseIdentity: string; requestedPlayback: AssetPlayback }
+  >();
+  const scopeKey = assetAccessUrlRequest(asset, false, playback).key;
   const observedReload = useRef({ key: scopeKey, reloadKey });
 
   useEffect(() => {
@@ -341,14 +366,19 @@ function useAuthenticatedAssetUrl(
     const lease = acquireAssetAccessUrl(asset, request);
     void lease.promise
       .then((result) => {
-        if (active && generation === getAuthSessionGeneration())
-          setResolved({ identity, ...result });
+        if (active && generation === getAuthSessionGeneration()) {
+          const next = { identity, baseIdentity, ...result };
+          setResolved(next);
+          setLastGood({ ...next, requestedPlayback: playback });
+        }
       })
       .catch((reason: unknown) => {
         if (active && generation === getAuthSessionGeneration())
           setResolved({
             identity,
+            baseIdentity,
             url: '',
+            playback: 'original',
             error: reason instanceof Error ? reason.message : '产物访问授权失败',
           });
       });
@@ -356,29 +386,61 @@ function useAuthenticatedAssetUrl(
       active = false;
       lease.release();
     };
-  }, [asset.id, generation, identity, protectedAsset, reloadKey, request, scopeKey]);
+  }, [
+    asset.id,
+    baseIdentity,
+    generation,
+    identity,
+    playback,
+    protectedAsset,
+    reloadKey,
+    request,
+    scopeKey,
+  ]);
 
   /** 同一次展示只恢复一次；用户明确重试或更换资源后才重新获得恢复机会。 */
   const recover = (mediaErrorCode?: number): boolean => {
     if (
       !protectedAsset ||
+      resolved?.identity !== identity ||
+      !resolved.url ||
       mediaErrorCode === 1 ||
       mediaErrorCode === 3 ||
       recovery.current === resourceIdentity
     )
       return false;
     recovery.current = resourceIdentity;
-    const proxyKey = assetAccessUrlRequest(asset, true).key;
+    const proxyKey = assetAccessUrlRequest(asset, true, playback).key;
     if (assetAccessUrlCache.get(proxyKey)?.reusableUntil !== Infinity)
       invalidateAssetAccessUrl(proxyKey);
     setProxyIdentity(resourceIdentity);
     return true;
   };
-  const access = protectedAsset
-    ? resolved?.identity === identity
-      ? { ...resolved, loading: false }
-      : { url: '', loading: true }
-    : { url: fallback, loading: false };
+  const current = resolved?.identity === identity ? resolved : undefined;
+  const previous =
+    keepPreviousOnPlaybackSwitch &&
+    lastGood?.baseIdentity === baseIdentity &&
+    lastGood.requestedPlayback !== playback
+      ? lastGood
+      : undefined;
+  const access = !protectedAsset
+    ? {
+        url: awaitVideoAuthorization ? '' : fallback,
+        playback: 'original' as const,
+        loading: false,
+      }
+    : current && !current.error
+      ? { ...current, loading: false }
+      : current?.error
+        ? {
+            url: previous?.url ?? '',
+            playback: previous?.playback ?? 'original',
+            error: current.error,
+            loading: false,
+          }
+        : previous
+          ? { ...previous, loading: true }
+          : { url: '', playback: 'original' as const, loading: true };
   return { ...access, recover };
 }
 
@@ -399,12 +461,18 @@ export function AssetPreview({
 }: AssetPreviewProps) {
   const [reloadKey, setReloadKey] = useState(0);
   const kind = resolveArtifactKind(asset);
+  const deferVideo =
+    kind === 'video' &&
+    (thumbnail || (mode ?? (interactive ? 'content' : 'compact')) === 'compact');
   const thumbnailSource = thumbnail ? getImageThumbnailSource(asset) : null;
-  const thumbnailState = useImageThumbnail(thumbnailSource, reloadKey);
+  const { pending: thumbnailPending, placeholder: thumbnailPlaceholder } = useThumbnailVisibility(
+    thumbnailSource?.url,
+  );
+  const thumbnailState = useImageThumbnail(thumbnailPending ? null : thumbnailSource, reloadKey);
   const originalAccess = useAuthenticatedAssetUrl(
     asset,
     reloadKey,
-    kind !== 'text' && !thumbnailSource,
+    kind !== 'text' && kind !== 'video' && !thumbnailSource,
   );
   const access = thumbnailSource ? thumbnailState : originalAccess;
   const src = access.url;
@@ -420,6 +488,17 @@ export function AssetPreview({
   const previewMode = mode ?? (interactive ? 'content' : 'compact');
   const retry = () => setReloadKey((current) => current + 1);
 
+  if (thumbnailPending) {
+    return (
+      <div
+        ref={thumbnailPlaceholder}
+        className={`artifact-preview-media-shell artifact-preview-image-shell ${className}`}
+        style={{ minHeight: 1 }}
+        aria-hidden="true"
+      />
+    );
+  }
+
   if (access.loading || ('error' in access && access.error)) {
     return (
       <ArtifactState
@@ -434,7 +513,7 @@ export function AssetPreview({
     );
   }
 
-  if (!src) {
+  if (!(kind === 'video' ? asset.contentUrl : src)) {
     return (
       <ArtifactState
         className={className}
@@ -485,11 +564,12 @@ export function AssetPreview({
 
   return (
     <MediaArtifactPreview
-      key={`${src}:${reloadKey}`}
+      key={`${asset.id}:${kind === 'video' ? asset.contentUrl : src}:${asset.latestVersion}:${reloadKey}:${kind === 'video' ? getAuthSessionGeneration() : 0}`}
       asset={asset}
       kind={kind}
       src={src}
       isThumbnail={!!thumbnailSource}
+      deferVideo={deferVideo}
       audioWaveform={audioWaveform}
       className={className}
       controls={interactive || previewMode === 'content'}
@@ -586,7 +666,11 @@ function NaturalMediaViewer({
   resetKey,
   onMediaError,
   onRetry,
-  onVideoReady,
+  sharedVideo,
+  playback,
+  canSwitchPlayback,
+  playbackSwitchPending,
+  onPlaybackChange,
 }: {
   kind: 'image' | 'video';
   src: string;
@@ -594,7 +678,11 @@ function NaturalMediaViewer({
   resetKey: string;
   onMediaError?: (mediaErrorCode?: number) => boolean;
   onRetry?: () => void;
-  onVideoReady?: () => void;
+  sharedVideo?: HTMLVideoElement;
+  playback: VideoPlaybackMode;
+  canSwitchPlayback: boolean;
+  playbackSwitchPending: boolean;
+  onPlaybackChange: (playback: VideoPlaybackMode) => void;
 }) {
   /** 当前资源解码尺寸；未知时让媒体按自身布局加载。 */
   const [naturalSize, setNaturalSize] = useState<MediaDimensions>();
@@ -652,11 +740,16 @@ function NaturalMediaViewer({
         autoPlay
         onError={onMediaError}
         onRetry={onRetry}
+        sharedVideo={sharedVideo}
+        preserveSourceChanges
+        playback={playback}
+        canSwitchPlayback={canSwitchPlayback}
+        playbackSwitchPending={playbackSwitchPending}
+        onPlaybackChange={onPlaybackChange}
         className="artifact-preview-video-player"
         onLoadedMetadata={(event) => {
           const video = event.currentTarget as HTMLVideoElement;
           acceptDimensions(video.videoWidth, video.videoHeight);
-          onVideoReady?.();
         }}
         renderMedia={(media) => (
           <ZoomableMediaStage
@@ -877,6 +970,15 @@ export type AssetViewerDialogProps = {
   src?: string;
   /** 已缓存的展示缩略图地址，仅用于在原图解码就绪前即时占位，不替代原图地址。 */
   placeholderSrc?: string;
+  /** 节点已在播放时接管同一个元素，保留缓冲区和进度。 */
+  sharedVideo?: HTMLVideoElement;
+  playback?: VideoPlaybackMode;
+  canSwitchPlayback?: boolean;
+  playbackSwitchPending?: boolean;
+  onPlaybackChange?: (playback: VideoPlaybackMode) => void;
+  onSharedVideoRetry?: () => void;
+  onSharedVideoError?: (mediaErrorCode?: number) => boolean;
+  sharedVideoError?: string;
 };
 
 /** 单图和对比图共用读取状态；失败仅重新加载预览。 */
@@ -1001,10 +1103,6 @@ function useCachedVideoPreview(asset: Asset, open: boolean, reloadKey: number) {
     eligible,
     loading: eligible && state?.identity !== identity,
     url: eligible && state?.identity === identity ? state.url : undefined,
-    warm: () => {
-      if (eligible && state?.identity === identity && !state.url)
-        warmFrozenVideoCache({ assetId: asset.id, assetVersion: version }, asset.sizeBytes);
-    },
   };
 }
 
@@ -1021,22 +1119,104 @@ export function AssetViewerDialog({
   onOpenChange,
   src,
   placeholderSrc,
+  sharedVideo,
+  playback: controlledPlayback,
+  canSwitchPlayback: controlledCanSwitchPlayback = false,
+  playbackSwitchPending: controlledPlaybackPending = false,
+  onPlaybackChange,
+  onSharedVideoRetry,
+  onSharedVideoError,
+  sharedVideoError,
   onNaturalSize,
 }: AssetViewerDialogProps) {
   const asset = resolveOriginalImageAsset(inputAsset);
   const kind = resolveArtifactKind(asset);
   const [reloadKey, setReloadKey] = useState(0);
-  const cachedVideo = useCachedVideoPreview(asset, open, reloadKey);
+  const borrowedVideo = open && !reloadKey ? sharedVideo : undefined;
+  const [localPlayback, setLocalPlayback] = useState<VideoPlaybackMode>('preview');
+  const [localPreviewAvailable, setLocalPreviewAvailable] = useState(false);
+  const [localSwitchingPlayback, setLocalSwitchingPlayback] = useState(false);
+  const selectedPlayback = onPlaybackChange ? (controlledPlayback ?? 'preview') : localPlayback;
+  const [activeAccess, setActiveAccess] = useState<{ url: string; playback: VideoPlaybackMode }>();
+  const cachedVideo = useCachedVideoPreview(
+    asset,
+    open && !borrowedVideo && kind === 'video' && selectedPlayback === 'original',
+    reloadKey,
+  );
   const originalSrc = asset.contentUrl === inputAsset.contentUrl ? src : undefined;
   const needsSign =
-    open && kind !== 'text' && !(cachedVideo.eligible && (cachedVideo.loading || cachedVideo.url));
-  const access = useAuthenticatedAssetUrl(asset, reloadKey, needsSign);
+    open && !borrowedVideo && kind !== 'text' && !cachedVideo.loading && !cachedVideo.url;
+  const access = useAuthenticatedAssetUrl(
+    asset,
+    reloadKey,
+    needsSign,
+    kind === 'video' ? selectedPlayback : 'original',
+    onPlaybackChange ? controlledPlaybackPending : localSwitchingPlayback,
+  );
+  useEffect(() => {
+    if (cachedVideo.url) {
+      setActiveAccess({ url: cachedVideo.url, playback: 'original' });
+      setLocalSwitchingPlayback(false);
+    } else if (needsSign && access.url && !access.loading && !access.error) {
+      setActiveAccess({ url: access.url, playback: access.playback });
+      if (localSwitchingPlayback) setLocalSwitchingPlayback(false);
+    }
+  }, [
+    access.error,
+    access.loading,
+    access.playback,
+    access.url,
+    cachedVideo.url,
+    localSwitchingPlayback,
+    needsSign,
+  ]);
   const resolvedSrc =
-    cachedVideo.url ??
-    (needsSign && requiresAssetAuthorization(asset) ? access.url : (originalSrc ?? access.url));
+    kind === 'video' && borrowedVideo
+      ? (originalSrc ?? '')
+      : (cachedVideo.url ??
+        (cachedVideo.loading
+          ? activeAccess?.url
+          : (kind === 'video' && isApiAsset(asset)) ||
+              (needsSign && requiresAssetAuthorization(asset))
+            ? access.url
+            : (originalSrc ?? access.url)) ??
+        '');
+  const actualPlayback: VideoPlaybackMode = borrowedVideo
+    ? (controlledPlayback ?? 'original')
+    : cachedVideo.url
+      ? 'original'
+      : activeAccess?.url === resolvedSrc
+        ? activeAccess.playback
+        : access.playback;
+  const canSwitchPlayback = onPlaybackChange ? controlledCanSwitchPlayback : localPreviewAvailable;
+  const playbackSwitchPending = onPlaybackChange
+    ? controlledPlaybackPending
+    : access.loading || cachedVideo.loading;
+  const changePlayback = (next: VideoPlaybackMode) => {
+    if (onPlaybackChange) onPlaybackChange(next);
+    else {
+      setLocalSwitchingPlayback(true);
+      setLocalPlayback(next);
+    }
+  };
+  useEffect(() => {
+    if (!onPlaybackChange && access.playback === 'preview') setLocalPreviewAvailable(true);
+    if (!onPlaybackChange && access.error && resolvedSrc && actualPlayback !== selectedPlayback)
+      setLocalPlayback(actualPlayback);
+  }, [
+    access.error,
+    access.loading,
+    access.playback,
+    actualPlayback,
+    cachedVideo.url,
+    onPlaybackChange,
+    open,
+    resolvedSrc,
+    selectedPlayback,
+  ]);
   const retry = () => setReloadKey((current) => current + 1);
   const viewerTitleId = useId();
-  const resetKey = `${asset.id}:${resolvedSrc}:${reloadKey}:${open ? 'open' : 'closed'}`;
+  const resetKey = `${asset.id}:${reloadKey}:${open ? 'open' : 'closed'}`;
   const canDownload = kind === 'image' || kind === 'video' || kind === 'audio';
   const downloadIdentity = `${asset.id}:${asset.contentUrl}:${asset.mimeType}:${asset.latestVersion ?? ''}`;
   /** 请求按原文件版本隔离，不随预览签名地址刷新而重新下载。 */
@@ -1147,6 +1327,13 @@ export function AssetViewerDialog({
             padding: '12px 12px 16px',
           }}
           aria-labelledby={viewerTitleId}
+          onKeyDown={(event) => {
+            if (borrowedVideo && event.key === 'Escape' && !document.fullscreenElement) {
+              event.preventDefault();
+              event.stopPropagation();
+              handleOpenChange(false);
+            }
+          }}
           onEscapeKeyDown={(event) => {
             if (pickerOpen) {
               event.preventDefault();
@@ -1160,6 +1347,7 @@ export function AssetViewerDialog({
             }
           }}
           onPointerDown={(event) => event.stopPropagation()}
+          onClick={(event) => event.stopPropagation()}
           onWheel={(event) => event.stopPropagation()}
         >
           <div className="artifact-preview-viewer-header">
@@ -1271,13 +1459,21 @@ export function AssetViewerDialog({
             ) : (
               imagePreview
             )
-          ) : cachedVideo.loading || (!cachedVideo.url && access.loading) ? (
+          ) : sharedVideoError ? (
+            <ArtifactState
+              className="artifact-preview-viewer-state"
+              state="error"
+              message={sharedVideoError}
+              actionLabel="重新加载预览"
+              onAction={onSharedVideoRetry}
+            />
+          ) : !resolvedSrc && (cachedVideo.loading || access.loading) && !borrowedVideo ? (
             <ArtifactState
               className="artifact-preview-viewer-state"
               state="loading"
               message="正在读取产物…"
             />
-          ) : !cachedVideo.url && 'error' in access && access.error ? (
+          ) : !resolvedSrc && !cachedVideo.url && access.error ? (
             <ArtifactState
               className="artifact-preview-viewer-state"
               state="error"
@@ -1285,7 +1481,7 @@ export function AssetViewerDialog({
               actionLabel="重新加载预览"
               onAction={retry}
             />
-          ) : !resolvedSrc ? (
+          ) : !resolvedSrc && !borrowedVideo && !cachedVideo.loading && !access.loading ? (
             <ArtifactState
               className="artifact-preview-viewer-state"
               state="missing"
@@ -1296,18 +1492,22 @@ export function AssetViewerDialog({
               key={resetKey}
               resetKey={resetKey}
               kind={kind}
-              src={resolvedSrc}
+              src={resolvedSrc ?? ''}
               name={asset.name}
-              onMediaError={access.recover}
-              onRetry={retry}
-              onVideoReady={cachedVideo.warm}
+              onMediaError={borrowedVideo ? onSharedVideoError : access.recover}
+              onRetry={borrowedVideo ? onSharedVideoRetry : retry}
+              sharedVideo={borrowedVideo}
+              playback={actualPlayback}
+              canSwitchPlayback={canSwitchPlayback}
+              playbackSwitchPending={playbackSwitchPending}
+              onPlaybackChange={changePlayback}
             />
           ) : kind === 'audio' ? (
             <div className="artifact-preview-viewer-audio">
               <MediaPreviewPlayer
                 key={resetKey}
                 kind="audio"
-                src={resolvedSrc}
+                src={resolvedSrc ?? ''}
                 name={asset.name}
                 autoPlay
                 onError={access.recover}
@@ -1360,6 +1560,7 @@ function MediaArtifactPreview({
   kind,
   src,
   isThumbnail = false,
+  deferVideo,
   audioWaveform,
   className,
   controls,
@@ -1375,6 +1576,7 @@ function MediaArtifactPreview({
   kind: 'image' | 'video' | 'audio';
   src: string;
   isThumbnail?: boolean;
+  deferVideo: boolean;
   audioWaveform?: boolean;
   className: string;
   controls: boolean;
@@ -1388,8 +1590,61 @@ function MediaArtifactPreview({
 }) {
   const [attempt, setAttempt] = useState(0);
   const [loadState, setLoadState] = useState<AssetPreviewLoadState>('loading');
+  const failedInline = loadState === 'error';
   const [viewerOpen, setViewerOpen] = useState(false);
   const [videoPlaying, setVideoPlaying] = useState(false);
+  const [requested, setRequested] = useState(false);
+  const [selectedPlayback, setSelectedPlayback] = useState<VideoPlaybackMode>('preview');
+  const [previewAvailable, setPreviewAvailable] = useState(false);
+  const [switchingPlayback, setSwitchingPlayback] = useState(false);
+  const [playbackTransition, setPlaybackTransition] = useState<PlaybackTransition>();
+  const [activeStream, setActiveStream] = useState<{ url: string; playback: VideoPlaybackMode }>();
+  const [visible, setVisible] = useState(() => typeof IntersectionObserver === 'undefined');
+  const videoRequested = kind === 'video' && (!deferVideo || requested);
+  const poster = useImageThumbnail(deferVideo && visible ? getVideoPosterSource(asset) : null, 0);
+  const cached = useCachedVideoPreview(
+    asset,
+    videoRequested && selectedPlayback === 'original',
+    attempt,
+  );
+  const streamEnabled = videoRequested && !cached.loading && !cached.url;
+  const stream = useAuthenticatedAssetUrl(
+    asset,
+    attempt,
+    streamEnabled,
+    selectedPlayback,
+    switchingPlayback,
+  );
+  useEffect(() => {
+    if (cached.url) {
+      setActiveStream({ url: cached.url, playback: 'original' });
+      setSwitchingPlayback(false);
+    } else if (streamEnabled && stream.url && !stream.loading && !stream.error) {
+      setActiveStream({ url: stream.url, playback: stream.playback });
+      if (switchingPlayback) setSwitchingPlayback(false);
+    }
+  }, [
+    cached.url,
+    stream.error,
+    stream.loading,
+    stream.playback,
+    stream.url,
+    streamEnabled,
+    switchingPlayback,
+  ]);
+  // 原画缓存读取期间只保留上一次已授权的播放地址。
+  const signedStream = streamEnabled ? stream.url : undefined;
+  const streamUrl =
+    kind !== 'video'
+      ? src
+      : cached.url || signedStream || (switchingPlayback ? activeStream?.url : undefined);
+  const streamError = streamEnabled && !streamUrl ? stream.error : undefined;
+  const actualPlayback = cached.url
+    ? 'original'
+    : streamUrl === activeStream?.url
+      ? (activeStream?.playback ?? stream.playback)
+      : stream.playback;
+  const pendingPlay = useRef(false);
   useEffect(() => {
     onInteractionChange?.(viewerOpen || videoPlaying);
     return () => onInteractionChange?.(false);
@@ -1397,18 +1652,81 @@ function MediaArtifactPreview({
   /** 缓存图片可能在 effect 前完成加载，复核元素状态以免重新盖上加载遮罩。 */
   const imageRef = useRef<HTMLImageElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const requestPlaybackChange = (next: VideoPlaybackMode) => {
+    if (next === selectedPlayback) return;
+    const video = videoRef.current;
+    if (video && !viewerOpen) {
+      setPlaybackTransition({
+        source: video.getAttribute('src') ?? '',
+        currentTime: Number.isFinite(video.currentTime) ? video.currentTime : 0,
+        wasPlaying: !video.paused && !video.ended,
+      });
+    }
+    setPlaybackError(undefined);
+    setSwitchingPlayback(true);
+    setSelectedPlayback(next);
+  };
+  useEffect(() => {
+    if (stream.playback === 'preview') setPreviewAvailable(true);
+    if (switchingPlayback && stream.error && streamUrl && actualPlayback !== selectedPlayback) {
+      setPlaybackError(`视频画质切换失败：${stream.error}`);
+      setSelectedPlayback(actualPlayback);
+      setPlaybackTransition(undefined);
+      setSwitchingPlayback(false);
+    }
+  }, [
+    actualPlayback,
+    selectedPlayback,
+    stream.error,
+    stream.playback,
+    streamUrl,
+    switchingPlayback,
+  ]);
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || kind !== 'video') return;
+    const pause = () => {
+      pendingPlay.current = false;
+      video.pause();
+    };
+    const pauseIfHidden = () => {
+      if (document.hidden) pause();
+    };
+    const observer =
+      !deferVideo || viewerOpen || typeof IntersectionObserver === 'undefined'
+        ? null
+        : new IntersectionObserver(([entry]) => {
+            if (!entry) return;
+            setVisible(entry.isIntersecting);
+            if (!entry.isIntersecting) pause();
+          });
+    observer?.observe(video);
+    document.addEventListener('visibilitychange', pauseIfHidden);
+    return () => {
+      observer?.disconnect();
+      document.removeEventListener('visibilitychange', pauseIfHidden);
+    };
+  }, [viewerOpen, kind, deferVideo, failedInline]);
   /** 记录按下时是否已打开节点编辑器，避免选中节点的同步更新吞掉第一次点击。 */
   const previewGestureEnabled = useRef<boolean | null>(null);
   /** 播放策略或解码器拒绝播放时保留原因，并允许用户再次尝试。 */
   const [playbackError, setPlaybackError] = useState<string>();
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const image = kind === 'image' ? imageRef.current : null;
-    setLoadState(image?.complete ? (image.naturalWidth > 0 ? 'ready' : 'error') : 'loading');
+    setLoadState(
+      kind === 'video'
+        ? 'ready'
+        : image?.complete
+          ? image.naturalWidth > 0
+            ? 'ready'
+            : 'error'
+          : 'loading',
+    );
     setVideoPlaying(false);
     setPlaybackError(undefined);
   }, [attempt, kind, src]);
-  useReportLoadState(loadState, onLoadStateChange);
+  useReportLoadState(streamError ? 'error' : loadState, onLoadStateChange);
 
   const canPreviewInDialog = allowOpen && (kind === 'image' || kind === 'video');
   const showInlineControls = controls && !canPreviewInDialog;
@@ -1417,15 +1735,38 @@ function MediaArtifactPreview({
   const mediaClassName = `asset-preview-${kind} artifact-preview-media ${className}`;
   const markReady = () => setLoadState('ready');
   const markError = (mediaErrorCode?: number) => {
-    if (!onMediaError?.(mediaErrorCode)) setLoadState('error');
+    const recovering = (kind === 'video' ? stream.recover : onMediaError)?.(mediaErrorCode);
+    if (!recovering) setLoadState('error');
+    else if (kind === 'video' && (!deferVideo || visible) && !document.hidden)
+      pendingPlay.current = requested;
+  };
+  const retryVideo = () => {
+    pendingPlay.current = !viewerOpen;
+    setRequested(true);
+    setLoadState('ready');
+    setPlaybackTransition(undefined);
+    setAttempt((current) => current + 1);
   };
   /** 切换节点内播放；播放失败保留浏览器错误并提供原位重试。 */
   const toggleVideoPlayback = () => {
     const video = videoRef.current;
     if (!video) return;
+    if (!streamUrl) {
+      pendingPlay.current = true;
+      setRequested(true);
+      return;
+    }
+    setRequested(true);
     if (video.paused) {
       setPlaybackError(undefined);
-      void video.play().catch((reason: unknown) => {
+      void video.play()?.catch((reason: unknown) => {
+        if (
+          videoRef.current !== video ||
+          video.getAttribute('src') !== streamUrl ||
+          video.error ||
+          (reason instanceof DOMException && reason.name === 'AbortError')
+        )
+          return;
         const detail = reason instanceof Error ? reason.message : '浏览器未能开始播放';
         setPlaybackError(`视频播放失败：${detail}。请点击播放按钮重试。`);
       });
@@ -1433,9 +1774,16 @@ function MediaArtifactPreview({
       video.pause();
     }
   };
+  useEffect(() => {
+    if (!pendingPlay.current || !streamUrl || viewerOpen) return;
+    pendingPlay.current = false;
+    if (!document.hidden) toggleVideoPlayback();
+  }, [streamUrl, viewerOpen]);
   const openViewer = (event: { preventDefault(): void; stopPropagation(): void }) => {
     event.preventDefault();
     event.stopPropagation();
+    pendingPlay.current = false;
+    if (kind === 'video') setRequested(true);
     setViewerOpen(true);
   };
   const media =
@@ -1472,21 +1820,44 @@ function MediaArtifactPreview({
       />
     ) : kind === 'video' ? (
       <video
-        key={`${src}:${attempt}`}
         ref={videoRef}
         className={mediaClassName}
-        src={src}
+        poster={poster.url || undefined}
+        preload={viewerOpen ? 'auto' : playbackTransition ? 'metadata' : 'none'}
+        src={streamUrl || undefined}
         muted
-        controls={useNativeVideoControls}
-        preload="metadata"
+        controls={useNativeVideoControls && Boolean(streamUrl)}
         draggable={false}
         playsInline
         onLoadedMetadata={(event) => {
           markReady();
+          const transition = playbackTransition;
+          const video = event.currentTarget;
+          if (
+            !viewerOpen &&
+            transition &&
+            streamUrl &&
+            transition.source !== streamUrl &&
+            (!video.currentSrc || video.currentSrc === video.src)
+          ) {
+            setPlaybackTransition(undefined);
+            try {
+              const maxTime = Number.isFinite(video.duration)
+                ? Math.max(0, video.duration - 0.05)
+                : transition.currentTime;
+              video.currentTime = Math.min(transition.currentTime, maxTime);
+            } catch {
+              // Keep the new source playable if its seek range is not ready.
+            }
+            if (transition.wasPlaying) void event.currentTarget.play()?.catch(() => {});
+          }
           onNaturalSize?.(event.currentTarget.videoWidth, event.currentTarget.videoHeight);
         }}
-        onError={(event) => markError(event.currentTarget.error?.code)}
+        onError={(event) => {
+          if (!viewerOpen && streamUrl) markError(event.currentTarget.error?.code);
+        }}
         onPlay={() => {
+          setRequested(true);
           setVideoPlaying(true);
           setPlaybackError(undefined);
         }}
@@ -1517,16 +1888,20 @@ function MediaArtifactPreview({
       />
     );
 
-  if (loadState === 'error') {
+  if (!viewerOpen && (streamError || loadState === 'error')) {
     return (
       <ArtifactState
         className={`artifact-preview-media-shell ${className}`}
         state="error"
-        message={`${mediaKindLabel(kind)}加载失败`}
+        message={streamError || `${mediaKindLabel(kind)}加载失败`}
         actionLabel="重新加载"
         onAction={() => {
-          setAttempt((current) => current + 1);
-          onRetry();
+          if (kind === 'video') {
+            retryVideo();
+          } else {
+            setAttempt((current) => current + 1);
+            onRetry();
+          }
         }}
       />
     );
@@ -1558,6 +1933,25 @@ function MediaArtifactPreview({
           <span aria-hidden="true" className="artifact-preview-play-icon" />
         </Button>
       )}
+      {kind === 'video' && previewAvailable && !viewerOpen && (
+        <Button
+          type="button"
+          className="artifact-preview-quality-button nodrag nopan nowheel"
+          aria-label={actualPlayback === 'preview' ? '切换原画' : '切换轻量预览'}
+          disabled={stream.loading || cached.loading}
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation();
+            requestPlaybackChange(actualPlayback === 'preview' ? 'original' : 'preview');
+          }}
+        >
+          {stream.loading || cached.loading
+            ? '正在切换…'
+            : actualPlayback === 'preview'
+              ? '原画'
+              : '轻量'}
+        </Button>
+      )}
       {canPreviewInDialog && (
         <Button
           type="button"
@@ -1574,13 +1968,24 @@ function MediaArtifactPreview({
         <AssetViewerDialog
           asset={asset}
           open={viewerOpen}
-          onOpenChange={setViewerOpen}
-          src={isThumbnail ? undefined : src}
+          onOpenChange={(open) => {
+            if (!open && kind === 'video' && videoRef.current?.error) setLoadState('error');
+            setViewerOpen(open);
+          }}
+          onSharedVideoRetry={retryVideo}
+          onSharedVideoError={stream.recover}
+          sharedVideoError={streamError}
+          src={isThumbnail ? undefined : streamUrl}
+          sharedVideo={kind === 'video' ? (videoRef.current ?? undefined) : undefined}
+          playback={actualPlayback}
+          canSwitchPlayback={previewAvailable}
+          playbackSwitchPending={stream.loading || cached.loading}
+          onPlaybackChange={kind === 'video' ? requestPlaybackChange : undefined}
           placeholderSrc={isThumbnail && loadState === 'ready' ? src : undefined}
           onNaturalSize={onNaturalSize}
         />
       )}
-      {loadState === 'loading' && (
+      {(loadState === 'loading' || (!viewerOpen && videoRequested && !streamUrl)) && (
         <span className="artifact-preview-loading" aria-live="polite">
           <LoaderCircle className="spin" size={16} aria-hidden="true" />
           正在加载{mediaKindLabel(kind)}…

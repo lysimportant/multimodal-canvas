@@ -9,7 +9,7 @@
 | Canvas Web          | 节点编辑、参数输入、资源引用、任务与结果展示               |
 | Canvas API / Worker | 身份和资源归属、任务持久化、防重、请求序列化、结果归档     |
 | New API             | 身份授权、分组和模型权限、能力判断、价格、预扣、计费及账单 |
-| PostgreSQL / Neon   | 用户映射、画布、资源元数据、Run 和执行授权                 |
+| PostgreSQL          | 用户映射、画布、资源元数据、Run 和执行授权                 |
 | Redis               | 队列与运行配置                                             |
 | Cloudflare R2       | 私有素材对象；部署必需，不使用 MinIO                       |
 
@@ -33,7 +33,7 @@ Canvas 不维护钱包、报价、预估费用或金额账本，也不按模型�
 
 ## Docker 部署
 
-需要 Docker Engine / Docker Desktop（Linux containers）与 Compose 2.24.4 或更高版本，Neon 覆盖层使用 `!override`。应用镜像固定 Node 24.12.0 / pnpm 11.19.0；宿主机不必安装 Node。
+需要 Docker Engine / Docker Desktop（Linux containers）与 Compose 2.24.4 或更高版本。应用镜像固定 Node 24.12.0 / pnpm 11.19.0；宿主机不必安装 Node。
 
 1. 创建私有 Cloudflare R2 bucket，为该 bucket 创建有对象读写权限的 API Token，取得 S3 endpoint、access key 和 secret key。
 2. 在独立的 New API 登记 Canvas 的 client、instance 与精确回调地址。
@@ -80,32 +80,16 @@ bash scripts/docker.sh status
 bash scripts/docker.sh stop
 ```
 
-外部数据库加 `-Neon` / `--neon`，公网入口加 `-Server` / `--server`。旧 `-LocalNewApi` 和本机自签 HTTPS 配套入口已退出，不启动内置 New API 或 Mock，不再依赖 `.local-tests/newapi-account/local-docker`。
+公网入口加 `-Server` / `--server`。旧 `-LocalNewApi` 和本机自签 HTTPS 配套入口已退出，不启动内置 New API 或 Mock，不再依赖 `.local-tests/newapi-account/local-docker`。
 
-从 Windows 本地打包并上传到 `root@47.242.207.224:/opt/multimodal-canvas`，可双击仓库根目录的 `deploy-server.bat`。脚本在本机构建 Linux/amd64 镜像、打包应用与依赖镜像、校验 SHA-256，然后通过 OpenSSH 上传，在服务器执行 `docker compose up -d --no-build --pull never --wait`。服务器使用其已有的 `.env.compose`；本地 `.env.compose` 只供本机构建前校验，不会上传或覆盖服务器文件。使用密码登录时，OpenSSH 会在上传和远端启动时各提示一次；也可事先配置 SSH 密钥。现有容器用于自动判定数据库与公网网关模式；首次部署或无法判定时，明确指定模式：
+从 Windows 本地打包并上传到 `root@47.242.207.224:/opt/multimodal-canvas`，可双击仓库根目录的 `deploy-server.bat`。脚本在本机构建 Linux/amd64 镜像、打包应用与依赖镜像、校验 SHA-256，然后通过 OpenSSH 上传，在服务器执行 `docker compose up -d --no-build --pull never --wait`。服务器使用其已有的 `.env.compose`；本地 `.env.compose` 只供本机构建前校验，不会上传或覆盖服务器文件。使用密码登录时，OpenSSH 会在上传和远端启动时各提示一次；也可事先配置 SSH 密钥。以下命令显式选择内置 PostgreSQL 和公网网关：
 
 ```bat
 deploy-server.bat -Database Local -Gateway On
-rem 或：deploy-server.bat -Database Neon -Gateway Off
 deploy-server.bat -PackageOnly
 ```
 
-`-PackageOnly` 只在 `.local-deploy` 生成压缩包，不连接服务器。使用内置 PostgreSQL 且已有运行中的数据库容器时，远端脚本会在更新前将 `pg_dump` 备份到 `.deploy-backups/<发布编号>/canvas.pgdump`；先前的 Compose 文件也存放在该目录。部署会运行已有的 `prisma migrate deploy`，保留服务器环境文件和 Docker 数据卷；切换数据库模式需单独迁移数据，脚本会拒绝对现有服务直接切换。
-
-### 可选 Neon
-
-不使用 Neon 时无需填写 `DATABASE_URL`，运行默认 PostgreSQL 即可。
-
-使用 Neon 时，将 `DATABASE_URL` 设为 Neon 的直连地址（主机名不含 `-pooler`），保留 `sslmode=require`，选择靠近部署机的区域。迁移与 API/Worker 使用同一数据库：
-
-```bash
-docker compose --env-file .env.compose -f compose.yaml -f compose.neon.yaml config --quiet
-docker compose --env-file .env.compose -f compose.yaml -f compose.neon.yaml up -d --build --wait
-docker compose --env-file .env.compose -f compose.yaml -f compose.neon.yaml ps -a
-docker compose --env-file .env.compose -f compose.yaml -f compose.neon.yaml stop
-```
-
-所有操作保留相同文件组合与项目名，不能把默认 PostgreSQL 栈和 Neon 栈当成可随意互换的数据库。切换数据库必须另行迁移现有数据，不自动复制或覆盖。
+`-PackageOnly` 只在 `.local-deploy` 生成压缩包，不连接服务器。使用内置 PostgreSQL 且已有运行中的数据库容器时，远端脚本会在更新前将 `pg_dump` 备份到 `.deploy-backups/<发布编号>/canvas.pgdump`；先前的 Compose 文件也存放在该目录。部署会运行已有的 `prisma migrate deploy`，保留服务器环境文件和 Docker 数据卷；已有部署如需更换数据库，应单独迁移并验证数据。
 
 ### 公网 HTTPS
 
@@ -115,7 +99,13 @@ docker compose --env-file .env.compose -f compose.yaml -f compose.neon.yaml stop
 docker compose --env-file .env.compose -f compose.yaml --profile server up -d --build --wait
 ```
 
-Neon 部署同时加上 `-f compose.neon.yaml`。New API 回调应匹配公网 HTTPS 来源。供应商媒体引用通过本站短时签名 API 读取 R2 冻结版本，公网网关须支持 GET / HEAD / Range，并隐藏日志中的签名参数；不要求公开 bucket。localhost 素材不能直接供远端供应商读取。
+New API 回调应匹配公网 HTTPS 来源。供应商媒体引用通过本站短时签名 API 读取 R2 冻结版本，公网网关须支持 GET / HEAD / Range，并隐藏日志中的签名参数；不要求公开 bucket。localhost 素材不能直接供远端供应商读取。
+
+### 可选香港 OSS 视频副本
+
+两个 Compose 样例均默认设置 `OSS_VIDEO_ENABLED=false`，使用私有桶 `canvas-media-hk-120928` 作为 `OSS_VIDEO_BUCKET`，四个凭据字段留空。启用时，在部署使用的私有 `.env.compose` 中设置 `OSS_VIDEO_ENABLED=true`，并分别填写 API 的 `OSS_VIDEO_READ_KEY`、`OSS_VIDEO_READ_SECRET` 与 Worker 的 `OSS_VIDEO_WRITE_KEY`、`OSS_VIDEO_WRITE_SECRET`。
+
+R2 继续作为主存储，保留现有 `S3_*` 和 New API 配置。桶权限、可信地区请求头、验收与回退步骤见 [香港 OSS 视频副本](docs/video-mirror.md)。
 
 ### 资源回显
 
@@ -163,7 +153,7 @@ pnpm build:runtime
 git diff --check
 ```
 
-Docker 入口与配置另做 Compose 渲染、Node 测试和脚本语法检查。设施集成只用明确的 `TEST_DATABASE_URL`、`TEST_REDIS_URL` 和测试专属 R2 bucket/prefix，不对生产对象执行测试清理。没有真实 R2 / Neon / New API 的测试结果，不能称为这些环境已验收。
+Docker 入口与配置另做 Compose 渲染、Node 测试和脚本语法检查。设施集成只用明确的 `TEST_DATABASE_URL`、`TEST_REDIS_URL` 和测试专属 R2 bucket/prefix，不对生产对象执行测试清理。没有真实 R2 / New API 的测试结果，不能称为这些环境已验收。
 
 ## 数据、更新与回退
 

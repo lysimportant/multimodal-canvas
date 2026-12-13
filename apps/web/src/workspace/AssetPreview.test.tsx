@@ -659,6 +659,7 @@ describe('AssetPreview', () => {
   });
 
   it('renders playable video and audio controls and reports media errors', async () => {
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
     const videoStates: AssetPreviewLoadState[] = [];
     const { container, rerender } = render(
       <AssetPreview

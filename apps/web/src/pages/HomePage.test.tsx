@@ -61,7 +61,7 @@ describe('HomePage', () => {
     );
     const video = screen.getByLabelText('自然观察演示视频');
     expect(video).toHaveAttribute('controls');
-    expect(video).toHaveAttribute('preload', 'metadata');
+    expect(video).toHaveAttribute('preload', 'none');
     expect(video).not.toHaveAttribute('autoplay');
 
     for (const number of ['01', '02', '03', '04']) {

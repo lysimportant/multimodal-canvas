@@ -1,22 +1,40 @@
 import { Select, Typography } from 'antd';
-import { useEffect, useRef, useState, type ReactNode, type SyntheticEvent } from 'react';
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type SyntheticEvent,
+} from 'react';
 import { AudioLines, LoaderCircle, Pause, Play, Repeat2, RotateCcw } from 'lucide-react';
 
 import { Button } from '@multimodal-canvas/ui';
 import './media-preview-player.css';
 
 /** Dialog 与公开分享的播放输入；组件只操作当前媒体元素，不读取账号或改写资源。 */
+export type VideoPlaybackMode = 'preview' | 'original';
+type VideoPlaybackTransition = { source: string; currentTime: number; wasPlaying: boolean };
+
 export type MediaPreviewPlayerProps = {
   kind: 'video' | 'audio';
   src: string;
   name: string;
   /** 仅显式打开的 Dialog 启用自动播放；公开分享默认等待用户点击。 */
   autoPlay?: boolean;
+  /** 仅限同一节点的放大预览。复用已授权的原生元素，避免两个播放器各自回源。 */
+  sharedVideo?: HTMLVideoElement;
+  /** 保持当前媒体元素跨源切换，以便在新源就绪后恢复播放位置。 */
+  preserveSourceChanges?: boolean;
+  playback?: VideoPlaybackMode;
+  canSwitchPlayback?: boolean;
+  playbackSwitchPending?: boolean;
+  onPlaybackChange?: (playback: VideoPlaybackMode) => void;
   /** 分享页面保持跨域匿名读取，私有预览保持已有地址的访问方式。 */
   crossOrigin?: 'anonymous';
   className?: string;
   /** 读取或解码失败时通知父页面；错误码用于区分网络、解码和主动中止，分享页据此验证链接。 */
-  onError?: (mediaErrorCode?: number) => void;
+  onError?: (mediaErrorCode?: number) => boolean | void;
   /** 私有资源重试先重新申请签名；未传入时只重建当前媒体元素。 */
   onRetry?: () => void;
   /** 解码尺寸交给 Dialog 的适配算法，不改变节点外框。 */
@@ -31,9 +49,25 @@ export type MediaPreviewPlayerProps = {
  * @param props 已验证的媒体地址、展示名称及可选 Dialog 布局回调。
  * @returns 媒体舞台、播放工具栏与可重试的错误提示，不发起生成或授权请求。
  */
-export function MediaPreviewPlayer({ src, kind, ...props }: MediaPreviewPlayerProps) {
-  // 同一个播放器切换地址或媒体类型时，重建本地播放状态与元素。
-  return <MediaPlayerSession key={`${kind}:${src}`} {...props} kind={kind} src={src} />;
+export function MediaPreviewPlayer({
+  src,
+  kind,
+  preserveSourceChanges = false,
+  sharedVideo,
+  ...props
+}: MediaPreviewPlayerProps) {
+  // 普通资源换源仍隔离状态；质量切换或共享节点则保留同一会话与媒体元素。
+  const sessionKey = `${kind}:${sharedVideo || preserveSourceChanges ? 'stable' : src}`;
+  return (
+    <MediaPlayerSession
+      key={sessionKey}
+      {...props}
+      preserveSourceChanges={preserveSourceChanges}
+      sharedVideo={sharedVideo}
+      kind={kind}
+      src={src}
+    />
+  );
 }
 
 /** 单份媒体的播放状态；资源身份由外层 key 隔离，重试保留用户选择的倍速与循环。 */
@@ -42,6 +76,12 @@ function MediaPlayerSession({
   src,
   name,
   autoPlay = false,
+  sharedVideo,
+  preserveSourceChanges = false,
+  playback = 'original',
+  canSwitchPlayback = false,
+  playbackSwitchPending = false,
+  onPlaybackChange,
   crossOrigin,
   className = '',
   onError,
@@ -50,6 +90,11 @@ function MediaPlayerSession({
   renderMedia,
 }: MediaPreviewPlayerProps) {
   const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement>(null);
+  const [manualSourceSwitch, setManualSourceSwitch] = useState(false);
+  const sourceTransitionRef = useRef<VideoPlaybackTransition | undefined>(undefined);
+  const onLoadedMetadataRef = useRef(onLoadedMetadata);
+  const onErrorRef = useRef(onError);
+  const srcRef = useRef(src);
   const requestId = useRef(0);
   const [attempt, setAttempt] = useState(0);
   const [playing, setPlaying] = useState(false);
@@ -60,7 +105,45 @@ function MediaPlayerSession({
   const [error, setError] = useState<string>();
   const [rate, setRate] = useState(1);
   const [loop, setLoop] = useState(false);
+  const rateRef = useRef(rate);
+  onLoadedMetadataRef.current = onLoadedMetadata;
+  onErrorRef.current = onError;
+  srcRef.current = src;
+  rateRef.current = rate;
   const label = kind === 'video' ? '视频' : '音频';
+  const beginPlaybackSwitch = (next: VideoPlaybackMode) => {
+    const media = mediaRef.current;
+    if (kind === 'video' && media) {
+      setManualSourceSwitch(true);
+      sourceTransitionRef.current = {
+        source: media.getAttribute('src') ?? '',
+        currentTime: Number.isFinite(media.currentTime) ? media.currentTime : 0,
+        wasPlaying: !media.paused && !media.ended,
+      };
+    }
+    onPlaybackChange?.(next);
+  };
+  const restoreSourcePosition = (media: HTMLVideoElement | HTMLAudioElement) => {
+    const transition = sourceTransitionRef.current;
+    const nextSource = media.getAttribute('src');
+    if (
+      !transition ||
+      !nextSource ||
+      nextSource === transition.source ||
+      (media.currentSrc && media.currentSrc !== media.src)
+    )
+      return;
+    sourceTransitionRef.current = undefined;
+    try {
+      const maxTime = Number.isFinite(media.duration)
+        ? Math.max(0, media.duration - 0.05)
+        : transition.currentTime;
+      media.currentTime = Math.min(transition.currentTime, maxTime);
+    } catch {
+      // Metadata may not yet expose a seekable range; retain the browser's current position.
+    }
+    if (transition.wasPlaying) void media.play()?.catch(() => {});
+  };
 
   useEffect(() => {
     const media = mediaRef.current;
@@ -70,10 +153,19 @@ function MediaPlayerSession({
     };
   }, [attempt]);
 
+  useLayoutEffect(() => {
+    requestId.current += 1;
+    const media = mediaRef.current;
+    setReady(Boolean(src && media && media.readyState >= 1));
+    setFailed(false);
+    setWaiting(false);
+    setError(undefined);
+  }, [src]);
+
   /** 播放成功由媒体事件确认；策略或解码器拒绝时显示原因，不伪装成播放中。 */
   const togglePlayback = async () => {
     const media = mediaRef.current;
-    if (!media || failed) return;
+    if (!media || !src || failed) return;
     const identity = ++requestId.current;
     setError(undefined);
     if (!media.paused && !media.ended) {
@@ -84,7 +176,13 @@ function MediaPlayerSession({
     try {
       await media.play();
     } catch (reason) {
-      if (requestId.current !== identity || mediaRef.current !== media) return;
+      if (
+        requestId.current !== identity ||
+        mediaRef.current !== media ||
+        media.error ||
+        (reason instanceof DOMException && reason.name === 'AbortError')
+      )
+        return;
       setWaiting(false);
       setError(
         `${label}播放失败：${reason instanceof Error ? reason.message : '浏览器未能开始播放'}。请重试。`,
@@ -92,17 +190,27 @@ function MediaPlayerSession({
     }
   };
 
+  const handleMediaError = (media: HTMLMediaElement) => {
+    requestId.current += 1;
+    setPlaying(false);
+    setWaiting(false);
+    if (onErrorRef.current?.(media.error?.code) === true) return;
+    setFailed(true);
+    setError(`${label}加载失败，请重新加载预览`);
+  };
+
   const attributes = {
-    src,
+    preload: 'metadata' as const,
+    src: src || undefined,
     controls: true,
-    autoPlay,
+    autoPlay: autoPlay && !manualSourceSwitch,
     crossOrigin,
     loop,
-    preload: 'metadata' as const,
     'aria-label': name,
     onLoadedMetadata: (event: SyntheticEvent<HTMLVideoElement | HTMLAudioElement>) => {
       setReady(true);
       event.currentTarget.playbackRate = rate;
+      restoreSourcePosition(event.currentTarget);
       onLoadedMetadata?.(event);
     },
     onPlay: () => {
@@ -124,17 +232,96 @@ function MediaPlayerSession({
     onRateChange: (event: SyntheticEvent<HTMLVideoElement | HTMLAudioElement>) =>
       setRate(event.currentTarget.playbackRate),
     onError: (event: SyntheticEvent<HTMLVideoElement | HTMLAudioElement>) => {
-      requestId.current += 1;
-      setFailed(true);
-      setPlaying(false);
-      setWaiting(false);
-      setError(`${label}加载失败，请重新加载预览`);
-      onError?.(event.currentTarget.error?.code);
+      if (src) handleMediaError(event.currentTarget);
     },
   };
+  const stage = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!sharedVideo || !stage.current || !sharedVideo.parentNode) return;
+    const video = sharedVideo;
+    const parent = sharedVideo.parentNode;
+    const anchor = document.createComment('inline-video');
+    const saved = {
+      controls: video.controls,
+      muted: video.muted,
+      loop: video.loop,
+      playbackRate: video.playbackRate,
+      className: video.className,
+    };
+    // 只在同一文档中临时换位，绝不改写 src 或调用 load()，关闭时原位归还。
+    parent.insertBefore(anchor, video);
+    stage.current.prepend(video);
+    video.className = '';
+    video.controls = true;
+    video.muted = false;
+    mediaRef.current = video;
+    const update = (event?: Event) => {
+      if (event?.type === 'loadedmetadata') {
+        video.playbackRate = rateRef.current;
+        restoreSourcePosition(video);
+        onLoadedMetadataRef.current?.(event as unknown as SyntheticEvent<HTMLVideoElement>);
+      }
+      setReady(video.readyState >= 1);
+      setPlaying(!video.paused && !video.ended);
+      setEnded(video.ended);
+      setRate(video.playbackRate);
+      setWaiting(!video.paused && video.readyState < 3);
+      if (event?.type === 'error' && srcRef.current) handleMediaError(video);
+      if (event?.type === 'playing') setError(undefined);
+    };
+    const events = [
+      'loadedmetadata',
+      'play',
+      'playing',
+      'pause',
+      'waiting',
+      'canplay',
+      'ended',
+      'ratechange',
+      'error',
+    ];
+    events.forEach((event) => video.addEventListener(event, update));
+    update();
+    if (video.error && srcRef.current) handleMediaError(video);
+    return () => {
+      events.forEach((event) => video.removeEventListener(event, update));
+      video.pause();
+      Object.assign(video, saved);
+      anchor.replaceWith(video);
+      mediaRef.current = null;
+    };
+    // Listener closures use refs for changing transition/callback state to avoid moving the node on updates.
+  }, [sharedVideo]);
+  useLayoutEffect(() => {
+    const video = sharedVideo;
+    if (
+      !video ||
+      !src ||
+      !autoPlay ||
+      !video.paused ||
+      document.hidden ||
+      sourceTransitionRef.current
+    )
+      return;
+    const identity = ++requestId.current;
+    void video.play()?.catch((reason: unknown) => {
+      if (
+        requestId.current === identity &&
+        mediaRef.current === video &&
+        video.paused &&
+        !video.error &&
+        !(reason instanceof DOMException && reason.name === 'AbortError')
+      )
+        setError('请点击播放视频继续播放');
+    });
+  }, [sharedVideo, src, autoPlay]);
+  useEffect(() => {
+    if (sharedVideo) sharedVideo.loop = loop;
+  }, [sharedVideo, loop]);
+
   const media = (
-    <div className={`media-preview-player-stage is-${kind}`}>
-      {kind === 'video' ? (
+    <div ref={stage} className={`media-preview-player-stage is-${kind}`}>
+      {sharedVideo ? null : kind === 'video' ? (
         <video
           key={attempt}
           ref={(element) => {
@@ -179,7 +366,7 @@ function MediaPlayerSession({
         <Button
           type="button"
           aria-label={`${playing ? '暂停' : ended ? '重播' : '播放'}${label}`}
-          disabled={failed}
+          disabled={failed || !src}
           onClick={() => void togglePlayback()}
         >
           {playing ? (
@@ -212,6 +399,21 @@ function MediaPlayerSession({
             }}
           />
         </label>
+        {kind === 'video' && canSwitchPlayback && onPlaybackChange && (
+          <Button
+            type="button"
+            className="media-preview-player-quality"
+            aria-label={playback === 'preview' ? '切换原画' : '切换轻量预览'}
+            disabled={playbackSwitchPending}
+            onClick={() => beginPlaybackSwitch(playback === 'preview' ? 'original' : 'preview')}
+          >
+            {playbackSwitchPending
+              ? `正在切换至${playback === 'preview' ? '原画' : '轻量预览'}…`
+              : playback === 'preview'
+                ? '切换原画'
+                : '切换轻量预览'}
+          </Button>
+        )}
         <Button
           type="button"
           aria-label="循环播放"

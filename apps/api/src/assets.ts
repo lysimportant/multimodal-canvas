@@ -27,6 +27,11 @@ export type AssetContentSource = {
   open(range?: AssetByteRange): Promise<Readable | undefined>;
 };
 
+/** The same verified version key backs both direct and ranged proxy playback. */
+export type VideoPreviewSource = AssetContentSource & {
+  sign?: (expiresIn: number) => Promise<string>;
+};
+
 /** Object storage boundary used by asset metadata stores. */
 export interface BlobStore {
   put(key: string, content: Buffer): Promise<void>;
@@ -590,9 +595,21 @@ export interface AssetStore {
     version: number,
     scope?: AssetScope,
   ): Promise<AssetContentSource | undefined>;
+  getVideoPreviewSource?(
+    assetId: string,
+    version: number,
+    scope?: AssetScope,
+  ): Promise<VideoPreviewSource | undefined>;
   getDerivative(
     id: string,
     kind: string,
+    scope?: AssetScope,
+  ): Promise<StoredAssetDerivative | undefined>;
+  /** Atomically read a current-version derivative only when the asset still matches version. */
+  getDerivativeForVersion?(
+    id: string,
+    kind: string,
+    version: number,
     scope?: AssetScope,
   ): Promise<StoredAssetDerivative | undefined>;
   /**
@@ -623,6 +640,8 @@ export class MemoryAssetStore implements AssetStore {
   /** 内存资源管理索引的真实创建/更新时间，测试与数据库行为保持一致。 */
   private readonly assetTimes = new Map<string, { createdAt: string; updatedAt: string }>();
   private readonly derivatives = new Map<string, Map<string, StoredAssetDerivative>>();
+  /** Version identity for current-only poster reads; legacy getDerivative stays unchanged. */
+  private readonly derivativeVersions = new Map<string, Map<string, number>>();
   private readonly versions = new Map<
     string,
     Map<number, AssetVersionRecord & { content: Buffer }>
@@ -635,6 +654,10 @@ export class MemoryAssetStore implements AssetStore {
       this.derivatives.set(
         id,
         new Map(derivatives.map((derivative) => [derivative.kind, derivative])),
+      );
+      this.derivativeVersions.set(
+        id,
+        new Map(derivatives.map((derivative) => [derivative.kind, 1])),
       );
     }
     const derivedMetadata = metadataWithDerivatives(input.metadata, derivatives, id);
@@ -831,6 +854,7 @@ export class MemoryAssetStore implements AssetStore {
     this.assetTimes.delete(id);
     this.versions.delete(id);
     this.derivatives.delete(id);
+    this.derivativeVersions.delete(id);
     return true;
   }
 
@@ -920,6 +944,25 @@ export class MemoryAssetStore implements AssetStore {
     return derivative ? { ...derivative, content: Buffer.from(derivative.content) } : undefined;
   }
 
+  async getDerivativeForVersion(
+    id: string,
+    kind: string,
+    version: number,
+    scope: AssetScope = {},
+  ): Promise<StoredAssetDerivative | undefined> {
+    if (
+      !Number.isSafeInteger(version) ||
+      version < 1 ||
+      !isSafeDerivativeKind(kind) ||
+      !this.matchesScope(id, scope) ||
+      this.latestVersionFor(id) !== version
+    )
+      return undefined;
+    const derivative = this.derivatives.get(id)?.get(kind);
+    if (this.derivativeVersions.get(id)?.get(kind) !== version) return undefined;
+    return derivative ? { ...derivative, content: Buffer.from(derivative.content) } : undefined;
+  }
+
   async putDerivative(
     id: string,
     kind: string,
@@ -945,6 +988,10 @@ export class MemoryAssetStore implements AssetStore {
     const byKind = this.derivatives.get(id) ?? new Map<string, StoredAssetDerivative>();
     byKind.set(kind, derivative);
     this.derivatives.set(id, byKind);
+    const derivativeVersions = this.derivativeVersions.get(id) ?? new Map<string, number>();
+    const latestVersion = this.latestVersionFor(id);
+    if (latestVersion !== undefined) derivativeVersions.set(kind, latestVersion);
+    this.derivativeVersions.set(id, derivativeVersions);
     this.assets.set(id, {
       ...asset,
       metadata: {
@@ -1014,7 +1061,7 @@ export class MemoryAssetStore implements AssetStore {
 export type PrismaAssetStoreOptions = {
   blobStore?: BlobStore;
   /** 删除资产时一并清理的辅助对象存储（例如配置 R2 时同步删除本地遗留副本）。 */
-  secondaryBlobStores?: readonly BlobStore[];
+  secondaryBlobStores?: readonly Pick<BlobStore, 'delete'>[];
   projectId?: string;
   ownerId?: string;
   keyPrefix?: string;
@@ -1024,7 +1071,7 @@ export type PrismaAssetStoreOptions = {
 /** PostgreSQL-backed metadata with bytes stored behind BlobStore. */
 export class PrismaAssetStore implements AssetStore {
   private readonly blobStore: BlobStore;
-  private readonly secondaryBlobStores: readonly BlobStore[];
+  private readonly secondaryBlobStores: readonly Pick<BlobStore, 'delete'>[];
   private readonly projectId?: string;
   private readonly ownerId?: string;
   private readonly keyPrefix: string;
@@ -1099,7 +1146,7 @@ export class PrismaAssetStore implements AssetStore {
 
   /** 把内容键展开为受管键集合：主键、两种派生键布局与元数据登记的派生类型。 */
   private managedKeys(contentKey: string, metadata?: unknown): string[] {
-    const keys = new Set<string>([contentKey]);
+    const keys = new Set<string>([contentKey, this.derivativeKey(contentKey, 'preview')]);
     const kinds = new Set<string>(['thumbnail', 'poster', 'waveform', 'final_frame']);
     const recordedDerivatives = asRecord(asRecord(metadata)?.derivatives);
     if (recordedDerivatives) {
@@ -1381,11 +1428,38 @@ export class PrismaAssetStore implements AssetStore {
       where: { id, ...this.scopeWhere(scope) },
       select: { contentKey: true, metadata: true },
     });
-    if (!row || !isSafeDerivativeKind(kind)) return undefined;
-    const metadata = asRecord(row.metadata);
+    return row ? this.readDerivativeAtContentKey(row.contentKey, row.metadata, kind) : undefined;
+  }
+
+  async getDerivativeForVersion(
+    id: string,
+    kind: string,
+    version: number,
+    scope: AssetScope = {},
+  ): Promise<StoredAssetDerivative | undefined> {
+    if (!Number.isSafeInteger(version) || version < 1 || !isSafeDerivativeKind(kind)) {
+      return undefined;
+    }
+    // One asset-row read binds the canonical current version and object key. If a newer
+    // version commits before this query, no derivative key is read for the stale request.
+    const row = await this.prisma.asset.findFirst({
+      where: { id, ...this.scopeWhere(scope) },
+      select: { contentKey: true, metadata: true },
+    });
+    if (!row || currentAssetVersion(row.contentKey, row.metadata) !== version) return undefined;
+    return this.readDerivativeAtContentKey(row.contentKey, row.metadata, kind);
+  }
+
+  private async readDerivativeAtContentKey(
+    contentKey: string,
+    rawMetadata: unknown,
+    kind: string,
+  ): Promise<StoredAssetDerivative | undefined> {
+    if (!isSafeDerivativeKind(kind)) return undefined;
+    const metadata = asRecord(rawMetadata);
     const descriptor = asRecord(metadata?.derivatives)?.[kind];
     if (!asRecord(descriptor)?.mimeType) return undefined;
-    for (const key of this.derivativeReadKeys(row.contentKey, kind)) {
+    for (const key of this.derivativeReadKeys(contentKey, kind)) {
       const content = await this.blobStore.get(key);
       if (content === undefined) continue;
       return {
@@ -1590,6 +1664,55 @@ export class PrismaAssetStore implements AssetStore {
       select: { contentKey: true },
     });
     return row ? this.blobContentSource(row.contentKey) : undefined;
+  }
+
+  /** Never use current derivatives for a frozen version, or buffer a video to sign it. */
+  async getVideoPreviewSource(
+    assetId: string,
+    version: number,
+    scope: AssetScope = {},
+  ): Promise<VideoPreviewSource | undefined> {
+    if (
+      !this.blobStore.head ||
+      !this.blobStore.open ||
+      !Number.isSafeInteger(version) ||
+      version < 1
+    )
+      return undefined;
+    const row = await this.prisma.assetVersion.findFirst({
+      where: {
+        assetId,
+        version,
+        asset: { ...this.scopeWhere(scope), mediaType: 'VIDEO', status: 'READY' },
+      },
+      select: { contentKey: true, metadata: true, sizeBytes: true },
+    });
+    if (!row) return undefined;
+    const metadata = asRecord(row.metadata);
+    const preview = asRecord(asRecord(metadata?.derivatives)?.preview);
+    if (
+      metadata?.generated !== true ||
+      preview?.mimeType !== 'video/mp4' ||
+      typeof preview.sizeBytes !== 'number' ||
+      !Number.isSafeInteger(preview.sizeBytes) ||
+      preview.sizeBytes <= 0 ||
+      preview.sizeBytes >= Number(row.sizeBytes) ||
+      typeof preview.sha256 !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(preview.sha256)
+    )
+      return undefined;
+    const key = this.derivativeKey(row.contentKey, 'preview');
+    const source = await this.blobContentSource(key);
+    if (!source || source.sizeBytes !== preview.sizeBytes) return undefined;
+    return {
+      ...source,
+      ...(this.blobStore.createPresignedGetUrl
+        ? {
+            sign: (expiresIn: number) =>
+              this.blobStore.createPresignedGetUrl!(key, { expiresIn, contentType: 'video/mp4' }),
+          }
+        : {}),
+    };
   }
 
   /** 查询选定对象的长度并延迟打开流；旧 BlobStore 沿用完整 Buffer，存储错误不回退。 */
@@ -2047,6 +2170,17 @@ function withLatestVersionMetadata(
 
 function positiveVersion(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+/** Resolve the current version from the same row used to select its content key. */
+function currentAssetVersion(contentKey: string, rawMetadata: unknown): number | undefined {
+  const metadataVersion = positiveVersion(asRecord(rawMetadata)?.version);
+  const keyVersionMatch = /(?:^|\/)v(\d+)(?:-[0-9a-f]{64})?$/.exec(contentKey);
+  const keyVersion = keyVersionMatch ? positiveVersion(Number(keyVersionMatch[1])) : undefined;
+  if (metadataVersion !== undefined && keyVersion !== undefined && metadataVersion !== keyVersion) {
+    return undefined;
+  }
+  return metadataVersion ?? keyVersion;
 }
 
 function mapVersion(row: {

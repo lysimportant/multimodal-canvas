@@ -32,6 +32,7 @@ type ParameterScenario = {
   referenceImage?: boolean;
   referenceAudio?: boolean;
   referenceVideo?: boolean;
+  videoSourceNode?: boolean;
   additionalModels?: {
     id: string;
     name: string;
@@ -73,24 +74,18 @@ async function installFixture(
         ? ['firstFrame', 'lastFrame']
         : [];
   const hasReferenceAsset = Boolean(
+    scenario.videoSourceNode ||
     scenario.referenceImage ||
     scenario.referenceAudio ||
     scenario.referenceVideo ||
     frameRoles.length,
   );
-  const referenceType = scenario.referenceAudio
-    ? 'audio'
-    : scenario.referenceVideo
-      ? 'video'
-      : 'image';
-  const referenceLabel = scenario.referenceAudio
-    ? '参考音频'
-    : scenario.referenceVideo
-      ? '参考视频'
-      : '参考图';
+  const video = scenario.referenceVideo || scenario.videoSourceNode;
+  const referenceType = scenario.referenceAudio ? 'audio' : video ? 'video' : 'image';
+  const referenceLabel = scenario.referenceAudio ? '参考音频' : video ? '参考视频' : '参考图';
   const referenceMimeType = scenario.referenceAudio
     ? 'audio/wav'
-    : scenario.referenceVideo
+    : video
       ? 'video/mp4'
       : 'image/jpeg';
   const referenceId = `fixture-${referenceType}`;
@@ -151,6 +146,26 @@ async function installFixture(
                 : {}),
             },
           },
+          ...(scenario.videoSourceNode
+            ? [
+                {
+                  id: 'video-source',
+                  type: 'video',
+                  position: { x: 20, y: 220 },
+                  width: 240,
+                  height: 180,
+                  data: {
+                    label: referenceLabel,
+                    mediaType: 'video',
+                    mode: 'source',
+                    enabled: true,
+                    assetId: referenceId,
+                    mimeType: referenceMimeType,
+                    contentUrl: `/v1/assets/${referenceId}/versions/3/content`,
+                  },
+                },
+              ]
+            : []),
           ...frameRoles.map((role, index) => ({
             id: `fixture-${role}`,
             type: 'image',
@@ -334,6 +349,31 @@ async function installFixture(
         contentType: 'text/plain',
         body: 'A boat crosses a quiet lake.',
       });
+    if (video && method === 'GET' && path === '/v1/assets/fixture-video/derivatives/poster') {
+      if (url.searchParams.get('version') !== '3') errors.push('视频封面版本不匹配');
+      return route.fulfill({
+        contentType: 'image/jpeg',
+        body: readFileSync(new URL('../public/demo/field-study-poster.jpg', import.meta.url)),
+      });
+    }
+    if (
+      scenario.videoSourceNode &&
+      method === 'GET' &&
+      path === '/v1/assets/fixture-video/versions/3/content'
+    ) {
+      const body = readFileSync(new URL('../public/demo/field-study.mp4', import.meta.url));
+      const offset = Number(request.headers().range?.match(/^bytes=(\d+)-/)?.[1] ?? 0);
+      return route.fulfill({
+        status: 206,
+        contentType: 'video/mp4',
+        body: body.subarray(offset),
+        headers: {
+          'accept-ranges': 'bytes',
+          'cache-control': 'private, no-store',
+          'content-range': `bytes ${offset}-${body.length - 1}/${body.length}`,
+        },
+      });
+    }
     if (hasReferenceAsset && method === 'POST' && path === `/v1/assets/${referenceId}/access-url`)
       return json(route, { url: origin + `/v1/assets/${referenceId}/versions/3/content` });
     if (
@@ -438,7 +478,7 @@ async function installFixture(
   await catalogLoaded;
   if (scenario.emptyCanvas)
     await expect(page.getByRole('button', { name: '新建视频生成节点', exact: true })).toBeEnabled();
-  else await selectNode(page);
+  else if (!scenario.videoSourceNode) await selectNode(page);
   return { errors, submissions, patches, canvas: () => structuredClone(canvas) };
 }
 
@@ -1752,5 +1792,52 @@ for (const viewport of [
       });
       expect(fixture.errors).toEqual([]);
     });
+  });
+}
+
+for (const inlineFirst of [true, false]) {
+  test(`视频节点按需读取并复用播放器（${inlineFirst ? '先播放' : '直接放大'}）`, async ({
+    page,
+    baseURL,
+  }) => {
+    const reads: string[] = [];
+    const signatures: string[] = [];
+    page.on('request', (request) => {
+      const url = new URL(request.url());
+      if (!url.pathname.startsWith('/v1/assets/fixture-video/')) return;
+      if (url.pathname.endsWith('/content'))
+        reads.push(`${request.resourceType()} ${request.headers().range}`);
+      if (url.pathname.endsWith('/access-url')) signatures.push(request.method());
+    });
+    await page.setViewportSize({ width: 1540, height: 965 });
+    const fixture = await installFixture(page, baseURL, { parameters: {}, videoSourceNode: true });
+    const target = page.locator('.react-flow__node[data-id="video-source"]');
+    const inline = target.locator('video');
+    await expect(inline).toHaveAttribute('poster', /^blob:/);
+    await expect(inline).not.toHaveAttribute('src', /.+/);
+    expect(reads).toEqual([]);
+    expect(signatures).toEqual([]);
+    const initial = await inline.elementHandle();
+    if (inlineFirst) {
+      await target.getByRole('button', { name: '播放视频', exact: true }).click();
+      await expect.poll(() => inline.evaluate((video) => video.currentTime)).toBeGreaterThan(0);
+      // 播放视频不能选中节点并弹出遮挡播放器的快捷编辑器。
+      await expect(page.locator('.quick-editor-overlay')).toHaveCount(0);
+    }
+    for (let i = 0; i < 2; i++) {
+      await target.hover();
+      await target.locator('.artifact-preview-open-button').click();
+      const player = page.getByRole('dialog').locator('video');
+      await expect(player).toBeVisible();
+      expect(await player.evaluate((video, original) => video === original, initial)).toBe(true);
+      await expect.poll(() => player.evaluate((video) => video.readyState)).toBeGreaterThan(1);
+      if (i === 0) await page.getByRole('button', { name: '关闭预览', exact: true }).click();
+      else await page.keyboard.press('Escape');
+      await expect(inline).toBeVisible();
+      await expect(page.locator('.quick-editor-overlay')).toHaveCount(0);
+    }
+    expect(reads).toEqual(['media bytes=0-']);
+    expect(signatures).toEqual(['POST']);
+    expect(fixture.errors).toEqual([]);
   });
 }

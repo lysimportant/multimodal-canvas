@@ -1,0 +1,31 @@
+.artifact-preview-quality-button.ant-btn {
+  align-items: center;
+  background: rgb(17 24 39 / 82%);
+  border: 1px solid rgb(255 255 255 / 68%);
+  border-radius: 4px;
+  bottom: 7px;
+  color: #fff;
+  font-size: 12px;
+  height: 36px;
+  min-width: 56px;
+  padding: 0 9px;
+  position: absolute;
+  right: 54px;
+  z-index: 2;
+}
+.artifact-preview-quality-button.ant-btn:focus-visible {
+  outline: 2px solid var(--mc-accent, #18794e);
+  outline-offset: 2px;
+}
+.artifact-preview-quality-button.ant-btn:disabled {
+  cursor: wait;
+  opacity: 0.8;
+}
+@media (max-width: 640px) {
+  .artifact-preview-quality-button.ant-btn {
+    bottom: 6px;
+    height: 40px;
+    min-width: 60px;
+    right: 52px;
+  }
+}

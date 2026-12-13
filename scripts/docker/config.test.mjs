@@ -1,4 +1,4 @@
-/** 使用合成变量检查 Compose 的 R2 部署、Neon 切换和稳定密钥；不启动业务设施。 */
+/** 使用合成变量检查 Compose 的本地数据库、R2、OSS 权限隔离和稳定密钥；不启动业务设施。 */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
@@ -43,10 +43,9 @@ const environment = {
 };
 const root = fileURLToPath(new URL('../../', import.meta.url));
 
-/** 调用 Compose 自身解析继承/overlay；仅返回配置，不启动或修改容器。 */
-function compose({ overlay = false, profile, values = {} } = {}) {
+/** 调用 Compose 自身解析服务配置；不启动或修改容器。 */
+function compose({ profile, values = {} } = {}) {
   const arguments_ = ['compose', '-f', 'compose.yaml'];
-  if (overlay) arguments_.push('-f', 'compose.neon.yaml');
   if (profile) arguments_.push('--profile', profile);
   arguments_.push('config', '--format', 'json');
   return JSON.parse(
@@ -158,18 +157,55 @@ test('只有 Web 发布回环端口；数据与稳定密钥卷名称保持原部
   }
 });
 
-test('Neon overlay 仅在显式配置时切换，应用与迁移共用直连串且不启动本地数据库', () => {
-  assert.throws(() => compose({ overlay: true }));
-  const url = 'postgresql://synthetic:synthetic@ep-synthetic.neon.tech/neondb?sslmode=require';
-  const configuration = compose({ overlay: true, values: { DATABASE_URL: url } });
-  assert.equal(configuration.services.postgres, undefined);
-  assert.deepEqual(Object.keys(configuration.services.migrate.depends_on), ['initialize']);
-  for (const service of ['api', 'worker', 'migrate'])
-    assert.equal(configuration.services[service].environment.DATABASE_URL, url);
-  assert.equal(
-    compose({ values: { DATABASE_URL: url } }).services.api.environment.DATABASE_URL,
-    undefined,
-  );
+test('默认使用本地 PostgreSQL，外部 DATABASE_URL 不改变数据库或迁移依赖', () => {
+  for (const values of [{}, { DATABASE_URL: 'postgresql://unused.invalid/synthetic' }]) {
+    const { services } = compose({ values });
+    assert.equal(services.postgres.environment.POSTGRES_DB, 'canvas');
+    assert.equal(services.migrate.depends_on.postgres.condition, 'service_healthy');
+    for (const name of ['api', 'worker', 'migrate']) {
+      assert.equal(services[name].environment.DATABASE_URL, undefined);
+    }
+  }
+});
+
+test('OSS 视频副本默认关闭，未提供凭据仍可解析配置', () => {
+  const { services } = compose();
+  for (const name of ['api', 'worker']) {
+    const runtime = services[name].environment;
+    assert.equal(runtime.OSS_VIDEO_ENABLED, 'false');
+    for (const key of ['READ_KEY', 'READ_SECRET', 'WRITE_KEY', 'WRITE_SECRET']) {
+      assert.ok(!runtime[`OSS_VIDEO_${key}`], `${name} 不应含默认 OSS 凭据`);
+    }
+  }
+});
+
+test('启用 OSS 后仅 API 取得读凭据、Worker 取得写凭据，其他服务均无 OSS 凭据', () => {
+  const read = {
+    OSS_VIDEO_READ_KEY: 'synthetic-read-id',
+    OSS_VIDEO_READ_SECRET: 'synthetic-read-secret',
+  };
+  const write = {
+    OSS_VIDEO_WRITE_KEY: 'synthetic-write-id',
+    OSS_VIDEO_WRITE_SECRET: 'synthetic-write-secret',
+  };
+  const shared = { OSS_VIDEO_ENABLED: 'true', OSS_VIDEO_BUCKET: 'synthetic-video' };
+  const { services } = compose({ profile: 'server', values: { ...shared, ...read, ...write } });
+  assert.ok(services.api && services.worker && services.gateway);
+  for (const [name, service] of Object.entries(services)) {
+    const expected = name === 'api' ? read : name === 'worker' ? write : {};
+    const runtime = service.environment ?? {};
+    if (name === 'api' || name === 'worker') {
+      assert.equal(runtime.OSS_VIDEO_ENABLED, shared.OSS_VIDEO_ENABLED);
+      assert.equal(runtime.OSS_VIDEO_BUCKET, shared.OSS_VIDEO_BUCKET);
+    }
+    const serialized = JSON.stringify(service);
+    for (const [key, value] of Object.entries({ ...read, ...write })) {
+      assert.equal(runtime[key], expected[key], `${name} 的 ${key} 映射错误`);
+      if (!(key in expected)) {
+        assert.ok(!serialized.includes(value), `${name} 泄露了 ${key}`);
+      }
+    }
+  }
 });
 
 test('可选 HTTPS 网关使用单独证书卷且保持内部 API 不发布', () => {

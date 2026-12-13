@@ -120,12 +120,14 @@ async function fulfillMedia(
  * @param page 只用于本次 PC Web 验收的独立页面。
  * @param kind 要展示的媒体类型。
  * @param failedAttempts 哪些授权代次返回 503；同一代次的 Range 请求保持相同结果。
+ * @param withPreview 是否为冻结视频签发轻量播放地址。
  * @returns 请求、授权和错误证据，不产生真实 API、生成或素材写入。
  */
 async function installFixture(
   page: Page,
   kind: 'image' | 'video' | 'audio',
   failedAttempts: number[],
+  withPreview = false,
 ): Promise<PreviewFixture> {
   const asset: Asset = {
     id: `recovery-${kind}`,
@@ -138,6 +140,10 @@ async function installFixture(
     contentUrl: `/v1/assets/recovery-${kind}/versions/${frozenVersion}/content`,
     tags: [],
   };
+  const previewPath =
+    kind === 'video' && withPreview
+      ? asset.contentUrl.replace(/\/content$/, '/preview')
+      : undefined;
   const canvas: CanvasDocument = {
     revision: 1,
     nodes: [
@@ -169,6 +175,7 @@ async function installFixture(
     expectedNetworkErrors: [],
   };
   const failedUrls = new Set<string>();
+  const issuedMediaUrls = new Map<string, number>();
   page.on('pageerror', (error) => fixture.errors.push('pageerror: ' + error.message));
   page.on('console', (message) => {
     if (message.type() !== 'error') return;
@@ -198,26 +205,30 @@ async function installFixture(
       }),
     );
   });
-  const origin = new URL(test.info().project.use.baseURL!).origin;
+  const webOrigin = new URL(test.info().project.use.baseURL!).origin;
+  const apiOrigin = new URL(process.env.VITE_API_BASE_URL ?? 'http://localhost:3000', webOrigin)
+    .origin;
   const cors = {
-    'access-control-allow-origin': origin,
+    'access-control-allow-origin': webOrigin,
     'access-control-allow-credentials': 'true',
     'access-control-allow-headers': 'authorization, content-type, range',
     'access-control-allow-methods': 'GET, HEAD, POST, PATCH, OPTIONS',
     'access-control-expose-headers': 'content-range, accept-ranges, content-length',
   };
   await page.route('**/*', async (route) => {
-    if (new URL(route.request().url()).origin === origin) return route.continue();
-    fixture.errors.push('阻止未声明的外部请求：' + route.request().url());
+    const url = new URL(route.request().url());
+    if (url.origin === webOrigin && !url.pathname.startsWith('/v1/')) return route.continue();
+    fixture.errors.push(`阻止未声明的请求：${url.origin}${url.pathname}`);
     return route.abort('blockedbyclient');
   });
 
-  /** 只为签名夹具返回内容；裸 content URL 不能绕过本次授权。 */
+  /** 只为本次签发的完整媒体地址返回字节，校验路径、签名与授权代次。 */
   const signedContent = async (route: Route, record: RequestRecord) => {
     const url = new URL(record.url);
     const attempt = Number(url.searchParams.get('attempt'));
     expect(attempt).toBeGreaterThan(0);
     expect(url.pathname).toContain(`/versions/${frozenVersion}/`);
+    expect(issuedMediaUrls.get(url.href)).toBe(attempt);
     if (failedAttempts.includes(attempt)) {
       failedUrls.add(record.url);
       record.status = 503;
@@ -230,19 +241,7 @@ async function installFixture(
     }
     return fulfillMedia(route, asset, mediaBytes(kind), record, cors);
   };
-  await page.route(`${directOrigin}/**`, async (route) => {
-    const request = route.request();
-    const record: RequestRecord = {
-      method: request.method(),
-      url: request.url(),
-      path: new URL(request.url()).pathname,
-      range: request.headers().range,
-    };
-    fixture.requests.push(record);
-    expect(['GET', 'HEAD']).toContain(record.method);
-    return signedContent(route, record);
-  });
-  await page.route('**/v1/**', async (route) => {
+  await page.route(`${apiOrigin}/v1/**`, async (route) => {
     const request = route.request();
     const url = new URL(request.url());
     const record: RequestRecord = {
@@ -254,19 +253,48 @@ async function installFixture(
     };
     fixture.requests.push(record);
     const json = (body: unknown) =>
-      route.fulfill({ contentType: 'application/json', headers: cors, body: JSON.stringify(body) });
+      route.fulfill({
+        contentType: 'application/json',
+        headers: cors,
+        body: JSON.stringify(body),
+      });
     if (record.method === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
     if (record.path === `/v1/assets/${asset.id}/access-url` && record.method === 'POST') {
       expect(record.body?.version).toBe(frozenVersion);
       fixture.authorizations.push(record);
       const attempt = fixture.authorizations.length;
       const source = record.body?.mode === 'proxy' ? '' : directOrigin;
+      const playbackPath = record.body?.playback === 'preview' ? previewPath : undefined;
+      const signedUrl = `${source}${playbackPath ?? asset.contentUrl}?attempt=${attempt}&token=synthetic-preview-signature`;
+      issuedMediaUrls.set(new URL(signedUrl, apiOrigin).href, attempt);
       return json({
-        url: `${source}${asset.contentUrl}?attempt=${attempt}&token=synthetic-preview-signature`,
+        url: signedUrl,
+        ...(playbackPath ? { playback: 'preview' } : {}),
         expiresAt: new Date(Date.now() + 60_000).toISOString(),
       });
     }
-    if (record.path === asset.contentUrl && ['GET', 'HEAD'].includes(record.method))
+    if (
+      kind === 'video' &&
+      record.path === `/v1/assets/${asset.id}/derivatives/poster` &&
+      record.method === 'GET'
+    ) {
+      expect(url.searchParams.get('version')).toBe(String(frozenVersion));
+      return route.fulfill({ contentType: 'image/jpeg', headers: cors, body: poster });
+    }
+    if (record.path === '/v1/account/newapi' || record.path === '/v1/account/newapi/sync')
+      return json({
+        account: {
+          issuer: 'https://example.test',
+          externalUserId: 'fixture',
+          status: 'active',
+          groups: [],
+          links: {},
+        },
+      });
+    if (
+      (record.path === asset.contentUrl || record.path === previewPath) &&
+      ['GET', 'HEAD'].includes(record.method)
+    )
       return signedContent(route, record);
     if (
       record.path === `/v1/assets/${asset.id}/versions/${frozenVersion}/derivatives/thumbnail` &&
@@ -314,6 +342,18 @@ async function installFixture(
     fixture.errors.push(`未声明的 Mock 接口：${record.method} ${record.path}`);
     return route.fulfill({ status: 418, headers: cors, body: '未声明的验收接口' });
   });
+  await page.route(`${directOrigin}/**`, async (route) => {
+    const request = route.request();
+    const record: RequestRecord = {
+      method: request.method(),
+      url: request.url(),
+      path: new URL(request.url()).pathname,
+      range: request.headers().range,
+    };
+    fixture.requests.push(record);
+    expect(['GET', 'HEAD']).toContain(record.method);
+    return signedContent(route, record);
+  });
   return fixture;
 }
 
@@ -346,38 +386,107 @@ function expectIsolated(fixture: PreviewFixture): void {
   expect(fixture.errors).toEqual([]);
   expect(
     fixture.requests.filter(
-      ({ method, path }) => method === 'POST' && !path.endsWith('/access-url'),
+      ({ method, path }) =>
+        method === 'POST' && !path.endsWith('/access-url') && path !== '/v1/account/newapi/sync',
     ),
   ).toEqual([]);
   expect(fixture.authorizations.every(({ body }) => body?.version === frozenVersion)).toBe(true);
 }
 
-test('PC 视频签名失败后代理恢复，过期后弹窗重新授权并实际播放与定位，不撑大节点', async ({
+for (const width of [1440, 390]) {
+  test(`轻量视频仅在手动切换后请求原画，保留进度（${width}）`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    const fixture = await installFixture(page, 'video', [], true);
+    const projectPath = `/projects/${project.id}`;
+    await Promise.all([
+      page.waitForResponse(
+        (response) =>
+          response.ok() &&
+          response.request().method() === 'GET' &&
+          new URL(response.url()).pathname === `/v1${projectPath}/canvas`,
+      ),
+      page.goto(projectPath),
+    ]);
+    const node = page.locator('.react-flow__node[data-id="recovery-node"]');
+    const reads = (kind: string) =>
+      fixture.requests.filter((r) => r.method === 'GET' && r.path.endsWith('/' + kind));
+    await expect(node.locator('video')).toHaveAttribute('poster', /^blob:/);
+    expect(fixture.authorizations).toHaveLength(0);
+    await node.getByRole('button', { name: '播放视频', exact: true }).click();
+    await expectDecodedMedia(node.locator('video'), 'video');
+    await node.hover();
+    await node.getByRole('button', { name: /^预览视频：/ }).click();
+    const viewer = page.getByRole('dialog', { name: fixture.asset.name, exact: true });
+    const video = viewer.locator('video');
+    await expect(video).toHaveAttribute('src', /\/preview\?/);
+    const position = await video.evaluate((el: HTMLVideoElement) => {
+      el.pause();
+      el.currentTime = el.duration / 2;
+      return el.currentTime;
+    });
+    await expect.poll(() => video.evaluate((el: HTMLVideoElement) => el.seeking)).toBe(false);
+    expect(reads('preview')).toHaveLength(1);
+    expect(reads('content')).toHaveLength(0);
+    const original = viewer.getByRole('button', { name: /原画/ }).first();
+    await expect(original).toBeInViewport();
+    await original.focus();
+    await original.press('Enter');
+    await expect(video).toHaveAttribute('src', /\/content\?/);
+    await expectDecodedMedia(video, 'video');
+    await expect
+      .poll(() => video.evaluate((el: HTMLVideoElement) => el.currentTime))
+      .toBeCloseTo(position, 1);
+    expect(await video.evaluate((el: HTMLVideoElement) => el.paused)).toBe(true);
+    await viewer.getByRole('button', { name: '关闭预览', exact: true }).click();
+    await expect(node.locator('video')).toHaveAttribute('src', /\/content\?/);
+    expect(fixture.authorizations.map((r) => r.body)).toEqual([
+      { version: frozenVersion, playback: 'preview' },
+      { version: frozenVersion },
+    ]);
+    expect(reads('content')).toHaveLength(1);
+    expect(reads('preview')).toHaveLength(1);
+    expect(new URL(reads('preview')[0]!.url).origin).toBe(directOrigin);
+    expect(new URL(reads('content')[0]!.url).origin).toBe(directOrigin);
+    expectIsolated(fixture);
+  });
+}
+
+test('PC 视频签名失败后代理恢复，过期后弹窗复用缓冲并实际播放与定位，不撑大节点', async ({
   page,
 }) => {
-  const fixture = await installFixture(page, 'video', [1]);
+  const fixture = await installFixture(page, 'video', [1], true);
   await page.goto(`/projects/${project.id}`);
   const node = page.locator('.react-flow__node[data-id="recovery-node"]');
   await expect(node).toBeVisible({ timeout: 30_000 });
   const before = await nodeSize(node);
   const nodeMedia = node.locator('video');
+  await expect(nodeMedia).toHaveAttribute('poster', /^blob:/);
+  expect(fixture.authorizations).toHaveLength(0);
+  await node.getByRole('button', { name: '播放视频', exact: true }).click();
   await expectDecodedMedia(nodeMedia, 'video');
   await expect
     .poll(() => nodeMedia.evaluate((element: HTMLVideoElement) => element.readyState))
     .toBeGreaterThanOrEqual(2);
   await expect(node.locator('.artifact-preview-loading')).toHaveCount(0);
   expect(fixture.authorizations.map(({ body }) => body)).toEqual([
-    { version: frozenVersion },
-    { version: frozenVersion, mode: 'proxy' },
+    { version: frozenVersion, playback: 'preview' },
+    { version: frozenVersion, mode: 'proxy', playback: 'preview' },
   ]);
   const nodeSrc = await nodeMedia.getAttribute('src');
+  expect(nodeSrc).toMatch(/\/preview\?/);
   expect(nodeSrc).toContain('attempt=2');
+  expect(new URL(nodeSrc!).origin).toBe(new URL(fixture.authorizations[1]!.url).origin);
+  const failedDirect = fixture.requests.find(
+    ({ path, status }) => path.endsWith('/preview') && status === 503,
+  );
+  expect(failedDirect).toBeDefined();
+  expect(new URL(failedDirect!.url).origin).toBe(directOrigin);
   expect(
     fixture.requests.some(({ range, status, url }) => range && status === 206 && url === nodeSrc),
   ).toBe(true);
   expect(await nodeSize(node)).toEqual(before);
   await page.screenshot({
-    path: '../../.local-tests/resource-preview/1440x900-video-node-recovered.png',
+    path: test.info().outputPath('1440x900-video-node-recovered.png'),
     animations: 'disabled',
   });
   await page.clock.install();
@@ -388,9 +497,8 @@ test('PC 视频签名失败后代理恢复，过期后弹窗重新授权并实�
   await expect(viewer).toBeVisible();
   const media = viewer.locator('video');
   await expectDecodedMedia(media, 'video');
-  await expect(media).toHaveAttribute('src', /attempt=3/);
-  expect(await media.getAttribute('src')).not.toBe(nodeSrc);
-  expect(fixture.authorizations).toHaveLength(3);
+  expect(await media.getAttribute('src')).toBe(nodeSrc);
+  expect(fixture.authorizations).toHaveLength(2);
   const pause = viewer.getByRole('button', { name: '暂停视频', exact: true });
   if (!(await pause.isVisible()))
     await viewer.getByRole('button', { name: '播放视频', exact: true }).first().click();
@@ -415,7 +523,7 @@ test('PC 视频签名失败后代理恢复，过期后弹窗重新授权并实�
     .toBeGreaterThan(target);
   await pause.click();
   await page.screenshot({
-    path: '../../.local-tests/resource-preview/1440x900-video-dialog-playing-and-seek.png',
+    path: test.info().outputPath('1440x900-video-dialog-playing-and-seek.png'),
     animations: 'disabled',
   });
   await viewer.getByRole('button', { name: '关闭预览', exact: true }).click();
@@ -431,14 +539,18 @@ for (const kind of ['video', 'audio'] as const) {
     const node = page.locator('.react-flow__node[data-id="recovery-node"]');
     await expect(node).toBeVisible({ timeout: 30_000 });
     const before = await nodeSize(node);
+    if (kind === 'video') {
+      await node.getByRole('button', { name: '播放视频', exact: true }).click();
+    }
     await expect(node.getByRole('alert')).toContainText(
       kind === 'video' ? '视频加载失败' : '音频加载失败',
     );
     await expect(node.getByRole('button', { name: '重新加载', exact: true })).toBeVisible();
     await page.waitForTimeout(400);
+    const preference = kind === 'video' ? { playback: 'preview' } : {};
     expect(fixture.authorizations.map(({ body }) => body)).toEqual([
-      { version: frozenVersion },
-      { version: frozenVersion, mode: 'proxy' },
+      { version: frozenVersion, ...preference },
+      { version: frozenVersion, mode: 'proxy', ...preference },
     ]);
     await node.getByRole('button', { name: '重新加载', exact: true }).click();
     const media = node.locator(kind);
@@ -489,7 +601,7 @@ test('PC 图片原图弹窗失败后重试重新授权，过期后关闭再开�
     .toBeGreaterThan(0);
   expect(fixture.authorizations).toHaveLength(4);
   await page.screenshot({
-    path: '../../.local-tests/resource-preview/1440x900-image-dialog-recovered.png',
+    path: test.info().outputPath('1440x900-image-dialog-recovered.png'),
     animations: 'disabled',
   });
   await viewer.getByRole('button', { name: '关闭预览', exact: true }).click();
@@ -498,11 +610,12 @@ test('PC 图片原图弹窗失败后重试重新授权，过期后关闭再开�
 });
 
 test('PC 视频弹窗两次失败后，播放器手动重试重新授权而非复用失败地址', async ({ page }) => {
-  const fixture = await installFixture(page, 'video', [2, 3]);
+  const fixture = await installFixture(page, 'video', [1, 2]);
   await page.goto(`/projects/${project.id}`);
   const node = page.locator('.react-flow__node[data-id="recovery-node"]');
   await expect(node).toBeVisible({ timeout: 30_000 });
-  await expectDecodedMedia(node.locator('video'), 'video');
+  await expect(node.locator('video')).toHaveAttribute('poster', /^blob:/);
+  expect(fixture.authorizations).toHaveLength(0);
   const before = await nodeSize(node);
   await page.clock.install();
   await page.clock.fastForward(65_000);
@@ -510,13 +623,17 @@ test('PC 视频弹窗两次失败后，播放器手动重试重新授权而非�
   await node.getByRole('button', { name: /^预览视频：/ }).click();
   const viewer = page.getByRole('dialog', { name: fixture.asset.name, exact: true });
   await expect(viewer.getByRole('alert')).toContainText('视频加载失败');
-  expect(fixture.authorizations).toHaveLength(3);
-  expect(fixture.authorizations[2]!.body).toEqual({ version: frozenVersion, mode: 'proxy' });
+  expect(fixture.authorizations).toHaveLength(2);
+  expect(fixture.authorizations[1]!.body).toEqual({
+    version: frozenVersion,
+    mode: 'proxy',
+    playback: 'preview',
+  });
   await viewer.getByRole('button', { name: '重新加载预览', exact: true }).click();
   const media = viewer.locator('video');
   await expectDecodedMedia(media, 'video');
-  await expect(media).toHaveAttribute('src', /attempt=4/);
-  expect(fixture.authorizations).toHaveLength(4);
+  await expect(media).toHaveAttribute('src', /attempt=3/);
+  expect(fixture.authorizations).toHaveLength(3);
   await expect(viewer.getByRole('alert')).toHaveCount(0);
   const pause = viewer.getByRole('button', { name: '暂停视频', exact: true });
   if (!(await pause.isVisible()))
@@ -527,7 +644,7 @@ test('PC 视频弹窗两次失败后，播放器手动重试重新授权而非�
   await pause.click();
   await expect(viewer.locator('.media-preview-player-tools [role="status"]')).toHaveCount(0);
   await page.screenshot({
-    path: '../../.local-tests/resource-preview/1440x900-video-dialog-manual-retry.png',
+    path: test.info().outputPath('1440x900-video-dialog-manual-retry.png'),
     animations: 'disabled',
   });
   await viewer.getByRole('button', { name: '关闭预览', exact: true }).click();

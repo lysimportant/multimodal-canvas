@@ -1020,14 +1020,13 @@ export function AssetNode({
       }}
       onClickCapture={(event) => {
         if (
-          mobile &&
-          (!event.currentTarget.contains(event.target as Node) ||
-            (event.target as Element).closest('.flow-node-mobile-controls'))
+          !event.currentTarget.contains(event.target as Node) ||
+          (mobile && (event.target as Element).closest('.flow-node-mobile-controls'))
         )
           return;
         if (
           (event.target as Element).closest(
-            '.flow-node-prompt-button, .flow-node-batch-toggle, .flow-node-external-label, .audio-waveform .nodrag',
+            '.flow-node-prompt-button, .flow-node-batch-toggle, .flow-node-external-label, .audio-waveform .nodrag, .artifact-preview-video-shell .nodrag, .artifact-preview-video-player',
           )
         )
           return;

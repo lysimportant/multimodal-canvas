@@ -22,6 +22,12 @@ import type {
   RunSnapshot,
 } from '@multimodal-canvas/domain';
 import { applyVideoFinalFrame, type FinalFrameExtractor } from './final-frame.js';
+import {
+  WorkerFfmpegVideoPreviewGenerator,
+  type TrustedVideoPreviewProbe,
+  type VideoPreviewGenerator,
+  type VideoPreviewInput,
+} from './video-preview.js';
 import { sanitizeExceptionForObservability } from '@multimodal-canvas/observability';
 import type { ResultAssetArchiver } from './index';
 import type { ResultAssetArchiveInput, ProviderOutput } from './result-output';
@@ -53,6 +59,11 @@ export type ResultMediaProbeInput = {
 
 export interface ResultMediaMetadataExtractor {
   extract(input: ResultMediaProbeInput): Promise<Record<string, unknown>>;
+  /** 可选：一次 ffprobe 同时提供公开元数据和可信的视频预览条件。 */
+  extractWithVideoPreviewProbe?(input: ResultMediaProbeInput): Promise<{
+    metadata: Record<string, unknown>;
+    videoProbe?: TrustedVideoPreviewProbe;
+  }>;
 }
 
 /** 原始结果的可选预览；内容不得为空，仅允许 API 已支持的三种派生类型。 */
@@ -223,6 +234,13 @@ export class WorkerFfprobeMediaMetadataExtractor implements ResultMediaMetadataE
   }
 
   async extract(input: ResultMediaProbeInput): Promise<Record<string, unknown>> {
+    return (await this.extractWithVideoPreviewProbe(input)).metadata;
+  }
+
+  async extractWithVideoPreviewProbe(input: ResultMediaProbeInput): Promise<{
+    metadata: Record<string, unknown>;
+    videoProbe?: TrustedVideoPreviewProbe;
+  }> {
     const directory = await mkdtemp(join(tmpdir(), 'multimodal-canvas-worker-probe-'));
     const ownedPath = join(directory, `input.${extensionFor(input.mediaType, input.mimeType)}`);
     const filePath = input.filePath ?? ownedPath;
@@ -246,7 +264,13 @@ export class WorkerFfprobeMediaMetadataExtractor implements ResultMediaMetadataE
         ],
         this.timeoutMs,
       );
-      return normalizeFfprobeOutput(JSON.parse(stdout) as FfprobeResult);
+      const result = JSON.parse(stdout) as FfprobeResult;
+      const videoProbe =
+        input.mediaType === 'video' ? normalizeVideoPreviewProbe(result) : undefined;
+      return {
+        metadata: normalizeFfprobeOutput(result),
+        ...(videoProbe ? { videoProbe } : {}),
+      };
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
@@ -310,6 +334,7 @@ export class WorkerS3BlobStore implements ResultBlobStore {
       accessKeyId?: string;
       secretAccessKey?: string;
       forcePathStyle?: boolean;
+      mirrorUpload?: boolean;
       timeoutMs?: number;
       deleteTimeoutMs?: number;
     } = {},
@@ -322,6 +347,9 @@ export class WorkerS3BlobStore implements ResultBlobStore {
     );
     this.client = new S3Client({
       region: options.region ?? 'us-east-1',
+      ...(options.mirrorUpload
+        ? { requestChecksumCalculation: 'WHEN_REQUIRED' as const, maxAttempts: 1 }
+        : {}),
       ...(options.endpoint ? { endpoint: options.endpoint } : {}),
       ...(options.forcePathStyle === undefined ? {} : { forcePathStyle: options.forcePathStyle }),
       ...(options.accessKeyId && options.secretAccessKey
@@ -474,6 +502,7 @@ function sanitizeArchiveDetail(value: string, limit = 200): string {
 
 export type PrismaResultAssetArchiverOptions = {
   blobStore: ResultBlobStore;
+  videoMirror?: ResultBlobStore;
   keyPrefix?: string;
   contentUrl?: (assetId: string) => string;
   fetchImpl?: typeof fetch;
@@ -494,6 +523,8 @@ export type PrismaResultAssetArchiverOptions = {
   metadataExtractor?: ResultMediaMetadataExtractor;
   /** 可选预览生成器；生产可通过 FFMPEG_ENABLED/FFMPEG_PATH 启用。 */
   derivativeGenerator?: ResultMediaDerivativeGenerator;
+  /** 可选固定版本视频预览；失败不影响原视频或已有 poster。 */
+  videoPreviewGenerator?: VideoPreviewGenerator;
   /** 可选末帧提取器；测试可注入，生产走 FFmpeg。 */
   finalFrameExtractor?: FinalFrameExtractor;
   /** 末帧提取使用的 FFmpeg 可执行文件。 */
@@ -524,6 +555,7 @@ export class ResultUrlUnavailableError extends Error {
  */
 export class PrismaResultAssetArchiver {
   private readonly blobStore: ResultBlobStore;
+  private readonly videoMirror?: ResultBlobStore;
   private readonly keyPrefix: string;
   private readonly contentUrl: (assetId: string) => string;
   private readonly fetchImpl: typeof fetch;
@@ -535,6 +567,7 @@ export class PrismaResultAssetArchiver {
   private readonly metadataExtractor?: ResultMediaMetadataExtractor;
   /** 预览是辅助归档，失败会记录状态并保留原始结果。 */
   private readonly derivativeGenerator?: ResultMediaDerivativeGenerator;
+  private readonly videoPreviewGenerator?: VideoPreviewGenerator;
   private readonly finalFrameExtractor?: FinalFrameExtractor;
   private readonly ffmpegBinary?: string;
 
@@ -543,6 +576,7 @@ export class PrismaResultAssetArchiver {
     options: PrismaResultAssetArchiverOptions,
   ) {
     this.blobStore = options.blobStore;
+    this.videoMirror = options.videoMirror;
     this.keyPrefix = trimPrefix(options.keyPrefix ?? 'assets');
     this.contentUrl =
       options.contentUrl ?? ((assetId) => `/v1/assets/${assetId}/versions/1/content`);
@@ -571,6 +605,7 @@ export class PrismaResultAssetArchiver {
         : fetch);
     this.metadataExtractor = options.metadataExtractor;
     this.derivativeGenerator = options.derivativeGenerator;
+    this.videoPreviewGenerator = options.videoPreviewGenerator;
     this.finalFrameExtractor = options.finalFrameExtractor;
     this.ffmpegBinary = options.ffmpegBinary;
   }
@@ -636,12 +671,29 @@ export class PrismaResultAssetArchiver {
     this.assertWithinLimit(sizeBytes);
     const digest = content ? sha256Hex(content) : source.downloaded!.sha256;
 
-    const extractedMetadata = await this.tryExtractMetadata({
+    const probeInput: ResultMediaProbeInput = {
       ...(content ? { content } : {}),
       ...(filePath ? { filePath } : {}),
       mimeType: archiveInput.mimeType,
       mediaType: archiveInput.mediaType,
-    });
+    };
+    let extractedMetadata: Record<string, unknown> | undefined;
+    let videoPreviewProbe: TrustedVideoPreviewProbe | undefined;
+    if (
+      archiveInput.mediaType === 'video' &&
+      this.videoPreviewGenerator &&
+      this.metadataExtractor?.extractWithVideoPreviewProbe
+    ) {
+      try {
+        const extracted = await this.metadataExtractor.extractWithVideoPreviewProbe(probeInput);
+        extractedMetadata = extracted.metadata;
+        videoPreviewProbe = extracted.videoProbe;
+      } catch {
+        // ffprobe enrichment and this optional preview must not fail video archiving.
+      }
+    } else {
+      extractedMetadata = await this.tryExtractMetadata(probeInput);
+    }
     throwIfCancelled(input.signal);
     const enrichedArchiveInput: ResultAssetArchiveInput = extractedMetadata
       ? {
@@ -653,6 +705,15 @@ export class PrismaResultAssetArchiver {
     const assetId = deterministicResultAssetId(archiveIdentity(input));
     const contentKey = `${this.keyPrefix}/${assetId}/v1-${digest}`;
     const metadata = buildResultMetadata(input, enrichedArchiveInput);
+    delete metadata.videoMirror;
+    if (isJsonObject(metadata.derivatives)) {
+      const safeDerivatives = { ...metadata.derivatives };
+      delete safeDerivatives.preview;
+      if (Object.keys(safeDerivatives).length > 0) metadata.derivatives = safeDerivatives;
+      else delete metadata.derivatives;
+    } else {
+      delete metadata.derivatives;
+    }
     const existing = await this.findExistingArchive(assetId);
     if (existing) {
       const archived = assertExistingArchiveMatches(existing, {
@@ -675,6 +736,11 @@ export class PrismaResultAssetArchiver {
     }
     throwIfCancelled(input.signal);
     const storedKeys = [contentKey];
+    const cleanupUncommitted = async () => {
+      if (metadata.videoMirror === 'hk-v1')
+        await this.videoMirror?.delete(contentKey).catch(() => undefined);
+      for (const key of storedKeys) await this.blobStore.delete(key).catch(() => undefined);
+    };
     try {
       await this.putArchiveContent(
         contentKey,
@@ -696,6 +762,44 @@ export class PrismaResultAssetArchiver {
           storedKeys,
         );
         Object.assign(metadata, derivatives);
+      }
+      if (videoPreviewProbe && this.videoPreviewGenerator && archiveInput.mediaType === 'video') {
+        const preview = await this.storeVideoPreview(
+          {
+            ...(content ? { content } : {}),
+            ...(filePath ? { filePath } : {}),
+            mimeType: enrichedArchiveInput.mimeType,
+            sizeBytes,
+            probe: videoPreviewProbe,
+          },
+          contentKey,
+          storedKeys,
+        );
+        if (preview) {
+          metadata.derivatives = {
+            ...(isJsonObject(metadata.derivatives) ? metadata.derivatives : {}),
+            preview,
+          };
+        }
+      }
+      throwIfCancelled(input.signal);
+      // 只用归档已有的临时文件或内存，不从上游或 R2 再次下载。副本不可用不重试生成。
+      if (this.videoMirror && archiveInput.mediaType === 'video') {
+        try {
+          if (filePath && this.videoMirror.putFile) {
+            await this.videoMirror.putFile(
+              contentKey,
+              filePath,
+              sizeBytes,
+              enrichedArchiveInput.mimeType,
+            );
+          } else if (content) {
+            await this.videoMirror.put(contentKey, content, enrichedArchiveInput.mimeType);
+          } else throw new Error('视频副本需要流式上传支持');
+          metadata.videoMirror = 'hk-v1';
+        } catch {
+          console.warn('[archive] 香港视频副本写入失败，保留主存储播放路径');
+        }
       }
       throwIfCancelled(input.signal);
       await this.prisma.$transaction(async (transaction) => {
@@ -761,13 +865,13 @@ export class PrismaResultAssetArchiver {
           });
         } catch (collisionError) {
           if (raced.contentKey !== contentKey) {
-            for (const key of storedKeys) await this.blobStore.delete(key).catch(() => undefined);
+            await cleanupUncommitted();
           }
           throw collisionError;
         }
       }
       if (reconciled) {
-        for (const key of storedKeys) await this.blobStore.delete(key).catch(() => undefined);
+        await cleanupUncommitted();
       }
       throw error;
     }
@@ -890,6 +994,41 @@ export class PrismaResultAssetArchiver {
       return { derivatives: descriptor, derivativeStatus: 'ready' };
     } catch {
       return { derivativeStatus: 'failed' };
+    }
+  }
+
+  /** Store a generated preview in the primary blob store; failures never reject the source archive. */
+  private async storeVideoPreview(
+    input: VideoPreviewInput,
+    contentKey: string,
+    storedKeys: string[],
+  ): Promise<{ mimeType: string; sizeBytes: number; sha256: string } | undefined> {
+    const key = `${contentKey}.derivatives/preview`;
+    try {
+      const preview = await this.videoPreviewGenerator!.generate(input);
+      if (
+        !preview ||
+        preview.mimeType !== 'video/mp4' ||
+        preview.content.byteLength === 0 ||
+        (this.maxBytes !== undefined && preview.content.byteLength > this.maxBytes)
+      ) {
+        return undefined;
+      }
+      const sha256 = createHash('sha256').update(preview.content).digest('hex');
+      try {
+        await this.blobStore.put(key, preview.content, 'video/mp4');
+      } catch {
+        await this.blobStore.delete(key).catch(() => undefined);
+        return undefined;
+      }
+      storedKeys.push(key);
+      return {
+        mimeType: 'video/mp4',
+        sizeBytes: preview.content.byteLength,
+        sha256,
+      };
+    } catch {
+      return undefined;
     }
   }
 
@@ -1482,6 +1621,31 @@ function requestHeaders(init: RequestInit['headers']): Record<string, string> | 
   return entries.length > 0 ? Object.fromEntries(entries) : undefined;
 }
 
+/** 只在明确配置香港独立私有桶后启用，不复用主存储凭据。 */
+export function createWorkerVideoMirror(env: NodeJS.ProcessEnv): WorkerS3BlobStore | undefined {
+  if (env.OSS_VIDEO_ENABLED !== 'true') return undefined;
+  const bucket = env.OSS_VIDEO_BUCKET?.trim();
+  const accessKeyId = env.OSS_VIDEO_WRITE_KEY?.trim();
+  const secretAccessKey = env.OSS_VIDEO_WRITE_SECRET?.trim();
+  if (
+    !bucket ||
+    !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket) ||
+    !accessKeyId ||
+    !secretAccessKey ||
+    !env.S3_BUCKET
+  )
+    throw new Error('香港视频副本缺少私有桶或写入凭据，或未配置主存储');
+  return new WorkerS3BlobStore(bucket, {
+    region: 'cn-hongkong',
+    endpoint: 'https://s3.oss-cn-hongkong.aliyuncs.com',
+    forcePathStyle: false,
+    accessKeyId,
+    secretAccessKey,
+    timeoutMs: 15000,
+    mirrorUpload: true,
+  });
+}
+
 /** Build a production archiver from the same environment variables as the API. */
 export function createResultAssetArchiverFromEnvironment(): {
   resultArchiver?: ResultAssetArchiver;
@@ -1503,6 +1667,7 @@ export function createResultAssetArchiverFromEnvironment(): {
   const s3KeyPrefix = process.env.S3_KEY_PREFIX?.trim() || undefined;
   const archiver = new PrismaResultAssetArchiver(prisma, {
     blobStore,
+    videoMirror: createWorkerVideoMirror(process.env),
     ...(s3KeyPrefix ? { keyPrefix: s3KeyPrefix } : {}),
     // 归档下载的空闲超时独立于 Provider 请求超时：大体积视频可能传输很久，
     // 但只要仍有进展就不应被总时长截断；连续这么久的完全停滞才判定失败。
@@ -1510,7 +1675,10 @@ export function createResultAssetArchiverFromEnvironment(): {
       process.env.RESULT_ASSET_DOWNLOAD_TIMEOUT_MS?.trim() || DEFAULT_FETCH_TIMEOUT_MS,
     ),
     allowHttp: process.env.NODE_ENV !== 'production',
-    ...(process.env.FFPROBE_ENABLED === 'true' || process.env.FFPROBE_PATH
+    ...(process.env.FFPROBE_ENABLED === 'true' ||
+    process.env.FFPROBE_PATH ||
+    process.env.FFMPEG_ENABLED === 'true' ||
+    process.env.FFMPEG_PATH
       ? {
           metadataExtractor: new WorkerFfprobeMediaMetadataExtractor({
             binary: process.env.FFPROBE_PATH,
@@ -1520,6 +1688,9 @@ export function createResultAssetArchiverFromEnvironment(): {
     ...(process.env.FFMPEG_ENABLED === 'true' || process.env.FFMPEG_PATH
       ? {
           derivativeGenerator: new WorkerFfmpegMediaDerivativeGenerator({
+            binary: process.env.FFMPEG_PATH,
+          }),
+          videoPreviewGenerator: new WorkerFfmpegVideoPreviewGenerator({
             binary: process.env.FFMPEG_PATH,
           }),
           ffmpegBinary: process.env.FFMPEG_PATH ?? 'ffmpeg',
@@ -1710,6 +1881,26 @@ function normalizeFfprobeOutput(result: FfprobeResult): Record<string, unknown> 
   const sampleRate = finiteNumber(stream?.sample_rate);
   if (sampleRate !== undefined) metadata.sampleRate = Math.trunc(sampleRate);
   return metadata;
+}
+
+function normalizeVideoPreviewProbe(result: FfprobeResult): TrustedVideoPreviewProbe | undefined {
+  const video = result.streams?.find((candidate) => candidate.codec_type === 'video');
+  const durationSeconds = finiteNumber(result.format?.duration);
+  if (
+    !video ||
+    !Number.isInteger(video.width) ||
+    !Number.isInteger(video.height) ||
+    !durationSeconds ||
+    durationSeconds <= 0
+  ) {
+    return undefined;
+  }
+  return {
+    durationSeconds,
+    width: video.width!,
+    height: video.height!,
+    audioStreamCount: result.streams?.filter((stream) => stream.codec_type === 'audio').length ?? 0,
+  };
 }
 
 function finiteNumber(value: string | number | undefined): number | undefined {

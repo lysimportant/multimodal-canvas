@@ -84,16 +84,28 @@ esac
 
 test('Build 只构建，Start 才启动并使用有界健康等待', async (t) => {
   const build = await fixture(t);
-  const result = build.run(['build', '--neon']);
+  const result = build.run(['build']);
   assert.equal(result.status, 0, result.stderr);
   const calls = await readFile(build.log, 'utf8');
-  assert.match(calls, /-f compose.neon.yaml/);
-  assert.match(calls, / build\n/);
+  assert.match(calls, /-f compose\.yaml build\n/);
+  assert.doesNotMatch(calls, /compose\.neon\.yaml/);
   assert.doesNotMatch(calls, /(?: up | migrate | exec )/);
   const start = await fixture(t);
   const started = start.run(['start']);
   assert.equal(started.status, 0, started.stderr);
-  assert.match(await readFile(start.log, 'utf8'), / up -d --build --wait --wait-timeout 180/);
+  const startCalls = await readFile(start.log, 'utf8');
+  assert.match(startCalls, /-f compose\.yaml up -d --build --wait --wait-timeout 180/);
+  assert.doesNotMatch(startCalls, /compose\.neon\.yaml/);
+});
+
+test('Build 与 Start 在调用 Docker 前明确拒绝旧参数 --neon', async (t) => {
+  for (const action of ['build', 'start']) {
+    const options = await fixture(t);
+    const result = options.run([action, '--neon']);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /用法|不支持|未知参数|已移除|不再支持|无效参数/);
+    assert.equal(await readFile(options.log, 'utf8'), '');
+  }
 });
 
 test('Stop 与 Status 仅执行各自操作，不启动设施；profile/env 隔离保留', async (t) => {

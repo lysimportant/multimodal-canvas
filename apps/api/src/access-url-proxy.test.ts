@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { buildApp, type BuildAppOptions } from './fixtures/test-app';
 import { MemoryAssetStore, type AssetContentSource, type AssetStore } from './assets';
+import { createVideoMirror } from './video-mirror';
 import { signHs256Jwt } from './auth';
 import type { S3DownloadMode } from './upload-transport';
 
@@ -67,13 +68,21 @@ afterEach(async () => {
  * @param logger 默认关闭日志；仅日志脱敏测试注入内存输出。
  * @returns 实例、两个不同所有者的资产、合成用户认证头及原生签名替身。
  */
-async function createFixture(mode?: S3DownloadMode, logger: BuildAppOptions['logger'] = false) {
+async function createFixture(
+  mode?: S3DownloadMode,
+  logger: BuildAppOptions['logger'] = false,
+  videoMirror?: BuildAppOptions['videoMirror'],
+  getVideoPreviewSource?: AssetStore['getVideoPreviewSource'],
+) {
   const nativeUrl =
     'https://account.r2.cloudflarestorage.com/private-bucket/object?X-Amz-Signature=test';
   const presign = vi
     .fn<NonNullable<AssetStore['createPresignedGetUrl']>>()
     .mockResolvedValue(nativeUrl);
-  const store = Object.assign(new MemoryAssetStore(), { createPresignedGetUrl: presign });
+  const store = Object.assign(new MemoryAssetStore(), {
+    createPresignedGetUrl: presign,
+    getVideoPreviewSource,
+  });
   const asset = await store.create({
     name: 'source.png',
     mediaType: 'image',
@@ -96,6 +105,7 @@ async function createFixture(mode?: S3DownloadMode, logger: BuildAppOptions['log
   const app = buildApp({
     logger,
     assetStore: store,
+    videoMirror,
     ...(mode === undefined ? {} : { s3DownloadMode: mode }),
     userExists: async (userId) => [ownerId, otherOwnerId].includes(userId),
   });
@@ -109,6 +119,71 @@ async function createFixture(mode?: S3DownloadMode, logger: BuildAppOptions['log
   };
   return { app, store, asset, otherAsset, ownerHeaders, otherHeaders, presign, nativeUrl };
 }
+
+describe('fixed-version video playback', () => {
+  it('isolates proxy tokens by quality, version and owner, and streams only requested bytes', async () => {
+    const previewSource = vi.fn<NonNullable<AssetStore['getVideoPreviewSource']>>();
+    const { app, store, ownerHeaders, otherHeaders, presign } = await createFixture(
+      'direct',
+      false,
+      undefined,
+      previewSource,
+    );
+    const video = await store.create({
+      name: 'clip.mp4',
+      mediaType: 'video',
+      mimeType: 'video/mp4',
+      content: Buffer.from('full-original'),
+      ownerId,
+    });
+    const open = vi.fn<AssetContentSource['open']>(async (range) => {
+      const { Readable } = await import('node:stream');
+      return Readable.from([
+        Buffer.from('light').subarray(range?.start ?? 0, range ? range.end + 1 : undefined),
+      ]);
+    });
+    const sign = vi.fn().mockResolvedValue('https://synthetic.invalid/preview');
+    const lookup = vi
+      .fn<NonNullable<AssetStore['getVideoPreviewSource']>>()
+      .mockResolvedValue({ sizeBytes: 5, open, sign });
+    previewSource.mockImplementation(lookup);
+    const issue = (payload: Record<string, unknown>, headers = ownerHeaders) =>
+      app.inject({ method: 'POST', url: `/v1/assets/${video.id}/access-url`, headers, payload });
+    const request = { playback: 'preview', version: 1 };
+    expect((await issue(request, otherHeaders)).statusCode).toBe(404);
+    expect((await issue({ ...request, version: 2 })).statusCode).toBe(404);
+    expect((await issue({ playback: 'preview', derivative: 'poster' })).statusCode).toBe(400);
+    expect(lookup).not.toHaveBeenCalled();
+    expect((await issue(request)).json()).toMatchObject({
+      playback: 'preview',
+      url: 'https://synthetic.invalid/preview',
+    });
+    expect(lookup).toHaveBeenCalledWith(video.id, 1, expect.objectContaining({ ownerId }));
+    const { url, playback } = (await issue({ playback: 'preview', mode: 'proxy' })).json();
+    expect(playback).toBe('preview');
+    expect(url).toContain('/versions/1/preview?');
+    expect(sign).toHaveBeenCalledTimes(1);
+    expect(presign).not.toHaveBeenCalled();
+    for (const path of [url.replace('/preview?', '/content?'), url.replace('/1/', '/2/')]) {
+      expect((await app.inject({ method: 'GET', url: path })).statusCode).toBe(401);
+    }
+    const head = await app.inject({ method: 'HEAD', url });
+    expect(head.headers['content-length']).toBe('5');
+    expect(
+      (await app.inject({ method: 'GET', url, headers: { range: 'bytes=5-' } })).statusCode,
+    ).toBe(416);
+    expect(open).not.toHaveBeenCalled();
+    const part = await app.inject({ method: 'GET', url, headers: { range: 'bytes=1-3' } });
+    expect(part.statusCode).toBe(206);
+    expect(part.headers['content-range']).toBe('bytes 1-3/5');
+    expect(part.body).toBe('igh');
+    expect(open).toHaveBeenCalledExactlyOnceWith({ start: 1, end: 3 });
+    expect((await issue({ version: 1 })).json()).not.toHaveProperty('playback');
+    lookup.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('unavailable'));
+    for (let i = 0; i < 2; i++)
+      expect((await issue(request)).json()).toMatchObject({ playback: 'original' });
+  });
+});
 
 describe('proxy asset access URLs', () => {
   it.each([{}, { version: 1 }])('serves signed video ranges over HTTP for %j', async (selector) => {
@@ -588,5 +663,56 @@ describe('direct asset access URL compatibility', () => {
     expect(url).toMatch(/^\/v1\/assets\//);
     expect((await app.inject({ method: 'GET', url })).statusCode).toBe(200);
     expect(presign).toHaveBeenCalledOnce();
+  });
+});
+
+describe('香港视频副本', () => {
+  it('默认关闭，缺少独立配置时拒绝启用', () => {
+    expect(createVideoMirror({})).toBeUndefined();
+    expect(() => createVideoMirror({ OSS_VIDEO_ENABLED: 'true' })).toThrow('香港视频副本');
+  });
+  it('只在有权限的大陆视频命中时签发，强制代理、缺失和故障保持原路径', async () => {
+    const sign = vi.fn().mockResolvedValue('https://mirror.example/clip.mp4');
+    const { app, store, ownerHeaders, otherHeaders } = await createFixture('proxy', false, {
+      sign,
+    });
+    const input = {
+      name: 'video.mp4',
+      mediaType: 'video' as const,
+      mimeType: 'video/mp4',
+      content: Buffer.from('synthetic video'),
+      ownerId,
+    };
+    const video = await store.create({
+      ...input,
+      metadata: { generated: true, videoMirror: 'hk-v1' },
+    });
+    const legacy = await store.create(input);
+    const issue = (
+      country: string,
+      headers = ownerHeaders,
+      id = video.id,
+      payload: Record<string, unknown> = { version: 1 },
+    ) =>
+      app.inject({
+        method: 'POST',
+        url: `/v1/assets/${id}/access-url`,
+        headers: { ...headers, 'cf-ipcountry': country },
+        payload,
+      });
+    expect((await issue('CN', otherHeaders)).statusCode).toBe(404);
+    expect((await issue('CN', ownerHeaders, video.id, { version: 2 })).statusCode).toBe(404);
+    expect((await issue('CN', ownerHeaders, legacy.id)).json().url).toMatch(/^\/v1\//);
+    expect((await issue('US')).json().url).toMatch(/^\/v1\//);
+    expect(
+      (await issue('CN', ownerHeaders, video.id, { version: 1, mode: 'proxy' })).json().url,
+    ).toMatch(/^\/v1\//);
+    expect(sign).not.toHaveBeenCalled();
+    expect((await issue('CN')).json().url).toBe('https://mirror.example/clip.mp4');
+    expect(sign).toHaveBeenCalledWith(video.id, video.sha256, video.sizeBytes, 300);
+    sign.mockRejectedValueOnce(new Error('unavailable'));
+    expect((await issue('CN')).json().url).toMatch(/^\/v1\//);
+    sign.mockResolvedValueOnce(undefined);
+    expect((await issue('CN')).json().url).toMatch(/^\/v1\//);
   });
 });

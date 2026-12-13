@@ -1547,7 +1547,13 @@ export const openApiDocument = {
                     description:
                       '可选强制使用 API 代理链接；省略时遵循部署下载方式，不允许强制 direct。',
                   },
-                  version: { type: 'integer', minimum: 1 },
+                  version: { type: 'integer', minimum: 1, maximum: 2147483647 },
+                  playback: {
+                    type: 'string',
+                    enum: ['preview'],
+                    description:
+                      '仅视频播放，可指定固定版本，与 derivative 互斥。无预览时返回原画。',
+                  },
                   derivative: {
                     type: 'string',
                     enum: ['thumbnail', 'poster', 'waveform', 'final_frame'],
@@ -1564,6 +1570,11 @@ export const openApiDocument = {
             required: ['url', 'expiresAt'],
             properties: {
               url: { type: 'string', format: 'uri-reference' },
+              playback: {
+                type: 'string',
+                enum: ['preview', 'original'],
+                description: '仅 playback 请求返回实际选择的播放源。',
+              },
               expiresAt: { type: 'string', format: 'date-time' },
             },
             additionalProperties: false,
@@ -2068,6 +2079,37 @@ export const openApiDocument = {
           '404': response('资产版本或请求记录不存在或无权访问', errorSchema),
         },
       },
+    },
+    '/v1/assets/{assetId}/versions/{version}/preview': {
+      ...Object.fromEntries(
+        ['get', 'head'].map((method) => [
+          method,
+          {
+            tags: ['assets'],
+            parameters: [
+              ...assetContentReadParameters,
+              {
+                name: 'version',
+                in: 'path',
+                required: true,
+                schema: { type: 'integer', minimum: 1, maximum: 2147483647 },
+              },
+            ],
+            responses: {
+              '200': {
+                description: '固定版本 MP4 预览，支持单段 Range。',
+                headers: assetContentReadHeaders,
+                ...(method === 'get'
+                  ? { content: { 'video/mp4': { schema: { type: 'string', format: 'binary' } } } }
+                  : {}),
+              },
+              ...assetContentRangeResponses,
+              '400': response('Invalid asset version', errorSchema),
+              '404': response('Video preview not found', errorSchema),
+            },
+          },
+        ]),
+      ),
     },
     '/v1/assets/{assetId}/versions/{version}/content': {
       get: {

@@ -94,7 +94,97 @@ describe('BlobStore implementations', () => {
   });
 });
 
+describe('版本绑定的内存衍生图读取', () => {
+  it('校验当前版本后才返回海报，不会把旧版本海报冒充为新版', async () => {
+    const store = new MemoryAssetStore();
+    const asset = await store.create({
+      name: 'poster-source.mp4',
+      mediaType: 'video',
+      mimeType: 'video/mp4',
+      content: Buffer.from('synthetic-video-v1'),
+      ownerId: 'owner-a',
+      derivatives: {
+        poster: { mimeType: 'image/jpeg', content: Buffer.from('synthetic-poster-v1') },
+      },
+    });
+    await store.createVersion(asset.id, { content: Buffer.from('synthetic-video-v2') });
+
+    expect(
+      await store.getDerivativeForVersion(asset.id, 'poster', 1, { ownerId: 'owner-a' }),
+    ).toBeUndefined();
+    expect(
+      await store.getDerivativeForVersion(asset.id, 'poster', 2, { ownerId: 'owner-a' }),
+    ).toBeUndefined();
+    expect(
+      (await store.getDerivative(asset.id, 'poster', { ownerId: 'owner-a' }))?.content,
+    ).toEqual(Buffer.from('synthetic-poster-v1'));
+    expect(
+      await store.putDerivative(
+        asset.id,
+        'poster',
+        { mimeType: 'image/jpeg', content: Buffer.from('synthetic-poster-v2') },
+        { ownerId: 'owner-a' },
+      ),
+    ).toBeDefined();
+    expect(
+      (await store.getDerivativeForVersion(asset.id, 'poster', 2, { ownerId: 'owner-a' }))?.content,
+    ).toEqual(Buffer.from('synthetic-poster-v2'));
+    expect(
+      await store.getDerivativeForVersion(asset.id, 'poster', 3, { ownerId: 'owner-a' }),
+    ).toBeUndefined();
+  });
+});
+
 describe('PrismaAssetStore', () => {
+  it('signs a scoped version preview without buffering either video or trusting metadata paths', async () => {
+    const key = 'assets/fixture/v1-' + 'a'.repeat(64);
+    const preview = {
+      mimeType: 'video/mp4',
+      sizeBytes: 5,
+      sha256: 'b'.repeat(64),
+      contentKey: 'other/asset',
+    };
+    const findFirst = vi
+      .fn()
+      .mockResolvedValue({
+        contentKey: key,
+        sizeBytes: 100n,
+        metadata: { generated: true, derivatives: { preview } },
+      });
+    const blobStore = Object.assign(new MemoryBlobStore(), {
+      createPresignedGetUrl: vi.fn().mockResolvedValue('signed'),
+    });
+    const store = new PrismaAssetStore({ assetVersion: { findFirst } } as never, { blobStore });
+    const get = vi.spyOn(blobStore, 'get');
+    const open = vi.spyOn(blobStore, 'open');
+    const lookup = () => store.getVideoPreviewSource('fixture', 1, { ownerId: 'owner' });
+    expect(await lookup()).toBeUndefined();
+    await blobStore.put(`${key}.derivatives/preview`, Buffer.from('small'));
+    const source = await lookup();
+    expect(findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          assetId: 'fixture',
+          version: 1,
+          asset: { ownerId: 'owner', mediaType: 'VIDEO', status: 'READY' },
+        },
+      }),
+    );
+    expect(await source?.sign?.(60)).toBe('signed');
+    expect(blobStore.createPresignedGetUrl).toHaveBeenCalledWith(`${key}.derivatives/preview`, {
+      expiresIn: 60,
+      contentType: 'video/mp4',
+    });
+    expect(get).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+    await source?.open({ start: 1, end: 2 });
+    expect(open).toHaveBeenCalledWith(`${key}.derivatives/preview`, { start: 1, end: 2 }, 5);
+    preview.sizeBytes = 6;
+    expect(await lookup()).toBeUndefined();
+    findFirst.mockResolvedValueOnce(null);
+    expect(await lookup()).toBeUndefined();
+  });
+
   afterEach(() => vi.restoreAllMocks());
 
   it('reads version length and opens only the selected bytes through BlobStore', async () => {
@@ -250,6 +340,69 @@ describe('PrismaAssetStore', () => {
       `https://storage.example/${newKey}`,
     );
     expect(await blobStore.get(oldKey)).toEqual(Buffer.from('legacy-preview'));
+  });
+
+  it('reads generated video posters using the Worker content hash when metadata lacks a version', async () => {
+    const blobStore = new MemoryBlobStore();
+    const key = `assets/generated/v1-${'a'.repeat(64)}`;
+    const metadata = { generated: true, derivatives: { poster: { mimeType: 'image/jpeg' } } };
+    const prisma = {
+      asset: { findFirst: vi.fn().mockResolvedValue({ contentKey: key, metadata }) },
+    };
+    const store = new PrismaAssetStore(prisma as never, { blobStore, projectId: 'project-1' });
+    await blobStore.put(`${key}.derivatives/poster`, Buffer.from('poster'));
+    expect((await store.getDerivativeForVersion('generated', 'poster', 1))?.content).toEqual(
+      Buffer.from('poster'),
+    );
+    expect(await store.getDerivativeForVersion('generated', 'poster', 2)).toBeUndefined();
+  });
+
+  it('binds derivative version validation and object key selection to one asset-row read', async () => {
+    const blobStore = new MemoryBlobStore();
+    const prisma = createFakePrisma();
+    const store = new PrismaAssetStore(prisma as never, { blobStore, projectId: 'project-1' });
+    const asset = await store.create({
+      name: 'poster.mp4',
+      mediaType: 'video',
+      mimeType: 'video/mp4',
+      content: Buffer.from('synthetic-video-v1'),
+      metadata: { derivatives: { poster: { mimeType: 'image/jpeg' } } },
+      derivatives: {
+        poster: { mimeType: 'image/jpeg', content: Buffer.from('synthetic-poster-v1') },
+      },
+    });
+    await store.createVersion(asset.id, { content: Buffer.from('synthetic-video-v2') });
+    await store.putDerivative(asset.id, 'poster', {
+      mimeType: 'image/jpeg',
+      content: Buffer.from('synthetic-poster-v2'),
+    });
+
+    const assetFind = prisma.asset.findFirst;
+    const versionFind = prisma.assetVersion.findFirst;
+    assetFind.mockClear();
+    versionFind.mockClear();
+    const blobRead = vi.spyOn(blobStore, 'get');
+
+    expect(await store.getDerivativeForVersion(asset.id, 'poster', 1)).toBeUndefined();
+    expect(assetFind).toHaveBeenCalledExactlyOnceWith({
+      where: { id: asset.id, projectId: 'project-1' },
+      select: { contentKey: true, metadata: true },
+    });
+    expect(versionFind).not.toHaveBeenCalled();
+    expect(blobRead).not.toHaveBeenCalled();
+
+    assetFind.mockClear();
+    expect((await store.getDerivativeForVersion(asset.id, 'poster', 2))?.content).toEqual(
+      Buffer.from('synthetic-poster-v2'),
+    );
+    expect(assetFind).toHaveBeenCalledExactlyOnceWith({
+      where: { id: asset.id, projectId: 'project-1' },
+      select: { contentKey: true, metadata: true },
+    });
+    expect(versionFind).not.toHaveBeenCalled();
+    expect(blobRead.mock.calls.map(([key]) => key)).toEqual([
+      `assets/${asset.id}/v2.derivatives/poster`,
+    ]);
   });
 
   it('uses existence checks for presigning and does not hide storage permission failures', async () => {
@@ -428,6 +581,8 @@ describe('PrismaAssetStore', () => {
     const derivativeKinds = ['thumbnail', 'poster', 'waveform', 'final_frame'];
     const managedKeys = new Set(sources);
     for (const source of sources) {
+      managedKeys.add(`${source}.derivatives/preview`);
+      await blobStore.put(`${source}.derivatives/preview`, Buffer.from('preview'));
       for (const kind of derivativeKinds) {
         for (const key of [`${source}.derivatives/${kind}`, `${source}/derivatives/${kind}`]) {
           managedKeys.add(key);

@@ -120,6 +120,14 @@ export function withAssetOwnershipPolicy(store: AssetStore, projects: ProjectSto
       const resolved = await resolveScope(id, scope);
       return resolved ? store.getVersionContent(id, version, resolved) : undefined;
     },
+    ...(store.getVideoPreviewSource
+      ? {
+          async getVideoPreviewSource(id, version, scope) {
+            const resolved = await resolveScope(id, scope);
+            return resolved ? store.getVideoPreviewSource!(id, version, resolved) : undefined;
+          },
+        }
+      : {}),
     ...(store.getVersionContentSource
       ? {
           async getVersionContentSource(id, version, scope) {
@@ -132,6 +140,16 @@ export function withAssetOwnershipPolicy(store: AssetStore, projects: ProjectSto
       const resolved = await resolveScope(id, scope);
       return resolved ? store.getDerivative(id, kind, resolved) : undefined;
     },
+    ...(store.getDerivativeForVersion
+      ? {
+          async getDerivativeForVersion(id, kind, version, scope) {
+            const resolved = await resolveScope(id, scope);
+            return resolved
+              ? store.getDerivativeForVersion!(id, kind, version, resolved)
+              : undefined;
+          },
+        }
+      : {}),
     ...(store.putDerivative
       ? {
           async putDerivative(id, kind, input, scope) {

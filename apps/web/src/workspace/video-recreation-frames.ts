@@ -49,7 +49,9 @@ const VIDEO_CACHE_PREFIX = 'multimodal-canvas:video:v1:';
 export const MAX_CACHED_VIDEO_BYTES = 128 * 1024 * 1024;
 const MAX_CACHED_VIDEOS = 2;
 const memoryVideoCache = new Map<string, Blob>();
-const backgroundVideoDownloads = new Map<string, AbortController>();
+// 同一账号和冻结版本只有一个主动取帧请求；最后一个消费者退出才中止底层读取。
+type VideoRead = { controller: AbortController; promise: Promise<Blob>; refs: number };
+const videoReads = new Map<string, VideoRead>();
 let cacheGeneration = getAuthSessionGeneration();
 let cacheSessionListener: (() => void) | undefined;
 
@@ -74,16 +76,16 @@ function currentVideoCacheName(): string | undefined {
     cacheSessionListener = subscribeAuthSession(() => {
       if (cacheGeneration !== getAuthSessionGeneration()) {
         cacheGeneration = getAuthSessionGeneration();
-        for (const controller of backgroundVideoDownloads.values()) controller.abort();
-        backgroundVideoDownloads.clear();
+        for (const { controller } of videoReads.values()) controller.abort();
+        videoReads.clear();
         memoryVideoCache.clear();
         void cleanVideoCaches(currentVideoCacheName());
       }
     });
   if (cacheGeneration !== getAuthSessionGeneration()) {
     cacheGeneration = getAuthSessionGeneration();
-    for (const controller of backgroundVideoDownloads.values()) controller.abort();
-    backgroundVideoDownloads.clear();
+    for (const { controller } of videoReads.values()) controller.abort();
+    videoReads.clear();
     memoryVideoCache.clear();
   }
   void cleanVideoCaches(name);
@@ -93,6 +95,7 @@ function currentVideoCacheName(): string | undefined {
 async function readCachedVideo(url: string, signal: AbortSignal): Promise<Blob | undefined> {
   const name = currentVideoCacheName();
   if (!name) return undefined;
+  const generation = getAuthSessionGeneration();
   const memory = memoryVideoCache.get(url);
   if (memory) return memory;
   if (typeof caches === 'undefined') return undefined;
@@ -100,7 +103,7 @@ async function readCachedVideo(url: string, signal: AbortSignal): Promise<Blob |
     const response = await caches.open(name).then((cache) => cache.match(url));
     if (!response) return undefined;
     const blob = await withAbort(response.blob(), signal);
-    if (!blob.size) return undefined;
+    if (!blob.size || generation !== getAuthSessionGeneration()) return undefined;
     rememberVideo(url, blob);
     return blob;
   } catch {
@@ -170,66 +173,53 @@ export async function loadCachedFrozenVideo(
 export async function loadFrozenVideo(
   source: VideoRecreationPreviewSource,
   signal: AbortSignal,
-  maxBytes?: number,
+): Promise<Blob> {
+  signal.throwIfAborted();
+  currentVideoCacheName();
+  const generation = getAuthSessionGeneration();
+  const key = videoCacheKey(source);
+  let read = videoReads.get(key);
+  if (!read) {
+    const controller = new AbortController();
+    const promise = readFrozenVideo(source, controller.signal, generation).finally(() => {
+      if (videoReads.get(key)?.controller === controller) videoReads.delete(key);
+    });
+    read = { controller, promise, refs: 0 };
+    videoReads.set(key, read);
+  }
+  read.refs++;
+  try {
+    return await withAbort(read.promise, signal);
+  } finally {
+    if (--read.refs === 0 && videoReads.get(key) === read) {
+      videoReads.delete(key);
+      read.controller.abort();
+    }
+  }
+}
+
+async function readFrozenVideo(
+  source: VideoRecreationPreviewSource,
+  signal: AbortSignal,
+  generation: number,
 ): Promise<Blob> {
   const cached = await loadCachedFrozenVideo(source, signal);
+  signal.throwIfAborted();
   if (cached) return cached;
-  const generation = getAuthSessionGeneration();
   const contentUrl = videoCacheKey(source);
   const response = await withAbort(
     apiFetch(contentUrl, { signal, cache: 'no-store' }, { expectedAuthGeneration: generation }),
     signal,
   );
   if (!response.ok) throw new Error(`原视频读取失败（${response.status}），请重试`);
-  const declaredBytes = Number(response.headers.get('content-length'));
-  if (maxBytes && Number.isFinite(declaredBytes) && declaredBytes > maxBytes)
-    throw new Error('视频超过本地缓存上限');
   const blob = await withAbort(response.blob(), signal);
   signal.throwIfAborted();
-  if (maxBytes && blob.size > maxBytes) throw new Error('视频超过本地缓存上限');
   if (generation === getAuthSessionGeneration() && readAuthSession()) {
     rememberVideo(contentUrl, blob);
     void cacheVideo(contentUrl, blob, generation);
   }
   if (!blob.size) throw new Error('原视频内容为空，无法截取画面');
   return blob;
-}
-
-/** 首次预览先用浏览器播放；元数据就绪后独立下载并保存，以便关闭后再次打开。 */
-export function warmFrozenVideoCache(
-  source: VideoRecreationPreviewSource,
-  knownSizeBytes = 0,
-): void {
-  if (!readAuthSession()) return;
-  currentVideoCacheName();
-  const key = videoCacheKey(source);
-  if (backgroundVideoDownloads.has(key)) return;
-  const controller = new AbortController();
-  backgroundVideoDownloads.set(key, controller);
-  const timer = setTimeout(() => controller.abort(), VIDEO_READ_TIMEOUT_MS);
-  const generation = getAuthSessionGeneration();
-  const download = async () => {
-    if (knownSizeBytes > MAX_CACHED_VIDEO_BYTES) return;
-    if (!knownSizeBytes) {
-      const head = await apiFetch(
-        key,
-        { method: 'HEAD', signal: controller.signal, cache: 'no-store' },
-        { expectedAuthGeneration: generation },
-      );
-      const sizeBytes = Number(head.headers.get('content-length'));
-      if (!head.ok || !Number.isSafeInteger(sizeBytes) || sizeBytes <= 0) return;
-      if (sizeBytes > MAX_CACHED_VIDEO_BYTES) return;
-    }
-    await loadFrozenVideo(source, controller.signal, MAX_CACHED_VIDEO_BYTES);
-  };
-  void download()
-    .catch(() => {
-      // 后台缓存失败不影响当前正在播放的视频。
-    })
-    .finally(() => {
-      clearTimeout(timer);
-      if (backgroundVideoDownloads.get(key) === controller) backgroundVideoDownloads.delete(key);
-    });
 }
 
 /** 校验定位，不用任意首帧冒充没有画面证据的识别对象。 */

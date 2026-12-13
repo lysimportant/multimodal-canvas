@@ -51,6 +51,7 @@ afterEach(() => {
   cleanup();
   auth.clearAuthSession();
   clearImageThumbnailCache();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   if (createDescriptor) Object.defineProperty(URL, 'createObjectURL', createDescriptor);
   else Reflect.deleteProperty(URL, 'createObjectURL');
@@ -59,6 +60,42 @@ afterEach(() => {
 });
 
 describe('缩略图展示与原文件隔离', () => {
+  it('离屏不请求小图或原图，首次进入可视区后复用同一版本', async () => {
+    let notify!: (isIntersecting: boolean) => void;
+    const disconnect = vi.fn();
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        constructor(callback: (entries: Array<{ isIntersecting: boolean }>) => void) {
+          notify = (isIntersecting) => callback([{ isIntersecting }]);
+        }
+        observe() {}
+        disconnect = disconnect;
+      },
+    );
+    const fetch = vi.spyOn(auth, 'apiFetch').mockImplementation(async () => thumb());
+    const view = render(<AssetPreview asset={asset} thumbnail mode="content" />);
+    act(() => notify(false));
+    expect(fetch).not.toHaveBeenCalled();
+    act(() => notify(true));
+    await screen.findByRole('img', { name: asset.name });
+    expect(disconnect).toHaveBeenCalled();
+    view.rerender(<AssetPreview asset={{ ...asset }} thumbnail mode="content" />);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(String(fetch.mock.calls[0]?.[0])).toContain('/versions/2/derivatives/thumbnail');
+    view.rerender(
+      <AssetPreview
+        asset={{ ...asset, contentUrl: '/v1/assets/thumbnail-view/versions/3/content' }}
+        thumbnail
+        mode="content"
+      />,
+    );
+    expect(fetch).toHaveBeenCalledTimes(1);
+    act(() => notify(true));
+    await screen.findByRole('img', { name: asset.name });
+    expect(String(fetch.mock.calls[1]?.[0])).toContain('/versions/3/derivatives/thumbnail');
+  });
+
   it('卡片只请求小图，首次Dialog预览与下载使用同一版本原文件', async () => {
     const fetch = vi.spyOn(auth, 'apiFetch').mockImplementation(async (url) => {
       if (String(url).endsWith('/derivatives/thumbnail')) return thumb();

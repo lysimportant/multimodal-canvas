@@ -56,7 +56,7 @@ jobs:
         run: |
           pnpm test:runtime
           pnpm exec turbo run test --force --concurrency=1 --continue=dependencies-successful -- --maxWorkers=1 --minWorkers=1
-      - name: R2 必选、Neon 可选、密钥持久化和代理日志回归
+      - name: 本地 PostgreSQL、R2 必选、OSS 读写隔离、密钥持久化和代理日志回归
         run: node --test scripts/docker/*.test.mjs
       - name: 开发设施配置检查（仅使用合成密码）
         env:

@@ -8,10 +8,10 @@ import {
   readAuthSession,
   subscribeAuthSession,
 } from '../auth-client';
-import { isApiOriginUrl, resolveUploadUrl } from '../upload-utils';
 import { API_BASE_URL } from '../workspace/contracts';
 import {
   getImageThumbnailSource,
+  getVideoPosterSource,
   type ImageThumbnailSource,
 } from '../workspace/image-thumbnail-cache';
 import { useImageThumbnail } from '../workspace/use-image-thumbnail';
@@ -129,31 +129,6 @@ export function useHomeGeneratedGallery(): HomeGalleryState {
   if (!userId) return { status: 'anonymous', assets: [] };
   if (resolved?.identity !== identity) return { status: 'loading', assets: [] };
   return resolved;
-}
-
-/** 视频只读取当前资源的海报衍生图，不为首页下载或解码原始视频。 */
-function getVideoPosterSource(asset: Asset): ImageThumbnailSource | null {
-  if (asset.mediaType !== 'video' || !asset.contentUrl) return null;
-  const original = resolveUploadUrl(asset.contentUrl, API_BASE_URL);
-  if (!isApiOriginUrl(original, API_BASE_URL, window.location.href)) return null;
-  const parsed = new URL(original, window.location.href);
-  const encodedId = encodeURIComponent(asset.id);
-  const match = /^\/v1\/assets\/([^/]+)(?:\/versions\/([1-9]\d*))?\/content$/.exec(parsed.pathname);
-  if (!match || match[1] !== encodedId) return null;
-  const explicitVersion = match[2] ? Number(match[2]) : undefined;
-  if (
-    explicitVersion !== undefined &&
-    (!Number.isSafeInteger(explicitVersion) || explicitVersion < 1)
-  )
-    return null;
-  const revision = asset.sha256 ? '?v=' + asset.sha256 : '';
-  return {
-    url: resolveUploadUrl(
-      '/v1/assets/' + encodedId + '/derivatives/poster' + revision,
-      API_BASE_URL,
-    ),
-    immutable: false,
-  };
 }
 
 /** 图片复用现有缩略图合同，视频复用同一鉴权缓存读取固定海报。 */

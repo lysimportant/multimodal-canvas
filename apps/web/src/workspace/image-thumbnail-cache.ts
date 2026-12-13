@@ -68,6 +68,27 @@ const cache = new Map<string, CacheEntry>();
 let generation = getAuthSessionGeneration();
 let unsubscribeAuth: (() => void) | undefined;
 
+/** 仅加载同源海报。版本号由服务端校验，历史版本没有海报时绝不回退下载原片。 */
+export function getVideoPosterSource(asset: Asset): ImageThumbnailSource | null {
+  if (asset.mediaType !== 'video' || !asset.contentUrl) return null;
+  const original = resolveUploadUrl(asset.contentUrl, API_BASE_URL);
+  if (!isApiOriginUrl(original, API_BASE_URL, window.location.href)) return null;
+  const { pathname } = new URL(original, window.location.href);
+  const match = /^\/v1\/assets\/([^/]+)(?:\/versions\/([1-9]\d*))?\/content$/.exec(pathname);
+  if (!match || match[1] !== encodeURIComponent(asset.id)) return null;
+  const version = match[2] ? Number(match[2]) : asset.latestVersion;
+  if (version !== undefined && (!Number.isSafeInteger(version) || version < 1)) return null;
+  const query = version
+    ? `?version=${version}`
+    : asset.sha256
+      ? `?v=${encodeURIComponent(asset.sha256)}`
+      : '';
+  return {
+    url: resolveUploadUrl(`/v1/assets/${match[1]}/derivatives/poster${query}`, API_BASE_URL),
+    immutable: false,
+  };
+}
+
 /**
  * 仅应用内图片原文件可派生缩略图；外部 URL、data/blob 和显式衍生图保持原行为。
  * @returns 同一资产版本的统一地址；不支持的来源返回 null，不把凭据写入缓存键。

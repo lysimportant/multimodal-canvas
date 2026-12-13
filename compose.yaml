@@ -135,6 +135,12 @@ services:
 
   api:
     <<: *runtime
+    environment:
+      <<: *runtime-environment
+      OSS_VIDEO_ENABLED: ${OSS_VIDEO_ENABLED:-false}
+      OSS_VIDEO_BUCKET: ${OSS_VIDEO_BUCKET:-}
+      OSS_VIDEO_READ_KEY: ${OSS_VIDEO_READ_KEY:-}
+      OSS_VIDEO_READ_SECRET: ${OSS_VIDEO_READ_SECRET:-}
     image: multimodal-canvas-api:local
     build:
       context: .
@@ -153,6 +159,12 @@ services:
 
   worker:
     <<: *runtime
+    environment:
+      <<: *runtime-environment
+      OSS_VIDEO_ENABLED: ${OSS_VIDEO_ENABLED:-false}
+      OSS_VIDEO_BUCKET: ${OSS_VIDEO_BUCKET:-}
+      OSS_VIDEO_WRITE_KEY: ${OSS_VIDEO_WRITE_KEY:-}
+      OSS_VIDEO_WRITE_SECRET: ${OSS_VIDEO_WRITE_SECRET:-}
     image: multimodal-canvas-worker:local
     build:
       context: .
