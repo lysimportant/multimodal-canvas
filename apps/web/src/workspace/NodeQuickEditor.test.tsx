@@ -124,6 +124,7 @@ const videoNode = {
     enabled: true,
     prompt: '产品旋转展示',
     credentialId: testCredentialId,
+    videoMode: 'omni_reference',
   },
 } as AssetFlowNode;
 
@@ -498,7 +499,7 @@ describe('NodeQuickEditor', () => {
 
   it.each([
     { label: '图片', node: imageNode, settings: ['模型', '媒体参数'] },
-    { label: '视频', node: videoNode, settings: ['模型', '生成模式', '媒体参数'] },
+    { label: '视频', node: videoNode, settings: ['模型', '媒体参数'] },
     { label: '音频', node: audioNode, settings: ['模型', '媒体参数'] },
     {
       label: '文字',
@@ -1943,10 +1944,8 @@ describe('NodeQuickEditor', () => {
 
     await user.click(within(panel).getByRole('button', { name: '收起媒体参数' }));
 
-    await user.click(within(dialog).getByRole('combobox', { name: /生成模式：/ }));
-    expect(
-      screen.getByRole('listbox', { name: '生成模式选项' }).closest('.ant-select-dropdown'),
-    ).toHaveClass('ant-select-dropdown-placement-bottomLeft');
+    expect(within(dialog).getByRole('status', { name: '全能参考' })).toBeInTheDocument();
+    expect(within(dialog).queryByRole('combobox', { name: /生成模式/ })).not.toBeInTheDocument();
 
     // 底部操作栏的生成数量保持向上展开
     await user.click(within(dialog).getByRole('combobox', { name: '生成数量：1份' }));
@@ -4200,57 +4199,63 @@ describe('NodeQuickEditor', () => {
     expect(screen.getByRole('button', { name: '生成' })).toBeEnabled();
   });
 
-  it('为视频节点提供生成模式，并回传显式模式', async () => {
-    const user = userEvent.setup();
+  it('普通全能参考节点显示静态标识，不显示模式下拉或无用切换按钮', () => {
     const onVideoModeChange = vi.fn();
-    render(
-      <NodeQuickEditor
-        {...makeProps({
-          onVideoModeChange,
-          node: {
-            ...videoNode,
-            data: { ...videoNode.data, videoMode: 'first_frame' },
-          } as AssetFlowNode,
-        })}
-      />,
-    );
-    const modeGroup = screen.getByText('生成模式').parentElement as HTMLElement;
-    expect(modeGroup.closest('.node-quick-editor-parameter-popover')).toBeNull();
-    expect(within(modeGroup).getByRole('combobox', { name: '生成模式：首帧' })).toBeInTheDocument();
-    await user.click(within(modeGroup).getByRole('combobox'));
-    expect(selectPopup(modeGroup).getByRole('option', { name: /文生视频/ })).toBeInTheDocument();
-    expect(selectPopup(modeGroup).getByRole('option', { name: /全能参考/ })).toBeInTheDocument();
-    expect(selectPopup(modeGroup).getByRole('option', { name: /视频编辑/ })).toHaveAttribute(
-      'aria-disabled',
-      'false',
-    );
-    await user.click(selectPopup(modeGroup).getByRole('option', { name: /全能参考/ }));
-    expect(onVideoModeChange).toHaveBeenCalledWith('omni_reference');
+    const node = structuredClone(videoNode);
+    render(<NodeQuickEditor {...makeProps({ node, onVideoModeChange })} />);
+
+    expect(screen.getByRole('status', { name: '全能参考' })).toBeInTheDocument();
+    expect(screen.queryByRole('combobox', { name: /生成模式/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '切换到全能参考' })).not.toBeInTheDocument();
+    expect(onVideoModeChange).not.toHaveBeenCalled();
+    expect(node.data.videoMode).toBe('omni_reference');
+  });
+
+  it('历史未写入模式字段的节点按既有默认语义显示，打开时不补写数据', () => {
+    const onVideoModeChange = vi.fn();
+    const node = {
+      ...videoNode,
+      data: { ...videoNode.data, videoMode: undefined },
+    } as AssetFlowNode;
+    render(<NodeQuickEditor {...makeProps({ node, onVideoModeChange })} />);
+
+    expect(screen.getByText(videoModeLabels.text_to_video)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '切换到全能参考' })).toBeInTheDocument();
+    expect(onVideoModeChange).not.toHaveBeenCalled();
+    expect(node.data.videoMode).toBeUndefined();
   });
 
   it.each(['first_frame', 'omni_reference'] as const)(
-    'PT 模型切换到 %s 时保留用户选择的视频比例',
-    async (mode) => {
-      const user = userEvent.setup();
+    'PT 模型 %s 模式保留用户选择的视频比例',
+    (videoMode) => {
       const onParametersChange = vi.fn();
+      const onVideoModeChange = vi.fn();
       const node = {
         ...videoNode,
         data: {
           ...videoNode.data,
           modelAlias: 'seedance2.0-9-3-3-PT',
-          videoMode: 'text_to_video' as const,
+          videoMode,
           parameters: { duration: 5, resolution: '720p', aspectRatio: '16:9' },
         },
       } as AssetFlowNode;
-      render(<NodeQuickEditor {...makeProps({ node, onParametersChange })} />);
-      const modeGroup = screen.getByText('生成模式').parentElement as HTMLElement;
-      await user.click(within(modeGroup).getByRole('combobox'));
-      await user.click(
-        selectPopup(modeGroup).getByRole('option', {
-          name: new RegExp(`^${videoModeLabels[mode]} `),
-        }),
-      );
+      render(<NodeQuickEditor {...makeProps({ node, onParametersChange, onVideoModeChange })} />);
+
+      if (videoMode === 'omni_reference') {
+        expect(screen.getByRole('status', { name: '全能参考' })).toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: '切换到全能参考' })).not.toBeInTheDocument();
+      } else {
+        expect(screen.getByText(videoModeLabels[videoMode])).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: '切换到全能参考' })).toBeInTheDocument();
+      }
+      expect(screen.getByRole('combobox', { name: /视频比例：16:9/ })).toBeInTheDocument();
       expect(onParametersChange).not.toHaveBeenCalled();
+      expect(onVideoModeChange).not.toHaveBeenCalled();
+      expect(node.data.parameters).toEqual({
+        duration: 5,
+        resolution: '720p',
+        aspectRatio: '16:9',
+      });
     },
   );
 
@@ -4312,7 +4317,7 @@ describe('NodeQuickEditor', () => {
     expect(durationCard().getByRole('button', { name: '自动时长', pressed: true })).toBeEnabled();
   });
 
-  it('Doubao Seedance 2.0 切换延长时保留可手动指定的比例', async () => {
+  it('Doubao Seedance 2.0 历史模式切换到全能参考时保留可手动指定的比例', async () => {
     const user = userEvent.setup();
     const onVideoModeChange = vi.fn();
     const onParametersChange = vi.fn();
@@ -4333,10 +4338,13 @@ describe('NodeQuickEditor', () => {
         })}
       />,
     );
-    await user.click(screen.getByRole('combobox', { name: '生成模式：文生视频' }));
-    await user.click(screen.getByRole('option', { name: /视频延长/ }));
+    expect(screen.getByText('文生视频')).toBeInTheDocument();
+    expect(screen.queryByRole('combobox', { name: /生成模式/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '切换到全能参考' }));
     expect(onParametersChange).not.toHaveBeenCalled();
-    expect(onVideoModeChange).toHaveBeenCalledWith('video_extend');
+    expect(onVideoModeChange).toHaveBeenCalledWith('omni_reference');
+    await user.click(screen.getByRole('button', { name: '媒体参数' }));
+    expect(screen.getByRole('combobox', { name: /视频比例：16:9/ })).toBeInTheDocument();
   });
 
   it('为视频节点回传清晰度、比例和秒数，并保留已存尺寸参数', async () => {
@@ -4906,33 +4914,35 @@ describe('用户选择由上游判断模型能力', () => {
     'text_to_video',
     'first_frame',
     'first_last_frame',
-    'omni_reference',
     'video_edit',
     'video_extend',
-  ] as const)('明确选择 %s 模式时不改写时长或比例', async (videoMode) => {
-    const props = makeProps({
-      node: {
-        ...videoNode,
-        data: {
-          ...videoNode.data,
-          modelAlias: 'unknown-model',
-          parameters: { duration: 8.5, aspectRatio: '21:9', custom: true },
-        },
+  ] as const)('历史明确 %s 模式如实显示，且只允许主动切换到全能参考', async (videoMode) => {
+    const onVideoModeChange = vi.fn();
+    const onParametersChange = vi.fn();
+    const node = {
+      ...videoNode,
+      data: {
+        ...videoNode.data,
+        videoMode,
+        parameters: { duration: 8.5, aspectRatio: '21:9', custom: true },
       },
-      onParametersChange: vi.fn(),
-      onVideoModeChange: vi.fn(),
-    });
+    } as AssetFlowNode;
+    const props = makeProps({ node, onVideoModeChange, onParametersChange });
     render(<NodeQuickEditor {...props} />);
-    const modeGroup = screen.getByText('生成模式').parentElement as HTMLElement;
-    const user = userEvent.setup();
-    await user.click(within(modeGroup).getByRole('combobox'));
-    const option = selectPopup(modeGroup).getByRole('option', {
-      name: new RegExp('^' + videoModeLabels[videoMode] + ' '),
-    });
-    expect(option).toHaveAttribute('aria-disabled', 'false');
-    await user.click(option);
-    expect(props.onVideoModeChange).toHaveBeenCalledWith(videoMode);
-    expect(props.onParametersChange).not.toHaveBeenCalled();
+
+    expect(screen.getByText(videoModeLabels[videoMode])).toBeInTheDocument();
+    expect(screen.queryByRole('combobox', { name: /生成模式/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('listbox', { name: '生成模式选项' })).not.toBeInTheDocument();
+    expect(onVideoModeChange).not.toHaveBeenCalled();
+    expect(onParametersChange).not.toHaveBeenCalled();
+    expect(node.data.videoMode).toBe(videoMode);
+    expect(node.data.parameters).toEqual({ duration: 8.5, aspectRatio: '21:9', custom: true });
+
+    await userEvent.setup().click(screen.getByRole('button', { name: '切换到全能参考' }));
+    expect(onVideoModeChange).toHaveBeenCalledExactlyOnceWith('omni_reference');
+    expect(onParametersChange).not.toHaveBeenCalled();
+    expect(node.data.videoMode).toBe(videoMode);
+    expect(node.data.parameters).toEqual({ duration: 8.5, aspectRatio: '21:9', custom: true });
   });
 
   it.each([-1, 1.5, 40, 3600.01])('目录没有可用时长声明也保留并允许 %s 秒', (duration) => {

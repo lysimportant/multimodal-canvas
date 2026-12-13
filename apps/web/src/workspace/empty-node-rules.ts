@@ -34,6 +34,8 @@ export type EmptyNodeRuntimeState = {
   busy?: boolean;
   /** 该节点是否有排队、准备、生成、归档、取消请求中或上传中的操作。 */
   hasActiveRun?: boolean;
+  /** 该节点是否已有任意运行记录；手动免确认删除需保留有记录但无产物的节点。 */
+  hasRunRecord?: boolean;
   /** 该节点是否有保留的结果：当前展示的结果，或最新运行归档出的结果。 */
   hasRetainedOutput?: boolean;
   /** 资源或运行状态尚未读取完成。 */
@@ -55,6 +57,7 @@ export type EmptyNodeRetentionReason =
   | 'has-resource-input'
   | 'has-upstream-input'
   | 'has-active-operation'
+  | 'has-run-record'
   | 'lookup-pending'
   | 'not-a-prompt-node';
 
@@ -93,6 +96,21 @@ export function classifyEmptyPromptNode(
   if (hasPromptContent(node)) return { isEmpty: false, category: 'has-prompt' };
   if (runtime.hasUpstreamInput) return { isEmpty: false, category: 'has-upstream-input' };
   return { isEmpty: true, removable: true, candidate: true };
+}
+
+/**
+ * 手动删除明确指定的提示词节点时，纯连线不算节点自身内容。
+ *
+ * 节点删除会在同一历史事务内移除所有入边和出边；提示词、显式资源引用、素材、
+ * 保留输出、未决查询及忙碌状态仍完全沿用空节点保护规则。整组或全画布清理继续
+ * 使用 `classifyEmptyPromptNode`，因此不会改变其原有上游输入保护。
+ */
+export function classifyEmptyPromptNodeForManualDelete(
+  node: EmptyNodeCandidateInput,
+  runtime: EmptyNodeRuntimeState = {},
+): EmptyNodeVerdict {
+  if (runtime.hasRunRecord) return { isEmpty: false, category: 'has-run-record' };
+  return classifyEmptyPromptNode(node, { ...runtime, hasUpstreamInput: false });
 }
 
 /**
@@ -207,6 +225,7 @@ export const emptyNodeRetentionLabels: Record<EmptyNodeRetentionReason, string> 
   'has-resource-input': '已有参考资源或图生图来源',
   'has-upstream-input': '有有效上游输入',
   'has-active-operation': '有进行中的操作',
+  'has-run-record': '已有运行记录',
   'lookup-pending': '资源或运行状态待查询',
   'not-a-prompt-node': '不是提示词节点',
 };

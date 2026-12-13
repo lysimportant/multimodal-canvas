@@ -49,14 +49,22 @@ export type ConnectedSubmission = {
   canvas: CanvasDocument;
 };
 /** 两种旧数据入口共用同一真实领域结构；无连线模式只用于端口切换。 */
-type ConnectedOptions = { legacyAlias: boolean; connectedEdge: boolean };
+type ConnectedOptions = {
+  legacyAlias: boolean;
+  connectedEdge: boolean;
+  initialVideoMode: 'first_last_frame' | 'omni_reference';
+};
 
 /**
  * 源节点没有 assetId、contentUrl 或 resultAsset，只能从成功历史 run 恢复图片。
  * 旧项目保留缺版本的 resourceRefs 和纯 text 文档，禁止 fixture 自己修复数据。
  * @returns 可独立保存和刷新的内存画布。
  */
-function initialCanvas({ legacyAlias, connectedEdge }: ConnectedOptions): CanvasDocument {
+function initialCanvas({
+  legacyAlias,
+  connectedEdge,
+  initialVideoMode,
+}: ConnectedOptions): CanvasDocument {
   return canvasDocumentSchema.parse({
     revision: 1,
     nodes: [
@@ -72,7 +80,6 @@ function initialCanvas({ legacyAlias, connectedEdge }: ConnectedOptions): Canvas
           mimeType: 'application/octet-stream',
           mode: 'generate',
           enabled: true,
-          stale: false,
           prompt: 'A character standing beside a window.',
           modelAlias: 'synthetic-connected-image',
           credentialId: 'synthetic-connected-credential',
@@ -89,7 +96,7 @@ function initialCanvas({ legacyAlias, connectedEdge }: ConnectedOptions): Canvas
           mediaType: 'video',
           mode: 'generate',
           enabled: true,
-          videoMode: 'omni_reference',
+          videoMode: initialVideoMode,
           modelAlias: 'minimax-h3',
           credentialId: 'synthetic-connected-credential',
           prompt: connectedPrompt,
@@ -281,6 +288,7 @@ async function installConnectedFixture(
         url.origin === webURL.origin &&
         method === 'GET' &&
         ((request.resourceType() === 'document' && path === `/projects/${project.id}`) ||
+          path.startsWith('/brand/') ||
           staticModule)
       ) {
         staticRequests.push(path);
@@ -303,6 +311,21 @@ async function installConnectedFixture(
       return block(route, `禁止访问非合成项目：${method} ${path}`);
     if (method === 'GET' && path === '/v1/auth/me')
       return json(route, { user, expiresAt: new Date(Date.now() + 3_600_000).toISOString() });
+    if (
+      (method === 'GET' && path === '/v1/account/newapi') ||
+      (method === 'POST' && path === '/v1/account/newapi/sync')
+    )
+      return json(route, {
+        account: {
+          issuer: 'https://newapi.example.test',
+          externalUserId: user.id,
+          status: 'active',
+          groups: [
+            { group: 'synthetic', credentialId: 'synthetic-connected-credential', status: 'ready' },
+          ],
+          links: {},
+        },
+      });
     if (method === 'GET' && path === '/v1/projects') return json(route, { projects: [project] });
     if (method === 'GET' && path === `/v1/projects/${project.id}`) return json(route, { project });
     if (path === `/v1/projects/${project.id}/canvas`) {
@@ -373,7 +396,11 @@ async function installConnectedFixture(
     }
     if (
       method === 'GET' &&
-      [2, 9, 10].some((version) => path === `/v1/assets/${asset.id}/versions/${version}/content`)
+      [2, 9, 10].some(
+        (version) =>
+          path === `/v1/assets/${asset.id}/versions/${version}/content` ||
+          path === `/v1/assets/${asset.id}/versions/${version}/derivatives/thumbnail`,
+      )
     )
       return route.fulfill({ contentType: 'image/jpeg', body: imageBytes });
     if (
@@ -474,9 +501,14 @@ export type ConnectedScenario = Awaited<ReturnType<typeof installConnectedFixtur
 export const test = base.extend<ConnectedOptions & { scenario: ConnectedScenario }>({
   legacyAlias: [false, { option: true }],
   connectedEdge: [true, { option: true }],
+  initialVideoMode: ['omni_reference', { option: true }],
   scenario: [
-    async ({ page, baseURL, legacyAlias, connectedEdge }, use, testInfo) => {
-      const scenario = await installConnectedFixture(page, baseURL, { legacyAlias, connectedEdge });
+    async ({ page, baseURL, legacyAlias, connectedEdge, initialVideoMode }, use, testInfo) => {
+      const scenario = await installConnectedFixture(page, baseURL, {
+        legacyAlias,
+        connectedEdge,
+        initialVideoMode,
+      });
       try {
         await use(scenario);
       } finally {

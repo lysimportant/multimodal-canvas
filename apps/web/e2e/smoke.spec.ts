@@ -35,6 +35,14 @@ const project: Project = {
 /** 合成分组凭据只作为模型路由身份，不包含或模拟可用密钥。 */
 const fixtureCredentialId = 'credential-initial';
 
+/** 新视频只显示全能参考标识，不提供其他生成模式的操作入口。 */
+async function expectOmniOnly(editor: Locator) {
+  await expect(editor.getByRole('status', { name: '全能参考', exact: true })).toBeVisible();
+  await expect(editor.getByRole('combobox', { name: /^生成模式：/ })).toHaveCount(0);
+  await expect(editor.getByRole('button', { name: '切换到全能参考' })).toHaveCount(0);
+  await expect(editor.getByText(/^(文生视频|首帧|首尾帧|视频编辑|视频延长)$/)).toHaveCount(0);
+}
+
 const projectPath = `/projects/${project.id}`;
 const validPng = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
@@ -2136,8 +2144,7 @@ test('connects three image references to one video generation node', async ({ pa
   }
 
   await page.getByRole('button', { name: '新建视频生成节点' }).click();
-  await page.getByRole('combobox', { name: /^生成模式：/ }).click();
-  await page.getByRole('option', { name: /^全能参考/ }).click();
+  await expectOmniOnly(page.locator('.node-quick-editor'));
   const videoNode = nodeByLabel(page, '视频生成节点');
   await expect(videoNode).toHaveCount(1);
   const sourceNodes = page.locator('.flow-asset-node:not(.flow-generate-node)');
@@ -2293,8 +2300,7 @@ test('connects mixed text, image, and audio references to one video generation n
   }
 
   await page.getByRole('button', { name: '新建视频生成节点' }).click();
-  await page.getByRole('combobox', { name: /^生成模式：/ }).click();
-  await page.getByRole('option', { name: /^全能参考/ }).click();
+  await expectOmniOnly(page.locator('.node-quick-editor'));
   const videoNode = nodeByLabel(page, '视频生成节点');
   await expect(videoNode).toHaveCount(1);
   const sourceNodes = page.locator('.flow-asset-node:not(.flow-generate-node)');
@@ -2915,9 +2921,7 @@ for (const model of [
   'seedance-2-0-fast-official',
   'seedance-2-0-official',
 ]) {
-  test(`官方视频模式与 Moon 合同 ${model === 'minimax-h3' ? 'Moon ' : ''}${model} 可选择并保存正确参数`, async ({
-    page,
-  }, testInfo) => {
+  test(`新建视频 ${model} 保存全能参考，切换模型不新增模式入口`, async ({ page }, testInfo) => {
     const errors: string[] = [];
     const runRequests: string[] = [];
     page.on('pageerror', (error) => errors.push(error.message));
@@ -2945,6 +2949,18 @@ for (const model of [
       }),
     );
     await page.setViewportSize({ width: 1440, height: 1000 });
+    const savedVideos: CanvasDocument['nodes'][number]['data'][] = [];
+    page.on('request', (request) => {
+      if (
+        request.method() !== 'PATCH' ||
+        new URL(request.url()).pathname !== `/v1/projects/${project.id}/canvas`
+      )
+        return;
+      const canvas = request.postDataJSON() as CanvasDocument;
+      savedVideos.push(
+        ...canvas.nodes.filter((node) => node.data.mediaType === 'video').map((node) => node.data),
+      );
+    });
     await page.goto(projectPath);
     await page.getByRole('button', { name: '新建视频生成节点' }).click();
     await page.getByRole('combobox', { name: /^模型：/ }).click();
@@ -2956,26 +2972,22 @@ for (const model of [
     const editor = page.locator('.node-quick-editor');
     await editor.getByRole('button', { name: '媒体参数', exact: true }).click();
     const panel = page.getByRole('region', { name: '生成参数', exact: true });
-    if (model === 'minimax-h3') {
+    if (model === 'minimax-h3' || model === 'MiniMax-H3') {
+      // 合成目录没有声明能力，两个别名都展示通用参数，模式不由模型名决定。
       await panel.getByRole('combobox', { name: /^视频清晰度：/ }).click();
-      for (const label of ['480P', '768P', '1080P']) {
-        await expect(page.getByRole('option', { name: label, exact: true })).toBeEnabled();
+      const resolutions = page.getByRole('listbox', { name: '视频清晰度选项', exact: true });
+      for (const label of ['360p', '480p', '720p', '768p', '1080p', '1440p', '2160p']) {
+        await expect(resolutions.getByRole('option', { name: label, exact: true })).toBeEnabled();
       }
-      await expect(page.getByRole('option', { name: '2K', exact: true })).toHaveCount(0);
-      await expect(page.getByRole('option', { name: '4K', exact: true })).toHaveCount(0);
-      await page.keyboard.press('Escape');
+      await resolutions.getByRole('option', { name: '2160p', exact: true }).click();
+      await expect(panel.getByRole('combobox', { name: '视频清晰度：2160p' })).toBeVisible();
       await panel.getByRole('combobox', { name: /^视频比例：/ }).click();
       const ratios = page.getByRole('listbox', { name: '视频比例选项', exact: true });
-      for (const ratio of ['16:9', '9:16', '1:1', '2:3', '3:2', '3:4', '4:3', '21:9']) {
+      for (const ratio of ['16:9', '9:16', '1:1', '2:3', '3:2', '3:4', '4:3', '21:9', '自动比例']) {
         await expect(ratios.getByRole('option', { name: new RegExp(`^${ratio}`) })).toBeEnabled();
       }
-      await expect(ratios.getByRole('option', { name: /^自动比例/ })).toHaveCount(0);
       await page.keyboard.press('Escape');
-    } else if (model === 'MiniMax-H3') {
-      await panel.getByRole('combobox', { name: /^视频清晰度：/ }).click();
-      await expect(page.getByRole('option', { name: '768P', exact: true })).toBeVisible();
-      await expect(page.getByRole('option', { name: '2K', exact: true })).toBeVisible();
-      await page.keyboard.press('Escape');
+      await expect.poll(() => savedVideos.at(-1)?.parameters?.resolution).toBe('2160p');
     } else if (model === 'wan3.0-video') {
       const duration = panel.getByRole('button', { name: /^时长（秒）：/ });
       await expect(duration).toHaveAccessibleName('时长（秒）：10 秒');
@@ -2984,7 +2996,7 @@ for (const model of [
       const slider = card.getByRole('slider', { name: '视频时长（秒）', exact: true });
       await expect(slider).toBeVisible();
       await expect(slider).toHaveAttribute('aria-valuemin', '5');
-      await expect(slider).toHaveAttribute('aria-valuemax', '30');
+      await expect(slider).toHaveAttribute('aria-valuemax', '45');
       await expect(slider).toHaveAttribute('aria-orientation', 'horizontal');
       const savedAutomaticDuration = page.waitForResponse(
         (response) =>
@@ -3002,106 +3014,24 @@ for (const model of [
       await expect(duration).toHaveAccessibleName('时长（秒）：自动');
     }
 
-    await editor.getByRole('combobox', { name: /^生成模式：/ }).click();
-    for (const label of ['文生视频', '首帧', '首尾帧', '全能参考']) {
-      await expect(page.getByRole('option', { name: new RegExp(`^${label} `) })).toBeEnabled();
-    }
-    for (const label of ['视频编辑', '视频延长']) {
-      const option = page.getByRole('option', { name: new RegExp(`^${label} `) });
-      if (model === 'MiniMax-H3' || model === 'minimax-h3') await expect(option).toBeDisabled();
-      else await expect(option).toBeEnabled();
-    }
-    await page.getByRole('option', { name: /^全能参考 / }).click();
-    await expect(editor.getByRole('combobox', { name: '生成模式：全能参考' })).toBeVisible();
-    if (model === 'minimax-h3') {
-      await editor.getByRole('button', { name: '媒体参数', exact: true }).click();
-      await panel.getByRole('combobox', { name: /^视频清晰度：/ }).click();
-      for (const label of ['480P', '768P', '1080P', '2K', '4K']) {
-        await expect(page.getByRole('option', { name: label, exact: true })).toBeEnabled();
-      }
-      await page.getByRole('option', { name: '4K', exact: true }).click();
-      await expect(panel.getByRole('combobox', { name: '视频清晰度：4K' })).toBeVisible();
-    } else if (model !== 'MiniMax-H3') {
-      if (model.includes('2-5')) {
-        await editor.getByRole('combobox', { name: /^生成模式：/ }).click();
-        const savedFrames = page.waitForResponse(
-          (response) =>
-            response.request().method() === 'PATCH' &&
-            new URL(response.url()).pathname === `/v1/projects/${project.id}/canvas` &&
-            (response.request().postDataJSON() as CanvasDocument).nodes.some(
-              (node) => node.data.videoMode === 'first_last_frame',
-            ),
-        );
-        await page.getByRole('option', { name: /^首尾帧 / }).click();
-        const framesCanvas = ((await (await savedFrames).json()) as { canvas: CanvasDocument })
-          .canvas;
-        expect(framesCanvas.nodes.at(-1)?.data.parameters?.aspectRatio).toBe('adaptive');
-      }
-      const moonSeedance = model.startsWith('seedance-2-0-');
-      if (moonSeedance) {
-        await editor.getByRole('combobox', { name: /^生成模式：/ }).click();
-        const savedEdit = page.waitForResponse(
-          (response) =>
-            response.request().method() === 'PATCH' &&
-            new URL(response.url()).pathname === `/v1/projects/${project.id}/canvas` &&
-            (response.request().postDataJSON() as CanvasDocument).nodes.some(
-              (node) => node.data.videoMode === 'video_edit',
-            ),
-        );
-        await page.getByRole('option', { name: /^视频编辑 / }).click();
-        const editCanvas = ((await (await savedEdit).json()) as { canvas: CanvasDocument }).canvas;
-        expect(editCanvas.nodes.at(-1)?.data.parameters).toMatchObject({
-          duration: -1,
-          aspectRatio: 'adaptive',
-        });
-
-        await editor.getByRole('combobox', { name: /^生成模式：/ }).click();
-        const savedExtend = page.waitForResponse(
-          (response) =>
-            response.request().method() === 'PATCH' &&
-            new URL(response.url()).pathname === `/v1/projects/${project.id}/canvas` &&
-            (response.request().postDataJSON() as CanvasDocument).nodes.some(
-              (node) => node.data.videoMode === 'video_extend',
-            ),
-        );
-        await page.getByRole('option', { name: /^视频延长 / }).click();
-        const extendCanvas = ((await (await savedExtend).json()) as { canvas: CanvasDocument })
-          .canvas;
-        expect(extendCanvas.nodes.at(-1)?.data.parameters).toMatchObject({
-          duration: 10,
-          aspectRatio: 'adaptive',
-        });
-      } else {
-        await editor.getByRole('combobox', { name: /^生成模式：/ }).click();
-        const nextMode = model.includes('2-5') ? 'video_edit' : 'video_extend';
-        const saved = page.waitForResponse(
-          (response) =>
-            response.request().method() === 'PATCH' &&
-            new URL(response.url()).pathname === `/v1/projects/${project.id}/canvas` &&
-            (response.request().postDataJSON() as CanvasDocument).nodes.some(
-              (node) => node.data.videoMode === nextMode,
-            ),
-        );
-        await page
-          .getByRole('option', {
-            name: nextMode === 'video_edit' ? /^视频编辑 / : /^视频延长 /,
-          })
-          .click();
-        const canvas = ((await (await saved).json()) as { canvas: CanvasDocument }).canvas;
-        if (model === 'doubao-seedance-2-0-260128') {
-          expect(canvas.nodes.at(-1)?.data.parameters?.aspectRatio).toBeUndefined();
-        } else if (model === 'wan3.0-video') {
-          expect(canvas.nodes.at(-1)?.data.parameters).toMatchObject({
-            duration: -1,
-            aspectRatio: 'adaptive',
-          });
-        } else {
-          expect(canvas.nodes.at(-1)?.data.parameters?.aspectRatio).toBe('adaptive');
-        }
-        if (nextMode === 'video_edit')
-          expect(canvas.nodes.at(-1)?.data.parameters?.duration).toBe(-1);
-      }
-    }
+    await expectOmniOnly(editor);
+    await expect.poll(() => savedVideos.at(-1)?.modelAlias).toBe(model);
+    expect(savedVideos.every((data) => data.videoMode === 'omni_reference')).toBe(true);
+    const savedParameters = savedVideos.at(-1)?.parameters;
+    if (model === 'wan3.0-video') expect(savedParameters?.duration).toBe(-1);
+    const restored = page.waitForResponse(
+      (response) =>
+        response.request().method() === 'GET' &&
+        new URL(response.url()).pathname === `/v1/projects/${project.id}/canvas`,
+    );
+    await page.reload();
+    const restoredCanvas = (await (await restored).json()) as { canvas: CanvasDocument };
+    const restoredVideo = restoredCanvas.canvas.nodes.at(-1)!.data;
+    expect(restoredVideo.videoMode).toBe('omni_reference');
+    expect(restoredVideo.modelAlias).toBe(model);
+    expect(restoredVideo.parameters).toEqual(savedParameters);
+    await nodeByLabel(page, '视频生成节点').click();
+    await expectOmniOnly(editor);
     const screenshotPath = testInfo.outputPath('official-video-mode.png');
     await page.screenshot({ path: screenshotPath, animations: 'disabled' });
     await testInfo.attach('official-video-mode', {
@@ -3148,9 +3078,7 @@ test('Moon 视频合同只允许已映射模式提交 Mock 生成', async ({ pag
     await editor.getByRole('combobox', { name: /^模型：/ }).click();
     await page.getByRole('option', { name: modelAlias, exact: true }).click();
     await editor.getByRole('textbox', { name: '提示词' }).fill(`Mock preview for ${modelAlias}`);
-    const mode = editor.getByRole('combobox', { name: /^生成模式：/ });
-    await mode.click();
-    await page.getByRole('option', { name: /^全能参考 / }).click();
+    await expectOmniOnly(editor);
     return editor;
   };
 
@@ -3189,10 +3117,8 @@ test('Moon 视频合同只允许已映射模式提交 Mock 生成', async ({ pag
   const model = grokEditor.getByRole('combobox', { name: /^模型：/ });
   await model.click();
   await page.getByRole('option', { name: 'unverified-video-model', exact: true }).click();
-  await expect(grokEditor.getByRole('combobox', { name: '生成模式：全能参考' })).toBeVisible();
+  await expectOmniOnly(grokEditor);
   await expect(grokEditor.getByRole('button', { name: '生成', exact: true })).toBeDisabled();
-  await grokEditor.getByRole('combobox', { name: /^生成模式：/ }).click();
-  await expect(page.getByRole('option', { name: /^全能参考 / })).toBeDisabled();
   expect(runRequests).toHaveLength(2);
   expect(errors).toEqual([]);
 });

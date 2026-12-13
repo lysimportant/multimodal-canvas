@@ -49,6 +49,7 @@ import {
 } from 'lucide-react';
 import {
   ReactFlowProvider,
+  applyEdgeChanges,
   applyNodeChanges,
   useEdgesState,
   useNodesState,
@@ -144,6 +145,7 @@ import { projectGenerationBatches } from './workspace/generation-batch-view';
 import {
   addNodeResourceReference,
   attachUploadedNodeResource,
+  disconnectCanvasEdges,
   removeNodeResourceReference,
   reorderNodeResources,
   type NodeResourceIdentity,
@@ -180,6 +182,7 @@ import { ReversePromptPanel } from './workspace/ReversePromptPanel';
 import { prepareGenerationRequests } from './generation-client';
 import { isUnknownVideoSubmission } from './FailureDiagnostics';
 import {
+  classifyEmptyPromptNodeForManualDelete,
   collectEmptyNodeCandidates,
   hasRetainedResult,
   isActiveRunStatus,
@@ -637,6 +640,7 @@ function buildEmptyNodeRuntimeState(input: {
     return {
       busy: input.contentLocks.has(node.id),
       hasActiveRun: isActiveRunStatus(run?.status) || input.runLocks.has(node.id),
+      hasRunRecord: Boolean(run),
       // 展示解绑不等于内容删除：节点当前展示的结果、或最新运行归档出的结果，都说明这里
       // 有用户内容，清空空节点时必须保留；解绑只影响节点回显，资产仍可从资产库查看。
       hasRetainedOutput: Boolean(node.data.resultAsset?.assetId) || hasRetainedResult(run?.result),
@@ -1823,15 +1827,93 @@ function WorkspaceApp({
     [rememberHistory, setNodes],
   );
 
+  /** 先验证并纯计算手动断线结果；忙碌目标或坏引用时由调用方整批拒绝。 */
+  const prepareManualEdgeDisconnect = useCallback(
+    (requestedEdgeIds: ReadonlySet<string>) => {
+      const existingEdgeIds = new Set(
+        edgesRef.current.filter((edge) => requestedEdgeIds.has(edge.id)).map((edge) => edge.id),
+      );
+      const targetIds = new Set(
+        edgesRef.current.filter((edge) => existingEdgeIds.has(edge.id)).map((edge) => edge.target),
+      );
+      const busyTargets = nodesRef.current.filter(
+        (node) => targetIds.has(node.id) && isNodeBusy(node.id),
+      );
+      if (busyTargets.length > 0) {
+        const busyTargetIds = new Set(busyTargets.map((node) => node.id));
+        return {
+          ok: false as const,
+          reason: 'busy' as const,
+          blockedEdgeIds: new Set(
+            edgesRef.current
+              .filter((edge) => existingEdgeIds.has(edge.id) && busyTargetIds.has(edge.target))
+              .map((edge) => edge.id),
+          ),
+          message: `${busyTargets.map((node) => `「${node.data.label || node.id}」`).join('、')}正在运行或保存，暂不能断开连线。`,
+        };
+      }
+      try {
+        return {
+          ok: true as const,
+          result: disconnectCanvasEdges(
+            nodesRef.current,
+            edgesRef.current,
+            assets,
+            existingEdgeIds,
+          ),
+        };
+      } catch (error) {
+        return {
+          ok: false as const,
+          reason: 'error' as const,
+          message: error instanceof Error ? `断开连线失败：${error.message}` : '断开连线失败',
+        };
+      }
+    },
+    [assets, isNodeBusy],
+  );
+
   const handleEdgesChange: OnEdgesChange<FlowEdge> = useCallback(
-    (changes) => {
-      if (changes.some((change) => ['add', 'remove', 'replace'].includes(change.type))) {
+    (incomingChanges) => {
+      let changes = incomingChanges;
+      const removedEdgeIds = new Set(
+        changes.flatMap((change) => (change.type === 'remove' ? [change.id] : [])),
+      );
+      if (removedEdgeIds.size > 0) {
+        const nonRemovalChanges = changes.filter((change) => change.type !== 'remove');
+        const prepared = prepareManualEdgeDisconnect(removedEdgeIds);
+        if (!prepared.ok) {
+          setNotice({ kind: 'error', message: prepared.message });
+          changes = nonRemovalChanges;
+        } else if (prepared.result.changed) {
+          try {
+            const nextEdges = applyEdgeChanges(nonRemovalChanges, prepared.result.edges);
+            rememberHistory();
+            nodesRef.current = prepared.result.nodes;
+            edgesRef.current = nextEdges;
+            setNodes(prepared.result.nodes);
+            setEdges(nextEdges);
+            canvasDirtyRef.current = true;
+            return;
+          } catch (error) {
+            setNotice({
+              kind: 'error',
+              message: error instanceof Error ? `断开连线失败：${error.message}` : '断开连线失败',
+            });
+            changes = nonRemovalChanges;
+          }
+        } else {
+          changes = nonRemovalChanges;
+        }
+      }
+      if (changes.length === 0) return;
+      if (changes.some((change) => ['add', 'replace'].includes(change.type))) {
         canvasDirtyRef.current = true;
         rememberHistory();
       }
       applyEdgesChange(changes);
     },
-    [applyEdgesChange, rememberHistory],
+    [applyEdgesChange, prepareManualEdgeDisconnect, rememberHistory, setEdges, setNodes, setNotice],
   );
 
   const updateAsset = useCallback(
@@ -2884,8 +2966,8 @@ function WorkspaceApp({
             ...(previous?.inferenceStrength
               ? { inferenceStrength: previous.inferenceStrength }
               : {}),
-            ...(mediaType === 'video' ? { videoMode: 'omni_reference' as const } : {}),
             ...(dataOverrides ?? {}),
+            ...(mediaType === 'video' ? { videoMode: 'omni_reference' as const } : {}),
             createdAt: new Date().toISOString(),
           },
           model,
@@ -3314,11 +3396,40 @@ function WorkspaceApp({
    * 资源、版本或连线无效时整次拒绝；新节点和所有来源边共用一次撤销。
    */
   const handleAddSelectionGenerateNode = useCallback(
-    (mediaType: MediaType, position: { x: number; y: number }) => {
-      const selected = projectGenerationBatches(nodesRef.current, []).nodes.filter(
-        (node) => node.selected && !node.hidden,
-      );
+    (
+      mediaType: MediaType,
+      position: { x: number; y: number },
+      options?: { sourceIds?: readonly string[]; selectCreatedNode?: boolean },
+    ) => {
       try {
+        const visibleNodes = projectGenerationBatches(nodesRef.current, []).nodes.filter(
+          (node) => !node.hidden,
+        );
+        let selected: AssetFlowNode[];
+        if (options?.sourceIds !== undefined) {
+          if (
+            options.sourceIds.length < 2 ||
+            new Set(options.sourceIds).size !== options.sourceIds.length
+          ) {
+            throw new Error('选区中的来源无效，请重新选择后重试');
+          }
+          const visibleNodesById = new Map(visibleNodes.map((node) => [node.id, node]));
+          const resolvedSources = options.sourceIds.map((sourceId) =>
+            visibleNodesById.get(sourceId),
+          );
+          if (resolvedSources.some((source) => !source)) {
+            throw new Error('选区中的来源已不存在或不可见，请重新选择后重试');
+          }
+          selected = resolvedSources as AssetFlowNode[];
+          const disabledSource = selected.find((source) => source.data.enabled === false);
+          if (disabledSource) {
+            throw new Error(
+              `「${disabledSource.data.label}」已停用，请先启用后再创建全能参考视频节点`,
+            );
+          }
+        } else {
+          selected = visibleNodes.filter((node) => node.selected);
+        }
         const promptDocument = createSelectedNodesPromptDocument(selected, assets);
         const node = createGenerateNode(mediaType, position, {
           promptDocument,
@@ -3328,10 +3439,17 @@ function WorkspaceApp({
         // 先验证完整图，再一起写入，不能留下缺来源边的半成品节点。
         const elevatedNode = {
           ...node,
-          selected: false,
+          selected: options?.selectCreatedNode === true,
           zIndex: getNextElevatedNodeZIndex(nodesRef.current),
         };
-        const next = [...nodesRef.current, elevatedNode];
+        const next = [
+          ...nodesRef.current.map((current) =>
+            options?.selectCreatedNode && current.selected
+              ? { ...current, selected: false }
+              : current,
+          ),
+          elevatedNode,
+        ];
         const nextEdges = [...edgesRef.current];
         for (const source of selected) {
           const validation = validateResolvedCanvasConnection(
@@ -3362,6 +3480,10 @@ function WorkspaceApp({
         });
         nodesRef.current = next;
         edgesRef.current = nextEdges;
+        if (options?.selectCreatedNode) {
+          setSelectedGroupId(null);
+          setSelectedNodeId(node.id);
+        }
         setNodes(next);
         setEdges(nextEdges);
         canvasDirtyRef.current = true;
@@ -3369,9 +3491,9 @@ function WorkspaceApp({
         setNotice({
           kind: nodePreferenceNoticeRef.current ? 'error' : 'success',
           message:
-            '已引用 ' +
-            count +
-            ' 个资源新建节点并连线，原选区保留，未开始生成' +
+            (options?.sourceIds !== undefined
+              ? `已引用 ${count} 个资源创建全能参考视频并连线，未开始生成`
+              : '已引用 ' + count + ' 个资源新建节点并连线，原选区保留，未开始生成') +
             (nodePreferenceNoticeRef.current ? '；' + nodePreferenceNoticeRef.current : ''),
         });
       } catch (error) {
@@ -3398,6 +3520,22 @@ function WorkspaceApp({
    */
   const handleAddConnectedGenerateNode = useCallback(
     (request: ConnectedGenerateNodeRequest) => {
+      if (request.selectedSourceIds !== undefined) {
+        if (
+          request.mediaType !== 'video' ||
+          request.videoMode !== 'omni_reference' ||
+          request.handleType !== 'source' ||
+          !request.selectedSourceIds.includes(request.existingNodeId)
+        ) {
+          setNotice({ kind: 'error', message: '多选全能参考来源无效，请重新选择后重试' });
+          return;
+        }
+        handleAddSelectionGenerateNode('video', request.position, {
+          sourceIds: request.selectedSourceIds,
+          selectCreatedNode: true,
+        });
+        return;
+      }
       const existing = nodesRef.current.find((node) => node.id === request.existingNodeId);
       if (!existing) return;
       let node: AssetFlowNode;
@@ -3410,10 +3548,17 @@ function WorkspaceApp({
         });
         return;
       }
-      if (request.mediaType === 'video' && request.videoMode) {
-        node.data = { ...node.data, videoMode: request.videoMode };
-      }
-      const connection = buildConnectedGenerateNodeConnection(request, node.id, existing);
+      const connectionRequest =
+        request.mediaType === 'video'
+          ? {
+              ...request,
+              videoMode: 'omni_reference' as const,
+              ...(request.handleType === 'source' && existing.data.mediaType === 'image'
+                ? { role: 'referenceImage' as const }
+                : {}),
+            }
+          : request;
+      const connection = buildConnectedGenerateNodeConnection(connectionRequest, node.id, existing);
       const validation = validateCanvasConnection(
         connection,
         [...nodesRef.current, node],
@@ -3442,7 +3587,13 @@ function WorkspaceApp({
           : { kind: 'success', message: `${request.label}已创建并连线` },
       );
     },
-    [appendNodesAndSelect, createGenerateNode, rememberHistory, setEdges],
+    [
+      appendNodesAndSelect,
+      createGenerateNode,
+      handleAddSelectionGenerateNode,
+      rememberHistory,
+      setEdges,
+    ],
   );
 
   /**
@@ -4205,18 +4356,99 @@ function WorkspaceApp({
         return true;
       }
       if (selectedNodeIds.size === 0) {
+        const prepared = prepareManualEdgeDisconnect(selectedEdgeIds);
+        if (!prepared.ok) {
+          setNotice({ kind: 'error', message: prepared.message });
+          return true;
+        }
+        if (!prepared.result.changed) return true;
         rememberHistory();
-        const remainingEdges = edgesRef.current.filter((edge) => !selectedEdgeIds.has(edge.id));
+        nodesRef.current = prepared.result.nodes;
+        const remainingEdges = prepared.result.edges;
         edgesRef.current = remainingEdges;
+        setNodes(prepared.result.nodes);
         setEdges(remainingEdges);
         canvasDirtyRef.current = true;
         return true;
       }
       const removableNodes = nodesRef.current.filter((node) => selectedNodeIds.has(node.id));
+      const resolveEmptyNodeRuntime = buildEmptyNodeRuntimeState({
+        edges: edgesRef.current,
+        nodes: nodesRef.current,
+        runRecords: runRecordsRef.current,
+        pendingUpdateNodeIds: pendingRunUpdateRef.current,
+        contentLocks: nodeContentLocksRef.current,
+        runLocks: nodeRunLocksRef.current,
+      });
       const { deletableAssetIds, sharedAssetIds } = collectDeletableNodeAssets(
         removableNodes,
         nodesRef.current,
       );
+      // 只有全选目标均为空模板且无待删/共享素材时才绕过确认；混合选择沿用原流程。
+      if (
+        blockedNodes.length === 0 &&
+        removableNodes.length > 0 &&
+        removableNodes.length === requestedNodeIds.size &&
+        deletableAssetIds.length === 0 &&
+        sharedAssetIds.length === 0 &&
+        removableNodes.every(
+          (node) =>
+            classifyEmptyPromptNodeForManualDelete(node, resolveEmptyNodeRuntime(node)).isEmpty,
+        )
+      ) {
+        const independentSelectedEdgeIds = new Set(
+          edgesRef.current
+            .filter(
+              (edge) =>
+                selectedEdgeIds.has(edge.id) &&
+                !selectedNodeIds.has(edge.source) &&
+                !selectedNodeIds.has(edge.target),
+            )
+            .map((edge) => edge.id),
+        );
+        const prepared = prepareManualEdgeDisconnect(independentSelectedEdgeIds);
+        if (!prepared.ok) {
+          setNotice({ kind: 'error', message: prepared.message });
+          return true;
+        }
+        const remainingNodes = prepared.result.nodes.filter(
+          (node) => !selectedNodeIds.has(node.id),
+        );
+        const remainingEdges = prepared.result.edges.filter(
+          (edge) => !selectedNodeIds.has(edge.source) && !selectedNodeIds.has(edge.target),
+        );
+        const remainingGroups = pruneGroupMembers(
+          groupsRef.current,
+          remainingNodes.map((node) => node.id),
+        );
+        const removedEdgeCount = edgesRef.current.length - remainingEdges.length;
+        rememberHistory();
+        recordOperationLog(authUser?.id, {
+          category: 'canvas',
+          action: '删除节点',
+          projectId: initialProject.id,
+          nodeIds: removableNodes.map((node) => node.id),
+          nodeTypes: removableNodes.map((node) => node.data.mediaType),
+          count: removableNodes.length,
+        });
+        nodesRef.current = remainingNodes;
+        edgesRef.current = remainingEdges;
+        groupsRef.current = remainingGroups;
+        setNodes(remainingNodes);
+        setEdges(remainingEdges);
+        setGroups(remainingGroups);
+        setSelectedNodeId((current) => (current && selectedNodeIds.has(current) ? null : current));
+        if (promptDialogRef.current && selectedNodeIds.has(promptDialogRef.current.nodeId)) {
+          promptRequestRef.current += 1;
+          setPromptDialog(undefined);
+        }
+        canvasDirtyRef.current = true;
+        setNotice({
+          kind: 'success',
+          message: `已从画布移除 ${removableNodes.length} 个空节点及 ${removedEdgeCount} 条关联连线。项目资源库中的素材与生成结果仍保留，可通过撤销恢复。`,
+        });
+        return true;
+      }
       setDeleteConfirmation({
         kind: removableNodes.length === 1 ? 'single-node' : 'multi-node',
         nodeIds: removableNodes.map((node) => node.id),
@@ -4228,7 +4460,17 @@ function WorkspaceApp({
       });
       return true;
     },
-    [isNodeBusy, rememberHistory, setEdges, setNotice],
+    [
+      authUser?.id,
+      initialProject.id,
+      isNodeBusy,
+      rememberHistory,
+      setEdges,
+      setGroups,
+      setNodes,
+      setNotice,
+      prepareManualEdgeDisconnect,
+    ],
   );
 
   /** 请求删除分组及组内全部节点与关联素材；若组内存在运行中节点则拒绝删除。 */
@@ -4288,6 +4530,24 @@ function WorkspaceApp({
         setDeleteConfirmation(null);
         return;
       }
+      const selectedNodeIds = new Set(liveTargets.map((node) => node.id));
+      const selectedEdgeIds = new Set(pending.edgeIds);
+      const independentSelectedEdgeIds = new Set(
+        edgesRef.current
+          .filter(
+            (edge) =>
+              selectedEdgeIds.has(edge.id) &&
+              !selectedNodeIds.has(edge.source) &&
+              !selectedNodeIds.has(edge.target),
+          )
+          .map((edge) => edge.id),
+      );
+      const edgeDisconnectPreflight = prepareManualEdgeDisconnect(independentSelectedEdgeIds);
+      if (!edgeDisconnectPreflight.ok) {
+        setNotice({ kind: 'error', message: edgeDisconnectPreflight.message });
+        setDeleteConfirmation(null);
+        return;
+      }
       const { deletableAssetIds } = collectDeletableNodeAssets(liveTargets, nodesRef.current);
       let deletedAssetCount = 0;
       if (deletableAssetIds.length > 0) {
@@ -4300,8 +4560,20 @@ function WorkspaceApp({
           return;
         }
       }
-      const selectedNodeIds = new Set(liveTargets.map((node) => node.id));
-      const selectedEdgeIds = new Set(pending.edgeIds);
+      let edgeDisconnectError: string | undefined;
+      let currentNodes = nodesRef.current;
+      let currentEdges = edgesRef.current;
+      if (independentSelectedEdgeIds.size > 0) {
+        // 永久删除可能异步等待很久；必须基于等待后最新图重新同步引用，不能写回预检快照。
+        const latestDisconnect = prepareManualEdgeDisconnect(independentSelectedEdgeIds);
+        if (latestDisconnect.ok) {
+          currentNodes = latestDisconnect.result.nodes;
+          currentEdges = latestDisconnect.result.edges;
+        } else {
+          // 素材删除已成功，节点删除仍须完成；断线失败时保留独立边及其绑定，避免半断开。
+          edgeDisconnectError = latestDisconnect.message;
+        }
+      }
       if (liveTargets.length > 0) {
         recordOperationLog(authUser?.id, {
           category: 'canvas',
@@ -4313,12 +4585,9 @@ function WorkspaceApp({
         });
       }
       rememberHistory();
-      const remainingNodes = nodesRef.current.filter((node) => !selectedNodeIds.has(node.id));
-      const remainingEdges = edgesRef.current.filter(
-        (edge) =>
-          !selectedEdgeIds.has(edge.id) &&
-          !selectedNodeIds.has(edge.source) &&
-          !selectedNodeIds.has(edge.target),
+      const remainingNodes = currentNodes.filter((node) => !selectedNodeIds.has(node.id));
+      const remainingEdges = currentEdges.filter(
+        (edge) => !selectedNodeIds.has(edge.source) && !selectedNodeIds.has(edge.target),
       );
       const baseGroups =
         pending.kind === 'group' && pending.groupId
@@ -4345,21 +4614,25 @@ function WorkspaceApp({
         : '';
       if (pending.kind === 'group') {
         setNotice({
-          kind: 'success',
-          message: `已删除分组「${pending.groupName ?? ''}」（含 ${liveTargets.length} 个节点）${
-            deletedAssetCount > 0
-              ? `，并永久删除 ${deletedAssetCount} 项关联素材`
-              : '。项目资源库中的素材与生成结果仍保留'
-          }。`,
+          kind: edgeDisconnectError ? 'error' : 'success',
+          message: edgeDisconnectError
+            ? `已删除分组「${pending.groupName ?? ''}」及 ${liveTargets.length} 个节点，但${edgeDisconnectError}。`
+            : `已删除分组「${pending.groupName ?? ''}」（含 ${liveTargets.length} 个节点）${
+                deletedAssetCount > 0
+                  ? `，并永久删除 ${deletedAssetCount} 项关联素材`
+                  : '。项目资源库中的素材与生成结果仍保留'
+              }。`,
         });
       } else {
         setNotice({
-          kind: pending.blockedLabels.length ? 'error' : 'success',
-          message: `已从画布移除 ${liveTargets.length} 个节点及关联连线${
-            deletedAssetCount > 0
-              ? `，并永久删除 ${deletedAssetCount} 项关联素材`
-              : '。项目资源库中的素材与生成结果仍保留，可从右侧项目资源重新添加'
-          }。${skipped}`,
+          kind: pending.blockedLabels.length || edgeDisconnectError ? 'error' : 'success',
+          message: edgeDisconnectError
+            ? `已从画布移除 ${liveTargets.length} 个节点及其关联连线，但${edgeDisconnectError}。${skipped}`
+            : `已从画布移除 ${liveTargets.length} 个节点及关联连线${
+                deletedAssetCount > 0
+                  ? `，并永久删除 ${deletedAssetCount} 项关联素材`
+                  : '。项目资源库中的素材与生成结果仍保留，可从右侧项目资源重新添加'
+              }。${skipped}`,
         });
       }
     } catch (error) {
@@ -4374,6 +4647,7 @@ function WorkspaceApp({
     deleteConfirmation,
     initialProject.id,
     isNodeBusy,
+    prepareManualEdgeDisconnect,
     permanentlyDeleteAssetIds,
     rememberHistory,
     setEdges,
@@ -5213,13 +5487,7 @@ function WorkspaceApp({
             extraData.imageEditSource = imageEditSource;
           } else if (mediaType === 'video') {
             extraData.completionAction = 'none';
-            const frameNode = findReadyFinalFrameImageNode(
-              source,
-              nodesRef.current,
-              runRecordsRef.current[source.id],
-            );
-            if (frameNode) extraData.videoMode = 'first_frame';
-            else if (source.data.videoMode) extraData.videoMode = source.data.videoMode;
+            extraData.videoMode = 'omni_reference';
           }
 
           const child = createGenerateNode(mediaType, position, extraData);
@@ -5272,9 +5540,9 @@ function WorkspaceApp({
                   existingNodeId: frameNode.id,
                   handleType: 'source',
                   handleId: 'output:image',
-                  role: 'firstFrame',
-                  label: '视频首帧节点',
-                  videoMode: 'first_frame',
+                  role: 'referenceImage',
+                  label: '视频参考图节点',
+                  videoMode: 'omni_reference',
                 },
                 child.id,
                 frameNode,

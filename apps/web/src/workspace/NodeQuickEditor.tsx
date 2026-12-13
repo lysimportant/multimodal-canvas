@@ -49,9 +49,7 @@ import {
   resolveImageOutputParameters,
   isValidGenerationCount,
   resolveVideoCompletionAction,
-  videoModeDescriptions,
   videoModeLabels,
-  videoModes,
   videoPromptTokenFamilyForModel,
 } from '@multimodal-canvas/domain';
 import { renderPromptDocument } from '@multimodal-canvas/domain';
@@ -976,22 +974,38 @@ export function NodeQuickEditor({
   /** 切换模式只保存用户选择，不改写已保存的媒体参数。 */
   const changeVideoMode = (nextMode: VideoMode) => onVideoModeChange?.(nextMode);
 
-  /** 视频模式在快速编辑器控制栏常驻，避免用户为切换模式打开参数页。 */
+  /** 普通视频节点固定使用全能参考；只回显历史明确模式，并允许用户迁移到全能参考。 */
+  const currentVideoMode = displayVideoMode(node.data, connectedInputRoles);
   const videoModeEditor =
-    node.data.mediaType === 'video' && !isRecreation ? (
-      <NodeParameterSelect
-        label="生成模式"
-        value={displayVideoMode(node.data, connectedInputRoles)}
-        options={videoModes.map((mode) => ({
-          value: mode,
-          label: videoModeLabels[mode],
-          description: videoModeDescriptions[mode],
-        }))}
-        onChange={(value) => changeVideoMode(value as VideoMode)}
-        className="node-quick-editor-select-group node-quick-editor-video-mode"
-        placement={topPopupPlacement}
-      />
-    ) : null;
+    node.data.mediaType !== 'video' || isRecreation ? null : currentVideoMode ===
+      'omni_reference' ? (
+      <span
+        className="compact-select node-quick-editor-video-mode-static"
+        role="status"
+        aria-label="全能参考"
+      >
+        全能参考
+      </span>
+    ) : (
+      <div
+        className="compact-select node-quick-editor-video-mode-legacy"
+        role="group"
+        aria-label="生成模式"
+      >
+        <span className="compact-select-label">生成模式</span>
+        <span className="node-quick-editor-video-mode-current">
+          {videoModeLabels[currentVideoMode]}
+        </span>
+        <Button
+          type="button"
+          className="node-quick-editor-video-mode-switch"
+          disabled={!onVideoModeChange}
+          onClick={() => changeVideoMode('omni_reference')}
+        >
+          切换到全能参考
+        </Button>
+      </div>
+    );
 
   const mediaParameterEditor = (
     <div className="node-quick-editor-media-settings">

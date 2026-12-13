@@ -283,6 +283,12 @@
   visibility: visible;
 }
 
+/* 多选拖动框原本位于 viewport 之上，会截住选中节点的连接端口。
+   viewport 自身仍不接收指针事件：节点可正常命中，节点间空白仍交给框选层拖动整组。 */
+.canvas-area.is-selection-mode .react-flow__viewport {
+  z-index: 4;
+}
+
 /* 选区模式只暂停悬浮操作栏；外框、预览、端口和尺寸维持原有布局。 */
 .canvas-area.is-selection-mode .flow-asset-node > .flow-node-header.flow-node-floating-controls,
 .flow-asset-node[data-selection-mode='true'] > .flow-node-header.flow-node-floating-controls {

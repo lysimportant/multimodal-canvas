@@ -4,6 +4,7 @@ import type { AssetFlowNode, FlowEdge } from '../canvas-utils';
 import {
   addNodeResourceReference,
   attachUploadedNodeResource,
+  disconnectCanvasEdges,
   removeNodeResourceReference,
   reorderNodeResources,
 } from './node-resource-actions';
@@ -1203,5 +1204,288 @@ describe('参考操作不覆盖节点回显', () => {
       { assetId: 'manual-image', assetVersion: 3 },
     ]);
     expect(data.resourceRefs).toHaveLength(1);
+  });
+});
+
+describe('disconnectCanvasEdges', () => {
+  it('仅移除指定连线；清除版本绑定并保留原文及独立手动上传引用', () => {
+    const destination = target();
+    const document: PromptDocument = {
+      version: 1,
+      blocks: [
+        { type: 'text', text: '开头 ' },
+        {
+          type: 'mention',
+          mentionId: 'a-one',
+          assetId: 'a',
+          assetVersion: 1,
+          label: '原图',
+          entityName: '主角',
+          mediaType: 'image',
+        },
+        { type: 'text', text: ' 与 ' },
+        {
+          type: 'mention',
+          mentionId: 'a-two',
+          assetId: 'a',
+          assetVersion: 2,
+          label: '新图',
+          entityName: '新版',
+          mediaType: 'image',
+        },
+        { type: 'text', text: '；' },
+        {
+          type: 'mention',
+          mentionId: 'b-one',
+          assetId: 'b',
+          assetVersion: 1,
+          label: '角色乙',
+          mediaType: 'image',
+        },
+        { type: 'text', text: '。' },
+      ],
+    };
+    destination.data.promptDocument = document;
+    destination.data.prompt = renderPromptDocument(document);
+    destination.data.resourceRefs = [
+      {
+        id: `ordered:${createConnectedResourceReferenceId('a-one', 'a')}`,
+        assetId: 'a',
+        assetVersion: 1,
+        mediaType: 'image',
+        name: '主角',
+      },
+      {
+        id: 'connected:a:1',
+        assetId: 'a',
+        assetVersion: 1,
+        mediaType: 'image',
+        name: '主角',
+      },
+      {
+        id: createConnectedResourceReferenceId('a-two', 'a'),
+        assetId: 'a',
+        assetVersion: 2,
+        mediaType: 'image',
+        name: '新版',
+      },
+      {
+        id: 'reference:manual-upload',
+        assetId: 'manual-upload',
+        assetVersion: 7,
+        mediaType: 'image',
+        name: '独立上传',
+        attached: true,
+      },
+    ];
+    const nodes = [source('a-one', 'a', 1), source('a-two', 'a', 2), destination];
+    const edges: FlowEdge[] = [
+      { id: 'edge-a1', source: 'a-one', target: 'video' },
+      { id: 'edge-a2', source: 'a-two', target: 'video' },
+      { id: 'ordinary', source: 'a-two', target: 'video', targetHandle: 'input:prompt' },
+    ];
+    const before = structuredClone({ nodes, edges });
+    const originalPrompt = destination.data.prompt;
+
+    const result = disconnectCanvasEdges(nodes, edges, assets, new Set(['edge-a1']));
+
+    expect(result.changed).toBe(true);
+    expect(result.edges.map((edge) => edge.id)).toEqual(['edge-a2', 'ordinary']);
+    expect(result.nodes[2].data.resourceRefs).toEqual([
+      destination.data.resourceRefs![2],
+      destination.data.resourceRefs![3],
+    ]);
+    expect(result.nodes[2].data.prompt).toBe(originalPrompt);
+    expect(result.nodes[2].data.promptDocument?.blocks).toEqual([
+      { type: 'text', text: '开头 主角 与 ' },
+      document.blocks[3],
+      document.blocks[4],
+      document.blocks[5],
+      document.blocks[6],
+    ]);
+    expect(result.nodes[2].data.stale).toBe(true);
+    expect(result.nodes[0]).toBe(nodes[0]);
+    expect({ nodes, edges }).toEqual(before);
+  });
+
+  it('保留同版本的其他有效来源；资源绑定随来源重绑，最后一条断开才清除提及', () => {
+    const destination = target();
+    const document: PromptDocument = {
+      version: 1,
+      blocks: [
+        { type: 'text', text: '使用 ' },
+        {
+          type: 'mention',
+          mentionId: 'a-one',
+          assetId: 'a',
+          assetVersion: 1,
+          label: '原图',
+          entityName: '主角',
+          mediaType: 'image',
+        },
+        { type: 'text', text: '。' },
+      ],
+    };
+    destination.data.promptDocument = document;
+    destination.data.prompt = renderPromptDocument(document);
+    destination.data.resourceRefs = [
+      {
+        id: `ordered:${createConnectedResourceReferenceId('first', 'a')}`,
+        assetId: 'a',
+        assetVersion: 1,
+        mediaType: 'image',
+        name: '主角',
+      },
+    ];
+    const nodes = [source('first', 'a'), source('second', 'a'), destination];
+    const edges: FlowEdge[] = [
+      { id: 'edge-first', source: 'first', target: 'video' },
+      { id: 'edge-second', source: 'second', target: 'video' },
+    ];
+
+    const first = disconnectCanvasEdges(nodes, edges, assets, new Set(['edge-first']));
+    expect(first.edges.map((edge) => edge.id)).toEqual(['edge-second']);
+    expect(first.nodes[2].data.resourceRefs?.[0].id).toBe(
+      `ordered:${createConnectedResourceReferenceId('second', 'a')}`,
+    );
+    expect(first.nodes[2].data.promptDocument).toEqual(document);
+
+    const last = disconnectCanvasEdges(first.nodes, first.edges, assets, new Set(['edge-second']));
+    expect(last.edges).toEqual([]);
+    expect(last.nodes[2].data.resourceRefs).toEqual([]);
+    expect(last.nodes[2].data.promptDocument?.blocks).toEqual([
+      { type: 'text', text: '使用 主角。' },
+    ]);
+    expect(last.nodes[2].data.prompt).toBe('使用 主角。');
+  });
+
+  it('同一来源的另一个角色连线仍在时保留排序与别名引用', () => {
+    const destination = target();
+    const reference = {
+      id: `ordered:${createConnectedResourceReferenceId('shared', 'a')}`,
+      assetId: 'a',
+      assetVersion: 1,
+      mediaType: 'image' as const,
+      name: '主角',
+    };
+    destination.data.resourceRefs = [reference];
+    const nodes = [source('shared', 'a'), destination];
+    const edges: FlowEdge[] = [
+      {
+        id: 'reference-role',
+        source: 'shared',
+        target: 'video',
+        targetHandle: 'input:referenceImage',
+      },
+      {
+        id: 'first-frame-role',
+        source: 'shared',
+        target: 'video',
+        targetHandle: 'input:firstFrame',
+      },
+    ];
+
+    const result = disconnectCanvasEdges(nodes, edges, assets, new Set(['reference-role']));
+
+    expect(result.edges.map((edge) => edge.id)).toEqual(['first-frame-role']);
+    expect(result.nodes[1].data.resourceRefs).toEqual([reference]);
+  });
+
+  it('批量断开按原边顺序过滤，保留其他目标、其他版本及无关手动引用', () => {
+    const destination = target();
+    const other = { ...target(), id: 'other' };
+    destination.data.resourceRefs = [
+      {
+        id: createConnectedResourceReferenceId('a', 'a'),
+        assetId: 'a',
+        assetVersion: 1,
+        mediaType: 'image',
+        name: '甲',
+      },
+      {
+        id: createConnectedResourceReferenceId('b', 'b'),
+        assetId: 'b',
+        assetVersion: 1,
+        mediaType: 'image',
+        name: '乙',
+      },
+      {
+        id: createConnectedResourceReferenceId('a-new', 'a'),
+        assetId: 'a',
+        assetVersion: 2,
+        mediaType: 'image',
+        name: '甲新版',
+      },
+      {
+        id: 'reference:manual',
+        assetId: 'manual',
+        assetVersion: 7,
+        mediaType: 'image',
+        name: '手动引用',
+        attached: true,
+      },
+    ];
+    const nodes = [source('a', 'a'), source('b', 'b'), source('a-new', 'a', 2), destination, other];
+    const edges: FlowEdge[] = [
+      { id: 'a-edge', source: 'a', target: 'video' },
+      { id: 'b-edge', source: 'b', target: 'video' },
+      { id: 'a2-edge', source: 'a-new', target: 'video' },
+      { id: 'other-edge', source: 'a', target: 'other' },
+    ];
+
+    const result = disconnectCanvasEdges(
+      nodes,
+      edges,
+      assets,
+      new Set(['b-edge', 'a-edge', 'other-edge']),
+    );
+
+    expect(result.edges.map((edge) => edge.id)).toEqual(['a2-edge']);
+    expect(result.nodes[3].data.resourceRefs).toEqual([
+      destination.data.resourceRefs![2],
+      destination.data.resourceRefs![3],
+    ]);
+    expect(result.nodes[3].data.stale).toBe(true);
+    expect(result.nodes[4].data.stale).toBe(true);
+    expect(result.nodes[0]).toBe(nodes[0]);
+  });
+
+  it('普通无引用连线可断开；无效 ID 不产生变更', () => {
+    const nodes = [source('a'), target()];
+    const edges: FlowEdge[] = [{ id: 'ordinary', source: 'a', target: 'video' }];
+
+    const noMatch = disconnectCanvasEdges(nodes, edges, assets, new Set(['missing']));
+    expect(noMatch.changed).toBe(false);
+    expect(noMatch.nodes).toEqual(nodes);
+    expect(noMatch.edges).toEqual(edges);
+
+    const result = disconnectCanvasEdges(nodes, edges, assets, new Set(['missing', 'ordinary']));
+    expect(result.changed).toBe(true);
+    expect(result.edges).toEqual([]);
+    expect(result.nodes[1].data.resourceRefs).toBeUndefined();
+    expect(result.nodes[1].data.prompt).toBe(nodes[1].data.prompt);
+  });
+
+  it('来源版本未知时只移除明确指定边，不猜版本清理引用', () => {
+    const unknown = source('unknown', 'a');
+    unknown.data.resultAsset = undefined;
+    unknown.data.assetId = 'a';
+    const destination = target();
+    destination.data.resourceRefs = [
+      {
+        id: createConnectedResourceReferenceId('different-source', 'a'),
+        assetId: 'a',
+        assetVersion: 1,
+        mediaType: 'image',
+        name: '历史引用',
+      },
+    ];
+    const nodes = [unknown, destination];
+    const edges: FlowEdge[] = [{ id: 'unknown-edge', source: 'unknown', target: 'video' }];
+
+    const result = disconnectCanvasEdges(nodes, edges, assets, new Set(['unknown-edge']));
+
+    expect(result.edges).toEqual([]);
+    expect(result.nodes[1].data.resourceRefs).toEqual(destination.data.resourceRefs);
   });
 });

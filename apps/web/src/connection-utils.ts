@@ -264,6 +264,8 @@ export type ConnectedGenerateNodeRequest = {
   handleType: 'source' | 'target';
   /** 拖线起点句柄 ID；缺失时按媒体类型补齐。 */
   handleId: string | null;
+  /** 全能参考多选时传递的可见选中来源 ID，按画布顺序排列。 */
+  selectedSourceIds?: readonly string[];
   /** 新连线使用的目标输入角色。 */
   role: PortRole;
   /** 成功提示使用的短标题。 */
@@ -280,6 +282,8 @@ export type ConnectionDropCreateSource = {
   handleType: 'source' | 'target';
   /** 拖线起点句柄 ID。 */
   handleId: string | null;
+  /** 从已选输出端起拖时，按画布顺序快照的可见选中来源。 */
+  selectedSources?: readonly AssetFlowNode[];
 };
 
 type DropCreateSeed = {
@@ -324,27 +328,6 @@ const downstreamDropCreateCatalog: Record<MediaType, readonly DropCreateSeed[]> 
       label: '图生图',
       description: '创建图片节点，并以当前输出作为要编辑的原图',
     },
-    {
-      mediaType: 'video',
-      role: 'firstFrame',
-      label: '视频首帧',
-      description: '创建首帧模式视频节点，并以当前输出作为起始画面',
-      videoMode: 'first_frame',
-    },
-    {
-      mediaType: 'video',
-      role: 'lastFrame',
-      label: '视频尾帧',
-      description: '创建首尾帧模式视频节点，并以当前输出作为结束画面',
-      videoMode: 'first_last_frame',
-    },
-    {
-      mediaType: 'video',
-      role: 'referenceImage',
-      label: '全能参考',
-      description: '创建全能参考视频节点，并以当前输出作为参考图',
-      videoMode: 'omni_reference',
-    },
   ],
   text: [
     {
@@ -352,13 +335,6 @@ const downstreamDropCreateCatalog: Record<MediaType, readonly DropCreateSeed[]> 
       role: 'prompt',
       label: '文生图',
       description: '创建图片节点，并以这段文字作为提示词',
-    },
-    {
-      mediaType: 'video',
-      role: 'prompt',
-      label: '文生视频',
-      description: '创建文生视频节点，并以这段文字作为提示词',
-      videoMode: 'text_to_video',
     },
     {
       mediaType: 'audio',
@@ -375,13 +351,6 @@ const downstreamDropCreateCatalog: Record<MediaType, readonly DropCreateSeed[]> 
   ],
   audio: [
     {
-      mediaType: 'video',
-      role: 'audioTrack',
-      label: '全能参考',
-      description: '创建全能参考视频节点，并以当前输出作为参考音频',
-      videoMode: 'omni_reference',
-    },
-    {
       mediaType: 'text',
       role: 'transcript',
       label: '语音转写',
@@ -395,13 +364,6 @@ const downstreamDropCreateCatalog: Record<MediaType, readonly DropCreateSeed[]> 
     },
   ],
   video: [
-    {
-      mediaType: 'video',
-      role: 'content',
-      label: '全能参考',
-      description: '创建全能参考视频节点，并以当前输出作为参考视频',
-      videoMode: 'omni_reference',
-    },
     {
       mediaType: 'image',
       role: 'content',
@@ -502,17 +464,26 @@ export function getConnectionDropCreateGroups(
   source: ConnectionDropCreateSource,
 ): ConnectionDropCreateGroup[] {
   const options: ConnectionDropCreateOption[] = [];
+  const selectedSources = source.selectedSources ?? [];
+  const hasVisibleMultiSelection =
+    source.handleType === 'source' &&
+    selectedSources.length > 1 &&
+    selectedSources.some((node) => node.id === source.node.id);
 
   if (source.handleType === 'target') {
     const role = parseInputPortRole(source.handleId) ?? fallbackInputRole(source.node);
     for (const mediaType of mediaTypes) {
       if (!canConnectMediaToRole(mediaType, source.node, role)) continue;
+      const isVideo = mediaType === 'video';
       options.push({
         id: `upstream:${mediaType}:${role}`,
         mediaType,
         role,
-        label: `创建${mediaTypeGroupLabels[mediaType]}`,
-        description: `连接到${portRoleLabels[role]}`,
+        label: isVideo ? '全能参考' : `创建${mediaTypeGroupLabels[mediaType]}`,
+        description: isVideo
+          ? `创建全能参考视频节点，并连接到${portRoleLabels[role]}`
+          : `连接到${portRoleLabels[role]}`,
+        ...(isVideo ? { videoMode: 'omni_reference' as const } : {}),
       });
     }
   } else {
@@ -527,9 +498,40 @@ export function getConnectionDropCreateGroups(
         ...seed,
       });
     }
+
+    const videoTarget = portProbeNode('video');
+    videoTarget.data = { ...videoTarget.data, videoMode: 'omni_reference' };
+    const videoRole = preferredVideoConnectionRole(source.node.data.mediaType, videoTarget);
+    const canPassSelection = selectedSources.every((node) => {
+      const role = preferredVideoConnectionRole(node.data.mediaType, videoTarget);
+      return role !== undefined && canConnectMediaToRole(node.data.mediaType, videoTarget, role);
+    });
+    if (
+      videoRole !== undefined &&
+      canConnectMediaToRole(source.node.data.mediaType, videoTarget, videoRole) &&
+      (!hasVisibleMultiSelection || canPassSelection)
+    ) {
+      options.push({
+        id: hasVisibleMultiSelection
+          ? 'downstream:video:omni_reference_selection'
+          : `downstream:video:${videoRole}`,
+        mediaType: 'video',
+        role: videoRole,
+        label: hasVisibleMultiSelection
+          ? `全能参考（${selectedSources.length} 个来源）`
+          : '全能参考',
+        description: hasVisibleMultiSelection
+          ? `创建全能参考视频节点，并传递当前可见选区中的 ${selectedSources.length} 个来源`
+          : `创建全能参考视频节点，并将当前输出作为${portRoleLabels[videoRole]}`,
+        videoMode: 'omni_reference',
+      });
+    }
   }
 
-  return mediaTypes.flatMap((mediaType) => {
+  const groupOrder = hasVisibleMultiSelection
+    ? (['video', ...mediaTypes.filter((mediaType) => mediaType !== 'video')] as MediaType[])
+    : mediaTypes;
+  return groupOrder.flatMap((mediaType) => {
     const grouped = options.filter((option) => option.mediaType === mediaType);
     if (grouped.length === 0) return [];
     return [

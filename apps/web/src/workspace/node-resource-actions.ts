@@ -455,3 +455,188 @@ export function removeNodeResourceReference(
     changed: true,
   };
 }
+
+/**
+ * 断开明确指定的连线，并只清理其目标节点上最后一个同版本来源所绑定的引用。
+ * 未知版本不会用于推断；提示词提及改为原显示文字，确保可见正文不变。
+ */
+export function disconnectCanvasEdges(
+  nodes: readonly AssetFlowNode[],
+  edges: readonly FlowEdge[],
+  assets: readonly Asset[],
+  removedEdgeIds: ReadonlySet<string>,
+): { nodes: AssetFlowNode[]; edges: FlowEdge[]; changed: boolean } {
+  const removedEdges = edges.filter((edge) => removedEdgeIds.has(edge.id));
+  if (!removedEdges.length) return { nodes: [...nodes], edges: [...edges], changed: false };
+
+  const nextEdges = edges.filter((edge) => !removedEdgeIds.has(edge.id));
+  const targetIds = new Set<string>();
+  const detachedByTarget = new Map<
+    string,
+    Map<string, { assetId: string; assetVersion: number; inputs: ConnectedPromptAsset[] }>
+  >();
+
+  for (const edge of removedEdges) {
+    targetIds.add(edge.target);
+    if (edge.targetHandle === 'input:imageEdit') continue;
+    const input = collectConnectedPromptAssets(edge.target, nodes, [edge], assets)[0];
+    if (!input || input.versionUnavailable || input.assetVersion === undefined) continue;
+
+    const key = identity({ assetId: input.id, assetVersion: input.assetVersion });
+    const byIdentity = detachedByTarget.get(edge.target) ?? new Map();
+    const group = byIdentity.get(key) ?? {
+      assetId: input.id,
+      assetVersion: input.assetVersion,
+      inputs: [],
+    };
+    group.inputs.push(input);
+    byIdentity.set(key, group);
+    detachedByTarget.set(edge.target, byIdentity);
+  }
+
+  const remainingByTarget = new Map<string, Map<string, ConnectedPromptAsset[]>>();
+  for (const edge of nextEdges) {
+    if (!targetIds.has(edge.target) || edge.targetHandle === 'input:imageEdit') continue;
+    const input = collectConnectedPromptAssets(edge.target, nodes, [edge], assets)[0];
+    if (!input || input.versionUnavailable || input.assetVersion === undefined) continue;
+    const key = identity({ assetId: input.id, assetVersion: input.assetVersion });
+    const byIdentity = remainingByTarget.get(edge.target) ?? new Map();
+    const inputs = byIdentity.get(key) ?? [];
+    inputs.push(input);
+    byIdentity.set(key, inputs);
+    remainingByTarget.set(edge.target, byIdentity);
+  }
+
+  const nextNodes = nodes.map((node) => {
+    if (!targetIds.has(node.id)) return node;
+    const previousDocument = getEffectivePromptDocument(node.data);
+    let resourceRefs = node.data.resourceRefs;
+    const mentionKeysToClear = new Set<string>();
+
+    for (const [key, group] of detachedByTarget.get(node.id) ?? []) {
+      const remainingInputs = remainingByTarget.get(node.id)?.get(key) ?? [];
+      const removedSourceIds = new Set(
+        group.inputs.flatMap((input) => (input.sourceNodeId ? [input.sourceNodeId] : [])),
+      );
+      const remainingSourceIds = new Set(
+        remainingInputs.flatMap((input) => (input.sourceNodeId ? [input.sourceNodeId] : [])),
+      );
+      const references = resourceRefs ?? [];
+      const referenceId = (id: string) => id.replace(/^(?:ordered:)+/, '');
+      const hasRemainingBoundReference = references.some((reference) =>
+        [...remainingSourceIds].some(
+          (sourceId) =>
+            identity(reference) === key &&
+            referenceId(reference.id) ===
+              createConnectedResourceReferenceId(sourceId, group.assetId),
+        ),
+      );
+      let rebound = false;
+      const retainedRefs = references.flatMap((reference) => {
+        if (identity(reference) === key) {
+          const boundToRemovedSource = [...removedSourceIds].some(
+            (sourceId) =>
+              referenceId(reference.id) ===
+              createConnectedResourceReferenceId(sourceId, group.assetId),
+          );
+          if (boundToRemovedSource) {
+            const sameSourceRemains = [...remainingSourceIds].some(
+              (sourceId) =>
+                referenceId(reference.id) ===
+                createConnectedResourceReferenceId(sourceId, group.assetId),
+            );
+            if (sameSourceRemains) return [reference];
+            if (!remainingInputs.length || hasRemainingBoundReference) return [];
+            if (!rebound) {
+              const sourceId = remainingInputs.find((input) => input.sourceNodeId)?.sourceNodeId;
+              if (sourceId) {
+                rebound = true;
+                const orderPrefix = reference.id.match(/^(?:ordered:)+/)?.[0] ?? '';
+                return [
+                  {
+                    ...reference,
+                    id: `${orderPrefix}${createConnectedResourceReferenceId(sourceId, group.assetId)}`,
+                  },
+                ];
+              }
+            }
+            return [];
+          }
+          if (
+            !remainingInputs.length &&
+            (referenceId(reference.id) === `connected:${group.assetId}` ||
+              referenceId(reference.id) === `connected:${group.assetId}:${group.assetVersion}`)
+          )
+            return [];
+        }
+
+        const isUnfrozenConnectedAlias =
+          reference.assetId === group.assetId &&
+          reference.assetVersion === undefined &&
+          group.inputs.some(
+            (input) => input.referenceNeedsSync && input.referenceName === reference.name,
+          );
+        if (!remainingInputs.length && isUnfrozenConnectedAlias) return [];
+        return [reference];
+      });
+      if (
+        retainedRefs.length !== references.length ||
+        retainedRefs.some((ref, index) => ref !== references[index])
+      ) {
+        resourceRefs = retainedRefs;
+      }
+
+      if (!remainingInputs.length) {
+        const hasPreservedReference = (resourceRefs ?? []).some(
+          (reference) =>
+            reference.assetId === group.assetId &&
+            (reference.assetVersion === group.assetVersion || reference.assetVersion === undefined),
+        );
+        if (!hasPreservedReference) mentionKeysToClear.add(key);
+      }
+    }
+
+    let promptDocument: PromptDocument | undefined;
+    let prompt: string | undefined;
+    if (mentionKeysToClear.size) {
+      const blocks: PromptDocument['blocks'] = [];
+      for (const block of previousDocument.blocks) {
+        const key =
+          block.type === 'mention' && block.assetVersion !== undefined
+            ? identity({ assetId: block.assetId, assetVersion: block.assetVersion })
+            : undefined;
+        const next =
+          block.type === 'mention' && key && mentionKeysToClear.has(key)
+            ? { type: 'text' as const, text: block.inline ? '' : mentionDisplayName(block) }
+            : block;
+        const last = blocks.at(-1);
+        if (next.type === 'text' && last?.type === 'text') {
+          blocks[blocks.length - 1] = { type: 'text', text: last.text + next.text };
+        } else blocks.push(next);
+      }
+      const nextDocument: PromptDocument = { ...previousDocument, blocks };
+      const previousPrompt = renderPromptDocument(previousDocument);
+      const nextPrompt = renderPromptDocument(nextDocument);
+      if (nextPrompt !== previousPrompt) {
+        throw new Error('提示词已变化，请重新断开连线；当前文字未修改');
+      }
+      promptDocument = nextDocument;
+      prompt = nextPrompt;
+    }
+
+    const data = {
+      ...node.data,
+      ...(promptDocument ? { promptDocument, prompt } : {}),
+      ...(node.data.resourceRefs ? { resourceRefs } : {}),
+      stale: true,
+    };
+    nodeDataSchema.parse(data);
+    return { ...node, data };
+  });
+
+  return {
+    nodes: markDownstreamNodesStale(nextNodes, nextEdges, targetIds),
+    edges: nextEdges,
+    changed: true,
+  };
+}

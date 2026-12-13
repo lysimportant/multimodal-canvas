@@ -68,6 +68,7 @@ export type CanvasContextMenuTarget =
       sourceNode: AssetFlowNode;
       handleType: 'source' | 'target';
       handleId: string | null;
+      selectedSourceIds?: readonly string[];
       groups: ConnectionDropCreateGroup[];
       returnFocusTo: HTMLElement | null;
     };
@@ -201,6 +202,10 @@ export function CanvasContextMenu(props: CanvasContextMenuProps) {
                 existingNodeId: target.sourceNode.id,
                 handleType: target.handleType,
                 handleId: target.handleId,
+                ...(option.id === 'downstream:video:omni_reference_selection' &&
+                target.selectedSourceIds?.length
+                  ? { selectedSourceIds: target.selectedSourceIds }
+                  : {}),
                 role: option.role,
                 label: option.label,
                 videoMode: option.videoMode,

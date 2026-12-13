@@ -5,8 +5,10 @@ import userEvent from '@testing-library/user-event';
 import { createContext, createElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { Asset, CanvasDocument, RunRecord } from '@multimodal-canvas/domain';
+import type { Asset, CanvasDocument, PromptDocument, RunRecord } from '@multimodal-canvas/domain';
 import { INLINE_REFERENCE, readInlinePrompt } from './InlinePromptInput';
+import { getConnectionDropNodePosition } from './connection-utils';
+import * as nodeResourceActions from './workspace/node-resource-actions';
 
 type FlowConnection = {
   source: string;
@@ -68,6 +70,7 @@ function applyEdgeChanges<T extends { id: string }>(
 
 vi.mock('@xyflow/react', async (importOriginal) => {
   const React = await import('react');
+  let currentFlowNodes: Array<{ id: string; data: unknown; selected?: boolean }> = [];
   /** 画布浮层直接读取当前视口；替身保持稳定的 store 身份。 */
   const storeApi = {
     setState: vi.fn(),
@@ -77,6 +80,7 @@ vi.mock('@xyflow/react', async (importOriginal) => {
       snapToGrid: false,
       snapGrid: [15, 15] as const,
       nodeLookup: new Map(),
+      nodes: currentFlowNodes,
     }),
   };
 
@@ -150,6 +154,7 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     edges,
     nodeTypes,
     onNodesChange,
+    onEdgesChange,
     onNodeClick,
     onNodeMouseEnter,
     onNodeMouseLeave,
@@ -165,12 +170,14 @@ vi.mock('@xyflow/react', async (importOriginal) => {
       source: string;
       target: string;
       targetHandle?: string | null;
+      selected?: boolean;
     }>;
     nodeTypes: Record<
       string,
       React.ComponentType<{ id: string; data: unknown; selected?: boolean }>
     >;
     onNodesChange?: (changes: Array<Record<string, unknown>>) => void;
+    onEdgesChange?: (changes: Array<Record<string, unknown>>) => void;
     onNodeClick?: (event: unknown, node: unknown) => void;
     onNodeMouseEnter?: (event: unknown, node: unknown) => void;
     onNodeMouseLeave?: (event: unknown, node: unknown) => void;
@@ -190,6 +197,7 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     ) => void;
     children?: React.ReactNode;
   }) {
+    currentFlowNodes = nodes;
     const [pending, setPending] = React.useState<{
       nodeId: string;
       handleId: string | null;
@@ -290,6 +298,16 @@ vi.mock('@xyflow/react', async (importOriginal) => {
                 data-source={edge.source}
                 data-target={edge.target}
                 data-target-handle={edge.targetHandle ?? ''}
+                data-selected={edge.selected ? 'true' : 'false'}
+                onClick={() => onEdgesChange?.([{ type: 'select', id: edge.id, selected: true }])}
+                onDoubleClick={(event) => {
+                  event.stopPropagation();
+                  const retained = edges.find((candidate) => candidate.id !== edge.id);
+                  onEdgesChange?.([
+                    { type: 'remove', id: edge.id },
+                    ...(retained ? [{ type: 'select', id: retained.id, selected: true }] : []),
+                  ]);
+                }}
               />
             ))}
           </div>
@@ -308,6 +326,8 @@ vi.mock('@xyflow/react', async (importOriginal) => {
   }
 
   return {
+    applyEdgeChanges: (changes: Array<Record<string, unknown>>, current: Array<{ id: string }>) =>
+      applyEdgeChanges(current, changes),
     applyNodeChanges: (await importOriginal<typeof import('@xyflow/react')>()).applyNodeChanges,
     Background: () => null,
     BackgroundVariant: { Dots: 'dots', Lines: 'lines', Cross: 'cross' },
@@ -316,6 +336,7 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     NodeToolbar,
     Handle,
     Position: { Left: 'left', Right: 'right', Top: 'top', Bottom: 'bottom' },
+    SelectionMode: { Partial: 'partial', Full: 'full' },
     ReactFlow,
     ReactFlowProvider,
     useEdgesState,
@@ -323,8 +344,12 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     useReactFlow,
     useViewport: () => ({ x: 0, y: 0, zoom: 1 }),
     useStoreApi: () => storeApi,
-    useStore: (selector: (state: { transform: [number, number, number] }) => unknown) =>
-      selector({ transform: [0, 0, 1] }),
+    useStore: (
+      selector: (state: {
+        transform: [number, number, number];
+        nodes: typeof currentFlowNodes;
+      }) => unknown,
+    ) => selector({ transform: [0, 0, 1], nodes: currentFlowNodes }),
     useEdges: () => [],
     useNodeConnections: () => [],
     useUpdateNodeInternals: () => React.useCallback(() => {}, []),
@@ -396,6 +421,13 @@ const jsonResponse = (body: unknown, status = 200) =>
   });
 
 let canvas: CanvasDocument;
+let additionalModelFixtures: Array<{
+  id: string;
+  name: string;
+  mediaTypes: string[];
+  group: string;
+  credentialId: string;
+}>;
 let projectRuns: RunRecord[];
 let workspaceProjects: (typeof project)[];
 /** 当前测试的项目与全局模型默认值，独立于节点和浏览器偏好。 */
@@ -457,7 +489,7 @@ function installApiMock() {
       return jsonResponse({ skills: [] });
 
     if (url.pathname === '/v1/models' && method === 'GET') {
-      return jsonResponse({ models: modelCatalog });
+      return jsonResponse({ models: [...modelCatalog, ...additionalModelFixtures] });
     }
     if (url.pathname === '/v1/settings/ai' && method === 'GET')
       return jsonResponse({
@@ -775,6 +807,100 @@ function findNodeByLabel(label: string) {
   );
 }
 
+function versionedSourceNode(
+  id: string,
+  label: string,
+  mediaType: CanvasDocument['nodes'][number]['data']['mediaType'],
+  version?: number,
+  enabled?: boolean,
+): CanvasDocument['nodes'][number] {
+  const mimeType =
+    mediaType === 'image'
+      ? 'image/png'
+      : mediaType === 'video'
+        ? 'video/mp4'
+        : mediaType === 'audio'
+          ? 'audio/mpeg'
+          : 'text/plain';
+  const assetId = `asset-${id}`;
+  return {
+    id,
+    type: mediaType,
+    position: { x: 40, y: 40 },
+    data: {
+      label,
+      mediaType,
+      mode: 'source',
+      assetId,
+      contentUrl: version
+        ? `/v1/assets/${assetId}/versions/${version}/content`
+        : `/v1/assets/${assetId}/content`,
+      mimeType,
+      ...(enabled !== undefined ? { enabled } : {}),
+    },
+  };
+}
+
+function threeReferenceCanvas(): CanvasDocument {
+  const sources = [
+    { id: 'reference-source-a', label: '素材甲', version: 1 },
+    { id: 'reference-source-b', label: '素材乙', version: 2 },
+    { id: 'reference-source-c', label: '素材丙', version: 3 },
+  ].map(({ id, label, version }) => versionedSourceNode(id, label, 'image', version));
+  const mentionBlocks: PromptDocument['blocks'] = [];
+  sources.forEach((source, index) => {
+    if (index === 0) mentionBlocks.push({ type: 'text', text: '保持原文：' });
+    const assetId = source.data.assetId!;
+    mentionBlocks.push({
+      type: 'mention',
+      mentionId: `mention-${index}`,
+      assetId,
+      assetVersion: index + 1,
+      mediaType: 'image',
+      label: source.data.label,
+    });
+    mentionBlocks.push({
+      type: 'text',
+      text: index < sources.length - 1 ? '、' : '。',
+    });
+  });
+  const target = {
+    id: 'reference-target',
+    type: 'image',
+    position: { x: 500, y: 80 },
+    data: {
+      label: '引用目标',
+      mediaType: 'image',
+      mode: 'generate',
+      prompt: '保持原文：素材甲、素材乙、素材丙。',
+      promptDocument: { version: 1, blocks: mentionBlocks },
+      resourceRefs: sources.map((source, index) => {
+        const assetId = source.data.assetId!;
+        return {
+          id: `connected:source:${encodeURIComponent(source.id)}:${encodeURIComponent(assetId)}`,
+          assetId,
+          assetVersion: index + 1,
+          mediaType: 'image' as const,
+          name: source.data.label,
+          attached: true,
+        };
+      }),
+    },
+  } satisfies CanvasDocument['nodes'][number];
+  return {
+    revision: 1,
+    nodes: [...sources, target],
+    edges: sources.map((source, order) => ({
+      id: `reference-edge-${String.fromCharCode(97 + order)}`,
+      sourceNodeId: source.id,
+      sourceHandle: 'output:image',
+      targetNodeId: target.id,
+      targetHandle: 'input:content',
+      order,
+    })),
+  };
+}
+
 async function fillSelectedPrompt(
   user: Awaited<ReturnType<typeof renderCanvas>>['user'],
   prompt: string,
@@ -832,6 +958,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
     clipboardText = '';
     canvas = structuredClone(emptyCanvas);
+    additionalModelFixtures = [];
     projectRuns = [];
     workspaceProjects = [project];
     projectModelDefaults = {};
@@ -977,9 +1104,332 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     expect(node?.querySelector('.is-selected')).toBeTruthy();
 
     await user.keyboard(`{${key}}`);
-    expect(await screen.findByRole('dialog')).toHaveTextContent('删除节点「图片生成节点」');
-    await user.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(flowNodes()).toHaveLength(0));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('直接删除有入边和出边的空节点，并可一次撤销恢复连线且不删素材', async () => {
+    canvas = {
+      revision: 1,
+      nodes: [
+        {
+          id: 'delete-source',
+          type: 'image',
+          position: { x: 0, y: 0 },
+          data: { label: '上游图片', mediaType: 'image', mode: 'generate' },
+        },
+        {
+          id: 'delete-target',
+          type: 'image',
+          position: { x: 300, y: 0 },
+          data: { label: '空图片节点', mediaType: 'image', mode: 'generate' },
+        },
+        {
+          id: 'delete-downstream',
+          type: 'image',
+          position: { x: 600, y: 0 },
+          data: { label: '下游图片', mediaType: 'image', mode: 'generate' },
+        },
+      ],
+      edges: [
+        {
+          id: 'delete-incoming',
+          sourceNodeId: 'delete-source',
+          sourceHandle: 'output:image',
+          targetNodeId: 'delete-target',
+          targetHandle: 'input:content',
+          order: 0,
+        },
+        {
+          id: 'delete-outgoing',
+          sourceNodeId: 'delete-target',
+          sourceHandle: 'output:image',
+          targetNodeId: 'delete-downstream',
+          targetHandle: 'input:content',
+          order: 0,
+        },
+      ],
+    };
+    const { user } = await renderCanvas();
+    const target = findNodeByLabel('空图片节点')!;
+    await user.click(target);
+    await user.click(within(target).getByRole('button', { name: '删除节点：空图片节点' }));
+
+    await waitFor(() => expect(flowNodes()).toHaveLength(2));
+    expect(flowEdges()).toHaveLength(0);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: /设置$/ })).not.toBeInTheDocument();
+    expect(
+      fetchMock.mock.calls.some(
+        ([input, init]) =>
+          String(input).endsWith('/v1/assets/batch-delete') && init?.method === 'POST',
+      ),
+    ).toBe(false);
+
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
+    await waitFor(() => expect(flowNodes()).toHaveLength(3));
+    await waitFor(() => expect(flowEdges()).toHaveLength(2));
+  });
+
+  it('手动断开连线时清理三条引用中的一条并可一次撤销恢复', async () => {
+    canvas = threeReferenceCanvas();
+    const { user } = await renderCanvas();
+
+    const edgeA = flowEdges().find(
+      (edge) => edge.getAttribute('data-edge-id') === 'reference-edge-a',
+    );
+    expect(edgeA).toBeTruthy();
+    await user.click(edgeA!);
+    fireEvent.keyDown(window, { key: 'Delete' });
+
+    await waitFor(() => expect(flowEdges()).toHaveLength(2));
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    await waitFor(() => expect(canvas.edges).toHaveLength(2));
+    const savedTarget = canvas.nodes.find((node) => node.id === 'reference-target')!;
+    expect(savedTarget.data.prompt).toBe('保持原文：素材甲、素材乙、素材丙。');
+    expect(savedTarget.data.resourceRefs?.map((reference) => reference.assetId)).toEqual([
+      'asset-reference-source-b',
+      'asset-reference-source-c',
+    ]);
+    expect(canvas.edges.map((edge) => edge.id)).toEqual(['reference-edge-b', 'reference-edge-c']);
+
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
+    await waitFor(() => expect(flowEdges()).toHaveLength(3));
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    await waitFor(() => expect(canvas.edges).toHaveLength(3));
+    const restoredTarget = canvas.nodes.find((node) => node.id === 'reference-target')!;
+    expect(restoredTarget.data.prompt).toBe('保持原文：素材甲、素材乙、素材丙。');
+    expect(restoredTarget.data.resourceRefs?.map((reference) => reference.assetId)).toEqual([
+      'asset-reference-source-a',
+      'asset-reference-source-b',
+      'asset-reference-source-c',
+    ]);
+  });
+
+  it('React Flow 批次断开连线时仍应用同批非删除变化', async () => {
+    canvas = threeReferenceCanvas();
+    const { user } = await renderCanvas();
+
+    const edgeA = flowEdges().find(
+      (edge) => edge.getAttribute('data-edge-id') === 'reference-edge-a',
+    );
+    expect(edgeA).toBeTruthy();
+    fireEvent.doubleClick(edgeA!);
+    await waitFor(() => expect(flowEdges()).toHaveLength(2));
+    expect(
+      flowEdges().find((edge) => edge.getAttribute('data-edge-id') === 'reference-edge-b'),
+    ).toHaveAttribute('data-selected', 'true');
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    await waitFor(() => expect(canvas.edges).toHaveLength(2));
+    const savedTarget = canvas.nodes.find((node) => node.id === 'reference-target')!;
+    expect(savedTarget.data.prompt).toBe('保持原文：素材甲、素材乙、素材丙。');
+    expect(savedTarget.data.resourceRefs?.map((reference) => reference.assetId)).toEqual([
+      'asset-reference-source-b',
+      'asset-reference-source-c',
+    ]);
+
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
+    await waitFor(() => expect(flowEdges()).toHaveLength(3));
+    expect(canvas.nodes.find((node) => node.id === 'reference-target')?.data.prompt).toBe(
+      '保持原文：素材甲、素材乙、素材丙。',
+    );
+  });
+
+  it('多选确认删除等待期间断开连线时基于最新图保留新增连线', async () => {
+    canvas = threeReferenceCanvas();
+    const deleteSource = versionedSourceNode('asset-delete-race', '确认后删除', 'image', 5);
+    const interimSource = versionedSourceNode('interim-source', '等待期间来源', 'image', 4);
+    canvas.nodes.push(deleteSource, interimSource);
+    const deletedAssetId = deleteSource.data.assetId!;
+    const originalFetch = fetchMock.getMockImplementation()!;
+    let finishDelete: (() => void) | undefined;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const rawUrl =
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (new URL(rawUrl, 'http://localhost:3000').pathname === '/v1/assets/batch-delete') {
+        return await new Promise<Response>((resolve) => {
+          finishDelete = () =>
+            resolve(jsonResponse({ deletedAssetIds: [deletedAssetId], missingAssetIds: [] }));
+        });
+      }
+      return originalFetch(input, init);
+    });
+    const { user } = await renderCanvas();
+
+    await user.click(findNodeByLabel('确认后删除')!);
+    await user.click(
+      flowEdges().find((edge) => edge.getAttribute('data-edge-id') === 'reference-edge-a')!,
+    );
+    fireEvent.keyDown(window, { key: 'Delete' });
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: '确认删除' }));
+    await waitFor(() => expect(finishDelete).toBeTypeOf('function'));
+
+    fireEvent.click(handleFor(findNodeByLabel('等待期间来源')!, 'output:image'));
+    fireEvent.click(handleFor(findNodeByLabel('引用目标')!, 'input:content'));
+    await waitFor(() => expect(flowEdges()).toHaveLength(4));
+    await act(async () => {
+      finishDelete!();
+    });
+
+    await waitFor(() => expect(findNodeByLabel('确认后删除')).toBeUndefined());
+    const remainingEdgeIds = flowEdges().map((edge) => edge.getAttribute('data-edge-id'));
+    expect(remainingEdgeIds).toContain('reference-edge-b');
+    expect(remainingEdgeIds).toContain('reference-edge-c');
+    expect(remainingEdgeIds).toHaveLength(3);
+    expect(
+      fetchMock.mock.calls.some(([input, init]) => {
+        const rawUrl =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        return (
+          new URL(rawUrl, 'http://localhost:3000').pathname === '/v1/assets/batch-delete' &&
+          init?.method === 'POST'
+        );
+      }),
+    ).toBe(true);
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    await waitFor(() => expect(canvas.edges).toHaveLength(3));
+    expect(canvas.nodes.find((node) => node.id === 'reference-target')?.data.prompt).toBe(
+      '保持原文：素材甲、素材乙、素材丙。',
+    );
+    expect(
+      canvas.nodes
+        .find((node) => node.id === 'reference-target')
+        ?.data.resourceRefs?.map((reference) => reference.assetId),
+    ).toEqual(['asset-reference-source-b', 'asset-reference-source-c']);
+  });
+
+  it('确认删除后断开连线异常仍移除节点且不部分改写引用', async () => {
+    canvas = threeReferenceCanvas();
+    const deleteSource = versionedSourceNode('asset-delete-error', '确认后删除', 'image', 5);
+    canvas.nodes.push(deleteSource);
+    const deletedAssetId = deleteSource.data.assetId!;
+    const originalDisconnect = nodeResourceActions.disconnectCanvasEdges;
+    const disconnectSpy = vi.spyOn(nodeResourceActions, 'disconnectCanvasEdges');
+    disconnectSpy
+      .mockImplementationOnce((...args) => originalDisconnect(...args))
+      .mockImplementationOnce(() => {
+        throw new Error('测试断线异常');
+      });
+    const originalFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const rawUrl =
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (new URL(rawUrl, 'http://localhost:3000').pathname === '/v1/assets/batch-delete') {
+        return jsonResponse({ deletedAssetIds: [deletedAssetId], missingAssetIds: [] });
+      }
+      return originalFetch(input, init);
+    });
+    const { user } = await renderCanvas();
+
+    await user.click(findNodeByLabel('确认后删除')!);
+    await user.click(
+      flowEdges().find((edge) => edge.getAttribute('data-edge-id') === 'reference-edge-a')!,
+    );
+    fireEvent.keyDown(window, { key: 'Delete' });
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: '确认删除' }));
+
+    await waitFor(() => expect(findNodeByLabel('确认后删除')).toBeUndefined());
+    expect(flowEdges()).toHaveLength(3);
+    expect(
+      screen.getAllByRole('alert').some((alert) => alert.textContent?.includes('测试断线异常')),
+    ).toBe(true);
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    await waitFor(() =>
+      expect(canvas.nodes.some((node) => node.id === deleteSource.id)).toBe(false),
+    );
+    const savedTarget = canvas.nodes.find((node) => node.id === 'reference-target')!;
+    expect(savedTarget.data.prompt).toBe('保持原文：素材甲、素材乙、素材丙。');
+    expect(savedTarget.data.resourceRefs?.map((reference) => reference.assetId)).toEqual([
+      'asset-reference-source-a',
+      'asset-reference-source-b',
+      'asset-reference-source-c',
+    ]);
+  });
+
+  it('忙碌目标的断开连线被拒绝且引用保持不变', async () => {
+    canvas = threeReferenceCanvas();
+    const busyTarget = canvas.nodes.find((node) => node.id === 'reference-target')!;
+    busyTarget.data = { ...busyTarget.data, runStatus: 'running' } as typeof busyTarget.data;
+    const { user } = await renderCanvas();
+
+    await user.click(
+      flowEdges().find((edge) => edge.getAttribute('data-edge-id') === 'reference-edge-a')!,
+    );
+    fireEvent.keyDown(window, { key: 'Delete' });
+
+    await waitFor(() => expect(flowEdges()).toHaveLength(3));
+    expect(
+      screen.getAllByRole('alert').some((alert) => alert.textContent?.includes('暂不能断开连线')),
+    ).toBe(true);
+    expect(canvas.nodes.find((node) => node.id === 'reference-target')?.data.prompt).toBe(
+      '保持原文：素材甲、素材乙、素材丙。',
+    );
+  });
+
+  it('手动删除含提示词的节点仍要求确认', async () => {
+    canvas = {
+      revision: 1,
+      nodes: [
+        {
+          id: 'delete-nonempty',
+          type: 'text',
+          position: { x: 0, y: 0 },
+          data: {
+            label: '有提示词',
+            mediaType: 'text',
+            mode: 'generate',
+            prompt: '这段提示词不能作为空模板直接删除',
+          },
+        },
+      ],
+      edges: [],
+    };
+    const { user } = await renderCanvas();
+    const node = findNodeByLabel('有提示词')!;
+    await user.click(node);
+    await user.click(within(node).getByRole('button', { name: '删除节点：有提示词' }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent('删除节点「有提示词」');
+    expect(flowNodes()).toHaveLength(1);
+  });
+
+  it('空节点与有内容节点的混合选择仍要求确认', async () => {
+    canvas = {
+      revision: 1,
+      nodes: [
+        {
+          id: 'selected-empty',
+          type: 'image',
+          position: { x: 0, y: 0 },
+          data: { label: '空图片节点', mediaType: 'image', mode: 'generate' },
+        },
+        {
+          id: 'selected-filled',
+          type: 'text',
+          position: { x: 300, y: 0 },
+          data: {
+            label: '有提示词',
+            mediaType: 'text',
+            mode: 'generate',
+            prompt: '混合选区里的内容',
+          },
+        },
+      ],
+      edges: [],
+    };
+    await renderCanvas();
+    fireEvent.keyDown(window, { key: 'a', ctrlKey: true });
+    await waitFor(() =>
+      expect(flowNodes().filter((node) => node.querySelector('.is-selected'))).toHaveLength(2),
+    );
+
+    fireEvent.keyDown(window, { key: 'Delete' });
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent('删除选中的 2 个节点');
+    expect(flowNodes()).toHaveLength(2);
   });
 
   it('可以直接在画布节点上启用或停用节点', async () => {
@@ -1535,6 +1985,11 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     expect(missingNode.querySelector('.flow-node-preview')).toBeNull();
     expect(within(failedNode).queryByLabelText('运行成功')).not.toBeInTheDocument();
     expect(within(missingNode).queryByLabelText('运行成功')).not.toBeInTheDocument();
+
+    await user.click(within(failedNode).getByRole('button', { name: '删除节点：文字生成节点' }));
+    const deleteDialog = await screen.findByRole('dialog');
+    expect(deleteDialog).toHaveTextContent('删除节点「文字生成节点」');
+    expect(flowNodes()).toHaveLength(2);
   });
 
   it('恢复倒序运行记录时以最新运行为准：新失败解绑旧成功结果，旧结果仍保留在运行历史中', async () => {
@@ -2150,9 +2605,8 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     ).toBeGreaterThanOrEqual(2);
 
     await user.keyboard('{Delete}');
-    expect(await screen.findByRole('dialog')).toHaveTextContent('删除节点「文字生成节点」');
-    await user.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(flowNodes()).toHaveLength(1));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
   it('通过系统 Clipboard API 在不同画布实例之间粘贴', async () => {
@@ -2203,9 +2657,8 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const node = findNodeByLabel('音频生成节点');
     await user.click(node!);
     await user.keyboard('{Delete}');
-    expect(await screen.findByRole('dialog')).toHaveTextContent('删除节点「音频生成节点」');
-    await user.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => expect(flowNodes()).toHaveLength(0));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 
     await user.click(await editTool(user, '撤销'));
     await waitFor(() => expect(flowNodes()).toHaveLength(1));
@@ -2264,7 +2717,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     expect(nodeOptions[0]).toHaveTextContent('文字生成节点');
   });
 
-  it('阻止非法端口连接，并提示循环依赖', async () => {
+  it('隐藏语义端口不可点击，左侧通用端口接入全能参考并提示循环依赖', async () => {
     const { user } = await renderCanvas();
 
     await user.click(screen.getByRole('button', { name: '新建图片生成节点' }));
@@ -2273,25 +2726,29 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const videoNode = findNodeByLabel('视频生成节点')!;
     await user.click(videoNode);
     const videoEditor = await screen.findByRole('region', { name: /生成设置$/ });
-    await user.click(within(videoEditor).getByRole('combobox', { name: /^生成模式：/ }));
-    await user.click(screen.getByRole('option', { name: /全能参考/ }));
+    expect(within(videoEditor).getByText('全能参考')).toBeInTheDocument();
+    expect(
+      within(videoEditor).queryByRole('combobox', { name: /^生成模式：/ }),
+    ).not.toBeInTheDocument();
 
-    // 视频输入角色由上游能力判断，画布保留图片到 audioTrack 的连线。
+    // 隐藏的语义端口仅用于连线定位，用户通过左侧通用入口连接参考图。
+    const audioTrackHandle = handleFor(videoNode, 'input:audioTrack');
+    expect(window.getComputedStyle(audioTrackHandle).pointerEvents).toBe('none');
     await user.click(handleFor(imageNode, 'output:image'));
-    await user.click(handleFor(videoNode, 'input:audioTrack'));
-    await waitFor(() => expect(screen.queryAllByTestId('flow-edge')).toHaveLength(1));
-
-    // 图片角色参考同样保留，随后反向连线会形成循环依赖。
-    await user.click(handleFor(imageNode, 'output:image'));
-    await user.click(handleFor(videoNode, 'input:character'));
-    await waitFor(() => expect(screen.queryAllByTestId('flow-edge')).toHaveLength(2));
+    await user.click(handleFor(videoNode, 'visual:left'));
+    await waitFor(() =>
+      expect(screen.getByTestId('flow-edge')).toHaveAttribute(
+        'data-target-handle',
+        'input:referenceImage',
+      ),
+    );
 
     await user.click(handleFor(videoNode, 'output:video'));
-    await user.click(handleFor(imageNode, 'input:content'));
+    await user.click(handleFor(imageNode, 'visual:left'));
     expect(
       screen.getAllByRole('alert').some((item) => item.textContent?.includes('不能创建循环依赖')),
     ).toBe(true);
-    expect(screen.queryAllByTestId('flow-edge')).toHaveLength(2);
+    expect(screen.queryAllByTestId('flow-edge')).toHaveLength(1);
   });
 
   it('从图片节点拖线到空白处可创建图生图节点并连上内容口', async () => {
@@ -2316,24 +2773,227 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     expect(edge).toHaveAttribute('data-target-handle', 'input:content');
   });
 
-  it('从图片节点拖线到空白处可创建视频首帧节点并连线', async () => {
+  it('从图片节点拖线到空白处创建全能参考视频并连接参考图角色', async () => {
     const { user } = await renderCanvas();
 
     await user.click(screen.getByRole('button', { name: '新建图片生成节点' }));
     const source = findNodeByLabel('图片生成节点')!;
     await user.click(handleFor(source, 'output:image'));
     await user.click(screen.getByRole('button', { name: '画布空白' }));
-    await user.click(await screen.findByRole('menuitem', { name: '视频首帧' }));
+    await user.click(await screen.findByRole('menuitem', { name: '全能参考' }));
 
     const created = await waitFor(() => {
       const node = findNodeByLabel('视频生成节点');
       expect(node).toBeTruthy();
       return node!;
     });
+    const createdId = created.getAttribute('data-id');
     const edge = screen.getByTestId('flow-edge');
     expect(edge).toHaveAttribute('data-source', source.getAttribute('data-id'));
-    expect(edge).toHaveAttribute('data-target', created.getAttribute('data-id'));
-    expect(edge).toHaveAttribute('data-target-handle', 'input:firstFrame');
+    expect(edge).toHaveAttribute('data-target', createdId);
+    expect(edge).toHaveAttribute('data-target-handle', 'input:referenceImage');
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    await waitFor(() => {
+      const savedNode = canvas.nodes.find((node) => node.id === createdId);
+      expect(savedNode?.data.videoMode).toBe('omni_reference');
+    });
+  });
+
+  it('视频生成到新节点以已有末帧作为全能参考图，不继承来源模式', async () => {
+    additionalModelFixtures = [
+      {
+        id: 'video-test-model',
+        name: '视频测试模型',
+        mediaTypes: ['video'],
+        group: 'default',
+        credentialId: modelCredentialId,
+      },
+    ];
+    const source: CanvasDocument['nodes'][number] = {
+      id: 'fork-source-video',
+      type: 'video',
+      position: { x: 40, y: 40 },
+      data: {
+        label: '旧模式视频',
+        mediaType: 'video',
+        mode: 'generate',
+        modelAlias: 'video-test-model',
+        credentialId: modelCredentialId,
+        videoMode: 'first_last_frame',
+        prompt: '延续镜头动作',
+        assetId: 'asset-fork-source-video',
+        contentUrl: '/v1/assets/asset-fork-source-video/versions/4/content',
+        mimeType: 'video/mp4',
+      },
+    };
+    const finalFrame = versionedSourceNode('fork-final-frame', '旧模式视频末帧', 'image', 5);
+    canvas = { revision: 1, nodes: [source, finalFrame], edges: [] };
+    const sourceRun = createRestoredRun(source);
+    sourceRun.result!.finalFrame = {
+      status: 'ready',
+      action: 'none',
+      actionId: 'saved-final-frame',
+      policyVersion: 1,
+      nodeId: finalFrame.id,
+    };
+    projectRuns = [sourceRun];
+    const { user } = await renderCanvas();
+
+    await user.click(findNodeByLabel('旧模式视频')!);
+    const sourceEditor = await screen.findByRole('region', { name: /生成设置$/ });
+    await waitFor(() =>
+      expect(within(sourceEditor).getByRole('button', { name: '新节点' })).toBeEnabled(),
+    );
+    await user.click(within(sourceEditor).getByRole('button', { name: '新节点' }));
+
+    const child = await waitFor(() => {
+      const node = canvas.nodes.find(
+        (candidate) => candidate.id !== source.id && candidate.id !== finalFrame.id,
+      );
+      expect(node).toBeDefined();
+      return node!;
+    });
+    expect(child.data.videoMode).toBe('omni_reference');
+    expect(canvas.edges).toHaveLength(1);
+    expect(canvas.edges[0]).toMatchObject({
+      sourceNodeId: finalFrame.id,
+      targetNodeId: child.id,
+      targetHandle: 'input:referenceImage',
+    });
+    await waitFor(() => expect(nodeRunRequestCounts.get(child.id)).toBe(1));
+    const childEditor = await screen.findByRole('region', { name: /生成设置$/ });
+    expect(within(childEditor).getByText('全能参考')).toBeInTheDocument();
+    expect(
+      within(childEditor).queryByRole('combobox', { name: /^生成模式：/ }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('多选拖线创建全能参考视频按选区顺序固定版本连线，且一次撤销全部回滚', async () => {
+    const imageSource = versionedSourceNode('drag-image', '拖线图片', 'image', 7);
+    const audioSource = versionedSourceNode('drag-audio', '拖线音频', 'audio', 3);
+    canvas = { revision: 1, nodes: [imageSource, audioSource], edges: [] };
+    const { user } = await renderCanvas();
+
+    fireEvent.keyDown(window, { key: 'a', ctrlKey: true });
+    await waitFor(() =>
+      expect(flowNodes().filter((node) => node.querySelector('.is-selected'))).toHaveLength(2),
+    );
+    await user.click(handleFor(findNodeByLabel('拖线图片')!, 'output:image'));
+    const dropPosition = { x: 420, y: 360 };
+    fireEvent.click(screen.getByRole('button', { name: '画布空白' }), {
+      clientX: dropPosition.x,
+      clientY: dropPosition.y,
+    });
+    await user.click(await screen.findByRole('menuitem', { name: '全能参考（2 个来源）' }));
+
+    const created = await waitFor(() => {
+      const node = findNodeByLabel('视频生成节点');
+      expect(node).toBeTruthy();
+      return node!;
+    });
+    expect(created.querySelector('.is-selected')).toBeTruthy();
+    expect(flowEdges()).toHaveLength(2);
+    const [imageEdge, audioEdge] = flowEdges();
+    expect(imageEdge).toHaveAttribute('data-source', 'drag-image');
+    expect(imageEdge).toHaveAttribute('data-target', created.getAttribute('data-id'));
+    expect(imageEdge).toHaveAttribute('data-target-handle', 'input:referenceImage');
+    expect(audioEdge).toHaveAttribute('data-source', 'drag-audio');
+    expect(audioEdge).toHaveAttribute('data-target', created.getAttribute('data-id'));
+    expect(audioEdge).toHaveAttribute('data-target-handle', 'input:audioTrack');
+
+    const savedNode = await waitFor(() => {
+      const node = canvas.nodes.find((candidate) => candidate.data.mediaType === 'video');
+      expect(node?.data.videoMode).toBe('omni_reference');
+      return node!;
+    });
+    expect(savedNode.position).toEqual(
+      getConnectionDropNodePosition(dropPosition, 'video', 'source'),
+    );
+    expect(
+      savedNode.data.promptDocument?.blocks.flatMap((block) =>
+        block.type === 'mention'
+          ? [
+              {
+                assetId: block.assetId,
+                assetVersion: block.assetVersion,
+                mediaType: block.mediaType,
+                label: block.label,
+              },
+            ]
+          : [],
+      ),
+    ).toEqual([
+      {
+        assetId: 'asset-drag-image',
+        assetVersion: 7,
+        mediaType: 'image',
+        label: '拖线图片',
+      },
+      {
+        assetId: 'asset-drag-audio',
+        assetVersion: 3,
+        mediaType: 'audio',
+        label: '拖线音频',
+      },
+    ]);
+    expect(canvas.edges).toHaveLength(2);
+    expect(nodeRunRequestCounts.size).toBe(0);
+
+    await user.click(await editTool(user, '撤销'));
+    await waitFor(() => {
+      expect(flowNodes()).toHaveLength(2);
+      expect(flowEdges()).toHaveLength(0);
+    });
+  });
+
+  it('多选拖线遇到停用来源时明确拒绝且不创建节点或连线', async () => {
+    const enabledSource = versionedSourceNode('drag-enabled', '可用图片', 'image', 4);
+    const disabledSource = versionedSourceNode('drag-disabled', '停用视频', 'video', 2, false);
+    canvas = { revision: 1, nodes: [enabledSource, disabledSource], edges: [] };
+    const { user } = await renderCanvas();
+
+    fireEvent.keyDown(window, { key: 'a', ctrlKey: true });
+    await waitFor(() =>
+      expect(flowNodes().filter((node) => node.querySelector('.is-selected'))).toHaveLength(2),
+    );
+    await user.click(handleFor(findNodeByLabel('可用图片')!, 'output:image'));
+    await user.click(screen.getByRole('button', { name: '画布空白' }));
+    await user.click(await screen.findByRole('menuitem', { name: '全能参考（2 个来源）' }));
+
+    await waitFor(() =>
+      expect(
+        screen
+          .getAllByRole('alert')
+          .some((alert) => alert.textContent?.includes('「停用视频」已停用')),
+      ).toBe(true),
+    );
+    expect(flowNodes()).toHaveLength(2);
+    expect(flowEdges()).toHaveLength(0);
+    expect(nodeRunRequestCounts.size).toBe(0);
+  });
+
+  it('多选拖线中任一来源缺少固定版本时整次拒绝，不留下半成品', async () => {
+    const validSource = versionedSourceNode('drag-valid', '有效图片', 'image', 4);
+    const invalidSource = versionedSourceNode('drag-invalid', '无版本音频', 'audio');
+    canvas = { revision: 1, nodes: [validSource, invalidSource], edges: [] };
+    const { user } = await renderCanvas();
+
+    fireEvent.keyDown(window, { key: 'a', ctrlKey: true });
+    await waitFor(() =>
+      expect(flowNodes().filter((node) => node.querySelector('.is-selected'))).toHaveLength(2),
+    );
+    await user.click(handleFor(findNodeByLabel('有效图片')!, 'output:image'));
+    await user.click(screen.getByRole('button', { name: '画布空白' }));
+    await user.click(await screen.findByRole('menuitem', { name: '全能参考（2 个来源）' }));
+
+    await waitFor(() =>
+      expect(
+        screen.getAllByRole('alert').some((alert) => alert.textContent?.includes('资源版本未知')),
+      ).toBe(true),
+    );
+    expect(flowNodes()).toHaveLength(2);
+    expect(flowEdges()).toHaveLength(0);
+    expect(nodeRunRequestCounts.size).toBe(0);
   });
 
   it.each(['2026-09-01T08:00:00.000Z', undefined])(

@@ -284,6 +284,19 @@ async function installFixture(
     }
     if (method === 'GET' && path === '/v1/auth/me')
       return json(route, { user, expiresAt: new Date(Date.now() + 3_600_000).toISOString() });
+    if (
+      (method === 'GET' && path === '/v1/account/newapi') ||
+      (method === 'POST' && path === '/v1/account/newapi/sync')
+    )
+      return json(route, {
+        account: {
+          issuer: 'https://newapi.example.test',
+          externalUserId: user.id,
+          status: 'active',
+          groups: [{ group: 'synthetic', credentialId, status: 'ready' }],
+          links: {},
+        },
+      });
     if (method === 'GET' && path === '/v1/projects') return json(route, { projects: [project] });
     if (method === 'GET' && path === `/v1/projects/${project.id}`) return json(route, { project });
     if (path === `/v1/projects/${project.id}/canvas` && (method === 'GET' || method === 'PATCH')) {
@@ -819,7 +832,7 @@ for (const viewport of [
         const originalBounds = (await node.boundingBox())!;
         await expect(page.getByRole('button', { name: '生成', exact: true })).toBeDisabled();
         expect(fixture.patches).toHaveLength(0);
-        await choose(page, '生成模式', /^全能参考(?:\s|$)/);
+        await page.getByRole('button', { name: '切换到全能参考', exact: true }).click();
         await expect.poll(() => fixture.canvas().nodes[0]!.data.videoMode).toBe('omni_reference');
         await openParameters(page);
         await page.getByRole('button', { name: '移除不支持的参数', exact: true }).click();
@@ -1533,16 +1546,18 @@ for (const viewport of [
       }
     }
 
-    test('进入视频编辑仍强制自动与原视频比例，打开刷新不改 -1，退出编辑恢复 10', async ({
+    test('历史视频编辑打开和刷新保留自动时长与比例，切到全能参考后可手动设置时长', async ({
       page,
       baseURL,
     }, testInfo) => {
       const fixture = await installFixture(page, baseURL, {
         mediaType: 'video',
         modelAlias: 'seedance-2-0-official',
-        parameters: { resolution: '720p', aspectRatio: '16:9', duration: 10 },
+        videoMode: 'video_edit',
+        parameters: { resolution: '720p', aspectRatio: 'adaptive', duration: -1 },
       });
-      await choose(page, '生成模式', /^视频编辑(?:\s|$)/);
+      await expect(page.getByRole('group', { name: '生成模式' })).toContainText('视频编辑');
+      expect(fixture.patches).toHaveLength(0);
       await expect
         .poll(() => fixture.canvas().nodes[0]!.data)
         .toMatchObject({
@@ -1570,16 +1585,19 @@ for (const viewport of [
       expect(fixture.submissions).toHaveLength(0);
       await slider.press('Escape');
       await page.getByRole('button', { name: '媒体参数', exact: true }).click();
-      await choose(page, '生成模式', /^文生视频(?:\s|$)/);
+      await page.getByRole('button', { name: '切换到全能参考', exact: true }).click();
       await expect
         .poll(() => fixture.canvas().nodes[0]!.data)
         .toMatchObject({
-          videoMode: 'text_to_video',
-          parameters: { duration: 10 },
+          videoMode: 'omni_reference',
+          parameters: { duration: -1, aspectRatio: 'adaptive' },
         });
-      expect(fixture.canvas().nodes[0]!.data.parameters?.aspectRatio).not.toBe('adaptive');
+      await expect(page.getByRole('combobox', { name: /^生成模式：/ })).toHaveCount(0);
       await openParameters(page);
       await openDuration(page);
+      await slider.press('Home');
+      for (let step = 0; step < 5; step++) await slider.press('ArrowRight');
+      await expect.poll(() => fixture.canvas().nodes[0]!.data.parameters?.duration).toBe(10);
       await expect(trigger).toHaveAccessibleName('时长（秒）：10 秒');
       await expect(card.getByRole('button', { name: '自动时长', exact: true })).toHaveAttribute(
         'aria-pressed',

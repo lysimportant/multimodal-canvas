@@ -1,10 +1,14 @@
 import '@testing-library/jest-dom/vitest';
 
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import {
   ConnectionLineType,
   Position,
+  SelectionMode,
   type ConnectionLineComponentProps,
   type Handle,
   type InternalNode,
@@ -123,8 +127,11 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     onPaneContextMenu,
     onSelectionContextMenu,
     selectionOnDrag,
+    selectionMode,
     selectionKeyCode,
     onSelectionEnd,
+    nodesDraggable,
+    nodesConnectable,
     panOnDrag,
     multiSelectionKeyCode,
     onConnectStart,
@@ -158,8 +165,11 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     onPaneContextMenu?: React.MouseEventHandler<HTMLDivElement>;
     onSelectionContextMenu?: React.MouseEventHandler<HTMLDivElement>;
     selectionOnDrag?: boolean;
+    selectionMode?: SelectionMode;
     selectionKeyCode?: string | null;
     onSelectionEnd?: React.MouseEventHandler;
+    nodesDraggable?: boolean;
+    nodesConnectable?: boolean;
     panOnDrag?: boolean | number[];
     multiSelectionKeyCode?: string[];
     onConnectStart?: (event: MouseEvent, params: Record<string, unknown>) => void;
@@ -188,8 +198,11 @@ vi.mock('@xyflow/react', async (importOriginal) => {
       defaultEdgeOptions,
       fitViewOptions,
       selectionOnDrag,
+      selectionMode,
       selectionKeyCode,
       onSelectionEnd,
+      nodesDraggable,
+      nodesConnectable,
       panOnDrag,
       multiSelectionKeyCode,
       connectionLineComponent,
@@ -2438,6 +2451,16 @@ describe('WorkflowCanvas 主体磁吸连接', () => {
   });
 });
 
+describe('WorkflowCanvas multi-selection connection handles', () => {
+  it('keeps node handles above XYFlow selection-drag overlay without intercepting empty-space drags', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/workspace/asset-node.css'), 'utf8');
+
+    expect(css).toMatch(
+      /\.canvas-area\.is-selection-mode \.react-flow__viewport\s*\{\s*z-index:\s*4;/,
+    );
+  });
+});
+
 describe('WorkflowCanvas connection drop create', () => {
   function dropConnectionOnPane(
     node: AssetFlowNode,
@@ -2474,7 +2497,10 @@ describe('WorkflowCanvas connection drop create', () => {
     const menu = await screen.findByRole('menu', { name: '选择要创建的节点' });
     expectContextMenuAnchor(menu, { x: 320, y: 210 });
     expect(screen.getByRole('menuitem', { name: '图生图' })).toBeInTheDocument();
-    expect(screen.getByRole('menuitem', { name: '视频首帧' })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: '全能参考' })).toBeInTheDocument();
+    expect(
+      screen.queryByRole('menuitem', { name: /视频首帧|视频尾帧|文生视频/ }),
+    ).not.toBeInTheDocument();
     expect(props.onConnect).not.toHaveBeenCalled();
     expect(props.onClearNodeSelection).not.toHaveBeenCalled();
 
@@ -2491,24 +2517,142 @@ describe('WorkflowCanvas connection drop create', () => {
     expect(screen.queryByRole('menu', { name: '选择要创建的节点' })).not.toBeInTheDocument();
   });
 
-  it('creates a video node as first frame from an image output drop', async () => {
+  it.each([
+    ['image', 'referenceImage'],
+    ['text', 'prompt'],
+    ['video', 'content'],
+    ['audio', 'audioTrack'],
+  ] as const)(
+    'creates only an omni-reference video from a %s output drop with its resolved role',
+    async (mediaType, role) => {
+      const user = userEvent.setup();
+      const source: AssetFlowNode = {
+        ...sourceNode,
+        type: mediaType,
+        data: { ...sourceNode.data, label: `${mediaType} source`, mediaType },
+      };
+      const props = createProps({ nodes: [source] });
+      render(<WorkflowCanvas {...props} />);
+
+      dropConnectionOnPane(source, { x: 260, y: 180 });
+      const menu = await screen.findByRole('menu', { name: '选择要创建的节点' });
+      const videoItems = within(menu).getAllByRole('menuitem', { name: '全能参考' });
+      expect(videoItems).toHaveLength(1);
+      expect(
+        within(menu).queryByRole('menuitem', { name: /视频首帧|视频尾帧|文生视频/ }),
+      ).not.toBeInTheDocument();
+      await user.click(videoItems[0]!);
+
+      expect(props.onAddConnectedGenerateNode).toHaveBeenCalledWith({
+        mediaType: 'video',
+        position: { x: 160, y: -3 },
+        existingNodeId: source.id,
+        handleType: 'source',
+        handleId: `output:${mediaType}`,
+        role,
+        label: '全能参考',
+        videoMode: 'omni_reference',
+      });
+    },
+  );
+
+  it('从输入反向拖线新建的视频也使用全能参考，并保留目标输入角色', async () => {
     const user = userEvent.setup();
-    const props = createProps({ nodes: [generateNode] });
+    const target: AssetFlowNode = {
+      ...sourceNode,
+      type: 'video',
+      data: {
+        ...sourceNode.data,
+        mediaType: 'video',
+        mode: 'generate',
+        videoMode: 'omni_reference',
+      },
+    };
+    const props = createProps({ nodes: [target] });
     render(<WorkflowCanvas {...props} />);
 
-    dropConnectionOnPane(generateNode, { x: 260, y: 180 });
-    await user.click(await screen.findByRole('menuitem', { name: '视频首帧' }));
+    dropConnectionOnPane(target, { x: 260, y: 180 }, 'target', 'input:content');
+    const menu = await screen.findByRole('menu', { name: '选择要创建的节点' });
+    const videoItems = within(menu).getAllByRole('menuitem', { name: '全能参考' });
+    expect(videoItems).toHaveLength(1);
+    await user.click(videoItems[0]!);
 
+    expect(props.onAddConnectedGenerateNode).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mediaType: 'video',
+        existingNodeId: target.id,
+        handleType: 'target',
+        handleId: 'input:content',
+        role: 'content',
+        label: '全能参考',
+        videoMode: 'omni_reference',
+      }),
+    );
+  });
+
+  it('多选输出端拖线传递画布顺序的可见选区，并置顶唯一的多选全能参考', async () => {
+    const user = userEvent.setup();
+    const selectedImage: AssetFlowNode = {
+      ...sourceNode,
+      id: 'selected-image',
+      selected: true,
+    };
+    const selectedText: AssetFlowNode = {
+      ...sourceNode,
+      id: 'selected-text',
+      type: 'text',
+      selected: true,
+      data: { ...sourceNode.data, label: '文字来源', mediaType: 'text' },
+    };
+    const hiddenSelected: AssetFlowNode = {
+      ...sourceNode,
+      id: 'hidden-selected',
+      selected: true,
+      hidden: true,
+    };
+    const props = createProps({ nodes: [selectedImage, selectedText, hiddenSelected] });
+    render(<WorkflowCanvas {...props} />);
+
+    expect(reactFlowMock.storeProps).toMatchObject({
+      nodesDraggable: true,
+      nodesConnectable: true,
+    });
+    dropConnectionOnPane(selectedText);
+
+    const menu = await screen.findByRole('menu', { name: '选择要创建的节点' });
+    const videoMenuItems = within(menu).getAllByRole('menuitem', { name: /全能参考/ });
+    expect(videoMenuItems).toHaveLength(1);
+    expect(videoMenuItems[0]).toHaveAccessibleName('全能参考（2 个来源）');
+    expect(menu.querySelector('[role="menuitem"]')).toBe(videoMenuItems[0]);
+
+    await user.click(videoMenuItems[0]!);
     expect(props.onAddConnectedGenerateNode).toHaveBeenCalledWith({
       mediaType: 'video',
-      position: { x: 160, y: -3 },
-      existingNodeId: generateNode.id,
+      position: { x: 220, y: 27 },
+      existingNodeId: selectedText.id,
       handleType: 'source',
-      handleId: 'output:image',
-      role: 'firstFrame',
-      label: '视频首帧',
-      videoMode: 'first_frame',
+      handleId: 'output:text',
+      selectedSourceIds: [selectedImage.id, selectedText.id],
+      role: 'prompt',
+      label: '全能参考（2 个来源）',
+      videoMode: 'omni_reference',
     });
+  });
+
+  it('多选视频菜单不再展示首尾帧或文生视频等旧单来源入口', async () => {
+    const firstImage: AssetFlowNode = { ...sourceNode, id: 'first-image', selected: true };
+    const secondImage: AssetFlowNode = { ...sourceNode, id: 'second-image', selected: true };
+    const props = createProps({ nodes: [firstImage, secondImage] });
+    render(<WorkflowCanvas {...props} />);
+
+    dropConnectionOnPane(firstImage);
+    const menu = await screen.findByRole('menu', { name: '选择要创建的节点' });
+    const videoItems = within(menu).getAllByRole('menuitem', { name: /全能参考/ });
+    expect(videoItems).toHaveLength(1);
+    expect(videoItems[0]).toHaveAccessibleName('全能参考（2 个来源）');
+    expect(
+      within(menu).queryByRole('menuitem', { name: /视频首帧|视频尾帧|文生视频/ }),
+    ).not.toBeInTheDocument();
   });
 
   it('still connects when the line is released on another node body', () => {
@@ -3867,6 +4011,7 @@ describe('WorkflowCanvas 拖动左侧 x 与底部 y 全屏对齐虚线', () => {
     expect(canvas).toHaveClass('is-pointer-selecting');
     expect(reactFlowMock.storeProps).toMatchObject({
       selectionOnDrag: true,
+      selectionMode: SelectionMode.Partial,
       panOnDrag: [1],
     });
 

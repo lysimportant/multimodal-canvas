@@ -1,6 +1,5 @@
 /** PC 节点主体磁吸只使用既有全网络 Mock 的合成项目，不发送生成或真实保存请求。 */
 import { expect, type Locator, type Page } from '@playwright/test';
-import { readFileSync } from 'node:fs';
 import { canvasDocumentSchema } from '@multimodal-canvas/domain';
 import { connectedIds, connectedLabels, test } from './connected-node-regression.fixture';
 
@@ -10,41 +9,6 @@ test.use({
   contextOptions: { reducedMotion: 'reduce' },
 });
 test.describe.configure({ timeout: 45_000, retries: 0 });
-
-/** 补齐较旧连线夹具缺少的账户同步、本机品牌资源与合成资产缩略图合同。 */
-test.beforeEach(async ({ page, baseURL }) => {
-  const web = new URL(baseURL!);
-  await page.route(/\/v1\/account\/newapi(?:\/sync)?$/, async (route) => {
-    const syncing = new URL(route.request().url()).pathname.endsWith('/sync');
-    expect(route.request().method()).toBe(syncing ? 'POST' : 'GET');
-    await route.fulfill({
-      json: {
-        account: {
-          issuer: 'https://newapi.example.test',
-          externalUserId: 'synthetic-connected-user',
-          status: 'active',
-          groups: [
-            { group: 'synthetic', credentialId: 'synthetic-connected-credential', status: 'ready' },
-          ],
-          links: {},
-        },
-      },
-    });
-  });
-  await page.route('**/brand/*', async (route) => {
-    const url = new URL(route.request().url());
-    expect(url.origin).toBe(web.origin);
-    await route.continue();
-  });
-  const thumbnail = readFileSync(new URL('../public/demo/field-study-poster.jpg', import.meta.url));
-  await page.route(
-    `**/v1/assets/${connectedIds.asset}/versions/*/derivatives/thumbnail`,
-    async (route) => {
-      expect(['2', '9']).toContain(new URL(route.request().url()).pathname.split('/')[5]);
-      await route.fulfill({ contentType: 'image/jpeg', body: thumbnail });
-    },
-  );
-});
 
 /** 返回已测量元素的屏幕圆心，隐藏透明端口仍保留实际几何。 */
 async function center(locator: Locator) {
@@ -164,68 +128,68 @@ for (const viewport of [
       expect(scenario.errors).toEqual([]);
     });
 
-    test('首尾帧共用左侧输入，松手选择尾帧后保留角色并落到同一端口', async ({
-      page,
-      scenario,
-    }, testInfo) => {
-      await page.goto(`/projects/${connectedIds.project}`);
-      const source = page.locator(`.react-flow__node[data-id="${connectedIds.source}"]`);
-      const target = page.locator(`.react-flow__node[data-id="${connectedIds.target}"]`);
-      await expect(source).toBeVisible({ timeout: 30_000 });
-      await expect(target).toBeVisible();
-      await target.click({ position: { x: 140, y: 75 } });
-      const editor = page.getByRole('region', {
-        name: `${connectedLabels.target}生成设置`,
-        exact: true,
-      });
-      await editor.getByRole('combobox', { name: /^生成模式：/ }).click();
-      await page
-        .getByRole('listbox', { name: '生成模式选项', exact: true })
-        .getByRole('option', { name: /^首尾帧/ })
-        .click();
-      await page.keyboard.press('Escape');
-      const first = target.locator('.react-flow__handle[data-handleid="input:firstFrame"]');
-      const last = target.locator('.react-flow__handle[data-handleid="input:lastFrame"]');
-      await expect(target.locator('.flow-node-handle')).toHaveCount(2);
-      await expect(target.locator('.flow-node-handle--top, .flow-node-handle--bottom')).toHaveCount(
-        0,
-      );
-      const input = target.locator('.flow-node-handle--left');
-      await expect(input).toHaveClass(/connectable/);
-      const firstPoint = await center(first);
-      const lastPoint = await center(last);
-      const inputPoint = await center(input);
-      expect(firstPoint).toEqual(inputPoint);
-      expect(lastPoint).toEqual(inputPoint);
-      const preview = await beginConnection(
+    test.describe('历史首尾帧画布', () => {
+      test.use({ initialVideoMode: 'first_last_frame' });
+      test('首尾帧共用左侧输入，松手选择尾帧后保留角色并落到同一端口', async ({
         page,
-        source.locator('.react-flow__handle[data-handleid="output:image"]'),
-      );
-      await page.mouse.move(inputPoint.x, inputPoint.y, { steps: 10 });
-      await expectEndpoint(preview, firstPoint);
-      await page.screenshot({
-        path: testInfo.outputPath('role-magnet-preview.png'),
-        fullPage: true,
+        scenario,
+      }, testInfo) => {
+        await page.goto(`/projects/${connectedIds.project}`);
+        const source = page.locator(`.react-flow__node[data-id="${connectedIds.source}"]`);
+        const target = page.locator(`.react-flow__node[data-id="${connectedIds.target}"]`);
+        await expect(source).toBeVisible({ timeout: 30_000 });
+        await expect(target).toBeVisible();
+        await target.click({ position: { x: 140, y: 75 } });
+        const editor = page.getByRole('region', {
+          name: `${connectedLabels.target}生成设置`,
+          exact: true,
+        });
+        await expect(editor.getByText('首尾帧', { exact: true })).toBeVisible();
+        expect(scenario.canvas().nodes[1]!.data.videoMode).toBe('first_last_frame');
+        await page.keyboard.press('Escape');
+        const first = target.locator('.react-flow__handle[data-handleid="input:firstFrame"]');
+        const last = target.locator('.react-flow__handle[data-handleid="input:lastFrame"]');
+        await expect(target.locator('.flow-node-handle')).toHaveCount(2);
+        await expect(
+          target.locator('.flow-node-handle--top, .flow-node-handle--bottom'),
+        ).toHaveCount(0);
+        const input = target.locator('.flow-node-handle--left');
+        await expect(input).toHaveClass(/connectable/);
+        const firstPoint = await center(first);
+        const lastPoint = await center(last);
+        const inputPoint = await center(input);
+        expect(firstPoint).toEqual(inputPoint);
+        expect(lastPoint).toEqual(inputPoint);
+        const preview = await beginConnection(
+          page,
+          source.locator('.react-flow__handle[data-handleid="output:image"]'),
+        );
+        await page.mouse.move(inputPoint.x, inputPoint.y, { steps: 10 });
+        await expectEndpoint(preview, firstPoint);
+        await page.screenshot({
+          path: testInfo.outputPath('role-magnet-preview.png'),
+          fullPage: true,
+        });
+        await page.mouse.up();
+        await expect(page.locator('.react-flow__edge')).toHaveCount(0);
+        const picker = page.getByRole('menu', { name: '选择图片在视频中的用途', exact: true });
+        await expect(picker).toBeVisible();
+        await picker.getByRole('menuitem', { name: /^尾帧/ }).click();
+        const settled = page.locator('.react-flow__edge .canvas-flow-edge-path');
+        await expect(settled).toHaveCount(1);
+        await expectEndpoint(settled, lastPoint);
+        await page.keyboard.press('Control+s');
+        await expect.poll(() => scenario.canvas().edges[0]?.targetHandle).toBe('input:lastFrame');
+        await page.reload();
+        await expect(settled).toHaveCount(1);
+        await expectEndpoint(settled, await center(input));
+        await page.screenshot({
+          path: testInfo.outputPath('role-magnet-settled.png'),
+          fullPage: true,
+        });
+        expect(scenario.submissions).toEqual([]);
+        expect(scenario.errors).toEqual([]);
       });
-      await page.mouse.up();
-      await expect(page.locator('.react-flow__edge')).toHaveCount(0);
-      const picker = page.getByRole('menu', { name: '选择图片在视频中的用途', exact: true });
-      await expect(picker).toBeVisible();
-      await picker.getByRole('menuitem', { name: /^尾帧/ }).click();
-      const settled = page.locator('.react-flow__edge .canvas-flow-edge-path');
-      await expect(settled).toHaveCount(1);
-      await expectEndpoint(settled, lastPoint);
-      await page.keyboard.press('Control+s');
-      await expect.poll(() => scenario.canvas().edges[0]?.targetHandle).toBe('input:lastFrame');
-      await page.reload();
-      await expect(settled).toHaveCount(1);
-      await expectEndpoint(settled, await center(input));
-      await page.screenshot({
-        path: testInfo.outputPath('role-magnet-settled.png'),
-        fullPage: true,
-      });
-      expect(scenario.submissions).toEqual([]);
-      expect(scenario.errors).toEqual([]);
     });
   });
 }

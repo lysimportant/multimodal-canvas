@@ -19,8 +19,8 @@ const desktopViewports = [
   { width: 1440, height: 900 },
   { width: 1920, height: 1080 },
 ];
-/** 四侧连接点的屏幕位置保持不变；职责由视频模式决定。 */
-const sideCenters = { top: [0.5, 0], right: [1, 0.5], bottom: [0.5, 1], left: [0, 0.5] } as const;
+/** 左右连接点的屏幕位置保持不变；职责由视频模式决定。 */
+const sideCenters = { right: [1, 0.5], left: [0, 0.5] } as const;
 
 test.use({ serviceWorkers: 'block', contextOptions: { reducedMotion: 'reduce' } });
 test.describe.configure({ timeout: 45_000, retries: 0 });
@@ -111,10 +111,12 @@ async function waitForConnectedCanvas(page: Page, scenario: ConnectedScenario) {
     )
     .toBe(true);
   const preview = source.locator('img').first();
-  await expect(preview).toHaveAttribute(
-    'src',
-    new RegExp(`/v1/assets/${connectedIds.asset}/versions/2/content`),
-  );
+  // 预览使用本地 blob 地址，固定版本从被拦截的缩略图请求核对。
+  await expect(preview).toHaveAttribute('src', /^blob:/);
+  expect(scenario.requests).toContainEqual({
+    method: 'GET',
+    path: `/v1/assets/${connectedIds.asset}/versions/2/derivatives/thumbnail`,
+  });
   await expect
     .poll(() =>
       preview.evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth > 0),
@@ -314,7 +316,7 @@ async function expectBriefTooltip(page: Page, trigger: Locator, text?: RegExp) {
   await expectInsideViewport(page, tooltip);
 }
 
-/** 读取四个可见锚点的绝对位置；额外语义输入口不能被误计成第五个可见锚点。 */
+/** 读取左右可见锚点的绝对位置，排除隐藏的语义输入口。 */
 async function handleGeometry(node: Locator) {
   return node.locator('.flow-asset-node').evaluate((element) => {
     const rect = element.getBoundingClientRect();
@@ -366,27 +368,29 @@ async function expectCenteredHandles(node: Locator) {
 
 /** 端口的连线 ID、职责说明和 aria-disabled 必须与当前视频模式一致。 */
 async function expectVideoHandles(node: Locator, mode: 'omni_reference' | 'first_last_frame') {
-  const roles =
-    mode === 'first_last_frame'
-      ? {
-          top: ['input:prompt', /提示词输入/],
-          right: ['output:video', /输出/],
-          bottom: ['input:lastFrame', /尾帧输入/],
-          left: ['input:firstFrame', /首帧输入/],
-        }
-      : {
-          top: ['input:prompt', /提示词输入/],
-          right: ['output:video', /输出/],
-          bottom: ['visual:bottom', /未启用/],
-          left: ['visual:left', /参考素材.*媒体/],
-        };
-  for (const [side, [id, title]] of Object.entries(roles)) {
-    const handle = node.locator(`.flow-node-handle[data-handle-side="${side}"]`);
-    await expect(handle).toHaveAttribute('data-handleid', id as string);
-    await expect(handle).toHaveAttribute('title', title as RegExp);
-    if (mode === 'omni_reference' && side === 'bottom')
-      await expect(handle).toHaveAttribute('aria-disabled', 'true');
-    else await expect(handle).not.toHaveAttribute('aria-disabled', 'true');
+  const left = node.locator('.flow-node-handle[data-handle-side="left"]');
+  const right = node.locator('.flow-node-handle[data-handle-side="right"]');
+  await expect(left).toHaveAttribute('data-handleid', 'visual:left');
+  await expect(left).toHaveAttribute(
+    'title',
+    mode === 'first_last_frame' ? /首帧或尾帧/ : /按媒体类型/,
+  );
+  await expect(right).toHaveAttribute('data-handleid', 'output:video');
+  await expect(right).toHaveAttribute('title', /输出/);
+  for (const handle of [left, right])
+    await expect(handle).not.toHaveAttribute('aria-disabled', 'true');
+  await expect(
+    node.locator('.flow-node-semantic-handle[data-handle-role="prompt"]'),
+  ).toHaveAttribute('data-handleid', 'input:prompt');
+  if (mode === 'first_last_frame') {
+    for (const [role, title] of [
+      ['firstFrame', '首帧'],
+      ['lastFrame', '尾帧'],
+    ] as const) {
+      const input = node.locator(`.flow-node-semantic-handle[data-handle-role="${role}"]`);
+      await expect(input).toHaveAttribute('data-handleid', `input:${role}`);
+      await expect(input).toHaveAttribute('title', title);
+    }
   }
   if (mode === 'omni_reference') {
     for (const [role, title] of [
@@ -587,10 +591,10 @@ for (const viewport of desktopViewports) {
       expect(scenario.submissions).toEqual([]);
     });
 
-    test.describe('四侧连接点', () => {
+    test.describe('左右连接点', () => {
       // 使用预置空边目标，只验证模式切换；不把不兼容边的删除混入本次端口验收。
-      test.use({ connectedEdge: false });
-      test('first_last_frame 与 omni_reference 来回切换时位置不漂移，职责与 tooltip 同步', async ({
+      test.use({ connectedEdge: false, initialVideoMode: 'first_last_frame' });
+      test('历史首尾帧切换到全能参考时位置不漂移，职责与 tooltip 同步', async ({
         page,
         scenario,
       }, testInfo) => {
@@ -598,18 +602,11 @@ for (const viewport of desktopViewports) {
         const editor = await openTargetEditor(page);
         const initial = await expectCenteredHandles(target);
         await expectCenteredHandles(source);
-        for (const mode of ['omni_reference', 'first_last_frame', 'omni_reference'] as const) {
-          if (
-            mode === 'first_last_frame' ||
-            (
-              await editor.getByRole('combobox', { name: /^生成模式：/ }).getAttribute('aria-label')
-            )?.includes('首尾帧')
-          ) {
-            await editor.getByRole('combobox', { name: /^生成模式：/ }).click();
-            const options = page.getByRole('listbox', { name: '生成模式选项', exact: true });
-            await options
-              .getByRole('option', { name: mode === 'first_last_frame' ? /^首尾帧/ : /^全能参考/ })
-              .click();
+        for (const mode of ['first_last_frame', 'omni_reference'] as const) {
+          if (mode === 'omni_reference') {
+            await editor.getByRole('button', { name: '切换到全能参考', exact: true }).click();
+            await expect(editor.getByText('全能参考', { exact: true })).toBeVisible();
+            await expect(editor.getByRole('combobox', { name: /^生成模式：/ })).toHaveCount(0);
           }
           await expectVideoHandles(target, mode);
           const geometry = await expectCenteredHandles(target);

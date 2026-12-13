@@ -10,6 +10,7 @@ import {
   BackgroundVariant,
   Controls,
   ReactFlow,
+  SelectionMode,
   useReactFlow,
   useViewport,
   useStoreApi,
@@ -155,6 +156,10 @@ import {
 const EMPTY_ASSETS: readonly Asset[] = [];
 
 type CanvasContextMouseEvent = MouseEvent | ReactMouseEvent<Element>;
+type ConnectionStartSnapshot = OnConnectStartParams & {
+  selectedSourceIds?: readonly string[];
+  selectedSources?: readonly AssetFlowNode[];
+};
 
 const NATIVE_CONTEXT_MENU_SELECTOR = [
   'textarea',
@@ -537,7 +542,7 @@ export function WorkflowCanvas({
   const canvasBoundsRef = useRef<CanvasViewportBounds | null>(null);
   /** 视口动画期间只切换装饰层，不广播 React 状态或改变节点几何。 */
   const viewportMoving = useRef(false);
-  const connectionStartRef = useRef<OnConnectStartParams | null>(null);
+  const connectionStartRef = useRef<ConnectionStartSnapshot | null>(null);
   /** 吞掉拖线松手后紧随而来的 pane click，避免菜单刚弹出就被关掉。 */
   const suppressPaneClickRef = useRef(false);
   const [contextMenu, setContextMenu] = useState<CanvasContextMenuTarget | null>(null);
@@ -909,9 +914,22 @@ export function WorkflowCanvas({
     },
     [flowStore, alignmentGuideStore],
   );
-  /** 连线起点只写 ref，拖动节点无需重新注册连接事件。 */
+  /** 连线起点只写 ref；已选输出端起拖时冻结画布顺序的可见选区。 */
   const handleConnectStart = useCallback<OnConnectStart>((_event, params) => {
-    connectionStartRef.current = params;
+    const { nodes, batchViews } = nodeActionsRef.current;
+    const selectedSources =
+      params.handleType === 'source'
+        ? nodes.filter((node) => node.selected && !node.hidden && !batchViews.get(node.id)?.hidden)
+        : [];
+    const snapshotSelection =
+      selectedSources.length > 1 && selectedSources.some((node) => node.id === params.nodeId);
+    connectionStartRef.current = snapshotSelection
+      ? {
+          ...params,
+          selectedSourceIds: selectedSources.map((node) => node.id),
+          selectedSources,
+        }
+      : params;
   }, []);
   /** React Flow 排除平移拖动后才回调；添加模式提示选择去留，普通点击清除节点选择。 */
   const handlePaneClick = useCallback(() => {
@@ -1566,6 +1584,7 @@ export function WorkflowCanvas({
         node: sourceNode,
         handleType,
         handleId: start.handleId ?? null,
+        selectedSources: start.selectedSources,
       });
       if (groups.length === 0) return;
 
@@ -1581,6 +1600,7 @@ export function WorkflowCanvas({
         sourceNode,
         handleType,
         handleId: start.handleId ?? null,
+        selectedSourceIds: start.selectedSourceIds,
         groups,
         returnFocusTo: canvasAreaRef.current,
       });
@@ -2026,6 +2046,7 @@ export function WorkflowCanvas({
                                                   onSelectionContextMenu={handlePaneContextMenu}
                                                   selectionKeyCode={null}
                                                   selectionOnDrag={selectionOnDrag}
+                                                  selectionMode={SelectionMode.Partial}
                                                   nodesDraggable={!referenceTargetId}
                                                   nodesConnectable={!referenceTargetId}
                                                   elementsSelectable={!referenceTargetId}

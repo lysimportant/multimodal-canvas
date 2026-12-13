@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   classifyEmptyPromptNode,
+  classifyEmptyPromptNodeForManualDelete,
   collectEmptyNodeCandidates,
   emptyNodeRetentionLabels,
   hasPromptContent,
@@ -164,6 +165,31 @@ describe('classifyEmptyPromptNode', () => {
     ).toBe(true);
   });
 
+  it('手动删除时忽略纯上游连线，但其余空节点保护保持不变', () => {
+    expect(classifyEmptyPromptNode(node('a'), { hasUpstreamInput: true })).toEqual({
+      isEmpty: false,
+      category: 'has-upstream-input',
+    });
+    expect(
+      classifyEmptyPromptNodeForManualDelete(node('a'), { hasUpstreamInput: true }).isEmpty,
+    ).toBe(true);
+    expect(classifyEmptyPromptNodeForManualDelete(node('record'), { hasRunRecord: true })).toEqual({
+      isEmpty: false,
+      category: 'has-run-record',
+    });
+    for (const [candidate, runtime] of [
+      [node('prompt', { prompt: '保留提示词' }), {}],
+      [node('reference', { resourceRefs: [{ id: 'ref-1' }] }), {}],
+      [node('asset', { assetId: 'asset-1' }), {}],
+      [node('output'), { hasRetainedOutput: true }],
+      [node('pending'), { pendingLookup: true }],
+      [node('busy'), { busy: true }],
+      [node('running'), { hasActiveRun: true }],
+    ] as const) {
+      expect(classifyEmptyPromptNodeForManualDelete(candidate, runtime).isEmpty).toBe(false);
+    }
+  });
+
   it('来源节点不是提示词节点，清空空节点保留它', () => {
     expect(classifyEmptyPromptNode(node('a', { mode: 'source' }))).toEqual({
       isEmpty: false,
@@ -179,6 +205,7 @@ describe('classifyEmptyPromptNode', () => {
       'has-resource-input',
       'has-upstream-input',
       'has-active-operation',
+      'has-run-record',
       'lookup-pending',
       'not-a-prompt-node',
     ];

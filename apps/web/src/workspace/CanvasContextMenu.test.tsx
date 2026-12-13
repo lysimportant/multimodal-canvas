@@ -612,11 +612,16 @@ describe('CanvasContextMenu', () => {
   });
 
   it.each(['source', 'target'] as const)(
-    '悬空 %s 连线保留分组、说明、角色、模式及创建偏移',
+    '悬空 %s 连线的全能参考视频入口保留角色、模式及创建偏移',
     async (handleType) => {
       const user = userEvent.setup();
       const sourceNode = node();
       const flowPosition = { x: 500, y: 300 };
+      const role = handleType === 'source' ? 'referenceImage' : 'firstFrame';
+      const description =
+        handleType === 'source'
+          ? '创建全能参考视频节点，并以当前输出作为参考图'
+          : '创建全能参考视频节点，并连接到首帧';
       const inputs = props({
         target: {
           kind: 'connection-drop',
@@ -632,12 +637,12 @@ describe('CanvasContextMenu', () => {
               label: '视频节点',
               options: [
                 {
-                  id: 'video-first',
+                  id: `video-omni-${handleType}`,
                   mediaType: 'video',
-                  role: 'firstFrame',
-                  label: '首帧生视频',
-                  description: '把图片作为起始画面',
-                  videoMode: 'first_frame',
+                  role,
+                  label: '全能参考',
+                  description,
+                  videoMode: 'omni_reference',
                 },
               ],
             },
@@ -646,11 +651,13 @@ describe('CanvasContextMenu', () => {
       });
       render(<CanvasContextMenu {...inputs} />);
       expect(screen.getByText('视频节点')).toBeInTheDocument();
-      const item = screen.getByRole('menuitem', { name: '首帧生视频' });
-      expect(item).toHaveTextContent('把图片作为起始画面');
+      const items = screen.getAllByRole('menuitem', { name: '全能参考' });
+      expect(items).toHaveLength(1);
+      const item = items[0]!;
+      expect(item).toHaveTextContent(description);
       await user.hover(item);
-      expect(await screen.findByRole('tooltip')).toHaveTextContent('把图片作为起始画面');
-      expect(item).toHaveAccessibleDescription('把图片作为起始画面');
+      expect(await screen.findByRole('tooltip')).toHaveTextContent(description);
+      expect(item).toHaveAccessibleDescription(description);
       await user.click(item);
       expect(inputs.onAddConnectedGenerateNode).toHaveBeenCalledWith({
         mediaType: 'video',
@@ -658,9 +665,9 @@ describe('CanvasContextMenu', () => {
         existingNodeId: sourceNode.id,
         handleType,
         handleId: handleType === 'source' ? 'output:image' : 'input:firstFrame',
-        role: 'firstFrame',
-        label: '首帧生视频',
-        videoMode: 'first_frame',
+        role,
+        label: '全能参考',
+        videoMode: 'omni_reference',
       });
       expect(inputs.onClose).toHaveBeenCalledExactlyOnceWith('action');
     },

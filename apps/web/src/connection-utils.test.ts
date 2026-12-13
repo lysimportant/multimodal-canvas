@@ -203,25 +203,38 @@ describe('canvas connection validation', () => {
 });
 
 describe('connection drop create options', () => {
-  it('offers image-to-image and video first-frame actions from an image output', () => {
-    const groups = getConnectionDropCreateGroups({
-      node: node('source', 'image'),
-      handleType: 'source',
-      handleId: 'output:image',
-    });
+  it.each([
+    ['image', 'referenceImage'],
+    ['text', 'prompt'],
+    ['video', 'content'],
+    ['audio', 'audioTrack'],
+  ] as const)(
+    'offers exactly one omni-reference video option for a %s output',
+    (mediaType, expectedRole) => {
+      const groups = getConnectionDropCreateGroups({
+        node: node(`source-${mediaType}`, mediaType),
+        handleType: 'source',
+        handleId: `output:${mediaType}`,
+      });
+      const videoOptions = groups.flatMap((group) =>
+        group.options.filter((option) => option.mediaType === 'video'),
+      );
 
-    expect(groups.map((group) => group.mediaType)).toEqual(['image', 'video']);
-    expect(groups[0]?.options.map((option) => option.label)).toEqual(['图生图']);
-    expect(
-      groups[1]?.options.map((option) => [option.label, option.role, option.videoMode]),
-    ).toEqual([
-      ['视频首帧', 'firstFrame', 'first_frame'],
-      ['视频尾帧', 'lastFrame', 'first_last_frame'],
-      ['全能参考', 'referenceImage', 'omni_reference'],
-    ]);
-  });
+      expect(videoOptions).toEqual([
+        expect.objectContaining({
+          id: `downstream:video:${expectedRole}`,
+          role: expectedRole,
+          label: '全能参考',
+          videoMode: 'omni_reference',
+        }),
+      ]);
+      expect(videoOptions.map((option) => option.label)).not.toContain('视频首帧');
+      expect(videoOptions.map((option) => option.label)).not.toContain('视频尾帧');
+      expect(videoOptions.map((option) => option.label)).not.toContain('文生视频');
+    },
+  );
 
-  it('offers prompt-driven media nodes from a text output', () => {
+  it('keeps non-video prompt-driven media options from a text output', () => {
     const groups = getConnectionDropCreateGroups({
       node: node('prompt', 'text'),
       handleType: 'source',
@@ -232,7 +245,94 @@ describe('connection drop create options', () => {
       '文生文',
       '文生图',
       '文生音频',
-      '文生视频',
+      '全能参考',
+    ]);
+  });
+
+  it('puts one selection-wide omni-reference video option first for mixed media, including text starts', () => {
+    const imageSource = node('image-source', 'image');
+    const textSource = node('text-source', 'text');
+    const groups = getConnectionDropCreateGroups({
+      node: textSource,
+      handleType: 'source',
+      handleId: 'output:text',
+      selectedSources: [imageSource, textSource],
+    });
+
+    expect(groups[0]?.mediaType).toBe('video');
+    expect(groups[0]?.options).toEqual([
+      expect.objectContaining({
+        id: 'downstream:video:omni_reference_selection',
+        role: 'prompt',
+        label: '全能参考（2 个来源）',
+        videoMode: 'omni_reference',
+      }),
+    ]);
+  });
+
+  it('does not pass a selection when dragging an unselected output', () => {
+    const unselectedStart = node('unselected-start', 'image');
+    const selectedImage = node('selected-image', 'image');
+    const selectedText = node('selected-text', 'text');
+    const groups = getConnectionDropCreateGroups({
+      node: unselectedStart,
+      handleType: 'source',
+      handleId: 'output:image',
+      selectedSources: [selectedImage, selectedText],
+    });
+
+    expect(groups.find((group) => group.mediaType === 'video')?.options).toEqual([
+      expect.objectContaining({
+        id: 'downstream:video:referenceImage',
+        role: 'referenceImage',
+        label: '全能参考',
+        videoMode: 'omni_reference',
+      }),
+    ]);
+  });
+
+  it('uses only the selection-wide video item for a multi-selection', () => {
+    const imageSource = node('image-source', 'image');
+    const textSource = node('text-source', 'text');
+    const groups = getConnectionDropCreateGroups({
+      node: imageSource,
+      handleType: 'source',
+      handleId: 'output:image',
+      selectedSources: [imageSource, textSource],
+    });
+    const videoOptions = groups.flatMap((group) =>
+      group.options.filter((option) => option.mediaType === 'video'),
+    );
+
+    expect(videoOptions).toEqual([
+      expect.objectContaining({
+        id: 'downstream:video:omni_reference_selection',
+        role: 'referenceImage',
+        label: '全能参考（2 个来源）',
+        videoMode: 'omni_reference',
+      }),
+    ]);
+  });
+
+  it('creates an upstream video as omni reference while preserving the target input role', () => {
+    const target = node('target', 'video');
+    target.data = { ...target.data, videoMode: 'omni_reference' };
+    const groups = getConnectionDropCreateGroups({
+      node: target,
+      handleType: 'target',
+      handleId: 'input:content',
+    });
+    const videoOptions = groups.flatMap((group) =>
+      group.options.filter((option) => option.mediaType === 'video'),
+    );
+
+    expect(videoOptions).toEqual([
+      expect.objectContaining({
+        id: 'upstream:video:content',
+        role: 'content',
+        label: '全能参考',
+        videoMode: 'omni_reference',
+      }),
     ]);
   });
 
