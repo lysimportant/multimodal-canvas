@@ -1,5 +1,6 @@
 import { expect, test, type Page, type TestInfo } from '@playwright/test';
 import { writeFile } from 'node:fs/promises';
+import { leaveProjectAndClearDraft } from './canvas-draft.helpers';
 import {
   assetId,
   contentUrl,
@@ -284,17 +285,9 @@ test.describe('新版缩略图缓存验收', () => {
     await openScenario(page);
     const nodeImage = page.locator('.react-flow__node[data-id="thumb-node-0"] img');
     const before = (await imageProbes(nodeImage))[0]!;
-    /** SPA 离开项目触发组件卸载，但保留 JS 模块及其缩略图缓存。 */
-    await page.evaluate(() => {
-      history.pushState({}, '', '/');
-      window.dispatchEvent(new PopStateEvent('popstate'));
-    });
-    await expect(page.locator('.react-flow__node')).toHaveCount(0);
+    await leaveProjectAndClearDraft(page);
     fixture.setVersion(0, 2);
     await page.evaluate((id) => {
-      for (const key of Object.keys(localStorage))
-        if (key.startsWith('multimodal-canvas:canvas:') && key.includes(id))
-          localStorage.removeItem(key);
       history.pushState({}, '', `/projects/${id}`);
       window.dispatchEvent(new PopStateEvent('popstate'));
     }, project.id);

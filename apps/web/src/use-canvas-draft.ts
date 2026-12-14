@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef } from 'react';
+import { writeCanvasDraft } from './canvas-draft-storage';
 
 /** 连续编辑结束后的落盘等待时间，单位为毫秒。 */
 export const CANVAS_DRAFT_DELAY_MS = 300;
@@ -34,7 +35,8 @@ export function useCanvasDraft(
     if (!draft) return;
     pending.current = null;
     try {
-      localStorage.setItem(draft.key, draft.serialize());
+      const report = errorHandler.current;
+      void writeCanvasDraft(draft.key, draft.serialize()).catch(report);
     } catch (error) {
       errorHandler.current(error);
     }

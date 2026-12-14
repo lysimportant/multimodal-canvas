@@ -771,6 +771,28 @@ describe('App 外部画布同步与草稿保护', () => {
       act(() => emit('canvas.updated', JSON.stringify({ projectId, revision })));
   }
 
+  it('站点配额已满仍能加载项目，服务端也失败时不误报草稿已保存', async () => {
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+      if (key === 'multimodal-canvas:project-id' || key === draftKey)
+        throw new DOMException('存储已满', 'QuotaExceededError');
+      setItem.call(this, key, value);
+    });
+    await renderCanvas();
+    expect(screen.getByRole('status', { name: '已从项目恢复' })).toBeInTheDocument();
+    saveFailure = '模拟网络故障';
+    fillNode('empty-one', '尚未保存的内容');
+    act(() => window.dispatchEvent(new Event('pagehide')));
+    await screen.findByText('本地草稿保存失败：浏览器存储空间不足；请手动保存到项目');
+    await screen.findByRole('status', { name: '项目保存失败，请重试' });
+    expect(view.canvas!.nodes[0].data.prompt).toBe('尚未保存的内容');
+    expect(localStorage.getItem(draftKey)).toBeNull();
+    saveFailure = null;
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    await screen.findByRole('status', { name: '已保存到项目' });
+    expect(canvas.nodes[0].data.prompt).toBe('尚未保存的内容');
+  });
+
   it('干净画布收到新修订后显示外部节点与连线，不回写画布', async () => {
     const emit = captureEvents();
     await renderCanvas();

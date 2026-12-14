@@ -1,12 +1,12 @@
 import { expect, test as base, type Locator, type Page } from '@playwright/test';
 import type { CanvasDocument } from '@multimodal-canvas/domain';
+import { draftKey, expectConflictBackup, leaveProjectAndClearDraft } from './canvas-draft.helpers';
 import { installFixture, project } from './image-thumbnail-cache.helpers';
 
 const initialLabel = '初始节点';
 const localLabel = '保留的本地草稿';
 const remoteLabel = 'Agent 远端名称';
 const nodeId = 'thumb-node-0';
-const draftKey = `multimodal-canvas:canvas:thumbnail-fixture-user:${project.id}`;
 /** New API 账号合同；页面装载与自动同步都会读取它，形状与设置页验收一致。 */
 const account = {
   issuer: 'https://newapi.example.test',
@@ -319,9 +319,12 @@ for (const width of [1440, 390]) {
     test('保存竞争自动备份并同步，迟到回执和后续更新不弹窗', async ({ page, agent }) => {
       agent.pauseNextSave();
       const node = page.locator('.react-flow__node[data-id="' + nodeId + '"]');
-      await node.hover();
-      if (width < 600)
+      if (width < 600) {
+        await node.hover();
         await node.getByRole('button', { name: '节点操作：' + initialLabel, exact: true }).click();
+      } else {
+        await node.click();
+      }
       await page.getByRole('button', { name: '重命名节点：' + initialLabel, exact: true }).click();
       const rename = page.getByRole('dialog', { name: '重命名节点', exact: true });
       await rename.getByRole('textbox', { name: '编辑节点名称', exact: true }).fill(localLabel);
@@ -341,12 +344,7 @@ for (const width of [1440, 390]) {
       const label = node.locator(width < 600 ? '.flow-node-mobile-trigger' : '.flow-node-header');
       await expect(label).toHaveAttribute('aria-label', '节点操作：' + remoteLabel);
 
-      const readBackup = () =>
-        page.evaluate((key) => {
-          const backupKey = localStorage.getItem(key + ':conflict-backup');
-          return backupKey ? JSON.parse(localStorage.getItem(backupKey) ?? 'null') : null;
-        }, draftKey);
-      await expect.poll(async () => (await readBackup())?.nodes[0]?.data.label).toBe(localLabel);
+      await expectConflictBackup(page, localLabel);
       agent.updateRemote((canvas) => {
         canvas.nodes[0]!.data.label = '后续最新名称';
       });
@@ -354,7 +352,7 @@ for (const width of [1440, 390]) {
       await expect(label).toHaveAttribute('aria-label', '节点操作：后续最新名称');
       await page.reload();
       await expect(label).toHaveAttribute('aria-label', '节点操作：后续最新名称');
-      await expect.poll(async () => (await readBackup())?.nodes[0]?.data.label).toBe(localLabel);
+      await expectConflictBackup(page, localLabel);
       await expectNoSyncControls(page);
       await expectNoHorizontalOverflow(page.locator('html'));
       await expectNoHorizontalOverflow(page.locator('.topbar'));
@@ -365,7 +363,8 @@ for (const width of [1440, 390]) {
     test('重新打开直接显示最新画布，旧草稿单独备份且忽略旧手动设置', async ({ page, agent }) => {
       const local = agent.canvas();
       local.nodes[0]!.data.label = localLabel;
-      // 在新文档启动前种入既有草稿，避免旧页面 pagehide 正常落盘覆盖测试输入。
+      // 保留旧版 localStorage 输入，不能让首次打开时写入的 IndexedDB 草稿遮住它。
+      await leaveProjectAndClearDraft(page);
       await page.addInitScript(
         ({ key, local }) => {
           localStorage.setItem(key, JSON.stringify(local));
@@ -376,16 +375,12 @@ for (const width of [1440, 390]) {
       agent.updateRemote((canvas) => {
         canvas.nodes[0]!.data.label = remoteLabel;
       });
-      await page.reload();
+      await page.goto(`/projects/${project.id}`);
       const node = page.locator('.react-flow__node[data-id="' + nodeId + '"]');
       await expect(
         node.locator(width < 600 ? '.flow-node-mobile-trigger' : '.flow-node-header'),
       ).toHaveAttribute('aria-label', '节点操作：' + remoteLabel);
-      const backup = await page.evaluate((key) => {
-        const backupKey = localStorage.getItem(key + ':conflict-backup');
-        return backupKey ? JSON.parse(localStorage.getItem(backupKey) ?? 'null') : null;
-      }, draftKey);
-      expect(backup.nodes[0].data.label).toBe(localLabel);
+      await expectConflictBackup(page, localLabel);
       await expectNoSyncControls(page);
       expect(agent.canvasWrites).toHaveLength(0);
     });

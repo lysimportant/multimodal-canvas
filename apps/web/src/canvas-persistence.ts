@@ -103,7 +103,7 @@ export class CanvasPersistenceSnapshot {
   /**
    * 复用内容编码，输出既有 CanvasDocument JSON，无格式迁移。
    * @param revision 本次草稿/请求的服务端修订号。
-   * @returns 可直接写入 localStorage 或作为 PATCH body 的 JSON。
+   * @returns 可直接写入本地草稿或作为 PATCH body 的 JSON。
    * @throws 沿用文档规范化及 JSON.stringify 的错误，不缓存失败结果。
    */
   serialize(revision: number): string {

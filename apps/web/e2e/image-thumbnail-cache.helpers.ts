@@ -321,6 +321,15 @@ export async function openScenario(page: Page) {
   await expect(page.locator('.flow-node-preview img')).toHaveCount(scenario.imageNodes, {
     timeout: 60000,
   });
+  const expand = page.getByRole('button', { name: '展开资源栏', exact: true });
+  if (await expand.isVisible()) await expand.click();
+  // 侧栏使用可见性懒加载；逐张滚入视口，再按原有标准确认所有缩略图解码完成。
+  const cards = page.locator('.asset-card');
+  for (const card of await cards.all()) {
+    await card.scrollIntoViewIfNeeded();
+    await expect(card.locator('img')).toHaveCount(1);
+  }
+  await cards.first().scrollIntoViewIfNeeded();
   await expect
     .poll(
       async () =>
@@ -330,8 +339,6 @@ export async function openScenario(page: Page) {
       { timeout: 60000 },
     )
     .toBe(82);
-  const expand = page.getByRole('button', { name: '展开资源栏', exact: true });
-  if (await expand.isVisible()) await expand.click();
   // 基线的节点层可遮住右下角控件；使用其原生键盘行为完成准备，不修改层叠样式。
   const fit = page.getByRole('button', { name: '自动适配缩放', exact: true });
   await fit.focus();

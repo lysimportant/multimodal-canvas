@@ -164,6 +164,8 @@ async function installPerformanceFixture(page: Page) {
       });
     if (path.endsWith('/events'))
       return route.fulfill({ contentType: 'text/event-stream', body: ': ready\n\n' });
+    if (path === '/v1/account/newapi')
+      return send({ account: { status: 'active', groups: [], credits: 120 } });
     if (path === '/v1/projects') return send({ projects: [project] });
     if (path === `/v1/projects/${project.id}`) return send({ project });
     if (path.endsWith('/canvas')) {
@@ -251,18 +253,60 @@ test('固定规模性能：100 节点、99 连线、100 成员组及长提示词
         .evaluate((element) => new DOMMatrix(getComputedStyle(element).transform).a),
     )
     .toBeLessThan(0.5);
-  // 只统计项目草稿落盘；不采集正文、资源地址或身份信息。
+  // 同时支持旧版基线和 IndexedDB；只统计项目草稿落盘，不保存正文。
   await page.evaluate(() => {
-    const original = Storage.prototype.setItem;
-    Object.assign(window, { draftWrites: 0, draftBytes: 0 });
+    const prefix = 'multimodal-canvas:canvas:';
+    const totals = { writes: 0, characters: 0 };
+    const pending: Promise<void>[] = [];
+    const setItem = Storage.prototype.setItem;
+    const store = IDBObjectStore.prototype;
+    const { put, add } = store;
     Storage.prototype.setItem = function (key, value) {
-      if (key.startsWith('multimodal-canvas:canvas:')) {
-        const counters = window as typeof window & { draftWrites: number; draftBytes: number };
-        counters.draftWrites += 1;
-        counters.draftBytes += value.length;
+      setItem.call(this, key, value);
+      if (this === localStorage && key.startsWith(prefix)) {
+        totals.writes += 1;
+        totals.characters += value.length;
       }
-      return original.call(this, key, value);
     };
+    for (const method of ['put', 'add'] as const) {
+      const original = store[method];
+      store[method] = function (this: IDBObjectStore, ...args: Parameters<typeof original>) {
+        const request = original.apply(this, args);
+        const [value, key] = args;
+        const tx = this.transaction;
+        if (
+          tx.db.name === 'multimodal-canvas-drafts' &&
+          this.name === 'drafts' &&
+          typeof key === 'string' &&
+          key.startsWith(prefix) &&
+          typeof value === 'string'
+        ) {
+          const length = value.length;
+          pending.push(
+            new Promise<void>((resolve) => {
+              tx.addEventListener('complete', () => {
+                if (!request.error) {
+                  totals.writes += 1;
+                  totals.characters += length;
+                }
+                resolve();
+              });
+              tx.addEventListener('abort', () => resolve());
+            }),
+          );
+        }
+        return request;
+      };
+    }
+    Object.assign(window, {
+      async finishDraftStats() {
+        // 先封闭采样区间，再等待拖动期间已发出的写入提交，不计入后续保存。
+        Storage.prototype.setItem = setItem;
+        Object.assign(store, { put, add });
+        await Promise.all(pending);
+        return totals;
+      },
+    });
   });
   const frames = await sampleFrames(page);
   const movement: number[] = [];
@@ -285,13 +329,15 @@ test('固定规模性能：100 节点、99 连线、100 成员组及长提示词
     movement.push(performance.now() - before);
   }
   const draftWritesDuringDrag = await page.evaluate(() => {
-    const counters = window as typeof window & { draftWrites: number; draftBytes: number };
-    return { writes: counters.draftWrites, characters: counters.draftBytes };
+    const probe = window as typeof window & {
+      finishDraftStats(): Promise<{ writes: number; characters: number }>;
+    };
+    return probe.finishDraftStats();
   });
   await page.keyboard.press('Control+s');
   await expect.poll(() => fixture.canvas().nodes[0]!.position.x).toBeGreaterThan(100);
   const node = page.locator('.react-flow__node[data-id="node-0"]');
-  await node.hover();
+  await node.click();
   await node.getByRole('button', { name: '查看节点信息' }).click();
   const dialog: number[] = [];
   for (let iteration = 0; iteration < 5; iteration += 1) {
@@ -307,7 +353,7 @@ test('固定规模性能：100 节点、99 连线、100 成员组及长提示词
   await page.keyboard.press('Escape');
   await page.locator('.react-flow__pane').click({ position: { x: 12, y: 12 } });
   const activeNode = page.locator('.react-flow__node[data-id="node-1"]');
-  await activeNode.hover();
+  await activeNode.click();
   await activeNode.getByRole('button', { name: '查看节点信息' }).click();
   const duration = page.getByRole('dialog', { name: '节点信息' }).locator('.node-duration-badge');
   const beforeDuration = await duration.innerText();

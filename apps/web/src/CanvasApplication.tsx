@@ -1,3 +1,5 @@
+import { readCanvasDraft, backupCanvasDraft, writeCanvasDraft } from './canvas-draft-storage';
+import { readLastProjectId, rememberProject } from './state/last-project';
 import {
   searchProjectResources,
   type ProjectResourceSearchOptions,
@@ -275,7 +277,6 @@ import {
 
 import '@xyflow/react/dist/style.css';
 
-const PROJECT_STORAGE_KEY = 'multimodal-canvas:project-id';
 const CANVAS_DRAFT_KEY_PREFIX = 'multimodal-canvas:canvas';
 
 type CanvasApiDocument = CanvasDocument;
@@ -2114,17 +2115,6 @@ export function WorkspaceApp({
     }, delay);
   }, []);
 
-  /** 独立副本沿用既有存储格式；正常远端同步不会覆盖已有备份。 */
-  const backupCanvasDraft = useCallback(
-    (encoded: string, targetProjectId: string) => {
-      const draftKey = canvasDraftKey(targetProjectId, authUser?.id);
-      const backupKey = draftKey + ':conflict-backup:' + crypto.randomUUID();
-      localStorage.setItem(backupKey, encoded);
-      localStorage.setItem(draftKey + ':conflict-backup', backupKey);
-    },
-    [authUser?.id],
-  );
-
   /** 外部更新先暂停旧版本写入，保存结束后自动备份并接纳最新文档。 */
   const presentCanvasConflict = useCallback(
     (document: CanvasApiDocument) => {
@@ -2159,9 +2149,9 @@ export function WorkspaceApp({
       setNotice({
         kind: 'error',
         message:
-          '本地草稿保存失败：' +
-          (error instanceof Error ? error.message : '浏览器存储不可用') +
-          '；请手动保存到项目',
+          error instanceof DOMException && error.name === 'QuotaExceededError'
+            ? '本地草稿保存失败：浏览器存储空间不足；请手动保存到项目'
+            : '本地草稿保存失败；请手动保存到项目',
       }),
   );
   const checkpointCanvasDraft = useCallback(() => {
@@ -2187,16 +2177,8 @@ export function WorkspaceApp({
   const applyRemoteCanvas = useCallback(
     (document: CanvasApiDocument, options?: { revealNewNodes?: boolean }) => {
       const previousNodeIds = new Set(nodesRef.current.map((node) => node.id));
-      // 先持久化接纳的版本，立即刷新页面也不会再次恢复旧草稿。
-      if (projectId) {
-        const draftKey = canvasDraftKey(projectId, authUser?.id);
-        if (unreadableCanvasDraft) {
-          const stored = localStorage.getItem(draftKey);
-          if (stored) backupCanvasDraft(stored, projectId);
-          setUnreadableCanvasDraft(false);
-        }
-        localStorage.setItem(draftKey, JSON.stringify(document));
-      }
+      // 用同一个入口取代防抖队列中的旧图；无法读取的原稿保持只读，不随远端更新覆盖。
+      writeDraftImmediately(() => JSON.stringify(document));
       const next = mergeRemoteCanvasRuntime(
         document,
         currentCanvasSnapshot(),
@@ -2237,13 +2219,12 @@ export function WorkspaceApp({
     [
       authUser?.id,
       autoFocusNewNodes,
-      backupCanvasDraft,
       currentCanvasSnapshot,
       projectId,
       seedAssets,
       setEdges,
       setNodes,
-      unreadableCanvasDraft,
+      writeDraftImmediately,
     ],
   );
 
@@ -2363,8 +2344,11 @@ export function WorkspaceApp({
       canvasConflictRef.current = null;
       awaitingRemoteCanvasRef.current = false;
       setUnreadableCanvasDraft(false);
+      const authGeneration = getAuthSessionGeneration();
+      const isCurrent = () =>
+        runPollingLifecycleRef.current.active && getAuthSessionGeneration() === authGeneration;
       try {
-        let currentProjectId = requestedProjectId ?? localStorage.getItem(PROJECT_STORAGE_KEY);
+        let currentProjectId = requestedProjectId ?? readLastProjectId();
         let currentProject = project;
         if (currentProjectId && !currentProject) {
           const existing = await apiFetch(`${API_BASE_URL}/v1/projects/${currentProjectId}`);
@@ -2385,7 +2369,7 @@ export function WorkspaceApp({
           const result = (await created.json()) as { project: ProjectSummary };
           currentProjectId = result.project.id;
           currentProject = result.project;
-          localStorage.setItem(PROJECT_STORAGE_KEY, currentProjectId);
+          rememberProject(currentProjectId);
         }
 
         const response = await apiFetch(`${API_BASE_URL}/v1/projects/${currentProjectId}/canvas`, {
@@ -2393,23 +2377,15 @@ export function WorkspaceApp({
         });
         if (!response.ok) throw new Error('画布加载失败');
         const result = (await response.json()) as { canvas: CanvasApiDocument };
-        setProjectId(currentProjectId);
-        setProjectName(currentProject?.name ?? '未命名项目');
-        if (currentProject) {
-          setProjects((current) =>
-            current.some((item) => item.id === currentProject!.id)
-              ? current.map((item) => (item.id === currentProject!.id ? currentProject! : item))
-              : [currentProject!, ...current],
-          );
-        }
-        localStorage.setItem(PROJECT_STORAGE_KEY, currentProjectId);
+        if (!isCurrent()) return;
         const draftKey = canvasDraftKey(currentProjectId, authUser?.id);
         expectedCanvasRevisionRef.current = result.canvas.revision;
         let localDraft: LocalCanvasDraft | undefined;
         let recoveredDraft = false;
         try {
-          const stored = localStorage.getItem(draftKey);
-          if (stored) {
+          const stored = await readCanvasDraft(draftKey);
+          if (!isCurrent()) return;
+          if (stored !== null) {
             const candidate = readLocalCanvasDraft(stored);
             if (!remoteCanvasMatches(result.canvas, fromCanvasDocument(candidate))) {
               localDraft = candidate;
@@ -2433,13 +2409,25 @@ export function WorkspaceApp({
         }
         if (localDraft && !recoveredDraft) {
           try {
-            backupCanvasDraft(JSON.stringify(localDraft), currentProjectId);
-            localStorage.setItem(draftKey, JSON.stringify(result.canvas));
+            await backupCanvasDraft(draftKey, JSON.stringify(localDraft));
+            if (!isCurrent()) return;
+            await writeCanvasDraft(draftKey, JSON.stringify(result.canvas));
             localDraft = undefined;
           } catch {
             // 备份未落盘前继续保留本地内容，自动同步入口会重试。
           }
         }
+        if (!isCurrent()) return;
+        setProjectId(currentProjectId);
+        setProjectName(currentProject?.name ?? '未命名项目');
+        if (currentProject) {
+          setProjects((current) =>
+            current.some((item) => item.id === currentProject!.id)
+              ? current.map((item) => (item.id === currentProject!.id ? currentProject! : item))
+              : [currentProject!, ...current],
+          );
+        }
+        rememberProject(currentProjectId);
         const loaded =
           recoveredDraft && localDraft
             ? { ...localDraft, revision: result.canvas.revision }
@@ -2473,6 +2461,7 @@ export function WorkspaceApp({
           queueLatestCanvas(2000);
         } else setSaveState(result.canvas.revision > 0 ? '已从项目恢复' : '项目已连接');
       } catch (error) {
+        if (!isCurrent()) return;
         if (requestedProjectId && requestedProjectId !== initialProject.id) {
           setNotice({
             kind: 'error',
@@ -2481,13 +2470,15 @@ export function WorkspaceApp({
           throw error;
         }
         try {
-          const fallbackProjectId = requestedProjectId ?? localStorage.getItem(PROJECT_STORAGE_KEY);
+          const fallbackProjectId = requestedProjectId ?? readLastProjectId();
           if (fallbackProjectId) setProjectId(fallbackProjectId);
           const stored = fallbackProjectId
-            ? localStorage.getItem(canvasDraftKey(fallbackProjectId, authUser?.id))
+            ? await readCanvasDraft(canvasDraftKey(fallbackProjectId, authUser?.id))
             : null;
-          if (stored) {
-            const parsed = JSON.parse(stored) as LocalCanvasDraft;
+          if (!isCurrent()) return;
+          if (stored !== null) {
+            const parsed = readLocalCanvasDraft(stored);
+            pendingCanvasWritesRef.current = parsed.pendingWrites ?? [];
             canvasRevisionRef.current = parsed.revision ?? 0;
             setCanvasRevision(parsed.revision ?? 0);
             const flowCanvas = fromCanvasDocument(parsed);
@@ -2506,18 +2497,24 @@ export function WorkspaceApp({
           }
         } catch {
           setUnreadableCanvasDraft(true);
+          setNotice({
+            kind: 'error',
+            message: '本地草稿无法读取；已保留原始记录，请勿清理浏览器数据',
+          });
         }
+        if (!isCurrent()) return;
         awaitingRemoteCanvasRef.current = true;
         setSaveState('最新画布同步失败，本地内容已保留，正在自动重试');
         queueLatestCanvas(2000);
       } finally {
-        setIsCanvasReady(true);
-        setIsProjectLoading(false);
+        if (isCurrent()) {
+          setIsCanvasReady(true);
+          setIsProjectLoading(false);
+        }
       }
     },
     [
       authUser?.id,
-      backupCanvasDraft,
       initialProject.id,
       presentCanvasConflict,
       queueLatestCanvas,
@@ -2728,10 +2725,23 @@ export function WorkspaceApp({
           (canvasDirtyRef.current || canvasConflictRef.current) &&
           !remoteCanvasMatches(result.canvas, currentCanvasSnapshot())
         ) {
-          const encoded = persistenceRef.current
-            .capture(currentCanvasSnapshot())
-            .serialize(canvasRevisionRef.current);
-          backupCanvasDraft(encoded, projectId);
+          const snapshot = currentCanvasSnapshot();
+          const revision = canvasRevisionRef.current;
+          await backupCanvasDraft(
+            canvasDraftKey(projectId, authUser?.id),
+            serializeCanvasDraft(snapshot, revision),
+          );
+          if (!isCurrent()) return;
+          // 事务提交期间可能又编辑了画布或收到了更高修订；不能用旧备份覆盖新内容。
+          if (
+            isEditing() ||
+            revision !== canvasRevisionRef.current ||
+            !sameCanvasContent(snapshot, currentCanvasSnapshot()) ||
+            result.canvas.revision < expectedCanvasRevisionRef.current
+          ) {
+            queueLatestCanvas();
+            return;
+          }
         }
         ++canvasSyncRequestRef.current;
         applyRemoteCanvas(result.canvas);
@@ -2752,7 +2762,7 @@ export function WorkspaceApp({
     applyRemoteCanvas,
     authUser?.id,
     currentCanvasSnapshot,
-    backupCanvasDraft,
+    serializeCanvasDraft,
     projectId,
     queueLatestCanvas,
   ]);
@@ -2903,7 +2913,7 @@ export function WorkspaceApp({
         await saveCanvas();
       } catch (error) {
         if (awaitingRemoteCanvasRef.current) return;
-        setSaveState('本地草稿已保存');
+        setSaveState('项目保存失败，请重试');
         setNotice({
           kind: 'error',
           message: error instanceof Error ? error.message : '画布保存失败',

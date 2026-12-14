@@ -1,3 +1,4 @@
+import { readLastProjectId, rememberProject } from './state/last-project';
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { UserCircle } from 'lucide-react';
@@ -45,7 +46,6 @@ const ManagementPage = lazy(() =>
   import('./management').then((module) => ({ default: module.ManagementPage })),
 );
 
-const PROJECT_STORAGE_KEY = 'multimodal-canvas:project-id';
 /** 登录页可恢复的业务意图，只打开新建表单，不自动提交项目或生成请求。 */
 type LoginRequestOptions = { createProject?: boolean };
 
@@ -79,7 +79,7 @@ function RoutedApplication({
   const [projectCreateOwnerId, setProjectCreateOwnerId] = useState<string | null>(null);
   const setPageNotice = useAppNotice();
   const projects = isAuthenticated ? (projectsQuery.data ?? []) : [];
-  const lastProjectId = isAuthenticated ? localStorage.getItem(PROJECT_STORAGE_KEY) : null;
+  const lastProjectId = isAuthenticated ? readLastProjectId() : null;
 
   useEffect(() => {
     if (!isAuthenticated) setShowProjectCreate(false);
@@ -147,7 +147,7 @@ function RoutedApplication({
         ...current.filter((project) => project.id !== result.project!.id),
       ]);
       queryClient.setQueryData(projectQueryKeys.detail(result.project.id), result.project);
-      localStorage.setItem(PROJECT_STORAGE_KEY, result.project.id);
+      rememberProject(result.project.id);
       setShowProjectCreate(false);
       navigate(appPaths.project(result.project.id));
     } catch (error) {
