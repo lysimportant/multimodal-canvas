@@ -5406,6 +5406,19 @@ describe('用户选择由上游判断模型能力', () => {
     expect(props.onRun).not.toHaveBeenCalled();
   });
 
+  it('Manju 精确型号自动展示文档编号语法，手动 Seedance 选项仍可用', () => {
+    const props = makeProps({
+      node: { ...videoNode, data: { ...videoNode.data, modelAlias: 'seedance-2.5' } },
+      onVideoReferenceSyntaxChange: vi.fn(),
+    });
+    render(<NodeQuickEditor {...props} />);
+    const choices = parameterChoices('素材编号语法');
+    expect(
+      choices.getByRole('button', { name: '自动（Manju：@图片1）', pressed: true }),
+    ).toBeInTheDocument();
+    expect(choices.getByRole('button', { name: 'Seedance：图 1', pressed: false })).toBeEnabled();
+  });
+
   it('视频节点默认按模型家族显示素材编号语法，也可只对当前节点手动切换', async () => {
     const onVideoReferenceSyntaxChange = vi.fn();
     const mention: PromptMentionBlock = {

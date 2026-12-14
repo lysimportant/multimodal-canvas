@@ -515,6 +515,10 @@ export function NodeQuickEditor({
     generic: '通用：Image 1',
   };
   const autoVideoReferenceSyntax = videoPromptTokenFamilyForModel(node.data.modelAlias);
+  const autoVideoReferenceLabel =
+    autoVideoReferenceSyntax === 'manju'
+      ? 'Manju：@图片1'
+      : videoReferenceSyntaxLabels[autoVideoReferenceSyntax];
   const videoReferenceSyntaxOptions = (
     Object.entries(videoReferenceSyntaxLabels) as Array<[VideoReferenceSyntax, string]>
   ).map(([value, label]) => ({ value, label }));
@@ -1300,7 +1304,7 @@ export function NodeQuickEditor({
                   options={[
                     {
                       value: '',
-                      label: `自动（${videoReferenceSyntaxLabels[autoVideoReferenceSyntax]}）`,
+                      label: `自动（${autoVideoReferenceLabel}）`,
                       description: '按模型家族自动匹配；手动选择后仅对当前节点生效',
                     },
                     ...videoReferenceSyntaxOptions,

@@ -22,6 +22,7 @@ describe('video prompt references', () => {
   };
 
   it.each([
+    ['seedance-2.5', '@图片1'],
     ['doubao-seedance-2-5-260628', '图 1'],
     ['wan3.0-video', '图1'],
     ['MiniMax-H3', '<Picture 1>'],
@@ -65,6 +66,23 @@ describe('video prompt references', () => {
         videoMode: 'omni_reference',
       }).blocks,
     ).toEqual([{ type: 'text', text: '<Picture 1>' }]);
+  });
+
+  it('Manju 按类型单独编号，保留手动语法及其他渠道别名', () => {
+    const items = (['image', 'audio', 'video', 'image'] as const).map((mediaType, i) => ({
+      assetId: `asset-${i}`,
+      assetVersion: 1,
+      mediaType,
+    }));
+    const family = videoPromptTokenFamilyForNode('seedance-2.5', undefined);
+    expect(buildVideoPromptReferences(items, family).map((ref) => ref.token)).toEqual([
+      '@图片1',
+      '@音频1',
+      '@视频1',
+      '@图片2',
+    ]);
+    expect(videoPromptTokenFamilyForNode('seedance-2.5', 'seedance')).toBe('seedance');
+    expect(videoPromptTokenFamilyForNode('T4-seedance-2.5', undefined)).toBe('seedance');
   });
 
   it('lets a node override the automatic token family', () => {

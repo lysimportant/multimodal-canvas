@@ -36,6 +36,7 @@ import {
   renderVideoPromptReferenceDocument,
   VideoPromptReferenceMappingError,
   videoPromptTokenFamilyForNode,
+  MANJU_SEEDANCE_MODEL,
   orderVideoPromptMedia,
   videoPromptReferenceIdentity,
   resolveImageEditMaxImages,
@@ -1764,6 +1765,17 @@ const defaultVideoContentLimit = 50 * 1024 * 1024;
 const newApiVideoJobsPath = '/videos';
 const newApiVideoCreatePath = `${newApiVideoJobsPath}/generations`;
 const maxUnexplainedVideoFailureRechecks = 3;
+// LL 网关创建成功后，短时间内可能还查不到上游任务。只复核同一个平台 ID。
+const llFullReferenceModel = 'LL- 2.5 满参（满血）';
+const maxMissingTaskPolls = 6;
+
+function isMissingUpstreamTask(poll: VideoPollResult): boolean {
+  return (
+    poll.status === 'failed' &&
+    poll.providerStatus !== 'expired' &&
+    /^upstream task not found(?:\s*\(request id:[^)]*\))?$/i.test(poll.error ?? '')
+  );
+}
 
 /**
  * 按冻结契约执行官方统一视频或历史网关任务，不混入 Sora multipart 字段。
@@ -1878,6 +1890,8 @@ export class NewApiVideoProvider {
     const contract = resolveVideoContract(existingProviderJob, this.videoContract);
     const unified = contract === 'newapi-unified-v1';
     const openaiVideo = contract === 'newapi-video-v1';
+    const manju = openaiVideo && snapshot.modelAlias === MANJU_SEEDANCE_MODEL;
+    const confirmMissingTask = openaiVideo && snapshot.modelAlias === llFullReferenceModel;
     const yuanliu = Boolean(yuanliuVideoContractForModel(snapshot.modelAlias));
     let platformJobId = normalizeErrorField(existingProviderJob?.platformJobId);
     const jobsPath = videoJobsPath(contract);
@@ -1934,30 +1948,22 @@ export class NewApiVideoProvider {
         contract,
       );
       const idempotencyKey = standardRequestIdempotencyKey(snapshot, existingProviderJob);
-      const mappedBody = unified
-        ? unifiedVideoPayload(
-            snapshot,
-            target.data.label,
-            target.data.prompt,
-            inputs,
-            videoPromptDocument,
-          )
-        : openaiVideo
-          ? openaiVideoPayload(
-              snapshot,
-              target.data.label,
-              target.data.prompt,
-              inputs,
-              videoPromptDocument,
-            )
-          : videoPayload(
-              snapshot,
-              target.data.label,
-              target.data.prompt,
-              inputs,
-              videoPromptDocument,
-            );
-      const body = openVideoRequestBody(snapshot, mappedBody, inputs);
+      const mapPayload = manju
+        ? manjuVideoPayload
+        : unified
+          ? unifiedVideoPayload
+          : openaiVideo
+            ? openaiVideoPayload
+            : videoPayload;
+      const mappedBody = mapPayload(
+        snapshot,
+        target.data.label,
+        target.data.prompt,
+        inputs,
+        videoPromptDocument,
+      );
+      // Manju 的 metadata 只回显用户数据，不能经过通用 content 合并或被当成素材记录。
+      const body = manju ? mappedBody : openVideoRequestBody(snapshot, mappedBody, inputs);
       const pendingPayload = videoJobPayloadSummary(contract, 'submitting', snapshot.modelAlias);
       // 记录必须先于合同落盘：记录失败时不写 submitting 标记，避免留下
       // 与供应商无法核对的任务状态。两者都在创建 POST 之前完成。
@@ -1973,12 +1979,12 @@ export class NewApiVideoProvider {
           attempt,
           format: 'plain',
           parts: [{ order: 0, text: sentPromptText(body) }],
-          resources: videoPromptResources(snapshot, body, inputs, [this.apiKey]),
+          resources: videoPromptResources(snapshot, body, inputs, [this.apiKey], manju),
           // 只有真正写入创建体的负向字段才进入记录，画布上的编辑值不参与。
           negativeText: normalizeErrorField(
             body.negative_prompt ??
               body.negativePrompt ??
-              (isRecord(body.metadata) && isRecord(body.metadata.input)
+              (!manju && isRecord(body.metadata) && isRecord(body.metadata.input)
                 ? body.metadata.input.negative_prompt
                 : undefined),
           ),
@@ -2112,7 +2118,10 @@ export class NewApiVideoProvider {
         ['failed', 'error', 'expired', 'cancelled', 'canceled'].includes(creationStatus)
       ) {
         const terminal = unifiedCreation ?? parseVideoPollResult(creationPayload, [this.apiKey]);
-        if (!needsVideoFailureConfirmation(terminal)) {
+        if (
+          !needsVideoFailureConfirmation(terminal) &&
+          !(confirmMissingTask && isMissingUpstreamTask(terminal))
+        ) {
           const providerPayload = videoJobPayloadSummary(
             contract,
             'failed',
@@ -2141,12 +2150,19 @@ export class NewApiVideoProvider {
 
     let lastPoll: VideoPollResult | undefined;
     let unexplainedFailureRechecks = 0;
+    let missingPolls = 0;
+    // 0 仅供隔离测试。避免用默认的两秒间隔过早查询新建任务。
+    const pollInterval =
+      (manju || confirmMissingTask) && this.pollIntervalMs > 0
+        ? Math.max(10_000, this.pollIntervalMs)
+        : this.pollIntervalMs;
     for (
       let attempt = 1;
       this.maxPollAttempts === undefined || attempt <= this.maxPollAttempts;
       attempt += 1
     ) {
-      const waitMs = videoPollDelay(this.pollIntervalMs, attempt);
+      const waitMs =
+        manju || confirmMissingTask ? pollInterval : videoPollDelay(pollInterval, attempt);
       if (waitMs > 0) await delay(waitMs, signal, platformJobId);
       let recheckFailure = false;
       try {
@@ -2181,6 +2197,13 @@ export class NewApiVideoProvider {
           ? parseUnifiedVideoPollResult(statusResponse.payload, [this.apiKey])
           : parseVideoPollResult(statusResponse.payload, [this.apiKey]);
         throwIfProviderSignalAborted(signal, platformJobId);
+        if (confirmMissingTask && isMissingUpstreamTask(lastPoll)) {
+          // 与 HTTP 404 共用预算；不要把网关暂时查无记录的 failed 发布为终态。
+          throw new NewApiProviderError(lastPoll.error!, {
+            code: 'VIDEO_TASK_NOT_FOUND',
+            retryable: false,
+          });
+        }
         // 部分网关会短暂回报 failed + 100% 且没有原因。只读复核同一任务，
         // 在有限次数内等待明确完成状态，不能仅凭进度认定成功或重新创建。
         recheckFailure =
@@ -2226,6 +2249,39 @@ export class NewApiVideoProvider {
         if (error instanceof NewApiProviderError && !error.platformJobId) {
           requestIds.pollRequestId = error.requestId ?? requestIds.pollRequestId;
           requestIds.pollNewApiRequestId = error.newApiRequestId ?? requestIds.pollNewApiRequestId;
+        }
+        if (
+          confirmMissingTask &&
+          error instanceof NewApiProviderError &&
+          error.code === 'VIDEO_TASK_NOT_FOUND' &&
+          (error.status === 404 || error.status === undefined)
+        ) {
+          throwIfProviderSignalAborted(signal, platformJobId);
+          if (
+            ++missingPolls < maxMissingTaskPolls &&
+            (this.maxPollAttempts === undefined || attempt < this.maxPollAttempts)
+          )
+            continue;
+          // 查不到不能证明生成失败。保留平台 ID 供手动获取，绝不走终态退款或重建。
+          throw new NewApiProviderError(
+            '上游任务状态未确认（Upstream task not found），请稍后获取原任务资源，不要重复生成。',
+            {
+              code: 'VIDEO_TASK_UNCONFIRMED',
+              status: error.status,
+              platformJobId,
+              ...requestIds,
+              providerPayload: videoJobPayloadSummary(
+                contract,
+                'polling',
+                snapshot.modelAlias,
+                undefined,
+                undefined,
+                undefined,
+                requestIds,
+              ),
+              retryable: false,
+            },
+          );
         }
         if (
           error instanceof NewApiProviderError &&
@@ -3218,6 +3274,109 @@ function videoReferenceContentPayload(
   };
 }
 
+/** Manju /v1/videos：提示词只传一次，三类素材分别按正文编号顺序发送。 */
+function manjuVideoPayload(
+  snapshot: RunSnapshot,
+  label: string,
+  nodePrompt: string | undefined,
+  inputs: VideoInputMapping,
+  document?: PromptDocument,
+): Record<string, unknown> {
+  const {
+    metadata,
+    duration,
+    seconds,
+    durationSeconds,
+    ratio,
+    aspectRatio,
+    aspect_ratio,
+    resolution,
+    videoResolution,
+    video_resolution,
+    inferenceStrength: _strength,
+    prompt: _prompt,
+    ...extra
+  } = snapshot.parameters;
+  if (
+    metadata !== undefined &&
+    (!isRecord(metadata) || Buffer.byteLength(JSON.stringify(metadata), 'utf8') > 2048)
+  ) {
+    throw new NewApiProviderError('Manju metadata 必须是 JSON 对象且不能超过 2048 字节', {
+      code: 'VIDEO_METADATA_INVALID',
+      retryable: false,
+    });
+  }
+  // 未绑定固定身份的原始媒体参数会破坏类型内编号，不能覆盖、追加或悄悄丢弃。
+  if (
+    [
+      'image_refs',
+      'video_refs',
+      'audio_refs',
+      'input_reference',
+      'reference_images',
+      'reference_videos',
+      'reference_audios',
+      'content',
+      'input',
+    ].some((key) => extra[key] !== undefined) ||
+    collectVideoRequestMedia(extra).length
+  ) {
+    throw new NewApiProviderError('Manju 参考素材请通过资源条或连线提供，不能混用原始媒体参数', {
+      code: 'VIDEO_REFERENCE_ORDER_AMBIGUOUS',
+      retryable: false,
+    });
+  }
+  const references: Record<'image' | 'video' | 'audio', string[]> = {
+    image: [],
+    video: [],
+    audio: [],
+  };
+  const ordered = orderedVideoMedia(snapshot, inputs);
+  const mapped = new Set([inputs.prompt, inputs.negativePrompt, ...ordered]);
+  if (inputs.allInputs?.some((input) => !mapped.has(input))) {
+    throw new NewApiProviderError('Manju 存在未映射的输入，请检查素材用途', {
+      code: 'VIDEO_REFERENCE_MAPPING_UNSUPPORTED',
+      retryable: false,
+    });
+  }
+  const requireHttps = Boolean(frozenVideoReferences(snapshot));
+  for (const input of ordered) {
+    const type = input.snapshot.data.mediaType;
+    if (type === 'text') throw inputRoleValueError('video', input.role, '图片、视频或音频');
+    const url = officialVideoReferenceUrl(input, 'manju', snapshot.modelAlias);
+    if (
+      (requireHttps && !url.startsWith('https://')) ||
+      (type !== 'image' && !providerRemoteUrl(url))
+    ) {
+      throw new NewApiProviderError(
+        'Manju 参考视频和音频需要公网地址；已声明 HTTPS 的渠道须使用 HTTPS 素材链接',
+        {
+          code: 'VIDEO_REFERENCE_PUBLIC_URL_REQUIRED',
+          retryable: false,
+        },
+      );
+    }
+    references[type].push(url);
+  }
+  const outputResolution = resolution ?? videoResolution ?? video_resolution;
+  return {
+    ...extra,
+    model: snapshot.modelAlias,
+    prompt: resolveRequiredVideoPrompt(snapshot, label, nodePrompt, inputs.prompt, document),
+    ...(inputs.negativePrompt
+      ? { negative_prompt: inputTextValue(inputs.negativePrompt, 'video') }
+      : {}),
+    duration: videoParameterValue(duration ?? seconds ?? durationSeconds),
+    ratio: ratio ?? aspect_ratio ?? aspectRatio,
+    resolution:
+      typeof outputResolution === 'string' ? outputResolution.toLowerCase() : outputResolution,
+    ...(references.image.length ? { reference_images: references.image } : {}),
+    ...(references.video.length ? { reference_videos: references.video } : {}),
+    ...(references.audio.length ? { reference_audios: references.audio } : {}),
+    ...(metadata !== undefined ? { metadata } : {}),
+  };
+}
+
 /**
  * New API OpenAI 视频创建体：路径为 POST /videos。
  * 声明了素材编号能力的渠道按 metadata.content 发送；H3 仍使用其既有专用字段映射，
@@ -3735,7 +3894,11 @@ function renderVideoPromptReferences(
     contract,
   );
   if (hasInlineReferences) {
-    const metadata = isRecord(snapshot.parameters.metadata) ? snapshot.parameters.metadata : {};
+    // Manju 的 metadata 只是回显数据；同名字段并不参与媒体编号。
+    const customMetadata =
+      contract === 'newapi-video-v1' && snapshot.modelAlias === MANJU_SEEDANCE_MODEL;
+    const metadata =
+      !customMetadata && isRecord(snapshot.parameters.metadata) ? snapshot.parameters.metadata : {};
     const hasUntrackedMedia = [
       'images',
       'image',
@@ -5377,12 +5540,14 @@ function videoPromptResources(
   body: Record<string, unknown>,
   inputs: VideoInputMapping,
   sensitiveValues: readonly string[],
+  manju: boolean,
 ): RequestPromptResource[] {
   const candidates = [
     ...new Set([...orderedVideoMedia(snapshot, inputs), ...(inputs.allInputs ?? [])]),
   ].filter((input) => input.snapshot.data.mediaType !== 'text');
   const used = new Set<RunInputSnapshot>();
-  return collectVideoRequestMedia(body).map((media, sortOrder) => {
+  const sentMedia = collectVideoRequestMedia(manju ? { ...body, metadata: undefined } : body);
+  return sentMedia.map((media, sortOrder) => {
     const role = videoRequestMediaRole(media);
     const content = videoRequestMediaContent(media.value);
     const matches = candidates.filter((input) => {
@@ -5390,6 +5555,8 @@ function videoPromptResources(
         return false;
       const source = input.snapshot.data.contentUrl?.trim();
       if (!source || (source !== content && providerRemoteUrl(source) !== content)) return false;
+      // Manju 的三个数组不带 role；按已验证的类型和 URL 对应回冻结用途。
+      if (manju) return true;
       const inputRole =
         input === inputs.firstFrame
           ? 'firstFrame'

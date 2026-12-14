@@ -243,6 +243,7 @@ describe('video prompt reference labels', () => {
 
   it.each([
     ['unknown-video-model', undefined, 'Image 1'],
+    ['seedance-2.5', undefined, '@图片1'],
     ['doubao-seedance-2-5-260628', undefined, '图 1'],
     ['wan3.0-video', undefined, '图1'],
     ['minimax-h3-1', 'wan' as const, '图1'],

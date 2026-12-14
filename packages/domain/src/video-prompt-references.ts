@@ -15,13 +15,17 @@ export type VideoPromptMediaDescriptor = {
   role?: string;
 };
 
-export type VideoPromptTokenFamily = 'seedance' | 'wan' | 'h3' | 'generic';
+export type VideoPromptTokenFamily = 'seedance' | 'manju' | 'wan' | 'h3' | 'generic';
+
+/** Manju 文档中的精确型号。不得把其他渠道的同家族别名改成该协议。 */
+export const MANJU_SEEDANCE_MODEL = 'seedance-2.5';
 
 /** 独立出现的 h3 段（如 `mt-h3`、`h3-official`），用于识别家族表未收录的 H3 渠道别名。 */
 const H3_ALIAS_PATTERN = /(?:^|[-_.])h3(?:$|[-_.])/i;
 
 /** 预览和 Provider 使用同一套模型素材编号语法。 */
 export function videoPromptTokenFamilyForModel(modelAlias?: string): VideoPromptTokenFamily {
+  if (modelAlias === MANJU_SEEDANCE_MODEL) return 'manju';
   const family = videoFamilyForModel(modelAlias);
   if (family.includes('seedance')) return 'seedance';
   if (family.startsWith('wan')) return 'wan';
@@ -128,13 +132,15 @@ export function buildVideoPromptReferences<T extends VideoPromptMediaDescriptor>
     const english = { image: 'Image', video: 'Video', audio: 'Audio' }[item.mediaType];
     const chinese = { image: '图', video: '视频', audio: '音频' }[item.mediaType];
     const token =
-      family === 'seedance'
-        ? `${chinese} ${index}`
-        : family === 'wan'
-          ? `${chinese}${index}`
-          : family === 'h3'
-            ? `<${item.mediaType === 'image' ? 'Picture' : english} ${index}>`
-            : `${english} ${index}`;
+      family === 'manju'
+        ? `@${item.mediaType === 'image' ? '图片' : chinese}${index}`
+        : family === 'seedance'
+          ? `${chinese} ${index}`
+          : family === 'wan'
+            ? `${chinese}${index}`
+            : family === 'h3'
+              ? `<${item.mediaType === 'image' ? 'Picture' : english} ${index}>`
+              : `${english} ${index}`;
     return { ...item, identity, index, displayLabel: `${english}${index}`, token };
   });
 }

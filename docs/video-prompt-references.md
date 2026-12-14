@@ -4,6 +4,7 @@
 
 | 模型       | 图片          | 视频        | 音频        |
 | ---------- | ------------- | ----------- | ----------- |
+| Manju      | `@图片1`      | `@视频1`    | `@音频1`    |
 | Seedance   | 图 1          | 视频 1      | 音频 1      |
 | Wan 3.0    | 图1           | 视频1       | 音频1       |
 | MiniMax H3 | `<Picture 1>` | `<Video 1>` | `<Audio 1>` |
@@ -12,6 +13,7 @@
 
 ## 来源
 
+- [Manju 视频接口](https://manju.my/docs/#basics)（2026-12-14 核对）：精确型号 `seedance-2.5` 自动使用 `@图片1` / `@视频1` / `@音频1`。`newapi-video-v1` 分别按顶层 `reference_images`、`reference_videos`、`reference_audios` 的数组顺序编号，提示词只放在 `prompt`，可选 `metadata` 仅用于自定义 JSON 对象（UTF-8 编码至多 2048 字节）。其他渠道的 Seedance 别名不套用此映射。
 - [Seedance 中文官方指南](https://docs.volcengine.com/docs/ark/seedance-2-5-prompt-guide?lang=zh)：按上传顺序对应“图 1 / 视频 1 / 音频 1”，每个素材进行文本绑定。此链接替代无法直接读取的飞书分享页。
 - [Wan 3.0 中文官方指南](https://help.aliyun.com/zh/model-studio/wan3-video-generation-prompt-guide)：图片、视频、音频分别编号，在正文用“图N、视频N、音频N”引用；同一素材可多处引用。
 - [H3 中文指南（第三方整理）](https://minimax3.com/zh/blog/minimax-h3-prompt-guide)：标记保留英文类别、尖括号及编号前的空格。

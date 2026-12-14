@@ -2878,6 +2878,11 @@ export function createRunWorker(options: {
           error,
         );
         let errorMessage = serializeWorkerError(error).errorMessage;
+        // LL 已受理但有限查询后仍无法确认：停止队列重投，保留原 ID 供只读获取，不能退款。
+        const unconfirmedVideoTask =
+          rawError instanceof NewApiProviderError &&
+          rawError.code === 'VIDEO_TASK_UNCONFIRMED' &&
+          Boolean(failedNodeWithMetadata.platformJobId);
         const terminalVideoFailure =
           executionSnapshot.nodes.find((node) => node.id === failedNodeId)?.data.mediaType ===
             'video' &&
@@ -2904,7 +2909,8 @@ export function createRunWorker(options: {
           rawError instanceof NewApiProviderError &&
           rawError.retryable === false &&
           (rawError.code === 'VIDEO_REFERENCE_MAPPING_UNSUPPORTED' ||
-            rawError.code === 'VIDEO_REFERENCE_ORDER_AMBIGUOUS');
+            rawError.code === 'VIDEO_REFERENCE_ORDER_AMBIGUOUS' ||
+            rawError.code === 'VIDEO_METADATA_INVALID');
         const failedProviderJob: ProviderJob = {
           ...failedNodeWithMetadata,
           status: 'failed' as const,
@@ -2912,7 +2918,8 @@ export function createRunWorker(options: {
             failedNodeId,
             {
               ...(failedNodeWithMetadata.payload ?? {}),
-              ...(terminalImageFailure && rawError instanceof NewApiProviderError
+              ...((terminalImageFailure || unconfirmedVideoTask) &&
+              rawError instanceof NewApiProviderError
                 ? { code: rawError.code, retryable: false, error: errorMessage }
                 : {}),
               ...(rejectedCreation || terminalImageCreationFailure || terminalVideoCreationFailure
@@ -2997,6 +3004,7 @@ export function createRunWorker(options: {
           terminalImageFailure ||
           promptOptimizationOutputError ||
           terminalVideoFailure ||
+          unconfirmedVideoTask ||
           unrecoverableProviderFailure
         ) {
           const terminalError = new UnrecoverableError(errorMessage);

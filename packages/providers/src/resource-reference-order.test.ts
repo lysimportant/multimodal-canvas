@@ -304,6 +304,43 @@ describe('视频内联引用模型编号', () => {
     return snapshot;
   }
 
+  it('Manju 长正文和重复内联提及只发送五张图，自定义 metadata 不占素材编号', async () => {
+    const snapshot = channelSnapshot('seedance-2.5');
+    const images = Array.from({ length: 5 }, (_, i) => ({
+      assetId: `image-${i}`,
+      assetVersion: 1,
+    }));
+    addMentions(snapshot, [...images, images[0]!]);
+    const prefix = '风'.repeat(2498) + '。';
+    const document = snapshot.nodes[0]!.data.promptDocument!;
+    document.blocks = document.blocks.map((block, i) =>
+      block.type === 'mention'
+        ? { ...block, inline: true, contentUrl: `https://assets.invalid/${block.assetId}` }
+        : i === 0
+          ? { ...block, text: prefix }
+          : block,
+    );
+    snapshot.parameters.metadata = { images: ['custom-tag'] };
+    const { body, record } = await captureVideo(snapshot);
+    expect(body.prompt.startsWith(prefix)).toBe(true);
+    expect(body.prompt.match(/@图片\d+/g)).toEqual([
+      '@图片1',
+      '@图片2',
+      '@图片3',
+      '@图片4',
+      '@图片5',
+      '@图片1',
+    ]);
+    expect(body.reference_images).toEqual(
+      images.map(({ assetId }) => `https://assets.invalid/${assetId}`),
+    );
+    expect(body.metadata).toEqual({ images: ['custom-tag'] });
+    expect(record.resources.map((item) => item.assetId)).toEqual(
+      images.map((item) => item.assetId),
+    );
+    expect(record.parts).toEqual([{ order: 0, text: body.prompt }]);
+  });
+
   it('minimax-h3-1 使用 H3 专用参数体并保留冻结图片清单', async () => {
     const snapshot = channelSnapshot('minimax-h3-1');
     snapshot.parameters = { duration: 30, aspectRatio: '9:16', resolution: '768p' };

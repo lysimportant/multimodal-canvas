@@ -1340,6 +1340,71 @@ describe('Worker 中性执行授权', () => {
     expect(f.job.data.providerJob?.status).toBe('failed');
   });
 
+  it('LL 连续查无任务不退款、不重投，稍后只读获取复用同一任务号', async () => {
+    const frozen = snapshot('video', true);
+    const model = 'LL- 2.5 满参（满血）';
+    frozen.modelAlias =
+      frozen.nodes[0]!.data.modelAlias =
+      frozen.executionBindings!.target!.modelAlias =
+        model;
+    frozen.executionBindings!.target!.contract = 'newapi-video-v1';
+    const f = fixture(frozen);
+    const refundFetch = vi.fn<typeof fetch>();
+    vi.stubGlobal('fetch', refundFetch);
+    let complete = false;
+    const fetchImpl = vi.fn<typeof fetch>(async (_url, init) => {
+      if (init?.method === 'POST') return Response.json({ id: 'll-task', status: 'queued' });
+      return complete
+        ? Response.json({ id: 'll-task', status: 'completed', url: 'https://media.invalid/ll.mp4' })
+        : Response.json({
+            id: 'll-task',
+            status: 'failed',
+            error: { message: 'Upstream task not found' },
+          });
+    });
+    f.options.videoProvider = new NewApiVideoProvider({
+      baseUrl: 'https://provider.example/v1',
+      apiKey: 'synthetic',
+      videoContract: 'newapi-video-v1',
+      fetchImpl,
+      pollIntervalMs: 0,
+      maxPollAttempts: 2,
+    });
+    const auth = singleSendAuthorization();
+    const beginSend = vi.fn(
+      async (input: Parameters<WorkerExecutionAuthorization['beginSend']>[0]) => {
+        if (!f.job.data.retrieveOnly) return auth.execution.beginSend();
+        expect(auth.status()).toBe('sent');
+        expect(input.resumePlatformJobId).toBe('ll-task');
+      },
+    );
+    createRunWorker({ ...f.options, execution: { ...auth.execution, beginSend } });
+    await expect(queueState.processor!(f.job)).rejects.toBeInstanceOf(UnrecoverableError);
+    expect(f.job.data.providerJob).toMatchObject({
+      platformJobId: 'll-task',
+      payload: { code: 'VIDEO_TASK_UNCONFIRMED', contract: 'newapi-video-v1' },
+    });
+    expect(f.job.data.providerJob?.payload?.refundStatus).toBeUndefined();
+    expect(refundFetch).not.toHaveBeenCalled();
+    expect(auth.status()).toBe('sent');
+    f.job.data.retrieveOnly = true;
+    complete = true;
+    await expect(queueState.processor!(f.job)).resolves.toMatchObject({ status: 'succeeded' });
+    expect(beginSend).toHaveBeenCalledTimes(2);
+    expect(beginSend).toHaveBeenLastCalledWith(
+      expect.objectContaining({ resumePlatformJobId: 'll-task' }),
+    );
+    expect(
+      fetchImpl.mock.calls.map(([url, init]) => [init?.method, new URL(String(url)).pathname]),
+    ).toEqual([
+      ['POST', '/v1/videos'],
+      ['GET', '/v1/videos/ll-task'],
+      ['GET', '/v1/videos/ll-task'],
+      ['GET', '/v1/videos/ll-task'],
+    ]);
+    expect(refundFetch).not.toHaveBeenCalled();
+  });
+
   it('临时查询网络失败保留原任务，不触发退款或重新生成', async () => {
     const providerJob: ProviderJob = {
       ...createProviderJobRecord('123e4567-e89b-42d3-a456-426614174215', 'newapi', 'submitted', 35),
