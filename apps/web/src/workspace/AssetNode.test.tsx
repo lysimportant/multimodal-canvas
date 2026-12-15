@@ -106,7 +106,7 @@ vi.mock('./node-asset-download', () => ({ fetchNodeAssetDownload: vi.fn() }));
 vi.mock('../export-utils', () => ({ downloadProjectExport: vi.fn() }));
 
 import type { NodeProps } from '@xyflow/react';
-import type { RunRecord } from '@multimodal-canvas/domain';
+import type { Asset, RunRecord } from '@multimodal-canvas/domain';
 import type { AssetFlowNode, FlowEdge } from '../canvas-utils';
 import { downloadProjectExport } from '../export-utils';
 import { fetchNodeAssetDownload } from './node-asset-download';
@@ -117,6 +117,7 @@ import {
   CanvasSelectionModeContext,
   NodeContentContext,
   NodeImageEditContext,
+  NodeSplitImageContext,
   NodeDeleteContext,
   NodeEnabledContext,
   NodeLabelChangeContext,
@@ -128,8 +129,10 @@ import {
   NodeSelectionContext,
   type NodeContentHandlers,
   type NodeImageEditHandler,
+  type NodeSplitImageHandler,
   type NodePromptHandler,
 } from './AssetNode';
+import { AssetRetentionContext } from './asset-retention';
 import {
   createNodeRunControlStore,
   NodeRunControlStoreContext,
@@ -196,6 +199,8 @@ function renderNode(
   actions: {
     content?: NodeContentHandlers;
     editImage?: NodeImageEditHandler;
+    splitImage?: NodeSplitImageHandler;
+    assets?: ReadonlyMap<string, Asset>;
     openPrompt?: NodePromptHandler;
     /** 最近一次运行记录；用于归档失败诊断等只读展示。 */
     runs?: Readonly<Record<string, RunRecord>>;
@@ -208,27 +213,31 @@ function renderNode(
     selected,
   } as NodeProps<AssetFlowNode>;
   return render(
-    <NodeResizeStartContext.Provider value={onResizeStart ?? null}>
-      <NodeLabelChangeContext.Provider value={onLabelChange ?? null}>
-        <NodeEnabledContext.Provider value={onEnabled ?? null}>
-          <NodeRetryContext.Provider value={onRetry ?? null}>
-            <NodeRecoverContext.Provider value={onRecover ?? null}>
-              <NodeDeleteContext.Provider value={onDelete ?? null}>
-                <NodeContentContext.Provider value={actions.content ?? null}>
-                  <NodeImageEditContext.Provider value={actions.editImage ?? null}>
-                    <NodePromptContext.Provider value={actions.openPrompt ?? null}>
-                      <NodeRunContext.Provider value={actions.runs ?? null}>
-                        <AssetNode {...props} />
-                      </NodeRunContext.Provider>
-                    </NodePromptContext.Provider>
-                  </NodeImageEditContext.Provider>
-                </NodeContentContext.Provider>
-              </NodeDeleteContext.Provider>
-            </NodeRecoverContext.Provider>
-          </NodeRetryContext.Provider>
-        </NodeEnabledContext.Provider>
-      </NodeLabelChangeContext.Provider>
-    </NodeResizeStartContext.Provider>,
+    <AssetRetentionContext.Provider value={actions.assets ?? new Map()}>
+      <NodeSplitImageContext.Provider value={actions.splitImage ?? null}>
+        <NodeResizeStartContext.Provider value={onResizeStart ?? null}>
+          <NodeLabelChangeContext.Provider value={onLabelChange ?? null}>
+            <NodeEnabledContext.Provider value={onEnabled ?? null}>
+              <NodeRetryContext.Provider value={onRetry ?? null}>
+                <NodeRecoverContext.Provider value={onRecover ?? null}>
+                  <NodeDeleteContext.Provider value={onDelete ?? null}>
+                    <NodeContentContext.Provider value={actions.content ?? null}>
+                      <NodeImageEditContext.Provider value={actions.editImage ?? null}>
+                        <NodePromptContext.Provider value={actions.openPrompt ?? null}>
+                          <NodeRunContext.Provider value={actions.runs ?? null}>
+                            <AssetNode {...props} />
+                          </NodeRunContext.Provider>
+                        </NodePromptContext.Provider>
+                      </NodeImageEditContext.Provider>
+                    </NodeContentContext.Provider>
+                  </NodeDeleteContext.Provider>
+                </NodeRecoverContext.Provider>
+              </NodeRetryContext.Provider>
+            </NodeEnabledContext.Provider>
+          </NodeLabelChangeContext.Provider>
+        </NodeResizeStartContext.Provider>
+      </NodeSplitImageContext.Provider>
+    </AssetRetentionContext.Provider>,
   );
 }
 
@@ -2492,6 +2501,127 @@ describe('AssetNode result presentation', () => {
       </NodeRetryContext.Provider>,
     );
     expect(screen.getByRole('alert')).toHaveTextContent('产物不存在或已失效');
+  });
+});
+
+describe('Midjourney 四宫格拆图', () => {
+  function makeMidjourneyResult() {
+    return makeNode({
+      label: 'MJ 四宫格',
+      mediaType: 'image',
+      modelAlias: 'midjourney-v7',
+      runStatus: 'succeeded',
+      resultAsset: {
+        assetId: 'mj-grid-result',
+        version: 3,
+        mimeType: 'image/jpeg',
+      },
+    });
+  }
+
+  it('提供拆图入口并始终传入当前回显的固定版本', async () => {
+    mockThumbnail(1024, 1024);
+    const node = makeMidjourneyResult();
+    const splitImage = vi.fn().mockResolvedValue(undefined);
+    const newerAsset: Asset = {
+      id: 'mj-grid-result',
+      name: 'MJ 四宫格结果',
+      mediaType: 'image',
+      mimeType: 'image/jpeg',
+      sizeBytes: 12,
+      latestVersion: 8,
+      status: 'ready',
+      contentUrl: '/v1/assets/mj-grid-result/versions/8/content',
+      tags: [],
+    };
+    const user = userEvent.setup();
+
+    renderNode(node, undefined, undefined, undefined, false, undefined, undefined, {
+      splitImage,
+      assets: new Map([[newerAsset.id, newerAsset]]),
+    });
+
+    const button = screen.getByRole('button', { name: '拆成四图' });
+    expect(button).toBeEnabled();
+    await user.click(button);
+    await waitFor(() => expect(splitImage).toHaveBeenCalledOnce());
+    expect(splitImage).toHaveBeenCalledWith(
+      node.id,
+      expect.objectContaining({
+        id: 'mj-grid-result',
+        latestVersion: 3,
+        contentUrl: '/v1/assets/mj-grid-result/versions/3/content',
+      }),
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('移动端操作面板提供同一拆图入口', async () => {
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn(
+        (media: string) =>
+          ({
+            matches: true,
+            media,
+            onchange: null,
+            addEventListener: vi.fn(),
+            removeEventListener: vi.fn(),
+            addListener: vi.fn(),
+            removeListener: vi.fn(),
+            dispatchEvent: vi.fn(),
+          }) as unknown as MediaQueryList,
+      ),
+    );
+    const splitImage = vi.fn().mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    renderNode(
+      makeMidjourneyResult(),
+      undefined,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      {
+        splitImage,
+      },
+    );
+
+    await user.click(screen.getByRole('button', { name: '节点操作：MJ 四宫格' }));
+    const panel = await screen.findByRole('dialog', { name: '节点操作：MJ 四宫格' });
+    expect(within(panel).getByRole('button', { name: '拆成四图' })).toBeEnabled();
+  });
+
+  it('防止连点，并在失败时显示反馈', async () => {
+    let rejectSplit!: (error: Error) => void;
+    const splitImage = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectSplit = reject;
+        }),
+    );
+    const user = userEvent.setup();
+    renderNode(
+      makeMidjourneyResult(),
+      undefined,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      {
+        splitImage,
+      },
+    );
+
+    const button = screen.getByRole('button', { name: '拆成四图' });
+    await user.click(button);
+    await user.click(button);
+    expect(splitImage).toHaveBeenCalledOnce();
+    expect(button).toBeDisabled();
+    await act(async () => rejectSplit(new Error('合成上传失败')));
+    expect(await screen.findByText('合成上传失败')).toBeVisible();
   });
 });
 

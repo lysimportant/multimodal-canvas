@@ -22,6 +22,7 @@ import { Alert, Dropdown, Modal, Typography } from 'antd';
 import { Input as UiInput, Button as UiButton, type FilePickerHandle } from '@multimodal-canvas/ui';
 import {
   Archive,
+  Bot,
   Check,
   ChevronDown,
   Clock3,
@@ -102,6 +103,9 @@ import {
   nodeResourceRefSchema,
   resolveImageOutputParameters,
   normalizeImageOutputParameters,
+  CANVAS_NODE_CARD_GAP,
+  CANVAS_NODE_VERTICAL_GAP,
+  placeCanvasNodeCard,
 } from '@multimodal-canvas/domain';
 import {
   fromCanvasDocument,
@@ -142,6 +146,7 @@ import { getNextElevatedNodeZIndex, getNodePlacementRightOf } from './workspace/
 import { createGenerationBatch } from './workspace/generation-batch';
 import {
   collectConnectedPromptAssets,
+  createConnectedResourceReferenceId,
   createSelectedNodesPromptDocument,
 } from './workspace/connected-prompt-assets';
 import { ensureReferenceAssetVersions } from './workspace/reference-asset-versions';
@@ -218,7 +223,12 @@ const ManagementPage = lazy(() =>
 );
 import { projectQueryKeys, type ProjectSummary } from './query/projects';
 import { appPaths, shouldInterceptAppLink, type AppRoute } from './routing';
-import { runStatusLabel } from './workspace/AssetNode';
+import {
+  NodeSplitImageContext,
+  resolveNodeSplitImage,
+  runStatusLabel,
+} from './workspace/AssetNode';
+import { splitImageGrid } from './workspace/split-image-grid';
 import { ResourcePanel } from './workspace/ResourcePanel';
 import { canvasAssetSeeds, useProjectAssets } from './use-project-assets';
 import { SettingsPanel } from './workspace/SettingsPanel';
@@ -652,10 +662,14 @@ const themeOptions: Array<{ value: CanvasTheme; label: string; swatch: string }>
   { value: 'contrast', label: '高对比', swatch: 'theme-swatch-contrast' },
 ];
 
-async function uploadAsset(file: File, onProgress: (progress: number) => void) {
+async function uploadAsset(
+  file: File,
+  onProgress: (progress: number) => void,
+  signal?: AbortSignal,
+) {
   assertUploadSize(file);
   try {
-    return await performUploadAsset(file, onProgress);
+    return await performUploadAsset(file, onProgress, signal);
   } catch (error) {
     if (error instanceof Error && error.name === 'TimeoutError') {
       throw new Error(`${file.name} 上传超时，请检查网络后重试`);
@@ -664,9 +678,19 @@ async function uploadAsset(file: File, onProgress: (progress: number) => void) {
   }
 }
 
-async function performUploadAsset(file: File, onProgress: (progress: number) => void) {
+async function performUploadAsset(
+  file: File,
+  onProgress: (progress: number) => void,
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
   const content = new Uint8Array(await file.arrayBuffer());
   const sha256 = await sha256Hex(content);
+  signal?.throwIfAborted();
+  const uploadSignal = () => {
+    const timeout = AbortSignal.timeout(UPLOAD_TIMEOUT_MS);
+    return signal ? AbortSignal.any([signal, timeout]) : timeout;
+  };
   const mimeType = file.type || 'application/octet-stream';
   const metadata = {
     name: file.name,
@@ -678,7 +702,7 @@ async function performUploadAsset(file: File, onProgress: (progress: number) => 
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(buildUploadInitPayload(metadata)),
-    signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+    signal: uploadSignal(),
   });
   const initResult = (await initResponse.json().catch(() => ({}))) as {
     uploadId?: string;
@@ -697,6 +721,7 @@ async function performUploadAsset(file: File, onProgress: (progress: number) => 
 
   const uploadGeneration = getAuthSessionGeneration();
   const uploadExpiresAt = readStoredAuthSession()?.expiresAt;
+  signal?.throwIfAborted();
   await new Promise<void>((resolve, reject) => {
     const request = new XMLHttpRequest();
     request.open('PUT', resolveUploadUrl(initResult.uploadUrl!, API_BASE_URL));
@@ -708,6 +733,12 @@ async function performUploadAsset(file: File, onProgress: (progress: number) => 
     };
     request.onerror = () => reject(new Error(`${file.name} 上传请求失败`));
     request.ontimeout = () => reject(new Error(`${file.name} 上传超时，请检查网络后重试`));
+    if (signal) {
+      const abortUpload = () => request.abort();
+      signal.addEventListener('abort', abortUpload, { once: true });
+      request.onabort = () => reject(signal.reason);
+      request.onloadend = () => signal.removeEventListener('abort', abortUpload);
+    }
     request.onload = () => {
       if (request.status < 200 || request.status >= 300) {
         if (request.status === 401) {
@@ -724,13 +755,14 @@ async function performUploadAsset(file: File, onProgress: (progress: number) => 
     request.send(content);
   });
 
+  signal?.throwIfAborted();
   const completeResponse = await apiFetch(
     resolveCompleteUrl(initResult.completeUrl!, API_BASE_URL),
     {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(buildUploadCompletePayload(initResult.uploadId, metadata)),
-      signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      signal: uploadSignal(),
     },
   );
   const completeResult = (await completeResponse.json().catch(() => ({}))) as {
@@ -810,6 +842,8 @@ export function WorkspaceApp({
     activeFilter,
     showArchived,
   });
+  const assetsRef = useRef(assets);
+  assetsRef.current = assets;
   /** 项目引用搜索独立于左侧资源栏分页，结果纳入已有资源索引以供提及解析。 */
   const handleSearchProjectResources = useCallback(
     async (options: ProjectResourceSearchOptions) => {
@@ -1010,6 +1044,7 @@ export function WorkspaceApp({
   const pendingNodeUploadsRef = useRef(new Map<string, { file: File; asset: Asset }>());
   /** 当前画布生命周期的轮询令牌，离开画布时终止后台等待。 */
   const runPollingLifecycleRef = useRef<RunPollingLifecycle>({ active: true });
+  const imageGridSplitsRef = useRef(new Map<string, AbortController>());
   const initializedRef = useRef(false);
   const nodesRef = useRef<AssetFlowNode[]>([]);
   const edgesRef = useRef<FlowEdge[]>([]);
@@ -1133,6 +1168,8 @@ export function WorkspaceApp({
       lifecycle.active = false;
       clearTimeout(latestCanvasRetryRef.current);
       if (runPollingLifecycleRef.current === lifecycle) {
+        for (const split of imageGridSplitsRef.current.values()) split.abort();
+        imageGridSplitsRef.current.clear();
         nodeRunControlStore.clearAll();
         nodeRunOperationByNodeRef.current.clear();
         nodeRunLocksRef.current.clear();
@@ -3227,6 +3264,105 @@ export function WorkspaceApp({
     [appendNodesAndSelect, createNodeForAsset, rememberHistory, upsertAssets],
   );
 
+  /** 手动拆分当前 Midjourney 固定版本；全部上传并复核来源后再一次性写入四节点。 */
+  const handleSplitImage = useCallback(
+    async (sourceNodeId: string, sourceAsset: Asset, requestSignal: AbortSignal) => {
+      if (imageGridSplitsRef.current.has(sourceNodeId)) throw new Error('正在拆图，请稍候');
+      const controller = new AbortController();
+      imageGridSplitsRef.current.set(sourceNodeId, controller);
+      const signal = AbortSignal.any([requestSignal, controller.signal]);
+      const operationProjectId = projectIdRef.current;
+      const lifecycle = runPollingLifecycleRef.current;
+      const authGeneration = getAuthSessionGeneration();
+      const isOperationCurrent = () =>
+        !signal.aborted &&
+        lifecycle.active &&
+        lifecycle === runPollingLifecycleRef.current &&
+        operationProjectId !== null &&
+        projectIdRef.current === operationProjectId &&
+        getAuthSessionGeneration() === authGeneration;
+      const getCurrentSource = () => {
+        const node = nodesRef.current.find((candidate) => candidate.id === sourceNodeId);
+        if (!node) return undefined;
+        const knownAsset = assetsRef.current.find((candidate) => candidate.id === sourceAsset.id);
+        const currentAsset = resolveNodeSplitImage(
+          node.data,
+          runRecordsRef.current[sourceNodeId],
+          knownAsset,
+        );
+        return currentAsset?.id === sourceAsset.id &&
+          currentAsset.latestVersion === sourceAsset.latestVersion &&
+          currentAsset.contentUrl === sourceAsset.contentUrl
+          ? node
+          : undefined;
+      };
+
+      try {
+        if (!isOperationCurrent() || !getCurrentSource())
+          throw new Error('原图版本或项目已变化，请重新拆图');
+        const files = await splitImageGrid(sourceAsset, signal);
+        if (files.length !== 4) throw new Error('拆图未能生成完整的四张图片');
+        if (!isOperationCurrent() || !getCurrentSource())
+          throw new Error('原图版本或项目已变化，请重新拆图');
+
+        const uploaded: Asset[] = [];
+        for (const file of files) {
+          uploaded.push(await uploadAsset(file, () => undefined, signal));
+          if (!isOperationCurrent() || !getCurrentSource())
+            throw new Error('原图版本或项目已变化，请重新拆图');
+        }
+
+        const sourceNode = getCurrentSource();
+        if (!isOperationCurrent() || !sourceNode)
+          throw new Error('原图版本或项目已变化，请重新拆图');
+        const dimensions = getNewNodeDimensions('image');
+        const blockGapX = CANVAS_NODE_CARD_GAP;
+        const blockGapY = CANVAS_NODE_VERTICAL_GAP;
+        const blockWidth = dimensions.width * 2 + blockGapX;
+        const blockHeight = dimensions.height * 2 + blockGapY;
+        const blockPosition = placeCanvasNodeCard({
+          width: blockWidth,
+          height: blockHeight,
+          existing: nodesRef.current,
+          position: {
+            x: sourceNode.position.x + (sourceNode.width ?? dimensions.width) + blockGapX,
+            y: sourceNode.position.y + ((sourceNode.height ?? dimensions.height) - blockHeight) / 2,
+          },
+          gap: CANVAS_NODE_CARD_GAP,
+          verticalGap: CANVAS_NODE_VERTICAL_GAP,
+        });
+        const positions = [
+          blockPosition,
+          { x: blockPosition.x + dimensions.width + blockGapX, y: blockPosition.y },
+          { x: blockPosition.x, y: blockPosition.y + dimensions.height + blockGapY },
+          {
+            x: blockPosition.x + dimensions.width + blockGapX,
+            y: blockPosition.y + dimensions.height + blockGapY,
+          },
+        ];
+        const labels = nodesRef.current.map((node) => node.data.label);
+        const newNodes = uploaded.map((asset, index) => {
+          const node = createNodeForAsset(asset, positions[index]!);
+          const label = createUniqueNodeLabel(asset.name, labels);
+          labels.push(label);
+          return { ...node, data: { ...node.data, label } };
+        });
+
+        if (!isOperationCurrent() || !getCurrentSource())
+          throw new Error('原图版本或项目已变化，请重新拆图');
+        upsertAssets(uploaded);
+        rememberHistory();
+        canvasDirtyRef.current = true;
+        appendNodesAndSelect(newNodes);
+        setNotice({ kind: 'success', message: '已从当前原图拆分并添加四张图片' });
+      } finally {
+        if (imageGridSplitsRef.current.get(sourceNodeId) === controller)
+          imageGridSplitsRef.current.delete(sourceNodeId);
+      }
+    },
+    [appendNodesAndSelect, createNodeForAsset, rememberHistory, upsertAssets],
+  );
+
   /** 将手动文件保存为独立资产并替换当前节点引用，失败保留草稿与已上传资源。 */
   const uploadToNode = useCallback(
     async (nodeId: string, originalFile: File, onProgress: (value: number) => void) => {
@@ -4399,8 +4535,30 @@ export function WorkspaceApp({
       rememberHistory();
       canvasDirtyRef.current = true;
       updateNodeDataAndMarkDownstreamStale(nodeId, (data) => ({ ...data, label }));
+      // 同步更新下游视频节点中引用该节点的显示名称
+      const sourceNode = nodesRef.current.find((node) => node.id === nodeId);
+      if (!sourceNode) return;
+      const assetId = sourceNode.data.resultAsset?.assetId ?? sourceNode.data.assetId;
+      if (!assetId) return;
+      const sourceReferenceId = createConnectedResourceReferenceId(nodeId, assetId);
+      const nextNodes = nodesRef.current.map((node) => {
+        const refs = node.data.resourceRefs;
+        if (!refs?.length || node.id === nodeId) return node;
+        const updated = refs.map((ref) =>
+          ref.id.replace(/^(?:ordered:)+/, '') === sourceReferenceId && ref.name !== label
+            ? { ...ref, name: label }
+            : ref,
+        );
+        return updated.some((r, i) => r !== refs[i])
+          ? { ...node, data: { ...node.data, resourceRefs: updated } }
+          : node;
+      });
+      if (nextNodes !== nodesRef.current) {
+        nodesRef.current = nextNodes;
+        setNodes(nextNodes);
+      }
     },
-    [rememberHistory, updateNodeDataAndMarkDownstreamStale],
+    [rememberHistory, updateNodeDataAndMarkDownstreamStale, setNodes],
   );
 
   /** 显式修改推理强度时移除历史参数别名；空值清除配置，并标记下游结果过期。 */
@@ -6800,19 +6958,12 @@ export function WorkspaceApp({
             onClose={() => setShowMobileMenu(false)}
           >
             <div className="topbar-actions">
-              {authUser && (
-                <UserCreditsBadge
-                  credits={accountActions?.credits}
-                  refreshing={accountActions?.creditsRefreshing}
-                  onRefresh={accountActions?.onRefreshCredits}
-                />
-              )}
               <TopbarEditTools
                 mobile={isMobileWorkspace}
                 commandPaletteOpen={showCommandPalette}
                 triggerRef={commandPaletteTriggerRef}
               >
-                <div className="topbar-tool-cluster" aria-label="画布编辑工具">
+                <div className="topbar-tool-cluster topbar-hover-tools" aria-label="画布编辑工具">
                   <UiButton
                     type="button"
                     className="icon-button command-palette-trigger"
@@ -6872,35 +7023,44 @@ export function WorkspaceApp({
                   />
                 </div>
               </TopbarEditTools>
-              <UiButton
-                type="button"
-                className="icon-button topbar-text-button"
-                aria-label="连接 Agent"
-                title="连接外部 Agent"
-                disabled={!isCanvasReady || isProjectLoading || !authUser}
-                onClick={() => {
-                  const generation = getAuthSessionGeneration();
-                  void saveCanvas()
-                    .then(() => {
-                      if (
-                        projectIdRef.current !== projectId ||
-                        generation !== getAuthSessionGeneration()
-                      )
-                        return;
-                      setShowMobileMenu(false);
-                      setShowAgentConnections(true);
-                    })
-                    .catch((error: unknown) => {
-                      setNotice({
-                        kind: 'error',
-                        message:
-                          error instanceof Error ? error.message : '请先保存画布后连接 Agent',
+              <div className="topbar-right-cluster">
+                {authUser && (
+                  <UserCreditsBadge
+                    credits={accountActions?.credits}
+                    refreshing={accountActions?.creditsRefreshing}
+                    onRefresh={accountActions?.onRefreshCredits}
+                  />
+                )}
+                <UiButton
+                  type="button"
+                  className="icon-button topbar-agent-button"
+                  aria-label="连接 Agent"
+                  title="连接外部 Agent"
+                  disabled={!isCanvasReady || isProjectLoading || !authUser}
+                  onClick={() => {
+                    const generation = getAuthSessionGeneration();
+                    void saveCanvas()
+                      .then(() => {
+                        if (
+                          projectIdRef.current !== projectId ||
+                          generation !== getAuthSessionGeneration()
+                        )
+                          return;
+                        setShowMobileMenu(false);
+                        setShowAgentConnections(true);
+                      })
+                      .catch((error: unknown) => {
+                        setNotice({
+                          kind: 'error',
+                          message:
+                            error instanceof Error ? error.message : '请先保存画布后连接 Agent',
+                        });
                       });
-                    });
-                }}
-              >
-                Agent
-              </UiButton>
+                  }}
+                >
+                  <Bot size={16} aria-hidden="true" />
+                </UiButton>
+              </div>
               <UiButton
                 type="button"
                 className="icon-button"
@@ -7228,6 +7388,7 @@ export function WorkspaceApp({
             nodeContentHandlers={nodeContentHandlers}
             onAddGenerateNode={handleAddGenerateNode}
             onEditImage={handleCreateImageEditNode}
+            onSplitImage={handleSplitImage}
             onRecreateVideo={handleCreateVideoRecreationNode}
             onVideoRecreationChange={updateVideoRecreation}
             onAddConnectedGenerateNode={handleAddConnectedGenerateNode}

@@ -713,6 +713,12 @@
   display: none;
 }
 
+.flow-node-mobile-actions .flow-node-split-feedback {
+  grid-column: 1 / -1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .flow-node-mobile-actions .flow-node-action-button,
 .flow-node-mobile-actions .flow-node-action-button.ant-btn {
   min-height: 44px;

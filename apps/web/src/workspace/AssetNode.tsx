@@ -9,6 +9,7 @@ import {
   FileText,
   GripVertical,
   Info,
+  LayoutGrid,
   LoaderCircle,
   MoreHorizontal,
   Pencil,
@@ -56,6 +57,7 @@ import {
   ImageOutputParameterError,
   resolveImageOutputParameters,
   isImageEditSourceNode,
+  isMidjourneyModel,
   videoModeLabels,
 } from '@multimodal-canvas/domain';
 import {
@@ -133,6 +135,48 @@ export const NodeContentContext = createContext<NodeContentHandlers | null>(null
  */
 export type NodeImageEditHandler = (nodeId: string) => void;
 export const NodeImageEditContext = createContext<NodeImageEditHandler | null>(null);
+export type NodeSplitImageHandler = (
+  nodeId: string,
+  asset: Asset,
+  signal: AbortSignal,
+) => Promise<void>;
+export const NodeSplitImageContext = createContext<NodeSplitImageHandler | null>(null);
+
+/** 只拆当前生成回显的固定版本，模型身份优先使用该产物所属的运行记录。 */
+export function resolveNodeSplitImage(
+  data: AssetFlowNode['data'],
+  run?: RunRecord,
+  knownAsset?: Asset,
+): Asset | undefined {
+  const result = data.resultAsset;
+  if (
+    data.mediaType !== 'image' ||
+    data.manualOutput ||
+    (data.runStatus !== undefined && data.runStatus !== 'succeeded') ||
+    !result?.version ||
+    knownAsset?.status === 'archived'
+  )
+    return undefined;
+  const matches = (asset: typeof result | undefined) =>
+    asset?.assetId === result.assetId && asset.version === result.version;
+  const runOwnsResult = matches(run?.result?.asset) || run?.result?.imageAssets?.some(matches);
+  if (!isMidjourneyModel(runOwnsResult ? run?.modelAlias : data.modelAlias)) return undefined;
+  const contentUrl = getResultAssetContentUrl(result.assetId, result.version);
+  if (!contentUrl) return undefined;
+  const sameVersion = knownAsset?.latestVersion === result.version ? knownAsset : undefined;
+  return {
+    id: result.assetId,
+    name: `${data.label}结果`,
+    mediaType: 'image',
+    mimeType:
+      result.mimeType ?? sameVersion?.mimeType ?? data.mimeType ?? 'application/octet-stream',
+    sizeBytes: result.sizeBytes ?? sameVersion?.sizeBytes ?? 0,
+    latestVersion: result.version,
+    status: 'ready',
+    contentUrl,
+    tags: [],
+  };
+}
 /** 从当前视频回显创建独立复刻草稿；不覆盖来源，不触发模型调用。 */
 export const NodeVideoRecreationContext = createContext<((nodeId: string) => void) | null>(null);
 /**
@@ -412,6 +456,7 @@ export function AssetNode({
   const deleteNode = useContext(NodeDeleteContext);
   const contentHandlers = useContext(NodeContentContext);
   const editImage = useContext(NodeImageEditContext);
+  const splitImage = useContext(NodeSplitImageContext);
   const recreateVideo = useContext(NodeVideoRecreationContext);
   const openPrompt = useContext(NodePromptContext);
   const runControlStore = useContext(NodeRunControlStoreContext);
@@ -440,6 +485,9 @@ export function AssetNode({
   const [isDownloading, setIsDownloading] = useState(false);
   /** 保留下载失败信息，用户可以再次点击下载按钮重试。 */
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const splitAbort = useRef<AbortController | null>(null);
+  const [isSplitting, setIsSplitting] = useState(false);
+  const [splitError, setSplitError] = useState<string | null>(null);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [retryFile, setRetryFile] = useState<File | null>(null);
@@ -467,6 +515,7 @@ export function AssetNode({
     infoOpen ||
     renameOpen ||
     isDownloading ||
+    isSplitting ||
     uploadProgress !== null ||
     quickEditorNodeId === id,
   );
@@ -602,6 +651,21 @@ export function AssetNode({
     ? knownAssets.get(displayedResultAsset.assetId)
     : undefined;
   const sourceRecord = data.assetId ? knownAssets.get(data.assetId) : undefined;
+  const splitAsset = splitImage ? resolveNodeSplitImage(data, currentRun, resultRecord) : undefined;
+  const splitIdentity = splitAsset?.contentUrl;
+  const lastSplitIdentity = useRef(splitIdentity);
+  useLayoutEffect(() => {
+    if (lastSplitIdentity.current !== splitIdentity) {
+      lastSplitIdentity.current = splitIdentity;
+      if (splitAbort.current) setSplitError('原图版本已变化，请重新拆图');
+      else setSplitError(null);
+      splitAbort.current = null;
+      setIsSplitting(false);
+    }
+    return () => {
+      splitAbort.current?.abort();
+    };
+  }, [id, splitIdentity]);
   const retentionMetadata =
     !data.manualOutput && displayedResultAsset
       ? (displayedResultAsset.metadata ??
@@ -916,6 +980,25 @@ export function AssetNode({
       if (downloadAbort.current === abort) {
         downloadAbort.current = null;
         setIsDownloading(false);
+      }
+    }
+  };
+
+  const handleSplitImage = async () => {
+    if (!splitImage || !splitAsset || writingDisabled || splitAbort.current) return;
+    const abort = new AbortController();
+    splitAbort.current = abort;
+    setIsSplitting(true);
+    setSplitError(null);
+    try {
+      await splitImage(id, splitAsset, abort.signal);
+    } catch (error) {
+      if (!abort.signal.aborted)
+        setSplitError(error instanceof Error ? error.message : '拆图失败，请重试');
+    } finally {
+      if (splitAbort.current === abort) {
+        splitAbort.current = null;
+        if (!abort.signal.aborted) setIsSplitting(false);
       }
     }
   };
@@ -1392,6 +1475,40 @@ export function AssetNode({
                   <NodeFloatingActionLabel>复刻短视频</NodeFloatingActionLabel>
                 </NodeFloatingActionButton>
               ) : null}
+              {splitAsset && (
+                <NodeFloatingActionButton
+                  type="button"
+                  className="flow-node-action-button nodrag nopan nowheel"
+                  data-node-action="split-image"
+                  disabled={writingDisabled || isSplitting}
+                  aria-label="拆成四图"
+                  aria-busy={isSplitting}
+                  title="从当前版本原图创建四个独立图片节点"
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void handleSplitImage();
+                  }}
+                >
+                  {isSplitting ? (
+                    <LoaderCircle className="spin" size={18} aria-hidden="true" />
+                  ) : (
+                    <LayoutGrid size={18} aria-hidden="true" />
+                  )}
+                  <NodeFloatingActionLabel>
+                    {isSplitting ? '拆图并上传中' : '拆成四图'}
+                  </NodeFloatingActionLabel>
+                </NodeFloatingActionButton>
+              )}
+              {mobile && splitError && (
+                <Alert
+                  type="error"
+                  banner
+                  className="flow-node-split-feedback"
+                  role="alert"
+                  title={splitError}
+                />
+              )}
               {downloadableMedia && (
                 <NodeFloatingActionButton
                   type="button"
@@ -1889,6 +2006,20 @@ export function AssetNode({
           banner
           className="flow-node-download-feedback is-error nodrag nopan"
           title={downloadError}
+        />
+      )}
+      {isSplitting && (
+        <span className="flow-node-upload-feedback" role="status">
+          正在拆图并上传…
+        </span>
+      )}
+      {splitError && !mobileActionsOpen && (
+        <Alert
+          type="error"
+          banner
+          className="flow-node-download-feedback is-error nodrag nopan"
+          role="alert"
+          title={splitError}
         />
       )}
       {uploadProgress !== null && (

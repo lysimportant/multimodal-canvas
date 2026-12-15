@@ -5087,6 +5087,43 @@ textarea:focus-visible {
   box-shadow: none;
 }
 
+/* 画布顶部右侧固定区：积分和 Agent 始终可见 */
+.topbar-right-cluster {
+  align-items: center;
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+}
+
+/* 画布顶部悬浮工具：默认隐藏，hover 时显示 */
+.topbar-hover-tools {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 240ms ease-out;
+}
+
+.topbar-actions:hover .topbar-hover-tools,
+.topbar-hover-tools:focus-within {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* 积分徽章渐变显示 */
+.topbar-right-cluster > :first-child {
+  opacity: 0;
+  transition: opacity 320ms ease-out;
+}
+
+.topbar-actions:hover .topbar-right-cluster > :first-child,
+.topbar-right-cluster > :first-child:focus-within {
+  opacity: 1;
+}
+
+/* Agent 按钮保持图标样式 */
+.topbar-agent-button {
+  min-width: 32px;
+}
+
 /* 画布底部工具胶囊：创建节点、节点组、系统组三段排列，组间使用分隔线。 */
 .canvas-node-tools {
   align-items: center;

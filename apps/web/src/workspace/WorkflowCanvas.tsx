@@ -25,6 +25,7 @@ import {
   type OnMove,
   type Viewport,
   type OnNodesChange,
+  type NodeProps,
 } from '@xyflow/react';
 import { FileText, Group, LayoutGrid, Trash2, Upload } from 'lucide-react';
 import { createPortal } from 'react-dom';
@@ -94,6 +95,8 @@ import {
   NodeResizeStartContext,
   NodeEnabledContext,
   NodeImageEditContext,
+  NodeSplitImageContext,
+  AssetNode,
   NodeVideoRecreationContext,
   NodeLabelChangeContext,
   NodeRetryContext,
@@ -366,6 +369,8 @@ export type WorkflowCanvasProps = {
    * @param sourceNodeId 被修改图片的来源节点 ID。
    */
   onEditImage?: (sourceNodeId: string) => void;
+  /** 从 Midjourney 当前固定版本拆分四张独立图片。 */
+  onSplitImage?: (nodeId: string, asset: Asset, signal: AbortSignal) => Promise<void>;
   /** 创建视频复刻草稿，仅引用已存在的视频版本。 */
   onRecreateVideo?: (sourceNodeId?: string, position?: { x: number; y: number }) => void;
   /** 保存专属节点分析状态和人物绑定；同时由App重建引用提示词。 */
@@ -516,6 +521,7 @@ function WorkflowCanvasSession({
   nodeContentHandlers,
   onAddGenerateNode,
   onEditImage,
+  onSplitImage,
   onRecreateVideo,
   onVideoRecreationChange,
   onAddConnectedGenerateNode,
@@ -554,6 +560,21 @@ function WorkflowCanvasSession({
   canRedo,
   onOpenProjectHub,
 }: WorkflowCanvasProps) {
+  const canvasNodeTypes = useMemo(() => {
+    if (!onSplitImage) return nodeTypes;
+    const SplitImageAssetNode = (props: NodeProps<AssetFlowNode>) => (
+      <NodeSplitImageContext.Provider value={onSplitImage}>
+        <AssetNode {...props} />
+      </NodeSplitImageContext.Provider>
+    );
+    return {
+      ...nodeTypes,
+      text: SplitImageAssetNode,
+      image: SplitImageAssetNode,
+      audio: SplitImageAssetNode,
+      video: SplitImageAssetNode,
+    };
+  }, [onSplitImage]);
   const runNodeWithTrigger = useCallback(
     (node: AssetFlowNode, target?: NodeRunTarget, trigger?: string) => {
       if (onRunNodeWithTrigger) onRunNodeWithTrigger(node, target, trigger);
@@ -2228,7 +2249,7 @@ function WorkflowCanvasSession({
                                                 <ReactFlow
                                                   nodes={batchProjection.nodes}
                                                   edges={batchProjection.edges}
-                                                  nodeTypes={nodeTypes}
+                                                  nodeTypes={canvasNodeTypes}
                                                   edgeTypes={canvasEdgeTypes}
                                                   connectionLineComponent={connectionLineComponent}
                                                   onNodesChange={handleNodesChange}
