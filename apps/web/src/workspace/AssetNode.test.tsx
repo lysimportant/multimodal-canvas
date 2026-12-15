@@ -2218,14 +2218,25 @@ describe('AssetNode result presentation', () => {
     expect(card).toHaveAttribute('aria-live', 'polite');
     expect(within(card).getByText('生成中')).toHaveClass('flow-node-generation-label');
     expect(card.querySelector('.spin, .audio-waveform')).not.toBeInTheDocument();
+    expect(card.querySelector('.flow-node-generation-panel')).toBeInTheDocument();
     expect(within(card).getByLabelText('运行进度 48%')).toHaveTextContent('48%');
+    expect(within(card).getByRole('progressbar', { name: '运行进度' })).toHaveAttribute(
+      'aria-valuenow',
+      '48',
+    );
+    expect(card.querySelector('.flow-node-progress-fill')).toHaveStyle({ width: '48%' });
     expect(screen.queryByLabelText('运行成功')).not.toBeInTheDocument();
   });
 
-  it('取消请求保持独立状态，未提供进度时不显示百分比', () => {
+  it('取消请求保持独立状态，未提供百分比时显示不确定加载条', () => {
     renderNode(makeNode({ runStatus: 'cancel_requested' }));
-    expect(screen.getByRole('status')).toHaveTextContent(/^取消中$/);
-    expect(screen.queryByLabelText(/^运行进度/)).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(/^取消中/);
+    expect(screen.queryByLabelText(/^运行进度 \d+%$/)).not.toBeInTheDocument();
+
+    const progress = screen.getByRole('progressbar', { name: '运行进度' });
+    expect(progress).not.toHaveAttribute('aria-valuenow');
+    expect(progress).toHaveAttribute('aria-valuetext', '处理中，具体进度暂不可用');
+    expect(progress).toHaveClass('is-indeterminate');
   });
 
   it('供应商结果归档期间显示归档中而不是停留在请求中', () => {

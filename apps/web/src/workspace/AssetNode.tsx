@@ -2560,34 +2560,64 @@ function NodeStateContent({
       : status === 'archiving' || status === 'cancel_requested'
         ? runStatusLabel(status)
         : '生成中';
+    const normalizedProgress =
+      typeof progress === 'number' && Number.isFinite(progress)
+        ? Math.min(100, Math.max(0, progress))
+        : undefined;
     return (
       <div
         className="flow-node-placeholder flow-node-runtime-state flow-node-generation-card"
         role="status"
         aria-live="polite"
       >
-        <span className="flow-node-generation-label">{label}</span>
-        {typeof progress === 'number' || stoppable ? (
-          <div className="flow-node-generation-details">
-            {typeof progress === 'number' ? (
-              <span className="flow-node-progress" aria-label={`运行进度 ${progress}%`}>
-                {progress}%
-              </span>
-            ) : null}
-            {stoppable ? (
-              <Button
-                type="button"
-                className="button button-secondary flow-node-stop nodrag nopan"
-                onClick={() => void onStop?.()}
-                disabled={stopRequested}
-                title="仅在请求尚未发送到上游时停止"
-              >
-                <Square size={13} aria-hidden="true" />
-                {stopRequested ? '停止中' : '停止'}
-              </Button>
-            ) : null}
+        <div className="flow-node-generation-panel">
+          <div className="flow-node-generation-heading">
+            <span className="flow-node-generation-indicator" aria-hidden="true" />
+            <span className="flow-node-generation-label">{label}</span>
           </div>
-        ) : null}
+          <div className="flow-node-generation-progress">
+            <div className="flow-node-generation-progress-meta">
+              <span className="flow-node-generation-progress-caption">
+                {normalizedProgress === undefined ? '处理中' : '任务进度'}
+              </span>
+              {normalizedProgress !== undefined ? (
+                <span className="flow-node-progress" aria-label={`运行进度 ${normalizedProgress}%`}>
+                  {normalizedProgress}%
+                </span>
+              ) : null}
+            </div>
+            <div
+              className={`flow-node-progress-track${normalizedProgress === undefined ? ' is-indeterminate' : ''}`}
+              role="progressbar"
+              aria-label="运行进度"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={normalizedProgress}
+              aria-valuetext={
+                normalizedProgress === undefined ? '处理中，具体进度暂不可用' : undefined
+              }
+            >
+              <span
+                className="flow-node-progress-fill"
+                style={
+                  normalizedProgress === undefined ? undefined : { width: `${normalizedProgress}%` }
+                }
+              />
+            </div>
+          </div>
+          {stoppable ? (
+            <Button
+              type="button"
+              className="button button-secondary flow-node-stop nodrag nopan"
+              onClick={() => void onStop?.()}
+              disabled={stopRequested}
+              title="仅在请求尚未发送到上游时停止"
+            >
+              <Square size={13} aria-hidden="true" />
+              {stopRequested ? '停止中' : '停止'}
+            </Button>
+          ) : null}
+        </div>
       </div>
     );
   }

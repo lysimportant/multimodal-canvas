@@ -190,50 +190,231 @@
   overflow: hidden;
 }
 
-/* 渐变直接绘制在生成卡片上，中心保持文字和进度所需的对比度。 */
+/* 柔和渐变负责氛围，玻璃质感面板承载清晰的运行信息。 */
 .flow-node-generation-card {
-  --generation-gradient: linear-gradient(125deg, #81d6bf, #d8f4ec 43%, #dce7fc 62%, #9daef1);
+  --generation-gradient: linear-gradient(135deg, #a8e5d3 0%, #d9f2ec 48%, #c7d5f8 100%);
+  --generation-panel: color-mix(in srgb, var(--mc-surface, #fff) 78%, transparent);
+  --generation-stop-text: #963f32;
+  --generation-stop-icon: #b44b3b;
+  --generation-stop-bg: color-mix(in srgb, var(--mc-surface, #fff) 88%, #fff 12%);
+  --generation-stop-border: color-mix(in srgb, #b4533c 36%, var(--mc-border-strong, #c4cfcb));
+  --generation-stop-hover-bg: color-mix(in srgb, #fae8e5 72%, var(--mc-surface, #fff));
+  --generation-stop-hover-border: color-mix(in srgb, #b4533c 62%, var(--mc-border-strong, #c4cfcb));
+  --generation-stop-hover-text: #8e3025;
 }
 
 :is([data-theme='dark'], [data-theme='midnight']) .flow-node-generation-card {
-  --generation-gradient: linear-gradient(125deg, #12665e, #19393f 43%, #232e4b 62%, #51488d);
+  --generation-gradient: linear-gradient(135deg, #174e4a 0%, #1a343d 48%, #34395f 100%);
+  --generation-panel: color-mix(in srgb, #101826 82%, transparent);
+  --generation-stop-text: #ffd1c8;
+  --generation-stop-icon: #ff9e91;
+  --generation-stop-bg: color-mix(in srgb, #522722 38%, var(--mc-surface, #1a2028));
+  --generation-stop-border: color-mix(in srgb, #ff9e91 42%, var(--mc-border-strong, #43515f));
+  --generation-stop-hover-bg: color-mix(in srgb, #742f27 45%, var(--mc-surface, #1a2028));
+  --generation-stop-hover-border: color-mix(in srgb, #ff9e91 70%, var(--mc-border-strong, #43515f));
+  --generation-stop-hover-text: #fff1ee;
 }
 
 /* 覆盖音频占位的固定高度、边距和底色，仅在生成时铺满节点。 */
 .flow-asset-node[data-media-type]
   > .flow-node-placeholder.flow-node-runtime-state.flow-node-generation-card {
+  align-items: center;
   background: var(--generation-gradient);
   border: 0;
   border-radius: inherit;
   box-sizing: border-box;
   color: var(--mc-text-strong);
-  display: grid;
+  display: flex;
   flex: 1 1 0;
-  gap: 4px;
-  grid-template-rows: minmax(0, 1fr) auto minmax(0, 1fr);
-  justify-items: center;
+  justify-content: center;
   margin: 0;
-  padding: 4px;
+  padding: clamp(12px, 4%, 24px);
   width: 100%;
 }
 
-.flow-node-generation-card .flow-node-progress {
-  color: inherit;
+.flow-node-generation-panel {
+  backdrop-filter: blur(14px);
+  background: var(--generation-panel);
+  border: 1px solid color-mix(in srgb, var(--mc-border-strong, #c4cfcb) 58%, transparent);
+  border-radius: 18px;
+  box-shadow: 0 12px 32px color-mix(in srgb, var(--mc-shadow, #1d2e27) 14%, transparent);
+  box-sizing: border-box;
+  display: grid;
+  gap: 16px;
+  justify-items: stretch;
+  max-width: 292px;
+  padding: clamp(16px, 4%, 22px);
+  width: 100%;
+}
+
+.flow-node-generation-heading {
+  align-items: center;
+  display: flex;
+  gap: 9px;
+  justify-content: center;
+  min-width: 0;
+}
+
+.flow-node-generation-indicator {
+  animation: flow-node-generation-pulse 1.8s ease-in-out infinite;
+  background: var(--mc-accent, #18794e);
+  border: 3px solid color-mix(in srgb, var(--mc-accent, #18794e) 16%, transparent);
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--mc-accent, #18794e) 12%, transparent);
+  flex: 0 0 auto;
+  height: 8px;
+  width: 8px;
 }
 
 .flow-node-generation-label {
   font-size: 15px;
-  font-weight: 600;
-  grid-row: 2;
+  font-weight: 650;
   line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.flow-node-generation-details {
-  align-items: center;
-  align-self: start;
-  display: flex;
+.flow-node-generation-progress {
+  display: grid;
   gap: 8px;
-  grid-row: 3;
+}
+
+.flow-node-generation-progress-meta {
+  align-items: baseline;
+  display: flex;
+  justify-content: space-between;
+}
+
+.flow-node-generation-progress-caption {
+  color: var(--mc-text-muted, #687386);
+  font-size: 11px;
+  font-weight: 550;
+  letter-spacing: 0.04em;
+}
+
+.flow-node-generation-card .flow-node-progress {
+  align-items: center;
+  background: color-mix(in srgb, var(--mc-accent, #18794e) 11%, transparent);
+  border: 1px solid color-mix(in srgb, var(--mc-accent, #18794e) 18%, transparent);
+  border-radius: 999px;
+  color: var(--mc-accent-strong, #12613e);
+  display: inline-flex;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  justify-content: center;
+  line-height: 1;
+  min-height: 28px;
+  min-width: 52px;
+  padding: 0 9px;
+}
+
+.flow-node-progress-track {
+  background: color-mix(in srgb, var(--mc-text-strong, #18212f) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--mc-text-strong, #18212f) 5%, transparent);
+  border-radius: 999px;
+  box-shadow: inset 0 1px 2px color-mix(in srgb, var(--mc-shadow, #1d2e27) 10%, transparent);
+  height: 9px;
+  overflow: hidden;
+  width: 100%;
+}
+
+.flow-node-progress-fill {
+  background: linear-gradient(
+    90deg,
+    var(--mc-accent-strong, #12613e),
+    var(--mc-accent, #18794e) 58%,
+    #78d6af
+  );
+  border-radius: inherit;
+  box-shadow: 0 0 10px color-mix(in srgb, var(--mc-accent, #18794e) 34%, transparent);
+  display: block;
+  height: 100%;
+  transition: width 350ms cubic-bezier(0.2, 0.75, 0.25, 1);
+}
+
+.flow-node-progress-track.is-indeterminate .flow-node-progress-fill {
+  animation: flow-node-progress-indeterminate 1.6s ease-in-out infinite;
+  width: 36%;
+}
+
+.flow-node-generation-card .flow-node-stop {
+  align-items: center;
+  align-self: center;
+  background: var(--generation-stop-bg);
+  border-color: var(--generation-stop-border);
+  border-radius: 999px;
+  box-shadow: 0 2px 8px color-mix(in srgb, #8f3425 10%, transparent);
+  color: var(--generation-stop-text);
+  display: inline-flex;
+  font-size: 13px;
+  font-weight: 650;
+  gap: 8px;
+  justify-self: center;
+  min-height: 38px;
+  padding: 0 18px;
+  transition:
+    background-color 160ms ease,
+    border-color 160ms ease,
+    box-shadow 160ms ease,
+    color 160ms ease,
+    transform 160ms ease;
+}
+
+.flow-node-generation-card .flow-node-stop svg {
+  color: var(--generation-stop-icon);
+  stroke-width: 2.25;
+}
+
+.flow-node-generation-card .flow-node-stop:hover:not(:disabled) {
+  background: var(--generation-stop-hover-bg);
+  border-color: var(--generation-stop-hover-border);
+  box-shadow: 0 4px 12px color-mix(in srgb, #8f3425 14%, transparent);
+  color: var(--generation-stop-hover-text);
+  transform: translateY(-1px);
+}
+
+.flow-node-generation-card .flow-node-stop:active:not(:disabled) {
+  box-shadow: 0 1px 3px color-mix(in srgb, #8f3425 12%, transparent);
+  transform: translateY(0);
+}
+
+.flow-node-generation-card .flow-node-stop:focus-visible {
+  outline: 3px solid color-mix(in srgb, #b4533c 38%, transparent);
+  outline-offset: 3px;
+}
+
+@keyframes flow-node-progress-indeterminate {
+  from {
+    transform: translateX(-115%);
+  }
+
+  to {
+    transform: translateX(320%);
+  }
+}
+
+@keyframes flow-node-generation-pulse {
+  50% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--mc-accent, #18794e) 8%, transparent);
+    opacity: 0.7;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .flow-node-generation-indicator {
+    animation: none;
+  }
+
+  .flow-node-progress-fill {
+    transition: none;
+  }
+
+  .flow-node-progress-track.is-indeterminate .flow-node-progress-fill {
+    animation: none;
+    opacity: 0.7;
+  }
 }
 
 .flow-node-retry-actions {
