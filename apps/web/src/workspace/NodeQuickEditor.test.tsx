@@ -277,24 +277,34 @@ function StatefulAudioEditor({
 /** 即时保存图片参数并重渲染，检查选项、摘要和下一次编辑共同使用已保存值。 */
 function StatefulImageEditor({
   initialParameters,
+  initialPrompt = imageNode.data.prompt ?? '',
   onParametersChange,
+  onPromptChange,
+  onRun,
   models,
   modelAlias = 'image-model',
 }: Pick<NodeQuickEditorProps, 'onParametersChange'> &
-  Partial<Pick<NodeQuickEditorProps, 'models'>> & {
+  Partial<Pick<NodeQuickEditorProps, 'models' | 'onPromptChange' | 'onRun'>> & {
     initialParameters: Record<string, unknown>;
+    initialPrompt?: string;
     modelAlias?: string;
   }) {
   const [parameters, setParameters] = useState(initialParameters);
+  const [prompt, setPrompt] = useState(initialPrompt);
   return (
     <NodeQuickEditor
       {...makeProps({
-        node: { ...imageNode, data: { ...imageNode.data, modelAlias, parameters } },
+        node: { ...imageNode, data: { ...imageNode.data, modelAlias, parameters, prompt } },
         models,
+        ...(onRun && { onRun }),
       })}
       onParametersChange={(next) => {
         onParametersChange?.(next);
         setParameters(next);
+      }}
+      onPromptChange={(next) => {
+        onPromptChange?.(next);
+        setPrompt(next);
       }}
     />
   );
@@ -610,7 +620,9 @@ describe('NodeQuickEditor', () => {
       });
       expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
       const advanced = within(panel.getByRole('group', { name: '高级设置' }));
-      expect(advanced.getByRole('textbox', { name: '个性化风格 P 值' })).toHaveValue('');
+      const profile = advanced.getByRole('textbox', { name: 'MJ 个性化代码（--p）' });
+      expect(profile).toHaveValue('');
+      expect(profile).toHaveAccessibleDescription(/可留空.*风格化强度请用 --s/);
       expect(
         advanced.getAllByRole('slider').map((item) => item.getAttribute('aria-label')),
       ).toEqual(['风格化程度', '怪异度', '多样性']);
@@ -674,7 +686,9 @@ describe('NodeQuickEditor', () => {
     expect(ratios.getByRole('button', { name: '16:9', pressed: false })).toBeVisible();
     expect(trigger).toHaveAttribute('aria-expanded', 'true');
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
-    fireEvent.change(panel.getByLabelText('个性化风格 P 值'), { target: { value: 'new-code' } });
+    fireEvent.change(panel.getByLabelText('MJ 个性化代码（--p）'), {
+      target: { value: 'new-code' },
+    });
     fireEvent.change(panel.getByRole('slider', { name: '风格化程度' }), {
       target: { value: '725' },
     });
@@ -696,6 +710,100 @@ describe('NodeQuickEditor', () => {
     fireEvent.click(panel.getByRole('button', { name: '收起媒体参数' }));
     expect(trigger).toHaveTextContent('S725 · W3000 · C37');
   });
+
+  it('Midjourney 两处都是 --p 80 时标明提示词优先，可分别清除且仍可生成', async () => {
+    const user = userEvent.setup();
+    const changed = vi.fn();
+    const promptChanged = vi.fn();
+    const run = vi.fn();
+    const saved = { custom: 'keep', midjourney: { profile: '80', stylize: 70, seed: 42 } };
+    renderRaw(
+      <StatefulImageEditor
+        modelAlias="MJ-v7"
+        initialPrompt="白色背景 --p 80 --s 70"
+        initialParameters={saved}
+        onParametersChange={changed}
+        onPromptChange={promptChanged}
+        onRun={run}
+      />,
+    );
+    const prompt = screen.getByRole('textbox', { name: '提示词' });
+    expect(screen.getByText(/以提示词中的 --p 为准.*生成时会跳过面板代码/)).toBeVisible();
+    expect(screen.getByText(/提示词和面板的个性化值都是纯数字/)).toBeVisible();
+    expect(changed).not.toHaveBeenCalled();
+    expect(promptChanged).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '生成' }));
+    expect(run).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole('button', { name: '媒体参数' }));
+    const panel = within(screen.getByRole('region', { name: '生成参数' }));
+    const profile = panel.getByRole('textbox', { name: 'MJ 个性化代码（--p）' });
+    expect(profile).toHaveValue('80');
+    expect(profile).toHaveAccessibleDescription(/手动删除.*并清空面板代码.*都是纯数字/);
+    await user.click(panel.getByRole('button', { name: '清空面板代码' }));
+    expect(changed).toHaveBeenCalledExactlyOnceWith({
+      ...saved,
+      midjourney: { stylize: 70, seed: 42 },
+    });
+    expect(profile).toHaveValue('');
+    expect(profile).toHaveFocus();
+    expect(prompt).toHaveValue('白色背景 --p 80 --s 70');
+    expect(promptChanged).not.toHaveBeenCalled();
+    expect(panel.getByText(/提示词中的个性化值是纯数字/)).toBeVisible();
+
+    await user.click(panel.getByRole('button', { name: '收起媒体参数' }));
+    fireEvent.change(prompt, { target: { value: '白色背景 --s 70' } });
+    expect(promptChanged).toHaveBeenCalledExactlyOnceWith('白色背景 --s 70');
+    expect(screen.queryByText(/个性化值.*纯数字|以提示词中的 --p 为准/)).toBeNull();
+  });
+
+  it.each(['--profile=abcd123', '--PERSONALIZE abcd123 wxyz789'])(
+    'Midjourney 从结构化提示词识别 %s，保留合法代码并单独提示纯数字面板值',
+    async (manualParameter) => {
+      const props = makeProps({
+        node: {
+          ...imageNode,
+          data: {
+            ...imageNode.data,
+            modelAlias: 'MJ-v7',
+            prompt: '历史文本 --p 80',
+            promptDocument: {
+              version: 1,
+              blocks: [{ type: 'text', text: `白色背景 ${manualParameter} --s 80` }],
+            },
+            parameters: { midjourney: { profile: 'panel-code' } },
+          },
+        },
+      });
+      const changed = vi.fn();
+      const { rerender } = renderRaw(<NodeQuickEditor {...props} onParametersChange={changed} />);
+      await userEvent.click(screen.getByRole('button', { name: '媒体参数' }));
+      const region = screen.getByRole('region', { name: '生成参数' });
+      await waitFor(() => expect(region).toBeVisible());
+      const panel = within(region);
+      const flag = manualParameter.split(/[=\s]/)[0];
+      expect(panel.getByText(`以提示词中的 ${flag} 为准。`, { exact: false })).toBeVisible();
+      expect(panel.queryByText(/纯数字/)).toBeNull();
+      expect(panel.getByRole('textbox', { name: 'MJ 个性化代码（--p）' })).toHaveValue(
+        'panel-code',
+      );
+      expect(changed).not.toHaveBeenCalled();
+
+      rerender(
+        <NodeQuickEditor
+          {...props}
+          node={{
+            ...props.node,
+            data: { ...props.node.data, parameters: { midjourney: { profile: '80' } } },
+          }}
+          onParametersChange={changed}
+        />,
+      );
+      expect(panel.getByText(/面板的个性化值是纯数字/)).toBeVisible();
+      expect(panel.queryByText(/提示词和面板的个性化值都是纯数字/)).toBeNull();
+      expect(changed).not.toHaveBeenCalled();
+    },
+  );
 
   it('Midjourney 历史冲突按标准显示，模式互斥，切换其他模型清除专属参数', () => {
     const changed = vi.fn();
@@ -753,7 +861,7 @@ describe('NodeQuickEditor', () => {
       await userEvent.keyboard('{Enter}');
       const panel = screen.getByRole('region', { name: '生成参数' });
       await waitFor(() => expect(panel).toBeVisible());
-      const profile = within(panel).getByLabelText('个性化风格 P 值');
+      const profile = within(panel).getByLabelText('MJ 个性化代码（--p）');
       profile.focus();
       fireEvent.keyDown(profile, { key: 'Escape', isComposing: true });
       expect(trigger).toHaveAttribute('aria-expanded', 'true');

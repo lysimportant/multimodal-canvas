@@ -64,7 +64,12 @@ import {
 } from '@multimodal-canvas/ui';
 import type { AssetFlowNode } from '../canvas-utils';
 import { TextPromptEditor } from '../TextPromptEditor';
-import { MidjourneyAdjuster, midjourneySummary } from './MidjourneyAdjuster';
+import {
+  MidjourneyAdjuster,
+  MidjourneyPersonalizationNotice,
+  midjourneyPersonalizationNotice,
+  midjourneySummary,
+} from './MidjourneyAdjuster';
 import { VideoPromptPreview } from './VideoPromptPreview';
 import { VideoRecreationPanel } from './VideoRecreationPanel';
 import { VideoRecreationSourcePicker } from './VideoRecreationSourcePicker';
@@ -697,6 +702,14 @@ export function NodeQuickEditor({
   const effectivePrompt = node.data.promptDocument
     ? renderPromptDocument(node.data.promptDocument)
     : (node.data.prompt ?? '');
+  const mjPersonalization = showMidjourney
+    ? midjourneyPersonalizationNotice(
+        promptDraft?.nodeId === node.id
+          ? renderPromptDocument(promptDraft.document)
+          : effectivePrompt,
+        parameters.midjourney,
+      )
+    : undefined;
   const hasPrompt = Boolean(effectivePrompt.trim());
   /** 图片编辑必须由用户写明修改意图，不能靠连线输入代替提示词。 */
   const imageEditPromptRequired = Boolean(imageEditSource);
@@ -856,7 +869,9 @@ export function NodeQuickEditor({
     <div className="node-quick-editor-field node-quick-editor-prompt">
       <TextPromptEditor
         nodeId={node.id}
-        onDraftDocumentChange={node.data.mediaType === 'video' ? observePromptDraft : undefined}
+        onDraftDocumentChange={
+          node.data.mediaType === 'video' || showMidjourney ? observePromptDraft : undefined
+        }
         value={node.data.prompt ?? ''}
         promptDocument={node.data.promptDocument}
         assets={assets}
@@ -899,6 +914,7 @@ export function NodeQuickEditor({
         onResourceReorder={onResourceReorder}
         onResourceRemove={onResourceRemove}
       />
+      {!mediaSettingsOpen && <MidjourneyPersonalizationNotice notice={mjPersonalization} />}
     </div>
   );
 
@@ -1021,6 +1037,7 @@ export function NodeQuickEditor({
     <MidjourneyAdjuster
       key={node.id}
       value={parameters.midjourney}
+      personalizationNotice={mjPersonalization}
       disabled={!onParametersChange}
       onChange={(value) => {
         const next = { ...parameters };

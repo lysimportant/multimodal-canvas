@@ -79,9 +79,34 @@
   gap: 6px;
   min-width: 0;
 }
-.mj-row:first-of-type:is(label) {
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 16px;
+.mj-profile-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+.mj-adjuster .mj-profile-controls button {
+  min-height: 32px;
+  padding-inline: 8px;
+  border-color: var(--mc-border);
+}
+.mj-profile-help,
+.mj-personalization-notice {
+  margin: 0;
+  color: var(--mc-text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.mj-personalization-notice {
+  display: grid;
+  gap: 4px;
+}
+.mj-personalization-notice p {
+  margin: 0;
+}
+.mj-personalization-warning {
+  color: var(--mc-warning-text, #8a4b08);
 }
 .mj-slider {
   grid-template-columns: 1fr auto;
