@@ -1,5 +1,6 @@
 import {
   isGeminiChatImageModel,
+  isMidjourneyModel,
   type MediaType,
   type ModelSelection,
 } from '@multimodal-canvas/domain';
@@ -245,7 +246,7 @@ function normalizeModel(candidate: unknown, refreshedAt: string): ModelCatalogEn
 }
 
 function inferMediaTypes(modelAlias: string): MediaType[] {
-  if (isGeminiChatImageModel(modelAlias)) return ['image'];
+  if (isGeminiChatImageModel(modelAlias) || isMidjourneyModel(modelAlias)) return ['image'];
   const normalized = modelAlias.trim().toLowerCase();
   if (/^(gpt-image|dall[-_]?e|imagen|flux|sdxl|stable[-_]?diffusion|midjourney)/.test(normalized)) {
     return ['image'];

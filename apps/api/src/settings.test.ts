@@ -215,4 +215,11 @@ describe('New API 模型目录规范化', () => {
       streaming: true,
     });
   });
+
+  it('无媒体声明时也能将 mj_imagine、mj_upscale 和 mj_variation 推断为图片模型', () => {
+    const models = normalizeModelsPayload({
+      data: [{ id: 'mj_imagine' }, { id: 'mj_upscale' }, { id: 'mj_variation' }],
+    });
+    expect(models.map((model) => model.mediaTypes)).toEqual([['image'], ['image'], ['image']]);
+  });
 });

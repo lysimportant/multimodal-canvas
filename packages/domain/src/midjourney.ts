@@ -1,3 +1,5 @@
+import { z } from 'zod';
+
 /** 可持久化在 parameters.midjourney 中的显式设置。 */
 export type MidjourneyParameters = {
   stylize?: number;
@@ -9,6 +11,97 @@ export type MidjourneyParameters = {
   profile?: string;
   resolution?: 'hd';
 };
+
+export const midjourneyChangeActions = ['upscale', 'variation'] as const;
+export type MidjourneyChangeAction = (typeof midjourneyChangeActions)[number];
+
+export const midjourneyQuadrants = [1, 2, 3, 4] as const;
+export type MidjourneyQuadrant = (typeof midjourneyQuadrants)[number];
+
+export const midjourneyResultActions = ['IMAGINE', 'UPSCALE', 'VARIATION'] as const;
+export type MidjourneyResultAction = (typeof midjourneyResultActions)[number];
+
+export type MidjourneyModelAction = 'imagine' | MidjourneyChangeAction;
+
+const midjourneyQuadrantSchema = z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]);
+
+/** 持久化在放大/变体节点 parameters.midjourneyOperation 中的操作参数。 */
+export const midjourneyOperationSchema = z
+  .object({
+    action: z.enum(midjourneyChangeActions),
+    index: midjourneyQuadrantSchema,
+    originTaskId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .refine((value) => !/[\s\u0000-\u001f\u007f]/.test(value), 'invalid origin task id'),
+    sourceNodeId: z.string().trim().min(1).max(160).optional(),
+    sourceAssetId: z.string().trim().min(1).max(512).optional(),
+    sourceAssetVersion: z.number().int().positive().optional(),
+  })
+  .strip();
+
+export type MidjourneyOperation = z.infer<typeof midjourneyOperationSchema>;
+
+/** 拆分四宫格生成子节点时记录的原任务身份与象限序号。 */
+export const midjourneySourceSchema = z
+  .object({
+    originTaskId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .refine((value) => !/[\s\u0000-\u001f\u007f]/.test(value), 'invalid origin task id'),
+    index: midjourneyQuadrantSchema,
+    sourceNodeId: z.string().trim().min(1).max(160).optional(),
+    credentialId: z.string().trim().min(1).max(160).optional(),
+  })
+  .strip();
+
+export type MidjourneySource = z.infer<typeof midjourneySourceSchema>;
+
+/** 优先读取目录声明的 midjourneyAction，缺省时按模型别名推断。 */
+export function midjourneyModelAction(
+  modelAlias?: string,
+  capabilities?: Readonly<Record<string, unknown>>,
+): MidjourneyModelAction | undefined {
+  const declared = capabilities?.midjourneyAction;
+  if (declared === 'imagine' || declared === 'upscale' || declared === 'variation') {
+    return declared;
+  }
+  if (typeof modelAlias === 'string') {
+    if (/(?:^|[^\p{L}\p{N}])mj[-_]?upscale(?=$|[^\p{L}\p{N}])/iu.test(modelAlias)) {
+      return 'upscale';
+    }
+    if (/(?:^|[^\p{L}\p{N}])mj[-_]?variation(?=$|[^\p{L}\p{N}])/iu.test(modelAlias)) {
+      return 'variation';
+    }
+  }
+  return isMidjourneyModel(modelAlias) ? 'imagine' : undefined;
+}
+
+/** 从节点 parameters 安全读取放大/变体参数；缺省或非法时返回 undefined。 */
+export function readMidjourneyOperation(parameters: unknown): MidjourneyOperation | undefined {
+  if (!parameters || typeof parameters !== 'object' || Array.isArray(parameters)) {
+    return undefined;
+  }
+  const raw = (parameters as Record<string, unknown>).midjourneyOperation;
+  if (raw === undefined) return undefined;
+  const parsed = midjourneyOperationSchema.safeParse(raw);
+  return parsed.success ? parsed.data : undefined;
+}
+
+/** 从节点 data 安全读取四宫格拆分来源任务及象限；缺省或非法时返回 undefined。 */
+export function readMidjourneySource(data: unknown): MidjourneySource | undefined {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return undefined;
+  }
+  const raw = (data as Record<string, unknown>).midjourneySource;
+  if (raw === undefined) return undefined;
+  const parsed = midjourneySourceSchema.safeParse(raw);
+  return parsed.success ? parsed.data : undefined;
+}
 
 /** 品牌必须独立成词，或紧邻数字版本；渠道名可通过分隔符前缀。 */
 export function isMidjourneyModel(alias?: string): boolean {

@@ -95,7 +95,9 @@ import {
   NodeResizeStartContext,
   NodeEnabledContext,
   NodeImageEditContext,
+  NodeMidjourneyActionContext,
   NodeSplitImageContext,
+  type NodeMidjourneyActionInput,
   AssetNode,
   NodeVideoRecreationContext,
   NodeLabelChangeContext,
@@ -371,6 +373,8 @@ export type WorkflowCanvasProps = {
   onEditImage?: (sourceNodeId: string) => void;
   /** 从 Midjourney 当前固定版本拆分四张独立图片。 */
   onSplitImage?: (nodeId: string, asset: Asset, signal: AbortSignal) => Promise<void>;
+  /** 对 Midjourney 四宫格或拆图后的单图发起 U1-U4 / V1-V4。 */
+  onMidjourneyAction?: (input: NodeMidjourneyActionInput) => Promise<void> | void;
   /** 创建视频复刻草稿，仅引用已存在的视频版本。 */
   onRecreateVideo?: (sourceNodeId?: string, position?: { x: number; y: number }) => void;
   /** 保存专属节点分析状态和人物绑定；同时由App重建引用提示词。 */
@@ -522,6 +526,7 @@ function WorkflowCanvasSession({
   onAddGenerateNode,
   onEditImage,
   onSplitImage,
+  onMidjourneyAction,
   onRecreateVideo,
   onVideoRecreationChange,
   onAddConnectedGenerateNode,
@@ -560,21 +565,35 @@ function WorkflowCanvasSession({
   canRedo,
   onOpenProjectHub,
 }: WorkflowCanvasProps) {
+  const midjourneyActionValue = useMemo(
+    () => (onMidjourneyAction ? { models, onAction: onMidjourneyAction } : null),
+    [models, onMidjourneyAction],
+  );
   const canvasNodeTypes = useMemo(() => {
-    if (!onSplitImage) return nodeTypes;
-    const SplitImageAssetNode = (props: NodeProps<AssetFlowNode>) => (
-      <NodeSplitImageContext.Provider value={onSplitImage}>
-        <AssetNode {...props} />
-      </NodeSplitImageContext.Provider>
-    );
+    if (!onSplitImage && !midjourneyActionValue) return nodeTypes;
+    const MidjourneyEnhancedAssetNode = (props: NodeProps<AssetFlowNode>) => {
+      const node = <AssetNode {...props} />;
+      const withSplit = onSplitImage ? (
+        <NodeSplitImageContext.Provider value={onSplitImage}>{node}</NodeSplitImageContext.Provider>
+      ) : (
+        node
+      );
+      return midjourneyActionValue ? (
+        <NodeMidjourneyActionContext.Provider value={midjourneyActionValue}>
+          {withSplit}
+        </NodeMidjourneyActionContext.Provider>
+      ) : (
+        withSplit
+      );
+    };
     return {
       ...nodeTypes,
-      text: SplitImageAssetNode,
-      image: SplitImageAssetNode,
-      audio: SplitImageAssetNode,
-      video: SplitImageAssetNode,
+      text: MidjourneyEnhancedAssetNode,
+      image: MidjourneyEnhancedAssetNode,
+      audio: MidjourneyEnhancedAssetNode,
+      video: MidjourneyEnhancedAssetNode,
     };
-  }, [onSplitImage]);
+  }, [onSplitImage, midjourneyActionValue]);
   const runNodeWithTrigger = useCallback(
     (node: AssetFlowNode, target?: NodeRunTarget, trigger?: string) => {
       if (onRunNodeWithTrigger) onRunNodeWithTrigger(node, target, trigger);

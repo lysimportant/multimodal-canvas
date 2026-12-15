@@ -3691,6 +3691,10 @@ function sanitizeProviderResult(value: unknown): Record<string, unknown> | undef
     const parsed = runResultSchema.shape.imageAssets.safeParse(images);
     if (parsed.success) output.imageAssets = parsed.data;
   }
+  const parsedMjAction = runResultSchema.shape.midjourneyAction.safeParse(value.midjourneyAction);
+  if (parsedMjAction.success && parsedMjAction.data !== undefined) {
+    output.midjourneyAction = parsedMjAction.data;
+  }
   if (Array.isArray(value.promptMentions)) {
     const mentions = value.promptMentions
       .slice(0, 2_000)

@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { applyMidjourneyPrompt, isMidjourneyModel, type MidjourneyParameters } from './index';
+import {
+  applyMidjourneyPrompt,
+  isMidjourneyModel,
+  midjourneyModelAction,
+  midjourneyOperationSchema,
+  midjourneySourceSchema,
+  readMidjourneyOperation,
+  readMidjourneySource,
+  type MidjourneyParameters,
+} from './index';
 
 describe('isMidjourneyModel', () => {
   it.each([
@@ -154,5 +163,51 @@ describe('applyMidjourneyPrompt', () => {
 
   it('保留空白提示词', () => {
     expect(applyMidjourneyPrompt(' ', { raw: true })).toBe(' ');
+  });
+});
+
+describe('Midjourney U/V 动作与操作合同', () => {
+  it('优先读取目录 midjourneyAction，再按模型别名回退识别', () => {
+    expect(midjourneyModelAction('MJ放大', { midjourneyAction: 'upscale' })).toBe('upscale');
+    expect(midjourneyModelAction('MJ变体', { midjourneyAction: 'variation' })).toBe('variation');
+    expect(midjourneyModelAction('mj_upscale')).toBe('upscale');
+    expect(midjourneyModelAction('upstream/mj-variation')).toBe('variation');
+    expect(midjourneyModelAction('mj_imagine')).toBe('imagine');
+    expect(midjourneyModelAction('gpt-image-1')).toBeUndefined();
+  });
+
+  it('校验并解析 midjourneyOperation 与 midjourneySource', () => {
+    const validOp = {
+      action: 'upscale',
+      index: 2,
+      originTaskId: 'task_mj_origin_1',
+      sourceNodeId: 'node_grid_1',
+      sourceAssetId: 'asset_grid_1',
+      sourceAssetVersion: 1,
+    };
+    expect(midjourneyOperationSchema.parse(validOp)).toEqual(validOp);
+    expect(readMidjourneyOperation({ midjourneyOperation: validOp })).toEqual(validOp);
+    expect(
+      readMidjourneyOperation({
+        midjourneyOperation: { action: 'upscale', index: 5, originTaskId: 'task_1' },
+      }),
+    ).toBeUndefined();
+    expect(
+      readMidjourneyOperation({
+        midjourneyOperation: { action: 'variation', index: 1, originTaskId: 'bad task id' },
+      }),
+    ).toBeUndefined();
+
+    const validSource = {
+      originTaskId: 'task_mj_origin_1',
+      index: 4,
+      sourceNodeId: 'node_grid_1',
+      credentialId: 'cred-1',
+    };
+    expect(midjourneySourceSchema.parse(validSource)).toEqual(validSource);
+    expect(readMidjourneySource({ midjourneySource: validSource })).toEqual(validSource);
+    expect(
+      readMidjourneySource({ midjourneySource: { originTaskId: '', index: 1 } }),
+    ).toBeUndefined();
   });
 });

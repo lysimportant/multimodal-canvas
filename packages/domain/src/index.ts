@@ -9,6 +9,7 @@ import {
   unadaptedYuanliuVideoModelReason,
 } from './yuanliu-video-contract.js';
 import { videoReferenceCapabilitySchema } from './video-reference-capability.js';
+import { midjourneyResultActions, midjourneySourceSchema } from './midjourney.js';
 export * from './video-recreation.js';
 export * from './moon-video-contract.js';
 export * from './image-chat-contract.js';
@@ -1053,6 +1054,8 @@ export const nodeDataSchema = z.object({
    * 生成节点（旧画布不会被自动推断成编辑节点）。
    */
   imageEditSource: imageEditSourceSchema.optional(),
+  /** 拆分 Midjourney 四宫格时记录的原任务与象限序号，用于发起 U/V 操作。 */
+  midjourneySource: midjourneySourceSchema.optional(),
   /** 整条短视频复刻专属工作流；保持普通video媒体与Provider合同。 */
   videoRecreation: videoRecreationConfigSchema.optional(),
   /** 未选择来源的短视频复刻草稿；冻结来源后移除，不为旧节点补默认值。 */
@@ -1676,6 +1679,8 @@ export const runResultSchema = z.object({
     .min(2)
     .max(4)
     .optional(),
+  /** Midjourney 终态动作类型，用于区分四宫格与已放大单图。 */
+  midjourneyAction: z.enum(midjourneyResultActions).optional(),
   providerJob: providerJobSchema.optional(),
   /** Mock/预览可回显已解析的冻结提及；不包含媒体内容或临时 URL。 */
   promptMentions: z.array(frozenPromptMentionSchema).optional(),

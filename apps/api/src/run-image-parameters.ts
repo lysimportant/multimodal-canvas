@@ -1,5 +1,6 @@
 import {
   ImageOutputParameterError,
+  midjourneyOperationSchema,
   resolveImageOutputParameters,
   type CanvasDocument,
 } from '@multimodal-canvas/domain';
@@ -60,6 +61,21 @@ export function validateRunImageParameters(input: {
     } catch (error) {
       if (!(error instanceof ImageOutputParameterError)) throw error;
       throw new RunImageParameterError(node.id, error);
+    }
+    if (parameters.midjourneyOperation !== undefined) {
+      const parsedOperation = midjourneyOperationSchema.safeParse(parameters.midjourneyOperation);
+      if (!parsedOperation.success) {
+        throw new RunImageParameterError(
+          node.id,
+          new ImageOutputParameterError('midjourneyOperation', 'Midjourney 放大或变体参数无效'),
+        );
+      }
+      if (parameters.n !== undefined && parameters.n !== 1) {
+        throw new RunImageParameterError(
+          node.id,
+          new ImageOutputParameterError('n', 'Midjourney 放大或变体仅支持 n=1'),
+        );
+      }
     }
   }
 }

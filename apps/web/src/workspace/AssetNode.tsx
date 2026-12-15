@@ -23,7 +23,7 @@ import {
   WandSparkles,
   X,
 } from 'lucide-react';
-import { Alert, Button as AntdButton, Tooltip, Typography } from 'antd';
+import { Alert, Button as AntdButton, Popover, Tooltip, Typography } from 'antd';
 import {
   useNodeConnections,
   useUpdateNodeInternals,
@@ -51,13 +51,23 @@ import {
   type RefObject,
 } from 'react';
 
-import type { Asset, RunRecord, RunStatus, VideoMode } from '@multimodal-canvas/domain';
+import type {
+  Asset,
+  MidjourneyChangeAction,
+  MidjourneyQuadrant,
+  RunRecord,
+  RunStatus,
+  VideoMode,
+} from '@multimodal-canvas/domain';
 import {
   displayVideoMode,
   ImageOutputParameterError,
   resolveImageOutputParameters,
   isImageEditSourceNode,
   isMidjourneyModel,
+  midjourneyModelAction,
+  midjourneyQuadrants,
+  readMidjourneySource,
   videoModeLabels,
 } from '@multimodal-canvas/domain';
 import {
@@ -80,7 +90,7 @@ import { resolveOriginalImageAsset } from './image-thumbnail-cache';
 import { summarizeConnectedVideoInputs } from './video-input-summary';
 import { downloadProjectExport } from '../export-utils';
 import { fetchNodeAssetDownload } from './node-asset-download';
-import { mediaIcons, mediaLabels, modeLabels } from './contracts';
+import { mediaIcons, mediaLabels, modeLabels, type ModelEntry } from './contracts';
 import { NodeDurationBadge, useSharedNodeClock } from './NodeDurationBadge';
 import { GenerationBatchViewContext } from './generation-batch-view';
 import { getNodeInfoTimes } from './node-info';
@@ -142,6 +152,154 @@ export type NodeSplitImageHandler = (
 ) => Promise<void>;
 export const NodeSplitImageContext = createContext<NodeSplitImageHandler | null>(null);
 
+export type NodeMidjourneyActionItem = {
+  action: MidjourneyChangeAction;
+  index: MidjourneyQuadrant;
+};
+
+export type NodeMidjourneyActionInput = {
+  sourceNodeId: string;
+  items: NodeMidjourneyActionItem[];
+  originTaskId: string;
+  credentialId?: string;
+  sourceAssetId?: string;
+  sourceAssetVersion?: number;
+};
+
+/** 按动作类型与象限（先 U1–U4、后 V1–V4）去重并排序 Midjourney 批量操作项。 */
+export function sortMidjourneyActionItems(
+  items: readonly NodeMidjourneyActionItem[],
+): NodeMidjourneyActionItem[] {
+  const seen = new Set<string>();
+  const unique: NodeMidjourneyActionItem[] = [];
+  for (const item of items) {
+    const key = `${item.action}:${item.index}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push({ action: item.action, index: item.index });
+  }
+  return unique.sort((left, right) => {
+    if (left.action !== right.action) return left.action === 'upscale' ? -1 : 1;
+    return left.index - right.index;
+  });
+}
+
+export type NodeMidjourneyActionContextValue = {
+  models: readonly ModelEntry[];
+  onAction: (input: NodeMidjourneyActionInput) => Promise<void> | void;
+};
+
+export const NodeMidjourneyActionContext = createContext<NodeMidjourneyActionContextValue | null>(
+  null,
+);
+
+export type ResolvedNodeMidjourneyActions =
+  | {
+      mode: 'grid';
+      originTaskId: string;
+      credentialId?: string;
+      sourceAssetId?: string;
+      sourceAssetVersion?: number;
+      upscaleModel?: ModelEntry;
+      variationModel?: ModelEntry;
+    }
+  | {
+      mode: 'quadrant';
+      index: MidjourneyQuadrant;
+      originTaskId: string;
+      credentialId?: string;
+      sourceAssetId?: string;
+      sourceAssetVersion?: number;
+      upscaleModel?: ModelEntry;
+      variationModel?: ModelEntry;
+    };
+
+function findMidjourneyActionModel(
+  models: readonly ModelEntry[],
+  action: MidjourneyChangeAction,
+  preferredCredentialId?: string,
+): ModelEntry | undefined {
+  const candidates = models.filter(
+    (model) =>
+      model.available !== false &&
+      model.mediaTypes.includes('image') &&
+      midjourneyModelAction(model.id, model.capabilities) === action,
+  );
+  if (preferredCredentialId) {
+    const matched = candidates.find((model) => model.credentialId === preferredCredentialId);
+    if (matched) return matched;
+  }
+  return candidates[0];
+}
+
+/** 解析节点当前可执行的 Midjourney U/V 放大与变体能力（支持四宫格原图与拆图后的单图子节点）。 */
+export function resolveNodeMidjourneyActions(
+  data: AssetFlowNode['data'],
+  run?: RunRecord,
+  knownAsset?: Asset,
+  models: readonly ModelEntry[] = [],
+): ResolvedNodeMidjourneyActions | undefined {
+  if (data.mediaType !== 'image' || knownAsset?.status === 'archived') return undefined;
+  if (data.mode === 'source') {
+    const source = readMidjourneySource(data);
+    if (!source) return undefined;
+    return {
+      mode: 'quadrant',
+      index: source.index,
+      originTaskId: source.originTaskId,
+      ...(source.credentialId ? { credentialId: source.credentialId } : {}),
+      ...(data.assetId ? { sourceAssetId: data.assetId } : {}),
+      upscaleModel: findMidjourneyActionModel(models, 'upscale', source.credentialId),
+      variationModel: findMidjourneyActionModel(models, 'variation', source.credentialId),
+    };
+  }
+  const result = data.resultAsset;
+  if (
+    data.manualOutput ||
+    (data.runStatus !== undefined && data.runStatus !== 'succeeded') ||
+    !result?.version
+  ) {
+    return undefined;
+  }
+  const matches = (asset: typeof result | undefined) =>
+    asset?.assetId === result.assetId && asset.version === result.version;
+  const runOwnsResult = Boolean(
+    run && (matches(run.result?.asset) || run.result?.imageAssets?.some(matches)),
+  );
+  const effectiveModelAlias = runOwnsResult ? run?.modelAlias : data.modelAlias;
+  const mjResultAction = runOwnsResult ? run?.result?.midjourneyAction : undefined;
+  if (mjResultAction === 'UPSCALE' || midjourneyModelAction(effectiveModelAlias) === 'upscale') {
+    return undefined;
+  }
+  if (
+    mjResultAction !== 'IMAGINE' &&
+    mjResultAction !== 'VARIATION' &&
+    !isMidjourneyModel(effectiveModelAlias)
+  ) {
+    return undefined;
+  }
+  const rawTaskId = runOwnsResult
+    ? ((run as (RunRecord & { platformJobId?: string }) | undefined)?.platformJobId ??
+      run?.providerJob?.platformJobId ??
+      data.upstreamTaskId)
+    : !run
+      ? data.upstreamTaskId
+      : undefined;
+  const originTaskId = typeof rawTaskId === 'string' && rawTaskId.trim() ? rawTaskId.trim() : '';
+  if (!originTaskId) return undefined;
+  const credentialId =
+    (runOwnsResult ? run?.snapshot.credentialId : undefined) ?? data.credentialId;
+  return {
+    mode: 'grid',
+    originTaskId,
+    ...(credentialId ? { credentialId } : {}),
+    ...(result.assetId ? { sourceAssetId: result.assetId } : {}),
+    ...(result.version ? { sourceAssetVersion: result.version } : {}),
+    upscaleModel: findMidjourneyActionModel(models, 'upscale', credentialId),
+    variationModel: findMidjourneyActionModel(models, 'variation', credentialId),
+  };
+}
+
 /** 只拆当前生成回显的固定版本，模型身份优先使用该产物所属的运行记录。 */
 export function resolveNodeSplitImage(
   data: AssetFlowNode['data'],
@@ -160,7 +318,14 @@ export function resolveNodeSplitImage(
   const matches = (asset: typeof result | undefined) =>
     asset?.assetId === result.assetId && asset.version === result.version;
   const runOwnsResult = matches(run?.result?.asset) || run?.result?.imageAssets?.some(matches);
-  if (!isMidjourneyModel(runOwnsResult ? run?.modelAlias : data.modelAlias)) return undefined;
+  const effectiveModelAlias = runOwnsResult ? run?.modelAlias : data.modelAlias;
+  if (
+    (runOwnsResult && run?.result?.midjourneyAction === 'UPSCALE') ||
+    midjourneyModelAction(effectiveModelAlias) === 'upscale'
+  ) {
+    return undefined;
+  }
+  if (!isMidjourneyModel(effectiveModelAlias)) return undefined;
   const contentUrl = getResultAssetContentUrl(result.assetId, result.version);
   if (!contentUrl) return undefined;
   const sameVersion = knownAsset?.latestVersion === result.version ? knownAsset : undefined;
@@ -457,6 +622,7 @@ export function AssetNode({
   const contentHandlers = useContext(NodeContentContext);
   const editImage = useContext(NodeImageEditContext);
   const splitImage = useContext(NodeSplitImageContext);
+  const midjourneyActions = useContext(NodeMidjourneyActionContext);
   const recreateVideo = useContext(NodeVideoRecreationContext);
   const openPrompt = useContext(NodePromptContext);
   const runControlStore = useContext(NodeRunControlStoreContext);
@@ -488,6 +654,9 @@ export function AssetNode({
   const splitAbort = useRef<AbortController | null>(null);
   const [isSplitting, setIsSplitting] = useState(false);
   const [splitError, setSplitError] = useState<string | null>(null);
+  const [mjMenuOpen, setMjMenuOpen] = useState(false);
+  const [selectedMjItems, setSelectedMjItems] = useState<NodeMidjourneyActionItem[]>([]);
+  const [isMjSubmitting, setIsMjSubmitting] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [retryFile, setRetryFile] = useState<File | null>(null);
@@ -516,6 +685,8 @@ export function AssetNode({
     renameOpen ||
     isDownloading ||
     isSplitting ||
+    mjMenuOpen ||
+    isMjSubmitting ||
     uploadProgress !== null ||
     quickEditorNodeId === id,
   );
@@ -534,6 +705,9 @@ export function AssetNode({
     !selectionMode &&
     (mobile ? renderDetail === 'full' : Boolean(focusWithin || selected)) &&
     !batchView?.hidden;
+  useEffect(() => {
+    if (!controlsVisible && mjMenuOpen) setMjMenuOpen(false);
+  }, [controlsVisible, mjMenuOpen]);
   const [viewportX, viewportY, zoom] = useStore(
     (state) =>
       [
@@ -652,6 +826,14 @@ export function AssetNode({
     : undefined;
   const sourceRecord = data.assetId ? knownAssets.get(data.assetId) : undefined;
   const splitAsset = splitImage ? resolveNodeSplitImage(data, currentRun, resultRecord) : undefined;
+  const mjActions = midjourneyActions
+    ? resolveNodeMidjourneyActions(
+        data,
+        currentRun,
+        data.mode === 'source' ? sourceRecord : resultRecord,
+        midjourneyActions.models,
+      )
+    : undefined;
   const splitIdentity = splitAsset?.contentUrl;
   const lastSplitIdentity = useRef(splitIdentity);
   useLayoutEffect(() => {
@@ -1000,6 +1182,63 @@ export function AssetNode({
         splitAbort.current = null;
         if (!abort.signal.aborted) setIsSplitting(false);
       }
+    }
+  };
+
+  const isMjItemSelected = (action: MidjourneyChangeAction, index: MidjourneyQuadrant) =>
+    selectedMjItems.some((item) => item.action === action && item.index === index);
+
+  const toggleMjItem = (action: MidjourneyChangeAction, index: MidjourneyQuadrant) => {
+    setSelectedMjItems((current) => {
+      const exists = current.some((item) => item.action === action && item.index === index);
+      if (exists) {
+        return current.filter((item) => !(item.action === action && item.index === index));
+      }
+      return sortMidjourneyActionItems([...current, { action, index }]);
+    });
+  };
+
+  const toggleAllMjAction = (action: MidjourneyChangeAction) => {
+    setSelectedMjItems((current) => {
+      const allSelected = midjourneyQuadrants.every((quadrant) =>
+        current.some((item) => item.action === action && item.index === quadrant),
+      );
+      if (allSelected) {
+        return current.filter((item) => item.action !== action);
+      }
+      return sortMidjourneyActionItems([
+        ...current,
+        ...midjourneyQuadrants.map((quadrant) => ({ action, index: quadrant })),
+      ]);
+    });
+  };
+
+  const handleMidjourneySubmit = async (items: readonly NodeMidjourneyActionItem[]) => {
+    const sorted = sortMidjourneyActionItems(items);
+    if (
+      !midjourneyActions ||
+      !mjActions ||
+      writingDisabled ||
+      isMjSubmitting ||
+      sorted.length === 0
+    )
+      return;
+    setIsMjSubmitting(true);
+    setMjMenuOpen(false);
+    setSelectedMjItems([]);
+    try {
+      await midjourneyActions.onAction({
+        sourceNodeId: id,
+        items: sorted,
+        originTaskId: mjActions.originTaskId,
+        ...(mjActions.credentialId ? { credentialId: mjActions.credentialId } : {}),
+        ...(mjActions.sourceAssetId ? { sourceAssetId: mjActions.sourceAssetId } : {}),
+        ...(mjActions.sourceAssetVersion
+          ? { sourceAssetVersion: mjActions.sourceAssetVersion }
+          : {}),
+      });
+    } finally {
+      setIsMjSubmitting(false);
     }
   };
 
@@ -1500,6 +1739,232 @@ export function AssetNode({
                   </NodeFloatingActionLabel>
                 </NodeFloatingActionButton>
               )}
+              {mjActions?.mode === 'grid' &&
+                (() => {
+                  const allUpscaleSelected = midjourneyQuadrants.every((quadrant) =>
+                    isMjItemSelected('upscale', quadrant),
+                  );
+                  const allVariationSelected = midjourneyQuadrants.every((quadrant) =>
+                    isMjItemSelected('variation', quadrant),
+                  );
+                  const selectedTags = selectedMjItems.map(
+                    (item) => `${item.action === 'upscale' ? 'U' : 'V'}${item.index}`,
+                  );
+                  return (
+                    <Popover
+                      open={mjMenuOpen}
+                      onOpenChange={(open) => {
+                        setMjMenuOpen(open);
+                        if (!open) setSelectedMjItems([]);
+                      }}
+                      trigger={['click']}
+                      placement="top"
+                      destroyOnHidden
+                      getPopupContainer={() => document.body}
+                      content={
+                        <div
+                          className="flow-node-mj-menu nodrag nopan nowheel"
+                          role="group"
+                          aria-label="Midjourney 放大与变体"
+                          onPointerDown={(event) => event.stopPropagation()}
+                          onClick={(event) => event.stopPropagation()}
+                        >
+                          <div className="flow-node-mj-row">
+                            <div className="flow-node-mj-row-header">
+                              <span className="flow-node-mj-row-label">放大</span>
+                              <AntdButton
+                                type="link"
+                                size="small"
+                                className="flow-node-mj-row-toggle"
+                                disabled={
+                                  writingDisabled || isMjSubmitting || !mjActions.upscaleModel
+                                }
+                                aria-label={allUpscaleSelected ? '取消全选放大' : '全选放大 U1-U4'}
+                                onClick={() => toggleAllMjAction('upscale')}
+                              >
+                                {allUpscaleSelected ? '取消全选' : '全选'}
+                              </AntdButton>
+                            </div>
+                            <div className="flow-node-mj-buttons">
+                              {midjourneyQuadrants.map((quadrant) => {
+                                const selected = isMjItemSelected('upscale', quadrant);
+                                return (
+                                  <AntdButton
+                                    key={`U${quadrant}`}
+                                    size="small"
+                                    type={selected ? 'primary' : 'default'}
+                                    aria-pressed={selected}
+                                    disabled={
+                                      writingDisabled || isMjSubmitting || !mjActions.upscaleModel
+                                    }
+                                    title={
+                                      mjActions.upscaleModel
+                                        ? `放大第 ${quadrant} 张（U${quadrant}）`
+                                        : '未配置 mj_upscale 模型'
+                                    }
+                                    aria-label={`放大 U${quadrant}`}
+                                    onClick={() => toggleMjItem('upscale', quadrant)}
+                                  >
+                                    {`U${quadrant}`}
+                                  </AntdButton>
+                                );
+                              })}
+                            </div>
+                            {!mjActions.upscaleModel && (
+                              <span className="flow-node-mj-hint">未配置 mj_upscale 模型</span>
+                            )}
+                          </div>
+                          <div className="flow-node-mj-row">
+                            <div className="flow-node-mj-row-header">
+                              <span className="flow-node-mj-row-label">变体</span>
+                              <AntdButton
+                                type="link"
+                                size="small"
+                                className="flow-node-mj-row-toggle"
+                                disabled={
+                                  writingDisabled || isMjSubmitting || !mjActions.variationModel
+                                }
+                                aria-label={
+                                  allVariationSelected ? '取消全选变体' : '全选变体 V1-V4'
+                                }
+                                onClick={() => toggleAllMjAction('variation')}
+                              >
+                                {allVariationSelected ? '取消全选' : '全选'}
+                              </AntdButton>
+                            </div>
+                            <div className="flow-node-mj-buttons">
+                              {midjourneyQuadrants.map((quadrant) => {
+                                const selected = isMjItemSelected('variation', quadrant);
+                                return (
+                                  <AntdButton
+                                    key={`V${quadrant}`}
+                                    size="small"
+                                    type={selected ? 'primary' : 'default'}
+                                    aria-pressed={selected}
+                                    disabled={
+                                      writingDisabled || isMjSubmitting || !mjActions.variationModel
+                                    }
+                                    title={
+                                      mjActions.variationModel
+                                        ? `基于第 ${quadrant} 张生成变体（V${quadrant}）`
+                                        : '未配置 mj_variation 模型'
+                                    }
+                                    aria-label={`变体 V${quadrant}`}
+                                    onClick={() => toggleMjItem('variation', quadrant)}
+                                  >
+                                    {`V${quadrant}`}
+                                  </AntdButton>
+                                );
+                              })}
+                            </div>
+                            {!mjActions.variationModel && (
+                              <span className="flow-node-mj-hint">未配置 mj_variation 模型</span>
+                            )}
+                          </div>
+                          <div className="flow-node-mj-footer">
+                            <span className="flow-node-mj-summary">
+                              {selectedTags.length > 0
+                                ? `已选 ${selectedTags.join('、')}`
+                                : '可多选后并发执行'}
+                            </span>
+                            <div className="flow-node-mj-footer-actions">
+                              {selectedMjItems.length > 0 && (
+                                <AntdButton
+                                  size="small"
+                                  aria-label="清空"
+                                  disabled={writingDisabled || isMjSubmitting}
+                                  onClick={() => setSelectedMjItems([])}
+                                >
+                                  清空
+                                </AntdButton>
+                              )}
+                              <AntdButton
+                                type="primary"
+                                size="small"
+                                disabled={
+                                  writingDisabled || isMjSubmitting || selectedMjItems.length === 0
+                                }
+                                onClick={() => void handleMidjourneySubmit(selectedMjItems)}
+                              >
+                                {selectedMjItems.length === 0
+                                  ? '开始执行'
+                                  : selectedMjItems.length === 1
+                                    ? `执行 ${selectedTags[0]}`
+                                    : `并发执行 (${selectedMjItems.length})`}
+                              </AntdButton>
+                            </div>
+                          </div>
+                        </div>
+                      }
+                    >
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        className="flow-node-action-button nodrag nopan nowheel"
+                        data-node-action="midjourney-uv"
+                        disabled={writingDisabled || isMjSubmitting}
+                        aria-label="U/V 放大与变体"
+                        aria-expanded={mjMenuOpen}
+                        title="选择四宫格中的图片执行放大（U1–U4）或变体（V1–V4）"
+                        onPointerDown={(event) => event.stopPropagation()}
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        {isMjSubmitting ? (
+                          <LoaderCircle className="spin" size={18} aria-hidden="true" />
+                        ) : (
+                          <WandSparkles size={18} aria-hidden="true" />
+                        )}
+                        <NodeFloatingActionLabel>U/V</NodeFloatingActionLabel>
+                      </Button>
+                    </Popover>
+                  );
+                })()}
+              {mjActions?.mode === 'quadrant' && (
+                <>
+                  <NodeFloatingActionButton
+                    type="button"
+                    className="flow-node-action-button nodrag nopan nowheel"
+                    data-node-action="midjourney-upscale"
+                    disabled={writingDisabled || isMjSubmitting || !mjActions.upscaleModel}
+                    aria-label={`放大 U${mjActions.index}`}
+                    title={
+                      mjActions.upscaleModel
+                        ? `对当前第 ${mjActions.index} 张图执行 Midjourney 放大（U${mjActions.index}）`
+                        : '未配置 mj_upscale 模型'
+                    }
+                    onPointerDown={(event) => event.stopPropagation()}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void handleMidjourneySubmit([{ action: 'upscale', index: mjActions.index }]);
+                    }}
+                  >
+                    <WandSparkles size={18} aria-hidden="true" />
+                    <NodeFloatingActionLabel>{`U${mjActions.index}`}</NodeFloatingActionLabel>
+                  </NodeFloatingActionButton>
+                  <NodeFloatingActionButton
+                    type="button"
+                    className="flow-node-action-button nodrag nopan nowheel"
+                    data-node-action="midjourney-variation"
+                    disabled={writingDisabled || isMjSubmitting || !mjActions.variationModel}
+                    aria-label={`变体 V${mjActions.index}`}
+                    title={
+                      mjActions.variationModel
+                        ? `对当前第 ${mjActions.index} 张图生成 Midjourney 变体（V${mjActions.index}）`
+                        : '未配置 mj_variation 模型'
+                    }
+                    onPointerDown={(event) => event.stopPropagation()}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void handleMidjourneySubmit([
+                        { action: 'variation', index: mjActions.index },
+                      ]);
+                    }}
+                  >
+                    <WandSparkles size={18} aria-hidden="true" />
+                    <NodeFloatingActionLabel>{`V${mjActions.index}`}</NodeFloatingActionLabel>
+                  </NodeFloatingActionButton>
+                </>
+              )}
               {mobile && splitError && (
                 <Alert
                   type="error"
@@ -1798,7 +2263,8 @@ export function AssetNode({
                 <dt>任务 ID</dt>
                 <dd>{data.runId ?? '未记录'}</dd>
               </div>
-              {data.mediaType === 'video' && data.mode !== 'source' ? (
+              {(data.mediaType === 'video' || Boolean(data.upstreamTaskId)) &&
+              data.mode !== 'source' ? (
                 <div>
                   <dt>上游任务 ID</dt>
                   <dd>{data.upstreamTaskId ? <code>{data.upstreamTaskId}</code> : '尚未返回'}</dd>

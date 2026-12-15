@@ -129,4 +129,100 @@ describe('Midjourney New API image prompt mapping', () => {
     expect(JSON.parse(body as string)).toEqual({ model: alias, prompt: 'A lighthouse', n: 1 });
     expect(record.parts).toEqual([{ order: 0, text: 'A lighthouse' }]);
   });
+
+  it('从 Imagine 响应提取 task_id 与 midjourney_action，并发送 U1/V2 动作请求且不泄露内部对象', async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        Response.json({
+          data: [{ url: 'https://cdn.example.test/grid.png' }],
+          task_id: 'task_mj_imagine_1',
+          midjourney_action: 'IMAGINE',
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          data: [{ url: 'https://cdn.example.test/u1.png' }],
+          task_id: 'task_mj_upscale_1',
+          midjourney_action: 'UPSCALE',
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          data: [{ url: 'https://cdn.example.test/v2.png' }],
+          task_id: 'task_mj_variation_2',
+          midjourney_action: 'VARIATION',
+        }),
+      );
+    const provider = new NewApiProvider({
+      baseUrl: 'https://provider.example.test/v1',
+      apiKey: 'test-placeholder',
+      fetchImpl,
+    });
+
+    const imagineSnapshot = snapshotFor({});
+    imagineSnapshot.modelAlias = 'mj_imagine';
+    const imagineResult = await provider.execute({
+      snapshot: imagineSnapshot,
+      runId: 'run-mj-imagine',
+    });
+    expect(imagineResult.providerJob?.platformJobId).toBe('task_mj_imagine_1');
+    expect(imagineResult.result.midjourneyAction).toBe('IMAGINE');
+
+    const upscaleSnapshot = snapshotFor({
+      n: 1,
+      midjourneyOperation: {
+        action: 'upscale',
+        index: 1,
+        originTaskId: 'task_mj_imagine_1',
+      },
+    });
+    upscaleSnapshot.modelAlias = 'mj_upscale';
+    upscaleSnapshot.nodes[0]!.data.prompt = '';
+    const upscaleRecords: RequestPromptRecord[] = [];
+    const upscaleResult = await provider.execute({
+      snapshot: upscaleSnapshot,
+      runId: 'run-mj-upscale',
+      onRequestPrompt: (record) => {
+        upscaleRecords.push(record);
+      },
+    });
+    expect(fetchImpl.mock.calls[1]![0]).toBe('https://provider.example.test/v1/images/generations');
+    expect(JSON.parse(String(fetchImpl.mock.calls[1]![1]?.body))).toEqual({
+      model: 'mj_upscale',
+      task_id: 'task_mj_imagine_1',
+      index: 1,
+      action: 'UPSCALE',
+      n: 1,
+    });
+    expect(upscaleRecords[0]?.parts).toEqual([
+      { order: 0, text: 'U1 (task_id: task_mj_imagine_1)' },
+    ]);
+    expect(upscaleResult.providerJob?.platformJobId).toBe('task_mj_upscale_1');
+    expect(upscaleResult.result.midjourneyAction).toBe('UPSCALE');
+
+    const variationSnapshot = snapshotFor({
+      n: 1,
+      midjourneyOperation: {
+        action: 'variation',
+        index: 2,
+        originTaskId: 'task_mj_imagine_1',
+      },
+    });
+    variationSnapshot.modelAlias = 'mj_variation';
+    variationSnapshot.nodes[0]!.data.prompt = '';
+    const variationResult = await provider.execute({
+      snapshot: variationSnapshot,
+      runId: 'run-mj-variation',
+    });
+    expect(JSON.parse(String(fetchImpl.mock.calls[2]![1]?.body))).toEqual({
+      model: 'mj_variation',
+      task_id: 'task_mj_imagine_1',
+      index: 2,
+      action: 'VARIATION',
+      n: 1,
+    });
+    expect(variationResult.providerJob?.platformJobId).toBe('task_mj_variation_2');
+    expect(variationResult.result.midjourneyAction).toBe('VARIATION');
+  });
 });

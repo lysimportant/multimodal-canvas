@@ -117,6 +117,7 @@ import {
   CanvasSelectionModeContext,
   NodeContentContext,
   NodeImageEditContext,
+  NodeMidjourneyActionContext,
   NodeSplitImageContext,
   NodeDeleteContext,
   NodeEnabledContext,
@@ -129,6 +130,7 @@ import {
   NodeSelectionContext,
   type NodeContentHandlers,
   type NodeImageEditHandler,
+  type NodeMidjourneyActionContextValue,
   type NodeSplitImageHandler,
   type NodePromptHandler,
 } from './AssetNode';
@@ -200,6 +202,7 @@ function renderNode(
     content?: NodeContentHandlers;
     editImage?: NodeImageEditHandler;
     splitImage?: NodeSplitImageHandler;
+    midjourneyActions?: NodeMidjourneyActionContextValue;
     assets?: ReadonlyMap<string, Asset>;
     openPrompt?: NodePromptHandler;
     /** 最近一次运行记录；用于归档失败诊断等只读展示。 */
@@ -214,29 +217,31 @@ function renderNode(
   } as NodeProps<AssetFlowNode>;
   return render(
     <AssetRetentionContext.Provider value={actions.assets ?? new Map()}>
-      <NodeSplitImageContext.Provider value={actions.splitImage ?? null}>
-        <NodeResizeStartContext.Provider value={onResizeStart ?? null}>
-          <NodeLabelChangeContext.Provider value={onLabelChange ?? null}>
-            <NodeEnabledContext.Provider value={onEnabled ?? null}>
-              <NodeRetryContext.Provider value={onRetry ?? null}>
-                <NodeRecoverContext.Provider value={onRecover ?? null}>
-                  <NodeDeleteContext.Provider value={onDelete ?? null}>
-                    <NodeContentContext.Provider value={actions.content ?? null}>
-                      <NodeImageEditContext.Provider value={actions.editImage ?? null}>
-                        <NodePromptContext.Provider value={actions.openPrompt ?? null}>
-                          <NodeRunContext.Provider value={actions.runs ?? null}>
-                            <AssetNode {...props} />
-                          </NodeRunContext.Provider>
-                        </NodePromptContext.Provider>
-                      </NodeImageEditContext.Provider>
-                    </NodeContentContext.Provider>
-                  </NodeDeleteContext.Provider>
-                </NodeRecoverContext.Provider>
-              </NodeRetryContext.Provider>
-            </NodeEnabledContext.Provider>
-          </NodeLabelChangeContext.Provider>
-        </NodeResizeStartContext.Provider>
-      </NodeSplitImageContext.Provider>
+      <NodeMidjourneyActionContext.Provider value={actions.midjourneyActions ?? null}>
+        <NodeSplitImageContext.Provider value={actions.splitImage ?? null}>
+          <NodeResizeStartContext.Provider value={onResizeStart ?? null}>
+            <NodeLabelChangeContext.Provider value={onLabelChange ?? null}>
+              <NodeEnabledContext.Provider value={onEnabled ?? null}>
+                <NodeRetryContext.Provider value={onRetry ?? null}>
+                  <NodeRecoverContext.Provider value={onRecover ?? null}>
+                    <NodeDeleteContext.Provider value={onDelete ?? null}>
+                      <NodeContentContext.Provider value={actions.content ?? null}>
+                        <NodeImageEditContext.Provider value={actions.editImage ?? null}>
+                          <NodePromptContext.Provider value={actions.openPrompt ?? null}>
+                            <NodeRunContext.Provider value={actions.runs ?? null}>
+                              <AssetNode {...props} />
+                            </NodeRunContext.Provider>
+                          </NodePromptContext.Provider>
+                        </NodeImageEditContext.Provider>
+                      </NodeContentContext.Provider>
+                    </NodeDeleteContext.Provider>
+                  </NodeRecoverContext.Provider>
+                </NodeRetryContext.Provider>
+              </NodeEnabledContext.Provider>
+            </NodeLabelChangeContext.Provider>
+          </NodeResizeStartContext.Provider>
+        </NodeSplitImageContext.Provider>
+      </NodeMidjourneyActionContext.Provider>
     </AssetRetentionContext.Provider>,
   );
 }
@@ -3155,5 +3160,224 @@ describe('归档失败诊断', () => {
     const info = within(screen.getByRole('dialog', { name: '节点信息' }));
     expect(info.getByText('错误', { selector: 'dt' })).toBeInTheDocument();
     expect(info.queryByTestId('failure-diagnostics')).toBeNull();
+  });
+
+  it('Midjourney 四宫格节点展示 U1-U4 与 V1-V4 入口并触发操作，已放大单图隐藏拆图与 U/V', async () => {
+    const onAction = vi.fn();
+    const models = [
+      {
+        id: 'mj_imagine',
+        name: 'mj_imagine',
+        mediaTypes: ['image' as const],
+        credentialId: 'cred-1',
+      },
+      {
+        id: 'mj_upscale',
+        name: 'mj_upscale',
+        mediaTypes: ['image' as const],
+        credentialId: 'cred-1',
+      },
+      {
+        id: 'mj_variation',
+        name: 'mj_variation',
+        mediaTypes: ['image' as const],
+        credentialId: 'cred-1',
+      },
+    ];
+    const gridNode = makeNode({
+      mediaType: 'image',
+      mode: 'generate',
+      modelAlias: 'mj_imagine',
+      credentialId: 'cred-1',
+      runStatus: 'succeeded',
+      upstreamTaskId: 'task_mj_grid_1',
+      resultAsset: {
+        assetId: 'asset_grid_1',
+        version: 1,
+        contentUrl: 'https://assets.example/grid.png',
+        mimeType: 'image/png',
+      },
+    });
+    const gridRun = {
+      id: 'run_grid_1',
+      status: 'succeeded',
+      modelAlias: 'mj_imagine',
+      platformJobId: 'task_mj_grid_1',
+      snapshot: { credentialId: 'cred-1' },
+      result: {
+        asset: { assetId: 'asset_grid_1', version: 1 },
+        midjourneyAction: 'IMAGINE',
+      },
+    } as unknown as RunRecord;
+
+    const { rerender } = renderNode(
+      gridNode,
+      undefined,
+      undefined,
+      undefined,
+      true,
+      undefined,
+      undefined,
+      {
+        splitImage: vi.fn(),
+        midjourneyActions: { models, onAction },
+        runs: { node_1: gridRun },
+      },
+    );
+
+    const user = userEvent.setup();
+    expect(screen.getByRole('button', { name: '拆成四图' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'U/V 放大与变体' }));
+    const emptySubmit = await screen.findByRole('button', { name: '开始执行' });
+    expect(emptySubmit).toBeDisabled();
+    expect(screen.getByText('可多选后并发执行')).toBeInTheDocument();
+
+    const u1Btn = screen.getByRole('button', { name: '放大 U1' });
+    const u3Btn = screen.getByRole('button', { name: '放大 U3' });
+    const v2Btn = screen.getByRole('button', { name: '变体 V2' });
+    await user.click(u1Btn);
+    await user.click(u3Btn);
+    await user.click(v2Btn);
+    expect(u1Btn).toHaveAttribute('aria-pressed', 'true');
+    expect(u3Btn).toHaveAttribute('aria-pressed', 'true');
+    expect(v2Btn).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('已选 U1、U3、V2')).toBeInTheDocument();
+    expect(onAction).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: '并发执行 (3)' }));
+    expect(onAction).toHaveBeenCalledExactlyOnceWith({
+      sourceNodeId: 'node_1',
+      items: [
+        { action: 'upscale', index: 1 },
+        { action: 'upscale', index: 3 },
+        { action: 'variation', index: 2 },
+      ],
+      originTaskId: 'task_mj_grid_1',
+      credentialId: 'cred-1',
+      sourceAssetId: 'asset_grid_1',
+      sourceAssetVersion: 1,
+    });
+
+    // 全选 / 取消全选 / 清空
+    await user.click(screen.getByRole('button', { name: 'U/V 放大与变体' }));
+    await user.click(await screen.findByRole('button', { name: '全选放大 U1-U4' }));
+    expect(screen.getByText('已选 U1、U2、U3、U4')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '并发执行 (4)' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: '取消全选放大' }));
+    expect(screen.getByRole('button', { name: '开始执行' })).toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: '变体 V4' }));
+    expect(screen.getByRole('button', { name: '执行 V4' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: '清空' }));
+    expect(screen.getByRole('button', { name: '开始执行' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'U/V 放大与变体' }));
+
+    // 节点信息对携带上游任务 ID 的图片节点也展示该字段
+    await user.click(screen.getByRole('button', { name: '查看节点信息' }));
+    const info = within(screen.getByRole('dialog', { name: '节点信息' }));
+    expect(info.getByText('上游任务 ID')).toBeInTheDocument();
+    expect(info.getByText('task_mj_grid_1')).toBeInTheDocument();
+
+    // 已放大单图隐藏「拆成四图」和「U/V」
+    const upscaledRun = {
+      ...gridRun,
+      modelAlias: 'mj_upscale',
+      result: { asset: { assetId: 'asset_grid_1', version: 1 }, midjourneyAction: 'UPSCALE' },
+    } as unknown as RunRecord;
+    rerender(
+      <AssetRetentionContext.Provider value={new Map()}>
+        <NodeMidjourneyActionContext.Provider value={{ models, onAction }}>
+          <NodeSplitImageContext.Provider value={vi.fn()}>
+            <NodeRunContext.Provider value={{ node_1: upscaledRun }}>
+              <AssetNode
+                {...({
+                  id: 'node_1',
+                  data: { ...gridNode.data, modelAlias: 'mj_upscale' },
+                  selected: true,
+                } as NodeProps<AssetFlowNode>)}
+              />
+            </NodeRunContext.Provider>
+          </NodeSplitImageContext.Provider>
+        </NodeMidjourneyActionContext.Provider>
+      </AssetRetentionContext.Provider>,
+    );
+    expect(screen.queryByRole('button', { name: '拆成四图' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'U/V 放大与变体' })).toBeNull();
+  });
+
+  it('拆图后的单个子图节点直接显示对应象限的放大/变体按钮，未配置模型时禁用提示', async () => {
+    const onAction = vi.fn();
+    const quadrantNode = makeNode({
+      mediaType: 'image',
+      mode: 'source',
+      assetId: 'asset_q3',
+      contentUrl: 'https://assets.example/q3.png',
+      mimeType: 'image/png',
+      midjourneySource: {
+        originTaskId: 'task_mj_grid_9',
+        index: 3,
+        sourceNodeId: 'node_grid',
+        credentialId: 'cred-1',
+      },
+    });
+    const { rerender } = renderNode(
+      quadrantNode,
+      undefined,
+      undefined,
+      undefined,
+      true,
+      undefined,
+      undefined,
+      {
+        midjourneyActions: {
+          models: [
+            {
+              id: 'MJ放大',
+              name: 'MJ放大',
+              mediaTypes: ['image'],
+              credentialId: 'cred-1',
+              capabilities: { midjourneyAction: 'upscale' },
+            },
+          ],
+          onAction,
+        },
+      },
+    );
+
+    const upscaleBtn = screen.getByRole('button', { name: '放大 U3' });
+    const variationBtn = screen.getByRole('button', { name: '变体 V3' });
+    expect(upscaleBtn).toBeEnabled();
+    expect(variationBtn).toBeDisabled();
+
+    const user = userEvent.setup();
+    await user.hover(variationBtn);
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('未配置 mj_variation 模型');
+    await user.unhover(variationBtn);
+
+    await user.click(upscaleBtn);
+    expect(onAction).toHaveBeenCalledWith({
+      sourceNodeId: 'node_1',
+      items: [{ action: 'upscale', index: 3 }],
+      originTaskId: 'task_mj_grid_9',
+      credentialId: 'cred-1',
+      sourceAssetId: 'asset_q3',
+    });
+
+    // 确保无模型时两个按钮均禁用
+    rerender(
+      <AssetRetentionContext.Provider value={new Map()}>
+        <NodeMidjourneyActionContext.Provider value={{ models: [], onAction }}>
+          <AssetNode
+            {...({
+              id: 'node_1',
+              data: quadrantNode.data,
+              selected: true,
+            } as NodeProps<AssetFlowNode>)}
+          />
+        </NodeMidjourneyActionContext.Provider>
+      </AssetRetentionContext.Provider>,
+    );
+    expect(screen.getByRole('button', { name: '放大 U3' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '变体 V3' })).toBeDisabled();
   });
 });

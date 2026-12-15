@@ -711,6 +711,11 @@ const runResultSchema = {
       description: '多图结果，按返回顺序包含首图及其余图片，每张均已归档并固定版本。',
       items: { ...runResultAssetSchema, required: ['assetId', 'version'] },
     },
+    midjourneyAction: {
+      type: 'string',
+      enum: ['IMAGINE', 'UPSCALE', 'VARIATION'],
+      description: 'Midjourney 终态动作类型。',
+    },
     promptOptimization: {
       type: 'object',
       required: ['promptDocument'],

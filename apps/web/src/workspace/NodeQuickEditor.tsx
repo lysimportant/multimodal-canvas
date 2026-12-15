@@ -50,6 +50,8 @@ import {
   resolveImageOutputParameters,
   isValidGenerationCount,
   resolveVideoCompletionAction,
+  midjourneyModelAction,
+  readMidjourneyOperation,
   videoModeLabels,
   videoPromptTokenFamilyForModel,
 } from '@multimodal-canvas/domain';
@@ -556,10 +558,16 @@ export function NodeQuickEditor({
     }
   })();
   const currentModel = storedModelAlias;
+  const parameters = readNodeMediaParameters(node.data);
+  const mjOperation = readMidjourneyOperation(parameters);
+  const mjModelAction = midjourneyModelAction(currentModel, selectedModel?.capabilities);
   const showMidjourney =
     node.data.mediaType === 'image' &&
     node.data.mode === 'generate' &&
-    isMidjourneyModel(currentModel);
+    isMidjourneyModel(currentModel) &&
+    !mjOperation &&
+    mjModelAction !== 'upscale' &&
+    mjModelAction !== 'variation';
   const currentModelIsMissing =
     Boolean(currentModel) &&
     !availableModels.some(
@@ -579,7 +587,6 @@ export function NodeQuickEditor({
     currentCredentialId,
     currentModelIsMissing,
   );
-  const parameters = readNodeMediaParameters(node.data);
   const recreationSourceAsset = node.data.videoRecreation
     ? assets.find(
         (asset) =>
@@ -713,9 +720,11 @@ export function NodeQuickEditor({
   const hasPrompt = Boolean(effectivePrompt.trim());
   /** 图片编辑必须由用户写明修改意图，不能靠连线输入代替提示词。 */
   const imageEditPromptRequired = Boolean(imageEditSource);
-  const hasRunnableParameters = imageEditPromptRequired
-    ? hasPrompt
-    : hasPrompt || hasConnectedInput;
+  const hasRunnableParameters = Boolean(mjOperation)
+    ? true
+    : imageEditPromptRequired
+      ? hasPrompt
+      : hasPrompt || hasConnectedInput;
   const invalidVideoDimensions = (['width', 'height'] as const).filter((field) => {
     const value = parameters[field];
     return (
@@ -1033,7 +1042,19 @@ export function NodeQuickEditor({
       </div>
     );
 
-  const mediaParameterEditor = showMidjourney ? (
+  const mediaParameterEditor = mjOperation ? (
+    <div className="node-quick-editor-media-settings" role="group" aria-label="Midjourney 操作">
+      <strong>
+        {`Midjourney ${mjOperation.action === 'upscale' ? '放大 U' : '变体 V'}${mjOperation.index}`}
+      </strong>
+      <span>{`原任务：${mjOperation.originTaskId}`}</span>
+    </div>
+  ) : mjModelAction === 'upscale' || mjModelAction === 'variation' ? (
+    <div className="node-quick-editor-media-settings" role="group" aria-label="Midjourney 操作">
+      <strong>{`Midjourney ${mjModelAction === 'upscale' ? '放大' : '变体'}模型`}</strong>
+      <span>请从已生成的 Midjourney 四宫格或拆图子节点发起 U1–U4 / V1–V4</span>
+    </div>
+  ) : showMidjourney ? (
     <MidjourneyAdjuster
       key={node.id}
       value={parameters.midjourney}
@@ -1227,7 +1248,11 @@ export function NodeQuickEditor({
   );
 
   // MJ 的 S/W/C 初始值只用于显示，打开或收起面板不会保存参数。
-  const mjSummary = showMidjourney ? midjourneySummary(parameters.midjourney) : undefined;
+  const mjSummary = showMidjourney
+    ? midjourneySummary(parameters.midjourney)
+    : mjOperation
+      ? `${mjOperation.action === 'upscale' ? '放大 U' : '变体 V'}${mjOperation.index}`
+      : undefined;
   const summaryItems = getMediaSummary(node.data.mediaType, parameters, {
     ...mediaOptions,
     imageResolutionValue:
@@ -2932,6 +2957,14 @@ export function applyNodeGenerationDefaults(
       !isMidjourneyModel(data.modelAlias ?? model?.id))
   ) {
     delete parameters.midjourney;
+  }
+  if (
+    parameters.midjourneyOperation !== undefined &&
+    (mediaType !== 'image' ||
+      data.mode !== 'generate' ||
+      !midjourneyModelAction(data.modelAlias ?? model?.id, model?.capabilities))
+  ) {
+    delete parameters.midjourneyOperation;
   }
   if (data.videoRecreationDraft || data.videoRecreation) return { ...data, parameters };
   if (

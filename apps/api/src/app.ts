@@ -422,6 +422,7 @@ type PublicRunResult = {
   simulated?: boolean;
   asset?: PublicRunResultAsset;
   imageAssets?: PublicRunResultAsset[];
+  midjourneyAction?: 'IMAGINE' | 'UPSCALE' | 'VARIATION';
   /** 仅返回冻结提及元数据，不返回媒体内容、URL 或凭据。 */
   promptMentions?: FrozenPromptMention[];
 };
@@ -5687,6 +5688,7 @@ function toPublicRunRecord(run: RunRecord): PublicRunRecord {
             ...(result.imageAssets
               ? { imageAssets: result.imageAssets.map(toPublicRunResultAsset) }
               : {}),
+            ...(result.midjourneyAction ? { midjourneyAction: result.midjourneyAction } : {}),
             ...(result.promptMentions && result.promptMentions.length > 0
               ? { promptMentions: result.promptMentions.map((mention) => ({ ...mention })) }
               : {}),

@@ -49,6 +49,7 @@ import {
   isGeminiChatImageModel,
   isMidjourneyModel,
   applyMidjourneyPrompt,
+  readMidjourneyOperation,
   yuanliuVideoContractForModel,
   resolveYuanliuVideoParameters,
   moonVideoContractForModel,
@@ -605,10 +606,27 @@ export class NewApiProvider {
       if (mapping.images.length)
         image2proEditRequest = this.image2proEditRequest(snapshot, mapping);
     }
+    const mjOperation =
+      target.data.mediaType === 'image' ? readMidjourneyOperation(snapshot.parameters) : undefined;
+    if (
+      target.data.mediaType === 'image' &&
+      snapshot.parameters.midjourneyOperation !== undefined &&
+      !mjOperation
+    ) {
+      throw invalidProviderParameter(
+        'image',
+        'midjourneyOperation',
+        'Midjourney 放大或变体参数无效',
+      );
+    }
+    if (mjOperation && snapshot.parameters.n !== undefined && snapshot.parameters.n !== 1) {
+      throw invalidProviderParameter('image', 'n', 'Midjourney 放大或变体仅支持 n=1');
+    }
     const imageBatch =
       acceptImageBatch === true &&
       selectedImageContract === 'openai-images' &&
       !image2proEditRequest &&
+      !mjOperation &&
       (snapshot.parameters.stream === undefined || snapshot.parameters.stream === false);
     if (imageBatch) {
       const { n = 1 } = snapshot.parameters;
@@ -672,12 +690,19 @@ export class NewApiProvider {
         },
       };
     } else if (imageRequest) {
+      const mjChangeText =
+        !(imageRequest.body instanceof FormData) &&
+        typeof imageRequest.body.task_id === 'string' &&
+        typeof imageRequest.body.index === 'number' &&
+        typeof imageRequest.body.action === 'string'
+          ? `${imageRequest.body.action === 'UPSCALE' ? 'U' : 'V'}${String(imageRequest.body.index)} (task_id: ${String(imageRequest.body.task_id)})`
+          : undefined;
       plan = {
         path: imageRequest.path,
         body: imageRequest.body,
         prompt: {
           format: 'plain',
-          parts: [{ order: 0, text: sentPromptText(imageRequest.body) }],
+          parts: [{ order: 0, text: mjChangeText ?? sentPromptText(imageRequest.body) }],
           resources: imagePromptResources(imageRequest.sourceImages, [this.apiKey]),
         },
       };
@@ -738,6 +763,26 @@ export class NewApiProvider {
       throw withNewApiRequestIds(error, response, [this.apiKey]);
     }
     const usage = parseProviderUsage(response.payload);
+    const responseTaskId =
+      target.data.mediaType === 'image' &&
+      isRecord(response.payload) &&
+      typeof response.payload.task_id === 'string' &&
+      response.payload.task_id.trim()
+        ? response.payload.task_id.trim()
+        : undefined;
+    const rawMjAction =
+      target.data.mediaType === 'image' &&
+      isRecord(response.payload) &&
+      typeof response.payload.midjourney_action === 'string'
+        ? response.payload.midjourney_action.trim().toUpperCase()
+        : undefined;
+    const midjourneyAction =
+      rawMjAction === 'IMAGINE' || rawMjAction === 'UPSCALE' || rawMjAction === 'VARIATION'
+        ? rawMjAction
+        : undefined;
+    const hasProviderJob = Boolean(
+      responseTaskId || response.requestId || response.newApiRequestId,
+    );
 
     return {
       result: {
@@ -746,17 +791,25 @@ export class NewApiProvider {
         targetNodeId: target.id,
         mediaType: target.data.mediaType,
         inputCount: snapshot.inputs.length,
+        ...(midjourneyAction ? { midjourneyAction } : {}),
       },
       output,
       ...(additionalImages ? { additionalImages } : {}),
-      ...(response.requestId || response.newApiRequestId
+      ...(hasProviderJob
         ? {
             providerJob: {
               provider: 'newapi' as const,
-              payload: {
-                ...(response.requestId ? { requestId: response.requestId } : {}),
-                ...(response.newApiRequestId ? { newApiRequestId: response.newApiRequestId } : {}),
-              },
+              ...(responseTaskId ? { platformJobId: responseTaskId } : {}),
+              ...(response.requestId || response.newApiRequestId
+                ? {
+                    payload: {
+                      ...(response.requestId ? { requestId: response.requestId } : {}),
+                      ...(response.newApiRequestId
+                        ? { newApiRequestId: response.newApiRequestId }
+                        : {}),
+                    },
+                  }
+                : {}),
             },
           }
         : {}),
@@ -842,6 +895,20 @@ export class NewApiProvider {
     nodePromptDocument?: PromptDocument,
     resolvedMentions?: readonly ResolvedMention[],
   ): ImageProviderRequest {
+    const mjOperation = readMidjourneyOperation(snapshot.parameters);
+    if (mjOperation) {
+      return {
+        path: '/images/generations',
+        body: {
+          model: snapshot.modelAlias,
+          task_id: mjOperation.originTaskId,
+          index: mjOperation.index,
+          action: mjOperation.action.toUpperCase(),
+          n: 1,
+        },
+        sourceImages: [],
+      };
+    }
     const mapping = mapImageGenerationInputs(
       snapshot,
       label,
@@ -5660,6 +5727,7 @@ function providerParameters(
     input: _input,
     // Midjourney 使用最终提示词承载画布参数，不发送内部对象。
     midjourney: _midjourney,
+    midjourneyOperation: _midjourneyOperation,
     ...providerParameters
   } = parameters;
   if (

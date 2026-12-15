@@ -5583,4 +5583,52 @@ describe('用户选择由上游判断模型能力', () => {
     expect(screen.getByRole('button', { name: '生成' })).toBeEnabled();
     expect(props.onRun).not.toHaveBeenCalled();
   });
+
+  it('Midjourney 放大/变体节点无提示词也可运行并显示操作摘要，切出 MJ 时清理操作参数', () => {
+    const mjUpscaleNode: AssetFlowNode = {
+      id: 'node_mj_u2',
+      type: 'image',
+      position: { x: 0, y: 0 },
+      data: {
+        label: '画布 · U2',
+        mediaType: 'image',
+        mode: 'generate',
+        modelAlias: 'mj_upscale',
+        prompt: '',
+        parameters: {
+          n: 1,
+          midjourneyOperation: {
+            action: 'upscale',
+            index: 2,
+            originTaskId: 'task_mj_origin_2',
+          },
+        },
+      },
+    };
+    const props = makeProps({
+      node: mjUpscaleNode,
+      models: [{ id: 'mj_upscale', name: 'mj_upscale', mediaTypes: ['image'] }],
+    });
+    render(<NodeQuickEditor {...props} />);
+    expect(screen.getByRole('button', { name: '生成' })).toBeEnabled();
+    const panel = screen.getByRole('region', { name: '生成参数' });
+    expect(within(panel).getByText('Midjourney 放大 U2')).toBeInTheDocument();
+    expect(within(panel).getByText('原任务：task_mj_origin_2')).toBeInTheDocument();
+    expect(within(panel).queryByText('风格化程度')).toBeNull();
+
+    const switchedNonMj = applyNodeGenerationDefaults(
+      { ...mjUpscaleNode.data, modelAlias: 'gpt-image-1' },
+      { id: 'gpt-image-1', name: 'gpt-image-1', mediaTypes: ['image'] },
+    );
+    expect(switchedNonMj.parameters?.midjourneyOperation).toBeUndefined();
+
+    const keptMj = applyNodeGenerationDefaults(mjUpscaleNode.data, {
+      id: 'mj_upscale',
+      name: 'mj_upscale',
+      mediaTypes: ['image'],
+    });
+    expect(keptMj.parameters?.midjourneyOperation).toEqual(
+      mjUpscaleNode.data.parameters?.midjourneyOperation,
+    );
+  });
 });

@@ -180,12 +180,22 @@ describe('API error boundary', () => {
           summary: 'generated',
           mediaType: 'image',
           inputCount: 0,
+          midjourneyAction: 'IMAGINE',
           asset: images[0],
           imageAssets: images.map((image) => ({
             ...image,
             contentUrl: 'https://internal.example/image',
             metadata: { private: true },
           })),
+        },
+        providerJob: {
+          id: 'job-mj-1',
+          provider: 'newapi',
+          platformJobId: 'task_mj_public_1',
+          status: 'succeeded',
+          progress: 100,
+          createdAt: now,
+          updatedAt: now,
         },
       },
     ]);
@@ -201,9 +211,11 @@ describe('API error boundary', () => {
         url: `/v1/projects/${project.json().project.id}/runs`,
       });
       expect(response.statusCode).toBe(200);
-      const { result } = response.json().runs[0];
-      expect(result.asset).toEqual(images[0]);
-      expect(result.imageAssets).toEqual(images);
+      const run = response.json().runs[0];
+      expect(run.platformJobId).toBe('task_mj_public_1');
+      expect(run.result.midjourneyAction).toBe('IMAGINE');
+      expect(run.result.asset).toEqual(images[0]);
+      expect(run.result.imageAssets).toEqual(images);
     } finally {
       await app.close();
     }

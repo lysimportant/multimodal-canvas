@@ -102,6 +102,7 @@ import {
   nodeResourceRefSchema,
   resolveImageOutputParameters,
   normalizeImageOutputParameters,
+  midjourneyModelAction,
   CANVAS_NODE_CARD_GAP,
   CANVAS_NODE_VERTICAL_GAP,
   placeCanvasNodeCard,
@@ -224,8 +225,11 @@ import { projectQueryKeys, type ProjectSummary } from './query/projects';
 import { appPaths, shouldInterceptAppLink, type AppRoute } from './routing';
 import {
   NodeSplitImageContext,
+  resolveNodeMidjourneyActions,
   resolveNodeSplitImage,
   runStatusLabel,
+  sortMidjourneyActionItems,
+  type NodeMidjourneyActionInput,
 } from './workspace/AssetNode';
 import { splitImageGrid } from './workspace/split-image-grid';
 import { ResourcePanel } from './workspace/ResourcePanel';
@@ -3339,12 +3343,36 @@ export function WorkspaceApp({
             y: blockPosition.y + dimensions.height + blockGapY,
           },
         ];
+        const sourceActions = resolveNodeMidjourneyActions(
+          sourceNode.data,
+          runRecordsRef.current[sourceNodeId],
+          assetsRef.current.find((candidate) => candidate.id === sourceAsset.id),
+          modelCatalogRef.current,
+        );
         const labels = nodesRef.current.map((node) => node.data.label);
         const newNodes = uploaded.map((asset, index) => {
           const node = createNodeForAsset(asset, positions[index]!);
           const label = createUniqueNodeLabel(asset.name, labels);
           labels.push(label);
-          return { ...node, data: { ...node.data, label } };
+          return {
+            ...node,
+            data: {
+              ...node.data,
+              label,
+              ...(sourceActions?.mode === 'grid'
+                ? {
+                    midjourneySource: {
+                      originTaskId: sourceActions.originTaskId,
+                      index: (index + 1) as 1 | 2 | 3 | 4,
+                      sourceNodeId,
+                      ...(sourceActions.credentialId
+                        ? { credentialId: sourceActions.credentialId }
+                        : {}),
+                    },
+                  }
+                : {}),
+            },
+          };
         });
 
         if (!isOperationCurrent() || !getCurrentSource())
@@ -6332,6 +6360,175 @@ export function WorkspaceApp({
     [commitForkGraph, createGenerateNode, isNodeBusy, projectId],
   );
 
+  /** 对 Midjourney 四宫格或拆图子节点批量创建节点并并发发起 U1-U4 放大或 V1-V4 变体。 */
+  const handleMidjourneyAction = useCallback(
+    async (input: NodeMidjourneyActionInput) => {
+      const items = sortMidjourneyActionItems(input.items);
+      if (items.length === 0) return;
+      if (!projectId) {
+        setNotice({ kind: 'error', message: '项目尚未连接' });
+        return;
+      }
+      const source = nodesRef.current.find((node) => node.id === input.sourceNodeId);
+      if (!source) {
+        setNotice({ kind: 'error', message: '来源图片节点已不存在，请重新选择图片节点' });
+        return;
+      }
+      if (isNodeBusy(source.id)) {
+        setNotice({ kind: 'error', message: '节点正在保存或提交，请稍后再试' });
+        return;
+      }
+      const resolvedModels = new Map<'upscale' | 'variation', (typeof modelCatalog)[number]>();
+      for (const item of items) {
+        if (resolvedModels.has(item.action)) continue;
+        const candidates = modelCatalog.filter(
+          (model) =>
+            model.available !== false &&
+            model.mediaTypes.includes('image') &&
+            midjourneyModelAction(model.id, model.capabilities) === item.action,
+        );
+        const targetModel =
+          (input.credentialId
+            ? candidates.find((model) => model.credentialId === input.credentialId)
+            : undefined) ?? candidates[0];
+        if (!targetModel) {
+          setNotice({
+            kind: 'error',
+            message:
+              item.action === 'upscale'
+                ? '当前分组未配置可用的 Midjourney 放大模型（mj_upscale）'
+                : '当前分组未配置可用的 Midjourney 变体模型（mj_variation）',
+          });
+          return;
+        }
+        resolvedModels.set(item.action, targetModel);
+      }
+
+      const dimensions = getNewNodeDimensions('image');
+      const plannedNodes: AssetFlowNode[] = [...nodesRef.current];
+      const existingLabels = nodesRef.current.map((node) => node.data.label);
+      const children: AssetFlowNode[] = [];
+      for (const item of items) {
+        const targetModel = resolvedModels.get(item.action)!;
+        const position = getNodePlacementRightOf(source, plannedNodes, dimensions);
+        const tag = `${item.action === 'upscale' ? 'U' : 'V'}${item.index}`;
+        const label = createUniqueNodeLabel(`${source.data.label} · ${tag}`, existingLabels);
+        existingLabels.push(label);
+        let child: AssetFlowNode;
+        try {
+          child = createGenerateNode('image', position, {
+            label,
+            modelAlias: targetModel.id,
+            ...(targetModel.credentialId ? { credentialId: targetModel.credentialId } : {}),
+            generationCount: 1,
+            prompt: `${item.action === 'upscale' ? '放大' : '变体'} ${tag}`,
+            parameters: {
+              n: 1,
+              midjourneyOperation: {
+                action: item.action,
+                index: item.index,
+                originTaskId: input.originTaskId,
+                sourceNodeId: source.id,
+                ...(input.sourceAssetId ? { sourceAssetId: input.sourceAssetId } : {}),
+                ...(input.sourceAssetVersion
+                  ? { sourceAssetVersion: input.sourceAssetVersion }
+                  : {}),
+              },
+            },
+          });
+        } catch (error) {
+          setNotice({
+            kind: 'error',
+            message: error instanceof Error ? error.message : 'Midjourney 操作参数无效',
+          });
+          return;
+        }
+        children.push(child);
+        plannedNodes.push(child);
+      }
+
+      rememberHistory();
+      setSelectedGroupId(null);
+      let nextZIndex = getNextElevatedNodeZIndex(nodesRef.current);
+      const lastChildId = children[children.length - 1]!.id;
+      const elevatedChildren = children.map((child) => ({
+        ...child,
+        selected: child.id === lastChildId,
+        zIndex: nextZIndex++,
+      }));
+      recordOperationLog(authUser?.id, {
+        category: 'canvas',
+        action: '添加分叉节点',
+        projectId: initialProject.id,
+        nodeId: lastChildId,
+        nodeIds: elevatedChildren.map((child) => child.id),
+        nodeTypes: elevatedChildren.map((child) => child.data.mediaType),
+        count: elevatedChildren.length,
+      });
+      const nextNodes = [
+        ...nodesRef.current.map((node) => (node.selected ? { ...node, selected: false } : node)),
+        ...elevatedChildren,
+      ];
+      const sourceGroup = groupsRef.current.find((group) => group.nodeIds.includes(source.id));
+      let nextGroups = groupsRef.current;
+      if (sourceGroup) {
+        for (const child of elevatedChildren) {
+          nextGroups = assignNodeToGroup(nextGroups, child.id, sourceGroup.id).map((group) =>
+            group.id === sourceGroup.id ? expandGroupToFitNode(group, child) : group,
+          );
+        }
+      }
+      nodesRef.current = nextNodes;
+      groupsRef.current = nextGroups;
+      setNodes(nextNodes);
+      setGroups(nextGroups);
+      setSelectedNodeId(lastChildId);
+      canvasDirtyRef.current = true;
+
+      try {
+        await saveCanvas();
+      } catch (error) {
+        setNotice({
+          kind: 'error',
+          message: error instanceof Error ? error.message : '画布保存失败',
+        });
+        return;
+      }
+      if (awaitingRemoteCanvasRef.current) {
+        setNotice({
+          kind: 'error',
+          message: '画布存在待同步更改，请同步后从新建节点重新执行',
+        });
+        return;
+      }
+
+      for (const child of elevatedChildren) {
+        void runNode(child, 'sameNode', undefined, undefined, 'midjourney-action');
+      }
+      const tags = items.map((item) => `${item.action === 'upscale' ? 'U' : 'V'}${item.index}`);
+      setNotice({
+        kind: 'success',
+        message:
+          elevatedChildren.length === 1
+            ? `已创建 ${elevatedChildren[0]!.data.label} 并开始生成`
+            : `已创建 ${elevatedChildren.length} 个 Midjourney 任务（${tags.join('、')}）并并发生成`,
+      });
+    },
+    [
+      authUser?.id,
+      createGenerateNode,
+      initialProject.id,
+      isNodeBusy,
+      modelCatalog,
+      projectId,
+      rememberHistory,
+      runNode,
+      saveCanvas,
+      setGroups,
+      setNodes,
+    ],
+  );
+
   /** 无来源时直接创建空草稿；从视频节点发起时仍冻结该节点的回显版本。 */
   const handleCreateVideoRecreationNode = useCallback(
     async (sourceNodeId?: string, requestedPosition?: { x: number; y: number }) => {
@@ -7476,6 +7673,7 @@ export function WorkspaceApp({
             onAddGenerateNode={handleAddGenerateNode}
             onEditImage={handleCreateImageEditNode}
             onSplitImage={handleSplitImage}
+            onMidjourneyAction={handleMidjourneyAction}
             onRecreateVideo={handleCreateVideoRecreationNode}
             onVideoRecreationChange={updateVideoRecreation}
             onAddConnectedGenerateNode={handleAddConnectedGenerateNode}

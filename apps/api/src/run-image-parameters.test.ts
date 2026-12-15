@@ -203,4 +203,52 @@ describe('图片运行参数预检', () => {
     expect(snapshot).toEqual(before);
     expect(snapshotFingerprint(snapshot)).toBe(fingerprint);
   });
+
+  it('校验合法与非法的 midjourneyOperation 参数', () => {
+    const canvas = imageCanvas();
+    expect(() =>
+      validateRunImageParameters({
+        canvas,
+        targetNodeId: 'image-target',
+        parameters: {
+          n: 1,
+          midjourneyOperation: {
+            action: 'upscale',
+            index: 2,
+            originTaskId: 'task_mj_1',
+          },
+        },
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      validateRunImageParameters({
+        canvas,
+        targetNodeId: 'image-target',
+        parameters: {
+          n: 1,
+          midjourneyOperation: {
+            action: 'upscale',
+            index: 5,
+            originTaskId: 'task_mj_1',
+          },
+        },
+      }),
+    ).toThrow('Midjourney 放大或变体参数无效');
+
+    expect(() =>
+      validateRunImageParameters({
+        canvas,
+        targetNodeId: 'image-target',
+        parameters: {
+          n: 2,
+          midjourneyOperation: {
+            action: 'variation',
+            index: 1,
+            originTaskId: 'task_mj_1',
+          },
+        },
+      }),
+    ).toThrow('Midjourney 放大或变体仅支持 n=1');
+  });
 });

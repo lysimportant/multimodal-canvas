@@ -1063,6 +1063,67 @@ describe('Worker 中性执行授权', () => {
     expect(archive).toHaveBeenCalledTimes(4);
   });
 
+  it('Midjourney 单图结果持久化 task_id 到 platformJobId，并可执行放大请求', async () => {
+    const frozen = snapshot('image', true);
+    frozen.modelAlias = 'mj_upscale';
+    frozen.nodes[0]!.data.modelAlias = 'mj_upscale';
+    frozen.nodes[0]!.data.prompt = '';
+    frozen.parameters = {
+      n: 1,
+      midjourneyOperation: {
+        action: 'upscale',
+        index: 3,
+        originTaskId: 'task_mj_origin_9',
+      },
+    };
+    frozen.executionBindings!.target!.modelAlias = 'mj_upscale';
+    const f = fixture(frozen);
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      Response.json({
+        data: [{ url: 'https://cdn.example.test/u3.png' }],
+        task_id: 'task_mj_u3_9',
+        midjourney_action: 'UPSCALE',
+      }),
+    );
+    const archivedAsset = {
+      assetId: 'asset-u3',
+      version: 1,
+      mimeType: 'image/png',
+    };
+    const archive = vi.fn<NonNullable<typeof f.options.resultArchiver>>(async () => archivedAsset);
+    const { execution } = singleSendAuthorization();
+    const updateRun = vi.fn<NonNullable<RunPersistence['updateRun']>>(async () => undefined);
+    f.options.persistence!.updateRun = updateRun;
+    createRunWorker({
+      ...f.options,
+      execution,
+      provider: new NewApiProvider({
+        baseUrl: 'https://provider.example/v1',
+        apiKey: 'synthetic',
+        fetchImpl,
+      }),
+      resultArchiver: archive,
+    });
+    const outcome = await queueState.processor!(f.job);
+    expect(outcome).toMatchObject({
+      status: 'succeeded',
+      result: { asset: archivedAsset, midjourneyAction: 'UPSCALE' },
+      providerJob: { platformJobId: 'task_mj_u3_9' },
+    });
+    expect(JSON.parse(String(fetchImpl.mock.calls[0]![1]?.body))).toEqual({
+      model: 'mj_upscale',
+      task_id: 'task_mj_origin_9',
+      index: 3,
+      action: 'UPSCALE',
+      n: 1,
+    });
+    expect(updateRun.mock.calls.at(-1)![0]).toMatchObject({
+      status: 'succeeded',
+      providerJob: { platformJobId: 'task_mj_u3_9' },
+      result: { midjourneyAction: 'UPSCALE' },
+    });
+  });
+
   it('新任务只走执行授权，并从 executionBindings 冻结 Provider 协议', async () => {
     const frozen = snapshot('image', true);
     const f = fixture(frozen);
