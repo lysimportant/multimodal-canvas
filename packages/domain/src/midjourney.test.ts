@@ -250,7 +250,9 @@ describe('Midjourney U/V 动作与操作合同', () => {
     expect(midjourneyModelAction('MJ放大', { midjourneyAction: 'upscale' })).toBe('upscale');
     expect(midjourneyModelAction('MJ变体', { midjourneyAction: 'variation' })).toBe('variation');
     expect(midjourneyModelAction('mj_upscale')).toBe('upscale');
+    expect(midjourneyModelAction('midjourney_upscale')).toBe('upscale');
     expect(midjourneyModelAction('upstream/mj-variation')).toBe('variation');
+    expect(midjourneyModelAction('upstream/midjourney-variation')).toBe('variation');
     expect(midjourneyModelAction('mj_imagine')).toBe('imagine');
     expect(midjourneyModelAction('gpt-image-1')).toBeUndefined();
   });

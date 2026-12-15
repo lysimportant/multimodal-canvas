@@ -3239,23 +3239,24 @@ describe('归档失败诊断', () => {
     const user = userEvent.setup();
     expect(screen.getByRole('button', { name: '拆成四图' })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'U/V 放大与变体' }));
-    const emptySubmit = await screen.findByRole('button', { name: '开始执行' });
+    const menu1 = within(await screen.findByRole('group', { name: 'Midjourney 放大与变体' }));
+    const emptySubmit = menu1.getByRole('button', { name: '开始执行' });
     expect(emptySubmit).toBeDisabled();
-    expect(screen.getByText('可多选后并发执行')).toBeInTheDocument();
+    expect(menu1.getByText('可多选后并发执行')).toBeInTheDocument();
 
-    const u1Btn = screen.getByRole('button', { name: '放大 U1' });
-    const u3Btn = screen.getByRole('button', { name: '放大 U3' });
-    const v2Btn = screen.getByRole('button', { name: '变体 V2' });
+    const u1Btn = menu1.getByRole('button', { name: '放大 U1' });
+    const u3Btn = menu1.getByRole('button', { name: '放大 U3' });
+    const v2Btn = menu1.getByRole('button', { name: '变体 V2' });
     await user.click(u1Btn);
     await user.click(u3Btn);
     await user.click(v2Btn);
     expect(u1Btn).toHaveAttribute('aria-pressed', 'true');
     expect(u3Btn).toHaveAttribute('aria-pressed', 'true');
     expect(v2Btn).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByText('已选 U1、U3、V2')).toBeInTheDocument();
+    expect(menu1.getByText('已选 U1、U3、V2')).toBeInTheDocument();
     expect(onAction).not.toHaveBeenCalled();
 
-    await user.click(screen.getByRole('button', { name: '并发执行 (3)' }));
+    await user.click(menu1.getByRole('button', { name: '并发执行 (3)' }));
     expect(onAction).toHaveBeenCalledExactlyOnceWith({
       sourceNodeId: 'node_1',
       items: [
@@ -3271,16 +3272,17 @@ describe('归档失败诊断', () => {
 
     // 全选 / 取消全选 / 清空
     await user.click(screen.getByRole('button', { name: 'U/V 放大与变体' }));
-    await user.click(await screen.findByRole('button', { name: '全选放大 U1-U4' }));
-    expect(screen.getByText('已选 U1、U2、U3、U4')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '并发执行 (4)' })).toBeEnabled();
-    await user.click(screen.getByRole('button', { name: '取消全选放大' }));
-    expect(screen.getByRole('button', { name: '开始执行' })).toBeDisabled();
+    const menu2 = within(await screen.findByRole('group', { name: 'Midjourney 放大与变体' }));
+    await user.click(menu2.getByRole('button', { name: '全选放大 U1-U4' }));
+    expect(menu2.getByText('已选 U1、U2、U3、U4')).toBeInTheDocument();
+    expect(menu2.getByRole('button', { name: '并发执行 (4)' })).toBeEnabled();
+    await user.click(menu2.getByRole('button', { name: '取消全选放大' }));
+    expect(menu2.getByRole('button', { name: '开始执行' })).toBeDisabled();
 
-    await user.click(screen.getByRole('button', { name: '变体 V4' }));
-    expect(screen.getByRole('button', { name: '执行 V4' })).toBeEnabled();
-    await user.click(screen.getByRole('button', { name: '清空' }));
-    expect(screen.getByRole('button', { name: '开始执行' })).toBeDisabled();
+    await user.click(menu2.getByRole('button', { name: '变体 V4' }));
+    expect(menu2.getByRole('button', { name: '执行 V4' })).toBeEnabled();
+    await user.click(menu2.getByRole('button', { name: '清空' }));
+    expect(menu2.getByRole('button', { name: '开始执行' })).toBeDisabled();
     await user.click(screen.getByRole('button', { name: 'U/V 放大与变体' }));
 
     // 节点信息对携带上游任务 ID 的图片节点也展示该字段
@@ -3390,5 +3392,218 @@ describe('归档失败诊断', () => {
     );
     expect(screen.getByRole('button', { name: '放大 U3' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '变体 V3' })).toBeDisabled();
+  });
+
+  it('右侧放大与变体悬浮卡片仅在聚焦时显示，支持自选待定价/自定义模型、多选象限与生成份数', async () => {
+    window.localStorage.removeItem('mc_mj_action_model_upscale');
+    window.localStorage.removeItem('mc_mj_action_model_variation');
+    try {
+      const onAction = vi.fn();
+      const models = [
+        {
+          id: 'mj_upscale',
+          name: 'mj_upscale',
+          mediaTypes: ['image' as const],
+          credentialId: 'cred-1',
+          group: 'NB生图',
+          available: false,
+        },
+        {
+          id: 'custom_upscale_pro',
+          name: 'custom_upscale_pro',
+          mediaTypes: ['image' as const],
+          credentialId: 'cred-2',
+          group: 'VIP',
+          available: true,
+        },
+        {
+          id: 'custom_var_model',
+          name: 'custom_var_model',
+          mediaTypes: ['image' as const],
+          credentialId: 'cred-1',
+          group: 'NB生图',
+          available: true,
+        },
+      ];
+      const gridNode = makeNode({
+        mediaType: 'image',
+        mode: 'generate',
+        modelAlias: 'mj_imagine',
+        credentialId: 'cred-1',
+        runStatus: 'succeeded',
+        upstreamTaskId: 'task_mj_grid_card_1',
+        resultAsset: {
+          assetId: 'asset_grid_card_1',
+          version: 1,
+          contentUrl: 'https://assets.example/grid-card.png',
+          mimeType: 'image/png',
+        },
+      });
+      const gridRun = {
+        id: 'run_grid_card_1',
+        status: 'succeeded',
+        modelAlias: 'mj_imagine',
+        platformJobId: 'task_mj_grid_card_1',
+        snapshot: { credentialId: 'cred-1' },
+        result: {
+          asset: { assetId: 'asset_grid_card_1', version: 1 },
+          midjourneyAction: 'IMAGINE',
+        },
+      } as unknown as RunRecord;
+
+      const { rerender } = renderNode(
+        gridNode,
+        undefined,
+        undefined,
+        undefined,
+        false,
+        undefined,
+        undefined,
+        {
+          midjourneyActions: { models, onAction },
+          runs: { node_1: gridRun },
+        },
+      );
+
+      // 未聚焦时不展示右侧悬浮卡片
+      expect(screen.queryByRole('region', { name: 'Midjourney 放大卡片' })).toBeNull();
+      expect(screen.queryByRole('region', { name: 'Midjourney 变体卡片' })).toBeNull();
+
+      // 聚焦（选中）后展示两张右侧悬浮卡片
+      rerender(
+        <AssetRetentionContext.Provider value={new Map()}>
+          <NodeMidjourneyActionContext.Provider value={{ models, onAction }}>
+            <NodeRunContext.Provider value={{ node_1: gridRun }}>
+              <AssetNode
+                {...({
+                  id: 'node_1',
+                  data: gridNode.data,
+                  selected: true,
+                } as NodeProps<AssetFlowNode>)}
+              />
+            </NodeRunContext.Provider>
+          </NodeMidjourneyActionContext.Provider>
+        </AssetRetentionContext.Provider>,
+      );
+
+      const upscaleCard = screen.getByRole('region', { name: 'Midjourney 放大卡片' });
+      const variationCard = screen.getByRole('region', { name: 'Midjourney 变体卡片' });
+      expect(upscaleCard).toBeInTheDocument();
+      expect(variationCard).toBeInTheDocument();
+
+      // 即使 available: false，待定价 mj_upscale 仍自动识别；同时允许在卡片下拉框改选自定义模型
+      const user = userEvent.setup();
+      await user.selectOptions(
+        within(upscaleCard).getByRole('combobox', { name: '放大模型' }),
+        'custom_upscale_pro · VIP',
+      );
+
+      await user.click(within(upscaleCard).getByRole('button', { name: '卡片放大 U1' }));
+      await user.click(within(upscaleCard).getByRole('button', { name: '卡片放大 U3' }));
+      await user.selectOptions(
+        within(upscaleCard).getByRole('combobox', { name: '放大份数' }),
+        '2份',
+      );
+
+      const submitUpscale = within(upscaleCard).getByRole('button', { name: '生成放大' });
+      expect(submitUpscale).toHaveTextContent('生成 (4)');
+      await user.click(submitUpscale);
+      expect(onAction).toHaveBeenLastCalledWith({
+        sourceNodeId: 'node_1',
+        items: [
+          {
+            action: 'upscale',
+            index: 1,
+            modelAlias: 'custom_upscale_pro',
+            credentialId: 'cred-2',
+          },
+          {
+            action: 'upscale',
+            index: 3,
+            modelAlias: 'custom_upscale_pro',
+            credentialId: 'cred-2',
+          },
+        ],
+        repeatCount: 2,
+        originTaskId: 'task_mj_grid_card_1',
+        credentialId: 'cred-1',
+        sourceAssetId: 'asset_grid_card_1',
+        sourceAssetVersion: 1,
+      });
+
+      // 变体卡片未命中命名约定时可手动从目录中选出变体模型并生成
+      const submitVariation = within(variationCard).getByRole('button', { name: '生成变体' });
+      expect(submitVariation).toBeDisabled();
+      await user.selectOptions(
+        within(variationCard).getByRole('combobox', { name: '变体模型' }),
+        'custom_var_model · NB生图',
+      );
+      await user.click(within(variationCard).getByRole('button', { name: '卡片变体 V2' }));
+      expect(submitVariation).toBeEnabled();
+      await user.click(submitVariation);
+      expect(onAction).toHaveBeenLastCalledWith({
+        sourceNodeId: 'node_1',
+        items: [
+          {
+            action: 'variation',
+            index: 2,
+            modelAlias: 'custom_var_model',
+            credentialId: 'cred-1',
+          },
+        ],
+        originTaskId: 'task_mj_grid_card_1',
+        credentialId: 'cred-1',
+        sourceAssetId: 'asset_grid_card_1',
+        sourceAssetVersion: 1,
+      });
+
+      // 拆图后的单图节点聚焦时锁死对应象限并可直接在右侧卡片选模型生成
+      const quadrantNode = makeNode({
+        mediaType: 'image',
+        mode: 'source',
+        assetId: 'asset_q4',
+        contentUrl: 'https://assets.example/q4.png',
+        mimeType: 'image/png',
+        midjourneySource: {
+          originTaskId: 'task_mj_grid_card_1',
+          index: 4,
+          sourceNodeId: 'node_grid',
+          credentialId: 'cred-1',
+        },
+      });
+      rerender(
+        <AssetRetentionContext.Provider value={new Map()}>
+          <NodeMidjourneyActionContext.Provider value={{ models, onAction }}>
+            <AssetNode
+              {...({
+                id: 'node_q4',
+                data: quadrantNode.data,
+                selected: true,
+              } as NodeProps<AssetFlowNode>)}
+            />
+          </NodeMidjourneyActionContext.Provider>
+        </AssetRetentionContext.Provider>,
+      );
+      const qVariationCard = screen.getByRole('region', { name: 'Midjourney 变体卡片' });
+      expect(within(qVariationCard).getByText('当前图片：V4')).toBeInTheDocument();
+      await user.click(within(qVariationCard).getByRole('button', { name: '生成变体' }));
+      expect(onAction).toHaveBeenLastCalledWith({
+        sourceNodeId: 'node_q4',
+        items: [
+          {
+            action: 'variation',
+            index: 4,
+            modelAlias: 'custom_var_model',
+            credentialId: 'cred-1',
+          },
+        ],
+        originTaskId: 'task_mj_grid_card_1',
+        credentialId: 'cred-1',
+        sourceAssetId: 'asset_q4',
+      });
+    } finally {
+      window.localStorage.removeItem('mc_mj_action_model_upscale');
+      window.localStorage.removeItem('mc_mj_action_model_variation');
+    }
   });
 });

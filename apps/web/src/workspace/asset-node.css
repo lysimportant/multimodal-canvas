@@ -190,10 +190,9 @@
   overflow: hidden;
 }
 
-/* 柔和渐变负责氛围，玻璃质感面板承载清晰的运行信息。 */
+/* 柔和渐变作为生成底图，运行信息直接置于其上。 */
 .flow-node-generation-card {
   --generation-gradient: linear-gradient(135deg, #a8e5d3 0%, #d9f2ec 48%, #c7d5f8 100%);
-  --generation-panel: color-mix(in srgb, var(--mc-surface, #fff) 56%, transparent);
   --generation-stop-text: #963f32;
   --generation-stop-icon: #b44b3b;
   --generation-stop-bg: color-mix(in srgb, var(--mc-surface, #fff) 88%, #fff 12%);
@@ -205,7 +204,6 @@
 
 :is([data-theme='dark'], [data-theme='midnight']) .flow-node-generation-card {
   --generation-gradient: linear-gradient(135deg, #174e4a 0%, #1a343d 48%, #34395f 100%);
-  --generation-panel: color-mix(in srgb, #101826 58%, transparent);
   --generation-stop-text: #ffd1c8;
   --generation-stop-icon: #ff9e91;
   --generation-stop-bg: color-mix(in srgb, #522722 38%, var(--mc-surface, #1a2028));
@@ -233,11 +231,11 @@
 }
 
 .flow-node-generation-panel {
-  backdrop-filter: blur(14px);
-  background: var(--generation-panel);
-  border: 1px solid color-mix(in srgb, var(--mc-border-strong, #c4cfcb) 58%, transparent);
+  backdrop-filter: none;
+  background: transparent;
+  border: 1px solid transparent;
   border-radius: 18px;
-  box-shadow: 0 12px 32px color-mix(in srgb, var(--mc-shadow, #1d2e27) 14%, transparent);
+  box-shadow: none;
   box-sizing: border-box;
   display: grid;
   gap: 16px;
@@ -1242,4 +1240,145 @@
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.flow-node-mj-floating-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  left: calc(100% + 14px * var(--flow-node-inverse-zoom, 1));
+  position: absolute;
+  top: 0;
+  transform: scale(var(--flow-node-inverse-zoom, 1));
+  transform-origin: top left;
+  width: 268px;
+  z-index: 9;
+}
+
+.flow-node-mj-card {
+  background: var(--mc-surface-overlay, var(--mc-surface));
+  border: 1px solid var(--mc-border-subtle, rgba(148, 163, 184, 0.28));
+  border-radius: 12px;
+  box-shadow: var(--mc-shadow-card, 0 10px 26px rgba(15, 23, 42, 0.14));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+}
+
+.flow-node-mj-card-header {
+  align-items: center;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.flow-node-mj-card-title {
+  color: var(--mc-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.flow-node-mj-card-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.flow-node-mj-card-select {
+  width: 100%;
+}
+
+.flow-node-mj-card-target {
+  color: var(--mc-text-secondary);
+  font-size: 12px;
+}
+
+.flow-node-mj-card-footer {
+  align-items: center;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--mc-border-subtle, rgba(148, 163, 184, 0.2));
+}
+
+.flow-node-mj-card-count {
+  width: 84px;
+}
+
+.flow-node-mj-native-select {
+  background: var(--mc-surface);
+  border: 1px solid var(--mc-border-subtle, rgba(148, 163, 184, 0.35));
+  border-radius: 6px;
+  color: var(--mc-text);
+  font-size: 12px;
+  height: 26px;
+  outline: none;
+  padding: 0 6px;
+}
+
+.flow-node-mj-native-select:focus {
+  border-color: var(--mc-accent, #1677ff);
+}
+
+.flow-node-mj-native-select:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.flow-node-mj-card-toggle {
+  background: transparent;
+  border: 0;
+  color: var(--mc-accent, #1677ff);
+  cursor: pointer;
+  font-size: 12px;
+  padding: 0 2px;
+}
+
+.flow-node-mj-card-toggle:disabled {
+  color: var(--mc-text-muted);
+  cursor: not-allowed;
+}
+
+.flow-node-mj-card-btn {
+  background: var(--mc-surface);
+  border: 1px solid var(--mc-border-subtle, rgba(148, 163, 184, 0.35));
+  border-radius: 6px;
+  color: var(--mc-text);
+  cursor: pointer;
+  font-size: 12px;
+  height: 24px;
+  line-height: 22px;
+  padding: 0 6px;
+}
+
+.flow-node-mj-card-btn.is-active {
+  background: var(--mc-accent, #1677ff);
+  border-color: var(--mc-accent, #1677ff);
+  color: #ffffff;
+}
+
+.flow-node-mj-card-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.flow-node-mj-card-submit {
+  background: var(--mc-accent, #1677ff);
+  border: 1px solid var(--mc-accent, #1677ff);
+  border-radius: 6px;
+  color: #ffffff;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+  height: 24px;
+  padding: 0 10px;
+}
+
+.flow-node-mj-card-submit:disabled {
+  background: var(--mc-surface-muted, rgba(148, 163, 184, 0.2));
+  border-color: var(--mc-border-subtle, rgba(148, 163, 184, 0.35));
+  color: var(--mc-text-muted);
+  cursor: not-allowed;
 }

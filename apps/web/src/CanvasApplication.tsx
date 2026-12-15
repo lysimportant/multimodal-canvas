@@ -6378,30 +6378,47 @@ export function WorkspaceApp({
         setNotice({ kind: 'error', message: '节点正在保存或提交，请稍后再试' });
         return;
       }
-      const resolvedModels = new Map<'upscale' | 'variation', (typeof modelCatalog)[number]>();
-      for (const item of items) {
-        if (resolvedModels.has(item.action)) continue;
+      const repeatCount = Math.min(4, Math.max(1, Math.trunc(input.repeatCount ?? 1)));
+      const resolveItemModel = (item: (typeof items)[number]) => {
+        if (item.modelAlias) {
+          const preferredCred = item.credentialId ?? input.credentialId;
+          const exact =
+            (preferredCred
+              ? modelCatalog.find(
+                  (model) => model.id === item.modelAlias && model.credentialId === preferredCred,
+                )
+              : undefined) ?? modelCatalog.find((model) => model.id === item.modelAlias);
+          return (
+            exact ?? {
+              id: item.modelAlias,
+              ...(preferredCred ? { credentialId: preferredCred } : {}),
+            }
+          );
+        }
         const candidates = modelCatalog.filter(
-          (model) =>
-            model.available !== false &&
-            model.mediaTypes.includes('image') &&
-            midjourneyModelAction(model.id, model.capabilities) === item.action,
+          (model) => midjourneyModelAction(model.id, model.capabilities) === item.action,
         );
-        const targetModel =
-          (input.credentialId
-            ? candidates.find((model) => model.credentialId === input.credentialId)
-            : undefined) ?? candidates[0];
+        if (candidates.length === 0) return undefined;
+        const score = (model: (typeof modelCatalog)[number]) =>
+          (model.available !== false ? 4 : 0) +
+          (model.mediaTypes.includes('image') ? 2 : 0) +
+          (input.credentialId && model.credentialId === input.credentialId ? 1 : 0);
+        return [...candidates].sort((left, right) => score(right) - score(left))[0];
+      };
+      const itemModels = new Map<(typeof items)[number], { id: string; credentialId?: string }>();
+      for (const item of items) {
+        const targetModel = resolveItemModel(item);
         if (!targetModel) {
           setNotice({
             kind: 'error',
             message:
               item.action === 'upscale'
-                ? '当前分组未配置可用的 Midjourney 放大模型（mj_upscale）'
-                : '当前分组未配置可用的 Midjourney 变体模型（mj_variation）',
+                ? '未找到可用的 Midjourney 放大模型，请在节点右侧放大卡片手动选择模型'
+                : '未找到可用的 Midjourney 变体模型，请在节点右侧变体卡片手动选择模型',
           });
           return;
         }
-        resolvedModels.set(item.action, targetModel);
+        itemModels.set(item, targetModel);
       }
 
       const dimensions = getNewNodeDimensions('image');
@@ -6409,42 +6426,44 @@ export function WorkspaceApp({
       const existingLabels = nodesRef.current.map((node) => node.data.label);
       const children: AssetFlowNode[] = [];
       for (const item of items) {
-        const targetModel = resolvedModels.get(item.action)!;
-        const position = getNodePlacementRightOf(source, plannedNodes, dimensions);
+        const targetModel = itemModels.get(item)!;
         const tag = `${item.action === 'upscale' ? 'U' : 'V'}${item.index}`;
-        const label = createUniqueNodeLabel(`${source.data.label} · ${tag}`, existingLabels);
-        existingLabels.push(label);
-        let child: AssetFlowNode;
-        try {
-          child = createGenerateNode('image', position, {
-            label,
-            modelAlias: targetModel.id,
-            ...(targetModel.credentialId ? { credentialId: targetModel.credentialId } : {}),
-            generationCount: 1,
-            prompt: `${item.action === 'upscale' ? '放大' : '变体'} ${tag}`,
-            parameters: {
-              n: 1,
-              midjourneyOperation: {
-                action: item.action,
-                index: item.index,
-                originTaskId: input.originTaskId,
-                sourceNodeId: source.id,
-                ...(input.sourceAssetId ? { sourceAssetId: input.sourceAssetId } : {}),
-                ...(input.sourceAssetVersion
-                  ? { sourceAssetVersion: input.sourceAssetVersion }
-                  : {}),
+        for (let copy = 0; copy < repeatCount; copy++) {
+          const position = getNodePlacementRightOf(source, plannedNodes, dimensions);
+          const label = createUniqueNodeLabel(`${source.data.label} · ${tag}`, existingLabels);
+          existingLabels.push(label);
+          let child: AssetFlowNode;
+          try {
+            child = createGenerateNode('image', position, {
+              label,
+              modelAlias: targetModel.id,
+              ...(targetModel.credentialId ? { credentialId: targetModel.credentialId } : {}),
+              generationCount: 1,
+              prompt: `${item.action === 'upscale' ? '放大' : '变体'} ${tag}`,
+              parameters: {
+                n: 1,
+                midjourneyOperation: {
+                  action: item.action,
+                  index: item.index,
+                  originTaskId: input.originTaskId,
+                  sourceNodeId: source.id,
+                  ...(input.sourceAssetId ? { sourceAssetId: input.sourceAssetId } : {}),
+                  ...(input.sourceAssetVersion
+                    ? { sourceAssetVersion: input.sourceAssetVersion }
+                    : {}),
+                },
               },
-            },
-          });
-        } catch (error) {
-          setNotice({
-            kind: 'error',
-            message: error instanceof Error ? error.message : 'Midjourney 操作参数无效',
-          });
-          return;
+            });
+          } catch (error) {
+            setNotice({
+              kind: 'error',
+              message: error instanceof Error ? error.message : 'Midjourney 操作参数无效',
+            });
+            return;
+          }
+          children.push(child);
+          plannedNodes.push(child);
         }
-        children.push(child);
-        plannedNodes.push(child);
       }
 
       rememberHistory();
@@ -6505,7 +6524,10 @@ export function WorkspaceApp({
       for (const child of elevatedChildren) {
         void runNode(child, 'sameNode', undefined, undefined, 'midjourney-action');
       }
-      const tags = items.map((item) => `${item.action === 'upscale' ? 'U' : 'V'}${item.index}`);
+      const tags = items.map((item) => {
+        const tag = `${item.action === 'upscale' ? 'U' : 'V'}${item.index}`;
+        return repeatCount > 1 ? `${tag}×${repeatCount}` : tag;
+      });
       setNotice({
         kind: 'success',
         message:

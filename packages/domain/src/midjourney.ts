@@ -95,10 +95,12 @@ export function midjourneyModelAction(
     return declared;
   }
   if (typeof modelAlias === 'string') {
-    if (/(?:^|[^\p{L}\p{N}])mj[-_]?upscale(?=$|[^\p{L}\p{N}])/iu.test(modelAlias)) {
+    if (/(?:^|[^\p{L}\p{N}])(?:mj|midjourney)[-_]?upscale(?=$|[^\p{L}\p{N}])/iu.test(modelAlias)) {
       return 'upscale';
     }
-    if (/(?:^|[^\p{L}\p{N}])mj[-_]?variation(?=$|[^\p{L}\p{N}])/iu.test(modelAlias)) {
+    if (
+      /(?:^|[^\p{L}\p{N}])(?:mj|midjourney)[-_]?variation(?=$|[^\p{L}\p{N}])/iu.test(modelAlias)
+    ) {
       return 'variation';
     }
   }
