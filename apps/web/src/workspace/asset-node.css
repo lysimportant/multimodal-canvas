@@ -104,7 +104,7 @@
   cursor: copy;
   pointer-events: auto;
   position: absolute;
-  top: calc(-23px * var(--flow-node-inverse-zoom, 1));
+  top: calc(-25px * var(--flow-node-inverse-zoom, 1));
   transform: scale(var(--flow-node-inverse-zoom, 1));
   transform-origin: bottom left;
   width: 50%;
@@ -265,7 +265,7 @@
 .flow-asset-node > .flow-node-header.flow-node-floating-controls {
   align-items: stretch;
   content-visibility: hidden;
-  bottom: calc(100% + 42px * var(--flow-node-inverse-zoom, 1));
+  bottom: calc(100% + 44px * var(--flow-node-inverse-zoom, 1));
   background: var(--mc-surface);
   border: 1px solid var(--mc-border);
   border-radius: 6px;
@@ -320,9 +320,11 @@
   width: 18px;
 }
 
+/* 右上快捷按钮的鼠标焦点不展开节点操作栏，保留键盘导航与已选中状态。 */
 .flow-asset-node.is-selected > .flow-node-floating-controls,
-.flow-asset-node:focus-within > .flow-node-floating-controls,
-.react-flow__node:focus-within .flow-node-floating-controls {
+.flow-asset-node:focus-within:not(:has(.flow-node-side-controls :focus:not(:focus-visible)))
+  > .flow-node-floating-controls,
+.react-flow__node:focus > .flow-asset-node > .flow-node-floating-controls {
   content-visibility: visible;
   opacity: 1;
   pointer-events: auto;
@@ -358,7 +360,7 @@
   pointer-events: auto;
   position: absolute;
   right: 0;
-  top: calc(-26px * var(--flow-node-inverse-zoom, 1));
+  top: calc(-28px * var(--flow-node-inverse-zoom, 1));
   transform: scale(var(--flow-node-inverse-zoom, 1));
   transform-origin: top right;
   visibility: visible;

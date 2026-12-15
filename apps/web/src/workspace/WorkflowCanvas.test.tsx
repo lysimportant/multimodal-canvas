@@ -505,7 +505,7 @@ describe('WorkflowCanvas 视口记忆', () => {
 });
 
 describe('WorkflowCanvas 点击聚焦', () => {
-  function setupFocus({ zoom = 0.35, width = 1000, height = 720, nodes = [sourceNode] } = {}) {
+  function setupFocus({ zoom = 0.25, width = 1000, height = 720, nodes = [sourceNode] } = {}) {
     reactFlowMock.getZoom.mockReturnValue(zoom);
     reactFlowMock.getNodesBounds.mockReturnValue({ x: 100, y: 200, width: 300, height: 200 });
     reactFlowMock.nodeProbe = () => (
@@ -533,7 +533,7 @@ describe('WorkflowCanvas 点击聚焦', () => {
     return { props, user, node, body: within(node).getByText('节点正文') };
   }
 
-  it.each([0.358, 0.305])('缩放为 %s 时单击 nopan 节点外壳内的正文 SVG 可聚焦', async (zoom) => {
+  it.each([0.25, 0.2999])('缩放为 %s 时单击 nopan 节点外壳内的正文 SVG 可聚焦', async (zoom) => {
     const { props, user, node } = setupFocus({ zoom });
     expect(node).toHaveClass('react-flow__node', 'nopan');
     await user.click(within(node).getByTestId('node-body-icon'));
@@ -556,7 +556,7 @@ describe('WorkflowCanvas 点击聚焦', () => {
       },
     } as AssetFlowNode;
     const user = userEvent.setup();
-    reactFlowMock.getZoom.mockReturnValue(0.35);
+    reactFlowMock.getZoom.mockReturnValue(0.25);
     reactFlowMock.nodeProbe = () => <span>可点击正文</span>;
     const props = createProps({ nodes: [node] });
     const screenView = render(<WorkflowCanvas {...props} />);
@@ -587,13 +587,17 @@ describe('WorkflowCanvas 点击聚焦', () => {
     }
   });
 
-  it.each([0.85, 1, 1.6])('缩放为 %s 时照常选择，视口保持原位', async (zoom) => {
-    const { props, user, body } = setupFocus({ zoom });
-    await user.click(body);
-    expect(props.onNodeSelect).toHaveBeenCalledExactlyOnceWith(sourceNode);
-    expect(reactFlowMock.getNodesBounds).not.toHaveBeenCalled();
-    expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
-  });
+  it.each([0.3, 0.305, 0.358, 0.4, 0.5, 0.75, 0.85, 1, 1.6])(
+    '实时缩放为 %s 时照常选择，视口保持原位',
+    async (zoom) => {
+      const { props, user, body } = setupFocus();
+      reactFlowMock.getZoom.mockReturnValue(zoom);
+      await user.click(body);
+      expect(props.onNodeSelect).toHaveBeenCalledExactlyOnceWith(sourceNode);
+      expect(reactFlowMock.getNodesBounds).not.toHaveBeenCalled();
+      expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
+    },
+  );
 
   it('小屏幕的大节点保留左上区域与可读比例，减少动态效果时不做过渡', async () => {
     const { user, body } = setupFocus({ width: 320, height: 360 });

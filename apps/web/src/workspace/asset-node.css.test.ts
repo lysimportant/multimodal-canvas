@@ -12,7 +12,7 @@ describe('asset node floating controls CSS contracts', () => {
       .split('}')[0];
     expect(labelRule).toContain('position: absolute;');
     expect(labelRule).toContain('left: 0;');
-    expect(labelRule).toContain('top: calc(-23px * var(--flow-node-inverse-zoom, 1));');
+    expect(labelRule).toContain('top: calc(-25px * var(--flow-node-inverse-zoom, 1));');
     expect(labelRule).toContain('transform: scale(var(--flow-node-inverse-zoom, 1));');
     expect(labelRule).toContain('pointer-events: auto;');
     expect(labelRule).toContain('max-width: 50%;');
@@ -45,8 +45,9 @@ describe('asset node floating controls CSS contracts', () => {
 
   it('顶部浮动栏上移，为节点外名称和编辑按钮留出空间', () => {
     expect(normalizedCss).toMatch(
-      /\.flow-asset-node > \.flow-node-header\.flow-node-floating-controls \{[^}]*bottom: calc\(100% \+ 42px \* var\(--flow-node-inverse-zoom, 1\)\);/,
+      /\.flow-asset-node > \.flow-node-header\.flow-node-floating-controls \{[^}]*bottom: calc\(100% \+ 44px \* var\(--flow-node-inverse-zoom, 1\)\);/,
     );
+    expect(normalizedCss).toMatch(/\.flow-node-floating-controls::after \{[^}]*height: 11px;/);
   });
 
   it('节点外框创建时就存在，选中只换颜色并贴边加光圈', () => {
@@ -112,7 +113,7 @@ describe('asset node floating controls CSS contracts', () => {
       .split('}')[0];
     expect(sideRule).toContain('position: absolute;');
     expect(sideRule).toContain('right: 0;');
-    expect(sideRule).toContain('top: calc(-26px * var(--flow-node-inverse-zoom, 1));');
+    expect(sideRule).toContain('top: calc(-28px * var(--flow-node-inverse-zoom, 1));');
     expect(sideRule).toContain('display: flex;');
     expect(sideRule).toContain('justify-content: flex-end;');
     expect(sideRule).toContain('max-width: 50%;');
@@ -122,8 +123,8 @@ describe('asset node floating controls CSS contracts', () => {
     expect(sideRule).toContain('opacity: 1;');
     expect(sideRule).toContain('pointer-events: auto;');
     expect(sideRule).toContain('visibility: visible;');
-    expect(labelRule).toContain('top: calc(-23px * var(--flow-node-inverse-zoom, 1));');
-    expect(sideRule).toContain('top: calc(-26px * var(--flow-node-inverse-zoom, 1));');
+    expect(labelRule).toContain('top: calc(-25px * var(--flow-node-inverse-zoom, 1));');
+    expect(sideRule).toContain('top: calc(-28px * var(--flow-node-inverse-zoom, 1));');
     expect(sideRule).not.toContain('left: calc(100% +');
     expect(normalizedCss).not.toContain('.flow-node-side-controls.is-visible');
     expect(sideRule).toContain('transform: scale(var(--flow-node-inverse-zoom, 1));');

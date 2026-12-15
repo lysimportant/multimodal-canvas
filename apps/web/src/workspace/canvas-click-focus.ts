@@ -1,7 +1,7 @@
 type Size = { width: number; height: number };
 type NodeBounds = Size & { x: number; y: number };
 
-export const CLICK_FOCUS_ZOOM_THRESHOLD = 0.85;
+export const CLICK_FOCUS_ZOOM_THRESHOLD = 0.3;
 const READABLE_ZOOM = 1;
 const PREFERRED_ZOOM = 1.1;
 const TITLE_SPACE = 28;

@@ -189,6 +189,8 @@ function NodeActionsContainer({
         role="group"
         aria-label={`节点操作：${label}`}
         aria-disabled={false}
+        onClick={(event) => event.stopPropagation()}
+        onDoubleClick={(event) => event.stopPropagation()}
       >
         {children}
       </div>
@@ -1019,14 +1021,19 @@ export function AssetNode({
         }
       }}
       onClickCapture={(event) => {
-        if (
-          !event.currentTarget.contains(event.target as Node) ||
-          (mobile && (event.target as Element).closest('.flow-node-mobile-controls'))
-        )
+        const target = event.target as Element;
+        if (!event.currentTarget.contains(target)) return;
+        // 上传按钮还会触发隐藏文件输入框的第二次点击，不让它冒泡到画布。
+        if (target.matches('input[type="file"]')) {
+          event.stopPropagation();
           return;
+        }
         if (
-          (event.target as Element).closest(
-            '.flow-node-prompt-button, .flow-node-batch-toggle, .flow-node-external-label, .audio-waveform .nodrag, .artifact-preview-video-shell .nodrag, .artifact-preview-video-player',
+          target.closest(
+            '.flow-node-floating-controls, .flow-node-side-controls, .flow-node-mobile-controls',
+          ) ||
+          target.closest(
+            '.flow-node-batch-toggle, .flow-node-external-label, .audio-waveform .nodrag, .artifact-preview-video-shell .nodrag, .artifact-preview-video-player',
           )
         )
           return;
@@ -1482,6 +1489,8 @@ export function AssetNode({
           className="flow-node-side-controls"
           role="group"
           aria-label={`节点快捷操作：${data.label}`}
+          onClick={(event) => event.stopPropagation()}
+          onDoubleClick={(event) => event.stopPropagation()}
         >
           <NodeSideActionButton
             action="info"

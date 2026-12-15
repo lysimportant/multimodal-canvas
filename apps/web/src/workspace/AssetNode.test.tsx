@@ -607,6 +607,51 @@ describe('AssetNode result presentation', () => {
     expect(duration).toHaveFocus();
   });
 
+  it.each([false, true])(
+    '顶部快捷操作和悬浮栏只执行按钮动作，不聚焦节点（大画布=%s）',
+    async (largeCanvas) => {
+      const user = userEvent.setup();
+      const node = makeNode();
+      const select = vi.fn();
+      const wrapperClick = vi.fn();
+      const toggle = vi.fn();
+      const { container } = render(
+        <div onClick={wrapperClick}>
+          <CanvasPerformanceContext.Provider value={largeCanvas}>
+            <NodeSelectionContext.Provider value={select}>
+              <NodeEnabledContext.Provider value={toggle}>
+                <NodeContentContext.Provider value={{ upload: vi.fn(), saveText: vi.fn() }}>
+                  <AssetNode
+                    {...({
+                      id: node.id,
+                      data: node.data,
+                      selected: false,
+                    } as NodeProps<AssetFlowNode>)}
+                  />
+                </NodeContentContext.Provider>
+              </NodeEnabledContext.Provider>
+            </NodeSelectionContext.Provider>
+          </CanvasPerformanceContext.Provider>
+        </div>,
+      );
+
+      const shortcut = screen.getByRole('button', { name: '右上快捷操作：禁用' });
+      await user.click(shortcut.querySelector('svg')!);
+      expect(toggle).toHaveBeenCalledExactlyOnceWith(node.id, false);
+      const toolbar = within(screen.getByRole('group', { name: '节点操作：文案生成' }));
+      await user.click(toolbar.getByText('停用'));
+      expect(toggle).toHaveBeenCalledTimes(2);
+      await user.click(toolbar.getByText('移动'));
+      await user.click(toolbar.getByText('上传'));
+      expect(select).not.toHaveBeenCalled();
+      expect(wrapperClick).not.toHaveBeenCalled();
+
+      await user.click(container.querySelector('.flow-asset-node')!);
+      expect(select).toHaveBeenCalledOnce();
+      expect(wrapperClick).toHaveBeenCalledOnce();
+    },
+  );
+
   it('拖动手柄保持直接按钮与指针冒泡，普通操作仍阻止节点拖动', () => {
     const { container } = renderNode(makeNode());
     const toolbar = screen.getByRole('group', { name: '节点操作：文案生成' });
