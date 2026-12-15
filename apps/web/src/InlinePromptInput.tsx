@@ -51,6 +51,8 @@ type InlinePromptInputProps = {
   onKeyUp: (event: KeyboardEvent<HTMLElement>) => void;
   /** 区分手动输入、粘贴和历史恢复，避免扫描已有正文打开资源查询。 */
   onInputIntent?: (inputType: string, data: string | null) => void;
+  /** 粘贴纯文本前的可选转换回调；可用于提取结构化参数并返回清理后的正文。 */
+  onTransformPastedText?: (pastedText: string, context: { isPromptEmpty: boolean }) => string;
   onScroll?: () => void;
   disabled?: boolean;
   placeholder?: string;
@@ -276,6 +278,7 @@ export const InlinePromptInput = forwardRef<InlinePromptInputHandle, InlinePromp
       onKeyDown,
       onKeyUp,
       onInputIntent,
+      onTransformPastedText,
       onScroll,
       disabled,
       placeholder,
@@ -447,7 +450,34 @@ export const InlinePromptInput = forwardRef<InlinePromptInputHandle, InlinePromp
             const input = event.nativeEvent as InputEvent;
             onInputIntent?.(input.inputType || 'insertText', input.data);
           }}
-          onPaste={() => onInputIntent?.('insertFromPaste', null)}
+          onPaste={(event) => {
+            onInputIntent?.('insertFromPaste', null);
+            if (!onTransformPastedText || disabled) return;
+            const pasted = event.clipboardData?.getData('text/plain') ?? '';
+            const target = event.currentTarget;
+            const start = target.selectionStart ?? 0;
+            const end = target.selectionEnd ?? start;
+            const remaining = target.value.slice(0, start) + target.value.slice(end);
+            const transformed = onTransformPastedText(pasted, {
+              isPromptEmpty: remaining.trim().length === 0,
+            });
+            if (transformed === pasted) return;
+            event.preventDefault();
+            const nextValue = target.value.slice(0, start) + transformed + target.value.slice(end);
+            const nextCaret = start + transformed.length;
+            selectionRef.current = [nextCaret, nextCaret];
+            nativeIme.syncValue(nextValue);
+            onChange(nextValue, nextCaret, nextCaret);
+            requestAnimationFrame(() => {
+              const active = elementRef.current;
+              if (
+                active instanceof HTMLTextAreaElement &&
+                active.ownerDocument.activeElement === active
+              ) {
+                active.setSelectionRange(nextCaret, nextCaret);
+              }
+            });
+          }}
           onCompositionEnd={(event) => {
             onInputIntent?.('insertCompositionText', event.data);
             nativeIme.bind.onCompositionEnd(event);
@@ -537,10 +567,27 @@ export const InlinePromptInput = forwardRef<InlinePromptInputHandle, InlinePromp
           onPaste={(event) => {
             onInputIntent?.('insertFromPaste', null);
             event.preventDefault();
-            if (!disabled)
-              insertText(
-                event.clipboardData.getData('text/plain').replaceAll(INLINE_REFERENCE, ''),
-              );
+            if (!disabled) {
+              const raw = event.clipboardData
+                .getData('text/plain')
+                .replaceAll(INLINE_REFERENCE, '');
+              let next = raw;
+              if (onTransformPastedText && elementRef.current) {
+                const [start, end] = selection();
+                const current = readInlinePrompt(elementRef.current);
+                const remaining = (current.slice(0, start) + current.slice(end)).replaceAll(
+                  INLINE_REFERENCE,
+                  '',
+                );
+                const hasMentionOutsideSelection = atoms.some(
+                  (atom) => atom.start < start || atom.start >= end,
+                );
+                next = onTransformPastedText(raw, {
+                  isPromptEmpty: remaining.trim().length === 0 && !hasMentionOutsideSelection,
+                });
+              }
+              insertText(next);
+            }
           }}
           onCopy={(event) => {
             const element = elementRef.current;

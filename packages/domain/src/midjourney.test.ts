@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyMidjourneyPrompt,
+  extractMidjourneyPromptParameters,
   isMidjourneyModel,
   midjourneyModelAction,
   midjourneyOperationSchema,
@@ -163,6 +164,84 @@ describe('applyMidjourneyPrompt', () => {
 
   it('保留空白提示词', () => {
     expect(applyMidjourneyPrompt(' ', { raw: true })).toBe(' ');
+  });
+
+  it('从可选比例参数追加 --ar，手写 --ar/--aspect 优先且忽略 auto', () => {
+    expect(applyMidjourneyPrompt('海边灯塔', undefined, '3:2')).toBe('海边灯塔 --ar 3:2');
+    expect(applyMidjourneyPrompt('海边灯塔', { stylize: 200 }, '16:9')).toBe(
+      '海边灯塔 --ar 16:9 --stylize 200',
+    );
+    expect(applyMidjourneyPrompt('海边灯塔', { stylize: 200 }, 'auto')).toBe(
+      '海边灯塔 --stylize 200',
+    );
+    expect(applyMidjourneyPrompt('海边灯塔 --ar 1:1', {}, '16:9')).toBe('海边灯塔 --ar 1:1');
+    expect(applyMidjourneyPrompt('海边灯塔 --aspect=4:3', {}, '16:9')).toBe(
+      '海边灯塔 --aspect=4:3',
+    );
+  });
+});
+
+describe('extractMidjourneyPromptParameters', () => {
+  it('提取典型提示词中的比例、风格化与模式并保留未接管参数和段落空行', () => {
+    const pasted = [
+      'Character turnaround sheet',
+      '',
+      'High-detail concept art --ar 3:2 --v 8.2 --raw --stylize 200 --no different face, text',
+    ].join('\n');
+    expect(extractMidjourneyPromptParameters(pasted)).toEqual({
+      cleanedPrompt: [
+        'Character turnaround sheet',
+        '',
+        'High-detail concept art --v 8.2 --no different face, text',
+      ].join('\n'),
+      hasBindings: true,
+      aspectRatio: '3:2',
+      midjourney: { stylize: 200 },
+      mode: 'raw',
+    });
+  });
+
+  it('支持全量面板参数缩写、等号写法与行尾剥离', () => {
+    const pasted =
+      'A portrait\n--aspect=16:9 --s 150 --w=500 --c 20 --q .25 --hd --p abcd123 wxyz789';
+    expect(extractMidjourneyPromptParameters(pasted)).toEqual({
+      cleanedPrompt: 'A portrait',
+      hasBindings: true,
+      aspectRatio: '16:9',
+      midjourney: {
+        stylize: 150,
+        weird: 500,
+        chaos: 20,
+        quality: 0.25,
+        profile: 'abcd123 wxyz789',
+      },
+      mode: 'hd',
+    });
+  });
+
+  it('模式互斥时取最后一个有效模式，支持 --style=raw 与 --sd', () => {
+    expect(extractMidjourneyPromptParameters('scene --raw --draft')).toEqual({
+      cleanedPrompt: 'scene',
+      hasBindings: true,
+      midjourney: {},
+      mode: 'draft',
+    });
+    expect(extractMidjourneyPromptParameters('scene --style=raw --sd --v 7')).toEqual({
+      cleanedPrompt: 'scene --v 7',
+      hasBindings: true,
+      midjourney: {},
+      mode: 'standard',
+    });
+  });
+
+  it('越界值、非预设比例、裸 --p 与 URL 中的片段不绑定也不剥离', () => {
+    const raw =
+      'ref https://example.invalid/--raw --ar 5:4 --s 1001 --c -1 --w 3001 --q 3 --raw=true --style expressive --p';
+    expect(extractMidjourneyPromptParameters(raw)).toEqual({
+      cleanedPrompt: raw,
+      hasBindings: false,
+      midjourney: {},
+    });
   });
 });
 

@@ -47,6 +47,7 @@ export function useImeDraft<T extends ImeTextControl>({
 }: UseImeDraftOptions): {
   bind: ImeDraftBinding<T>;
   isComposing: () => boolean;
+  syncValue: (value: string) => void;
 } {
   const [draft, setDraft] = useState(value);
   const identityRef = useRef(identity);
@@ -179,6 +180,16 @@ export function useImeDraft<T extends ImeTextControl>({
 
   const isComposing = useCallback(() => composingRef.current, []);
 
+  const syncValue = useCallback((nextValue: string) => {
+    composingRef.current = false;
+    pendingLocalValueRef.current = undefined;
+    localValueHistoryRef.current.clear();
+    protectedExternalValuesRef.current.clear();
+    lastExternalValueRef.current = nextValue;
+    committedValueRef.current = nextValue;
+    setDraft(nextValue);
+  }, []);
+
   return {
     bind: {
       value: draft,
@@ -189,6 +200,7 @@ export function useImeDraft<T extends ImeTextControl>({
       onBlur: handleBlur,
     },
     isComposing,
+    syncValue,
   };
 }
 

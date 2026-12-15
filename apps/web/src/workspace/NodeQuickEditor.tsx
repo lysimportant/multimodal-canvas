@@ -42,6 +42,7 @@ import {
   DEFAULT_GENERATION_COUNT,
   GENERATION_COUNT_MAX,
   displayVideoMode,
+  extractMidjourneyPromptParameters,
   ImageOutputParameterError,
   isGeminiChatImageModel,
   isMidjourneyModel,
@@ -787,6 +788,76 @@ export function NodeQuickEditor({
    * 图片参数只有在用户明确编辑时收敛为 size 和原生 quality。
    * 只收敛明确编辑的字段和可完成转换的别名，保留未知档位与自定义比例。
    */
+  const applyImageAspectRatio = (next: Record<string, unknown>, value: string) => {
+    const legacyTier = imageSizeParameterAliases.some((alias) =>
+      /^\d+\s*[x×]\s*\d+$/i.test(normalizeCurrentOptionValue(parameters[alias])),
+    )
+      ? undefined
+      : imageResolutionTierLabel(compatibleImageOutputParameters?.resolution ?? '');
+    delete next.aspectRatio;
+    delete next.aspect_ratio;
+    delete next.ratio;
+    const longEdge = compatibleImageOutputParameters
+      ? Math.max(
+          compatibleImageOutputParameters.width ?? 0,
+          compatibleImageOutputParameters.height ?? 0,
+        ) || 1024
+      : 1024;
+    const canDeriveSize = compatibleImageOutputParameters?.width !== undefined;
+    const nextSize = canDeriveSize
+      ? (legacyTier ?? imageSizeForRatio(longEdge, value)?.size)
+      : undefined;
+    if (value.toLowerCase() === 'auto' && compatibleImageOutputParameters?.width !== undefined) {
+      for (const alias of imageSizeParameterAliases) {
+        const storedValue = normalizeCurrentOptionValue(next[alias]);
+        if (/^(?:\d+\s*[x×]\s*\d+|auto|[1-4]k)$/i.test(storedValue)) delete next[alias];
+      }
+      next.size = 'auto';
+      next.aspectRatio = value;
+    } else if (nextSize) {
+      for (const alias of ['size', 'image_size', 'imageSize']) delete next[alias];
+      next.size = nextSize;
+      if (/^[124]K$/.test(nextSize) || !aspectRatioOptions.some((option) => option.value === value))
+        next.aspectRatio = value;
+    } else if (value) {
+      next.aspectRatio = value;
+    }
+  };
+
+  const handleMidjourneyPaste = (
+    pastedText: string,
+    { isPromptEmpty }: { isPromptEmpty: boolean },
+  ): string => {
+    if (!showMidjourney || !isPromptEmpty || !onParametersChange) return pastedText;
+    const extracted = extractMidjourneyPromptParameters(pastedText);
+    if (!extracted.hasBindings) return pastedText;
+
+    const next: Record<string, unknown> = { ...parameters };
+    if (extracted.aspectRatio !== undefined) {
+      applyImageAspectRatio(next, extracted.aspectRatio);
+    }
+    const existingMj =
+      next.midjourney && typeof next.midjourney === 'object' && !Array.isArray(next.midjourney)
+        ? { ...(next.midjourney as Record<string, unknown>) }
+        : {};
+    Object.assign(existingMj, extracted.midjourney);
+    if (extracted.mode !== undefined) {
+      delete existingMj.raw;
+      delete existingMj.resolution;
+      delete existingMj.draft;
+      if (extracted.mode === 'raw') existingMj.raw = true;
+      else if (extracted.mode === 'hd') existingMj.resolution = 'hd';
+      else if (extracted.mode === 'draft') existingMj.draft = true;
+    }
+    if (Object.keys(existingMj).length > 0) {
+      next.midjourney = existingMj;
+    } else {
+      delete next.midjourney;
+    }
+    onParametersChange(canonicalImageParameters(next));
+    return extracted.cleanedPrompt;
+  };
+
   const updateImageParameter = (key: 'size' | 'aspectRatio' | 'quality', value: string) => {
     if (!onParametersChange) return;
     const currentSize = compatibleImageOutputParameters?.size;
@@ -809,37 +880,7 @@ export function NodeQuickEditor({
       }
     }
     if (key === 'aspectRatio') {
-      delete next.aspectRatio;
-      delete next.aspect_ratio;
-      delete next.ratio;
-      const longEdge = compatibleImageOutputParameters
-        ? Math.max(
-            compatibleImageOutputParameters.width ?? 0,
-            compatibleImageOutputParameters.height ?? 0,
-          ) || 1024
-        : 1024;
-      const canDeriveSize = compatibleImageOutputParameters?.width !== undefined;
-      const nextSize = canDeriveSize
-        ? (legacyTier ?? imageSizeForRatio(longEdge, value)?.size)
-        : undefined;
-      if (value.toLowerCase() === 'auto' && compatibleImageOutputParameters?.width !== undefined) {
-        for (const alias of imageSizeParameterAliases) {
-          const storedValue = normalizeCurrentOptionValue(next[alias]);
-          if (/^(?:\d+\s*[x×]\s*\d+|auto|[1-4]k)$/i.test(storedValue)) delete next[alias];
-        }
-        next.size = 'auto';
-        next.aspectRatio = value;
-      } else if (nextSize) {
-        for (const alias of ['size', 'image_size', 'imageSize']) delete next[alias];
-        next.size = nextSize;
-        if (
-          /^[124]K$/.test(nextSize) ||
-          !aspectRatioOptions.some((option) => option.value === value)
-        )
-          next.aspectRatio = value;
-      } else if (value) {
-        next.aspectRatio = value;
-      }
+      applyImageAspectRatio(next, value);
     }
     if (key === 'quality') {
       if (currentSize && /^(?:\d+x\d+|auto)$/i.test(currentSize))
@@ -908,6 +949,9 @@ export function NodeQuickEditor({
         ariaLabel={imageEditSource ? '图片修改要求' : '提示词'}
         onChange={onPromptDocumentChange ? undefined : onPromptChange}
         onDocumentChange={onPromptDocumentChange}
+        onTransformPastedText={
+          showMidjourney && onParametersChange ? handleMidjourneyPaste : undefined
+        }
         onUploadResource={onUploadResource}
         onResourceAttach={onResourceAttach}
         referencePickActive={referencePickActive}

@@ -56,6 +56,8 @@ type TextPromptEditorProps = {
   onResourceAttach?: (asset: Asset) => void;
   /** 查看提及资源详情的可选回调。 */
   onMentionDetails?: (mention: PromptMention, asset: Asset | undefined) => void;
+  /** 粘贴纯文本前的可选转换回调。 */
+  onTransformPastedText?: (pastedText: string, context: { isPromptEmpty: boolean }) => string;
   ariaLabel?: string;
   disabled?: boolean;
   className?: string;
@@ -90,6 +92,7 @@ export function TextPromptEditor({
   onUploadResource,
   onResourceAttach,
   onMentionDetails,
+  onTransformPastedText,
   ariaLabel,
   disabled,
   className,
@@ -159,6 +162,7 @@ export function TextPromptEditor({
         onUploadResource={onUploadResource}
         onResourceAttach={onResourceAttach}
         onMentionDetails={onMentionDetails}
+        onTransformPastedText={onTransformPastedText}
         placeholder={placeholder}
         ariaLabel={ariaLabel}
         disabled={disabled}

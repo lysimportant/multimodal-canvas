@@ -130,6 +130,36 @@ describe('Midjourney New API image prompt mapping', () => {
     expect(record.parts).toEqual([{ order: 0, text: 'A lighthouse' }]);
   });
 
+  it('Midjourney 将比例面板值追加为 --ar，忽略 auto 且手写 --ar 优先', async () => {
+    const withRatio = snapshotFor({ aspectRatio: '3:2', midjourney: { stylize: 200 } });
+    const res1 = await send(withRatio, '/images/generations');
+    expect(JSON.parse(res1.body as string)).toEqual({
+      model: midjourneyAlias,
+      prompt: 'A lighthouse --ar 3:2 --stylize 200',
+      aspect_ratio: '3:2',
+      n: 1,
+    });
+
+    const withAuto = snapshotFor({ aspectRatio: 'auto' });
+    const res2 = await send(withAuto, '/images/generations');
+    expect(JSON.parse(res2.body as string)).toEqual({
+      model: midjourneyAlias,
+      prompt: 'A lighthouse',
+      size: 'auto',
+      n: 1,
+    });
+
+    const withManualAr = snapshotFor({ aspectRatio: '16:9' });
+    withManualAr.nodes[0]!.data.prompt = 'A lighthouse --ar 1:1';
+    const res3 = await send(withManualAr, '/images/generations');
+    expect(JSON.parse(res3.body as string)).toEqual({
+      model: midjourneyAlias,
+      prompt: 'A lighthouse --ar 1:1',
+      aspect_ratio: '16:9',
+      n: 1,
+    });
+  });
+
   it('从 Imagine 响应提取 task_id 与 midjourney_action，并发送 U1/V2 动作请求且不泄露内部对象', async () => {
     const fetchImpl = vi
       .fn<typeof fetch>()

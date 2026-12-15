@@ -193,7 +193,7 @@
 /* 柔和渐变负责氛围，玻璃质感面板承载清晰的运行信息。 */
 .flow-node-generation-card {
   --generation-gradient: linear-gradient(135deg, #a8e5d3 0%, #d9f2ec 48%, #c7d5f8 100%);
-  --generation-panel: color-mix(in srgb, var(--mc-surface, #fff) 78%, transparent);
+  --generation-panel: color-mix(in srgb, var(--mc-surface, #fff) 56%, transparent);
   --generation-stop-text: #963f32;
   --generation-stop-icon: #b44b3b;
   --generation-stop-bg: color-mix(in srgb, var(--mc-surface, #fff) 88%, #fff 12%);
@@ -205,7 +205,7 @@
 
 :is([data-theme='dark'], [data-theme='midnight']) .flow-node-generation-card {
   --generation-gradient: linear-gradient(135deg, #174e4a 0%, #1a343d 48%, #34395f 100%);
-  --generation-panel: color-mix(in srgb, #101826 82%, transparent);
+  --generation-panel: color-mix(in srgb, #101826 58%, transparent);
   --generation-stop-text: #ffd1c8;
   --generation-stop-icon: #ff9e91;
   --generation-stop-bg: color-mix(in srgb, #522722 38%, var(--mc-surface, #1a2028));

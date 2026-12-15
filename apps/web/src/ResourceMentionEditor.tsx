@@ -115,6 +115,8 @@ export type ResourceMentionEditorProps = {
   onResourceAttach?: (asset: Asset) => void;
   /** 提及详情按钮的可选回调。 */
   onMentionDetails?: (mention: PromptMention, asset: Asset | undefined) => void;
+  /** 粘贴纯文本前的可选转换回调。 */
+  onTransformPastedText?: (pastedText: string, context: { isPromptEmpty: boolean }) => string;
   placeholder?: string;
   /** 文本框的无障碍名称；外层已有 label 时可以省略。 */
   ariaLabel?: string;
@@ -191,6 +193,7 @@ export function ResourceMentionEditor({
   onUploadResource,
   onResourceAttach,
   onMentionDetails,
+  onTransformPastedText,
   placeholder = '输入提示词',
   ariaLabel,
   disabled = false,
@@ -1852,6 +1855,7 @@ export function ResourceMentionEditor({
           onKeyDown={handleKeyDown}
           onKeyUp={handleKeyUp}
           onInputIntent={handleInputIntent}
+          onTransformPastedText={onTransformPastedText}
           onScroll={() => pickerPopoverRef.current?.forceAlign()}
           placeholder={placeholder}
           ariaLabel={ariaLabel}

@@ -5631,4 +5631,119 @@ describe('用户选择由上游判断模型能力', () => {
       mjUpscaleNode.data.parameters?.midjourneyOperation,
     );
   });
+
+  it('Midjourney 空白提示词框与全选覆盖粘贴时自动绑定参数到面板并保留未出现项', async () => {
+    const onParametersChange = vi.fn();
+    const onPromptChange = vi.fn();
+    const mjBlankNode: AssetFlowNode = {
+      ...imageNode,
+      data: {
+        ...imageNode.data,
+        modelAlias: 'mj_imagine',
+        prompt: '',
+        parameters: { aspectRatio: '16:9', midjourney: { chaos: 15 } },
+      },
+    };
+    const { rerender } = renderRaw(
+      <NodeQuickEditor
+        {...makeProps({
+          node: mjBlankNode,
+          models: [
+            { id: 'mj_imagine', name: 'mj_imagine', mediaTypes: ['image'] },
+            { id: 'gpt-image-1', name: 'gpt-image-1', mediaTypes: ['image'] },
+          ],
+          onPromptChange,
+          onParametersChange,
+        })}
+      />,
+    );
+
+    const textbox = screen.getByRole('textbox', { name: '提示词' }) as HTMLTextAreaElement;
+    fireEvent.paste(textbox, {
+      clipboardData: {
+        getData: () =>
+          'Character turnaround sheet --ar 3:2 --v 8.2 --raw --stylize 200 --w 300 --q 0.5 --p mycode --no different face',
+      },
+    });
+    expect(onParametersChange).toHaveBeenLastCalledWith({
+      aspectRatio: '3:2',
+      midjourney: {
+        chaos: 15,
+        stylize: 200,
+        weird: 300,
+        quality: 0.5,
+        profile: 'mycode',
+        raw: true,
+      },
+    });
+    expect(onPromptChange).toHaveBeenLastCalledWith(
+      'Character turnaround sheet --v 8.2 --no different face',
+    );
+    expect(textbox.value).toBe('Character turnaround sheet --v 8.2 --no different face');
+
+    // 非空白框在末尾追加粘贴时，不覆盖已有面板参数
+    onParametersChange.mockClear();
+    const mjFilledNode: AssetFlowNode = {
+      ...mjBlankNode,
+      data: {
+        ...mjBlankNode.data,
+        prompt: 'Existing prompt',
+        parameters: { aspectRatio: '3:2', midjourney: { stylize: 200 } },
+      },
+    };
+    rerender(
+      <NodeQuickEditor
+        {...makeProps({
+          node: mjFilledNode,
+          models: [
+            { id: 'mj_imagine', name: 'mj_imagine', mediaTypes: ['image'] },
+            { id: 'gpt-image-1', name: 'gpt-image-1', mediaTypes: ['image'] },
+          ],
+          onPromptChange,
+          onParametersChange,
+        })}
+      />,
+    );
+    const filledTextbox = screen.getByRole('textbox', { name: '提示词' }) as HTMLTextAreaElement;
+    filledTextbox.setSelectionRange(filledTextbox.value.length, filledTextbox.value.length);
+    fireEvent.paste(filledTextbox, {
+      clipboardData: { getData: () => ' --ar 1:1 --s 50' },
+    });
+    expect(onParametersChange).not.toHaveBeenCalled();
+
+    // 全选替换粘贴视为空白覆盖，自动绑定新参数
+    filledTextbox.setSelectionRange(0, filledTextbox.value.length);
+    fireEvent.paste(filledTextbox, {
+      clipboardData: { getData: () => 'Replaced --ar 9:16 --hd' },
+    });
+    expect(onParametersChange).toHaveBeenLastCalledWith({
+      aspectRatio: '9:16',
+      midjourney: { stylize: 200, resolution: 'hd' },
+    });
+    expect(onPromptChange).toHaveBeenLastCalledWith('Replaced');
+
+    // 非 MJ 模型空白框粘贴不提取 MJ 参数
+    onParametersChange.mockClear();
+    rerender(
+      <NodeQuickEditor
+        {...makeProps({
+          node: {
+            ...mjBlankNode,
+            data: { ...mjBlankNode.data, modelAlias: 'gpt-image-1', prompt: '', parameters: {} },
+          },
+          models: [
+            { id: 'mj_imagine', name: 'mj_imagine', mediaTypes: ['image'] },
+            { id: 'gpt-image-1', name: 'gpt-image-1', mediaTypes: ['image'] },
+          ],
+          onPromptChange,
+          onParametersChange,
+        })}
+      />,
+    );
+    const nonMjTextbox = screen.getByRole('textbox', { name: '提示词' }) as HTMLTextAreaElement;
+    fireEvent.paste(nonMjTextbox, {
+      clipboardData: { getData: () => 'A cat --ar 3:2 --raw' },
+    });
+    expect(onParametersChange).not.toHaveBeenCalled();
+  });
 });

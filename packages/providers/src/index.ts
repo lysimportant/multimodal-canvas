@@ -6662,7 +6662,13 @@ function mapImageGenerationInputs(
       : connectedPrompt || promptSource.value;
   return {
     prompt: isMidjourneyModel(snapshot.modelAlias)
-      ? applyMidjourneyPrompt(prompt, snapshot.parameters.midjourney)
+      ? applyMidjourneyPrompt(
+          prompt,
+          snapshot.parameters.midjourney,
+          snapshot.parameters.aspectRatio ??
+            snapshot.parameters.aspect_ratio ??
+            snapshot.parameters.ratio,
+        )
       : prompt,
     images: orderedImages,
   };
