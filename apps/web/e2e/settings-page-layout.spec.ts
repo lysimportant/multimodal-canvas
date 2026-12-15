@@ -58,6 +58,14 @@ const fixtureProject = {
   updatedAt: '2026-09-21T00:00:00.000Z',
 };
 
+/** 从画布账户悬浮菜单打开设置对话框。 */
+async function openCanvasSettings(page: Page) {
+  await page.getByRole('button', { name: '账户菜单', exact: true }).hover();
+  const menu = page.getByRole('menu', { name: '账户操作', exact: true });
+  await expect(menu).toBeVisible();
+  await menu.getByRole('menuitem', { name: '设置', exact: true }).click();
+}
+
 /** 空画布没有媒体、节点或运行任务，打开设置不应产生写请求。 */
 const fixtureCanvas = { revision: 0, nodes: [], edges: [], groups: [] };
 
@@ -456,7 +464,7 @@ for (const theme of ['eye-care', 'light', 'dark', 'sepia', 'contrast']) {
       } else {
         await page.goto(`/projects/${fixtureProject.id}`);
         await expect(page.locator('.react-flow')).toBeVisible();
-        await page.getByRole('button', { name: '打开设置', exact: true }).click();
+        await openCanvasSettings(page);
       }
       await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
       const panel =

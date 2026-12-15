@@ -46,7 +46,6 @@ import {
   Square,
   Undo2,
   Upload,
-  UserCircle,
   Video,
   X,
 } from 'lucide-react';
@@ -1004,7 +1003,7 @@ export function WorkspaceApp({
     currentViewportMemoryKey === hydratedViewportMemoryKey
       ? currentViewportMemoryKey
       : undefined;
-  const settingsTriggerRef = useRef<HTMLButtonElement>(null);
+  const accountMenuTriggerRef = useRef<HTMLButtonElement>(null);
   const commandPaletteTriggerRef = useRef<HTMLButtonElement>(null);
   const uploadInputRef = useRef<FilePickerHandle>(null);
   const canvasCenterPositionRef = useRef<{ x: number; y: number } | null>(null);
@@ -1189,7 +1188,7 @@ export function WorkspaceApp({
 
   useEffect(() => {
     if (settingsWasOpenRef.current && !showSettings) {
-      const trigger = isMobileWorkspace ? mobileMenuTriggerRef : settingsTriggerRef;
+      const trigger = isMobileWorkspace ? mobileMenuTriggerRef : accountMenuTriggerRef;
       trigger.current?.focus();
     }
     settingsWasOpenRef.current = showSettings;
@@ -7061,123 +7060,211 @@ export function WorkspaceApp({
                   <Bot size={16} aria-hidden="true" />
                 </UiButton>
               </div>
-              <UiButton
-                type="button"
-                className="icon-button"
-                aria-label="打开设置"
-                title="设置"
-                onClick={() => {
-                  setShowMobileMenu(false);
-                  setShowSettings(true);
-                }}
-                ref={settingsTriggerRef}
-              >
-                <Settings size={16} />
-              </UiButton>
+              {isMobileWorkspace && (
+                <UiButton
+                  type="button"
+                  className="icon-button"
+                  aria-label="打开设置"
+                  title="设置"
+                  onClick={() => {
+                    setShowMobileMenu(false);
+                    setShowSettings(true);
+                  }}
+                >
+                  <Settings size={16} />
+                </UiButton>
+              )}
               <AccountMenu
                 projectId={projectId}
                 user={authUser}
                 onRequestLogin={onRequestLogin}
                 onLogout={onLoggedOut}
                 onNavigate={handlePageNavigation}
+                triggerRef={accountMenuTriggerRef}
+                actions={
+                  isMobileWorkspace
+                    ? []
+                    : [
+                        {
+                          key: 'settings',
+                          label: '设置',
+                          icon: <Settings size={15} aria-hidden="true" />,
+                          title: '设置',
+                          onSelect: () => {
+                            setShowMobileMenu(false);
+                            setShowSettings(true);
+                          },
+                        },
+                        {
+                          key: 'export-workflow',
+                          label: '导出工作流 JSON',
+                          icon: <FileText size={15} aria-hidden="true" />,
+                          title: '节点、连线和运行元数据',
+                          disabled: isExporting || !projectId,
+                          onSelect: () => {
+                            setShowMobileMenu(false);
+                            void exportProject('workflow');
+                          },
+                        },
+                        {
+                          key: 'export-results',
+                          label: '导出结果 ZIP',
+                          icon: <Archive size={15} aria-hidden="true" />,
+                          title: '工作流、清单和生成结果文件',
+                          disabled: isExporting || !projectId,
+                          onSelect: () => {
+                            setShowMobileMenu(false);
+                            void exportProject('results');
+                          },
+                        },
+                        {
+                          key: 'run-selected-node',
+                          label: selectedRunControl.stopRequested
+                            ? '停止中'
+                            : selectedNodeBusy && selectedRunControl.stoppable
+                              ? '停止'
+                              : selectedNodeBusy
+                                ? '运行中'
+                                : '运行',
+                          icon: selectedRunControl.stopRequested ? (
+                            <LoaderCircle className="spin" size={15} aria-hidden="true" />
+                          ) : selectedNodeBusy && selectedRunControl.stoppable ? (
+                            <Square size={15} aria-hidden="true" />
+                          ) : selectedNodeBusy ? (
+                            <LoaderCircle className="spin" size={15} aria-hidden="true" />
+                          ) : (
+                            <Play size={15} aria-hidden="true" />
+                          ),
+                          title:
+                            selectedNodeBusy && selectedRunControl.stoppable
+                              ? '仅在请求尚未发送到上游时停止；已受理的视频会继续等待终态'
+                              : selectedNode
+                                ? '运行选中的节点'
+                                : '先选择要运行的节点',
+                          disabled:
+                            !selectedNode ||
+                            selectedRunControl.stopRequested ||
+                            (!selectedRunControl.stoppable &&
+                              (selectedNode.data.enabled === false || selectedNodeBusy)),
+                          onSelect: () => {
+                            setShowMobileMenu(false);
+                            if (!selectedNode) return;
+                            if (selectedNodeBusy && selectedRunControl.stoppable)
+                              requestStopNode(selectedNode.id);
+                            else
+                              void runNode(
+                                selectedNode,
+                                'sameNode',
+                                undefined,
+                                undefined,
+                                'keyboard-shortcut',
+                              );
+                          },
+                        },
+                      ]
+                }
               />
-              <Dropdown
-                open={showExportMenu}
-                onOpenChange={setShowExportMenu}
-                trigger={['click']}
-                autoFocus
-                destroyOnHidden
-                styles={{ root: { minWidth: 236 } }}
-                menu={{
-                  id: 'project-export-menu',
-                  'aria-label': '导出选项',
-                  items: [
-                    {
-                      key: 'workflow',
-                      label: '导出工作流 JSON',
-                      title: '节点、连线和运行元数据',
-                      icon: <FileText size={15} aria-hidden="true" />,
-                      disabled: isExporting,
-                      onClick: () => void exportProject('workflow'),
-                    },
-                    {
-                      key: 'results',
-                      label: '导出结果 ZIP',
-                      title: '工作流、清单和生成结果文件',
-                      icon: <Archive size={15} aria-hidden="true" />,
-                      disabled: isExporting,
-                      onClick: () => void exportProject('results'),
-                    },
-                  ],
-                }}
-              >
-                <UiButton
-                  type="button"
-                  className="button button-secondary"
-                  aria-haspopup="menu"
-                  aria-expanded={showExportMenu}
-                  aria-controls="project-export-menu"
-                  aria-busy={isExporting}
-                  disabled={isExporting || !projectId}
-                  title={!projectId ? '项目加载后可导出' : '导出工作流或结果'}
-                >
-                  {isExporting ? (
-                    <LoaderCircle className="spin" size={15} />
-                  ) : (
-                    <Download size={15} />
-                  )}
-                  {isExporting ? '导出中' : '导出'}
-                  <ChevronDown size={13} aria-hidden="true" />
-                </UiButton>
-              </Dropdown>
-              <UiButton
-                type="button"
-                className="button button-primary"
-                disabled={
-                  !selectedNode ||
-                  selectedRunControl.stopRequested ||
-                  (!selectedRunControl.stoppable &&
-                    (selectedNode.data.enabled === false || selectedNodeBusy))
-                }
-                onClick={() => {
-                  setShowMobileMenu(false);
-                  if (!selectedNode) return;
-                  if (selectedNodeBusy && selectedRunControl.stoppable)
-                    requestStopNode(selectedNode.id);
-                  else
-                    void runNode(
-                      selectedNode,
-                      'sameNode',
-                      undefined,
-                      undefined,
-                      'keyboard-shortcut',
-                    );
-                }}
-                title={
-                  selectedNodeBusy && selectedRunControl.stoppable
-                    ? '仅在请求尚未发送到上游时停止；已受理的视频会继续等待终态'
-                    : selectedNode
-                      ? '运行选中的节点'
-                      : '先选择要运行的节点'
-                }
-              >
-                {selectedRunControl.stopRequested ? (
-                  <LoaderCircle className="spin" size={15} />
-                ) : selectedNodeBusy && selectedRunControl.stoppable ? (
-                  <Square size={15} />
-                ) : selectedNodeBusy ? (
-                  <LoaderCircle className="spin" size={15} />
-                ) : (
-                  <Play size={15} />
-                )}
-                {selectedRunControl.stopRequested
-                  ? '停止中'
-                  : selectedNodeBusy && selectedRunControl.stoppable
-                    ? '停止'
-                    : selectedNodeBusy
-                      ? '运行中'
-                      : '运行'}
-              </UiButton>
+              {isMobileWorkspace && (
+                <>
+                  <Dropdown
+                    open={showExportMenu}
+                    onOpenChange={setShowExportMenu}
+                    trigger={['click']}
+                    autoFocus
+                    destroyOnHidden
+                    styles={{ root: { minWidth: 236 } }}
+                    menu={{
+                      id: 'project-export-menu',
+                      'aria-label': '导出选项',
+                      items: [
+                        {
+                          key: 'workflow',
+                          label: '导出工作流 JSON',
+                          title: '节点、连线和运行元数据',
+                          icon: <FileText size={15} aria-hidden="true" />,
+                          disabled: isExporting,
+                          onClick: () => void exportProject('workflow'),
+                        },
+                        {
+                          key: 'results',
+                          label: '导出结果 ZIP',
+                          title: '工作流、清单和生成结果文件',
+                          icon: <Archive size={15} aria-hidden="true" />,
+                          disabled: isExporting,
+                          onClick: () => void exportProject('results'),
+                        },
+                      ],
+                    }}
+                  >
+                    <UiButton
+                      type="button"
+                      className="button button-secondary"
+                      aria-haspopup="menu"
+                      aria-expanded={showExportMenu}
+                      aria-controls="project-export-menu"
+                      aria-busy={isExporting}
+                      disabled={isExporting || !projectId}
+                      title={!projectId ? '项目加载后可导出' : '导出工作流或结果'}
+                    >
+                      {isExporting ? (
+                        <LoaderCircle className="spin" size={15} />
+                      ) : (
+                        <Download size={15} />
+                      )}
+                      {isExporting ? '导出中' : '导出'}
+                      <ChevronDown size={13} aria-hidden="true" />
+                    </UiButton>
+                  </Dropdown>
+                  <UiButton
+                    type="button"
+                    className="button button-primary"
+                    disabled={
+                      !selectedNode ||
+                      selectedRunControl.stopRequested ||
+                      (!selectedRunControl.stoppable &&
+                        (selectedNode.data.enabled === false || selectedNodeBusy))
+                    }
+                    onClick={() => {
+                      setShowMobileMenu(false);
+                      if (!selectedNode) return;
+                      if (selectedNodeBusy && selectedRunControl.stoppable)
+                        requestStopNode(selectedNode.id);
+                      else
+                        void runNode(
+                          selectedNode,
+                          'sameNode',
+                          undefined,
+                          undefined,
+                          'keyboard-shortcut',
+                        );
+                    }}
+                    title={
+                      selectedNodeBusy && selectedRunControl.stoppable
+                        ? '仅在请求尚未发送到上游时停止；已受理的视频会继续等待终态'
+                        : selectedNode
+                          ? '运行选中的节点'
+                          : '先选择要运行的节点'
+                    }
+                  >
+                    {selectedRunControl.stopRequested ? (
+                      <LoaderCircle className="spin" size={15} />
+                    ) : selectedNodeBusy && selectedRunControl.stoppable ? (
+                      <Square size={15} />
+                    ) : selectedNodeBusy ? (
+                      <LoaderCircle className="spin" size={15} />
+                    ) : (
+                      <Play size={15} />
+                    )}
+                    {selectedRunControl.stopRequested
+                      ? '停止中'
+                      : selectedNodeBusy && selectedRunControl.stoppable
+                        ? '停止'
+                        : selectedNodeBusy
+                          ? '运行中'
+                          : '运行'}
+                  </UiButton>
+                </>
+              )}
             </div>
           </MobileWorkspacePanel>
         </header>

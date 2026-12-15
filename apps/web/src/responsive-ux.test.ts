@@ -9,6 +9,11 @@ const nodeQuickEditorCss = readFileSync(
   'utf8',
 );
 const normalizedNodeQuickEditorCss = nodeQuickEditorCss.replace(/\s+/g, ' ');
+const creditsCss = readFileSync(
+  resolve(process.cwd(), 'src/navigation/user-credits-badge.css'),
+  'utf8',
+);
+const normalizedCreditsCss = creditsCss.replace(/\s+/g, ' ');
 
 describe('responsive UX CSS contracts', () => {
   it('仅可见的增强光标隐藏原生 caret，并支持减少动态效果', () => {
@@ -127,6 +132,16 @@ describe('responsive UX CSS contracts', () => {
   it('keeps the top editing controls on one visual layer', () => {
     expect(normalizedCss).toMatch(
       /\.topbar-tool-cluster,[\s\S]*?\.topbar-background-picker,[\s\S]*?box-shadow: none;/,
+    );
+  });
+
+  it('画布积分常显，并用渐变文字区分积分数值', () => {
+    expect(normalizedCss).not.toContain('.topbar-right-cluster > :first-child');
+    expect(normalizedCreditsCss).toMatch(
+      /\.mc-user-credits-value \{[^}]*background-image: linear-gradient\([^;]+\);[^}]*background-clip: text;[^}]*color: transparent;[^}]*-webkit-background-clip: text;[^}]*-webkit-text-fill-color: transparent;/,
+    );
+    expect(normalizedCreditsCss).toMatch(
+      /\.app-shell\[data-theme='dark'\] \.mc-user-credits-value \{[^}]*background-image: linear-gradient\(/,
     );
   });
 

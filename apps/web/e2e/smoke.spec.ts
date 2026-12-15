@@ -1981,13 +1981,21 @@ for (const width of [1440, 1024, 390]) {
   });
 }
 
+async function openSettingsFromAccountMenu(page: Page) {
+  const trigger = page.getByRole('button', { name: '账户菜单', exact: true });
+  await trigger.hover();
+  const menu = page.getByRole('menu', { name: '账户操作', exact: true });
+  await expect(menu).toBeVisible();
+  await menu.getByRole('menuitem', { name: '设置', exact: true }).click();
+  return trigger;
+}
+
 test('settings are truly modal and contained on desktop and narrow viewports', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 760 });
   await page.goto(projectPath);
   await selectTheme(page, '深色');
 
-  const trigger = page.getByRole('button', { name: '打开设置' });
-  await trigger.click();
+  const trigger = await openSettingsFromAccountMenu(page);
   let dialog = page.getByRole('dialog', { name: 'New API 与模型' });
   let overlay = page.locator('.settings-backdrop');
   await expect(dialog).toBeVisible();
@@ -2033,7 +2041,7 @@ test('settings are truly modal and contained on desktop and narrow viewports', a
     ),
   ).toBe(false);
 
-  await trigger.click();
+  await openSettingsFromAccountMenu(page);
   dialog = page.getByRole('dialog', { name: 'New API 与模型' });
   const defaultsTab = dialog.getByRole('tab', { name: '节点默认' });
   await defaultsTab.focus();
@@ -2048,8 +2056,10 @@ test('settings are truly modal and contained on desktop and narrow viewports', a
   for (const width of [390, 320]) {
     await page.setViewportSize({ width, height: 640 });
     await page.goto(projectPath);
-    const narrowTrigger = page.getByRole('button', { name: '打开设置' });
-    await narrowTrigger.click();
+    const canvasMenuTrigger = page.getByRole('button', { name: '打开画布菜单', exact: true });
+    await canvasMenuTrigger.click();
+    const canvasMenu = page.getByRole('dialog', { name: '画布菜单', exact: true });
+    await canvasMenu.getByRole('button', { name: '打开设置', exact: true }).click();
     dialog = page.getByRole('dialog', { name: 'New API 与模型' });
     overlay = page.locator('.settings-backdrop');
     await expect(dialog).toBeVisible();
@@ -2096,7 +2106,7 @@ test('settings are truly modal and contained on desktop and narrow viewports', a
     expect(await dialog.locator('.settings-header').boundingBox()).toEqual(headerBefore);
     await page.keyboard.press('Escape');
     await expect(dialog).toHaveCount(0);
-    await expect(narrowTrigger).toBeFocused();
+    await expect(canvasMenuTrigger).toBeFocused();
   }
 });
 
@@ -3465,7 +3475,7 @@ test('普通输入节点放大编辑器将滚动限制在窗口内部', async ({
 
 test('设置展示 New API 分组和四类默认模型，节点按显式所选模型运行', async ({ page }) => {
   await page.goto(projectPath);
-  await page.getByRole('button', { name: '打开设置' }).click();
+  await openSettingsFromAccountMenu(page);
 
   const dialog = page.getByRole('dialog', { name: 'New API 与模型' });
   await expect(dialog).toBeVisible();

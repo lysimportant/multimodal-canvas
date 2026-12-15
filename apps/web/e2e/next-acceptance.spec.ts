@@ -372,6 +372,14 @@ async function openCanvas(page: Page) {
   await expect(page.locator('.canvas-group')).toHaveCount(1);
 }
 
+/** 从账户悬浮菜单打开画布设置。 */
+async function openCanvasSettings(page: Page) {
+  await page.getByRole('button', { name: '账户菜单', exact: true }).hover();
+  const menu = page.getByRole('menu', { name: '账户操作', exact: true });
+  await expect(menu).toBeVisible();
+  await menu.getByRole('menuitem', { name: '设置', exact: true }).click();
+}
+
 /** 鼠标拖动指定区域；偏移量为屏幕像素。 */
 async function drag(page: Page, locator: Locator, dx: number, dy: number) {
   const box = await locator.boundingBox();
@@ -455,7 +463,7 @@ test('设置：宽版展示账号分组并保存四类项目默认', async ({ pa
   const fixture = await installFixture(page);
   await page.setViewportSize({ width: 1440, height: 900 });
   await openCanvas(page);
-  await page.getByRole('button', { name: '打开设置', exact: true }).click();
+  await openCanvasSettings(page);
   const dialog = page.getByRole('dialog', { name: 'New API 与模型', exact: true });
   await expect(dialog).toBeVisible();
   expect((await dialog.boundingBox())!.width).toBeGreaterThan(900);
@@ -610,7 +618,7 @@ test('联合流程：分组模型默认、生成、摘要、分组、清理、�
   await page.getByRole('button', { name: '节点工具', exact: true }).hover();
   await page.getByRole('button', { name: '新建分组', exact: true }).click();
   await expect(page.locator('.canvas-group')).toHaveCount(2);
-  await page.getByRole('button', { name: '打开设置', exact: true }).click();
+  await openCanvasSettings(page);
   const settings = page.getByRole('dialog', { name: 'New API 与模型', exact: true });
   await settings.getByRole('tab', { name: '节点默认', exact: true }).click();
   await settings.getByRole('button', { name: '当前项目', exact: true }).click();
@@ -854,7 +862,7 @@ for (const viewport of [
       await appearance.getByRole('button', { name: theme, exact: true }).click();
       await page.keyboard.press('Escape');
       await page.screenshot({ path: testInfo.outputPath('canvas.png') });
-      await page.getByRole('button', { name: '打开设置', exact: true }).click();
+      await openCanvasSettings(page);
       const settings = page.getByRole('dialog', { name: 'New API 与模型', exact: true });
       await settings.getByRole('tab', { name: '节点默认', exact: true }).click();
       const bounds = await settings.boundingBox();

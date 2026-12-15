@@ -1746,7 +1746,11 @@ test('设置、Skill 和生成说明模态保留业务布局及嵌套关闭语�
     }),
   );
   await page.goto('/projects/' + project.id);
-  await page.getByRole('button', { name: '打开设置', exact: true }).click();
+  const accountTrigger = page.getByRole('button', { name: '账户菜单', exact: true });
+  await accountTrigger.hover();
+  const accountMenu = page.getByRole('menu', { name: '账户操作', exact: true });
+  await expect(accountMenu).toBeVisible();
+  await accountMenu.getByRole('menuitem', { name: '设置', exact: true }).click();
   const settings = page.getByRole('dialog', { name: 'New API 与模型', exact: true });
   await expect(settings).toHaveCSS('display', 'inline-flex');
   await expect(settings).toHaveCSS('width', '1080px');

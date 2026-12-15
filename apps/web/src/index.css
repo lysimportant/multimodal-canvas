@@ -5108,17 +5108,6 @@ textarea:focus-visible {
   pointer-events: auto;
 }
 
-/* 积分徽章渐变显示 */
-.topbar-right-cluster > :first-child {
-  opacity: 0;
-  transition: opacity 320ms ease-out;
-}
-
-.topbar-actions:hover .topbar-right-cluster > :first-child,
-.topbar-right-cluster > :first-child:focus-within {
-  opacity: 1;
-}
-
 /* Agent 按钮保持图标样式 */
 .topbar-agent-button {
   min-width: 32px;

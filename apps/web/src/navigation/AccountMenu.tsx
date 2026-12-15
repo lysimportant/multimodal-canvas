@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
   type MouseEvent,
+  type RefObject,
   type ReactNode,
 } from 'react';
 import {
@@ -57,7 +58,39 @@ export type AccountMenuProps = AccountActions & {
   /** 当前画布或管理页面的返回项目来源。 */
   projectId?: string | null;
   onNavigate?: (href: string, event: MouseEvent<HTMLAnchorElement>) => void;
+  /** 外部面板关闭后需要恢复焦点时指向账户入口。 */
+  triggerRef?: RefObject<HTMLButtonElement | null>;
+  /** 额外展示在账户弹出菜单中的页面动作。 */
+  actions?: AccountMenuAction[];
 };
+
+/** 账户弹出菜单中的可选页面动作。 */
+export type AccountMenuAction = {
+  key: string;
+  label: string;
+  icon: ReactNode;
+  title?: string;
+  disabled?: boolean;
+  onSelect: () => void;
+};
+
+/** 显示账户资料中的头像；加载失败时保留可识别的默认账户图标。 */
+function AccountAvatar({ avatarUrl }: { avatarUrl?: string | null }) {
+  const [imageFailed, setImageFailed] = useState(false);
+
+  if (!avatarUrl || imageFailed) return <UserCircle size={17} aria-hidden="true" />;
+
+  return (
+    <img
+      className="mc-account-avatar"
+      src={avatarUrl}
+      alt=""
+      aria-hidden="true"
+      referrerPolicy="no-referrer"
+      onError={() => setImageFailed(true)}
+    />
+  );
+}
 
 /** 使用库菜单提供账户入口；链接保留新标签、来源项目和跳转前保存回调。 */
 export function AccountMenu({
@@ -66,6 +99,8 @@ export function AccountMenu({
   onLogout,
   onNavigate,
   projectId,
+  triggerRef,
+  actions = [],
 }: AccountMenuProps) {
   const [open, setOpen] = useState(false);
   const [logoutConfirmationOpen, setLogoutConfirmationOpen] = useState(false);
@@ -97,6 +132,7 @@ export function AccountMenu({
       <Button
         type="button"
         className="mc-navigation-icon-button mc-account-trigger"
+        ref={triggerRef}
         aria-label="登录账户"
         title="登录"
         onClick={onRequestLogin}
@@ -141,6 +177,20 @@ export function AccountMenu({
                 </div>
               ),
               children: [
+                ...actions.map((action) => ({
+                  key: `action:${action.key}`,
+                  icon: action.icon,
+                  label: action.label,
+                  title: action.title,
+                  disabled: action.disabled,
+                  onClick: () => {
+                    setOpen(false);
+                    action.onSelect();
+                  },
+                })),
+                ...(actions.length > 0
+                  ? [{ type: 'divider' as const, key: 'actions-divider' }]
+                  : []),
                 ...links.map(({ href, label, icon: Icon }) => ({
                   key: href,
                   icon: <Icon size={16} aria-hidden="true" />,
@@ -188,13 +238,14 @@ export function AccountMenu({
         <Button
           type="button"
           className="mc-navigation-icon-button mc-account-trigger"
+          ref={triggerRef}
           aria-label="账户菜单"
           title={`账户：${user.displayName ?? user.email}`}
           aria-haspopup="menu"
           aria-expanded={open}
           aria-controls={open ? menuId : undefined}
         >
-          <UserCircle size={17} aria-hidden="true" />
+          <AccountAvatar key={user.avatarUrl ?? 'fallback'} avatarUrl={user.avatarUrl} />
         </Button>
       </Dropdown>
       <Modal

@@ -1,6 +1,7 @@
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { createRef } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AccountMenu } from './AccountMenu';
 import type { AuthUser } from '../auth-client';
@@ -12,10 +13,67 @@ const user: AuthUser = {
   displayName: '测试用户',
   role: 'user',
   createdAt: '2026-01-01T00:00:00Z',
+  avatarUrl: 'https://newapi.example.test/avatar.png',
 };
 afterEach(cleanup);
 
 describe('账户菜单', () => {
+  it('在账户弹出菜单中执行传入动作，并保留禁用状态', async () => {
+    const actor = userEvent.setup();
+    const onSelect = vi.fn();
+    const triggerRef = createRef<HTMLButtonElement>();
+    render(
+      <AccountMenu
+        user={user}
+        onRequestLogin={vi.fn()}
+        onLogout={vi.fn()}
+        triggerRef={triggerRef}
+        actions={[
+          { key: 'settings', label: '设置', icon: <span aria-hidden="true">S</span>, onSelect },
+          {
+            key: 'run',
+            label: '运行选中节点',
+            icon: <span aria-hidden="true">R</span>,
+            disabled: true,
+            onSelect,
+          },
+        ]}
+      />,
+    );
+    const trigger = screen.getByRole('button', { name: '账户菜单' });
+    expect(triggerRef.current).toBe(trigger);
+
+    await actor.hover(trigger);
+    const settings = await screen.findByRole('menuitem', { name: '设置' });
+    const run = screen.getByRole('menuitem', { name: '运行选中节点' });
+    expect(run).toHaveAttribute('aria-disabled', 'true');
+    await actor.click(settings);
+
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(screen.queryByRole('menu', { name: '账户操作' })).not.toBeInTheDocument(),
+    );
+  });
+
+  it('显示用户头像；头像加载失败时回退到账户图标', async () => {
+    const actor = userEvent.setup();
+    const props = { onRequestLogin: vi.fn(), onLogout: vi.fn() };
+    const { rerender } = render(<AccountMenu user={{ ...user, avatarUrl: null }} {...props} />);
+    const trigger = screen.getByRole('button', { name: '账户菜单' });
+    expect(trigger.querySelector('svg')).toBeInTheDocument();
+
+    rerender(<AccountMenu user={user} {...props} />);
+    const avatar = trigger.querySelector('img');
+
+    expect(avatar).toHaveAttribute('src', user.avatarUrl);
+    expect(avatar).toHaveAttribute('referrerpolicy', 'no-referrer');
+    fireEvent.error(avatar!);
+    await waitFor(() => expect(trigger.querySelector('img')).not.toBeInTheDocument());
+    expect(trigger.querySelector('svg')).toBeInTheDocument();
+    await actor.hover(trigger);
+    await waitFor(() => expect(screen.getByRole('menu', { name: '账户操作' })).toBeVisible());
+  });
+
   it('退出登录取消时不注销，确认后只注销一次', async () => {
     const actor = userEvent.setup();
     const logout = vi.fn();

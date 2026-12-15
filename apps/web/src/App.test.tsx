@@ -386,6 +386,13 @@ async function renderCanvas(expectedEmptyNodes = 2) {
   return result;
 }
 
+/** 从账户悬浮菜单读取画布动作，菜单标签与当前选中节点状态保持一致。 */
+async function accountMenuAction(label: string) {
+  await userEvent.hover(screen.getByRole('button', { name: '账户菜单' }));
+  const menu = await screen.findByRole('menu', { name: '账户操作' });
+  return within(menu).getByRole('menuitem', { name: label });
+}
+
 /** 从画布统一停止入口打开确认窗口，不在确认前执行取消副作用。 */
 async function openStopConfirmation(nodeId: string) {
   act(() => view.canvas!.onStopNode?.(nodeId));
@@ -1386,6 +1393,27 @@ describe('App 资源抽屉集成', () => {
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/uploads/'))).toBe(false);
   });
 
+  it('画布右上角保留积分、Agent 和账户，设置、导出、运行位于账户悬浮菜单', async () => {
+    const user = userEvent.setup();
+    await renderCanvas();
+    const topbarActions = document.querySelector('.topbar-actions') as HTMLElement;
+    const accountTrigger = within(topbarActions).getByRole('button', { name: '账户菜单' });
+
+    expect(within(topbarActions).getByRole('button', { name: '连接 Agent' })).toBeInTheDocument();
+    expect(
+      within(topbarActions).queryByRole('button', { name: '打开设置' }),
+    ).not.toBeInTheDocument();
+    expect(within(topbarActions).queryByRole('button', { name: '导出' })).not.toBeInTheDocument();
+    expect(within(topbarActions).queryByRole('button', { name: '运行' })).not.toBeInTheDocument();
+
+    await user.hover(accountTrigger);
+    await waitFor(() => expect(screen.getByRole('menu', { name: '账户操作' })).toBeVisible());
+    expect(screen.getByRole('menuitem', { name: '设置' })).toBeVisible();
+    expect(screen.getByRole('menuitem', { name: '导出工作流 JSON' })).toBeVisible();
+    expect(screen.getByRole('menuitem', { name: '导出结果 ZIP' })).toBeVisible();
+    expect(screen.getByRole('menuitem', { name: '运行' })).toHaveAttribute('aria-disabled', 'true');
+  });
+
   it.each([
     [410, 'upload_expired', '上传会话已过期'],
     [504, undefined, '上传超时'],
@@ -1550,7 +1578,8 @@ describe('App 组件库迁移', () => {
     expect(requests).toHaveLength(1);
     expect(attempts.some((entry) => entry.operationId === requests[0]?.operationId)).toBe(true);
     expect(view.canvas!.busyNodeIds).toEqual(new Set(['a']));
-    expect(screen.getByRole('button', { name: '停止' })).toBeEnabled();
+    expect(await accountMenuAction('停止')).toBeEnabled();
+    await userEvent.keyboard('{Escape}');
     await userEvent.click(screen.getByRole('button', { name: '画布编辑工具' }));
     await userEvent.click(screen.getByRole('button', { name: '打开命令面板' }));
     expect(screen.getByRole('option', { name: /停止「图片生成节点」/ })).toBeEnabled();
@@ -1559,8 +1588,9 @@ describe('App 组件库迁移', () => {
     expect(screen.getByRole('option', { name: /运行「图片生成节点」/ })).toBeEnabled();
     fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-    expect(screen.getByRole('button', { name: '运行' })).toBeEnabled();
-    await userEvent.click(screen.getByRole('button', { name: '运行' }));
+    const runAction = await accountMenuAction('运行');
+    expect(runAction).not.toHaveAttribute('aria-disabled', 'true');
+    await userEvent.click(runAction);
     act(() => {
       view.canvas!.onRunNode(a);
       view.canvas!.onRunNode(b);
@@ -1603,13 +1633,13 @@ describe('App 组件库迁移', () => {
       await act(async () => {
         await view.canvas!.onRetryNode(a.id);
       });
-      const stop = screen.getByRole('button', {
-        name: status === 'cancel_requested' ? '停止中' : '停止',
-      });
-      if (status === 'cancel_requested') expect(stop).toBeDisabled();
-      else expect(stop).toBeEnabled();
+      const stop = await accountMenuAction(status === 'cancel_requested' ? '停止中' : '停止');
+      if (status === 'cancel_requested') expect(stop).toHaveAttribute('aria-disabled', 'true');
+      else expect(stop).not.toHaveAttribute('aria-disabled', 'true');
+      await userEvent.keyboard('{Escape}');
       act(() => view.canvas!.onNodeSelect(b));
-      expect(screen.getByRole('button', { name: '运行' })).toBeEnabled();
+      expect(await accountMenuAction('运行')).not.toHaveAttribute('aria-disabled', 'true');
+      await userEvent.keyboard('{Escape}');
       act(() => view.canvas!.onRunNode(b));
       await waitFor(() => expect(pending.posts).toEqual(['b']));
       const creates = fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST');
@@ -1652,7 +1682,8 @@ describe('App 组件库迁移', () => {
       await waitFor(() => expect(pending.posts).toEqual(['a']));
       expect(view.canvas!.nodes[0].data.runStatus).toBe(status);
       expect(view.canvas!.busyNodeIds).toEqual(new Set(['a']));
-      expect(screen.getByRole('button', { name: '停止' })).toBeEnabled();
+      expect(await accountMenuAction('停止')).not.toHaveAttribute('aria-disabled', 'true');
+      await userEvent.keyboard('{Escape}');
       act(() => {
         view.canvas!.onRunNode(a);
         view.canvas!.onNodeSelect(b);
@@ -3236,16 +3267,17 @@ describe('App 组件库迁移', () => {
   ])('导出菜单 %s 先保存后下载，保存失败不会导出', async (kind, label, accept) => {
     const user = userEvent.setup();
     await renderCanvas();
+    const accountTrigger = screen.getByRole('button', { name: '账户菜单' });
     saveFailure = '保存失败禁止导出';
     fillNode('empty-one', '需要保存的导出草稿');
-    await user.click(screen.getByRole('button', { name: '导出' }));
+    await user.hover(accountTrigger);
     await user.click(await screen.findByRole('menuitem', { name: label }));
     await screen.findByText('保存失败禁止导出');
     expect(exports.downloadProjectExport).not.toHaveBeenCalled();
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/export/'))).toBe(false);
     saveFailure = null;
     fetchMock.mockClear();
-    await user.click(screen.getByRole('button', { name: '导出' }));
+    await user.hover(accountTrigger);
     await user.click(await screen.findByRole('menuitem', { name: label }));
     await waitFor(() => expect(exports.downloadProjectExport).toHaveBeenCalledTimes(1));
     const saveIndex = fetchMock.mock.calls.findIndex(

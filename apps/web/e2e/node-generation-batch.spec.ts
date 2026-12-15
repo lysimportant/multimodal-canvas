@@ -772,7 +772,11 @@ test('目录能力不限制视频模型和 15、30、17 秒参数，只有明确
 test('设置默认数量仅作用于新建节点，已有节点仍为一份', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1600, height: 1000 });
   const fixture = await installFixture(page);
-  await page.getByRole('button', { name: '打开设置', exact: true }).click();
+  const accountTrigger = page.getByRole('button', { name: '账户菜单', exact: true });
+  await accountTrigger.hover();
+  const accountMenu = page.getByRole('menu', { name: '账户操作', exact: true });
+  await expect(accountMenu).toBeVisible();
+  await accountMenu.getByRole('menuitem', { name: '设置', exact: true }).click();
   const settings = page.getByRole('dialog', { name: 'New API 与模型', exact: true });
   await settings.getByRole('tab', { name: '节点默认', exact: true }).click();
   await settings.getByRole('spinbutton', { name: '新节点默认生成数量' }).fill('3');
