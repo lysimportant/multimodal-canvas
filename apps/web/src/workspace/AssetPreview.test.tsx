@@ -311,6 +311,45 @@ describe('AssetPreview', () => {
     expect(states.at(-1)).toBe('ready');
   });
 
+  it('引用预览保留图片真实加载文案和礼貌播报，成功后移除提示', () => {
+    const onLoadStateChange = vi.fn();
+    render(
+      <div className="resource-mention-dialog-preview is-image">
+        <AssetPreview
+          asset={makeAsset({
+            mediaType: 'image',
+            mimeType: 'image/png',
+            contentUrl: 'https://assets.example/mention-preview.png',
+          })}
+          mode="content"
+          onLoadStateChange={onLoadStateChange}
+        />
+      </div>,
+    );
+
+    expect(onLoadStateChange).toHaveBeenLastCalledWith('loading');
+    expect(screen.getByText('正在加载图片…')).toHaveAttribute('aria-live', 'polite');
+    expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
+
+    fireEvent.load(screen.getByRole('img'));
+    expect(onLoadStateChange).toHaveBeenLastCalledWith('ready');
+    expect(screen.queryByText('正在加载图片…')).not.toBeInTheDocument();
+  });
+
+  it('引用预览保留文字读取状态语义，不将装饰细条作为进度条', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('合成文字结果')));
+    render(
+      <div className="resource-mention-dialog-preview is-text">
+        <AssetPreview asset={makeAsset()} mode="content" />
+      </div>,
+    );
+
+    expect(screen.getByRole('status')).toHaveTextContent('正在读取文字结果…');
+    expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
+    expect(await screen.findByText('合成文字结果')).toBeInTheDocument();
+    expect(screen.queryByText('正在读取文字结果…')).not.toBeInTheDocument();
+  });
+
   it('缓存图片已解码时不重置为加载中，换图后重新等待加载事件', () => {
     const complete = vi.spyOn(HTMLImageElement.prototype, 'complete', 'get').mockReturnValue(true);
     const width = vi.spyOn(HTMLImageElement.prototype, 'naturalWidth', 'get').mockReturnValue(1);

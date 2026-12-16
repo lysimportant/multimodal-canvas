@@ -1143,3 +1143,87 @@
     opacity: 0;
   }
 }
+
+/* 仅引用行弹窗：用无进度含义的圆点和细条替换波浪，复用真实加载提示。 */
+.resource-mention-dialog-preview
+  :is(
+    .artifact-preview-loading,
+    .artifact-preview-text-pending,
+    .artifact-preview-file-pending,
+    .artifact-preview-state.artifact-preview-state-loading
+  ) {
+  --mention-preview-accent: var(--mc-accent, #18794e);
+  align-content: center;
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--mention-preview-accent) 14%, var(--mc-surface, #fff)),
+    var(--mc-surface, #fff) 50%,
+    color-mix(in srgb, #7688d8 17%, var(--mc-surface, #fff))
+  );
+  border-radius: 8px;
+  box-sizing: border-box;
+  color: var(--mc-text-strong, #172033);
+  display: grid;
+  gap: 7px 8px;
+  grid-template-columns: auto minmax(0, auto);
+  overflow-wrap: anywhere;
+  padding: 8px;
+
+  & > .spin[aria-hidden='true'] {
+    display: none;
+  }
+
+  &::before,
+  &::after {
+    animation: none;
+    border-radius: 999px;
+    content: '';
+    -webkit-mask: none;
+    mask: none;
+    opacity: 1;
+    position: static;
+    z-index: auto;
+  }
+
+  &::before {
+    background: var(--mention-preview-accent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--mention-preview-accent) 14%, transparent);
+    height: 6px;
+    width: 6px;
+  }
+
+  &::after {
+    background: linear-gradient(90deg, transparent, var(--mention-preview-accent), transparent)
+      center / 48% 100% no-repeat color-mix(in srgb, currentColor 12%, transparent);
+    grid-column: 1 / -1;
+    grid-row: 2;
+    height: 3px;
+    justify-self: center;
+    width: min(100%, 7rem);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    &::before {
+      animation: mention-preview-loading-pulse 1.8s ease-in-out infinite;
+    }
+
+    &::after {
+      animation: mention-preview-loading-sweep 1.6s ease-in-out infinite;
+    }
+  }
+}
+
+@keyframes mention-preview-loading-pulse {
+  50% {
+    opacity: 0.55;
+  }
+}
+
+@keyframes mention-preview-loading-sweep {
+  from {
+    background-position: -100% 0;
+  }
+  to {
+    background-position: 200% 0;
+  }
+}

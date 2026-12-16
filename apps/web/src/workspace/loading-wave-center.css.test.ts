@@ -72,3 +72,28 @@ describe('节点加载、占位居中与波浪动效样式契约', () => {
     expect(normalizedDragCss).toContain('body:has(.artifact-preview-viewer-backdrop) .canvas-area');
   });
 });
+
+it('仅引用行弹窗用主题渐变、圆点和细条替换波浪，并默认保持静止', () => {
+  const rule = artifactPreviewCss.match(
+    /^\.resource-mention-dialog-preview\s+:is\(([^)]*)\)\s*\{([\s\S]*?)^\}/m,
+  );
+  expect(rule?.[1]?.split(',').map((selector) => selector.trim())).toEqual([
+    '.artifact-preview-loading',
+    '.artifact-preview-text-pending',
+    '.artifact-preview-file-pending',
+    '.artifact-preview-state.artifact-preview-state-loading',
+  ]);
+  const body = rule?.[2]?.replace(/\s+/g, ' ');
+  expect(body).toMatch(/background: linear-gradient\([^}]*var\(--mc-surface,/);
+  expect(body).toContain('color: var(--mc-text-strong,');
+  expect(body).toContain('grid-template-columns: auto minmax(0, auto);');
+  expect(body).toContain('overflow-wrap: anywhere;');
+  expect(body).toMatch(/& > \.spin\[aria-hidden='true'\] \{ display: none; \}/);
+  expect(body).toMatch(
+    /&::before, &::after \{[^}]*animation: none;[^}]*mask: none;[^}]*opacity: 1;/,
+  );
+  expect(body).toContain('width: min(100%, 7rem);');
+  expect(body).toMatch(
+    /@media \(prefers-reduced-motion: no-preference\) \{ &::before \{ animation: mention-preview-loading-pulse[^}]*\} &::after \{ animation: mention-preview-loading-sweep/,
+  );
+});

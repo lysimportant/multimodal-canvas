@@ -2,7 +2,8 @@ import '@testing-library/jest-dom/vitest';
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useState } from 'react';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   renderPromptDocument,
   canvasDocumentSchema,
@@ -25,6 +26,7 @@ import { INLINE_REFERENCE, readInlinePrompt, selectInlinePrompt } from './Inline
 const view = vi.hoisted(() => ({ canvas: null as WorkflowCanvasProps | null }));
 vi.mock('./workspace/WorkflowCanvas', () => ({
   WorkflowCanvas: (props: WorkflowCanvasProps) => {
+    const [referencePickActive, setReferencePickActive] = useState(false);
     view.canvas = props;
     const target = props.nodes.find((node) => node.id === 'video-target');
     return target ? (
@@ -47,6 +49,8 @@ vi.mock('./workspace/WorkflowCanvas', () => ({
           props.onResourceRemove?.(resource, document, target.id)
         }
         onResourceAttach={(asset) => props.onResourceAttach?.(asset, target.id)}
+        referencePickActive={referencePickActive}
+        onReferencePickToggle={() => setReferencePickActive((active) => !active)}
         onUploadResource={props.onUploadResource}
         onDocumentChange={(document) => props.onPromptDocumentChange?.(document, target.id)}
         ariaLabel="提示词"
@@ -110,6 +114,7 @@ const session: auth.StoredAuthSession = {
 };
 /** 每项测试独立维护的模拟画布及请求记录。 */
 let canvas: CanvasDocument;
+let catalogImage: Asset;
 let fetchMock: ReturnType<typeof vi.fn<typeof fetch>>;
 /** 未声明请求必须导致测试失败，即使界面捕获了请求异常。 */
 let unexpectedRequests: string[];
@@ -284,7 +289,7 @@ function installApi() {
     if (path === '/v1/settings/ai') return Response.json({ settings: { defaultModels: {} } });
     if (path.endsWith('/models/defaults')) return Response.json({ defaults: {} });
     if (path === '/v1/prompt-skills') return Response.json({ skills: [] });
-    if (path === '/v1/assets' && method === 'GET') return Response.json({ assets: [image] });
+    if (path === '/v1/assets' && method === 'GET') return Response.json({ assets: [catalogImage] });
     if (
       [image.id, mansui.assetId].some((id) => path === '/v1/assets/' + id + '/access-url') &&
       method === 'POST'
@@ -316,6 +321,11 @@ function installApi() {
   vi.stubGlobal('fetch', fetchMock);
 }
 
+beforeAll(async () => {
+  // 与 App.test.tsx 一致，预加载真实工作区，避免首次编译占用界面查找的等待时间。
+  await Promise.all([import('./AppRouteShell'), import('./CanvasApplication')]);
+});
+
 beforeEach(() => {
   window.history.replaceState(null, '', '/projects/' + project.id);
   window.localStorage.clear();
@@ -325,6 +335,7 @@ beforeEach(() => {
   vi.spyOn(auth, 'fetchCurrentSession').mockResolvedValue(session);
   vi.spyOn(auth, 'openAuthEventStream').mockResolvedValue(undefined);
   canvas = initialCanvas();
+  catalogImage = image;
   unexpectedRequests = [];
   archivedRuns = [];
   allowRejectedSubmission = false;
@@ -338,6 +349,162 @@ afterEach(() => {
   vi.unstubAllGlobals();
   useWorkspacePreferences.setState(workspacePreferenceDefaults);
   expect(unexpectedRequests).toEqual([]);
+});
+
+/** 目录文件名与节点标题不同；节点回显固定 v2 而目录最新版为 v9。 */
+function setFileNamedSource() {
+  const source = canvas.nodes[0];
+  catalogImage = { ...image, name: '2.png' };
+  source.data = {
+    ...source.data,
+    label: '原始来源节点',
+    mode: 'source',
+    assetId: image.id,
+    mimeType: image.mimeType,
+    contentUrl: '/v1/assets/image-six/versions/2/content',
+  };
+  return {
+    source: source.id,
+    target: canvas.nodes[2].id,
+    sourceHandle: 'output:image',
+    targetHandle: 'input:referenceImage',
+  };
+}
+
+describe('视频手动连线名称继承', () => {
+  it.each([
+    ['先改名再连线', true, false, false],
+    ['先连线再改名', false, false, false],
+    ['已有裸连线', false, true, false],
+    ['旧连线保存了默认文件名', false, true, true],
+  ])(
+    '%s：引用行和打开的预览跟随节点，固定版本、正文和连线保持不变',
+    async (_scenario, renameFirst, hasExistingEdge, hasSavedName) => {
+      const connection = setFileNamedSource();
+      const target = canvas.nodes[2];
+      if (hasExistingEdge) {
+        canvas.edges.push({
+          id: 'manual-reference',
+          sourceNodeId: connection.source,
+          targetNodeId: connection.target,
+          sourceHandle: connection.sourceHandle,
+          targetHandle: connection.targetHandle,
+          order: 1,
+        });
+      }
+      if (hasSavedName) {
+        target.data.resourceRefs!.push({
+          id: 'ordered:' + createConnectedResourceReferenceId(connection.source, image.id),
+          name: '2.png',
+          assetId: image.id,
+          assetVersion: 2,
+          mediaType: 'image',
+        });
+      }
+      const before = structuredClone(target.data);
+      render(<App />);
+      await screen.findByRole('textbox', { name: '提示词' });
+      await waitFor(() => expect(view.canvas?.assets).toContainEqual(catalogImage));
+      const renameSource = (label: string) =>
+        act(() => view.canvas!.onNodeLabelChange!(connection.source, label));
+
+      if (renameFirst) renameSource('首次改名');
+      if (!hasExistingEdge) act(() => view.canvas!.onConnect(connection));
+      const edges = structuredClone(view.canvas!.edges);
+      expect(edges.map((edge) => edge.targetHandle)).toEqual([
+        'input:referenceImage',
+        'input:referenceImage',
+      ]);
+      const initialName = renameFirst ? '首次改名' : '原始来源节点';
+      const rowPrefix = `参考资源 ${hasSavedName ? 2 : 3}：`;
+      expect(screen.getByRole('article', { name: rowPrefix + initialName })).toBeVisible();
+      fireEvent.click(screen.getByRole('button', { name: '预览并命名 ' + initialName }));
+      const dialog = screen.getByRole('dialog', { name: '资源预览' });
+      const nameInput = within(dialog).getByRole('textbox', { name: '资源名称' });
+      expect(nameInput).toHaveValue(initialName);
+
+      renameSource('后续改名');
+      expect(nameInput).toHaveValue('后续改名');
+      fireEvent.click(within(dialog).getByRole('button', { name: '关闭' }));
+      expect(screen.getByRole('article', { name: rowPrefix + '后续改名' })).toBeVisible();
+      expect(screen.queryByRole('button', { name: '预览并命名 2.png' })).not.toBeInTheDocument();
+      expect(view.canvas!.nodes[2].data.promptDocument).toEqual(before.promptDocument);
+      expect(view.canvas!.nodes[2].data.resourceRefs).toEqual(before.resourceRefs);
+      expect(view.canvas!.edges).toEqual(edges);
+      expect(
+        collectConnectedPromptAssets(target.id, view.canvas!.nodes, edges, view.canvas!.assets),
+      ).toContainEqual(
+        expect.objectContaining({
+          id: image.id,
+          name: '2.png',
+          assetVersion: 2,
+          contentUrl: '/v1/assets/image-six/versions/2/content',
+        }),
+      );
+    },
+  );
+
+  it.each([
+    ['手动连线后主动保存别名', false],
+    ['按钮添加后默认名跟随、再主动保存别名', true],
+  ])('%s：来源改名不覆盖已保存的独立别名', async (_scenario, attach) => {
+    const connection = setFileNamedSource();
+    render(<App />);
+    await screen.findByRole('textbox', { name: '提示词' });
+    await waitFor(() => expect(view.canvas?.assets).toContainEqual(catalogImage));
+    if (attach) {
+      const button = screen.getByRole('button', { name: '添加参考资料' });
+      fireEvent.click(button);
+      expect(button).toHaveAttribute('aria-pressed', 'true');
+      // 画布布局已替换；用与真实拾取相同的回调选择来源节点。
+      await act(async () => {
+        await view.canvas!.onAddNodeReference!(connection.source, connection.target);
+      });
+      expect(view.canvas!.nodes[2].data.resourceRefs?.at(-1)).toMatchObject({
+        name: '原始来源节点',
+        attached: true,
+        assetId: image.id,
+        assetVersion: 2,
+      });
+    } else {
+      act(() => view.canvas!.onConnect(connection));
+    }
+    const edges = structuredClone(view.canvas!.edges);
+    const document = structuredClone(view.canvas!.nodes[2].data.promptDocument);
+    if (attach) {
+      const refs = view.canvas!.nodes[2].data.resourceRefs!;
+      act(() => view.canvas!.onResourceReorder!(refs, connection.target));
+      const orderedRefs = structuredClone(view.canvas!.nodes[2].data.resourceRefs!);
+      const sourceRefId =
+        'ordered:' + createConnectedResourceReferenceId(connection.source, image.id);
+      expect(orderedRefs.at(-1)?.id).toBe(sourceRefId);
+      act(() => view.canvas!.onNodeLabelChange!(connection.source, '添加后来源新名称'));
+      expect(view.canvas!.nodes[2].data.resourceRefs).toEqual(
+        orderedRefs.map((ref) =>
+          ref.id === sourceRefId ? { ...ref, name: '添加后来源新名称' } : ref,
+        ),
+      );
+    }
+    const nameBeforeAlias = attach ? '添加后来源新名称' : '原始来源节点';
+    fireEvent.click(screen.getByRole('button', { name: '预览并命名 ' + nameBeforeAlias }));
+    let dialog = screen.getByRole('dialog', { name: '资源预览' });
+    const nameInput = within(dialog).getByRole('textbox', { name: '资源名称' });
+    expect(nameInput).toHaveValue(nameBeforeAlias);
+    fireEvent.change(nameInput, {
+      target: { value: '视频独立别名' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存名称' }));
+    const refs = structuredClone(view.canvas!.nodes[2].data.resourceRefs);
+    expect(refs?.at(-1)).toMatchObject({ name: '视频独立别名', assetVersion: 2 });
+
+    act(() => view.canvas!.onNodeLabelChange!(connection.source, '来源节点新名称'));
+    expect(view.canvas!.nodes[2].data.resourceRefs).toEqual(refs);
+    expect(view.canvas!.nodes[2].data.promptDocument).toEqual(document);
+    expect(view.canvas!.edges).toEqual(edges);
+    fireEvent.click(screen.getByRole('button', { name: '预览并命名 视频独立别名' }));
+    dialog = screen.getByRole('dialog', { name: '资源预览' });
+    expect(within(dialog).getByRole('textbox', { name: '资源名称' })).toHaveValue('视频独立别名');
+  });
 });
 
 describe('连线资源别名同步到提示词', () => {

@@ -255,7 +255,7 @@ export function ResourceMentionEditor({
     scope: '',
   });
   const [resourceDialogId, setResourceDialogId] = useState<string | null>(null);
-  const [resourceNameDraft, setResourceNameDraft] = useState('');
+  const [resourceNameDraft, setResourceNameDraft] = useState<string | null>(null);
   const [resourceNameError, setResourceNameError] = useState<string | null>(null);
   const [hoveredMentionId, setHoveredMentionId] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -1303,18 +1303,30 @@ export function ResourceMentionEditor({
   }, [imageReferenceContext, connectedAssets, mentionRanges, resourceRefs]);
 
   const stripItems = useMemo(() => {
-    const entries = nodeSearchEntries.map((entry) => ({
-      key: entry.key,
-      assetId: entry.asset.id,
-      assetVersion: entry.assetVersion,
-      mediaType: entry.asset.mediaType,
-      name: entry.name,
-      asset: entry.asset,
-      mentionId: mentionRanges.find(
-        (range) =>
-          resourceIdentity(range.mention.assetId, range.mention.assetVersion) === entry.key,
-      )?.mention.mentionId,
-    }));
+    const connectedByKey = new Map(
+      connectedAssets.map((asset) => [resourceIdentity(asset.id, asset.assetVersion), asset]),
+    );
+    const entries = nodeSearchEntries.map((entry) => {
+      const connected = connectedByKey.get(entry.key);
+      // 仅投影引用条/预览的标题；搜索、正文提及和实际资产名称沿用既有规则。
+      const name =
+        connected?.sourceDisplayName &&
+        entry.name === (connected.referenceName ?? defaultResourceDisplayName(connected.name))
+          ? connected.sourceDisplayName
+          : entry.name;
+      return {
+        key: entry.key,
+        assetId: entry.asset.id,
+        assetVersion: entry.assetVersion,
+        mediaType: entry.asset.mediaType,
+        name,
+        asset: entry.asset,
+        mentionId: mentionRanges.find(
+          (range) =>
+            resourceIdentity(range.mention.assetId, range.mention.assetVersion) === entry.key,
+        )?.mention.mentionId,
+      };
+    });
     if (imageLabels) {
       return entries.sort(
         (a, b) =>
@@ -1330,7 +1342,7 @@ export function ResourceMentionEditor({
     return entries.sort(
       (left, right) => (order.get(left.key) ?? Infinity) - (order.get(right.key) ?? Infinity),
     );
-  }, [nodeSearchEntries, mentionRanges, resourceRefs, imageLabels]);
+  }, [nodeSearchEntries, connectedAssets, mentionRanges, resourceRefs, imageLabels]);
 
   /**
    * 只回传完整资源条的新顺序，等待父层保存；不修改正文或提前更新序号。
@@ -1373,6 +1385,7 @@ export function ResourceMentionEditor({
   }, []);
 
   const dialogItem = stripItems.find((item) => item.key === resourceDialogId) ?? null;
+  const resourceName = resourceNameDraft ?? dialogItem?.name ?? '';
 
   /** 修改引用名称只更新元数据，不替换或绑定普通正文。 */
   const renameStripResource = useCallback(
@@ -1745,7 +1758,7 @@ export function ResourceMentionEditor({
                 }}
                 onClick={() => {
                   setResourceDialogId(item.key);
-                  setResourceNameDraft(item.name);
+                  setResourceNameDraft(null);
                   setResourceNameError(null);
                 }}
               >
@@ -1951,7 +1964,7 @@ export function ResourceMentionEditor({
             <label className="resource-mention-dialog-name">
               <span>资源名称</span>
               <UiInput
-                value={resourceNameDraft}
+                value={resourceName}
                 onChange={(event) => setResourceNameDraft(event.currentTarget.value)}
                 maxLength={160}
                 aria-invalid={Boolean(resourceNameError)}
@@ -1995,11 +2008,11 @@ export function ResourceMentionEditor({
                 className="button button-primary"
                 disabled={
                   disabled ||
-                  !resourceNameDraft.trim() ||
+                  !resourceName.trim() ||
                   (!dialogItem.mentionId && !onConnectedResourceRename)
                 }
                 onClick={() => {
-                  const name = resourceNameDraft.trim();
+                  const name = resourceName.trim();
                   if (!name || name.length > 160) {
                     setResourceNameError('资源名称应为 1 至 160 个字符');
                     return;

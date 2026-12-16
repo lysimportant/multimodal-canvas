@@ -420,13 +420,75 @@ for (const viewport of desktopViewports) {
       );
       await expect(editor.locator('.resource-mention-token')).toHaveCount(0);
       await capture(page, testInfo, 'history-only-before-alias');
-      await nameConnectedResource(page, editor, 'generated');
+      await nameConnectedResource(page, editor, connectedLabels.source);
       await capture(page, testInfo, 'two-structured-liang-mentions');
       const saved = await saveCanvas(page, scenario);
       const document = expectFrozenTarget(saved);
       expectSourcePreserved(scenario);
       await reloadFrozenTarget(page, scenario, document);
       await capture(page, testInfo, 'reloaded-pinned-version');
+      expect(scenario.submissions).toEqual([]);
+    });
+
+    test('手动连线预览跟随来源名，设置独立别名后改名和刷新均保留别名', async ({
+      page,
+      scenario,
+    }) => {
+      const { source } = await openProject(page, scenario);
+      const renamedSource = '窗边来源';
+      const finalSource = '窗边来源新版';
+      const alias = '人物参考图';
+
+      async function renameSource(previousName: string, nextName: string) {
+        await source
+          .getByRole('button', { name: `编辑节点名称：${previousName}`, exact: true })
+          .click();
+        const input = source.getByRole('textbox', { name: '编辑节点名称', exact: true });
+        await input.fill(nextName);
+        await input.press('Enter');
+        await expect(
+          source.getByRole('button', { name: `编辑节点名称：${nextName}`, exact: true }),
+        ).toBeVisible();
+      }
+
+      async function openNamedPreview(name: string) {
+        const editor = await openTargetEditor(page);
+        await editor.getByRole('button', { name: `预览并命名 ${name}`, exact: true }).click();
+        const dialog = await expectPreviewVersion(page);
+        const input = dialog.getByRole('textbox', { name: '资源名称', exact: true });
+        await expect(input).toHaveValue(name);
+        return { dialog, input };
+      }
+
+      const initial = await openNamedPreview(connectedLabels.source);
+      await page.keyboard.press('Escape');
+      await expect(initial.dialog).toBeHidden();
+      await renameSource(connectedLabels.source, renamedSource);
+      const { dialog, input } = await openNamedPreview(renamedSource);
+      await input.fill(alias);
+      await dialog.getByRole('button', { name: '保存名称', exact: true }).click();
+      await expect(dialog).toBeHidden();
+
+      await renameSource(renamedSource, finalSource);
+      await openNamedPreview(alias);
+      await page.keyboard.press('Escape');
+      await expect(dialog).toBeHidden();
+      const saved = await saveCanvas(page, scenario);
+      expect(saved.nodes.find((node) => node.id === connectedIds.source)?.data.label).toBe(
+        finalSource,
+      );
+      expect(saved.edges).toEqual(scenario.initial.edges);
+      expect(targetData(saved).resourceRefs).toMatchObject([
+        { assetId: connectedIds.asset, assetVersion: 2, name: alias },
+      ]);
+
+      const reads = scenario.canvasReads();
+      await page.reload();
+      await expect.poll(scenario.canvasReads).toBeGreaterThan(reads);
+      await expect(
+        source.getByRole('button', { name: `编辑节点名称：${finalSource}`, exact: true }),
+      ).toBeVisible();
+      await openNamedPreview(alias);
       expect(scenario.submissions).toEqual([]);
     });
 

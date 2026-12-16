@@ -4559,28 +4559,38 @@ export function WorkspaceApp({
 
   const updateSelectedLabel = useCallback(
     (nodeId: string, label: string) => {
+      const sourceNode = nodesRef.current.find((node) => node.id === nodeId);
       rememberHistory();
       canvasDirtyRef.current = true;
       updateNodeDataAndMarkDownstreamStale(nodeId, (data) => ({ ...data, label }));
-      // 同步更新下游视频节点中引用该节点的显示名称
-      const sourceNode = nodesRef.current.find((node) => node.id === nodeId);
       if (!sourceNode) return;
       const assetId = sourceNode.data.resultAsset?.assetId ?? sourceNode.data.assetId;
       if (!assetId) return;
       const sourceReferenceId = createConnectedResourceReferenceId(nodeId, assetId);
-      const nextNodes = nodesRef.current.map((node) => {
+      const oldName = sourceNode.data.label.trim().slice(0, 160).trimEnd();
+      const oldDefaultName = defaultResourceDisplayName(sourceNode.data.label);
+      const newName = label.trim().slice(0, 160).trimEnd();
+      const renamedNodes = nodesRef.current;
+      const nextNodes = renamedNodes.map((node) => {
         const refs = node.data.resourceRefs;
         if (!refs?.length || node.id === nodeId) return node;
-        const updated = refs.map((ref) =>
-          ref.id.replace(/^(?:ordered:)+/, '') === sourceReferenceId && ref.name !== label
-            ? { ...ref, name: label }
-            : ref,
-        );
-        return updated.some((r, i) => r !== refs[i])
+        const video = node.data.mediaType === 'video';
+        const name = video ? newName : label;
+        if (!name) return node;
+        const updated = refs.map((ref) => {
+          if (ref.id.replace(/^(?:ordered:)+/u, '') !== sourceReferenceId || ref.name === name)
+            return ref;
+          // 手动边的文件名回退留在展示层；已绑定的默认名按改名前的标题判断，
+          // 添加参考资料时可能去掉了标题的扩展名。不同的独立别名不能被覆盖。
+          if (video && ref.name !== oldName && !(ref.attached && ref.name === oldDefaultName))
+            return ref;
+          return { ...ref, name };
+        });
+        return updated.some((ref, index) => ref !== refs[index])
           ? { ...node, data: { ...node.data, resourceRefs: updated } }
           : node;
       });
-      if (nextNodes !== nodesRef.current) {
+      if (nextNodes.some((node, index) => node !== renamedNodes[index])) {
         nodesRef.current = nextNodes;
         setNodes(nextNodes);
       }

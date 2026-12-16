@@ -2,6 +2,7 @@
  * 收集提示词资源条可用的连线输入，并补齐生成结果的预览地址。
  */
 import {
+  defaultResourceDisplayName,
   portRoleSchema,
   promptDocumentSchema,
   type Asset,
@@ -20,6 +21,8 @@ export type ConnectedPromptAsset = Pick<Asset, 'id' | 'name' | 'mediaType'> &
     sourceNodeId?: string;
     /** 当前目标节点保存的引用别名，不修改资源库文件名。 */
     referenceName?: string;
+    /** 无独立别名时视频引用条继承的节点标题；不用于持久化或执行。 */
+    sourceDisplayName?: string;
     /** 目标引用或来源回显已确定的版本；不因资源目录更新而替换。 */
     assetVersion?: number;
     /** 尚未冻结的旧别名，仅用于只读恢复投影。 */
@@ -122,6 +125,24 @@ export function collectConnectedPromptAssets(
       ? undefined
       : (candidates.find((item) => referenceIdentity(item.id) === `connected:${assetId}`) ??
         candidates[0]);
+    // 旧手动边会在编辑正文或排序时顺带保存文件名。只识别已冻结、未独立添加的
+    // 连线引用中可识别的默认文件名；旧的未冻结别名仍由原投影逻辑处理。
+    const savedId = reference && referenceIdentity(reference.id);
+    const hasFileNameSnapshot =
+      reference?.assetVersion !== undefined &&
+      !reference.attached &&
+      catalog &&
+      (savedId === sourceReferenceId ||
+        savedId === `connected:${assetId}` ||
+        savedId === `connected:${assetId}:${reference.assetVersion}`) &&
+      (reference.name === catalog.name.slice(0, 160) ||
+        reference.name === defaultResourceDisplayName(catalog.name));
+    const sourceDisplayName =
+      target?.data.mediaType === 'video' &&
+      !bindingUnavailable &&
+      (!reference || hasFileNameSnapshot)
+        ? source.data.label.trim()
+        : undefined;
     const assetVersion = bindingUnavailable
       ? undefined
       : (reference?.assetVersion ?? sourceVersion);
@@ -156,6 +177,7 @@ export function collectConnectedPromptAssets(
       sourceNodeId: source.id,
       name: catalog?.name ?? source.data.label,
       ...(reference?.name ? { referenceName: reference.name } : {}),
+      ...(sourceDisplayName ? { sourceDisplayName } : {}),
       ...(reference && reference.assetVersion === undefined ? { referenceNeedsSync: true } : {}),
       ...(assetVersion !== undefined ? { assetVersion } : {}),
       ...(versionUnavailable ? { versionUnavailable: true } : {}),
