@@ -33,6 +33,14 @@ export type ConnectedPromptAsset = Pick<Asset, 'id' | 'name' | 'mediaType'> &
     videoInputBindings?: readonly { nodeId: string; role: PortRole; sortOrder: number }[];
   };
 
+/** 对已合并的引用行名称应用来源标题，仅替换默认名，不覆盖独立别名。 */
+export function promptResourceRowName(name: string, connected?: ConnectedPromptAsset): string {
+  return connected?.sourceDisplayName &&
+    name === (connected.referenceName ?? defaultResourceDisplayName(connected.name))
+    ? connected.sourceDisplayName
+    : name;
+}
+
 /** 来源绑定 ID 的保留前缀；旧 connected 别名不含此段。 */
 const SOURCE_REFERENCE_PREFIX = 'connected:source:';
 

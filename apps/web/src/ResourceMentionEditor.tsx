@@ -62,7 +62,10 @@ import { createPromptMentionId } from './resource-mention-sync';
 import { ReferenceResourceDialog } from './ReferenceResourceDialog';
 import { AssetPreview } from './workspace/AssetPreview';
 import { CameraCaptureDialog } from './workspace/CameraCaptureDialog';
-import type { ConnectedPromptAsset } from './workspace/connected-prompt-assets';
+import {
+  promptResourceRowName,
+  type ConnectedPromptAsset,
+} from './workspace/connected-prompt-assets';
 import type { ImageEditSourcePreview } from './workspace/image-edit-source-preview';
 import { resultAssetContentUrl } from './workspace/node-echo-text';
 import { ASSET_DRAG_TYPE, formatBytes, mediaLabels } from './workspace/contracts';
@@ -1307,13 +1310,8 @@ export function ResourceMentionEditor({
       connectedAssets.map((asset) => [resourceIdentity(asset.id, asset.assetVersion), asset]),
     );
     const entries = nodeSearchEntries.map((entry) => {
-      const connected = connectedByKey.get(entry.key);
       // 仅投影引用条/预览的标题；搜索、正文提及和实际资产名称沿用既有规则。
-      const name =
-        connected?.sourceDisplayName &&
-        entry.name === (connected.referenceName ?? defaultResourceDisplayName(connected.name))
-          ? connected.sourceDisplayName
-          : entry.name;
+      const name = promptResourceRowName(entry.name, connectedByKey.get(entry.key));
       return {
         key: entry.key,
         assetId: entry.asset.id,

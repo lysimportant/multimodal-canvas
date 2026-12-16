@@ -2,7 +2,12 @@ import { describe, expect, it } from 'vitest';
 import type { Asset, NodeResourceRef, PromptDocument } from '@multimodal-canvas/domain';
 import { renderPromptDocument } from '@multimodal-canvas/domain';
 
-import type { ConnectedPromptAsset } from './connected-prompt-assets';
+import type { AssetFlowNode } from '../canvas-utils';
+import {
+  collectConnectedPromptAssets,
+  createConnectedResourceReferenceId,
+  type ConnectedPromptAsset,
+} from './connected-prompt-assets';
 import { autoMatchVideoPromptReferences } from './video-prompt-auto-match';
 import { previewVideoPrompt } from './video-prompt-preview';
 
@@ -33,6 +38,66 @@ function makeAsset(overrides: Partial<Asset> & Pick<Asset, 'id' | 'name' | 'medi
     status: 'ready',
     tags: [],
     ...overrides,
+  };
+}
+
+const sourceName = '城门来源';
+const referenceAlias = '雨夜替身';
+const fileNamedImage = makeAsset({
+  id: 'gate-image',
+  name: '2.png',
+  mediaType: 'image',
+  latestVersion: 9,
+  contentUrl: '/v1/assets/gate-image/versions/9/content',
+});
+
+function manualVideoConnections(assets: Asset[], savedName?: string) {
+  const sources: AssetFlowNode[] = assets.map((asset) => ({
+    id: `source-${asset.id}`,
+    type: 'image',
+    position: { x: 0, y: 0 },
+    data: {
+      label: sourceName,
+      mediaType: 'image',
+      mode: 'source',
+      assetId: asset.id,
+      mimeType: asset.mimeType,
+      contentUrl: `/v1/assets/${asset.id}/versions/2/content`,
+    },
+  }));
+  const resourceRefs: NodeResourceRef[] = [];
+  if (savedName) {
+    resourceRefs.push({
+      id: `ordered:${createConnectedResourceReferenceId(sources[0]!.id, fileNamedImage.id)}`,
+      assetId: fileNamedImage.id,
+      assetVersion: 2,
+      mediaType: 'image',
+      name: savedName,
+    });
+  }
+  const target: AssetFlowNode = {
+    id: 'video-target',
+    type: 'video',
+    position: { x: 120, y: 0 },
+    data: {
+      label: '视频目标',
+      mediaType: 'video',
+      mode: 'generate',
+      videoMode: 'omni_reference',
+      resourceRefs,
+    },
+  };
+  const edges = sources.map(({ id }) => ({
+    id: `edge-${id}`,
+    source: id,
+    target: target.id,
+    sourceHandle: 'output:image',
+    targetHandle: 'input:referenceImage',
+  }));
+  return {
+    assets,
+    resourceRefs,
+    connectedAssets: collectConnectedPromptAssets(target.id, [...sources, target], edges, assets),
   };
 }
 
@@ -201,6 +266,71 @@ describe('autoMatchVideoPromptReferences', () => {
     const second = autoMatchVideoPromptReferences({ document: first.document, connectedAssets });
     expect(second.insertedCount).toBe(0);
     expect(second.document).toBe(first.document);
+  });
+
+  it.each([
+    ['裸连线', undefined, false, sourceName],
+    ['旧文件名引用', '2.png', false, sourceName],
+    ['旧文件名提及', undefined, true, sourceName],
+    ['独立别名', referenceAlias, true, referenceAlias],
+  ] as const)(
+    '%s：只匹配当前可见连线名，固定 v2 且重复匹配幂等',
+    (_case, savedName, hasLegacyMention, expectedName) => {
+      const input = manualVideoConnections([fileNamedImage], savedName);
+      const connected = input.connectedAssets[0]!;
+      expect(connected).toMatchObject({
+        id: fileNamedImage.id,
+        name: '2.png',
+        assetVersion: 2,
+        contentUrl: '/v1/assets/gate-image/versions/2/content',
+      });
+      if (savedName === referenceAlias) {
+        expect(connected).toMatchObject({ referenceName: referenceAlias });
+        expect(connected).not.toHaveProperty('sourceDisplayName');
+      } else {
+        expect(connected).toMatchObject({ sourceDisplayName: sourceName });
+        if (savedName) expect(connected).toHaveProperty('referenceName', '2.png');
+      }
+      const identity = { assetId: fileNamedImage.id, assetVersion: 2, mediaType: 'image' } as const;
+      const legacyMentions: PromptDocument['blocks'] = hasLegacyMention
+        ? [{ type: 'mention', mentionId: 'legacy', ...identity, label: '2.png', inline: true }]
+        : [];
+      const text = `记录：${sourceName}、${referenceAlias}、2.png。`;
+      const document: PromptDocument = {
+        version: 1,
+        blocks: [...legacyMentions, { type: 'text', text }],
+      };
+
+      const first = autoMatchVideoPromptReferences({ ...input, document });
+
+      expect(first.insertedCount).toBe(1);
+      expect(first.skippedAmbiguousNames).toEqual([]);
+      expect(first.document.blocks.filter((block) => block.type === 'mention')).toMatchObject([
+        ...legacyMentions,
+        { ...identity, label: expectedName, inline: true },
+      ]);
+      const expectedText = text.replace(expectedName, ` ${expectedName}`);
+      expect(renderPromptDocument(first.document)).toBe(expectedText);
+
+      const second = autoMatchVideoPromptReferences({ ...input, document: first.document });
+      expect(second.insertedCount).toBe(0);
+      expect(second.document).toBe(first.document);
+    },
+  );
+
+  it('不同文件的手动来源节点同名时跳过，并且不回退匹配隐藏文件名', () => {
+    const otherImage = makeAsset({ id: 'other-image', name: '3.png', mediaType: 'image' });
+    const input = manualVideoConnections([fileNamedImage, otherImage]);
+    const document: PromptDocument = {
+      version: 1,
+      blocks: [{ type: 'text', text: `记录：${sourceName}、2.png、3.png。` }],
+    };
+
+    const result = autoMatchVideoPromptReferences({ ...input, document });
+
+    expect(result.skippedAmbiguousNames).toEqual([sourceName]);
+    expect(result.insertedCount).toBe(0);
+    expect(result.document).toBe(document);
   });
 
   it('跳过重名和版本缺失或已归档的不可用资源，并支持独立挂载资料池与别名', () => {

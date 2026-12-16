@@ -11,7 +11,7 @@ import {
 } from '@multimodal-canvas/domain';
 
 import { canPromoteResourceNameAt, createPromptMentionId } from '../resource-mention-sync';
-import type { ConnectedPromptAsset } from './connected-prompt-assets';
+import { promptResourceRowName, type ConnectedPromptAsset } from './connected-prompt-assets';
 
 export type AutoMatchVideoPromptResult = {
   document: PromptDocument;
@@ -135,10 +135,14 @@ function collectMatchableResources(input: {
     });
   }
 
+  const connectedByKey = new Map(
+    connectedAssets.map((asset) => [resourceIdentity(asset.id, asset.assetVersion), asset]),
+  );
   const byName = new Map<string, CollectedResourceEntry[]>();
   for (const entry of entries.values()) {
     if (entry.mediaType === 'text') continue;
-    const trimmedName = entry.name.trim();
+    // 合并已保存名称和 mention 后才投影；每个版本只按引用行最终可见的一个名称匹配。
+    const trimmedName = promptResourceRowName(entry.name, connectedByKey.get(entry.key)).trim();
     if (!trimmedName) continue;
     const normalized = { ...entry, name: trimmedName };
     const list = byName.get(trimmedName);
