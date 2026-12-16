@@ -334,7 +334,8 @@ describe('生成资源不设限时销毁', () => {
     expect(screen.queryByRole('button', { name: /查看销毁时间/ })).not.toBeInTheDocument();
     expect(screen.queryByText('生成资源已到期')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '下载图片' })).toBeEnabled();
-    expect(screen.getByRole('button', { name: '修改图片：文案生成' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '查看节点信息' })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: '修改图片：文案生成' })).toBeNull();
   });
 });
 
@@ -564,14 +565,18 @@ describe('AssetNode result presentation', () => {
       },
     );
     const toolbar = screen.getByRole('group', { name: '节点操作：产品图' });
+    for (const removedName of [
+      '重命名节点：产品图',
+      '拖动移动节点',
+      '查看生成提示词：产品图',
+      '停用节点',
+      '修改图片：产品图',
+    ]) {
+      expect(within(toolbar).queryByRole('button', { name: removedName })).toBeNull();
+    }
     for (const [name, hint] of [
-      ['重命名节点：产品图', '修改节点名称，不影响已有内容'],
-      ['拖动移动节点', '按住拖动，调整节点在画布中的位置'],
       ['查看节点信息', '查看节点类型、运行状态与资源信息'],
-      ['查看生成提示词：产品图', '查看本次生成实际发送的提示词'],
-      ['停用节点', '停用后不参与生成，保留已有内容'],
       ['上传到节点：产品图', '上传本地文件并替换当前节点内容'],
-      ['修改图片：产品图', '引用当前图片创建编辑节点，不覆盖原图'],
       ['下载图片', '下载当前回显的图片文件'],
       ['删除节点：产品图', '删除当前节点及关联连线；项目资源仍保留在右侧资源库'],
     ]) {
@@ -596,14 +601,10 @@ describe('AssetNode result presentation', () => {
     await user.tab();
     expect(screen.getByRole('button', { name: '编辑节点名称：文案生成' })).toHaveFocus();
     await user.tab();
-    const rename = screen.getByRole('button', { name: '重命名节点：文案生成' });
-    expect(rename).toHaveFocus();
-    expect(await screen.findByRole('tooltip')).toHaveTextContent('修改节点名称，不影响已有内容');
-    await user.tab();
-    const move = screen.getByRole('button', { name: '拖动移动节点' });
-    expect(move).toHaveFocus();
-    await waitFor(() =>
-      expect(screen.getByRole('tooltip')).toHaveTextContent('按住拖动，调整节点在画布中的位置'),
+    const infoButton = screen.getByRole('button', { name: '查看节点信息' });
+    expect(infoButton).toHaveFocus();
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(
+      '查看节点类型、运行状态与资源信息',
     );
     expect(onLabelChange).not.toHaveBeenCalled();
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
@@ -653,9 +654,8 @@ describe('AssetNode result presentation', () => {
       await user.click(shortcut.querySelector('svg')!);
       expect(toggle).toHaveBeenCalledExactlyOnceWith(node.id, false);
       const toolbar = within(screen.getByRole('group', { name: '节点操作：文案生成' }));
-      await user.click(toolbar.getByText('停用'));
-      expect(toggle).toHaveBeenCalledTimes(2);
-      await user.click(toolbar.getByText('移动'));
+      expect(toolbar.queryByText('停用')).toBeNull();
+      expect(toolbar.queryByText('移动')).toBeNull();
       await user.click(toolbar.getByText('上传'));
       expect(select).not.toHaveBeenCalled();
       expect(wrapperClick).not.toHaveBeenCalled();
@@ -666,23 +666,22 @@ describe('AssetNode result presentation', () => {
     },
   );
 
-  it('拖动手柄保持直接按钮与指针冒泡，普通操作仍阻止节点拖动', () => {
+  it('桌面端去掉顶部移动按钮后直接通过节点卡片冒泡拖动，工具栏按钮仍阻止节点拖动', () => {
     const { container } = renderNode(makeNode());
     const toolbar = screen.getByRole('group', { name: '节点操作：文案生成' });
-    const move = within(toolbar).getByRole('button', { name: '拖动移动节点' });
-    expect(move.parentElement).toBe(toolbar);
-    expect(move).toHaveClass('flow-node-drag-handle');
-    expect(move.closest('.nodrag, .nopan')).toBeNull();
+    expect(within(toolbar).queryByRole('button', { name: '拖动移动节点' })).toBeNull();
     const pointerDown = vi.fn();
     const mouseDown = vi.fn();
     const parent = container.parentElement!;
     parent.addEventListener('pointerdown', pointerDown);
     parent.addEventListener('mousedown', mouseDown);
     try {
-      expect(fireEvent.pointerDown(move, { button: 0, pointerId: 1, pointerType: 'mouse' })).toBe(
-        true,
-      );
-      expect(fireEvent.mouseDown(move, { button: 0 })).toBe(true);
+      const nodeSurface = container.querySelector('.flow-asset-node')!;
+      expect(nodeSurface.closest('.nodrag, .nopan')).toBeNull();
+      expect(
+        fireEvent.pointerDown(nodeSurface, { button: 0, pointerId: 1, pointerType: 'mouse' }),
+      ).toBe(true);
+      expect(fireEvent.mouseDown(nodeSurface, { button: 0 })).toBe(true);
       expect(pointerDown).toHaveBeenCalledOnce();
       expect(mouseDown).toHaveBeenCalledOnce();
       fireEvent.pointerDown(screen.getByRole('button', { name: '查看节点信息' }));
@@ -693,7 +692,7 @@ describe('AssetNode result presentation', () => {
     }
   });
 
-  it('运行中上传与修改图片保持原生禁用，可悬停读原因但不执行动作', async () => {
+  it('运行中上传保持原生禁用且可悬停读原因，桌面悬浮栏隐藏修改图片入口', async () => {
     const user = userEvent.setup();
     const upload = vi.fn();
     const editImage = vi.fn();
@@ -712,19 +711,17 @@ describe('AssetNode result presentation', () => {
       undefined,
       { content: { upload, saveText: vi.fn() }, editImage },
     );
-    for (const [name, hint] of [
-      ['上传到节点：文案生成', '节点正在运行或保存，请稍后再上传'],
-      ['修改图片：文案生成', '节点正在运行或保存，请稍后再修改图片'],
-    ]) {
-      const button = screen.getByRole('button', { name });
-      expect(button).toBeDisabled();
-      await user.hover(button);
-      expect(await screen.findByRole('tooltip')).toHaveTextContent(hint!);
-      await user.click(button);
-      fireEvent.keyDown(button, { key: 'Enter', keyCode: 13, which: 13 });
-      await user.unhover(button);
-      await waitFor(() => expect(screen.queryByRole('tooltip')).not.toBeInTheDocument());
-    }
+    expect(screen.queryByRole('button', { name: '修改图片：文案生成' })).toBeNull();
+    const button = screen.getByRole('button', { name: '上传到节点：文案生成' });
+    expect(button).toBeDisabled();
+    await user.hover(button);
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(
+      '节点正在运行或保存，请稍后再上传',
+    );
+    await user.click(button);
+    fireEvent.keyDown(button, { key: 'Enter', keyCode: 13, which: 13 });
+    await user.unhover(button);
+    await waitFor(() => expect(screen.queryByRole('tooltip')).not.toBeInTheDocument());
     expect(upload).not.toHaveBeenCalled();
     expect(editImage).not.toHaveBeenCalled();
   });
@@ -1053,7 +1050,7 @@ describe('AssetNode result presentation', () => {
     clearInterval.mockRestore();
   });
 
-  it('悬浮卡片直接打开提示词，不打开输入编辑器，信息面板仍保留同一入口', async () => {
+  it('桌面悬浮栏隐藏提示词按钮，信息面板保留查看生成提示词入口', async () => {
     const openPrompt = vi.fn();
     const selectNode = vi.fn();
     const node = makeNode();
@@ -1065,12 +1062,7 @@ describe('AssetNode result presentation', () => {
       </NodePromptContext.Provider>,
     );
     const toolbar = screen.getByRole('group', { name: '节点操作：文案生成' });
-    await userEvent.click(
-      within(toolbar).getByRole('button', { name: '查看生成提示词：文案生成' }),
-    );
-    expect(openPrompt).toHaveBeenLastCalledWith(node.id);
-    expect(selectNode).not.toHaveBeenCalled();
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(within(toolbar).queryByRole('button', { name: '查看生成提示词：文案生成' })).toBeNull();
     expect(within(toolbar).getByLabelText('节点生成耗时')).toHaveTextContent('未记录');
 
     await userEvent.click(screen.getByRole('button', { name: '查看节点信息' }));
@@ -1079,8 +1071,8 @@ describe('AssetNode result presentation', () => {
         name: '查看生成提示词：文案生成',
       }),
     );
-    expect(openPrompt).toHaveBeenCalledTimes(2);
-    expect(document.querySelectorAll(`#node-prompt-trigger-${node.id}`)).toHaveLength(1);
+    expect(openPrompt).toHaveBeenCalledExactlyOnceWith(node.id);
+    expect(selectNode).not.toHaveBeenCalled();
   });
 
   it.each([0.25, 0.5, 1, 2])('文本悬浮卡片抵消 %s 倍画布缩放', (zoom) => {
@@ -1412,11 +1404,10 @@ describe('AssetNode result presentation', () => {
     renderNode(makeNode(), undefined, vi.fn(), undefined, false, vi.fn(), vi.fn());
     const toolbar = screen.getByRole('group', { name: '节点操作：文案生成' });
     expect(toolbar).not.toHaveClass('is-spacious');
-    expect(screen.getByRole('button', { name: '重命名节点：文案生成' })).toHaveTextContent(
-      '重命名',
-    );
-    expect(screen.getByRole('button', { name: '拖动移动节点' })).toHaveTextContent('移动');
+    expect(within(toolbar).queryByRole('button', { name: '重命名节点：文案生成' })).toBeNull();
+    expect(within(toolbar).queryByRole('button', { name: '拖动移动节点' })).toBeNull();
     expect(screen.getByRole('button', { name: '查看节点信息' })).toHaveTextContent('信息');
+    expect(screen.getByRole('button', { name: '删除节点：文案生成' })).toHaveTextContent('删除');
   });
 
   it.each(['image', 'video'] as const)('没有内容的 %s 节点禁用下载按钮', async (mediaType) => {
@@ -1478,10 +1469,7 @@ describe('AssetNode result presentation', () => {
       expect(pointerDown).not.toHaveBeenCalled();
       fireEvent.pointerDown(shell, { button: 0, pointerId: 1, pointerType: 'mouse' });
       expect(pointerDown).toHaveBeenCalledOnce();
-      const move = screen.getByRole('button', { name: '拖动移动节点' });
-      expect(move.closest('.nodrag, .nopan')).toBeNull();
-      fireEvent.pointerDown(move, { button: 0, pointerId: 2, pointerType: 'mouse' });
-      expect(pointerDown).toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole('button', { name: '拖动移动节点' })).toBeNull();
     } finally {
       parent.removeEventListener('pointerdown', pointerDown);
     }
@@ -1795,26 +1783,23 @@ describe('AssetNode result presentation', () => {
     expect(downloadProjectExport).not.toHaveBeenCalled();
   });
 
-  it('通过顶部名称按钮打开重命名对话框，Escape 取消草稿', async () => {
+  it('桌面悬浮栏不再渲染重命名按钮，改由左上角编辑入口行内重命名且 Escape 取消草稿', async () => {
     const onLabelChange = vi.fn();
     const user = userEvent.setup();
     renderNode(makeNode(), undefined, undefined, undefined, false, onLabelChange);
 
-    screen.getByRole('button', { name: '重命名节点：文案生成' }).focus();
-    await user.keyboard('{Enter}');
-    const dialog = await screen.findByRole('dialog', { name: '重命名节点' });
+    expect(screen.queryByRole('button', { name: '重命名节点：文案生成' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: '编辑节点名称：文案生成' }));
     const input = screen.getByRole('textbox', { name: '编辑节点名称' });
-    expect(dialog).toContainElement(input);
     await user.clear(input);
     await user.type(input, '尚未保存的名称');
     await user.keyboard('{Escape}');
 
     expect(onLabelChange).not.toHaveBeenCalled();
-    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-    expect(screen.getByRole('button', { name: '重命名节点：文案生成' })).toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: '重命名节点' })).not.toBeInTheDocument();
   });
 
-  it('将生成节点名称和删除操作集中在唯一顶部栏', async () => {
+  it('将生成节点精简后的核心操作集中在唯一顶部栏', async () => {
     const onDelete = vi.fn();
     const user = userEvent.setup();
     const { container } = renderNode(
@@ -1829,21 +1814,13 @@ describe('AssetNode result presentation', () => {
 
     const toolbar = screen.getByRole('group', { name: '节点操作：文案生成' });
     expect(toolbar).toHaveClass('flow-node-floating-controls');
-    expect(toolbar).toContainElement(screen.getByRole('button', { name: '重命名节点：文案生成' }));
     expect(toolbar.querySelector('.flow-node-label')).toBeNull();
     expect(toolbar.querySelector('.flow-node-actions')).toBeNull();
-    expect(
-      screen.getByRole('button', { name: '重命名节点：文案生成' }).querySelector('svg'),
-    ).not.toBeNull();
-    expect(screen.getByRole('button', { name: '重命名节点：文案生成' })).toHaveTextContent(
-      '重命名',
-    );
-    expect(toolbar).toContainElement(screen.getByRole('button', { name: '拖动移动节点' }));
+    expect(within(toolbar).queryByRole('button', { name: '重命名节点：文案生成' })).toBeNull();
+    expect(within(toolbar).queryByRole('button', { name: '拖动移动节点' })).toBeNull();
+    expect(within(toolbar).queryByRole('button', { name: '停用节点' })).toBeNull();
     expect(toolbar).toContainElement(screen.getByRole('button', { name: '查看节点信息' }));
-    expect(toolbar).toContainElement(screen.getByRole('button', { name: '停用节点' }));
-    expect(screen.getByRole('button', { name: '拖动移动节点' })).toHaveTextContent('移动');
     expect(screen.getByRole('button', { name: '查看节点信息' })).toHaveTextContent('信息');
-    expect(screen.getByRole('button', { name: '停用节点' })).toHaveTextContent('停用');
     expect(screen.getByRole('button', { name: '删除节点：文案生成' })).toHaveTextContent('删除');
     for (const button of within(toolbar).getAllByRole('button')) {
       expect(button.parentElement).toBe(toolbar);
@@ -1851,10 +1828,6 @@ describe('AssetNode result presentation', () => {
     }
     expect(container.querySelector('.flow-node-placeholder')).not.toContainElement(toolbar);
     expect(screen.getAllByRole('button', { name: '删除节点：文案生成' })).toHaveLength(1);
-    expect(screen.getByRole('button', { name: '停用节点' }).querySelector('svg')).toHaveAttribute(
-      'width',
-      '18',
-    );
     expect(
       screen.getByRole('button', { name: '删除节点：文案生成' }).querySelector('svg'),
     ).toHaveAttribute('width', '18');
@@ -1862,19 +1835,17 @@ describe('AssetNode result presentation', () => {
     expect(onDelete).toHaveBeenCalledExactlyOnceWith('node_1');
   });
 
-  it('点击节点名称后在对话框中保存新名称', async () => {
+  it('通过左上角编辑入口保存新节点名称', async () => {
     const onLabelChange = vi.fn();
     const user = userEvent.setup();
     renderNode(makeNode(), undefined, undefined, undefined, false, onLabelChange);
 
-    await user.click(screen.getByRole('button', { name: '重命名节点：文案生成' }));
-    const input = await screen.findByRole('textbox', { name: '编辑节点名称' });
+    await user.click(screen.getByRole('button', { name: '编辑节点名称：文案生成' }));
+    const input = screen.getByRole('textbox', { name: '编辑节点名称' });
     await user.clear(input);
-    await user.type(input, '新的节点名称');
-    await user.click(screen.getByRole('button', { name: '保存' }));
+    await user.type(input, '新的节点名称{Enter}');
 
     expect(onLabelChange).toHaveBeenCalledWith('node_1', '新的节点名称');
-    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
   });
 
   it('在节点外左上显示名称，并通过后置铅笔图标重命名', async () => {
@@ -2167,8 +2138,8 @@ describe('AssetNode result presentation', () => {
     const user = userEvent.setup();
     renderNode(makeNode(), undefined, onEnabled);
 
-    const toggle = screen.getByRole('button', { name: '停用节点' });
-    expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.queryByRole('button', { name: '停用节点' })).toBeNull();
+    const toggle = screen.getByRole('button', { name: '右上快捷操作：禁用' });
     await user.click(toggle);
     expect(onEnabled).toHaveBeenCalledWith('node_1', false);
   });
@@ -2176,10 +2147,7 @@ describe('AssetNode result presentation', () => {
   it('labels an already disabled node as ready to enable', () => {
     renderNode(makeNode({ enabled: false }), undefined, vi.fn());
 
-    expect(screen.getByRole('button', { name: '启用节点' })).toHaveAttribute(
-      'aria-pressed',
-      'false',
-    );
+    expect(screen.getByRole('button', { name: '右上快捷操作：启用' })).toBeInTheDocument();
   });
 
   it('renders a real text result inside a succeeded node', async () => {
@@ -2895,7 +2863,7 @@ describe('画布选区模式', () => {
     expect(fetchText).toHaveBeenCalledTimes(1);
   });
 
-  it('选区模式保留已打开的重命名草稿和信息面板，信息面板继续显示执行计时', async () => {
+  it('选区模式保留已打开的编辑名称草稿和信息面板，信息面板继续显示执行计时', async () => {
     const interval = vi.spyOn(window, 'setInterval');
     const clearInterval = vi.spyOn(window, 'clearInterval');
     const onLabelChange = vi.fn();
@@ -2914,7 +2882,7 @@ describe('画布选区模式', () => {
       </CanvasSelectionModeContext.Provider>
     );
     const view = render(scene(false));
-    await userEvent.click(screen.getByRole('button', { name: '重命名节点：文案生成' }));
+    await userEvent.click(screen.getByRole('button', { name: '编辑节点名称：文案生成' }));
     const labelInput = screen.getByRole('textbox', { name: '编辑节点名称' });
     fireEvent.change(labelInput, { target: { value: '未提交的新名称' } });
     view.rerender(scene(true));
@@ -2922,7 +2890,7 @@ describe('画布选区模式', () => {
     expect(labelInput).toHaveValue('未提交的新名称');
     expect(onLabelChange).not.toHaveBeenCalled();
     view.rerender(scene(false));
-    await userEvent.click(screen.getByRole('button', { name: '取消' }));
+    fireEvent.keyDown(labelInput, { key: 'Escape' });
     await userEvent.click(screen.getByRole('button', { name: '查看节点信息' }));
     const info = screen.getByRole('dialog', { name: '节点信息' });
     interval.mockClear();
@@ -3173,7 +3141,7 @@ describe('归档失败诊断', () => {
     expect(info.queryByTestId('failure-diagnostics')).toBeNull();
   });
 
-  it('Midjourney 四宫格节点展示 U1-U4 与 V1-V4 入口并触发操作，已放大单图隐藏拆图与 U/V', async () => {
+  it('Midjourney 四宫格节点展示拆图与左右放大/变体卡片并触发并发操作，已放大单图隐藏拆图与卡片', async () => {
     const onAction = vi.fn();
     const models = [
       {
@@ -3238,31 +3206,28 @@ describe('归档失败诊断', () => {
 
     const user = userEvent.setup();
     expect(screen.getByRole('button', { name: '拆成四图' })).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'U/V 放大与变体' }));
-    const menu1 = within(await screen.findByRole('group', { name: 'Midjourney 放大与变体' }));
-    const emptySubmit = menu1.getByRole('button', { name: '开始执行' });
-    expect(emptySubmit).toBeDisabled();
-    expect(menu1.getByText('可多选后并发执行')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'U/V 放大与变体' })).toBeNull();
 
-    const u1Btn = menu1.getByRole('button', { name: '放大 U1' });
-    const u3Btn = menu1.getByRole('button', { name: '放大 U3' });
-    const v2Btn = menu1.getByRole('button', { name: '变体 V2' });
+    const upscaleCard = screen.getByRole('region', { name: 'Midjourney 放大卡片' });
+    const variationCard = screen.getByRole('region', { name: 'Midjourney 变体卡片' });
+    const emptySubmit = within(upscaleCard).getByRole('button', { name: '生成放大' });
+    expect(emptySubmit).toBeDisabled();
+
+    const u1Btn = within(upscaleCard).getByRole('button', { name: '卡片放大 U1' });
+    const u3Btn = within(upscaleCard).getByRole('button', { name: '卡片放大 U3' });
     await user.click(u1Btn);
     await user.click(u3Btn);
-    await user.click(v2Btn);
     expect(u1Btn).toHaveAttribute('aria-pressed', 'true');
     expect(u3Btn).toHaveAttribute('aria-pressed', 'true');
-    expect(v2Btn).toHaveAttribute('aria-pressed', 'true');
-    expect(menu1.getByText('已选 U1、U3、V2')).toBeInTheDocument();
+    expect(within(upscaleCard).getByText('已选 U1、U3')).toBeInTheDocument();
     expect(onAction).not.toHaveBeenCalled();
 
-    await user.click(menu1.getByRole('button', { name: '并发执行 (3)' }));
+    await user.click(within(upscaleCard).getByRole('button', { name: '生成放大' }));
     expect(onAction).toHaveBeenCalledExactlyOnceWith({
       sourceNodeId: 'node_1',
       items: [
-        { action: 'upscale', index: 1 },
-        { action: 'upscale', index: 3 },
-        { action: 'variation', index: 2 },
+        { action: 'upscale', index: 1, modelAlias: 'mj_upscale', credentialId: 'cred-1' },
+        { action: 'upscale', index: 3, modelAlias: 'mj_upscale', credentialId: 'cred-1' },
       ],
       originTaskId: 'task_mj_grid_1',
       credentialId: 'cred-1',
@@ -3270,20 +3235,13 @@ describe('归档失败诊断', () => {
       sourceAssetVersion: 1,
     });
 
-    // 全选 / 取消全选 / 清空
-    await user.click(screen.getByRole('button', { name: 'U/V 放大与变体' }));
-    const menu2 = within(await screen.findByRole('group', { name: 'Midjourney 放大与变体' }));
-    await user.click(menu2.getByRole('button', { name: '全选放大 U1-U4' }));
-    expect(menu2.getByText('已选 U1、U2、U3、U4')).toBeInTheDocument();
-    expect(menu2.getByRole('button', { name: '并发执行 (4)' })).toBeEnabled();
-    await user.click(menu2.getByRole('button', { name: '取消全选放大' }));
-    expect(menu2.getByRole('button', { name: '开始执行' })).toBeDisabled();
-
-    await user.click(menu2.getByRole('button', { name: '变体 V4' }));
-    expect(menu2.getByRole('button', { name: '执行 V4' })).toBeEnabled();
-    await user.click(menu2.getByRole('button', { name: '清空' }));
-    expect(menu2.getByRole('button', { name: '开始执行' })).toBeDisabled();
-    await user.click(screen.getByRole('button', { name: 'U/V 放大与变体' }));
+    // 全选 / 取消全选
+    await user.click(within(variationCard).getByRole('button', { name: '全选卡片变体 V1-V4' }));
+    expect(within(variationCard).getByRole('button', { name: '生成变体' })).toHaveTextContent(
+      '生成 (4)',
+    );
+    await user.click(within(variationCard).getByRole('button', { name: '取消全选卡片变体' }));
+    expect(within(variationCard).getByRole('button', { name: '生成变体' })).toBeDisabled();
 
     // 节点信息对携带上游任务 ID 的图片节点也展示该字段
     await user.click(screen.getByRole('button', { name: '查看节点信息' }));
@@ -3291,7 +3249,7 @@ describe('归档失败诊断', () => {
     expect(info.getByText('上游任务 ID')).toBeInTheDocument();
     expect(info.getByText('task_mj_grid_1')).toBeInTheDocument();
 
-    // 已放大单图隐藏「拆成四图」和「U/V」
+    // 已放大单图隐藏「拆成四图」和左右卡片
     const upscaledRun = {
       ...gridRun,
       modelAlias: 'mj_upscale',
@@ -3315,7 +3273,8 @@ describe('归档失败诊断', () => {
       </AssetRetentionContext.Provider>,
     );
     expect(screen.queryByRole('button', { name: '拆成四图' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'U/V 放大与变体' })).toBeNull();
+    expect(screen.queryByRole('region', { name: 'Midjourney 放大卡片' })).toBeNull();
+    expect(screen.queryByRole('region', { name: 'Midjourney 变体卡片' })).toBeNull();
   });
 
   it('拆图后的单个子图节点直接显示对应象限的放大/变体按钮，未配置模型时禁用提示', async () => {
@@ -3394,7 +3353,7 @@ describe('归档失败诊断', () => {
     expect(screen.getByRole('button', { name: '变体 V3' })).toBeDisabled();
   });
 
-  it('右侧放大与变体悬浮卡片仅在聚焦时显示，复用节点模型选择器并支持多选与变体份数', async () => {
+  it('左右放大与变体悬浮卡片支持 hover 与聚焦显示，复用节点模型选择器并支持多选与变体份数', async () => {
     window.localStorage.removeItem('mc_mj_action_model_upscale');
     window.localStorage.removeItem('mc_mj_action_model_variation');
     try {
@@ -3452,7 +3411,7 @@ describe('归档失败诊断', () => {
         },
       } as unknown as RunRecord;
 
-      const { rerender } = renderNode(
+      const { container, rerender } = renderNode(
         gridNode,
         undefined,
         undefined,
@@ -3466,11 +3425,29 @@ describe('归档失败诊断', () => {
         },
       );
 
-      // 未聚焦时不展示右侧悬浮卡片
+      // 未选中也未 hover 时不展示左右悬浮卡片
       expect(screen.queryByRole('region', { name: 'Midjourney 放大卡片' })).toBeNull();
       expect(screen.queryByRole('region', { name: 'Midjourney 变体卡片' })).toBeNull();
 
-      // 聚焦（选中）后展示两张右侧悬浮卡片
+      // hover 未选中的 MJ 节点时直接显示左侧「放大」与右侧「变体」卡片，移开隐藏
+      const user = userEvent.setup();
+      const assetNodeEl = container.querySelector('.flow-asset-node')!;
+      await user.hover(assetNodeEl);
+      expect(
+        screen
+          .getByRole('region', { name: 'Midjourney 放大卡片' })
+          .closest('.flow-node-mj-floating-dock-left'),
+      ).not.toBeNull();
+      expect(
+        screen
+          .getByRole('region', { name: 'Midjourney 变体卡片' })
+          .closest('.flow-node-mj-floating-dock-right'),
+      ).not.toBeNull();
+      await user.unhover(assetNodeEl);
+      expect(screen.queryByRole('region', { name: 'Midjourney 放大卡片' })).toBeNull();
+      expect(screen.queryByRole('region', { name: 'Midjourney 变体卡片' })).toBeNull();
+
+      // 聚焦（选中）后展示左右两张悬浮卡片
       rerender(
         <AssetRetentionContext.Provider value={new Map()}>
           <NodeMidjourneyActionContext.Provider value={{ models, onAction }}>
@@ -3493,7 +3470,6 @@ describe('归档失败诊断', () => {
       expect(variationCard).toBeInTheDocument();
 
       // 复用 NodeParameterSelect：触发器不再误导拼写（待定价），下拉中展示真实 unavailableReason
-      const user = userEvent.setup();
       const upscaleTrigger = within(upscaleCard).getByRole('combobox', {
         name: '放大模型：mj_upscale · NB生图',
       });

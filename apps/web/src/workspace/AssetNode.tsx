@@ -7,7 +7,6 @@ import {
   Clock3,
   Download,
   FileText,
-  GripVertical,
   Info,
   LayoutGrid,
   LoaderCircle,
@@ -356,6 +355,7 @@ const MidjourneyFloatingCards = memo(function MidjourneyFloatingCards({
   onToggleQuadrant,
   onToggleAllQuadrants,
   onVariationRepeatCountChange,
+  onModelMenuOpenChange,
   onSubmitCard,
 }: {
   mode: 'grid' | 'quadrant';
@@ -373,6 +373,7 @@ const MidjourneyFloatingCards = memo(function MidjourneyFloatingCards({
   onToggleQuadrant: (action: MidjourneyChangeAction, quadrant: MidjourneyQuadrant) => void;
   onToggleAllQuadrants: (action: MidjourneyChangeAction) => void;
   onVariationRepeatCountChange: (count: number) => void;
+  onModelMenuOpenChange: (action: MidjourneyChangeAction, open: boolean) => void;
   onSubmitCard: (action: MidjourneyChangeAction) => void;
 }) {
   const upscaleTargets = mode === 'grid' ? upscaleQuadrants : quadrantIndex ? [quadrantIndex] : [];
@@ -383,163 +384,177 @@ const MidjourneyFloatingCards = memo(function MidjourneyFloatingCards({
   const variationTotalTasks = variationTargets.length * variationRepeatCount;
 
   return (
-    <div
-      className="flow-node-mj-floating-dock nodrag nopan nowheel"
-      style={style}
-      role="group"
-      aria-label="Midjourney 放大与变体悬浮卡片"
-      onPointerDown={(event) => event.stopPropagation()}
-      onClick={(event) => event.stopPropagation()}
-      onDoubleClick={(event) => event.stopPropagation()}
-    >
-      <section className="flow-node-mj-card" role="region" aria-label="Midjourney 放大卡片">
-        <div className="flow-node-mj-card-header">
-          <span className="flow-node-mj-card-title">放大（U）</span>
-          {mode === 'grid' && (
+    <>
+      <div
+        className="flow-node-mj-floating-dock flow-node-mj-floating-dock-left nodrag nopan nowheel"
+        style={style}
+        role="group"
+        aria-label="Midjourney 放大悬浮卡片"
+        onPointerDown={(event) => event.stopPropagation()}
+        onClick={(event) => event.stopPropagation()}
+        onDoubleClick={(event) => event.stopPropagation()}
+      >
+        <section className="flow-node-mj-card" role="region" aria-label="Midjourney 放大卡片">
+          <div className="flow-node-mj-card-header">
+            <span className="flow-node-mj-card-title">放大（U）</span>
+            {mode === 'grid' && (
+              <button
+                type="button"
+                className="flow-node-mj-card-toggle"
+                disabled={disabled}
+                aria-label={allCardUpscaleSelected ? '取消全选卡片放大' : '全选卡片放大 U1-U4'}
+                onClick={() => onToggleAllQuadrants('upscale')}
+              >
+                {allCardUpscaleSelected ? '取消全选' : '全选'}
+              </button>
+            )}
+          </div>
+          <div className="flow-node-mj-card-field">
+            <NodeParameterSelect
+              label="放大模型"
+              value={upscaleModelValue}
+              options={upscaleOptions}
+              onChange={(value) => onSelectModel('upscale', value || undefined)}
+              onOpenChange={(open) => onModelMenuOpenChange('upscale', open)}
+              className="flow-node-mj-card-model-select"
+              placement="bottomLeft"
+              searchable
+              groupFilterable
+              searchPlaceholder="搜索模型名称或分组..."
+              disabled={disabled}
+            />
+          </div>
+          {mode === 'grid' ? (
+            <div className="flow-node-mj-buttons">
+              {midjourneyQuadrants.map((quadrant) => {
+                const active = upscaleQuadrants.includes(quadrant);
+                return (
+                  <button
+                    key={`card-U${quadrant}`}
+                    type="button"
+                    className={`flow-node-mj-card-btn${active ? ' is-active' : ''}`}
+                    aria-pressed={active}
+                    aria-label={`卡片放大 U${quadrant}`}
+                    disabled={disabled}
+                    onClick={() => onToggleQuadrant('upscale', quadrant)}
+                  >
+                    {`U${quadrant}`}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <span className="flow-node-mj-card-target">{`当前图片：U${quadrantIndex}`}</span>
+          )}
+          <div className="flow-node-mj-card-footer">
+            <span className="flow-node-mj-card-hint">
+              {mode === 'grid'
+                ? upscaleTargets.length > 0
+                  ? `已选 ${upscaleTargets.map((quadrant) => `U${quadrant}`).join('、')}`
+                  : '可多选 U1–U4'
+                : '单图放大 1 次'}
+            </span>
             <button
               type="button"
-              className="flow-node-mj-card-toggle"
-              disabled={disabled}
-              aria-label={allCardUpscaleSelected ? '取消全选卡片放大' : '全选卡片放大 U1-U4'}
-              onClick={() => onToggleAllQuadrants('upscale')}
+              className="flow-node-mj-card-submit"
+              aria-label="生成放大"
+              disabled={disabled || !upscaleModelValue || upscaleTargets.length === 0}
+              onClick={() => onSubmitCard('upscale')}
             >
-              {allCardUpscaleSelected ? '取消全选' : '全选'}
+              {upscaleTargets.length > 0 ? `生成 (${upscaleTargets.length})` : '生成'}
             </button>
-          )}
-        </div>
-        <div className="flow-node-mj-card-field">
-          <NodeParameterSelect
-            label="放大模型"
-            value={upscaleModelValue}
-            options={upscaleOptions}
-            onChange={(value) => onSelectModel('upscale', value || undefined)}
-            className="flow-node-mj-card-model-select"
-            placement="bottomLeft"
-            searchable
-            groupFilterable
-            searchPlaceholder="搜索模型名称或分组..."
-            disabled={disabled}
-          />
-        </div>
-        {mode === 'grid' ? (
-          <div className="flow-node-mj-buttons">
-            {midjourneyQuadrants.map((quadrant) => {
-              const active = upscaleQuadrants.includes(quadrant);
-              return (
-                <button
-                  key={`card-U${quadrant}`}
-                  type="button"
-                  className={`flow-node-mj-card-btn${active ? ' is-active' : ''}`}
-                  aria-pressed={active}
-                  aria-label={`卡片放大 U${quadrant}`}
-                  disabled={disabled}
-                  onClick={() => onToggleQuadrant('upscale', quadrant)}
-                >
-                  {`U${quadrant}`}
-                </button>
-              );
-            })}
           </div>
-        ) : (
-          <span className="flow-node-mj-card-target">{`当前图片：U${quadrantIndex}`}</span>
-        )}
-        <div className="flow-node-mj-card-footer">
-          <span className="flow-node-mj-card-hint">
-            {mode === 'grid'
-              ? upscaleTargets.length > 0
-                ? `已选 ${upscaleTargets.map((quadrant) => `U${quadrant}`).join('、')}`
-                : '可多选 U1–U4'
-              : '单图放大 1 次'}
-          </span>
-          <button
-            type="button"
-            className="flow-node-mj-card-submit"
-            aria-label="生成放大"
-            disabled={disabled || !upscaleModelValue || upscaleTargets.length === 0}
-            onClick={() => onSubmitCard('upscale')}
-          >
-            {upscaleTargets.length > 0 ? `生成 (${upscaleTargets.length})` : '生成'}
-          </button>
-        </div>
-      </section>
+        </section>
+      </div>
 
-      <section className="flow-node-mj-card" role="region" aria-label="Midjourney 变体卡片">
-        <div className="flow-node-mj-card-header">
-          <span className="flow-node-mj-card-title">变体（V）</span>
-          {mode === 'grid' && (
+      <div
+        className="flow-node-mj-floating-dock flow-node-mj-floating-dock-right nodrag nopan nowheel"
+        style={style}
+        role="group"
+        aria-label="Midjourney 变体悬浮卡片"
+        onPointerDown={(event) => event.stopPropagation()}
+        onClick={(event) => event.stopPropagation()}
+        onDoubleClick={(event) => event.stopPropagation()}
+      >
+        <section className="flow-node-mj-card" role="region" aria-label="Midjourney 变体卡片">
+          <div className="flow-node-mj-card-header">
+            <span className="flow-node-mj-card-title">变体（V）</span>
+            {mode === 'grid' && (
+              <button
+                type="button"
+                className="flow-node-mj-card-toggle"
+                disabled={disabled}
+                aria-label={allCardVariationSelected ? '取消全选卡片变体' : '全选卡片变体 V1-V4'}
+                onClick={() => onToggleAllQuadrants('variation')}
+              >
+                {allCardVariationSelected ? '取消全选' : '全选'}
+              </button>
+            )}
+          </div>
+          <div className="flow-node-mj-card-field">
+            <NodeParameterSelect
+              label="变体模型"
+              value={variationModelValue}
+              options={variationOptions}
+              onChange={(value) => onSelectModel('variation', value || undefined)}
+              onOpenChange={(open) => onModelMenuOpenChange('variation', open)}
+              className="flow-node-mj-card-model-select"
+              placement="bottomLeft"
+              searchable
+              groupFilterable
+              searchPlaceholder="搜索模型名称或分组..."
+              disabled={disabled}
+            />
+          </div>
+          {mode === 'grid' ? (
+            <div className="flow-node-mj-buttons">
+              {midjourneyQuadrants.map((quadrant) => {
+                const active = variationQuadrants.includes(quadrant);
+                return (
+                  <button
+                    key={`card-V${quadrant}`}
+                    type="button"
+                    className={`flow-node-mj-card-btn${active ? ' is-active' : ''}`}
+                    aria-pressed={active}
+                    aria-label={`卡片变体 V${quadrant}`}
+                    disabled={disabled}
+                    onClick={() => onToggleQuadrant('variation', quadrant)}
+                  >
+                    {`V${quadrant}`}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <span className="flow-node-mj-card-target">{`当前图片：V${quadrantIndex}`}</span>
+          )}
+          <div className="flow-node-mj-card-footer">
+            <select
+              className="flow-node-mj-native-select flow-node-mj-card-count"
+              aria-label="变体份数"
+              value={String(variationRepeatCount)}
+              disabled={disabled}
+              onChange={(event) => onVariationRepeatCountChange(Number(event.currentTarget.value))}
+            >
+              {MJ_VARIATION_REPEAT_COUNT_OPTIONS.map((option) => (
+                <option key={option.value} value={String(option.value)}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
             <button
               type="button"
-              className="flow-node-mj-card-toggle"
-              disabled={disabled}
-              aria-label={allCardVariationSelected ? '取消全选卡片变体' : '全选卡片变体 V1-V4'}
-              onClick={() => onToggleAllQuadrants('variation')}
+              className="flow-node-mj-card-submit"
+              aria-label="生成变体"
+              disabled={disabled || !variationModelValue || variationTargets.length === 0}
+              onClick={() => onSubmitCard('variation')}
             >
-              {allCardVariationSelected ? '取消全选' : '全选'}
+              {variationTotalTasks > 0 ? `生成 (${variationTotalTasks})` : '生成'}
             </button>
-          )}
-        </div>
-        <div className="flow-node-mj-card-field">
-          <NodeParameterSelect
-            label="变体模型"
-            value={variationModelValue}
-            options={variationOptions}
-            onChange={(value) => onSelectModel('variation', value || undefined)}
-            className="flow-node-mj-card-model-select"
-            placement="bottomLeft"
-            searchable
-            groupFilterable
-            searchPlaceholder="搜索模型名称或分组..."
-            disabled={disabled}
-          />
-        </div>
-        {mode === 'grid' ? (
-          <div className="flow-node-mj-buttons">
-            {midjourneyQuadrants.map((quadrant) => {
-              const active = variationQuadrants.includes(quadrant);
-              return (
-                <button
-                  key={`card-V${quadrant}`}
-                  type="button"
-                  className={`flow-node-mj-card-btn${active ? ' is-active' : ''}`}
-                  aria-pressed={active}
-                  aria-label={`卡片变体 V${quadrant}`}
-                  disabled={disabled}
-                  onClick={() => onToggleQuadrant('variation', quadrant)}
-                >
-                  {`V${quadrant}`}
-                </button>
-              );
-            })}
           </div>
-        ) : (
-          <span className="flow-node-mj-card-target">{`当前图片：V${quadrantIndex}`}</span>
-        )}
-        <div className="flow-node-mj-card-footer">
-          <select
-            className="flow-node-mj-native-select flow-node-mj-card-count"
-            aria-label="变体份数"
-            value={String(variationRepeatCount)}
-            disabled={disabled}
-            onChange={(event) => onVariationRepeatCountChange(Number(event.currentTarget.value))}
-          >
-            {MJ_VARIATION_REPEAT_COUNT_OPTIONS.map((option) => (
-              <option key={option.value} value={String(option.value)}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            className="flow-node-mj-card-submit"
-            aria-label="生成变体"
-            disabled={disabled || !variationModelValue || variationTargets.length === 0}
-            onClick={() => onSubmitCard('variation')}
-          >
-            {variationTotalTasks > 0 ? `生成 (${variationTotalTasks})` : '生成'}
-          </button>
-        </div>
-      </section>
-    </div>
+        </section>
+      </div>
+    </>
   );
 });
 
@@ -1035,10 +1050,15 @@ export function AssetNode({
   const [infoOpen, setInfoOpen] = useState(false);
   const [hovered, setHovered] = useState(false);
   const [focusWithin, setFocusWithin] = useState(false);
+  const [mjCardMenusOpen, setMjCardMenusOpen] = useState<{ upscale: boolean; variation: boolean }>({
+    upscale: false,
+    variation: false,
+  });
+  const mjCardMenuOpen = mjCardMenusOpen.upscale || mjCardMenusOpen.variation;
   const [previewInteracting, setPreviewInteracting] = useState(false);
   /** 框选经过节点不强制挂载重内容；实际编辑草稿、播放器和原图 Dialog 仍保留。 */
   const keepDetail = Boolean(
-    (!selectionMode && (selected || hovered || focusWithin)) ||
+    (!selectionMode && (selected || hovered || focusWithin || mjCardMenuOpen)) ||
     previewInteracting ||
     mobileActionsOpen ||
     infoOpen ||
@@ -1065,15 +1085,26 @@ export function AssetNode({
     !selectionMode &&
     (mobile ? renderDetail === 'full' : Boolean(focusWithin || selected)) &&
     !batchView?.hidden;
+  const mjHoverZoomActive =
+    !selectionMode &&
+    !mobile &&
+    !batchView?.hidden &&
+    data.mediaType === 'image' &&
+    Boolean(hovered || mjCardMenuOpen);
   useEffect(() => {
     if (!controlsVisible && mjMenuOpen) setMjMenuOpen(false);
   }, [controlsVisible, mjMenuOpen]);
+  useEffect(() => {
+    if (selectionMode || mobile || batchView?.hidden) {
+      setMjCardMenusOpen({ upscale: false, variation: false });
+    }
+  }, [batchView?.hidden, mobile, selectionMode]);
   const [viewportX, viewportY, zoom] = useStore(
     (state) =>
       [
         controlsVisible && !mobile ? state.transform[0] : 0,
         controlsVisible && !mobile ? state.transform[1] : 0,
-        controlsVisible ? state.transform[2] : 1,
+        controlsVisible || mjHoverZoomActive ? state.transform[2] : 1,
       ] as const,
     (previous, next) =>
       previous[0] === next[0] && previous[1] === next[1] && previous[2] === next[2],
@@ -1155,6 +1186,10 @@ export function AssetNode({
   const activateFloatingAction = (action: string) => {
     if (action === 'download') {
       void handleDownload();
+      return;
+    }
+    if (action === 'enabled') {
+      setNodeEnabled?.(id, !enabled);
       return;
     }
     const selector =
@@ -1713,6 +1748,12 @@ export function AssetNode({
     setVariationRepeatCount(count);
   }, []);
 
+  const handleModelMenuOpenChange = useCallback((action: MidjourneyChangeAction, open: boolean) => {
+    setMjCardMenusOpen((current) =>
+      current[action] === open ? current : { ...current, [action]: open },
+    );
+  }, []);
+
   const handleMidjourneySubmit = useCallback(
     async (items: readonly NodeMidjourneyActionItem[], repeatCount?: number) => {
       const sorted = sortMidjourneyActionItems(items);
@@ -2055,7 +2096,7 @@ export function AssetNode({
         >
           {floatingControls ? (
             <>
-              {changeLabel ? (
+              {mobile && changeLabel ? (
                 <NodeFloatingActionButton
                   type="button"
                   className="flow-node-action-button flow-node-label-button nodrag nopan nowheel"
@@ -2078,22 +2119,11 @@ export function AssetNode({
                   <NodeFloatingActionLabel>重命名</NodeFloatingActionLabel>
                 </NodeFloatingActionButton>
               ) : null}
-              {!mobile ? (
-                <NodeFloatingActionButton
-                  type="button"
-                  className="flow-node-action-button flow-node-drag-handle"
-                  data-node-action="move"
-                  aria-label="拖动移动节点"
-                  title="按住拖动，调整节点在画布中的位置"
-                >
-                  <GripVertical size={18} aria-hidden="true" />
-                  <NodeFloatingActionLabel>移动</NodeFloatingActionLabel>
-                </NodeFloatingActionButton>
-              ) : (
+              {mobile ? (
                 <Typography.Text type="secondary" className="flow-node-mobile-move-hint">
                   关闭面板后，按住卡片即可移动节点
                 </Typography.Text>
-              )}
+              ) : null}
               <NodeFloatingActionButton
                 type="button"
                 className={`flow-node-action-button flow-node-info-button nodrag nopan nowheel${data.stale ? ' is-stale' : ''}`}
@@ -2113,7 +2143,7 @@ export function AssetNode({
                 <Info size={18} aria-hidden="true" />
                 <NodeFloatingActionLabel>信息</NodeFloatingActionLabel>
               </NodeFloatingActionButton>
-              {openPrompt ? (
+              {mobile && openPrompt ? (
                 <NodeFloatingActionButton
                   type="button"
                   id={`node-prompt-trigger-${id}`}
@@ -2163,7 +2193,7 @@ export function AssetNode({
                   </span>
                 </NodeFloatingHint>
               ) : null}
-              {setNodeEnabled ? (
+              {mobile && setNodeEnabled ? (
                 <NodeFloatingActionButton
                   type="button"
                   className="flow-node-action-button flow-node-enabled-toggle nodrag nopan nowheel"
@@ -2222,7 +2252,7 @@ export function AssetNode({
                   </NodeFloatingActionLabel>
                 </NodeFloatingActionButton>
               )}
-              {editImage && isImageEditSourceNode({ data }) ? (
+              {mobile && editImage && isImageEditSourceNode({ data }) ? (
                 <NodeFloatingActionButton
                   type="button"
                   className="flow-node-action-button flow-node-edit-image-button nodrag nopan nowheel"
@@ -2289,7 +2319,8 @@ export function AssetNode({
                   </NodeFloatingActionLabel>
                 </NodeFloatingActionButton>
               )}
-              {mjActions?.mode === 'grid' &&
+              {mobile &&
+                mjActions?.mode === 'grid' &&
                 (() => {
                   const allUpscaleSelected = midjourneyQuadrants.every((quadrant) =>
                     isMjItemSelected('upscale', quadrant),
@@ -2751,7 +2782,7 @@ export function AssetNode({
       !selectionMode &&
       !mobile &&
       !batchView?.hidden &&
-      (selected || focusWithin) ? (
+      (selected || hovered || focusWithin || mjCardMenuOpen) ? (
         <MidjourneyFloatingCards
           mode={mjActions.mode}
           {...(mjActions.mode === 'quadrant' ? { quadrantIndex: mjActions.index } : {})}
@@ -2768,6 +2799,7 @@ export function AssetNode({
           onToggleQuadrant={toggleCardQuadrant}
           onToggleAllQuadrants={toggleAllCardQuadrants}
           onVariationRepeatCountChange={handleVariationRepeatCountChange}
+          onModelMenuOpenChange={handleModelMenuOpenChange}
           onSubmitCard={handleSubmitCard}
         />
       ) : null}

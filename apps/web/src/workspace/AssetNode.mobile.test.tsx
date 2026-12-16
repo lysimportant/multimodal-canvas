@@ -232,7 +232,8 @@ describe('手机节点操作面板', () => {
     expect(
       view.container.querySelector('.flow-node-header.flow-node-floating-controls'),
     ).not.toBeNull();
-    expect(screen.getByRole('button', { name: '拖动移动节点' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '查看节点信息' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '拖动移动节点' })).toBeNull();
     viewport.mobile = true;
     view.rerender(view.tree());
     expect(screen.getByRole('button', { name: '节点操作：手机图片' })).toHaveAttribute(

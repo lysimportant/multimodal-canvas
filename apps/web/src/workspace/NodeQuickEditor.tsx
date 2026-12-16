@@ -2464,6 +2464,7 @@ export function NodeParameterSelect({
   searchable = false,
   groupFilterable = false,
   searchPlaceholder = '搜索选项...',
+  onOpenChange,
 }: {
   label: string;
   value?: string;
@@ -2481,6 +2482,7 @@ export function NodeParameterSelect({
   /** 在搜索框旁展示分组筛选下拉，默认全部。 */
   groupFilterable?: boolean;
   searchPlaceholder?: string;
+  onOpenChange?: (open: boolean) => void;
 }) {
   const selectId = useId();
   const [customValue, setCustomValue] = useState('');
@@ -2567,6 +2569,7 @@ export function NodeParameterSelect({
     if (groupFilterable) setSelectedGroup('');
     activeOptionRef.current = null;
     setHoveredOptionValue(undefined);
+    onOpenChange?.(false);
     onChange(nextValue);
   };
   return (
@@ -2585,6 +2588,7 @@ export function NodeParameterSelect({
         onSelect={selectOption}
         onOpenChange={(nextOpen) => {
           if (searchable) setSelectOpen(nextOpen);
+          onOpenChange?.(nextOpen);
           if (!nextOpen) {
             if (searchable) setSearchQuery('');
             if (groupFilterable) setSelectedGroup('');
@@ -2659,6 +2663,7 @@ export function NodeParameterSelect({
                         activeOptionRef.current = null;
                         setHoveredOptionValue(undefined);
                         setSelectOpen(false);
+                        onOpenChange?.(false);
                         return;
                       }
                       if (event.key === 'Enter') {
