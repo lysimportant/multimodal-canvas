@@ -62,6 +62,7 @@ import { App } from './App';
 import * as auth from './auth-client';
 import * as exports from './export-utils';
 import { readOperationLogs } from './operation-log';
+import { createConnectedResourceReferenceId } from './workspace/connected-prompt-assets';
 import {
   RESOURCE_PANEL_DRAWER_VERSION_KEY,
   useWorkspacePreferences,
@@ -1915,6 +1916,272 @@ describe('App 组件库迁移', () => {
       ).toHaveLength(1);
     },
   );
+
+  it('删除已连接的资源节点时同步清理下游图片节点的连线、resourceRefs 与 mention，并保留独立引用及支持撤销', async () => {
+    const connectedAsset: Asset = {
+      ...asset,
+      id: 'connected-ref-asset',
+      name: '连接角色图.png',
+      latestVersion: 2,
+    };
+    const manualAsset: Asset = {
+      ...asset,
+      id: 'manual-ref-asset',
+      name: '独立上传图.png',
+      latestVersion: 4,
+    };
+    const sourceNode: CanvasDocument['nodes'][number] = {
+      id: 'source-node',
+      type: 'image',
+      position: { x: 0, y: 0 },
+      data: {
+        label: '角色素材节点',
+        mode: 'source',
+        mediaType: 'image',
+        assetId: connectedAsset.id,
+      },
+    };
+    const promptDocument: PromptDocument = {
+      version: 1,
+      blocks: [
+        { type: 'text', text: '把 ' },
+        {
+          type: 'mention',
+          mentionId: 'm-connected',
+          assetId: connectedAsset.id,
+          assetVersion: 2,
+          label: '连接角色图.png',
+          entityName: '角色甲',
+          mediaType: 'image',
+        },
+        { type: 'text', text: ' 与 ' },
+        {
+          type: 'mention',
+          mentionId: 'm-manual',
+          assetId: manualAsset.id,
+          assetVersion: 4,
+          label: '独立上传图.png',
+          mediaType: 'image',
+        },
+        { type: 'text', text: ' 合成。' },
+      ],
+    };
+    const targetNode = {
+      ...imageNode('target-image', 'image-model'),
+      data: {
+        ...imageNode('target-image', 'image-model').data,
+        promptDocument,
+        prompt: renderPromptDocument(promptDocument),
+        resourceRefs: [
+          {
+            id: createConnectedResourceReferenceId('source-node', connectedAsset.id),
+            assetId: connectedAsset.id,
+            assetVersion: 2,
+            mediaType: 'image' as const,
+            name: '角色甲',
+            attached: true,
+          },
+          {
+            id: 'reference:manual-upload',
+            assetId: manualAsset.id,
+            assetVersion: 4,
+            mediaType: 'image' as const,
+            name: '独立上传图',
+            attached: true,
+          },
+        ],
+      },
+    };
+    canvas = {
+      revision: 1,
+      nodes: [sourceNode, targetNode],
+      edges: [
+        {
+          id: 'edge-source-target',
+          sourceNodeId: sourceNode.id,
+          targetNodeId: targetNode.id,
+          sourceHandle: 'output:image',
+          targetHandle: 'input:content',
+          order: 0,
+        },
+      ],
+    };
+    resourceAssets = [connectedAsset, manualAsset];
+    await renderCanvas(0);
+
+    act(() => view.canvas!.onDeleteNode?.(sourceNode.id));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent('同时永久删除关联的 1 项素材');
+    await userEvent.click(within(dialog).getByRole('button', { name: '确认删除' }));
+
+    await waitFor(() => expect(view.canvas!.nodes.map((node) => node.id)).toEqual([targetNode.id]));
+    expect(view.canvas!.edges).toEqual([]);
+    const updatedTarget = view.canvas!.nodes[0]!;
+    expect(updatedTarget.data.resourceRefs).toEqual([
+      expect.objectContaining({ id: 'reference:manual-upload', assetId: manualAsset.id }),
+    ]);
+    expect(updatedTarget.data.prompt).toBe('把 角色甲 与 独立上传图 合成。');
+    expect(updatedTarget.data.promptDocument?.blocks).toEqual([
+      { type: 'text', text: '把 角色甲 与 ' },
+      {
+        type: 'mention',
+        mentionId: 'm-manual',
+        assetId: manualAsset.id,
+        assetVersion: 4,
+        label: '独立上传图.png',
+        mediaType: 'image',
+      },
+      { type: 'text', text: ' 合成。' },
+    ]);
+    expect(updatedTarget.data.stale).toBe(true);
+    const batchDeleteCalls = fetchMock.mock.calls.filter(([url]) =>
+      String(url).includes('/v1/assets/batch-delete'),
+    );
+    expect(batchDeleteCalls).toHaveLength(1);
+    expect(JSON.parse(String(batchDeleteCalls[0][1]?.body))).toEqual({
+      assetIds: [connectedAsset.id],
+    });
+
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
+    await waitFor(() => expect(view.canvas!.nodes).toHaveLength(2));
+    expect(view.canvas!.edges).toHaveLength(1);
+    expect(
+      view
+        .canvas!.nodes.find((node) => node.id === targetNode.id)
+        ?.data.resourceRefs?.map((ref) => ref.assetId),
+    ).toEqual([connectedAsset.id, manualAsset.id]);
+  });
+
+  it('下游图片节点正在运行时，删除上游已连接资源节点会被拒绝并保留节点、连线和引用', async () => {
+    const connectedAsset: Asset = { ...asset, id: 'busy-downstream-asset', latestVersion: 1 };
+    const sourceNode: CanvasDocument['nodes'][number] = {
+      id: 'source-node',
+      type: 'image',
+      position: { x: 0, y: 0 },
+      data: { label: '上游素材', mode: 'source', mediaType: 'image', assetId: connectedAsset.id },
+    };
+    const runningTarget = {
+      ...imageNode('running-image', 'image-model'),
+      data: {
+        ...imageNode('running-image', 'image-model').data,
+        label: '运行中图片节点',
+        runStatus: 'running' as const,
+        resourceRefs: [
+          {
+            id: createConnectedResourceReferenceId('source-node', connectedAsset.id),
+            assetId: connectedAsset.id,
+            assetVersion: 1,
+            mediaType: 'image' as const,
+            name: '上游素材',
+            attached: true,
+          },
+        ],
+      },
+    };
+    canvas = {
+      revision: 1,
+      nodes: [sourceNode, runningTarget],
+      edges: [
+        {
+          id: 'edge-source-running',
+          sourceNodeId: sourceNode.id,
+          targetNodeId: runningTarget.id,
+          sourceHandle: 'output:image',
+          targetHandle: 'input:content',
+          order: 0,
+        },
+      ],
+    };
+    resourceAssets = [connectedAsset];
+    await renderCanvas(0);
+
+    act(() => view.canvas!.onDeleteNode?.(sourceNode.id));
+    const dialog = await screen.findByRole('dialog');
+    await userEvent.click(within(dialog).getByRole('button', { name: '确认删除' }));
+
+    expect(await screen.findByText(/正在运行或保存，暂不能断开连线/)).toBeVisible();
+    expect(view.canvas!.nodes.map((node) => node.id)).toEqual([sourceNode.id, runningTarget.id]);
+    expect(view.canvas!.edges).toHaveLength(1);
+    expect(
+      view.canvas!.nodes.find((node) => node.id === runningTarget.id)?.data.resourceRefs,
+    ).toHaveLength(1);
+    expect(
+      fetchMock.mock.calls.some(([url]) => String(url).includes('/v1/assets/batch-delete')),
+    ).toBe(false);
+  });
+
+  it('通过底层 onNodesChange remove 删除已连接资源节点时同步清理下游图片节点的连线、引用与提及', async () => {
+    const connectedAsset: Asset = { ...asset, id: 'remove-change-asset', latestVersion: 3 };
+    const sourceNode: CanvasDocument['nodes'][number] = {
+      id: 'source-node',
+      type: 'image',
+      position: { x: 0, y: 0 },
+      data: {
+        label: '底层删除素材',
+        mode: 'source',
+        mediaType: 'image',
+        assetId: connectedAsset.id,
+      },
+    };
+    const promptDocument: PromptDocument = {
+      version: 1,
+      blocks: [
+        {
+          type: 'mention',
+          mentionId: 'm-remove',
+          assetId: connectedAsset.id,
+          assetVersion: 3,
+          label: '原资源名称',
+          mediaType: 'image',
+        },
+        { type: 'text', text: ' 风格化' },
+      ],
+    };
+    const targetNode = {
+      ...imageNode('target-image', 'image-model'),
+      data: {
+        ...imageNode('target-image', 'image-model').data,
+        promptDocument,
+        prompt: renderPromptDocument(promptDocument),
+        resourceRefs: [
+          {
+            id: createConnectedResourceReferenceId('source-node', connectedAsset.id),
+            assetId: connectedAsset.id,
+            assetVersion: 3,
+            mediaType: 'image' as const,
+            name: '原资源名称',
+            attached: true,
+          },
+        ],
+      },
+    };
+    canvas = {
+      revision: 1,
+      nodes: [sourceNode, targetNode],
+      edges: [
+        {
+          id: 'edge-remove',
+          sourceNodeId: sourceNode.id,
+          targetNodeId: targetNode.id,
+          sourceHandle: 'output:image',
+          targetHandle: 'input:content',
+          order: 0,
+        },
+      ],
+    };
+    resourceAssets = [connectedAsset];
+    await renderCanvas(0);
+
+    act(() => view.canvas!.onNodesChange([{ type: 'remove', id: sourceNode.id }]));
+
+    expect(view.canvas!.nodes.map((node) => node.id)).toEqual([targetNode.id]);
+    expect(view.canvas!.edges).toEqual([]);
+    expect(view.canvas!.nodes[0]?.data.resourceRefs).toEqual([]);
+    expect(view.canvas!.nodes[0]?.data.prompt).toBe('原资源名称 风格化');
+    expect(view.canvas!.nodes[0]?.data.promptDocument?.blocks).toEqual([
+      { type: 'text', text: '原资源名称 风格化' },
+    ]);
+  });
 
   it('提交请求未返回运行记录时也禁止删除与清空，完成后可删除', async () => {
     canvas.nodes = [imageNode('pending', 'image-model')];

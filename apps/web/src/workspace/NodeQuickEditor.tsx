@@ -959,6 +959,7 @@ export function NodeQuickEditor({
           onReferencePickToggle
             ? () => {
                 if (expandedEditorOpen) setExpandedEditorOpen(false);
+                if (mediaSettingsOpen) setMediaSettingsOpen(false);
                 onReferencePickToggle();
               }
             : undefined

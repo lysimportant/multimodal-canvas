@@ -1892,7 +1892,7 @@ function WorkflowCanvasSession({
         skillLibraryError={skillLibraryError}
         skillLibraryLoading={skillLibraryLoading}
         node={editorNode}
-        recreationDialogOpen={recreationDialogNodeId === editorNode.id}
+        recreationDialogOpen={recreationDialogNodeId === editorNode.id && !referenceTargetId}
         onRecreationDialogClose={() => {
           focusedRecreationNodeRef.current = null;
           setRecreationDialogNodeId(null);
@@ -2137,7 +2137,7 @@ function WorkflowCanvasSession({
         <div className="node-reference-pick-banner nodrag nopan nowheel" role="status">
           <span>
             {referencePickMessage ??
-              '添加参考资料：连续点击画布中的图片、视频、音频或文字，按 Esc 或再次点击添加按钮退出'}
+              '添加参考资料：连续点击画布中的图片、视频、音频或文字，按 Esc 或点击“完成添加”退出'}
           </span>
           <Button type="button" onClick={exitReferencePick}>
             完成添加
@@ -2356,6 +2356,7 @@ function WorkflowCanvasSession({
       {quickEditorNode &&
         (quickEditorNode.data.videoRecreation || quickEditorNode.data.videoRecreationDraft) &&
         recreationDialogNodeId === quickEditorNode.id &&
+        !referenceTargetId &&
         quickEditor}
       {quickEditorNode &&
         !quickEditorNode.data.videoRecreation &&
@@ -2367,7 +2368,8 @@ function WorkflowCanvasSession({
             hidden={
               draggingNodeIdsKey !== '[]' ||
               isDragSelectionActive ||
-              contextMenu?.kind === 'selection'
+              contextMenu?.kind === 'selection' ||
+              Boolean(referenceTargetId)
             }
           >
             {quickEditor}

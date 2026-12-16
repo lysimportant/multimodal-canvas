@@ -2434,10 +2434,10 @@ function canPreviewMentionAsset(
         Partial<Pick<Asset, 'contentUrl' | 'mimeType' | 'status'>>)
     | undefined,
 ): boolean {
-  // 冻结身份可能尚无目录元数据；所有预览入口都不能把它强转为完整 Asset。
-  if (!asset?.mimeType) return false;
+  // 冻结身份可能尚无目录元数据；没有真实内容地址时不能交给 AssetPreview。
+  if (!asset?.mimeType || !asset.contentUrl) return false;
   if (asset.status === 'archived') return false;
-  return Boolean(asset.contentUrl) || asset.status === 'ready';
+  return true;
 }
 
 function getMentionUnavailableReason(

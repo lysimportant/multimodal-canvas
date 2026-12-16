@@ -54,9 +54,10 @@ export function summarizeConnectedVideoInputs(
       }
       continue;
     }
+    const isManualUpload = source?.data.mode === 'source' || Boolean(source?.data.manualOutput);
     const assetVersion = source
       ? (nodeEchoAssetVersion(source) ??
-        (source.data.mode === 'source' && !result ? asset?.latestVersion : undefined))
+        (isManualUpload && !result ? asset?.latestVersion : undefined))
       : undefined;
     const reason = !source
       ? '来源节点不存在'

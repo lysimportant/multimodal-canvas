@@ -1247,4 +1247,19 @@ describe('预览交互的按需挂载保护', () => {
     fireEvent.pause(audio);
     expect(change).toHaveBeenLastCalledWith(false);
   });
+
+  it('缺失 contentUrl 时安全回退且不会因读取 match 崩溃', () => {
+    expect(() =>
+      render(
+        <AssetPreview
+          asset={makeAsset({
+            mediaType: 'image',
+            mimeType: 'image/png',
+            contentUrl: undefined as unknown as string,
+          })}
+          mode="compact"
+        />,
+      ),
+    ).not.toThrow();
+  });
 });

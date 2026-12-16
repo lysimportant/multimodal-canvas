@@ -347,13 +347,13 @@ export function retainNodeResourceReferences(
   for (const mention of previousMentions) {
     const connected = connectedByKey.has(referenceIdentity(mention));
     add(
-      {
+      referenceForConnected({
         id: `reference:${mention.mentionId}`,
         assetId: mention.assetId,
         assetVersion: mention.assetVersion,
         mediaType: mention.mediaType,
         name: mentionDisplayName(mention),
-      },
+      }),
       !connected,
     );
   }
@@ -381,16 +381,15 @@ export function retainNodeResourceReferences(
 
   // 最后才加入新文档中的独立身份；它们不应插到既有连线卡片之前。
   for (const mention of allMentions) {
-    const key = referenceIdentity(mention);
-    const connected = connectedByKey.has(key);
+    const connected = connectedByKey.has(referenceIdentity(mention));
     add(
-      {
+      referenceForConnected({
         id: `reference:${mention.mentionId}`,
         assetId: mention.assetId,
         assetVersion: mention.assetVersion,
         mediaType: mention.mediaType,
         name: mentionDisplayName(mention),
-      },
+      }),
       !connected,
     );
   }

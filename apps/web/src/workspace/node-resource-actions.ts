@@ -470,6 +470,18 @@ export function disconnectCanvasEdges(
   if (!removedEdges.length) return { nodes: [...nodes], edges: [...edges], changed: false };
 
   const nextEdges = edges.filter((edge) => !removedEdgeIds.has(edge.id));
+  const removedSourceIds = new Set(removedEdges.map((edge) => edge.source));
+  // 停用的来源节点仍可能已在目标节点上留下引用或提及；仅在解析被移除边时临时视作可用，
+  // remainingByTarget 继续使用原始 nodes，避免把其他停用来源误算成有效剩余输入。
+  const nodesForRemovedEdges = nodes.some(
+    (node) => removedSourceIds.has(node.id) && node.data.enabled === false,
+  )
+    ? nodes.map((node) =>
+        removedSourceIds.has(node.id) && node.data.enabled === false
+          ? { ...node, data: { ...node.data, enabled: true } }
+          : node,
+      )
+    : nodes;
   const targetIds = new Set<string>();
   const detachedByTarget = new Map<
     string,
@@ -479,7 +491,12 @@ export function disconnectCanvasEdges(
   for (const edge of removedEdges) {
     targetIds.add(edge.target);
     if (edge.targetHandle === 'input:imageEdit') continue;
-    const input = collectConnectedPromptAssets(edge.target, nodes, [edge], assets)[0];
+    const input = collectConnectedPromptAssets(
+      edge.target,
+      nodesForRemovedEdges,
+      [edge],
+      assets,
+    )[0];
     if (!input || input.versionUnavailable || input.assetVersion === undefined) continue;
 
     const key = identity({ assetId: input.id, assetVersion: input.assetVersion });
@@ -564,7 +581,8 @@ export function disconnectCanvasEdges(
           }
           if (
             !remainingInputs.length &&
-            (referenceId(reference.id) === `connected:${group.assetId}` ||
+            (!reference.attached ||
+              referenceId(reference.id) === `connected:${group.assetId}` ||
               referenceId(reference.id) === `connected:${group.assetId}:${group.assetVersion}`)
           )
             return [];

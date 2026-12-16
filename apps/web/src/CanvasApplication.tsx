@@ -176,7 +176,11 @@ import {
   type NodeRunPromptOverride,
   type NodeRunTarget,
 } from './workspace/fork-generate-node';
-import { fetchNodeEchoText, nodeEchoAssetVersion } from './workspace/node-echo-text';
+import {
+  fetchNodeEchoText,
+  nodeEchoAssetVersion,
+  resultAssetContentUrl,
+} from './workspace/node-echo-text';
 import { fetchAssetVersions } from './result-versions';
 import {
   applyVideoRecreationConfig,
@@ -614,6 +618,45 @@ function describeClearCanvasScope(
   if (edges.length > 0) parts.push(`${edges.length} 条连线`);
   if (groups.length > 0) parts.push(`${groups.length} 个分组`);
   return parts.length > 0 ? parts.join('、') : '当前内容';
+}
+
+/**
+ * 汇总随节点删除必须同步断开的保留下游入边：
+ * 既包含被删节点连向保留节点的出边，也包含额外选中的独立边。
+ */
+function collectDeletionDisconnectEdgeIds(
+  edges: readonly FlowEdge[],
+  deletingNodeIds: ReadonlySet<string>,
+  explicitEdgeIds?: ReadonlySet<string>,
+): Set<string> {
+  return new Set(
+    edges
+      .filter(
+        (edge) =>
+          !deletingNodeIds.has(edge.target) &&
+          (deletingNodeIds.has(edge.source) || Boolean(explicitEdgeIds?.has(edge.id))),
+      )
+      .map((edge) => edge.id),
+  );
+}
+
+/**
+ * 仅在存在指向保留下游节点的出边时预演断线后的节点引用，供删除确认统计可删素材；
+ * 无出边时直接返回原节点数组，避免额外触发断线流程。
+ */
+function previewDeletionNodes(
+  nodes: readonly AssetFlowNode[],
+  edges: readonly FlowEdge[],
+  assets: readonly Asset[],
+  deletingNodeIds: ReadonlySet<string>,
+): readonly AssetFlowNode[] {
+  const outgoingEdgeIds = collectDeletionDisconnectEdgeIds(edges, deletingNodeIds);
+  if (outgoingEdgeIds.size === 0) return nodes;
+  try {
+    return disconnectCanvasEdges(nodes, edges, assets, outgoingEdgeIds).nodes;
+  } catch {
+    return nodes;
+  }
 }
 
 /**
@@ -1753,6 +1796,52 @@ export function WorkspaceApp({
     [rememberHistory],
   );
 
+  /** 先验证并纯计算手动断线结果；忙碌目标或坏引用时由调用方整批拒绝。 */
+  const prepareManualEdgeDisconnect = useCallback(
+    (requestedEdgeIds: ReadonlySet<string>) => {
+      const existingEdgeIds = new Set(
+        edgesRef.current.filter((edge) => requestedEdgeIds.has(edge.id)).map((edge) => edge.id),
+      );
+      const targetIds = new Set(
+        edgesRef.current.filter((edge) => existingEdgeIds.has(edge.id)).map((edge) => edge.target),
+      );
+      const busyTargets = nodesRef.current.filter(
+        (node) => targetIds.has(node.id) && isNodeBusy(node.id),
+      );
+      if (busyTargets.length > 0) {
+        const busyTargetIds = new Set(busyTargets.map((node) => node.id));
+        return {
+          ok: false as const,
+          reason: 'busy' as const,
+          blockedEdgeIds: new Set(
+            edgesRef.current
+              .filter((edge) => existingEdgeIds.has(edge.id) && busyTargetIds.has(edge.target))
+              .map((edge) => edge.id),
+          ),
+          message: `${busyTargets.map((node) => `「${node.data.label || node.id}」`).join('、')}正在运行或保存，暂不能断开连线。`,
+        };
+      }
+      try {
+        return {
+          ok: true as const,
+          result: disconnectCanvasEdges(
+            nodesRef.current,
+            edgesRef.current,
+            assets,
+            existingEdgeIds,
+          ),
+        };
+      } catch (error) {
+        return {
+          ok: false as const,
+          reason: 'error' as const,
+          message: error instanceof Error ? `断开连线失败：${error.message}` : '断开连线失败',
+        };
+      }
+    },
+    [assets, isNodeBusy],
+  );
+
   const handleNodesChange: OnNodesChange<AssetFlowNode> = useCallback(
     (changes) => {
       // React Flow 的 remove 和换身份 replace 也可能绕过菜单与键盘删除入口。
@@ -1776,8 +1865,46 @@ export function WorkspaceApp({
         );
       }
       if (changes.length === 0) return;
+      const activeRemovals = new Set(
+        changes
+          .filter(
+            (change) =>
+              change.type === 'remove' ||
+              (change.type === 'replace' && change.item.id !== change.id),
+          )
+          .map((change) => ('id' in change ? change.id : '')),
+      );
+      let disconnectedGraph: { nodes: AssetFlowNode[]; edges: FlowEdge[] } | undefined;
+      if (activeRemovals.size > 0) {
+        const outgoingEdgeIds = collectDeletionDisconnectEdgeIds(edgesRef.current, activeRemovals);
+        if (outgoingEdgeIds.size > 0) {
+          const prepared = prepareManualEdgeDisconnect(outgoingEdgeIds);
+          if (!prepared.ok) {
+            setNotice({ kind: 'error', message: prepared.message });
+            const blockedSources =
+              prepared.reason === 'busy'
+                ? new Set(
+                    edgesRef.current
+                      .filter((edge) => prepared.blockedEdgeIds.has(edge.id))
+                      .map((edge) => edge.source),
+                  )
+                : activeRemovals;
+            changes = changes.filter(
+              (change) =>
+                !(
+                  (change.type === 'remove' ||
+                    (change.type === 'replace' && change.item.id !== change.id)) &&
+                  blockedSources.has(change.id)
+                ),
+            );
+            if (changes.length === 0) return;
+          } else {
+            disconnectedGraph = { nodes: prepared.result.nodes, edges: prepared.result.edges };
+          }
+        }
+      }
       if (changes.some((change) => change.type === 'select')) {
-        const next = applyNodeChanges(changes, nodesRef.current);
+        const next = applyNodeChanges(changes, disconnectedGraph?.nodes ?? nodesRef.current);
         const selected = projectGenerationBatches(next, []).nodes.filter(
           (node) => node.selected && !node.hidden,
         );
@@ -1806,9 +1933,43 @@ export function WorkspaceApp({
       for (const change of dimensions) {
         if (change.resizing) resizingNodeIdsRef.current.add(change.id);
       }
+      if (disconnectedGraph) {
+        const nextNodes = applyNodeChanges(changes, disconnectedGraph.nodes);
+        const survivingNodeIds = new Set(nextNodes.map((node) => node.id));
+        const nextEdges = disconnectedGraph.edges.filter(
+          (edge) => survivingNodeIds.has(edge.source) && survivingNodeIds.has(edge.target),
+        );
+        const nextGroups = pruneGroupMembers(groupsRef.current, [...survivingNodeIds]);
+        nodesRef.current = nextNodes;
+        edgesRef.current = nextEdges;
+        groupsRef.current = nextGroups;
+        setNodes(nextNodes);
+        setEdges(nextEdges);
+        setGroups(nextGroups);
+        setSelectedNodeId((current) =>
+          current && !survivingNodeIds.has(current) ? null : current,
+        );
+        setSelectedGroupId((current) =>
+          current && !nextGroups.some((group) => group.id === current) ? null : current,
+        );
+        if (promptDialogRef.current && !survivingNodeIds.has(promptDialogRef.current.nodeId)) {
+          promptRequestRef.current += 1;
+          setPromptDialog(undefined);
+        }
+        return;
+      }
       applyNodesChange(changes);
     },
-    [applyNodesChange, canRemoveNodes, isNodeBusy, rememberHistory],
+    [
+      applyNodesChange,
+      canRemoveNodes,
+      isNodeBusy,
+      prepareManualEdgeDisconnect,
+      rememberHistory,
+      setEdges,
+      setNodes,
+      setNotice,
+    ],
   );
 
   const handleNodeDragStart = useCallback(() => {
@@ -1870,52 +2031,6 @@ export function WorkspaceApp({
       );
     },
     [rememberHistory, setNodes],
-  );
-
-  /** 先验证并纯计算手动断线结果；忙碌目标或坏引用时由调用方整批拒绝。 */
-  const prepareManualEdgeDisconnect = useCallback(
-    (requestedEdgeIds: ReadonlySet<string>) => {
-      const existingEdgeIds = new Set(
-        edgesRef.current.filter((edge) => requestedEdgeIds.has(edge.id)).map((edge) => edge.id),
-      );
-      const targetIds = new Set(
-        edgesRef.current.filter((edge) => existingEdgeIds.has(edge.id)).map((edge) => edge.target),
-      );
-      const busyTargets = nodesRef.current.filter(
-        (node) => targetIds.has(node.id) && isNodeBusy(node.id),
-      );
-      if (busyTargets.length > 0) {
-        const busyTargetIds = new Set(busyTargets.map((node) => node.id));
-        return {
-          ok: false as const,
-          reason: 'busy' as const,
-          blockedEdgeIds: new Set(
-            edgesRef.current
-              .filter((edge) => existingEdgeIds.has(edge.id) && busyTargetIds.has(edge.target))
-              .map((edge) => edge.id),
-          ),
-          message: `${busyTargets.map((node) => `「${node.data.label || node.id}」`).join('、')}正在运行或保存，暂不能断开连线。`,
-        };
-      }
-      try {
-        return {
-          ok: true as const,
-          result: disconnectCanvasEdges(
-            nodesRef.current,
-            edgesRef.current,
-            assets,
-            existingEdgeIds,
-          ),
-        };
-      } catch (error) {
-        return {
-          ok: false as const,
-          reason: 'error' as const,
-          message: error instanceof Error ? `断开连线失败：${error.message}` : '断开连线失败',
-        };
-      }
-    },
-    [assets, isNodeBusy],
   );
 
   const handleEdgesChange: OnEdgesChange<FlowEdge> = useCallback(
@@ -3417,6 +3532,12 @@ export function WorkspaceApp({
         if (!currentNode) throw new Error('节点已删除，上传资源已保留在资源库');
         if (currentNode.data.assetId !== asset.id || !currentNode.data.manualOutput) {
           rememberHistory();
+          const versionedContentUrl =
+            typeof asset.latestVersion === 'number' &&
+            Number.isInteger(asset.latestVersion) &&
+            asset.latestVersion > 0
+              ? resultAssetContentUrl(asset.id, asset.latestVersion)
+              : asset.contentUrl;
           const updated = nodesRef.current.map((candidate) =>
             candidate.id === nodeId
               ? {
@@ -3424,7 +3545,7 @@ export function WorkspaceApp({
                   data: {
                     ...candidate.data,
                     assetId: asset.id,
-                    contentUrl: asset.contentUrl,
+                    contentUrl: versionedContentUrl,
                     mimeType: asset.mimeType,
                     manualOutput: true,
                     manualOutputRunId: undefined,
@@ -4671,9 +4792,15 @@ export function WorkspaceApp({
         contentLocks: nodeContentLocksRef.current,
         runLocks: nodeRunLocksRef.current,
       });
+      const previewNodes = previewDeletionNodes(
+        nodesRef.current,
+        edgesRef.current,
+        assets,
+        selectedNodeIds,
+      );
       const { deletableAssetIds, sharedAssetIds } = collectDeletableNodeAssets(
         removableNodes,
-        nodesRef.current,
+        previewNodes,
       );
       // 只有全选目标均为空模板且无待删/共享素材时才绕过确认；混合选择沿用原流程。
       if (
@@ -4687,17 +4814,12 @@ export function WorkspaceApp({
             classifyEmptyPromptNodeForManualDelete(node, resolveEmptyNodeRuntime(node)).isEmpty,
         )
       ) {
-        const independentSelectedEdgeIds = new Set(
-          edgesRef.current
-            .filter(
-              (edge) =>
-                selectedEdgeIds.has(edge.id) &&
-                !selectedNodeIds.has(edge.source) &&
-                !selectedNodeIds.has(edge.target),
-            )
-            .map((edge) => edge.id),
+        const edgesToDisconnect = collectDeletionDisconnectEdgeIds(
+          edgesRef.current,
+          selectedNodeIds,
+          selectedEdgeIds,
         );
-        const prepared = prepareManualEdgeDisconnect(independentSelectedEdgeIds);
+        const prepared = prepareManualEdgeDisconnect(edgesToDisconnect);
         if (!prepared.ok) {
           setNotice({ kind: 'error', message: prepared.message });
           return true;
@@ -4752,6 +4874,7 @@ export function WorkspaceApp({
       return true;
     },
     [
+      assets,
       authUser?.id,
       initialProject.id,
       isNodeBusy,
@@ -4782,9 +4905,15 @@ export function WorkspaceApp({
       const memberEdgeIds = edgesRef.current
         .filter((edge) => memberIdSet.has(edge.source) || memberIdSet.has(edge.target))
         .map((edge) => edge.id);
+      const previewNodes = previewDeletionNodes(
+        nodesRef.current,
+        edgesRef.current,
+        assets,
+        memberIdSet,
+      );
       const { deletableAssetIds, sharedAssetIds } = collectDeletableNodeAssets(
         memberNodes,
-        nodesRef.current,
+        previewNodes,
       );
       setDeleteConfirmation({
         kind: 'group',
@@ -4798,7 +4927,7 @@ export function WorkspaceApp({
         sharedAssetIds,
       });
     },
-    [isNodeBusy, setNotice],
+    [assets, isNodeBusy, setNotice],
   );
 
   /** 确认执行节点或分组删除，并按安全清单同步清除后端本地与 R2 素材文件。 */
@@ -4823,23 +4952,21 @@ export function WorkspaceApp({
       }
       const selectedNodeIds = new Set(liveTargets.map((node) => node.id));
       const selectedEdgeIds = new Set(pending.edgeIds);
-      const independentSelectedEdgeIds = new Set(
-        edgesRef.current
-          .filter(
-            (edge) =>
-              selectedEdgeIds.has(edge.id) &&
-              !selectedNodeIds.has(edge.source) &&
-              !selectedNodeIds.has(edge.target),
-          )
-          .map((edge) => edge.id),
+      const edgesToDisconnect = collectDeletionDisconnectEdgeIds(
+        edgesRef.current,
+        selectedNodeIds,
+        selectedEdgeIds,
       );
-      const edgeDisconnectPreflight = prepareManualEdgeDisconnect(independentSelectedEdgeIds);
+      const edgeDisconnectPreflight = prepareManualEdgeDisconnect(edgesToDisconnect);
       if (!edgeDisconnectPreflight.ok) {
         setNotice({ kind: 'error', message: edgeDisconnectPreflight.message });
         setDeleteConfirmation(null);
         return;
       }
-      const { deletableAssetIds } = collectDeletableNodeAssets(liveTargets, nodesRef.current);
+      const { deletableAssetIds } = collectDeletableNodeAssets(
+        liveTargets,
+        edgeDisconnectPreflight.result.nodes,
+      );
       let deletedAssetCount = 0;
       if (deletableAssetIds.length > 0) {
         const deletedIds = await permanentlyDeleteAssetIds(deletableAssetIds);
@@ -4854,9 +4981,14 @@ export function WorkspaceApp({
       let edgeDisconnectError: string | undefined;
       let currentNodes = nodesRef.current;
       let currentEdges = edgesRef.current;
-      if (independentSelectedEdgeIds.size > 0) {
+      const latestEdgesToDisconnect = collectDeletionDisconnectEdgeIds(
+        edgesRef.current,
+        selectedNodeIds,
+        selectedEdgeIds,
+      );
+      if (latestEdgesToDisconnect.size > 0) {
         // 永久删除可能异步等待很久；必须基于等待后最新图重新同步引用，不能写回预检快照。
-        const latestDisconnect = prepareManualEdgeDisconnect(independentSelectedEdgeIds);
+        const latestDisconnect = prepareManualEdgeDisconnect(latestEdgesToDisconnect);
         if (latestDisconnect.ok) {
           currentNodes = latestDisconnect.result.nodes;
           currentEdges = latestDisconnect.result.edges;

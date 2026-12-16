@@ -2644,4 +2644,29 @@ describe('ResourceMentionEditor', () => {
     await waitFor(() => expectEditorValue(input, 'abc'));
     expect(onDocumentChange.mock.lastCall?.[0].blocks).toEqual([{ type: 'text', text: 'abc' }]);
   });
+
+  it('连线资产 versionUnavailable 且缺失 contentUrl 时安全回退为媒体图标且不崩溃', () => {
+    const view = render(
+      <ResourceMentionEditor
+        nodeId="img-edit-missing-url"
+        ariaLabel="提示词"
+        assets={[]}
+        connectedAssets={[
+          {
+            id: 'manual-img',
+            name: '手动上传图',
+            mediaType: 'image',
+            mimeType: 'image/png',
+            status: 'ready',
+            versionUnavailable: true,
+            contentUrl: undefined,
+          },
+        ]}
+      />,
+    );
+    expect(screen.getByRole('article', { name: '参考资源 1：手动上传图' })).toBeInTheDocument();
+    expect(
+      view.container.querySelector('.resource-mention-media-icon.is-image'),
+    ).toBeInTheDocument();
+  });
 });

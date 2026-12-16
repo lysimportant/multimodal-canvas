@@ -127,10 +127,9 @@ function assetAccessUrlRequest(
   key: string;
   reusable: boolean;
 } {
-  const versionMatch = asset.contentUrl.match(/\/versions\/(\d+)\/content(?:$|\?)/);
-  const derivativeMatch = asset.contentUrl.match(
-    /\/derivatives\/(thumbnail|poster|waveform)(?:$|\?)/,
-  );
+  const contentUrl = asset.contentUrl ?? '';
+  const versionMatch = contentUrl.match(/\/versions\/(\d+)\/content(?:$|\?)/);
+  const derivativeMatch = contentUrl.match(/\/derivatives\/(thumbnail|poster|waveform)(?:$|\?)/);
   const body: Record<string, unknown> = versionMatch
     ? { version: Number(versionMatch[1]) }
     : derivativeMatch
@@ -1062,13 +1061,15 @@ function useCachedVideoPreview(asset: Asset, open: boolean, reloadKey: number) {
     getAuthSessionGeneration,
     getAuthSessionGeneration,
   );
-  const versionMatch = /\/versions\/([1-9]\d*)\/content(?:$|\?)/.exec(asset.contentUrl);
+  const contentUrl = asset.contentUrl ?? '';
+  const versionMatch = /\/versions\/([1-9]\d*)\/content(?:$|\?)/.exec(contentUrl);
   const version = versionMatch ? Number(versionMatch[1]) : Number(asset.latestVersion);
   const eligible =
     open &&
     asset.mediaType === 'video' &&
     Boolean(readAuthSession()) &&
-    isApiResultUrl(resolveUploadUrl(asset.contentUrl, API_BASE_URL)) &&
+    Boolean(contentUrl) &&
+    isApiResultUrl(resolveUploadUrl(contentUrl, API_BASE_URL)) &&
     Number.isSafeInteger(version) &&
     version > 0 &&
     asset.sizeBytes >= 0 &&

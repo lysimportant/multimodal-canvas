@@ -97,12 +97,13 @@ export function collectConnectedPromptAssets(
           : []
         : undefined;
     const result = source.data.manualOutput ? undefined : source.data.resultAsset;
+    const isManualUpload = source.data.mode === 'source' || Boolean(source.data.manualOutput);
     const assetId = result?.assetId ?? source.data.assetId;
     if (!assetId) continue;
     const catalog = assets.find((asset) => asset.id === assetId);
     const sourceVersion =
       nodeEchoAssetVersion(source) ??
-      (source.data.mode === 'source' && !result ? catalog?.latestVersion : undefined);
+      (isManualUpload && !result ? catalog?.latestVersion : undefined);
     const matchingReferences = references.filter((reference) => reference.assetId === assetId);
     const sourceReferenceId = createConnectedResourceReferenceId(source.id, assetId);
     const boundReferences = matchingReferences.filter(
@@ -155,7 +156,7 @@ export function collectConnectedPromptAssets(
       ? undefined
       : (reference?.assetVersion ?? sourceVersion);
     const versionUnavailable =
-      bindingUnavailable || (assetVersion === undefined && source.data.mode !== 'source');
+      bindingUnavailable || (assetVersion === undefined && !isManualUpload);
     // 未知版本不能仅凭素材 ID 合并来源，否则会隐藏仍需确认的输入。
     const identity = JSON.stringify([assetId, assetVersion ?? source.id]);
     if (seen.has(identity)) {
@@ -226,9 +227,10 @@ export function createSelectedNodesPromptDocument(
       (asset.status !== 'ready' || asset.archivedAt || asset.mediaType !== source.data.mediaType)
     )
       throw new Error('「' + source.data.label + '」的资源不可用，请检查资源状态');
+    const isManualUpload = source.data.mode === 'source' || Boolean(source.data.manualOutput);
     const assetVersion =
       nodeEchoAssetVersion(source) ??
-      (source.data.mode === 'source' && !result ? asset?.latestVersion : undefined);
+      (isManualUpload && !result ? asset?.latestVersion : undefined);
     if (assetVersion === undefined)
       throw new Error('「' + source.data.label + '」的资源版本未知，请先确认当前素材');
     const identity = JSON.stringify([assetId, assetVersion]);
@@ -275,7 +277,8 @@ export function missingReferenceAssetVersions(
     if (!assetId) continue;
     if (nodeEchoAssetVersion(source) !== undefined) continue;
     // 生成结果的版本必须来自冻结回显，不能用资源目录最新版替代。
-    if (source.data.mode !== 'source' || result) continue;
+    const isManualUpload = source.data.mode === 'source' || Boolean(source.data.manualOutput);
+    if (!isManualUpload || result) continue;
     if (assets.find((asset) => asset.id === assetId)?.latestVersion !== undefined) continue;
     missing.set(assetId, { sourceNodeId: source.id, assetId, label: source.data.label });
   }

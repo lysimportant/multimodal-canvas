@@ -1488,4 +1488,217 @@ describe('disconnectCanvasEdges', () => {
     expect(result.edges).toEqual([]);
     expect(result.nodes[1].data.resourceRefs).toEqual(destination.data.resourceRefs);
   });
+
+  it('通过加号添加的来源节点在断开连线后同步清理 resourceRefs、正文提及并保留独立上传引用', () => {
+    const src = source('src-a', 'a', 1);
+    const imgTarget: AssetFlowNode = {
+      id: 'img-target',
+      type: 'image',
+      position: { x: 240, y: 0 },
+      data: {
+        label: '目标图',
+        mediaType: 'image',
+        mode: 'generate',
+        promptDocument: {
+          version: 1,
+          blocks: [
+            { type: 'text', text: '把 ' },
+            {
+              type: 'mention',
+              mentionId: 'm-a',
+              assetId: 'a',
+              assetVersion: 1,
+              label: '参考图',
+              entityName: '参考图',
+              mediaType: 'image',
+            },
+            { type: 'text', text: ' 放在前景，保持 ' },
+            {
+              type: 'mention',
+              mentionId: 'm-manual',
+              assetId: 'manual',
+              assetVersion: 2,
+              label: '手动背景',
+              mediaType: 'image',
+            },
+            { type: 'text', text: '。' },
+          ],
+        },
+        prompt: '把 参考图 放在前景，保持 手动背景。',
+        resourceRefs: [
+          {
+            id: 'reference:manual',
+            assetId: 'manual',
+            assetVersion: 2,
+            mediaType: 'image',
+            name: '手动背景',
+            attached: true,
+          },
+        ],
+      },
+    };
+    const added = addNodeResourceReference([src, imgTarget], [], assets, 'img-target', 'src-a');
+    expect(added.changed).toBe(true);
+    expect(added.edges).toHaveLength(1);
+    expect(added.nodes[1].data.resourceRefs).toEqual([
+      imgTarget.data.resourceRefs![0],
+      expect.objectContaining({
+        id: createConnectedResourceReferenceId('src-a', 'a'),
+        assetId: 'a',
+        assetVersion: 1,
+        attached: true,
+      }),
+    ]);
+
+    const disconnected = disconnectCanvasEdges(
+      added.nodes,
+      added.edges,
+      assets,
+      new Set([added.edges[0].id]),
+    );
+    expect(disconnected.changed).toBe(true);
+    expect(disconnected.edges).toEqual([]);
+    expect(disconnected.nodes[1].data.resourceRefs).toEqual([imgTarget.data.resourceRefs![0]]);
+    expect(disconnected.nodes[1].data.prompt).toBe('把 参考图 放在前景，保持 手动背景。');
+    expect(disconnected.nodes[1].data.promptDocument?.blocks).toEqual([
+      { type: 'text', text: '把 参考图 放在前景，保持 ' },
+      {
+        type: 'mention',
+        mentionId: 'm-manual',
+        assetId: 'manual',
+        assetVersion: 2,
+        label: '手动背景',
+        mediaType: 'image',
+      },
+      { type: 'text', text: '。' },
+    ]);
+    expect(disconnected.nodes[1].data.stale).toBe(true);
+  });
+
+  it('停用的来源节点断开连线时仍清理来源绑定与提及，且另一停用同版本来源不阻止清理', () => {
+    const disabledRemoved: AssetFlowNode = {
+      ...source('disabled-removed', 'a', 1),
+      data: { ...source('disabled-removed', 'a', 1).data, enabled: false },
+    };
+    const disabledRemaining: AssetFlowNode = {
+      ...source('disabled-remaining', 'a', 1),
+      data: { ...source('disabled-remaining', 'a', 1).data, enabled: false },
+    };
+    const imgTarget: AssetFlowNode = {
+      id: 'img-target',
+      type: 'image',
+      position: { x: 240, y: 0 },
+      data: {
+        label: '目标图',
+        mediaType: 'image',
+        mode: 'generate',
+        promptDocument: {
+          version: 1,
+          blocks: [
+            { type: 'text', text: '使用 ' },
+            {
+              type: 'mention',
+              mentionId: 'm-a',
+              assetId: 'a',
+              assetVersion: 1,
+              label: '参考图',
+              mediaType: 'image',
+            },
+            { type: 'text', text: '。' },
+          ],
+        },
+        prompt: '使用 参考图。',
+        resourceRefs: [
+          {
+            id: createConnectedResourceReferenceId('disabled-removed', 'a'),
+            assetId: 'a',
+            assetVersion: 1,
+            mediaType: 'image',
+            name: '参考图',
+            attached: true,
+          },
+        ],
+      },
+    };
+    const edges: FlowEdge[] = [
+      { id: 'edge-removed', source: 'disabled-removed', target: 'img-target' },
+      { id: 'edge-remaining', source: 'disabled-remaining', target: 'img-target' },
+    ];
+
+    const result = disconnectCanvasEdges(
+      [disabledRemoved, disabledRemaining, imgTarget],
+      edges,
+      assets,
+      new Set(['edge-removed']),
+    );
+    expect(result.changed).toBe(true);
+    expect(result.edges.map((edge) => edge.id)).toEqual(['edge-remaining']);
+    expect(result.nodes[2].data.resourceRefs).toEqual([]);
+    expect(result.nodes[2].data.prompt).toBe('使用 参考图。');
+    expect(result.nodes[2].data.promptDocument?.blocks).toEqual([
+      { type: 'text', text: '使用 参考图。' },
+    ]);
+  });
+
+  it('历史未标记 attached 的 reference 引用在最后一条同版本连线断开时一并清除，独立 attached 保留', () => {
+    const src = source('src-a', 'a', 1);
+    const imgTarget: AssetFlowNode = {
+      id: 'img-target',
+      type: 'image',
+      position: { x: 240, y: 0 },
+      data: {
+        label: '目标图',
+        mediaType: 'image',
+        mode: 'generate',
+        promptDocument: {
+          version: 1,
+          blocks: [
+            {
+              type: 'mention',
+              mentionId: 'legacy-m',
+              assetId: 'a',
+              assetVersion: 1,
+              label: '旧连线图',
+              mediaType: 'image',
+            },
+            { type: 'text', text: ' 与 ' },
+            {
+              type: 'mention',
+              mentionId: 'm-manual',
+              assetId: 'a',
+              assetVersion: 1,
+              label: '独立上传图',
+              mediaType: 'image',
+            },
+          ],
+        },
+        prompt: '旧连线图 与 独立上传图',
+        resourceRefs: [
+          {
+            id: 'reference:legacy-m',
+            assetId: 'a',
+            assetVersion: 1,
+            mediaType: 'image',
+            name: '旧连线图',
+          },
+          {
+            id: 'reference:manual',
+            assetId: 'b',
+            assetVersion: 2,
+            mediaType: 'image',
+            name: '独立上传',
+            attached: true,
+          },
+        ],
+      },
+    };
+    const edges: FlowEdge[] = [{ id: 'edge-a', source: 'src-a', target: 'img-target' }];
+
+    const result = disconnectCanvasEdges([src, imgTarget], edges, assets, new Set(['edge-a']));
+    expect(result.changed).toBe(true);
+    expect(result.nodes[1].data.resourceRefs).toEqual([imgTarget.data.resourceRefs![1]]);
+    expect(result.nodes[1].data.promptDocument?.blocks).toEqual([
+      { type: 'text', text: '旧连线图 与 独立上传图' },
+    ]);
+  });
 });

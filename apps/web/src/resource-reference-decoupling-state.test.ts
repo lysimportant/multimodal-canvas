@@ -149,4 +149,34 @@ describe('资源引用与正文解耦状态', () => {
     ]);
     expect(projected?.blocks.some((block) => block.type === 'mention')).toBe(true);
   });
+
+  it('无 resourceRefs 且存在已连线 mention 时编辑正文会写入 connected:source 来源绑定', () => {
+    const previous: PromptDocument = {
+      version: 1,
+      blocks: [
+        {
+          type: 'mention',
+          mentionId: 'm-connected',
+          assetId: 'asset-a',
+          assetVersion: 3,
+          mediaType: 'image',
+          label: 'asset-a.png',
+        },
+      ],
+    };
+    const refs = retainNodeResourceReferences(
+      { promptDocument: previous },
+      { version: 1, blocks: [{ type: 'text', text: '保留普通文字' }] },
+      [connected],
+    );
+    expect(refs).toEqual([
+      {
+        id: 'connected:source:source-a:asset-a',
+        assetId: 'asset-a',
+        assetVersion: 3,
+        mediaType: 'image',
+        name: 'asset-a',
+      },
+    ]);
+  });
 });

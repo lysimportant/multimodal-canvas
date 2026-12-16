@@ -123,4 +123,69 @@ describe('summarizeConnectedVideoInputs', () => {
     expect([...summary.counts]).toEqual([['referenceImage', 1]]);
     expect(summary.pending).toMatchObject([{ nodeId: 'archived', reason: '素材不可用' }]);
   });
+
+  it('历史 manualOutput 且未版本化 contentUrl 的来源可从目录解析版本；普通生成结果缺版本仍报未知', () => {
+    const manualUnversioned: AssetFlowNode = {
+      ...source('manual-unversioned', 'stale-result', 1),
+      data: {
+        label: '手动上传未带版本号',
+        mediaType: 'image',
+        mode: 'generate',
+        manualOutput: true,
+        assetId: 'asset-manual-unversioned',
+        contentUrl: '/v1/assets/asset-manual-unversioned/content',
+      },
+    };
+    const generatedUnversioned: AssetFlowNode = {
+      ...source('generated-unversioned', 'asset-gen-unversioned', 1),
+      data: {
+        label: '生成结果缺少版本',
+        mediaType: 'image',
+        mode: 'generate',
+        resultAsset: {
+          assetId: 'asset-gen-unversioned',
+          contentUrl: '/v1/assets/asset-gen-unversioned/content',
+        },
+      },
+    };
+    const catalog: Asset[] = [
+      {
+        id: 'asset-manual-unversioned',
+        name: '手动图.png',
+        mediaType: 'image',
+        mimeType: 'image/png',
+        status: 'ready',
+        sizeBytes: 10,
+        contentUrl: '/v1/assets/asset-manual-unversioned/content',
+        tags: [],
+        latestVersion: 3,
+      },
+      {
+        id: 'asset-gen-unversioned',
+        name: '生成图.png',
+        mediaType: 'image',
+        mimeType: 'image/png',
+        status: 'ready',
+        sizeBytes: 10,
+        contentUrl: '/v1/assets/asset-gen-unversioned/content',
+        tags: [],
+        latestVersion: 5,
+      },
+    ];
+    const summary = summarizeConnectedVideoInputs(
+      'video',
+      [manualUnversioned, generatedUnversioned],
+      [edge(manualUnversioned), edge(generatedUnversioned)],
+      catalog,
+    );
+    expect([...summary.counts]).toEqual([['referenceImage', 1]]);
+    expect(summary.pending).toEqual([
+      {
+        nodeId: 'generated-unversioned',
+        label: '生成结果缺少版本',
+        role: 'referenceImage',
+        reason: '素材版本未知',
+      },
+    ]);
+  });
 });

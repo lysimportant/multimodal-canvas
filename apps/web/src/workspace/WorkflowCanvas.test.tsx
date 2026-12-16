@@ -3885,7 +3885,7 @@ describe('当前节点连续添加参考资源', () => {
     },
   );
 
-  it('连续点击来源不切换选中节点，Esc 后恢复普通选择', async () => {
+  it('连续点击来源不切换选中节点，进入添加模式时关闭提示词输入框，Esc 后恢复显示与普通选择', async () => {
     const props = createProps({
       nodes: [generateNode, sourceNode],
       selectedNode: generateNode,
@@ -3893,17 +3893,23 @@ describe('当前节点连续添加参考资源', () => {
     });
     render(<WorkflowCanvas {...props} />);
     const button = await screen.findByRole('button', { name: '添加参考资料' });
+    const overlay = document.querySelector('.quick-editor-overlay');
+    expect(overlay).not.toBeNull();
+    expect(overlay).not.toHaveAttribute('hidden');
     fireEvent.click(button);
     expect(button).toHaveAttribute('aria-pressed', 'true');
+    expect(overlay).toHaveAttribute('hidden');
     expect(document.querySelector('.node-reference-pick-backdrop')).toBeInTheDocument();
     fireEvent.click(screen.getByTestId(`canvas-node-${sourceNode.id}`));
     expect(await screen.findByText('已添加参考资料')).toBeVisible();
+    expect(overlay).toHaveAttribute('hidden');
     fireEvent.click(screen.getByTestId(`canvas-node-${sourceNode.id}`));
     expect(props.onAddNodeReference).toHaveBeenCalledTimes(2);
     expect(props.onAddNodeReference).toHaveBeenLastCalledWith(sourceNode.id, generateNode.id);
     expect(props.onNodeSelect).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: '完成添加' })).toBeVisible();
     fireEvent.keyDown(window, { key: 'Escape' });
+    expect(overlay).not.toHaveAttribute('hidden');
     expect(button).toHaveAttribute('aria-pressed', 'false');
     expect(document.querySelector('.node-reference-pick-backdrop')).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId(`canvas-node-${sourceNode.id}`));
@@ -3951,16 +3957,20 @@ describe('当前节点连续添加参考资源', () => {
       }),
     });
     render(<WorkflowCanvas {...props} />);
+    const overlay = document.querySelector('.quick-editor-overlay');
     fireEvent.click(await screen.findByRole('button', { name: '添加参考资料' }));
+    expect(overlay).toHaveAttribute('hidden');
     fireEvent.click(screen.getByTestId(`canvas-node-${sourceNode.id}`));
     expect(screen.getByRole('status')).toHaveTextContent('来源尚无资源');
     expect(screen.queryByText('已添加参考资料')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '添加参考资料' })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    );
+    expect(overlay).toHaveAttribute('hidden');
     fireEvent.click(screen.getByRole('button', { name: '完成添加' }));
     await waitFor(() => expect(screen.queryByText('来源尚无资源')).not.toBeInTheDocument());
+    expect(overlay).not.toHaveAttribute('hidden');
+    expect(screen.getByRole('button', { name: '添加参考资料' })).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
     expect(props.onNodeSelect).not.toHaveBeenCalled();
   });
 

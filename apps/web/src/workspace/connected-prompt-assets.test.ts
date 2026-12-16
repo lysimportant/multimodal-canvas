@@ -452,4 +452,62 @@ describe('createSelectedNodesPromptDocument', () => {
     const asset = { id: 'asset_result', mediaType: 'image', ...override } as Asset;
     expect(() => createSelectedNodesPromptDocument([parent], [asset])).toThrow('资源不可用');
   });
+
+  it('manualOutput 上传且保存未版本化 contentUrl 的图片节点连向图生图节点时可从目录解析版本并带出预览地址', () => {
+    const uploadedNode: AssetFlowNode = {
+      ...parent,
+      id: 'uploaded-generate-node',
+      data: {
+        label: '图片生成节点 24',
+        mediaType: 'image',
+        mode: 'generate',
+        manualOutput: true,
+        assetId: 'asset_uploaded_manual',
+        contentUrl: '/v1/assets/asset_uploaded_manual/content',
+        mimeType: 'image/png',
+      },
+    };
+    const img2imgNode: AssetFlowNode = {
+      id: 'img2img-node',
+      type: 'image',
+      position: { x: 240, y: 0 },
+      data: { label: '图片生成节点 25', mediaType: 'image', mode: 'generate' },
+    };
+    const catalog: Asset = {
+      id: 'asset_uploaded_manual',
+      name: '角色上传图.png',
+      mediaType: 'image',
+      mimeType: 'image/png',
+      sizeBytes: 2048,
+      status: 'ready',
+      contentUrl: '/v1/assets/asset_uploaded_manual/content',
+      latestVersion: 2,
+      tags: [],
+    };
+    const items = collectConnectedPromptAssets(
+      img2imgNode.id,
+      [uploadedNode, img2imgNode],
+      [
+        {
+          id: 'edge-img2img',
+          source: uploadedNode.id,
+          target: img2imgNode.id,
+          sourceHandle: 'output:image',
+          targetHandle: 'input:content',
+        },
+      ],
+      [catalog],
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      id: 'asset_uploaded_manual',
+      assetVersion: 2,
+      contentUrl: '/v1/assets/asset_uploaded_manual/versions/2/content',
+    });
+    expect(items[0].versionUnavailable).toBeUndefined();
+    expect(createSelectedNodesPromptDocument([uploadedNode], [catalog]).blocks[0]).toMatchObject({
+      assetId: 'asset_uploaded_manual',
+      assetVersion: 2,
+    });
+  });
 });
