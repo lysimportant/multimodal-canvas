@@ -106,6 +106,13 @@ import { AssetRetentionContext } from './asset-retention';
 import { CanvasPerformanceContext, getNodeRenderDetail } from './canvas-render-detail';
 import { NodeRunControlStoreContext, NodeStopContext, useNodeRunControl } from './node-run-control';
 import { MobileWorkspacePanel, useMobileWorkspace } from './MobileWorkspacePanel';
+import {
+  NodeParameterSelect,
+  groupModelsByCredential,
+  modelOptionValue,
+  parseModelOptionValue,
+  type QuickOption,
+} from './NodeQuickEditor';
 import './asset-node.css';
 
 /** 节点本体把点击修饰键交给画布，避免捕获阶段覆盖 React Flow 的多选。 */
@@ -266,16 +273,72 @@ function writeStoredMjActionModel(
   }
 }
 
-function mjModelOptionKey(model: Pick<ModelEntry, 'id' | 'credentialId'>): string {
-  return JSON.stringify([model.id, model.credentialId ?? '']);
+function formatModelUnavailableReason(reason?: string): string {
+  switch (reason?.trim()) {
+    case 'missing_pricing':
+      return '未同步定价或计费不兼容';
+    case 'missing_profile':
+      return '未声明图片端点';
+    case 'model_disabled':
+      return '模型已停用';
+    case 'invalid_model_id':
+      return '模型 ID 无效';
+    default:
+      return reason?.trim() || '未同步或暂不可用';
+  }
 }
 
-const MJ_REPEAT_COUNT_OPTIONS = [1, 2, 3, 4].map((count) => ({
-  value: count,
-  label: `${count}份`,
-}));
+function buildMidjourneyModelOptions(
+  models: readonly ModelEntry[],
+  action: MidjourneyChangeAction,
+): QuickOption[] {
+  if (models.length === 0) return [{ value: '', label: '暂无可用模型', disabled: true }];
+  const toOption = (model: ModelEntry, groupLabel: string): QuickOption => {
+    const groupText = model.group ?? model.credentialLabel ?? '未知分组';
+    return {
+      value: modelOptionValue({
+        modelAlias: model.id,
+        credentialId: model.credentialId,
+      }),
+      label: model.name,
+      searchText: model.id,
+      trailingLabel: model.group ?? model.credentialLabel,
+      groupLabel,
+      filterGroup: groupText,
+      ...(model.recommended ? { recommended: true } : {}),
+      ...(model.pricingSummary ? { pricingSummary: model.pricingSummary } : {}),
+      ...(model.available === false
+        ? { description: formatModelUnavailableReason(model.unavailableReason) }
+        : {}),
+    };
+  };
 
-type MjCardSelectOption = { value: string; label: string };
+  const options: QuickOption[] = [];
+  const actionMatched: ModelEntry[] = [];
+  const remaining: ModelEntry[] = [];
+  for (const model of models) {
+    if (midjourneyModelAction(model.id, model.capabilities) === action) {
+      actionMatched.push(model);
+    } else {
+      remaining.push(model);
+    }
+  }
+  const preferredGroupLabel = action === 'upscale' ? '推荐放大模型' : '推荐变体模型';
+  for (const model of actionMatched) {
+    options.push(toOption(model, preferredGroupLabel));
+  }
+  for (const group of groupModelsByCredential(remaining)) {
+    for (const model of group.models) {
+      options.push(toOption(model, group.label));
+    }
+  }
+  return options.length > 0 ? options : [{ value: '', label: '暂无可用模型', disabled: true }];
+}
+
+const MJ_VARIATION_REPEAT_COUNT_OPTIONS = [1, 2, 3, 4].map((count) => ({
+  value: count,
+  label: `每项 ${count} 份`,
+}));
 
 const MidjourneyFloatingCards = memo(function MidjourneyFloatingCards({
   mode,
@@ -288,30 +351,28 @@ const MidjourneyFloatingCards = memo(function MidjourneyFloatingCards({
   variationModelValue,
   upscaleQuadrants,
   variationQuadrants,
-  upscaleRepeatCount,
   variationRepeatCount,
   onSelectModel,
   onToggleQuadrant,
   onToggleAllQuadrants,
-  onRepeatCountChange,
+  onVariationRepeatCountChange,
   onSubmitCard,
 }: {
   mode: 'grid' | 'quadrant';
   quadrantIndex?: MidjourneyQuadrant;
   style: CSSProperties;
   disabled: boolean;
-  upscaleOptions: readonly MjCardSelectOption[];
-  variationOptions: readonly MjCardSelectOption[];
+  upscaleOptions: QuickOption[];
+  variationOptions: QuickOption[];
   upscaleModelValue?: string;
   variationModelValue?: string;
   upscaleQuadrants: readonly MidjourneyQuadrant[];
   variationQuadrants: readonly MidjourneyQuadrant[];
-  upscaleRepeatCount: number;
   variationRepeatCount: number;
-  onSelectModel: (action: MidjourneyChangeAction, optionKey: string | undefined) => void;
+  onSelectModel: (action: MidjourneyChangeAction, optionValue: string | undefined) => void;
   onToggleQuadrant: (action: MidjourneyChangeAction, quadrant: MidjourneyQuadrant) => void;
   onToggleAllQuadrants: (action: MidjourneyChangeAction) => void;
-  onRepeatCountChange: (action: MidjourneyChangeAction, count: number) => void;
+  onVariationRepeatCountChange: (count: number) => void;
   onSubmitCard: (action: MidjourneyChangeAction) => void;
 }) {
   const upscaleTargets = mode === 'grid' ? upscaleQuadrants : quadrantIndex ? [quadrantIndex] : [];
@@ -319,7 +380,6 @@ const MidjourneyFloatingCards = memo(function MidjourneyFloatingCards({
     mode === 'grid' ? variationQuadrants : quadrantIndex ? [quadrantIndex] : [];
   const allCardUpscaleSelected = upscaleQuadrants.length === midjourneyQuadrants.length;
   const allCardVariationSelected = variationQuadrants.length === midjourneyQuadrants.length;
-  const upscaleTotalTasks = upscaleTargets.length * upscaleRepeatCount;
   const variationTotalTasks = variationTargets.length * variationRepeatCount;
 
   return (
@@ -348,20 +408,18 @@ const MidjourneyFloatingCards = memo(function MidjourneyFloatingCards({
           )}
         </div>
         <div className="flow-node-mj-card-field">
-          <select
-            className="flow-node-mj-native-select flow-node-mj-card-select"
-            aria-label="放大模型"
+          <NodeParameterSelect
+            label="放大模型"
+            value={upscaleModelValue}
+            options={upscaleOptions}
+            onChange={(value) => onSelectModel('upscale', value || undefined)}
+            className="flow-node-mj-card-model-select"
+            placement="bottomLeft"
+            searchable
+            groupFilterable
+            searchPlaceholder="搜索模型名称或分组..."
             disabled={disabled}
-            value={upscaleModelValue ?? ''}
-            onChange={(event) => onSelectModel('upscale', event.currentTarget.value || undefined)}
-          >
-            <option value="">请选择放大模型</option>
-            {upscaleOptions.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
+          />
         </div>
         {mode === 'grid' ? (
           <div className="flow-node-mj-buttons">
@@ -386,19 +444,13 @@ const MidjourneyFloatingCards = memo(function MidjourneyFloatingCards({
           <span className="flow-node-mj-card-target">{`当前图片：U${quadrantIndex}`}</span>
         )}
         <div className="flow-node-mj-card-footer">
-          <select
-            className="flow-node-mj-native-select flow-node-mj-card-count"
-            aria-label="放大份数"
-            value={String(upscaleRepeatCount)}
-            disabled={disabled}
-            onChange={(event) => onRepeatCountChange('upscale', Number(event.currentTarget.value))}
-          >
-            {MJ_REPEAT_COUNT_OPTIONS.map((option) => (
-              <option key={option.value} value={String(option.value)}>
-                {option.label}
-              </option>
-            ))}
-          </select>
+          <span className="flow-node-mj-card-hint">
+            {mode === 'grid'
+              ? upscaleTargets.length > 0
+                ? `已选 ${upscaleTargets.map((quadrant) => `U${quadrant}`).join('、')}`
+                : '可多选 U1–U4'
+              : '单图放大 1 次'}
+          </span>
           <button
             type="button"
             className="flow-node-mj-card-submit"
@@ -406,7 +458,7 @@ const MidjourneyFloatingCards = memo(function MidjourneyFloatingCards({
             disabled={disabled || !upscaleModelValue || upscaleTargets.length === 0}
             onClick={() => onSubmitCard('upscale')}
           >
-            {upscaleTotalTasks > 0 ? `生成 (${upscaleTotalTasks})` : '生成'}
+            {upscaleTargets.length > 0 ? `生成 (${upscaleTargets.length})` : '生成'}
           </button>
         </div>
       </section>
@@ -427,20 +479,18 @@ const MidjourneyFloatingCards = memo(function MidjourneyFloatingCards({
           )}
         </div>
         <div className="flow-node-mj-card-field">
-          <select
-            className="flow-node-mj-native-select flow-node-mj-card-select"
-            aria-label="变体模型"
+          <NodeParameterSelect
+            label="变体模型"
+            value={variationModelValue}
+            options={variationOptions}
+            onChange={(value) => onSelectModel('variation', value || undefined)}
+            className="flow-node-mj-card-model-select"
+            placement="bottomLeft"
+            searchable
+            groupFilterable
+            searchPlaceholder="搜索模型名称或分组..."
             disabled={disabled}
-            value={variationModelValue ?? ''}
-            onChange={(event) => onSelectModel('variation', event.currentTarget.value || undefined)}
-          >
-            <option value="">请选择变体模型</option>
-            {variationOptions.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
+          />
         </div>
         {mode === 'grid' ? (
           <div className="flow-node-mj-buttons">
@@ -470,11 +520,9 @@ const MidjourneyFloatingCards = memo(function MidjourneyFloatingCards({
             aria-label="变体份数"
             value={String(variationRepeatCount)}
             disabled={disabled}
-            onChange={(event) =>
-              onRepeatCountChange('variation', Number(event.currentTarget.value))
-            }
+            onChange={(event) => onVariationRepeatCountChange(Number(event.currentTarget.value))}
           >
-            {MJ_REPEAT_COUNT_OPTIONS.map((option) => (
+            {MJ_VARIATION_REPEAT_COUNT_OPTIONS.map((option) => (
               <option key={option.value} value={String(option.value)}>
                 {option.label}
               </option>
@@ -961,7 +1009,6 @@ export function AssetNode({
   const [selectedMjItems, setSelectedMjItems] = useState<NodeMidjourneyActionItem[]>([]);
   const [cardUpscaleQuadrants, setCardUpscaleQuadrants] = useState<MidjourneyQuadrant[]>([]);
   const [cardVariationQuadrants, setCardVariationQuadrants] = useState<MidjourneyQuadrant[]>([]);
-  const [upscaleRepeatCount, setUpscaleRepeatCount] = useState(1);
   const [variationRepeatCount, setVariationRepeatCount] = useState(1);
   const [storedUpscaleModel, setStoredUpscaleModel] = useState<StoredMjModelSelection | undefined>(
     () => readStoredMjActionModel('upscale'),
@@ -1525,19 +1572,11 @@ export function AssetNode({
     [allCatalogModels, hasMjActions, mjCredentialId],
   );
   const upscaleModelOptions = useMemo(
-    () =>
-      upscaleSelectableModels.map((model) => ({
-        value: mjModelOptionKey(model),
-        label: `${model.id}${model.group ? ` · ${model.group}` : ''}${model.available === false ? '（待定价）' : ''}`,
-      })),
+    () => buildMidjourneyModelOptions(upscaleSelectableModels, 'upscale'),
     [upscaleSelectableModels],
   );
   const variationModelOptions = useMemo(
-    () =>
-      variationSelectableModels.map((model) => ({
-        value: mjModelOptionKey(model),
-        label: `${model.id}${model.group ? ` · ${model.group}` : ''}${model.available === false ? '（待定价）' : ''}`,
-      })),
+    () => buildMidjourneyModelOptions(variationSelectableModels, 'variation'),
     [variationSelectableModels],
   );
   const resolveSelectedMjModel = (
@@ -1567,12 +1606,31 @@ export function AssetNode({
   );
   const effectiveUpscaleModel = resolvedUpscaleSelection.model;
   const effectiveVariationModel = resolvedVariationSelection.model;
+  const upscaleModelValue = useMemo(
+    () =>
+      effectiveUpscaleModel
+        ? modelOptionValue({
+            modelAlias: effectiveUpscaleModel.id,
+            credentialId: effectiveUpscaleModel.credentialId,
+          })
+        : undefined,
+    [effectiveUpscaleModel],
+  );
+  const variationModelValue = useMemo(
+    () =>
+      effectiveVariationModel
+        ? modelOptionValue({
+            modelAlias: effectiveVariationModel.id,
+            credentialId: effectiveVariationModel.credentialId,
+          })
+        : undefined,
+    [effectiveVariationModel],
+  );
 
   useEffect(() => {
     setSelectedMjItems([]);
     setCardUpscaleQuadrants([]);
     setCardVariationQuadrants([]);
-    setUpscaleRepeatCount(1);
     setVariationRepeatCount(1);
   }, [id, mjActions?.originTaskId]);
 
@@ -1624,14 +1682,26 @@ export function AssetNode({
   }, []);
 
   const selectMjActionModel = useCallback(
-    (action: MidjourneyChangeAction, optionKey: string | undefined) => {
+    (action: MidjourneyChangeAction, optionValue: string | undefined) => {
+      const parsed = optionValue ? parseModelOptionValue(optionValue) : undefined;
       const pool = action === 'upscale' ? upscaleSelectableModels : variationSelectableModels;
-      const picked = optionKey
-        ? pool.find((item) => mjModelOptionKey(item) === optionKey)
+      const picked = parsed?.modelAlias
+        ? pool.find(
+            (item) =>
+              item.id === parsed.modelAlias &&
+              (parsed.credentialId === undefined
+                ? item.credentialId === undefined
+                : item.credentialId === parsed.credentialId),
+          )
         : undefined;
       const nextStored = picked
         ? { id: picked.id, ...(picked.credentialId ? { credentialId: picked.credentialId } : {}) }
-        : undefined;
+        : parsed?.modelAlias
+          ? {
+              id: parsed.modelAlias,
+              ...(parsed.credentialId ? { credentialId: parsed.credentialId } : {}),
+            }
+          : undefined;
       writeStoredMjActionModel(action, nextStored);
       if (action === 'upscale') setStoredUpscaleModel(nextStored);
       else setStoredVariationModel(nextStored);
@@ -1639,13 +1709,9 @@ export function AssetNode({
     [upscaleSelectableModels, variationSelectableModels],
   );
 
-  const handleCardRepeatCountChange = useCallback(
-    (action: MidjourneyChangeAction, count: number) => {
-      if (action === 'upscale') setUpscaleRepeatCount(count);
-      else setVariationRepeatCount(count);
-    },
-    [],
-  );
+  const handleVariationRepeatCountChange = useCallback((count: number) => {
+    setVariationRepeatCount(count);
+  }, []);
 
   const handleMidjourneySubmit = useCallback(
     async (items: readonly NodeMidjourneyActionItem[], repeatCount?: number) => {
@@ -1701,7 +1767,7 @@ export function AssetNode({
             ? [mjQuadrantIndex]
             : [];
       if (targets.length === 0) return;
-      const count = action === 'upscale' ? upscaleRepeatCount : variationRepeatCount;
+      const count = action === 'upscale' ? 1 : variationRepeatCount;
       void handleMidjourneySubmit(
         targets.map((index) => ({
           action,
@@ -1722,7 +1788,6 @@ export function AssetNode({
       handleMidjourneySubmit,
       mjMode,
       mjQuadrantIndex,
-      upscaleRepeatCount,
       variationRepeatCount,
     ],
   );
@@ -2694,20 +2759,15 @@ export function AssetNode({
           disabled={writingDisabled || isMjSubmitting}
           upscaleOptions={upscaleModelOptions}
           variationOptions={variationModelOptions}
-          upscaleModelValue={
-            effectiveUpscaleModel ? mjModelOptionKey(effectiveUpscaleModel) : undefined
-          }
-          variationModelValue={
-            effectiveVariationModel ? mjModelOptionKey(effectiveVariationModel) : undefined
-          }
+          upscaleModelValue={upscaleModelValue}
+          variationModelValue={variationModelValue}
           upscaleQuadrants={cardUpscaleQuadrants}
           variationQuadrants={cardVariationQuadrants}
-          upscaleRepeatCount={upscaleRepeatCount}
           variationRepeatCount={variationRepeatCount}
           onSelectModel={selectMjActionModel}
           onToggleQuadrant={toggleCardQuadrant}
           onToggleAllQuadrants={toggleAllCardQuadrants}
-          onRepeatCountChange={handleCardRepeatCountChange}
+          onVariationRepeatCountChange={handleVariationRepeatCountChange}
           onSubmitCard={handleSubmitCard}
         />
       ) : null}

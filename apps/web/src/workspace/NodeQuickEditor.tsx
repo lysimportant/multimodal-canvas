@@ -241,7 +241,7 @@ type MediaOption = {
 };
 
 /** 可按模型来源分组的媒体选项。 */
-type QuickOption = MediaOption & {
+export type QuickOption = MediaOption & {
   groupLabel?: string;
   searchText?: string;
   filterGroup?: string;
@@ -2450,7 +2450,7 @@ function AspectRatioPreview({ ratio }: { ratio?: string }) {
 }
 
 /** 保留参数短枚举、模型分组和未设置语义；选项导航与焦点由 Ant Design 处理。 */
-function NodeParameterSelect({
+export function NodeParameterSelect({
   label,
   value,
   options,
@@ -3747,13 +3747,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** 将模型与凭据绑定编码为菜单可用的稳定值。 */
-function modelOptionValue(selection: ModelSelection) {
+export function modelOptionValue(selection: ModelSelection) {
   if (!selection.modelAlias) return '';
   return JSON.stringify([selection.credentialId ?? '', selection.modelAlias]);
 }
 
 /** 解析模型菜单值，并兼容旧版仅含模型别名的值。 */
-function parseModelOptionValue(value: string): ModelSelection {
+export function parseModelOptionValue(value: string): ModelSelection {
   if (!value) return { modelAlias: '' };
   try {
     const parsed = JSON.parse(value) as unknown;
@@ -3783,7 +3783,7 @@ function parseModelOptionValue(value: string): ModelSelection {
 }
 
 /** 按凭据分组模型，供模型菜单显示来源分组。 */
-function groupModelsByCredential(models: ModelEntry[]) {
+export function groupModelsByCredential(models: ModelEntry[]) {
   const groups = new Map<string, { id: string; label: string; models: ModelEntry[] }>();
   for (const model of models) {
     const id = model.credentialId ?? 'unavailable';

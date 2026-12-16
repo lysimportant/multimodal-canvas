@@ -3394,7 +3394,7 @@ describe('归档失败诊断', () => {
     expect(screen.getByRole('button', { name: '变体 V3' })).toBeDisabled();
   });
 
-  it('右侧放大与变体悬浮卡片仅在聚焦时显示，支持自选待定价/自定义模型、多选象限与生成份数', async () => {
+  it('右侧放大与变体悬浮卡片仅在聚焦时显示，复用节点模型选择器并支持多选与变体份数', async () => {
     window.localStorage.removeItem('mc_mj_action_model_upscale');
     window.localStorage.removeItem('mc_mj_action_model_variation');
     try {
@@ -3407,6 +3407,7 @@ describe('归档失败诊断', () => {
           credentialId: 'cred-1',
           group: 'NB生图',
           available: false,
+          unavailableReason: 'missing_profile',
         },
         {
           id: 'custom_upscale_pro',
@@ -3491,22 +3492,28 @@ describe('归档失败诊断', () => {
       expect(upscaleCard).toBeInTheDocument();
       expect(variationCard).toBeInTheDocument();
 
-      // 即使 available: false，待定价 mj_upscale 仍自动识别；同时允许在卡片下拉框改选自定义模型
+      // 复用 NodeParameterSelect：触发器不再误导拼写（待定价），下拉中展示真实 unavailableReason
       const user = userEvent.setup();
-      await user.selectOptions(
-        within(upscaleCard).getByRole('combobox', { name: '放大模型' }),
-        'custom_upscale_pro · VIP',
+      const upscaleTrigger = within(upscaleCard).getByRole('combobox', {
+        name: '放大模型：mj_upscale · NB生图',
+      });
+      expect(upscaleCard).not.toHaveTextContent('待定价');
+      await user.click(upscaleTrigger);
+      const upscaleListbox = await screen.findByRole('listbox', { name: '放大模型选项' });
+      expect(within(upscaleListbox).getByText('未声明图片端点')).toBeInTheDocument();
+      await user.click(
+        within(upscaleListbox).getByRole('option', { name: 'custom_upscale_pro VIP' }),
       );
 
+      // 放大卡片不显示份数下拉，多选 U1+U3 后直接各自放大 1 次
+      expect(within(upscaleCard).queryByRole('combobox', { name: '放大份数' })).toBeNull();
+      expect(within(upscaleCard).getByText('可多选 U1–U4')).toBeInTheDocument();
       await user.click(within(upscaleCard).getByRole('button', { name: '卡片放大 U1' }));
       await user.click(within(upscaleCard).getByRole('button', { name: '卡片放大 U3' }));
-      await user.selectOptions(
-        within(upscaleCard).getByRole('combobox', { name: '放大份数' }),
-        '2份',
-      );
+      expect(within(upscaleCard).getByText('已选 U1、U3')).toBeInTheDocument();
 
       const submitUpscale = within(upscaleCard).getByRole('button', { name: '生成放大' });
-      expect(submitUpscale).toHaveTextContent('生成 (4)');
+      expect(submitUpscale).toHaveTextContent('生成 (2)');
       await user.click(submitUpscale);
       expect(onAction).toHaveBeenLastCalledWith({
         sourceNodeId: 'node_1',
@@ -3524,22 +3531,27 @@ describe('归档失败诊断', () => {
             credentialId: 'cred-2',
           },
         ],
-        repeatCount: 2,
         originTaskId: 'task_mj_grid_card_1',
         credentialId: 'cred-1',
         sourceAssetId: 'asset_grid_card_1',
         sourceAssetVersion: 1,
       });
 
-      // 变体卡片未命中命名约定时可手动从目录中选出变体模型并生成
+      // 变体卡片未命中命名约定时可手动从同款下拉选出变体模型并选择每项生成份数
       const submitVariation = within(variationCard).getByRole('button', { name: '生成变体' });
       expect(submitVariation).toBeDisabled();
-      await user.selectOptions(
-        within(variationCard).getByRole('combobox', { name: '变体模型' }),
-        'custom_var_model · NB生图',
+      await user.click(within(variationCard).getByRole('combobox', { name: '变体模型：未设置' }));
+      const variationListbox = await screen.findByRole('listbox', { name: '变体模型选项' });
+      await user.click(
+        within(variationListbox).getByRole('option', { name: 'custom_var_model NB生图' }),
       );
       await user.click(within(variationCard).getByRole('button', { name: '卡片变体 V2' }));
+      await user.selectOptions(
+        within(variationCard).getByRole('combobox', { name: '变体份数' }),
+        '每项 2 份',
+      );
       expect(submitVariation).toBeEnabled();
+      expect(submitVariation).toHaveTextContent('生成 (2)');
       await user.click(submitVariation);
       expect(onAction).toHaveBeenLastCalledWith({
         sourceNodeId: 'node_1',
@@ -3551,6 +3563,7 @@ describe('归档失败诊断', () => {
             credentialId: 'cred-1',
           },
         ],
+        repeatCount: 2,
         originTaskId: 'task_mj_grid_card_1',
         credentialId: 'cred-1',
         sourceAssetId: 'asset_grid_card_1',
@@ -3584,6 +3597,8 @@ describe('归档失败诊断', () => {
           </NodeMidjourneyActionContext.Provider>
         </AssetRetentionContext.Provider>,
       );
+      const qUpscaleCard = screen.getByRole('region', { name: 'Midjourney 放大卡片' });
+      expect(within(qUpscaleCard).getByText('单图放大 1 次')).toBeInTheDocument();
       const qVariationCard = screen.getByRole('region', { name: 'Midjourney 变体卡片' });
       expect(within(qVariationCard).getByText('当前图片：V4')).toBeInTheDocument();
       await user.click(within(qVariationCard).getByRole('button', { name: '生成变体' }));

@@ -1285,11 +1285,25 @@
   gap: 4px;
 }
 
-.flow-node-mj-card-select {
+.flow-node-mj-card-model-select > .compact-select-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.flow-node-mj-card-model-select .ant-select {
+  background: var(--mc-surface-soft);
+  border-color: var(--mc-border);
+  border-radius: 8px;
+  font-size: 12px;
+  height: 30px;
   width: 100%;
 }
 
-.flow-node-mj-card-target {
+.flow-node-mj-card-target,
+.flow-node-mj-card-hint {
   color: var(--mc-text-secondary);
   font-size: 12px;
 }
@@ -1304,7 +1318,7 @@
 }
 
 .flow-node-mj-card-count {
-  width: 84px;
+  width: 98px;
 }
 
 .flow-node-mj-native-select {
