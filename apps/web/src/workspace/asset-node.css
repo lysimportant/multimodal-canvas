@@ -1253,39 +1253,23 @@
 .flow-node-mj-floating-dock {
   display: flex;
   flex-direction: column;
+  gap: 6px;
+  left: calc(100% + 12px * var(--flow-node-inverse-zoom, 1));
   position: absolute;
   top: 0;
   transform: scale(var(--flow-node-inverse-zoom, 1));
-  width: 232px;
+  transform-origin: top left;
+  width: 264px;
   z-index: 9;
 }
 
-.flow-node-mj-floating-dock-left {
-  right: calc(100% + 14px * var(--flow-node-inverse-zoom, 1));
-  transform-origin: top right;
-}
-
-.flow-node-mj-floating-dock-left::after {
-  content: '';
-  height: 100%;
-  left: 100%;
-  position: absolute;
-  top: 0;
-  width: 16px;
-}
-
-.flow-node-mj-floating-dock-right {
-  left: calc(100% + 14px * var(--flow-node-inverse-zoom, 1));
-  transform-origin: top left;
-}
-
-.flow-node-mj-floating-dock-right::before {
+.flow-node-mj-floating-dock::before {
   content: '';
   height: 100%;
   position: absolute;
   right: 100%;
   top: 0;
-  width: 16px;
+  width: 14px;
 }
 
 .flow-node-mj-card {
@@ -1295,8 +1279,8 @@
   box-shadow: var(--mc-shadow-card, 0 10px 26px rgba(15, 23, 42, 0.14));
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 8px 10px;
+  gap: 5px;
+  padding: 6px 8px;
 }
 
 .flow-node-mj-card-header {
@@ -1306,9 +1290,15 @@
   gap: 8px;
 }
 
+.flow-node-mj-card-header-actions {
+  align-items: center;
+  display: flex;
+  gap: 6px;
+}
+
 .flow-node-mj-card-title {
   color: var(--mc-text);
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 600;
 }
 
@@ -1331,27 +1321,33 @@
   border-color: var(--mc-border);
   border-radius: 8px;
   font-size: 12px;
-  height: 28px;
+  height: 26px;
   width: 100%;
 }
 
-.flow-node-mj-card-target,
-.flow-node-mj-card-hint {
+.flow-node-mj-card-target {
   color: var(--mc-text-secondary);
   font-size: 12px;
 }
 
-.flow-node-mj-card-footer {
+.flow-node-mj-card-action-row {
+  align-items: center;
+  display: grid;
+  gap: 4px;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+}
+
+.flow-node-mj-card-action-row.is-quadrant {
   align-items: center;
   display: flex;
   justify-content: space-between;
   gap: 8px;
-  padding-top: 4px;
-  border-top: 1px solid var(--mc-border-subtle, rgba(148, 163, 184, 0.2));
 }
 
 .flow-node-mj-card-count {
-  width: 98px;
+  font-size: 11px;
+  height: 20px;
+  width: 78px;
 }
 
 .flow-node-mj-native-select {
@@ -1359,10 +1355,10 @@
   border: 1px solid var(--mc-border-subtle, rgba(148, 163, 184, 0.35));
   border-radius: 6px;
   color: var(--mc-text);
-  font-size: 12px;
-  height: 26px;
+  font-size: 11px;
+  height: 20px;
   outline: none;
-  padding: 0 6px;
+  padding: 0 4px;
 }
 
 .flow-node-mj-native-select:focus {
@@ -1420,7 +1416,8 @@
   font-size: 12px;
   font-weight: 500;
   height: 24px;
-  padding: 0 10px;
+  padding: 0 8px;
+  white-space: nowrap;
 }
 
 .flow-node-mj-card-submit:disabled {

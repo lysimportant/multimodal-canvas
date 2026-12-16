@@ -3219,7 +3219,6 @@ describe('归档失败诊断', () => {
     await user.click(u3Btn);
     expect(u1Btn).toHaveAttribute('aria-pressed', 'true');
     expect(u3Btn).toHaveAttribute('aria-pressed', 'true');
-    expect(within(upscaleCard).getByText('已选 U1、U3')).toBeInTheDocument();
     expect(onAction).not.toHaveBeenCalled();
 
     await user.click(within(upscaleCard).getByRole('button', { name: '生成放大' }));
@@ -3353,7 +3352,7 @@ describe('归档失败诊断', () => {
     expect(screen.getByRole('button', { name: '变体 V3' })).toBeDisabled();
   });
 
-  it('左右放大与变体悬浮卡片支持 hover 与聚焦显示，复用节点模型选择器并支持多选与变体份数', async () => {
+  it('右侧放大与变体悬浮卡片支持 hover 与聚焦显示，生成按钮与象限同行，复用节点模型选择器', async () => {
     window.localStorage.removeItem('mc_mj_action_model_upscale');
     window.localStorage.removeItem('mc_mj_action_model_variation');
     try {
@@ -3425,29 +3424,27 @@ describe('归档失败诊断', () => {
         },
       );
 
-      // 未选中也未 hover 时不展示左右悬浮卡片
+      // 未选中也未 hover 时不展示右侧悬浮卡片
       expect(screen.queryByRole('region', { name: 'Midjourney 放大卡片' })).toBeNull();
       expect(screen.queryByRole('region', { name: 'Midjourney 变体卡片' })).toBeNull();
 
-      // hover 未选中的 MJ 节点时直接显示左侧「放大」与右侧「变体」卡片，移开隐藏
+      // hover 未选中的 MJ 节点时直接显示统一右侧的放大与变体卡片，移开隐藏
       const user = userEvent.setup();
       const assetNodeEl = container.querySelector('.flow-asset-node')!;
       await user.hover(assetNodeEl);
-      expect(
-        screen
-          .getByRole('region', { name: 'Midjourney 放大卡片' })
-          .closest('.flow-node-mj-floating-dock-left'),
-      ).not.toBeNull();
-      expect(
-        screen
-          .getByRole('region', { name: 'Midjourney 变体卡片' })
-          .closest('.flow-node-mj-floating-dock-right'),
-      ).not.toBeNull();
+      const hoverDock = screen.getByRole('group', { name: 'Midjourney 放大与变体悬浮卡片' });
+      expect(hoverDock).toHaveClass('flow-node-mj-floating-dock');
+      expect(hoverDock).toContainElement(
+        screen.getByRole('region', { name: 'Midjourney 放大卡片' }),
+      );
+      expect(hoverDock).toContainElement(
+        screen.getByRole('region', { name: 'Midjourney 变体卡片' }),
+      );
       await user.unhover(assetNodeEl);
       expect(screen.queryByRole('region', { name: 'Midjourney 放大卡片' })).toBeNull();
       expect(screen.queryByRole('region', { name: 'Midjourney 变体卡片' })).toBeNull();
 
-      // 聚焦（选中）后展示左右两张悬浮卡片
+      // 聚焦（选中）后展示右侧两张紧凑悬浮卡片
       rerender(
         <AssetRetentionContext.Provider value={new Map()}>
           <NodeMidjourneyActionContext.Provider value={{ models, onAction }}>
@@ -3481,14 +3478,15 @@ describe('归档失败诊断', () => {
         within(upscaleListbox).getByRole('option', { name: 'custom_upscale_pro VIP' }),
       );
 
-      // 放大卡片不显示份数下拉，多选 U1+U3 后直接各自放大 1 次
+      // 放大卡片不显示份数下拉，生成按钮与 U1-U4 同处一行
       expect(within(upscaleCard).queryByRole('combobox', { name: '放大份数' })).toBeNull();
-      expect(within(upscaleCard).getByText('可多选 U1–U4')).toBeInTheDocument();
-      await user.click(within(upscaleCard).getByRole('button', { name: '卡片放大 U1' }));
-      await user.click(within(upscaleCard).getByRole('button', { name: '卡片放大 U3' }));
-      expect(within(upscaleCard).getByText('已选 U1、U3')).toBeInTheDocument();
-
+      const u1Button = within(upscaleCard).getByRole('button', { name: '卡片放大 U1' });
       const submitUpscale = within(upscaleCard).getByRole('button', { name: '生成放大' });
+      expect(u1Button.closest('.flow-node-mj-card-action-row')).toBe(
+        submitUpscale.closest('.flow-node-mj-card-action-row'),
+      );
+      await user.click(u1Button);
+      await user.click(within(upscaleCard).getByRole('button', { name: '卡片放大 U3' }));
       expect(submitUpscale).toHaveTextContent('生成 (2)');
       await user.click(submitUpscale);
       expect(onAction).toHaveBeenLastCalledWith({
@@ -3574,7 +3572,7 @@ describe('归档失败诊断', () => {
         </AssetRetentionContext.Provider>,
       );
       const qUpscaleCard = screen.getByRole('region', { name: 'Midjourney 放大卡片' });
-      expect(within(qUpscaleCard).getByText('单图放大 1 次')).toBeInTheDocument();
+      expect(within(qUpscaleCard).getByText('当前图片：U4')).toBeInTheDocument();
       const qVariationCard = screen.getByRole('region', { name: 'Midjourney 变体卡片' });
       expect(within(qVariationCard).getByText('当前图片：V4')).toBeInTheDocument();
       await user.click(within(qVariationCard).getByRole('button', { name: '生成变体' }));
