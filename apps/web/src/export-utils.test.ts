@@ -114,7 +114,8 @@ describe('project export helpers', () => {
     );
 
     expect(createObjectURL).toHaveBeenCalledOnce();
-    expect(anchor).toMatchObject({ href: 'blob:export', download: '.. result.zip' });
+    expect(anchor.href).toBe('blob:export');
+    expect(anchor.download).toMatch(/^LoveTV漫剧画布_.*_\.\. result_\d{8}-\d{4}\.zip$/);
     expect(click).toHaveBeenCalledOnce();
     expect(remove).toHaveBeenCalledOnce();
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:export');

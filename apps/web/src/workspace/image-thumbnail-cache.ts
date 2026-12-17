@@ -14,7 +14,7 @@ const MAX_IDLE_BYTES = 32 * 1024 * 1024;
 const MAX_ENTRIES = 128;
 const MAX_THUMBNAIL_BYTES = 8 * 1024 * 1024;
 /** 限制初次进入大项目时的请求/转码洪峰；队列只保留仍有消费者的任务。 */
-const MAX_REQUESTS = 4;
+const MAX_REQUESTS = 8;
 let activeRequests = 0;
 const waitingRequests: Array<() => void> = [];
 

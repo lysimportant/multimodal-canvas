@@ -54,10 +54,17 @@ export async function fetchNodeAssetDownload(
   }
 
   const apiContent = isApiOriginUrl(contentUrl, API_BASE_URL, window.location.href);
+  const immutableVersionedImage =
+    apiContent &&
+    asset.mediaType === 'image' &&
+    /\/v1\/assets\/[^/]+\/versions\/[1-9]\d*\/content(?:$|\?)/.test(contentUrl);
   let response: Response;
   try {
     response = apiContent
-      ? await apiFetch(contentUrl, { cache: 'no-store', signal })
+      ? await apiFetch(contentUrl, {
+          cache: immutableVersionedImage ? 'force-cache' : 'no-store',
+          signal,
+        })
       : await fetch(contentUrl, {
           cache: 'no-store',
           credentials: 'omit',

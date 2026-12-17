@@ -69,7 +69,7 @@ export function downloadProjectExport(
   try {
     const anchor = documentRef.createElement('a');
     anchor.href = objectUrl;
-    anchor.download = sanitizeDownloadFilename(download.filename, 'export');
+    anchor.download = brandDownloadFilename(sanitizeDownloadFilename(download.filename, 'export'));
     anchor.rel = 'noopener';
     anchor.style.display = 'none';
     const parent = documentRef.body ?? documentRef.documentElement;
@@ -93,6 +93,33 @@ export function sanitizeDownloadFilename(value: string, fallback: string): strin
     .trim()
     .replace(/^\.+$/, '');
   return (normalized || fallback).slice(0, 180);
+}
+
+/** 为浏览器下载文件名附带站点品牌、当前域名与下载时间，格式：LoveTV漫剧画布_域名_文件名_下载时间.后缀。 */
+export function brandDownloadFilename(filename: string, host?: string): string {
+  const clean = sanitizeDownloadFilename(filename, 'export');
+  if (clean.startsWith('LoveTV漫剧画布_')) return clean;
+  const extMatch = /(\.[a-z0-9]{1,8})$/i.exec(clean);
+  const ext = extMatch?.[1] ?? '';
+  const stem = ext ? clean.slice(0, -ext.length) : clean;
+  const rawHost =
+    host ??
+    (typeof window !== 'undefined' && window.location?.host ? window.location.host.trim() : '');
+  const safeHost = rawHost ? rawHost.replace(/[\\/:*?"<>|\s]+/g, '_') : '';
+  const now = new Date();
+  const stamp = [
+    now.getFullYear(),
+    String(now.getMonth() + 1).padStart(2, '0'),
+    String(now.getDate()).padStart(2, '0'),
+    '-',
+    String(now.getHours()).padStart(2, '0'),
+    String(now.getMinutes()).padStart(2, '0'),
+  ].join('');
+  const prefix = safeHost ? `LoveTV漫剧画布_${safeHost}_` : 'LoveTV漫剧画布_';
+  const suffix = `_${stamp}${ext}`;
+  const maxStemLength = Math.max(12, 180 - prefix.length - suffix.length);
+  const safeStem = stem.slice(0, maxStemLength).trim() || 'export';
+  return sanitizeDownloadFilename(`${prefix}${safeStem}${suffix}`, clean);
 }
 
 /** Reads a server-provided filename while ignoring path traversal and malformed values. */

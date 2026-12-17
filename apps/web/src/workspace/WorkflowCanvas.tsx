@@ -64,7 +64,11 @@ import type { CanvasTheme } from '../state/workspace-preferences';
 import type { AssetFlowNode, FlowEdge } from '../canvas-utils';
 import { getNewNodeDimensions } from '../canvas-utils';
 import { isNodeInViewport } from './viewport-visibility';
-import { CLICK_FOCUS_ZOOM_THRESHOLD, getCanvasClickFocus } from './canvas-click-focus';
+import {
+  CANVAS_MAX_ZOOM,
+  CLICK_FOCUS_ZOOM_THRESHOLD,
+  getCanvasClickFocus,
+} from './canvas-click-focus';
 import { readCanvasViewport, writeCanvasViewport } from './canvas-viewport-memory';
 import { emptyNodeRunRecords, NodeRunStoreProvider } from './node-run-context';
 import { collectConnectedPromptAssets } from './connected-prompt-assets';
@@ -208,11 +212,35 @@ function hasClickFocusModifier(
 const FIT_VIEW_MIN_ZOOM = 0.25;
 
 function isValidCanvasViewport({ x, y, zoom }: Viewport) {
-  return Number.isFinite(x) && Number.isFinite(y) && zoom >= FIT_VIEW_MIN_ZOOM && zoom <= 2;
+  return (
+    Number.isFinite(x) && Number.isFinite(y) && zoom >= FIT_VIEW_MIN_ZOOM && zoom <= CANVAS_MAX_ZOOM
+  );
 }
 
 /** 静态配置不随拖动重建，避免 React Flow 对每个新引用分别广播全图 store。 */
-const FLOW_FIT_VIEW_OPTIONS = { padding: 0.3, maxZoom: 1.1, minZoom: FIT_VIEW_MIN_ZOOM };
+const FLOW_FIT_VIEW_OPTIONS = {
+  padding: 0.16,
+  maxZoom: 1.25,
+  minZoom: FIT_VIEW_MIN_ZOOM,
+};
+
+/** 右下角实时显示当前画布缩放百分比，独立订阅视口变化避免触发整张画布重渲染。 */
+const CanvasZoomBadge = memo(function CanvasZoomBadge() {
+  const { zoom } = useViewport();
+  const { zoomTo } = useReactFlow();
+  const percent = Math.round((Number.isFinite(zoom) ? zoom : 1) * 100);
+  return (
+    <button
+      type="button"
+      className="canvas-zoom-badge"
+      aria-label={`当前画布缩放 ${percent}%，点击重置为 100%`}
+      title="当前画布缩放倍数，点击重置为 100%"
+      onClick={() => void zoomTo(1, { duration: 200 })}
+    >
+      {percent}%
+    </button>
+  );
+});
 /** 新连线保留既有默认路径与静止外观。 */
 const FLOW_DEFAULT_EDGE_OPTIONS = { type: 'default', animated: false };
 /** 未完成连接的预览样式不依赖节点位置。 */
@@ -1383,12 +1411,22 @@ function WorkflowCanvasSession({
       const zoom = getZoom();
       if (!Number.isFinite(zoom) || zoom <= 0) return;
 
-      void setCenter(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2, {
-        zoom,
-        duration: 220,
-      });
+      const viewport = flowStore.getState().domNode ?? canvasAreaRef.current;
+      const focus = viewport
+        ? getCanvasClickFocus(bounds, viewport.getBoundingClientRect())
+        : undefined;
+      const targetZoom = focus ? Math.max(zoom, focus.zoom) : Math.max(zoom, 1.25);
+
+      void setCenter(
+        focus ? focus.x : bounds.x + bounds.width / 2,
+        focus ? focus.y : bounds.y + bounds.height / 2,
+        {
+          zoom: Math.min(CANVAS_MAX_ZOOM, targetZoom),
+          duration: 220,
+        },
+      );
     },
-    [getNodesBounds, getZoom, setCenter],
+    [flowStore, getNodesBounds, getZoom, setCenter],
   );
 
   useEffect(() => {
@@ -1427,8 +1465,8 @@ function WorkflowCanvasSession({
   const handleFitView = useCallback(() => {
     if (typeof fitView !== 'function') return;
     void fitView({
-      padding: 0.3,
-      maxZoom: 1.1,
+      padding: 0.16,
+      maxZoom: 1.25,
       minZoom: FIT_VIEW_MIN_ZOOM,
       duration: 220,
     });
@@ -1452,8 +1490,8 @@ function WorkflowCanvasSession({
       if (targetIds.length === 0) return;
       void fitView({
         nodes: targetIds.map((id) => ({ id })),
-        padding: 0.4,
-        maxZoom: 1.1,
+        padding: 0.18,
+        maxZoom: 1.25,
         minZoom: FIT_VIEW_MIN_ZOOM,
         duration: 220,
       });
@@ -1592,14 +1630,17 @@ function WorkflowCanvasSession({
   const focusClickedNode = useCallback(
     (nodeId: string) => {
       const zoom = getZoom();
-      if (!Number.isFinite(zoom) || zoom <= 0 || zoom >= CLICK_FOCUS_ZOOM_THRESHOLD) return false;
+      if (!Number.isFinite(zoom) || zoom <= 0) return false;
       const viewport = flowStore.getState().domNode ?? canvasAreaRef.current;
       if (!viewport) return false;
       const focus = getCanvasClickFocus(getNodesBounds([nodeId]), viewport.getBoundingClientRect());
       if (!focus) return false;
+      const shouldZoomIn = zoom < focus.zoom - 0.05;
+      if (!shouldZoomIn) return false;
       const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
       void setCenter(focus.x, focus.y, { zoom: focus.zoom, duration: reduceMotion ? 0 : 220 });
-      return true;
+      // 仅在极小总览缩放下先纯聚焦不弹编辑器；常规缩放点击直接放大并同步打开编辑。
+      return zoom < CLICK_FOCUS_ZOOM_THRESHOLD;
     },
     [flowStore, getNodesBounds, getZoom, setCenter],
   );
@@ -2347,6 +2388,7 @@ function WorkflowCanvasSession({
                                                       fitView={!initialViewport}
                                                       zoomOnPinch
                                                       minZoom={FIT_VIEW_MIN_ZOOM}
+                                                      maxZoom={CANVAS_MAX_ZOOM}
                                                       fitViewOptions={FLOW_FIT_VIEW_OPTIONS}
                                                       connectionLineStyle={
                                                         FLOW_CONNECTION_LINE_STYLE
@@ -2372,6 +2414,7 @@ function WorkflowCanvasSession({
                                                         showInteractive={false}
                                                         position="bottom-right"
                                                       />
+                                                      <CanvasZoomBadge />
                                                     </ReactFlow>
                                                     <ViewportAlignmentGuideLayer
                                                       store={alignmentGuideStore}

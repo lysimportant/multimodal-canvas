@@ -60,6 +60,7 @@ import {
   getVideoPosterSource,
   resolveOriginalImageAsset,
 } from './image-thumbnail-cache';
+import { prefetchOriginalImage, useCachedOriginalImage } from './image-original-cache';
 import { useImageThumbnail } from './use-image-thumbnail';
 import { useThumbnailVisibility } from './use-thumbnail-visibility';
 import { AudioWaveform } from './AudioWaveform';
@@ -1144,9 +1145,16 @@ export function AssetViewerDialog({
     open && !borrowedVideo && kind === 'video' && selectedPlayback === 'original',
     reloadKey,
   );
+  const cachedImage = useCachedOriginalImage(asset, open && kind === 'image', reloadKey);
   const originalSrc = asset.contentUrl === inputAsset.contentUrl ? src : undefined;
   const needsSign =
-    open && !borrowedVideo && kind !== 'text' && !cachedVideo.loading && !cachedVideo.url;
+    open &&
+    !borrowedVideo &&
+    kind !== 'text' &&
+    !cachedVideo.loading &&
+    !cachedVideo.url &&
+    !cachedImage.loading &&
+    !cachedImage.url;
   const access = useAuthenticatedAssetUrl(
     asset,
     reloadKey,
@@ -1175,6 +1183,7 @@ export function AssetViewerDialog({
     kind === 'video' && borrowedVideo
       ? (originalSrc ?? '')
       : (cachedVideo.url ??
+        cachedImage.url ??
         (cachedVideo.loading
           ? activeAccess?.url
           : (kind === 'video' && isApiAsset(asset)) ||
@@ -1303,7 +1312,7 @@ export function AssetViewerDialog({
       src={resolvedSrc}
       name={asset.name}
       placeholderSrc={placeholderSrc}
-      loading={access.loading}
+      loading={cachedImage.loading || access.loading}
       error={access.error}
       onNaturalSize={onNaturalSize}
       expanded={imageExpanded}
@@ -1780,6 +1789,10 @@ function MediaArtifactPreview({
     pendingPlay.current = false;
     if (!document.hidden) toggleVideoPlayback();
   }, [streamUrl, viewerOpen]);
+  useEffect(() => {
+    if (kind !== 'image' || !mediaClickPreviewEnabled) return;
+    prefetchOriginalImage(resolveOriginalImageAsset(asset));
+  }, [asset, kind, mediaClickPreviewEnabled]);
   const openViewer = (event: { preventDefault(): void; stopPropagation(): void }) => {
     event.preventDefault();
     event.stopPropagation();
@@ -1959,6 +1972,9 @@ function MediaArtifactPreview({
           className="artifact-preview-open-button nodrag nopan nowheel"
           aria-label={`预览${mediaKindLabel(kind)}：${asset.name}`}
           title={`预览${mediaKindLabel(kind)}`}
+          onPointerEnter={() => {
+            if (kind === 'image') prefetchOriginalImage(resolveOriginalImageAsset(asset));
+          }}
           onPointerDown={(event) => event.stopPropagation()}
           onClick={openViewer}
         >

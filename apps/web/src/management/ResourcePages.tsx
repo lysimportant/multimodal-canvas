@@ -1,5 +1,6 @@
 /** 用户分组资源库、受控媒体预览和任务中心。 */
 import { Button, Input } from '@multimodal-canvas/ui';
+import { brandDownloadFilename, sanitizeDownloadFilename } from '../export-utils';
 import type { Asset, RequestPromptRecord } from '@multimodal-canvas/domain';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Alert, Progress, Select, Table } from 'antd';
@@ -733,7 +734,9 @@ function ResourceModal({
                   const url = URL.createObjectURL(blob);
                   const link = document.createElement('a');
                   link.href = url;
-                  link.download = current.name;
+                  link.download = brandDownloadFilename(
+                    sanitizeDownloadFilename(current.name, '资源'),
+                  );
                   link.click();
                   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
                 }, '下载已开始')

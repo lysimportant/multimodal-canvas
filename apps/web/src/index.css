@@ -2720,6 +2720,42 @@ h2 {
   background: #f1f6f3;
 }
 
+.canvas-zoom-badge {
+  align-items: center;
+  background: var(--mc-surface, #ffffff);
+  border: 1px solid var(--mc-border, #dce3e7);
+  border-radius: 6px;
+  bottom: 15px;
+  box-shadow: 0 4px 14px var(--mc-shadow, rgb(35 53 45 / 8%));
+  color: var(--mc-text, #1f2937);
+  cursor: pointer;
+  display: inline-flex;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  height: 28px;
+  justify-content: center;
+  min-width: 50px;
+  padding: 0 8px;
+  position: absolute;
+  right: 52px;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    right 160ms ease;
+  z-index: 6;
+}
+
+.canvas-zoom-badge:hover {
+  background: var(--mc-accent-soft, #f1f6f3);
+  border-color: var(--mc-accent, #18794e);
+}
+
+.canvas-area.has-quick-editor .canvas-zoom-badge,
+.canvas-area:has(.node-quick-editor) .canvas-zoom-badge {
+  right: 15px;
+}
+
 .inspector-empty {
   padding: 68px 18px 0;
 }

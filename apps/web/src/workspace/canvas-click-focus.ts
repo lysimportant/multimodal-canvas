@@ -2,11 +2,16 @@ type Size = { width: number; height: number };
 type NodeBounds = Size & { x: number; y: number };
 
 export const CLICK_FOCUS_ZOOM_THRESHOLD = 0.3;
+export const CANVAS_MAX_ZOOM = 2;
 const READABLE_ZOOM = 1;
-const PREFERRED_ZOOM = 1.1;
-const TITLE_SPACE = 28;
+const PREFERRED_ZOOM = 1.2;
+const TOP_CLEARANCE = 88;
+const BOTTOM_EDITOR_MAX_HEIGHT = 430;
 
-/** 为节点标题留出屏幕空间。节点放不下时，从左上开始显示，保持文字比例。 */
+/**
+ * 聚焦节点时将节点置于视口中上部，下方留出提示词输入框空间避免堆叠，
+ * 同时左右保留余量以便看到相邻节点。
+ */
 export function getCanvasClickFocus(bounds: NodeBounds, viewport: Size) {
   if (
     ![bounds.x, bounds.y].every(Number.isFinite) ||
@@ -17,20 +22,22 @@ export function getCanvasClickFocus(bounds: NodeBounds, viewport: Size) {
     return;
   }
 
-  const insetX = Math.min(24, viewport.width * 0.1);
-  const insetY = Math.min(24, viewport.height * 0.1);
-  const availableWidth = viewport.width - 2 * insetX;
-  const availableHeight = viewport.height - 2 * insetY - TITLE_SPACE;
-  if (availableHeight <= 0) return;
+  const bottomClearance = Math.min(viewport.height * 0.52, BOTTOM_EDITOR_MAX_HEIGHT);
+  const availableWidth = viewport.width * 0.45;
+  const availableHeight = Math.max(180, viewport.height - TOP_CLEARANCE - bottomClearance);
 
   const zoom = Math.max(
     READABLE_ZOOM,
     Math.min(PREFERRED_ZOOM, availableWidth / bounds.width, availableHeight / bounds.height),
   );
 
+  // 让节点垂直中心落在上部可视区中心（TOP_CLEARANCE + availableHeight / 2），为下方提示词框留白。
+  const desiredScreenCenterY = TOP_CLEARANCE + availableHeight / 2;
+  const shiftUpPx = Math.max(0, viewport.height / 2 - desiredScreenCenterY);
+
   return {
-    x: bounds.x + Math.min(bounds.width, availableWidth / zoom) / 2,
-    y: bounds.y + Math.min(bounds.height, availableHeight / zoom) / 2 - TITLE_SPACE / (2 * zoom),
+    x: bounds.x + bounds.width / 2,
+    y: bounds.y + bounds.height / 2 + shiftUpPx / zoom,
     zoom,
   };
 }

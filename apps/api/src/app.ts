@@ -5014,7 +5014,21 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       const content = assetStore.getVersionContentSource
         ? await assetStore.getVersionContentSource(request.params.assetId, version, scope)
         : await assetStore.getVersionContent(request.params.assetId, version, scope);
-      return sendAssetContent(request, reply, content, asset.mimeType, 'asset version not found');
+      const hasAccessToken = new URL(request.url, 'http://localhost').searchParams.has(
+        'access_token',
+      );
+      const cacheControl =
+        asset.mediaType === 'image' && !hasAccessToken
+          ? 'private, max-age=86400, immutable'
+          : 'private, no-store';
+      return sendAssetContent(
+        request,
+        reply,
+        content,
+        asset.mimeType,
+        'asset version not found',
+        cacheControl,
+      );
     },
   });
 
@@ -5288,11 +5302,12 @@ async function sendAssetContent(
   content: AssetContentSource | Buffer | undefined,
   mimeType: string,
   notFoundError: string,
+  cacheControl = 'private, no-store',
 ) {
   if (content === undefined) return reply.code(404).send({ error: notFoundError });
   const sizeBytes = Buffer.isBuffer(content) ? content.byteLength : content.sizeBytes;
   const range = parseAssetByteRange(request.headers.range, sizeBytes);
-  reply.header('cache-control', 'private, no-store').header('accept-ranges', 'bytes');
+  reply.header('cache-control', cacheControl).header('accept-ranges', 'bytes');
   if (range === null) {
     return reply.code(416).header('content-range', `bytes */${sizeBytes}`).send();
   }
