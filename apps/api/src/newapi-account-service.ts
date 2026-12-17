@@ -829,6 +829,55 @@ export class NewApiAccountService {
     });
   }
 
+  /** 读取当前登录用户在 New API 的充值配置（按上游实际开启方式透传）。 */
+  async topUpInfo(userId: string) {
+    const identity = await this.identity(userId);
+    const token = this.options.keyring.decrypt(identity.encryptedGrant).plaintext;
+    const info = await this.options.client.topUpInfo(token);
+    return {
+      ...info,
+      console_topup_url: `${this.options.client.issuer}/console/topup`,
+    };
+  }
+
+  /** 使用兑换码在 New API 充值，成功后立即刷新本地积分缓存。 */
+  async redeemTopUp(userId: string, key: string) {
+    const identity = await this.identity(userId);
+    const token = this.options.keyring.decrypt(identity.encryptedGrant).plaintext;
+    const result = await this.options.client.redeemTopUp(token, key);
+    this.creditsCache.delete(userId);
+    const refreshed = await this.status(userId, {
+      refreshCredits: true,
+      forceRefreshCredits: true,
+    }).catch(() => undefined);
+    return {
+      ...result,
+      ...(typeof refreshed?.credits === 'number' ? { credits: refreshed.credits } : {}),
+    };
+  }
+
+  /** 向 New API 试算充值应付金额。 */
+  async quoteTopUpAmount(
+    userId: string,
+    channel: 'epay' | 'stripe' | 'waffo' | 'waffo_pancake',
+    body: Record<string, unknown>,
+  ) {
+    const identity = await this.identity(userId);
+    const token = this.options.keyring.decrypt(identity.encryptedGrant).plaintext;
+    return this.options.client.quoteTopUpAmount(token, channel, body);
+  }
+
+  /** 向 New API 发起在线充值订单并返回收银台参数/链接。 */
+  async startTopUpPayment(
+    userId: string,
+    channel: 'epay' | 'stripe' | 'creem' | 'waffo' | 'waffo_pancake',
+    body: Record<string, unknown>,
+  ) {
+    const identity = await this.identity(userId);
+    const token = this.options.keyring.decrypt(identity.encryptedGrant).plaintext;
+    return this.options.client.startTopUpPayment(token, channel, body);
+  }
+
   /** 本人分组状态的公开投影；不返回 grant、Key、指纹、尾号或管理地址。 */
   async status(
     userId: string,

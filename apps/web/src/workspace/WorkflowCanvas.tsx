@@ -226,6 +226,29 @@ function shouldKeepNativeContextMenu(target: EventTarget | null) {
   return target instanceof Element && Boolean(target.closest(NATIVE_CONTEXT_MENU_SELECTOR));
 }
 
+/** 读取右键触发时当前选中的文字，供自定义右键菜单提供复制功能。 */
+function readSelectedText(): string {
+  if (typeof window === 'undefined') return '';
+  const active = document.activeElement;
+  if (
+    (active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement) &&
+    typeof active.selectionStart === 'number' &&
+    typeof active.selectionEnd === 'number' &&
+    active.selectionEnd > active.selectionStart
+  ) {
+    return active.value.slice(active.selectionStart, active.selectionEnd).trim();
+  }
+  return window.getSelection()?.toString().trim() ?? '';
+}
+
+/** 读取右键命中元素最近的超链接地址。 */
+function readContextLinkUrl(target: EventTarget | null): string | undefined {
+  if (!(target instanceof Element)) return undefined;
+  const anchor = target.closest<HTMLAnchorElement>('a[href]');
+  const href = anchor?.href?.trim();
+  return href && /^https?:\/\//i.test(href) ? href : undefined;
+}
+
 /** 输入面板的设计宽度，单位为画布像素；节点过窄时也按它保底，避免底部按钮放不下。 */
 const QUICK_EDITOR_FALLBACK_WIDTH = 570;
 /** 快速编辑器与可见画布边界之间的最小距离，单位为像素。 */
@@ -626,6 +649,8 @@ function WorkflowCanvasSession({
   const [recreationDialogNodeId, setRecreationDialogNodeId] = useState<string | null>(null);
   /** 发生节点拖动后关闭提示词输入框，松手不再自动弹出，直到用户再次点击节点聚焦时才重新打开。 */
   const [editorClosedByDrag, setEditorClosedByDrag] = useState(false);
+  /** 右键选中节点时不弹出下方提示词输入面板，直到用户左键点击节点才恢复。 */
+  const suppressQuickEditorOnSelectRef = useRef<string | null>(null);
   /** 抑制拖拽松手瞬间可能紧随其后的尾随 click，避免把刚关闭的提示词框再次弹开。 */
   const suppressNextNodeClickRef = useRef(false);
   const suppressClickTimerRef = useRef<number | null>(null);
@@ -956,7 +981,16 @@ function WorkflowCanvasSession({
     if (isNodeDragging) {
       setEditorClosedByDrag(true);
     } else if (nextSelectedId !== prevSelectedId) {
-      setEditorClosedByDrag(false);
+      if (
+        suppressQuickEditorOnSelectRef.current &&
+        suppressQuickEditorOnSelectRef.current === nextSelectedId
+      ) {
+        suppressQuickEditorOnSelectRef.current = null;
+        setEditorClosedByDrag(true);
+      } else {
+        suppressQuickEditorOnSelectRef.current = null;
+        setEditorClosedByDrag(false);
+      }
     }
   }, [isNodeDragging, selectedNode?.id]);
   useEffect(
@@ -1489,6 +1523,7 @@ function WorkflowCanvasSession({
           candidate.data.mode === data.mode,
       );
     if (node) {
+      suppressQuickEditorOnSelectRef.current = null;
       setEditorClosedByDrag(false);
       select(node);
     }
@@ -1635,6 +1670,8 @@ function WorkflowCanvasSession({
       if (shouldKeepNativeContextMenu(event.target)) return;
       event.preventDefault();
       event.stopPropagation();
+      const selectedText = readSelectedText();
+      const linkUrl = readContextLinkUrl(event.target);
       setContextMenu({
         kind:
           selectedResourceNodes.length > 0 && onAddSelectionGenerateNode ? 'selection' : 'canvas',
@@ -1642,6 +1679,8 @@ function WorkflowCanvasSession({
         clientPosition: { x: event.clientX, y: event.clientY },
         flowPosition: screenToFlowPosition({ x: event.clientX, y: event.clientY }),
         returnFocusTo: getReturnFocusTarget(event),
+        ...(selectedText ? { selectedText } : {}),
+        ...(linkUrl ? { linkUrl } : {}),
       });
     },
     [
@@ -1662,12 +1701,18 @@ function WorkflowCanvasSession({
         handlePaneContextMenu(event);
         return;
       }
+      const selectedText = readSelectedText();
+      const linkUrl = readContextLinkUrl(event.target);
+      suppressQuickEditorOnSelectRef.current = node.id;
+      setEditorClosedByDrag(true);
       nodeActionsRef.current.onNodeSelect(node);
       setContextMenu({
         kind: 'node',
         clientPosition: { x: event.clientX, y: event.clientY },
         node,
         returnFocusTo: getReturnFocusTarget(event),
+        ...(selectedText ? { selectedText } : {}),
+        ...(linkUrl ? { linkUrl } : {}),
       });
     },
     [

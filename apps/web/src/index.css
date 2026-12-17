@@ -5139,6 +5139,38 @@ textarea:focus-visible {
   background: var(--mc-surface-muted, #f0f5f2);
 }
 
+.topbar-right-cluster .topbar-topup-button {
+  background: color-mix(in srgb, var(--mc-accent, #18794e) 12%, transparent);
+  border: 0;
+  border-radius: 999px;
+  box-shadow: none;
+  color: var(--mc-accent-strong, #12613e);
+  font-size: 12px;
+  font-weight: 600;
+  height: 26px;
+  line-height: 1;
+  min-width: auto;
+  padding: 0 10px;
+  white-space: nowrap;
+}
+
+.topbar-right-cluster .topbar-topup-button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--mc-accent, #18794e) 20%, transparent);
+  color: var(--mc-accent-strong, #12613e);
+}
+
+.app-shell[data-theme='dark'] .topbar-right-cluster .topbar-topup-button,
+.app-shell[data-theme='midnight'] .topbar-right-cluster .topbar-topup-button {
+  background: rgba(52, 211, 153, 0.16);
+  color: #6ee7b7;
+}
+
+.app-shell[data-theme='dark'] .topbar-right-cluster .topbar-topup-button:hover:not(:disabled),
+.app-shell[data-theme='midnight'] .topbar-right-cluster .topbar-topup-button:hover:not(:disabled) {
+  background: rgba(52, 211, 153, 0.26);
+}
+
+.topbar-right-cluster .topbar-onboarding-button,
 .topbar-right-cluster .topbar-agent-button,
 .topbar-right-cluster .mc-account-trigger {
   background: transparent;
@@ -5151,6 +5183,7 @@ textarea:focus-visible {
   width: 28px;
 }
 
+.topbar-right-cluster .topbar-onboarding-button:hover:not(:disabled),
 .topbar-right-cluster .topbar-agent-button:hover:not(:disabled),
 .topbar-right-cluster .mc-account-trigger:hover:not(:disabled) {
   background: var(--mc-surface-muted, #f0f5f2);

@@ -1405,15 +1405,20 @@ describe('App 资源抽屉集成', () => {
       within(topbarActions).queryByRole('button', { name: '画布编辑工具' }),
     ).not.toBeInTheDocument();
     const accountTrigger = within(rightCluster).getByRole('button', { name: '账户菜单' });
+    const onboardingTrigger = within(rightCluster).getByRole('button', { name: '新手引导' });
+    const agentTrigger = within(rightCluster).getByRole('button', { name: '连接 Agent' });
 
-    expect(within(rightCluster).getByRole('button', { name: '连接 Agent' })).toBeInTheDocument();
+    expect(accountTrigger).toBeInTheDocument();
+    expect(onboardingTrigger).toBeInTheDocument();
+    expect(agentTrigger).toBeInTheDocument();
     expect(
       within(topbarActions).queryByRole('button', { name: '打开设置' }),
     ).not.toBeInTheDocument();
     expect(within(topbarActions).queryByRole('button', { name: '导出' })).not.toBeInTheDocument();
     expect(within(topbarActions).queryByRole('button', { name: '运行' })).not.toBeInTheDocument();
 
-    await user.hover(accountTrigger);
+    // 悬停胶囊内任意位置（如 Agent 按钮）即可触发下拉菜单，无需仅悬停账户头像。
+    await user.hover(agentTrigger);
     await waitFor(() => expect(screen.getByRole('menu', { name: '账户操作' })).toBeVisible());
     expect(screen.getByRole('menuitem', { name: '设置' })).toBeVisible();
     expect(screen.getByRole('menuitem', { name: '导出工作流 JSON' })).toBeVisible();

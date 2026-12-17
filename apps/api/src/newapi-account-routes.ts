@@ -113,6 +113,46 @@ export function registerNewApiAccountRoutes(
     const force = query?.refresh === '1' || query?.refresh === 'true';
     return service.status(userId(request), { refreshCredits: true, forceRefreshCredits: force });
   });
+  app.get('/v1/account/newapi/topup/info', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    return service.topUpInfo(userId(request));
+  });
+  app.post('/v1/account/newapi/topup/redeem', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    const body = z.object({ key: z.string().trim().min(1).max(256) }).safeParse(request.body);
+    if (!body.success)
+      return reply.code(400).send({ code: 'invalid_redemption_key', error: '请输入有效的兑换码' });
+    return service.redeemTopUp(userId(request), body.data.key);
+  });
+  app.post('/v1/account/newapi/topup/amount', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    const body = z
+      .object({
+        channel: z.enum(['epay', 'stripe', 'waffo', 'waffo_pancake']).default('epay'),
+        amount: z.number().finite().positive(),
+        payment_method: z.string().max(64).optional(),
+      })
+      .safeParse(request.body);
+    if (!body.success)
+      return reply.code(400).send({ code: 'invalid_topup_amount', error: '请输入有效的充值金额' });
+    const { channel, ...payload } = body.data;
+    return service.quoteTopUpAmount(userId(request), channel, payload);
+  });
+  app.post('/v1/account/newapi/topup/pay', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    const body = z
+      .object({
+        channel: z.enum(['epay', 'stripe', 'creem', 'waffo', 'waffo_pancake']),
+        amount: z.number().finite().positive().optional(),
+        payment_method: z.string().max(64).optional(),
+        product_id: z.string().max(128).optional(),
+      })
+      .safeParse(request.body);
+    if (!body.success)
+      return reply.code(400).send({ code: 'invalid_topup_pay', error: '充值支付参数无效' });
+    const { channel, ...payload } = body.data;
+    return service.startTopUpPayment(userId(request), channel, payload);
+  });
   app.get('/v1/account/globalstore/models', async (request, reply) => {
     reply.header('cache-control', 'no-store');
     return service.globalStore.get(userId(request));

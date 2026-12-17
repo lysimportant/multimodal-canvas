@@ -240,24 +240,45 @@ describe('CanvasContextMenu', () => {
     expect(inputs.onClose).not.toHaveBeenCalled();
   });
 
-  it('键盘跳过禁用项，提示词说明不改变菜单的焦点顺序', async () => {
+  it('键盘跳过禁用项，移除提示词项并提供新标签页打开与复制选中文字', async () => {
     const asset = node({ runStatus: 'running' });
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+    const { user, writeText } = setupUserWithClipboard();
     const inputs = props({
-      target: { kind: 'node', node: asset, clientPosition: { x: 40, y: 80 }, returnFocusTo: null },
+      target: {
+        kind: 'node',
+        node: asset,
+        clientPosition: { x: 40, y: 80 },
+        returnFocusTo: null,
+        selectedText: '选中的一段文字',
+      },
       onOpenRequestPrompt: vi.fn(),
       onEditImage: vi.fn(),
     });
     render(<CanvasContextMenu {...inputs} />);
     exposeMenuItems();
-    const prompt = screen.getByRole('menuitem', { name: '提示词' });
-    await waitFor(() => expect(prompt).toHaveFocus());
-    await waitFor(() => expect(prompt).toHaveAccessibleDescription('查看提示词记录与资源分析'));
-    fireEvent.keyDown(prompt, { key: 'ArrowDown', keyCode: 40, which: 40 });
+    expect(screen.queryByRole('menuitem', { name: '提示词' })).not.toBeInTheDocument();
+    const openNewTab = screen.getByRole('menuitem', { name: '在新标签页打开' });
+    await waitFor(() => expect(openNewTab).toHaveFocus());
+    fireEvent.keyDown(openNewTab, { key: 'ArrowDown', keyCode: 40, which: 40 });
+    const copySelection = screen.getByRole('menuitem', { name: '复制选中文字' });
+    await waitFor(() => expect(copySelection).toHaveFocus());
+    fireEvent.keyDown(copySelection, { key: 'ArrowDown', keyCode: 40, which: 40 });
     const center = screen.getByRole('menuitem', { name: '定位并居中节点' });
     await waitFor(() => expect(center).toHaveFocus());
     expect(screen.getByRole('menuitem', { name: '修改图片' })).not.toHaveAttribute('tabindex');
+    await user.click(openNewTab);
+    expect(openSpy).toHaveBeenCalledWith(
+      expect.stringContaining('/assets/1'),
+      '_blank',
+      'noopener,noreferrer',
+    );
+    await user.click(copySelection);
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('选中的一段文字'));
+    expect(message.success).toHaveBeenCalledWith('已复制选中文字');
     expect(inputs.onRunNode).not.toHaveBeenCalled();
     expect(inputs.onEditImage).not.toHaveBeenCalled();
+    openSpy.mockRestore();
   });
 
   it('创建命令保留画布坐标，点击只调用对应动作并以 action 关闭', async () => {
@@ -588,10 +609,8 @@ describe('CanvasContextMenu', () => {
         expect(onStopNode).toHaveBeenCalledOnce();
       }
 
-      fireEvent.click(screen.getByRole('menuitem', { name: '提示词' }));
-      expect(inputs.onOpenRequestPrompt).toHaveBeenCalledWith(asset.id);
-      expect(inputs.onClose).toHaveBeenCalledTimes(runStatus === 'cancel_requested' ? 1 : 2);
-      expect(inputs.onClose).toHaveBeenLastCalledWith('action');
+      expect(screen.queryByRole('menuitem', { name: '提示词' })).not.toBeInTheDocument();
+      expect(screen.getByRole('menuitem', { name: '在新标签页打开' })).toBeInTheDocument();
     },
   );
 

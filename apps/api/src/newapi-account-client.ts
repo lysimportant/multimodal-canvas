@@ -294,6 +294,119 @@ export class NewApiAccountClient {
     );
   }
 
+  /** 读取上游 New API 充值配置（已开启支付方式、最低充值额、推荐套餐等）。 */
+  async topUpInfo(token: string): Promise<Record<string, unknown>> {
+    const raw = await this.topUpRequest('/api/canvas/topup/info', 'GET', token);
+    return (typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? raw : {}) as Record<
+      string,
+      unknown
+    >;
+  }
+
+  /** 使用兑换码直接在 New API 账户充值。 */
+  async redeemTopUp(token: string, key: string): Promise<{ quota?: number }> {
+    const raw = await this.topUpRequest('/api/canvas/topup/redeem', 'POST', token, { key });
+    return typeof raw === 'number' ? { quota: raw } : {};
+  }
+
+  /** 计算指定支付通道的实际应付金额。 */
+  async quoteTopUpAmount(
+    token: string,
+    channel: 'epay' | 'stripe' | 'waffo' | 'waffo_pancake',
+    body: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const pathMap = {
+      epay: '/api/canvas/topup/amount',
+      stripe: '/api/canvas/topup/stripe/amount',
+      waffo: '/api/canvas/topup/waffo/amount',
+      waffo_pancake: '/api/canvas/topup/waffo-pancake/amount',
+    } as const;
+    const raw = await this.topUpRequest(pathMap[channel], 'POST', token, body);
+    return (
+      typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? raw : { data: raw }
+    ) as Record<string, unknown>;
+  }
+
+  /** 向 New API 发起在线充值订单并返回收银台地址或表单参数。 */
+  async startTopUpPayment(
+    token: string,
+    channel: 'epay' | 'stripe' | 'creem' | 'waffo' | 'waffo_pancake',
+    body: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const pathMap = {
+      epay: '/api/canvas/topup/pay',
+      stripe: '/api/canvas/topup/stripe/pay',
+      creem: '/api/canvas/topup/creem/pay',
+      waffo: '/api/canvas/topup/waffo/pay',
+      waffo_pancake: '/api/canvas/topup/waffo-pancake/pay',
+    } as const;
+    const raw = await this.topUpRequest(pathMap[channel], 'POST', token, body);
+    return (
+      typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? raw : { data: raw }
+    ) as Record<string, unknown>;
+  }
+
+  /** 充值透传请求：保留 New API 面向用户的安全错误提示（兑换失败、金额不足等），不暴露令牌。 */
+  private async topUpRequest(
+    path: string,
+    method: 'GET' | 'POST',
+    token: string,
+    body?: Record<string, unknown>,
+  ): Promise<unknown> {
+    let response: Response;
+    try {
+      response = await (this.options.fetchImpl ?? fetch)(`${this.issuer}${path}`, {
+        method,
+        redirect: 'error',
+        signal: AbortSignal.timeout(15000),
+        headers: {
+          accept: 'application/json',
+          authorization: `Bearer ${token}`,
+          ...(body ? { 'content-type': 'application/json' } : {}),
+        },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+    } catch {
+      throw new NewApiAccountError(
+        'upstream_unavailable',
+        'New API 充值服务暂不可用，请稍后重试',
+        503,
+      );
+    }
+    const text = await response.text().catch(() => '');
+    let parsed: Record<string, unknown> | undefined;
+    if (text) {
+      try {
+        const json = JSON.parse(text);
+        if (json && typeof json === 'object' && !Array.isArray(json)) {
+          parsed = json as Record<string, unknown>;
+        }
+      } catch {
+        // 保持 undefined，按错误处理
+      }
+    }
+    if (response.status === 401 || response.status === 403) {
+      throw new NewApiAccountError('authorization_revoked', 'New API 登录已失效，请重新登录', 401);
+    }
+    if (!response.ok || parsed?.success === false || parsed?.message === 'error') {
+      const msg =
+        (typeof parsed?.message === 'string' &&
+          parsed.message !== 'error' &&
+          parsed.message.trim()) ||
+        (typeof parsed?.data === 'string' && parsed.data.trim()) ||
+        '充值请求失败，请检查参数或稍后重试';
+      throw new NewApiAccountError(
+        'topup_failed',
+        msg.slice(0, 200),
+        response.status >= 400 && response.status < 500 ? response.status : 400,
+      );
+    }
+    if (parsed?.success === true && parsed.data !== undefined && parsed.url === undefined) {
+      return parsed.data;
+    }
+    return parsed ?? {};
+  }
+
   /** 有界 JSON 读取；拒绝跨站跳转及包含不可信上游原文的异常，仅对只读 GET 瞬态故障重试。 */
   private async request(
     path: string,

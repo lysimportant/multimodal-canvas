@@ -22,7 +22,7 @@ import {
   hasCompletedCanvasOnboarding,
 } from './workspace/CanvasOnboardingTour';
 import { CanvasPersistence, sameCanvasContent, type CanvasSnapshot } from './canvas-persistence';
-import { Alert, Dropdown, Modal, Tooltip, Typography } from 'antd';
+import { Alert, Dropdown, Modal, Typography } from 'antd';
 import { Input as UiInput, Button as UiButton, type FilePickerHandle } from '@multimodal-canvas/ui';
 import {
   Archive,
@@ -227,6 +227,7 @@ import { CommandPalette, type CommandPaletteCommand } from './CommandPalette';
 import { AppNavigation } from './navigation';
 import { AccountMenu, useAccountActions } from './navigation/AccountMenu';
 import { UserCreditsBadge } from './navigation/UserCreditsBadge';
+import { TopUpDialog } from './navigation/TopUpDialog';
 const ManagementPage = lazy(() =>
   import('./management').then((module) => ({ default: module.ManagementPage })),
 );
@@ -970,6 +971,7 @@ export function WorkspaceApp({
     token: number;
   } | null>(null);
   const [onboardingTourOpen, setOnboardingTourOpen] = useState(false);
+  const [topUpDialogOpen, setTopUpDialogOpen] = useState(false);
   const onboardingCheckedRef = useRef(false);
   /** 新建节点缺少模型时记录待回填队列，自动同步一次后为仍未选模型的节点默认选中其一。 */
   const pendingAutoModelNodesRef = useRef<Map<string, MediaType>>(new Map());
@@ -7490,27 +7492,68 @@ export function WorkspaceApp({
                   </div>
                 </TopbarEditTools>
               )}
-              <div className="topbar-right-cluster">
-                {authUser &&
-                  typeof accountActions?.credits === 'number' &&
-                  Number.isFinite(accountActions.credits) && (
-                    <>
-                      <UserCreditsBadge
-                        credits={accountActions.credits}
-                        refreshing={accountActions.creditsRefreshing}
-                        onRefresh={accountActions.onRefreshCredits}
-                      />
-                      <span className="topbar-cluster-divider" aria-hidden="true" />
-                    </>
-                  )}
-                <Tooltip title="连接外部 Agent" placement="bottom">
-                  <span className="topbar-cluster-tooltip-anchor">
+              <AccountMenu
+                projectId={projectId}
+                user={authUser}
+                onRequestLogin={onRequestLogin}
+                onLogout={onLoggedOut}
+                onNavigate={handlePageNavigation}
+                triggerRef={accountMenuTriggerRef}
+                renderContainer={(accountTrigger, closeAccountMenu) => (
+                  <div className="topbar-right-cluster">
+                    {authUser &&
+                      typeof accountActions?.credits === 'number' &&
+                      Number.isFinite(accountActions.credits) && (
+                        <>
+                          <UserCreditsBadge
+                            credits={accountActions.credits}
+                            refreshing={accountActions.creditsRefreshing}
+                            onRefresh={accountActions.onRefreshCredits}
+                            showTooltip={false}
+                          />
+                          <span className="topbar-cluster-divider" aria-hidden="true" />
+                        </>
+                      )}
+                    {authUser && (
+                      <>
+                        <UiButton
+                          type="button"
+                          className="topbar-topup-button"
+                          aria-label="积分充值"
+                          title="在画布内充值积分"
+                          onClick={() => {
+                            closeAccountMenu();
+                            setShowMobileMenu(false);
+                            setTopUpDialogOpen(true);
+                          }}
+                        >
+                          充值
+                        </UiButton>
+                        <span className="topbar-cluster-divider" aria-hidden="true" />
+                      </>
+                    )}
+                    <UiButton
+                      type="button"
+                      className="icon-button topbar-onboarding-button"
+                      aria-label="新手引导"
+                      title="新手引导"
+                      onClick={() => {
+                        closeAccountMenu();
+                        setShowMobileMenu(false);
+                        setOnboardingTourOpen(true);
+                      }}
+                    >
+                      <HelpCircle size={16} aria-hidden="true" />
+                    </UiButton>
+                    <span className="topbar-cluster-divider" aria-hidden="true" />
                     <UiButton
                       type="button"
                       className="icon-button topbar-agent-button"
                       aria-label="连接 Agent"
+                      title="连接外部 Agent"
                       disabled={!isCanvasReady || isProjectLoading || !authUser}
                       onClick={() => {
+                        closeAccountMenu();
                         const generation = getAuthSessionGeneration();
                         void saveCanvas()
                           .then(() => {
@@ -7533,110 +7576,103 @@ export function WorkspaceApp({
                     >
                       <Bot size={16} aria-hidden="true" />
                     </UiButton>
-                  </span>
-                </Tooltip>
-                <span className="topbar-cluster-divider" aria-hidden="true" />
-                <AccountMenu
-                  projectId={projectId}
-                  user={authUser}
-                  onRequestLogin={onRequestLogin}
-                  onLogout={onLoggedOut}
-                  onNavigate={handlePageNavigation}
-                  triggerRef={accountMenuTriggerRef}
-                  actions={
-                    isMobileWorkspace
-                      ? []
-                      : [
-                          {
-                            key: 'onboarding-tour',
-                            label: '新手引导',
-                            icon: <HelpCircle size={15} aria-hidden="true" />,
-                            title: '重新查看画布新手操作引导',
-                            onSelect: () => {
-                              setShowMobileMenu(false);
-                              setOnboardingTourOpen(true);
-                            },
+                    <span className="topbar-cluster-divider" aria-hidden="true" />
+                    {accountTrigger}
+                  </div>
+                )}
+                actions={
+                  isMobileWorkspace
+                    ? []
+                    : [
+                        {
+                          key: 'onboarding-tour',
+                          label: '新手引导',
+                          icon: <HelpCircle size={15} aria-hidden="true" />,
+                          title: '重新查看画布新手操作引导',
+                          onSelect: () => {
+                            setShowMobileMenu(false);
+                            setOnboardingTourOpen(true);
                           },
-                          {
-                            key: 'settings',
-                            label: '设置',
-                            icon: <Settings size={15} aria-hidden="true" />,
-                            title: '设置',
-                            onSelect: () => {
-                              setShowMobileMenu(false);
-                              setShowSettings(true);
-                            },
+                        },
+                        {
+                          key: 'settings',
+                          label: '设置',
+                          icon: <Settings size={15} aria-hidden="true" />,
+                          title: '设置',
+                          onSelect: () => {
+                            setShowMobileMenu(false);
+                            setShowSettings(true);
                           },
-                          {
-                            key: 'export-workflow',
-                            label: '导出工作流 JSON',
-                            icon: <FileText size={15} aria-hidden="true" />,
-                            title: '节点、连线和运行元数据',
-                            disabled: isExporting || !projectId,
-                            onSelect: () => {
-                              setShowMobileMenu(false);
-                              void exportProject('workflow');
-                            },
+                        },
+                        {
+                          key: 'export-workflow',
+                          label: '导出工作流 JSON',
+                          icon: <FileText size={15} aria-hidden="true" />,
+                          title: '节点、连线和运行元数据',
+                          disabled: isExporting || !projectId,
+                          onSelect: () => {
+                            setShowMobileMenu(false);
+                            void exportProject('workflow');
                           },
-                          {
-                            key: 'export-results',
-                            label: '导出结果 ZIP',
-                            icon: <Archive size={15} aria-hidden="true" />,
-                            title: '工作流、清单和生成结果文件',
-                            disabled: isExporting || !projectId,
-                            onSelect: () => {
-                              setShowMobileMenu(false);
-                              void exportProject('results');
-                            },
+                        },
+                        {
+                          key: 'export-results',
+                          label: '导出结果 ZIP',
+                          icon: <Archive size={15} aria-hidden="true" />,
+                          title: '工作流、清单和生成结果文件',
+                          disabled: isExporting || !projectId,
+                          onSelect: () => {
+                            setShowMobileMenu(false);
+                            void exportProject('results');
                           },
-                          {
-                            key: 'run-selected-node',
-                            label: selectedRunControl.stopRequested
-                              ? '停止中'
-                              : selectedNodeBusy && selectedRunControl.stoppable
-                                ? '停止'
-                                : selectedNodeBusy
-                                  ? '运行中'
-                                  : '运行',
-                            icon: selectedRunControl.stopRequested ? (
-                              <LoaderCircle className="spin" size={15} aria-hidden="true" />
-                            ) : selectedNodeBusy && selectedRunControl.stoppable ? (
-                              <Square size={15} aria-hidden="true" />
-                            ) : selectedNodeBusy ? (
-                              <LoaderCircle className="spin" size={15} aria-hidden="true" />
-                            ) : (
-                              <Play size={15} aria-hidden="true" />
-                            ),
-                            title:
-                              selectedNodeBusy && selectedRunControl.stoppable
-                                ? '仅在请求尚未发送到上游时停止；已受理的视频会继续等待终态'
-                                : selectedNode
-                                  ? '运行选中的节点'
-                                  : '先选择要运行的节点',
-                            disabled:
-                              !selectedNode ||
-                              selectedRunControl.stopRequested ||
-                              (!selectedRunControl.stoppable &&
-                                (selectedNode.data.enabled === false || selectedNodeBusy)),
-                            onSelect: () => {
-                              setShowMobileMenu(false);
-                              if (!selectedNode) return;
-                              if (selectedNodeBusy && selectedRunControl.stoppable)
-                                requestStopNode(selectedNode.id);
-                              else
-                                void runNode(
-                                  selectedNode,
-                                  'sameNode',
-                                  undefined,
-                                  undefined,
-                                  'keyboard-shortcut',
-                                );
-                            },
+                        },
+                        {
+                          key: 'run-selected-node',
+                          label: selectedRunControl.stopRequested
+                            ? '停止中'
+                            : selectedNodeBusy && selectedRunControl.stoppable
+                              ? '停止'
+                              : selectedNodeBusy
+                                ? '运行中'
+                                : '运行',
+                          icon: selectedRunControl.stopRequested ? (
+                            <LoaderCircle className="spin" size={15} aria-hidden="true" />
+                          ) : selectedNodeBusy && selectedRunControl.stoppable ? (
+                            <Square size={15} aria-hidden="true" />
+                          ) : selectedNodeBusy ? (
+                            <LoaderCircle className="spin" size={15} aria-hidden="true" />
+                          ) : (
+                            <Play size={15} aria-hidden="true" />
+                          ),
+                          title:
+                            selectedNodeBusy && selectedRunControl.stoppable
+                              ? '仅在请求尚未发送到上游时停止；已受理的视频会继续等待终态'
+                              : selectedNode
+                                ? '运行选中的节点'
+                                : '先选择要运行的节点',
+                          disabled:
+                            !selectedNode ||
+                            selectedRunControl.stopRequested ||
+                            (!selectedRunControl.stoppable &&
+                              (selectedNode.data.enabled === false || selectedNodeBusy)),
+                          onSelect: () => {
+                            setShowMobileMenu(false);
+                            if (!selectedNode) return;
+                            if (selectedNodeBusy && selectedRunControl.stoppable)
+                              requestStopNode(selectedNode.id);
+                            else
+                              void runNode(
+                                selectedNode,
+                                'sameNode',
+                                undefined,
+                                undefined,
+                                'keyboard-shortcut',
+                              );
                           },
-                        ]
-                  }
-                />
-              </div>
+                        },
+                      ]
+                }
+              />
               {isMobileWorkspace && (
                 <UiButton
                   type="button"
@@ -8026,6 +8062,15 @@ export function WorkspaceApp({
           open={onboardingTourOpen}
           onClose={() => setOnboardingTourOpen(false)}
         />
+        {authUser && (
+          <TopUpDialog
+            open={topUpDialogOpen}
+            credits={accountActions?.credits}
+            creditsRefreshing={accountActions?.creditsRefreshing}
+            onRefreshCredits={accountActions?.onRefreshCredits}
+            onClose={() => setTopUpDialogOpen(false)}
+          />
+        )}
       </main>
     </WorkspaceProviders>
   );

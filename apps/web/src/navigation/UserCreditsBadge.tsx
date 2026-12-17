@@ -7,6 +7,7 @@ export type UserCreditsBadgeProps = {
   refreshing?: boolean;
   onRefresh?: () => void;
   className?: string;
+  showTooltip?: boolean;
 };
 
 const creditNumberFormatter = new Intl.NumberFormat('zh-CN', {
@@ -25,29 +26,33 @@ export function UserCreditsBadge({
   refreshing = false,
   onRefresh,
   className = '',
+  showTooltip = true,
 }: UserCreditsBadgeProps) {
   if (typeof credits !== 'number' || !Number.isFinite(credits)) {
     return null;
   }
   const formatted = formatCreditsDisplay(credits);
   const tooltipTitle = onRefresh ? '当前积分，点击刷新' : '当前积分';
+  const button = (
+    <button
+      type="button"
+      className={['mc-user-credits-badge', refreshing ? 'is-refreshing' : '', className]
+        .filter(Boolean)
+        .join(' ')}
+      aria-label={`当前积分 ${formatted} 积分${onRefresh ? '，点击刷新' : ''}`}
+      title={showTooltip ? undefined : tooltipTitle}
+      aria-busy={refreshing || undefined}
+      disabled={!onRefresh || refreshing}
+      onClick={onRefresh}
+    >
+      <Coins size={14} aria-hidden="true" />
+      <span className="mc-user-credits-value">{formatted} 积分</span>
+    </button>
+  );
+  if (!showTooltip) return button;
   return (
     <Tooltip title={tooltipTitle} placement="bottom">
-      <span className="mc-user-credits-tooltip-anchor">
-        <button
-          type="button"
-          className={['mc-user-credits-badge', refreshing ? 'is-refreshing' : '', className]
-            .filter(Boolean)
-            .join(' ')}
-          aria-label={`当前积分 ${formatted} 积分${onRefresh ? '，点击刷新' : ''}`}
-          aria-busy={refreshing || undefined}
-          disabled={!onRefresh || refreshing}
-          onClick={onRefresh}
-        >
-          <Coins size={14} aria-hidden="true" />
-          <span className="mc-user-credits-value">{formatted} 积分</span>
-        </button>
-      </span>
+      <span className="mc-user-credits-tooltip-anchor">{button}</span>
     </Tooltip>
   );
 }

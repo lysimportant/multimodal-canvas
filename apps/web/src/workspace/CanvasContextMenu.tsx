@@ -2,7 +2,7 @@ import {
   Copy,
   CopyPlus,
   Eraser,
-  FileText,
+  ExternalLink,
   Group,
   LoaderCircle,
   LocateFixed,
@@ -31,9 +31,15 @@ import {
   type ConnectionDropCreateGroup,
   type ConnectionDropCreateOption,
 } from '../connection-utils';
-import { mediaIcons, mediaLabels } from './contracts';
+import { API_BASE_URL, mediaIcons, mediaLabels } from './contracts';
 import { nodeHasPrompt, nodePromptText, type NodeRunTarget } from './fork-generate-node';
-import { fetchNodeEchoText, nodeEchoAssetVersion, resultAssetContentUrl } from './node-echo-text';
+import {
+  fetchNodeEchoText,
+  nodeEchoAssetVersion,
+  nodeEchoContentUrl,
+  resultAssetContentUrl,
+} from './node-echo-text';
+import { resolveUploadUrl } from '../upload-utils';
 import { type NodeRunControlStore, useNodeRunControl } from './node-run-control';
 import type { ClearActionCounts } from './ClearCanvasMenu';
 
@@ -46,6 +52,8 @@ export type CanvasContextMenuTarget =
       clientPosition: { x: number; y: number };
       flowPosition: { x: number; y: number };
       returnFocusTo: HTMLElement | null;
+      selectedText?: string;
+      linkUrl?: string;
     }
   | {
       kind: 'selection';
@@ -54,12 +62,16 @@ export type CanvasContextMenuTarget =
       /** 当前可见选中节点数，不包含收起批次的隐藏成员。 */
       count: number;
       returnFocusTo: HTMLElement | null;
+      selectedText?: string;
+      linkUrl?: string;
     }
   | {
       kind: 'node';
       clientPosition: { x: number; y: number };
       node: AssetFlowNode;
       returnFocusTo: HTMLElement | null;
+      selectedText?: string;
+      linkUrl?: string;
     }
   | {
       kind: 'connection-drop';
@@ -188,7 +200,14 @@ export function CanvasContextMenu(props: CanvasContextMenuProps) {
     });
   const items = withTooltips(
     target.kind === 'node'
-      ? nodeMenuItems(props, target.node, runControl, runAction)
+      ? nodeMenuItems(
+          props,
+          target.node,
+          runControl,
+          runAction,
+          target.selectedText,
+          target.linkUrl,
+        )
       : target.kind === 'connection-drop'
         ? connectionDropItems(target, (option) =>
             runAction(() =>
@@ -217,6 +236,8 @@ export function CanvasContextMenu(props: CanvasContextMenuProps) {
             target.flowPosition,
             runAction,
             target.kind === 'selection' ? target.count : undefined,
+            target.selectedText,
+            target.linkUrl,
           ),
   );
   const ariaLabel =
@@ -302,12 +323,14 @@ export function CanvasContextMenu(props: CanvasContextMenuProps) {
   );
 }
 
-/** 构造节点命令；查看记录不受运行状态限制，编辑图片沿用原有资格判断。 */
+/** 构造节点命令；编辑图片沿用原有资格判断，支持新标签页打开与复制选中文字。 */
 function nodeMenuItems(
   props: CanvasContextMenuProps,
   node: AssetFlowNode,
   runControl: ReturnType<typeof useNodeRunControl>,
   run: (action: () => void) => void,
+  selectedText?: string,
+  linkUrl?: string,
 ): MenuProps['items'] {
   const enabled = node.data.enabled !== false;
   const running = [
@@ -325,6 +348,8 @@ function nodeMenuItems(
   const promptText = nodePromptText(node.data).trim();
   const textEchoNode = visibleTextEchoNode(node);
   const canCopyText = Boolean(textEchoNode || promptText);
+  const openUrl = resolveNodeOpenUrl(node, linkUrl);
+  const trimmedSelection = selectedText?.trim() ?? '';
   return [
     {
       type: 'group',
@@ -361,13 +386,6 @@ function nodeMenuItems(
                 unavailable,
               ),
             ]),
-        ...(props.onOpenRequestPrompt
-          ? [
-              menuItem('prompt', FileText, '提示词', '查看提示词记录与资源分析', () =>
-                run(() => props.onOpenRequestPrompt!(node.id)),
-              ),
-            ]
-          : []),
         ...(props.onEditImage && isImageEditSourceNode(node)
           ? [
               menuItem(
@@ -378,6 +396,22 @@ function nodeMenuItems(
                 () => run(() => props.onEditImage!(node.id)),
                 props.busy || running || !nodeHasPrompt(node.data),
               ),
+            ]
+          : []),
+        menuItem(
+          'open-new-tab',
+          ExternalLink,
+          '在新标签页打开',
+          openUrl !== window.location.href
+            ? '在新的浏览器标签页中打开当前资源'
+            : '在新的浏览器标签页中打开当前页面',
+          () => run(() => openUrlInNewTab(openUrl)),
+        ),
+        ...(trimmedSelection
+          ? [
+              menuItem('copy-selection', Copy, '复制选中文字', '复制当前选中的文字内容', () => {
+                run(() => void copyPlainText(trimmedSelection, '已复制选中文字'));
+              }),
             ]
           : []),
       ],
@@ -433,7 +467,27 @@ function canvasMenuItems(
   position: { x: number; y: number },
   run: (action: () => void) => void,
   selectedCount?: number,
+  selectedText?: string,
+  linkUrl?: string,
 ): MenuProps['items'] {
+  const trimmedSelection = selectedText?.trim() ?? '';
+  const openUrl = linkUrl ?? window.location.href;
+  const selectionAndBrowserItems: NonNullable<MenuProps['items']> = [
+    ...(trimmedSelection
+      ? [
+          menuItem('copy-selection', Copy, '复制选中文字', '复制当前选中的文字内容', () => {
+            run(() => void copyPlainText(trimmedSelection, '已复制选中文字'));
+          }),
+        ]
+      : []),
+    menuItem(
+      'open-new-tab',
+      ExternalLink,
+      '在新标签页打开',
+      linkUrl ? '在新的浏览器标签页中打开链接' : '在新的浏览器标签页中打开当前画布',
+      () => run(() => openUrlInNewTab(openUrl)),
+    ),
+  ];
   const creationGroup = {
     type: 'group' as const,
     key: 'create',
@@ -546,6 +600,8 @@ function canvasMenuItems(
           ),
         ]
       : []),
+    { type: 'divider' },
+    ...selectionAndBrowserItems,
     ...(props.onClearCanvas || props.onClearEmptyNodes ? [{ type: 'divider' as const }] : []),
     ...(props.onClearEmptyNodes
       ? [
@@ -609,6 +665,32 @@ function visibleTextEchoNode(node: AssetFlowNode): AssetFlowNode | undefined {
         ...sourceNode,
         data: { ...sourceNode.data, contentUrl: resultAssetContentUrl(data.assetId, version) },
       };
+}
+
+/** 解析右键「在新标签页打开」目标地址：优先链接，其次节点资产内容地址，最后回退当前页。 */
+function resolveNodeOpenUrl(node: AssetFlowNode, linkUrl?: string): string {
+  if (linkUrl) return linkUrl;
+  const rawContentUrl = nodeEchoContentUrl(node);
+  if (rawContentUrl) {
+    return resolveUploadUrl(rawContentUrl, API_BASE_URL);
+  }
+  return window.location.href;
+}
+
+/** 在新的浏览器标签页打开目标地址。 */
+function openUrlInNewTab(url: string) {
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+/** 复制纯文本到剪贴板并给出明确反馈。 */
+async function copyPlainText(text: string, successText: string) {
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error('当前浏览器不允许访问剪贴板');
+    await navigator.clipboard.writeText(text);
+    message.success(successText);
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : '复制文本失败');
+  }
 }
 
 /** 复制节点的用户可见文本；正文读取失败不得退回提示词。 */

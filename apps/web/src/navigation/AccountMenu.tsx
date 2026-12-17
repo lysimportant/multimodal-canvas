@@ -62,6 +62,8 @@ export type AccountMenuProps = AccountActions & {
   triggerRef?: RefObject<HTMLButtonElement | null>;
   /** 额外展示在账户弹出菜单中的页面动作。 */
   actions?: AccountMenuAction[];
+  /** 可选：将账户触发器与相邻顶栏控件包进同一容器，使悬停整个容器都能展开账户下拉菜单。 */
+  renderContainer?: (trigger: ReactNode, closeMenu: () => void) => ReactNode;
 };
 
 /** 账户弹出菜单中的可选页面动作。 */
@@ -101,6 +103,7 @@ export function AccountMenu({
   projectId,
   triggerRef,
   actions = [],
+  renderContainer,
 }: AccountMenuProps) {
   const [open, setOpen] = useState(false);
   const [logoutConfirmationOpen, setLogoutConfirmationOpen] = useState(false);
@@ -128,7 +131,7 @@ export function AccountMenu({
   };
 
   if (!user) {
-    return (
+    const loginTrigger = (
       <Tooltip title="登录账户" placement="bottom">
         <span className="mc-account-tooltip-anchor">
           <Button
@@ -143,6 +146,7 @@ export function AccountMenu({
         </span>
       </Tooltip>
     );
+    return renderContainer ? <>{renderContainer(loginTrigger, () => {})}</> : loginTrigger;
   }
 
   const links = [
@@ -154,12 +158,27 @@ export function AccountMenu({
       : []),
   ];
 
+  const accountTrigger = (
+    <Button
+      type="button"
+      className="mc-navigation-icon-button mc-account-trigger"
+      ref={triggerRef}
+      aria-label="账户菜单"
+      aria-haspopup="menu"
+      aria-expanded={open}
+      aria-controls={open ? menuId : undefined}
+      onClick={renderContainer ? () => setOpen((current) => !current) : undefined}
+    >
+      <AccountAvatar key={user.avatarUrl ?? 'fallback'} avatarUrl={user.avatarUrl} />
+    </Button>
+  );
+
   return (
     <>
       <Dropdown
         open={open}
         onOpenChange={setOpen}
-        trigger={['hover', 'click']}
+        trigger={renderContainer ? ['hover'] : ['hover', 'click']}
         mouseLeaveDelay={0.14}
         placement="bottomRight"
         autoFocus
@@ -238,17 +257,7 @@ export function AccountMenu({
           ],
         }}
       >
-        <Button
-          type="button"
-          className="mc-navigation-icon-button mc-account-trigger"
-          ref={triggerRef}
-          aria-label="账户菜单"
-          aria-haspopup="menu"
-          aria-expanded={open}
-          aria-controls={open ? menuId : undefined}
-        >
-          <AccountAvatar key={user.avatarUrl ?? 'fallback'} avatarUrl={user.avatarUrl} />
-        </Button>
+        {renderContainer ? renderContainer(accountTrigger, () => setOpen(false)) : accountTrigger}
       </Dropdown>
       <Modal
         open={logoutConfirmationOpen}
