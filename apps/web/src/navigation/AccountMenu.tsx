@@ -30,6 +30,7 @@ export type AccountActions = {
   credits?: number;
   creditsRefreshing?: boolean;
   onRefreshCredits?: () => void;
+  topUpUrl?: string;
   onRequestLogin: () => void;
   onLogout: () => void;
 };

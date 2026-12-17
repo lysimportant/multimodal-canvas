@@ -227,7 +227,6 @@ import { CommandPalette, type CommandPaletteCommand } from './CommandPalette';
 import { AppNavigation } from './navigation';
 import { AccountMenu, useAccountActions } from './navigation/AccountMenu';
 import { UserCreditsBadge } from './navigation/UserCreditsBadge';
-import { TopUpDialog } from './navigation/TopUpDialog';
 const ManagementPage = lazy(() =>
   import('./management').then((module) => ({ default: module.ManagementPage })),
 );
@@ -971,7 +970,6 @@ export function WorkspaceApp({
     token: number;
   } | null>(null);
   const [onboardingTourOpen, setOnboardingTourOpen] = useState(false);
-  const [topUpDialogOpen, setTopUpDialogOpen] = useState(false);
   const onboardingCheckedRef = useRef(false);
   /** 新建节点缺少模型时记录待回填队列，自动同步一次后为仍未选模型的节点默认选中其一。 */
   const pendingAutoModelNodesRef = useRef<Map<string, MediaType>>(new Map());
@@ -7514,17 +7512,17 @@ export function WorkspaceApp({
                           <span className="topbar-cluster-divider" aria-hidden="true" />
                         </>
                       )}
-                    {authUser && (
+                    {authUser && accountActions?.topUpUrl && (
                       <>
                         <UiButton
                           type="button"
                           className="topbar-topup-button"
                           aria-label="积分充值"
-                          title="在画布内充值积分"
+                          title="前往 New API 钱包充值"
                           onClick={() => {
                             closeAccountMenu();
                             setShowMobileMenu(false);
-                            setTopUpDialogOpen(true);
+                            window.open(accountActions.topUpUrl, '_blank', 'noopener,noreferrer');
                           }}
                         >
                           充值
@@ -8062,15 +8060,6 @@ export function WorkspaceApp({
           open={onboardingTourOpen}
           onClose={() => setOnboardingTourOpen(false)}
         />
-        {authUser && (
-          <TopUpDialog
-            open={topUpDialogOpen}
-            credits={accountActions?.credits}
-            creditsRefreshing={accountActions?.creditsRefreshing}
-            onRefreshCredits={accountActions?.onRefreshCredits}
-            onClose={() => setTopUpDialogOpen(false)}
-          />
-        )}
       </main>
     </WorkspaceProviders>
   );

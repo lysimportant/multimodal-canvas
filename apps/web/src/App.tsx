@@ -291,11 +291,15 @@ function AppContent() {
       credits: accountQuery.data?.credits,
       creditsRefreshing: creditsRefreshing || accountQuery.isFetching,
       onRefreshCredits: handleRefreshCredits,
+      topUpUrl: accountQuery.data?.issuer
+        ? `${accountQuery.data.issuer.replace(/\/+$/, '')}/console/topup`
+        : undefined,
       onRequestLogin: () => handleRequestLogin(),
       onLogout: handleLogout,
     }),
     [
       accountQuery.data?.credits,
+      accountQuery.data?.issuer,
       accountQuery.isFetching,
       authSession?.user,
       creditsRefreshing,
