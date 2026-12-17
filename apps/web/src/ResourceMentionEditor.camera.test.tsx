@@ -1,6 +1,6 @@
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Asset } from '@multimodal-canvas/domain';
 import { ResourceMentionEditor } from './ResourceMentionEditor';
 
@@ -38,13 +38,45 @@ function pendingUpload() {
   });
   return { promise, resolve };
 }
+const originalMatchMedia = window.matchMedia;
+
+function setMobileViewport(matches: boolean) {
+  Object.defineProperty(window, 'matchMedia', {
+    configurable: true,
+    value: vi.fn().mockImplementation((query: string) => ({
+      matches,
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })),
+  });
+}
+
+beforeEach(() => {
+  setMobileViewport(true);
+});
+
 afterEach(() => {
   cleanup();
   camera.props = undefined;
+  Object.defineProperty(window, 'matchMedia', {
+    configurable: true,
+    value: originalMatchMedia,
+  });
   vi.restoreAllMocks();
 });
 
 describe('拍照上传引用归属', () => {
+  it('PC 端隐藏拍照按钮，仅手机端展示拍照入口', () => {
+    setMobileViewport(false);
+    const upload = vi.fn();
+    render(<ResourceMentionEditor nodeId="a" onUploadResource={upload} />);
+    expect(screen.queryByRole('button', { name: '拍照引用' })).not.toBeInTheDocument();
+  });
   it('点击拍照先弹出相机权限提示，取消不打开相机，确认后才打开相机并上传冻结版本', async () => {
     const onDocumentChange = vi.fn();
     const upload = vi.fn(async () => photo);

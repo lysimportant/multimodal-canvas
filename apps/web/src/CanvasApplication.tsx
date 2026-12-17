@@ -946,8 +946,12 @@ export function WorkspaceApp({
   const accountActionsRef = useRef(accountActions);
   accountActionsRef.current = accountActions;
   const platformModelsQuery = usePlatformModelCatalogQuery(authUser?.id);
+  const platformModelsRefetchRef = useRef(platformModelsQuery.refetch);
+  platformModelsRefetchRef.current = platformModelsQuery.refetch;
   const customApiConfig = useCustomApiGroupsStore((s) => s.config);
   const customGroupsQueries = useCustomGroupsModelQuery(customApiConfig);
+  const customGroupsQueriesRef = useRef(customGroupsQueries);
+  customGroupsQueriesRef.current = customGroupsQueries;
   const modelCatalogRef = useRef<ModelEntry[]>([]);
   const nextModelCatalog = [
     ...(platformModelsQuery.data ?? []),
@@ -3271,10 +3275,10 @@ export function WorkspaceApp({
           autoModelSyncInFlightRef.current = (async () => {
             try {
               await synchronizeNewApiAccount(queryClient, syncUserId).catch(() => undefined);
-              const refreshed = await platformModelsQuery.refetch();
+              const refreshed = await platformModelsRefetchRef.current();
               const latestCatalog = [
                 ...(refreshed.data ?? modelCatalogRef.current),
-                ...customGroupsQueries
+                ...customGroupsQueriesRef.current
                   .filter((query) => query.isSuccess && query.data)
                   .flatMap((query) => query.data ?? []),
               ];
@@ -3321,9 +3325,8 @@ export function WorkspaceApp({
     },
     [
       authUser,
-      customGroupsQueries,
       modelCatalog,
-      platformModelsQuery,
+      platformModelsQuery.isSuccess,
       queryClient,
       defaultsQuery.data,
       defaultsQuery.isSuccess,

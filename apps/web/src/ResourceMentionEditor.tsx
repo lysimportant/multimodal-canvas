@@ -68,6 +68,7 @@ import { createPromptMentionId } from './resource-mention-sync';
 import { ReferenceResourceDialog } from './ReferenceResourceDialog';
 import { AssetPreview } from './workspace/AssetPreview';
 import { CameraCaptureDialog } from './workspace/CameraCaptureDialog';
+import { useMobileWorkspace } from './workspace/MobileWorkspacePanel';
 import {
   promptResourceRowName,
   type ConnectedPromptAsset,
@@ -281,6 +282,7 @@ export function ResourceMentionEditor({
       if (uploadSessionRef.current === session) uploadSessionRef.current = null;
     };
   }, [nodeId]);
+  const isMobileWorkspace = useMobileWorkspace();
   /** 每次打开都用独立会话，关闭或切换节点后不接收迟到的照片上传。 */
   const [cameraConfirmNodeId, setCameraConfirmNodeId] = useState<string | null>(null);
   const [cameraNodeId, setCameraNodeId] = useState<string | null>(null);
@@ -1673,20 +1675,22 @@ export function ResourceMentionEditor({
             </UiButton>
           </Tooltip>
         )}
-        <Tooltip title="拍照并添加到参考资料" placement="top">
-          <UiButton
-            type="button"
-            className="resource-mention-thumb resource-mention-thumb-add"
-            aria-label="拍照引用"
-            disabled={disabled || !onUploadResource || uploading}
-            onClick={() => {
-              closePicker();
-              setCameraConfirmNodeId(nodeId);
-            }}
-          >
-            <Camera size={18} aria-hidden="true" />
-          </UiButton>
-        </Tooltip>
+        {isMobileWorkspace && (
+          <Tooltip title="拍照并添加到参考资料" placement="top">
+            <UiButton
+              type="button"
+              className="resource-mention-thumb resource-mention-thumb-add"
+              aria-label="拍照引用"
+              disabled={disabled || !onUploadResource || uploading}
+              onClick={() => {
+                closePicker();
+                setCameraConfirmNodeId(nodeId);
+              }}
+            >
+              <Camera size={18} aria-hidden="true" />
+            </UiButton>
+          </Tooltip>
+        )}
         {stripItems.map((item, index) => {
           const imageReference = imageLabels?.get(item.key);
           const order = imageReference?.index ?? index + 1;
@@ -1813,7 +1817,7 @@ export function ResourceMentionEditor({
         />
       </div>
 
-      {cameraConfirmNodeId === nodeId && (
+      {isMobileWorkspace && cameraConfirmNodeId === nodeId && (
         <Dialog
           open
           onOpenChange={(nextOpen) => {
@@ -1868,7 +1872,7 @@ export function ResourceMentionEditor({
         </Dialog>
       )}
 
-      {cameraNodeId === nodeId && (
+      {isMobileWorkspace && cameraNodeId === nodeId && (
         <CameraCaptureDialog onClose={closeCamera} onCapture={captureReference} />
       )}
 

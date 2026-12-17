@@ -572,31 +572,6 @@ function WorkflowCanvasSession({
     () => (onMidjourneyAction ? { models, onAction: onMidjourneyAction } : null),
     [models, onMidjourneyAction],
   );
-  const canvasNodeTypes = useMemo(() => {
-    if (!onSplitImage && !midjourneyActionValue) return nodeTypes;
-    const MidjourneyEnhancedAssetNode = (props: NodeProps<AssetFlowNode>) => {
-      const node = <AssetNode {...props} />;
-      const withSplit = onSplitImage ? (
-        <NodeSplitImageContext.Provider value={onSplitImage}>{node}</NodeSplitImageContext.Provider>
-      ) : (
-        node
-      );
-      return midjourneyActionValue ? (
-        <NodeMidjourneyActionContext.Provider value={midjourneyActionValue}>
-          {withSplit}
-        </NodeMidjourneyActionContext.Provider>
-      ) : (
-        withSplit
-      );
-    };
-    return {
-      ...nodeTypes,
-      text: MidjourneyEnhancedAssetNode,
-      image: MidjourneyEnhancedAssetNode,
-      audio: MidjourneyEnhancedAssetNode,
-      video: MidjourneyEnhancedAssetNode,
-    };
-  }, [onSplitImage, midjourneyActionValue]);
   const runNodeWithTrigger = useCallback(
     (node: AssetFlowNode, target?: NodeRunTarget, trigger?: string) => {
       if (onRunNodeWithTrigger) onRunNodeWithTrigger(node, target, trigger);
@@ -2229,119 +2204,140 @@ function WorkflowCanvasSession({
                                     value={onRecreateVideo ?? null}
                                   >
                                     <NodeImageEditContext.Provider value={onEditImage ?? null}>
-                                      <NodePromptContext.Provider
-                                        value={onOpenRequestPrompt ? handleOpenRequestPrompt : null}
-                                      >
-                                        <NodeQuickEditorIdContext.Provider
-                                          value={quickEditorNode?.id ?? null}
+                                      <NodeSplitImageContext.Provider value={onSplitImage ?? null}>
+                                        <NodeMidjourneyActionContext.Provider
+                                          value={midjourneyActionValue}
                                         >
-                                          <CanvasPerformanceContext.Provider
-                                            value={nodes.length >= LARGE_CANVAS_NODE_COUNT}
+                                          <NodePromptContext.Provider
+                                            value={
+                                              onOpenRequestPrompt ? handleOpenRequestPrompt : null
+                                            }
                                           >
-                                            <GenerationBatchViewContext.Provider
-                                              value={batchContext}
+                                            <NodeQuickEditorIdContext.Provider
+                                              value={quickEditorNode?.id ?? null}
                                             >
-                                              <CanvasEdgeAppearanceProvider
-                                                appearance={edgeAppearance}
-                                                selectedNodeIds={selectedNodeIds}
+                                              <CanvasPerformanceContext.Provider
+                                                value={nodes.length >= LARGE_CANVAS_NODE_COUNT}
                                               >
-                                                {/* 组背景接受空白拖动，标题和外框在节点之上，正文仍保留节点与端口交互。 */}
-                                                <ViewportGroupLayer
-                                                  groups={groups}
-                                                  nodes={nodes}
-                                                  {...(dropTargetGroupId
-                                                    ? { dropTargetGroupId }
-                                                    : {})}
-                                                  {...(selectedGroupId ? { selectedGroupId } : {})}
-                                                  {...(onSelectGroup
-                                                    ? { onSelectGroup: (id) => onSelectGroup(id) }
-                                                    : {})}
-                                                  {...(onRenameGroup ? { onRenameGroup } : {})}
-                                                  {...(onDissolveGroup ? { onDissolveGroup } : {})}
-                                                  {...(onDeleteGroup ? { onDeleteGroup } : {})}
-                                                  {...(onTranslateGroup
-                                                    ? { onTranslateGroup }
-                                                    : {})}
-                                                  {...(onResizeGroup ? { onResizeGroup } : {})}
-                                                  {...(onGroupInteractionStart
-                                                    ? { onGroupInteractionStart }
-                                                    : {})}
-                                                  {...(onGroupInteractionEnd
-                                                    ? { onGroupInteractionEnd }
-                                                    : {})}
-                                                />
-                                                <ReactFlow
-                                                  nodes={batchProjection.nodes}
-                                                  edges={batchProjection.edges}
-                                                  nodeTypes={canvasNodeTypes}
-                                                  edgeTypes={canvasEdgeTypes}
-                                                  connectionLineComponent={connectionLineComponent}
-                                                  onNodesChange={handleNodesChange}
-                                                  onEdgesChange={onEdgesChange}
-                                                  // 删除统一走 App 的控件边界、历史记录及保存，避免库默认 Backspace 穿透菜单。
-                                                  deleteKeyCode={null}
-                                                  onConnect={handleFlowConnect}
-                                                  isValidConnection={isValidFlowConnection}
-                                                  onConnectStart={handleConnectStart}
-                                                  onConnectEnd={handleConnectEnd}
-                                                  onNodeDragStart={handleNodeDragStart}
-                                                  onNodeDrag={onNodeDrag}
-                                                  onNodeDragStop={handleNodeDragStop}
-                                                  onMoveStart={handleViewportMoveStart}
-                                                  onMove={handleViewportMove}
-                                                  onMoveEnd={handleViewportMoveEnd}
-                                                  onDrop={handleDrop}
-                                                  onDragOver={handleDragOver}
-                                                  onNodeClick={handleNodeClick}
-                                                  onNodeContextMenu={handleNodeContextMenu}
-                                                  onPaneContextMenu={handlePaneContextMenu}
-                                                  onSelectionContextMenu={handlePaneContextMenu}
-                                                  selectionKeyCode={null}
-                                                  selectionOnDrag={selectionOnDrag}
-                                                  selectionMode={SelectionMode.Partial}
-                                                  nodesDraggable={!referenceTargetId}
-                                                  nodesConnectable={!referenceTargetId}
-                                                  elementsSelectable={!referenceTargetId}
-                                                  panOnDrag={panOnDrag}
-                                                  onSelectionEnd={handleSelectionEnd}
-                                                  multiSelectionKeyCode={FLOW_MULTI_SELECTION_KEYS}
-                                                  onPaneClick={handlePaneClick}
-                                                  defaultViewport={initialViewport}
-                                                  fitView={!initialViewport}
-                                                  zoomOnPinch
-                                                  minZoom={FIT_VIEW_MIN_ZOOM}
-                                                  fitViewOptions={FLOW_FIT_VIEW_OPTIONS}
-                                                  connectionLineStyle={FLOW_CONNECTION_LINE_STYLE}
-                                                  defaultEdgeOptions={FLOW_DEFAULT_EDGE_OPTIONS}
-                                                  proOptions={FLOW_PRO_OPTIONS}
+                                                <GenerationBatchViewContext.Provider
+                                                  value={batchContext}
                                                 >
-                                                  {background !== 'blank' && (
-                                                    <Background
-                                                      color="#cbd5d0"
-                                                      gap={background === 'lines' ? 28 : 24}
-                                                      size={background === 'cross' ? 7 : 1.2}
-                                                      variant={
-                                                        background === 'lines'
-                                                          ? BackgroundVariant.Lines
-                                                          : background === 'cross'
-                                                            ? BackgroundVariant.Cross
-                                                            : BackgroundVariant.Dots
-                                                      }
+                                                  <CanvasEdgeAppearanceProvider
+                                                    appearance={edgeAppearance}
+                                                    selectedNodeIds={selectedNodeIds}
+                                                  >
+                                                    {/* 组背景接受空白拖动，标题和外框在节点之上，正文仍保留节点与端口交互。 */}
+                                                    <ViewportGroupLayer
+                                                      groups={groups}
+                                                      nodes={nodes}
+                                                      {...(dropTargetGroupId
+                                                        ? { dropTargetGroupId }
+                                                        : {})}
+                                                      {...(selectedGroupId
+                                                        ? { selectedGroupId }
+                                                        : {})}
+                                                      {...(onSelectGroup
+                                                        ? {
+                                                            onSelectGroup: (id) =>
+                                                              onSelectGroup(id),
+                                                          }
+                                                        : {})}
+                                                      {...(onRenameGroup ? { onRenameGroup } : {})}
+                                                      {...(onDissolveGroup
+                                                        ? { onDissolveGroup }
+                                                        : {})}
+                                                      {...(onDeleteGroup ? { onDeleteGroup } : {})}
+                                                      {...(onTranslateGroup
+                                                        ? { onTranslateGroup }
+                                                        : {})}
+                                                      {...(onResizeGroup ? { onResizeGroup } : {})}
+                                                      {...(onGroupInteractionStart
+                                                        ? { onGroupInteractionStart }
+                                                        : {})}
+                                                      {...(onGroupInteractionEnd
+                                                        ? { onGroupInteractionEnd }
+                                                        : {})}
                                                     />
-                                                  )}
-                                                  <Controls
-                                                    showInteractive={false}
-                                                    position="bottom-right"
-                                                  />
-                                                </ReactFlow>
-                                                <ViewportAlignmentGuideLayer
-                                                  store={alignmentGuideStore}
-                                                />
-                                              </CanvasEdgeAppearanceProvider>
-                                            </GenerationBatchViewContext.Provider>
-                                          </CanvasPerformanceContext.Provider>
-                                        </NodeQuickEditorIdContext.Provider>
-                                      </NodePromptContext.Provider>
+                                                    <ReactFlow
+                                                      nodes={batchProjection.nodes}
+                                                      edges={batchProjection.edges}
+                                                      nodeTypes={nodeTypes}
+                                                      edgeTypes={canvasEdgeTypes}
+                                                      connectionLineComponent={
+                                                        connectionLineComponent
+                                                      }
+                                                      onNodesChange={handleNodesChange}
+                                                      onEdgesChange={onEdgesChange}
+                                                      // 删除统一走 App 的控件边界、历史记录及保存，避免库默认 Backspace 穿透菜单。
+                                                      deleteKeyCode={null}
+                                                      onConnect={handleFlowConnect}
+                                                      isValidConnection={isValidFlowConnection}
+                                                      onConnectStart={handleConnectStart}
+                                                      onConnectEnd={handleConnectEnd}
+                                                      onNodeDragStart={handleNodeDragStart}
+                                                      onNodeDrag={onNodeDrag}
+                                                      onNodeDragStop={handleNodeDragStop}
+                                                      onMoveStart={handleViewportMoveStart}
+                                                      onMove={handleViewportMove}
+                                                      onMoveEnd={handleViewportMoveEnd}
+                                                      onDrop={handleDrop}
+                                                      onDragOver={handleDragOver}
+                                                      onNodeClick={handleNodeClick}
+                                                      onNodeContextMenu={handleNodeContextMenu}
+                                                      onPaneContextMenu={handlePaneContextMenu}
+                                                      onSelectionContextMenu={handlePaneContextMenu}
+                                                      selectionKeyCode={null}
+                                                      selectionOnDrag={selectionOnDrag}
+                                                      selectionMode={SelectionMode.Partial}
+                                                      nodesDraggable={!referenceTargetId}
+                                                      nodesConnectable={!referenceTargetId}
+                                                      elementsSelectable={!referenceTargetId}
+                                                      panOnDrag={panOnDrag}
+                                                      onSelectionEnd={handleSelectionEnd}
+                                                      multiSelectionKeyCode={
+                                                        FLOW_MULTI_SELECTION_KEYS
+                                                      }
+                                                      onPaneClick={handlePaneClick}
+                                                      defaultViewport={initialViewport}
+                                                      fitView={!initialViewport}
+                                                      zoomOnPinch
+                                                      minZoom={FIT_VIEW_MIN_ZOOM}
+                                                      fitViewOptions={FLOW_FIT_VIEW_OPTIONS}
+                                                      connectionLineStyle={
+                                                        FLOW_CONNECTION_LINE_STYLE
+                                                      }
+                                                      defaultEdgeOptions={FLOW_DEFAULT_EDGE_OPTIONS}
+                                                      proOptions={FLOW_PRO_OPTIONS}
+                                                    >
+                                                      {background !== 'blank' && (
+                                                        <Background
+                                                          color="#cbd5d0"
+                                                          gap={background === 'lines' ? 28 : 24}
+                                                          size={background === 'cross' ? 7 : 1.2}
+                                                          variant={
+                                                            background === 'lines'
+                                                              ? BackgroundVariant.Lines
+                                                              : background === 'cross'
+                                                                ? BackgroundVariant.Cross
+                                                                : BackgroundVariant.Dots
+                                                          }
+                                                        />
+                                                      )}
+                                                      <Controls
+                                                        showInteractive={false}
+                                                        position="bottom-right"
+                                                      />
+                                                    </ReactFlow>
+                                                    <ViewportAlignmentGuideLayer
+                                                      store={alignmentGuideStore}
+                                                    />
+                                                  </CanvasEdgeAppearanceProvider>
+                                                </GenerationBatchViewContext.Provider>
+                                              </CanvasPerformanceContext.Provider>
+                                            </NodeQuickEditorIdContext.Provider>
+                                          </NodePromptContext.Provider>
+                                        </NodeMidjourneyActionContext.Provider>
+                                      </NodeSplitImageContext.Provider>
                                     </NodeImageEditContext.Provider>
                                   </NodeVideoRecreationContext.Provider>
                                 </NodeContentContext.Provider>

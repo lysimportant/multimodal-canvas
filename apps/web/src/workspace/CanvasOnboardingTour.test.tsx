@@ -17,24 +17,21 @@ afterEach(() => {
 });
 
 describe('CanvasOnboardingTour', () => {
-  it('展示分步新手引导并在完成时持久化已读标记', () => {
+  it('按创建图片节点 -> 选模型（搜索/分组） -> 调参数 -> 生成顺序展示并持久化已读', () => {
     const onClose = vi.fn();
     expect(hasCompletedCanvasOnboarding()).toBe(false);
 
     render(<CanvasOnboardingTour open onClose={onClose} />);
-    expect(screen.getByText('欢迎使用多模态创作画布')).toBeVisible();
-
-    fireEvent.click(screen.getByRole('button', { name: '开始了解' }));
-    expect(screen.getByText('选择模型与生成参数')).toBeVisible();
+    expect(screen.getByText('第一步：点击新建图片节点')).toBeVisible();
 
     fireEvent.click(screen.getByRole('button', { name: '下一步' }));
-    expect(screen.getByText('输入提示词与参考素材')).toBeVisible();
+    expect(screen.getByText('第二步：选择图片模型')).toBeVisible();
 
     fireEvent.click(screen.getByRole('button', { name: '下一步' }));
-    expect(screen.getByText('一键生成内容')).toBeVisible();
+    expect(screen.getByText('第三步：调整生成参数')).toBeVisible();
 
     fireEvent.click(screen.getByRole('button', { name: '下一步' }));
-    expect(screen.getByText('画布工具栏')).toBeVisible();
+    expect(screen.getByText('第四步：点击开始生成')).toBeVisible();
 
     fireEvent.click(screen.getByRole('button', { name: '完成引导' }));
     expect(onClose).toHaveBeenCalledOnce();
