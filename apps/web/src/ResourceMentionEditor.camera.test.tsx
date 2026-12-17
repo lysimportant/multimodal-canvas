@@ -45,7 +45,7 @@ afterEach(() => {
 });
 
 describe('拍照上传引用归属', () => {
-  it('只有点击才打开相机，使用照片才上传，成功添加冻结版本而非新建节点', async () => {
+  it('点击拍照先弹出相机权限提示，取消不打开相机，确认后才打开相机并上传冻结版本', async () => {
     const onDocumentChange = vi.fn();
     const upload = vi.fn(async () => photo);
     render(
@@ -61,7 +61,15 @@ describe('拍照上传引用归属', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(upload).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: '拍照引用' }));
-    expect(screen.getByRole('dialog')).toBeVisible();
+    await waitFor(() => expect(screen.getByText('即将获取相机权限，请检查摄像头！')).toBeVisible());
+    expect(camera.props).toBeUndefined();
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(camera.props).toBeUndefined();
+
+    fireEvent.click(screen.getByRole('button', { name: '拍照引用' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认打开' }));
+    expect(screen.getByRole('dialog', { name: '拍照引用' })).toBeVisible();
     expect(upload).not.toHaveBeenCalled();
     const file = new File(['photo'], '拍摄照片.jpg', { type: 'image/jpeg' });
     await act(() => camera.props!.onCapture(file));
@@ -83,6 +91,7 @@ describe('拍照上传引用归属', () => {
     const upload = vi.fn();
     const view = render(<ResourceMentionEditor nodeId="a" onUploadResource={upload} />);
     fireEvent.click(screen.getByRole('button', { name: '拍照引用' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认打开' }));
     fireEvent.click(screen.getByRole('button', { name: '关闭拍照' }));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(upload).not.toHaveBeenCalled();
@@ -98,6 +107,7 @@ describe('拍照上传引用归属', () => {
       const props = { onUploadResource: vi.fn(() => gate.promise), onDocumentChange: change };
       const view = render(<ResourceMentionEditor nodeId="a" {...props} />);
       fireEvent.click(screen.getByRole('button', { name: '拍照引用' }));
+      fireEvent.click(screen.getByRole('button', { name: '确认打开' }));
       let operation!: Promise<void>;
       act(() => {
         operation = camera.props!.onCapture(new File(['photo'], 'photo.jpg'));
@@ -106,8 +116,10 @@ describe('拍照上传引用归属', () => {
       else if (action === '卸载编辑器') view.unmount();
       else {
         fireEvent.click(screen.getByRole('button', { name: '关闭拍照' }));
-        if (action === '关闭后重新打开')
+        if (action === '关闭后重新打开') {
           fireEvent.click(screen.getByRole('button', { name: '拍照引用' }));
+          fireEvent.click(screen.getByRole('button', { name: '确认打开' }));
+        }
       }
       await act(async () => {
         gate.resolve(photo);
@@ -132,6 +144,7 @@ describe('拍照上传引用归属', () => {
       />,
     );
     fireEvent.click(screen.getByRole('button', { name: '拍照引用' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认打开' }));
     const file = new File(['photo'], 'photo.jpg');
     await act(async () => {
       await expect(camera.props!.onCapture(file)).rejects.toThrow('资源上传失败');

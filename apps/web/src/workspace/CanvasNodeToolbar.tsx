@@ -1,5 +1,5 @@
 import { Button } from '@multimodal-canvas/ui';
-import { Popover } from 'antd';
+import { Popover, Tooltip } from 'antd';
 import { mediaTypes, type MediaType } from '@multimodal-canvas/domain';
 import {
   ChevronUp,
@@ -323,21 +323,21 @@ export function CanvasNodeToolbar({
 
   if (onFitView) {
     systemActions.push(
-      <Button
-        type="button"
-        className="canvas-node-tool canvas-node-action-tool"
-        aria-label="自动适配缩放"
-        title="自动适配缩放"
-        key="fit-view"
-        onPointerDown={stopCanvasEvent}
-        onClick={(event) => {
-          event.stopPropagation();
-          setShowMore(false);
-          onFitView();
-        }}
-      >
-        <Maximize2 size={16} aria-hidden="true" />
-      </Button>,
+      <Tooltip title="自动适配缩放，调整视图以显示画布内容" placement="top" key="fit-view">
+        <Button
+          type="button"
+          className="canvas-node-tool canvas-node-action-tool"
+          aria-label="自动适配缩放"
+          onPointerDown={stopCanvasEvent}
+          onClick={(event) => {
+            event.stopPropagation();
+            setShowMore(false);
+            onFitView();
+          }}
+        >
+          <Maximize2 size={16} aria-hidden="true" />
+        </Button>
+      </Tooltip>,
     );
   }
 
@@ -347,16 +347,20 @@ export function CanvasNodeToolbar({
         {mediaTypes.map((mediaType) => {
           const Icon = mediaIcons[mediaType];
           return (
-            <Button
-              type="button"
-              className={`canvas-node-tool media-icon-${mediaType}`}
-              aria-label={`新建${mediaLabels[mediaType]}生成节点`}
+            <Tooltip
               title={`新建${mediaLabels[mediaType]}生成节点`}
+              placement="top"
               key={mediaType}
-              onClick={() => onAddGenerateNode(mediaType)}
             >
-              <Icon size={14} aria-hidden="true" />
-            </Button>
+              <Button
+                type="button"
+                className={`canvas-node-tool media-icon-${mediaType}`}
+                aria-label={`新建${mediaLabels[mediaType]}生成节点`}
+                onClick={() => onAddGenerateNode(mediaType)}
+              >
+                <Icon size={14} aria-hidden="true" />
+              </Button>
+            </Tooltip>
           );
         })}
       </div>

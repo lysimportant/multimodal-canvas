@@ -456,6 +456,8 @@ export type WorkflowCanvasProps = {
   focusOfferRequest?: { nodeId: string; label: string; requestId: number } | null;
   /** 完成节点不在视口内时通知 App 弹出聚焦提示；在视口内不回调。 */
   onCompletedNodeOffscreen?: (nodeId: string, label: string) => void;
+  /** 空画布默认创建的图片节点一次性以最大化完整编辑器打开的请求。 */
+  autoExpandNodeRequest?: { nodeId: string; token: number } | null;
   onOpenProjectHub: () => void;
 };
 
@@ -474,6 +476,7 @@ function WorkflowCanvasSession({
   revealNodesRequest,
   focusOfferRequest,
   onCompletedNodeOffscreen,
+  autoExpandNodeRequest,
   edges,
   selectedNode,
   assets = EMPTY_ASSETS,
@@ -1892,6 +1895,7 @@ function WorkflowCanvasSession({
         skillLibraryError={skillLibraryError}
         skillLibraryLoading={skillLibraryLoading}
         node={editorNode}
+        autoExpandRequest={autoExpandNodeRequest}
         recreationDialogOpen={recreationDialogNodeId === editorNode.id && !referenceTargetId}
         onRecreationDialogClose={() => {
           focusedRecreationNodeRef.current = null;
@@ -2037,6 +2041,7 @@ function WorkflowCanvasSession({
     );
   }, [
     editorNode,
+    autoExpandNodeRequest,
     recreationDialogNodeId,
     editorNodes,
     editorBusy,

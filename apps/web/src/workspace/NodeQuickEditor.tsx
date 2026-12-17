@@ -14,7 +14,7 @@ import {
   ThumbsUp,
   X,
 } from 'lucide-react';
-import { Checkbox, Popover, Select, Slider, Typography, type SelectProps } from 'antd';
+import { Checkbox, Popover, Select, Slider, Tooltip, Typography, type SelectProps } from 'antd';
 import {
   cloneElement,
   isValidElement,
@@ -226,6 +226,8 @@ export type NodeQuickEditorProps = {
    * @param sourceNodeId 来源画布节点 ID。
    */
   onFocusImageEditSource?: (sourceNodeId: string) => void;
+  /** 指定节点自动以完整（最大化）编辑器打开的一次性请求。 */
+  autoExpandRequest?: { nodeId: string; token: number } | null;
 };
 
 /** 图片编辑节点上只读展示的来源图身份。 */
@@ -382,6 +384,7 @@ export function NodeQuickEditor({
   onVideoReferenceSyntaxChange,
   imageEditSource,
   onFocusImageEditSource,
+  autoExpandRequest,
 }: NodeQuickEditorProps) {
   const runControl = useNodeRunControl(runControlStore, node.id);
   const canStop = busy && runControl.stoppable && Boolean(onStop);
@@ -392,7 +395,30 @@ export function NodeQuickEditor({
   /** 参数页只改变展示状态，不修改节点或默认参数。 */
   const [mediaSettingsOpen, setMediaSettingsOpen] = useState(false);
   /** 同一节点在快速面板和 Dialog 之间共用父层保存的文档。 */
-  const [expandedEditorOpen, setExpandedEditorOpen] = useState(false);
+  const [expandedEditorOpen, setExpandedEditorOpen] = useState(() =>
+    Boolean(
+      autoExpandRequest &&
+      autoExpandRequest.nodeId === node.id &&
+      !node.data.videoRecreation &&
+      !node.data.videoRecreationDraft,
+    ),
+  );
+  const lastAutoExpandTokenRef = useRef<number | undefined>(
+    autoExpandRequest && autoExpandRequest.nodeId === node.id ? autoExpandRequest.token : undefined,
+  );
+  useEffect(() => {
+    if (
+      !autoExpandRequest ||
+      autoExpandRequest.nodeId !== node.id ||
+      lastAutoExpandTokenRef.current === autoExpandRequest.token ||
+      node.data.videoRecreation ||
+      node.data.videoRecreationDraft
+    ) {
+      return;
+    }
+    lastAutoExpandTokenRef.current = autoExpandRequest.token;
+    setExpandedEditorOpen(true);
+  }, [autoExpandRequest, node.id, node.data.videoRecreation, node.data.videoRecreationDraft]);
   const [promptDraft, setPromptDraft] = useState<{ nodeId: string; document: PromptDocument }>();
   const [autoMatchNotice, setAutoMatchNotice] = useState<{
     nodeId: string;
@@ -824,11 +850,8 @@ export function NodeQuickEditor({
     }
   };
 
-  const handleMidjourneyPaste = (
-    pastedText: string,
-    { isPromptEmpty }: { isPromptEmpty: boolean },
-  ): string => {
-    if (!showMidjourney || !isPromptEmpty || !onParametersChange) return pastedText;
+  const handleMidjourneyPaste = (pastedText: string): string => {
+    if (!showMidjourney || !onParametersChange) return pastedText;
     const extracted = extractMidjourneyPromptParameters(pastedText);
     if (!extracted.hasBindings) return pastedText;
 
@@ -1428,24 +1451,32 @@ export function NodeQuickEditor({
           </div>
         }
       >
-        <Button
-          ref={mediaSettingsTriggerRef}
-          type="button"
-          className={
-            showMidjourney
-              ? 'node-quick-editor-summary-button mj-summary'
-              : 'node-quick-editor-summary-button'
-          }
-          aria-expanded={mediaSettingsOpen}
-          aria-label={isRecreation ? '视频参数' : '媒体参数'}
+        <Tooltip
           title={
             mjSummary ??
             visibleSummaryItems.map((item) => item.label + '：' + item.value).join(' · ')
           }
+          placement="top"
         >
-          <SlidersHorizontal size={15} aria-hidden="true" />
-          <span>{mjSummary ?? visibleSummaryItems.map((item) => item.value).join(' · ')}</span>
-        </Button>
+          <Button
+            ref={mediaSettingsTriggerRef}
+            type="button"
+            className={
+              showMidjourney
+                ? 'node-quick-editor-summary-button mj-summary'
+                : 'node-quick-editor-summary-button'
+            }
+            aria-expanded={mediaSettingsOpen}
+            aria-label={isRecreation ? '视频参数' : '媒体参数'}
+            title={
+              mjSummary ??
+              visibleSummaryItems.map((item) => item.label + '：' + item.value).join(' · ')
+            }
+          >
+            <SlidersHorizontal size={15} aria-hidden="true" />
+            <span>{mjSummary ?? visibleSummaryItems.map((item) => item.value).join(' · ')}</span>
+          </Button>
+        </Tooltip>
       </Popover>
     );
 
@@ -1460,6 +1491,7 @@ export function NodeQuickEditor({
           onChange={(value) => onModelChange(parseModelOptionValue(value))}
           className="node-quick-editor-select-group"
           placement={topPopupPlacement}
+          placeholder="请选择模型"
           searchable
           groupFilterable
           searchPlaceholder="搜索模型名称或分组..."
@@ -1469,19 +1501,20 @@ export function NodeQuickEditor({
         {node.data.mediaType === 'text' ? inferenceEditor : !isRecreation && mediaSummary}
       </div>
       {!expandedEditorOpen && !isRecreation && (
-        <Button
-          type="button"
-          ref={expandTriggerRef}
-          className="node-quick-editor-expand"
-          aria-label="打开完整编辑器"
-          title="放大编辑器"
-          onClick={() => {
-            closeMediaSettings();
-            setExpandedEditorOpen(true);
-          }}
-        >
-          <Expand size={16} aria-hidden="true" />
-        </Button>
+        <Tooltip title="放大编辑器，打开完整编辑窗口" placement="top">
+          <Button
+            type="button"
+            ref={expandTriggerRef}
+            className="node-quick-editor-expand"
+            aria-label="打开完整编辑器"
+            onClick={() => {
+              closeMediaSettings();
+              setExpandedEditorOpen(true);
+            }}
+          >
+            <Expand size={16} aria-hidden="true" />
+          </Button>
+        </Tooltip>
       )}
     </div>
   );
@@ -1491,17 +1524,18 @@ export function NodeQuickEditor({
       <div className="node-quick-editor-run-group">
         {node.data.mediaType === 'video' && (
           <>
-            <Button
-              type="button"
-              className="video-prompt-auto-match-trigger"
-              onClick={handleAutoMatchReferences}
-              disabled={busy || !enabled || !onPromptDocumentChange}
-              aria-label="自动匹配资源引用"
-              title="按资源栏名称自动在提示词对应名称前添加引用"
-            >
-              <Link2 size={14} aria-hidden="true" />
-              <span>自动匹配资源引用</span>
-            </Button>
+            <Tooltip title="按资源栏名称自动在提示词对应名称前添加引用" placement="top">
+              <Button
+                type="button"
+                className="video-prompt-auto-match-trigger"
+                onClick={handleAutoMatchReferences}
+                disabled={busy || !enabled || !onPromptDocumentChange}
+                aria-label="自动匹配资源引用"
+              >
+                <Link2 size={14} aria-hidden="true" />
+                <span>自动匹配资源引用</span>
+              </Button>
+            </Tooltip>
             <VideoPromptPreview
               key={node.id}
               document={
@@ -1541,54 +1575,56 @@ export function NodeQuickEditor({
           }}
         />
         {canStop ? (
-          <Button
-            type="button"
-            className="button button-primary node-quick-editor-run"
-            aria-label={runControl.stopRequested ? '停止中' : '停止生成'}
+          <Tooltip
             title={
               runControl.stopRequested
                 ? '正在停止尚未发送到上游的任务'
                 : '仅在请求尚未发送到上游时停止；已受理的视频会继续等待终态'
             }
-            onClick={() => void onStop?.()}
-            disabled={runControl.stopRequested}
+            placement="top"
           >
-            {runControl.stopRequested ? (
-              <LoaderCircle className="spin" size={16} aria-hidden="true" />
-            ) : (
-              <Square size={16} aria-hidden="true" />
-            )}
-            <span>{runControl.stopRequested ? '停止中' : '停止'}</span>
-          </Button>
+            <Button
+              type="button"
+              className="button button-primary node-quick-editor-run"
+              aria-label={runControl.stopRequested ? '停止中' : '停止生成'}
+              onClick={() => void onStop?.()}
+              disabled={runControl.stopRequested}
+            >
+              {runControl.stopRequested ? (
+                <LoaderCircle className="spin" size={16} aria-hidden="true" />
+              ) : (
+                <Square size={16} aria-hidden="true" />
+              )}
+              <span>{runControl.stopRequested ? '停止中' : '停止'}</span>
+            </Button>
+          </Tooltip>
         ) : (
           <>
             {canRunSameNode(node) ? (
-              <Button
-                type="button"
-                className="button button-primary node-quick-editor-run"
-                aria-label={busy ? '生成中' : '生成'}
-                title={runIssue ?? '生成'}
-                onClick={onRun}
-                disabled={
-                  busy ||
-                  !enabled ||
-                  !hasRunnableParameters ||
-                  Boolean(generationCountIssue || mediaParameterIssue)
-                }
-              >
-                {busy ? (
-                  <LoaderCircle className="spin" size={16} aria-hidden="true" />
-                ) : (
-                  <Play size={16} aria-hidden="true" />
-                )}
-                <span>{busy ? '生成中' : '生成'}</span>
-              </Button>
+              <Tooltip title={runIssue ?? '立即开始生成当前节点'} placement="top">
+                <Button
+                  type="button"
+                  className="button button-primary node-quick-editor-run"
+                  aria-label={busy ? '生成中' : '生成'}
+                  onClick={onRun}
+                  disabled={
+                    busy ||
+                    !enabled ||
+                    !hasRunnableParameters ||
+                    Boolean(generationCountIssue || mediaParameterIssue)
+                  }
+                >
+                  {busy ? (
+                    <LoaderCircle className="spin" size={16} aria-hidden="true" />
+                  ) : (
+                    <Play size={16} aria-hidden="true" />
+                  )}
+                  <span>{busy ? '生成中' : '生成'}</span>
+                </Button>
+              </Tooltip>
             ) : null}
             {canForkNewNode(node) ? (
-              <Button
-                type="button"
-                className="button node-quick-editor-run node-quick-editor-run-new"
-                aria-label="新节点"
+              <Tooltip
                 title={
                   busy
                     ? '生成中'
@@ -1604,20 +1640,27 @@ export function NodeQuickEditor({
                               ? mediaParameterIssue
                               : '把修改结果写到新节点'
                 }
-                onClick={() => onRunNewNode?.()}
-                disabled={
-                  busy ||
-                  !enabled ||
-                  !onRunNewNode ||
-                  !currentModel ||
-                  Boolean(generationCountIssue || durationIssue || mediaParameterIssue) ||
-                  !nodeHasPrompt(node.data) ||
-                  Boolean(mediaParameterIssue)
-                }
+                placement="top"
               >
-                <GitFork size={16} aria-hidden="true" />
-                <span>新节点</span>
-              </Button>
+                <Button
+                  type="button"
+                  className="button node-quick-editor-run node-quick-editor-run-new"
+                  aria-label="新节点"
+                  onClick={() => onRunNewNode?.()}
+                  disabled={
+                    busy ||
+                    !enabled ||
+                    !onRunNewNode ||
+                    !currentModel ||
+                    Boolean(generationCountIssue || durationIssue || mediaParameterIssue) ||
+                    !nodeHasPrompt(node.data) ||
+                    Boolean(mediaParameterIssue)
+                  }
+                >
+                  <GitFork size={16} aria-hidden="true" />
+                  <span>新节点</span>
+                </Button>
+              </Tooltip>
             ) : null}
           </>
         )}
@@ -2464,6 +2507,7 @@ export function NodeParameterSelect({
   showOptionValue = false,
   searchable = false,
   groupFilterable = false,
+  placeholder = '未设置',
   searchPlaceholder = '搜索选项...',
   onOpenChange,
 }: {
@@ -2482,6 +2526,8 @@ export function NodeParameterSelect({
   searchable?: boolean;
   /** 在搜索框旁展示分组筛选下拉，默认全部。 */
   groupFilterable?: boolean;
+  /** 未选中任何项时展示的占位文案。 */
+  placeholder?: string;
   searchPlaceholder?: string;
   onOpenChange?: (open: boolean) => void;
 }) {
@@ -2510,7 +2556,7 @@ export function NodeParameterSelect({
   const hoveredPricing = hoveredOption?.pricingSummary;
   const selectionLabel = selected
     ? [selected.label, selected.trailingLabel].filter(Boolean).join(' · ')
-    : '未设置';
+    : placeholder;
   const entries = options.map((option) => ({
     ...option,
     title: option.description ? option.label + ' · ' + option.description : option.label,
@@ -2583,7 +2629,7 @@ export function NodeParameterSelect({
         open={searchable ? selectOpen : undefined}
         aria-label={label + '：' + selectionLabel}
         value={selected?.value}
-        placeholder="未设置"
+        placeholder={placeholder}
         disabled={disabled || (!allowCustomValue && !options.some((option) => !option.disabled))}
         options={grouped}
         onSelect={selectOption}

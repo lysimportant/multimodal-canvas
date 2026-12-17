@@ -5681,7 +5681,7 @@ describe('用户选择由上游判断模型能力', () => {
     );
     expect(textbox.value).toBe('Character turnaround sheet --v 8.2 --no different face');
 
-    // 非空白框在末尾追加粘贴时，不覆盖已有面板参数
+    // 非空白框在末尾追加粘贴时，同样匹配并更新面板参数
     onParametersChange.mockClear();
     const mjFilledNode: AssetFlowNode = {
       ...mjBlankNode,
@@ -5709,7 +5709,10 @@ describe('用户选择由上游判断模型能力', () => {
     fireEvent.paste(filledTextbox, {
       clipboardData: { getData: () => ' --ar 1:1 --s 50' },
     });
-    expect(onParametersChange).not.toHaveBeenCalled();
+    expect(onParametersChange).toHaveBeenLastCalledWith({
+      aspectRatio: '1:1',
+      midjourney: { stylize: 50 },
+    });
 
     // 全选替换粘贴视为空白覆盖，自动绑定新参数
     filledTextbox.setSelectionRange(0, filledTextbox.value.length);

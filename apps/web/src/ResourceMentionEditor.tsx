@@ -31,7 +31,7 @@ import {
   type KeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from 'react';
-import { Popover, Typography, type GetRef } from 'antd';
+import { Popover, Tooltip, Typography, type GetRef } from 'antd';
 
 import type {
   Asset,
@@ -49,7 +49,13 @@ import {
   promptDocumentSchema,
   renderPromptDocument,
 } from '@multimodal-canvas/domain';
-import { Dialog, DialogClose, DialogContent, DialogTitle } from '@multimodal-canvas/ui';
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from '@multimodal-canvas/ui';
 
 import { isImeKeyboardEvent } from './ime';
 import {
@@ -276,11 +282,13 @@ export function ResourceMentionEditor({
     };
   }, [nodeId]);
   /** 每次打开都用独立会话，关闭或切换节点后不接收迟到的照片上传。 */
+  const [cameraConfirmNodeId, setCameraConfirmNodeId] = useState<string | null>(null);
   const [cameraNodeId, setCameraNodeId] = useState<string | null>(null);
   const cameraSessionRef = useRef<{ nodeId: string } | null>(null);
   const currentNodeIdRef = useRef(nodeId);
   currentNodeIdRef.current = nodeId;
   useEffect(() => {
+    setCameraConfirmNodeId(null);
     setCameraNodeId(null);
     return () => {
       cameraSessionRef.current = null;
@@ -1629,51 +1637,56 @@ export function ResourceMentionEditor({
         onMouseDown={(event) => event.stopPropagation()}
         onClick={(event) => event.stopPropagation()}
       >
-        <UiButton
-          type="button"
-          className="resource-mention-thumb resource-mention-thumb-add"
-          aria-label="上传引用资源"
-          title="上传引用资源"
-          disabled={disabled || uploading}
-          onClick={() => {
-            closePicker();
-            setProtectedEditMessage(null);
-            setReferenceDialogNodeId(nodeId);
-          }}
-        >
-          <Plus size={16} aria-hidden="true" />
-        </UiButton>
-        {onReferencePickToggle && (
+        <Tooltip title="上传引用资源或从项目选择" placement="top">
           <UiButton
             type="button"
-            className="resource-mention-thumb resource-mention-thumb-add resource-mention-reference-pick"
-            aria-label="添加参考资料"
-            aria-pressed={referencePickActive}
+            className="resource-mention-thumb resource-mention-thumb-add"
+            aria-label="上传引用资源"
+            disabled={disabled || uploading}
+            onClick={() => {
+              closePicker();
+              setProtectedEditMessage(null);
+              setReferenceDialogNodeId(nodeId);
+            }}
+          >
+            <Plus size={16} aria-hidden="true" />
+          </UiButton>
+        </Tooltip>
+        {onReferencePickToggle && (
+          <Tooltip
             title={
               referencePickActive
                 ? '退出添加参考资料'
                 : '添加参考资料：点击画布中的图片、视频、音频或文字'
             }
-            disabled={disabled}
-            onClick={onReferencePickToggle}
+            placement="top"
           >
-            <FolderPlus size={18} aria-hidden="true" />
-          </UiButton>
+            <UiButton
+              type="button"
+              className="resource-mention-thumb resource-mention-thumb-add resource-mention-reference-pick"
+              aria-label="添加参考资料"
+              aria-pressed={referencePickActive}
+              disabled={disabled}
+              onClick={onReferencePickToggle}
+            >
+              <FolderPlus size={18} aria-hidden="true" />
+            </UiButton>
+          </Tooltip>
         )}
-        <UiButton
-          type="button"
-          className="resource-mention-thumb resource-mention-thumb-add"
-          aria-label="拍照引用"
-          title="拍照并添加到参考资料"
-          disabled={disabled || !onUploadResource || uploading}
-          onClick={() => {
-            closePicker();
-            cameraSessionRef.current = { nodeId };
-            setCameraNodeId(nodeId);
-          }}
-        >
-          <Camera size={18} aria-hidden="true" />
-        </UiButton>
+        <Tooltip title="拍照并添加到参考资料" placement="top">
+          <UiButton
+            type="button"
+            className="resource-mention-thumb resource-mention-thumb-add"
+            aria-label="拍照引用"
+            disabled={disabled || !onUploadResource || uploading}
+            onClick={() => {
+              closePicker();
+              setCameraConfirmNodeId(nodeId);
+            }}
+          >
+            <Camera size={18} aria-hidden="true" />
+          </UiButton>
+        </Tooltip>
         {stripItems.map((item, index) => {
           const imageReference = imageLabels?.get(item.key);
           const order = imageReference?.index ?? index + 1;
@@ -1800,6 +1813,61 @@ export function ResourceMentionEditor({
         />
       </div>
 
+      {cameraConfirmNodeId === nodeId && (
+        <Dialog
+          open
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) setCameraConfirmNodeId(null);
+          }}
+        >
+          <DialogContent
+            className="camera-capture-dialog"
+            onPointerDown={(event) => event.stopPropagation()}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <header className="camera-capture-dialog-header">
+              <DialogTitle>
+                <Camera size={20} aria-hidden="true" />
+                相机权限提示
+              </DialogTitle>
+              <UiButton
+                type="button"
+                className="icon-button"
+                aria-label="关闭相机权限提示"
+                onClick={() => setCameraConfirmNodeId(null)}
+              >
+                <X size={18} aria-hidden="true" />
+              </UiButton>
+            </header>
+            <DialogDescription className="camera-capture-dialog-description">
+              即将获取相机权限，请检查摄像头！
+            </DialogDescription>
+            <footer className="camera-capture-dialog-actions">
+              <UiButton
+                type="button"
+                className="button button-secondary"
+                onClick={() => setCameraConfirmNodeId(null)}
+              >
+                取消
+              </UiButton>
+              <div>
+                <UiButton
+                  type="button"
+                  className="button button-primary"
+                  onClick={() => {
+                    setCameraConfirmNodeId(null);
+                    cameraSessionRef.current = { nodeId };
+                    setCameraNodeId(nodeId);
+                  }}
+                >
+                  确认打开
+                </UiButton>
+              </div>
+            </footer>
+          </DialogContent>
+        </Dialog>
+      )}
+
       {cameraNodeId === nodeId && (
         <CameraCaptureDialog onClose={closeCamera} onCapture={captureReference} />
       )}
@@ -1868,7 +1936,7 @@ export function ResourceMentionEditor({
           onInputIntent={handleInputIntent}
           onTransformPastedText={onTransformPastedText}
           onScroll={() => pickerPopoverRef.current?.forceAlign()}
-          placeholder={placeholder}
+          placeholder={placeholder.trim() || '输入提示词'}
           ariaLabel={ariaLabel}
           disabled={disabled}
           controls={pickerOpen ? pickerId : undefined}

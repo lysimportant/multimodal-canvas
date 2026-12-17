@@ -17,6 +17,10 @@ import { CanvasHistory } from './canvas-history';
 import { arrangeCanvasNodes } from './canvas-auto-arrange';
 import './workspace/canvas-arrange-button.css';
 import { MobileWorkspacePanel, useMobileWorkspace } from './workspace/MobileWorkspacePanel';
+import {
+  CanvasOnboardingTour,
+  hasCompletedCanvasOnboarding,
+} from './workspace/CanvasOnboardingTour';
 import { CanvasPersistence, sameCanvasContent, type CanvasSnapshot } from './canvas-persistence';
 import { Alert, Dropdown, Modal, Typography } from 'antd';
 import { Input as UiInput, Button as UiButton, type FilePickerHandle } from '@multimodal-canvas/ui';
@@ -29,6 +33,7 @@ import {
   Download,
   FileText,
   FolderOpen,
+  HelpCircle,
   Image as ImageIcon,
   LayoutGrid,
   LoaderCircle,
@@ -255,6 +260,7 @@ import {
   type InferenceStrength,
 } from './workspace/NodeQuickEditor';
 import { createOperationLogId, recordOperationLog } from './operation-log';
+import { synchronizeNewApiAccount } from './query/account-sync';
 import { usePlatformModelCatalogQuery, useCustomGroupsModelQuery } from './query/models';
 import {
   useCustomApiGroupsStore,
@@ -955,6 +961,22 @@ export function WorkspaceApp({
     previousModelCatalog.every((model, index) => model === nextModelCatalog[index])
       ? previousModelCatalog
       : (modelCatalogRef.current = nextModelCatalog);
+  const [autoExpandNodeRequest, setAutoExpandNodeRequest] = useState<{
+    nodeId: string;
+    token: number;
+  } | null>(null);
+  const [onboardingTourOpen, setOnboardingTourOpen] = useState(false);
+  const onboardingCheckedRef = useRef(false);
+  /** 新建节点缺少模型时记录待回填队列，自动同步一次后为仍未选模型的节点默认选中其一。 */
+  const pendingAutoModelNodesRef = useRef<Map<string, MediaType>>(new Map());
+  const autoModelSyncInFlightRef = useRef<Promise<void> | null>(null);
+  const createGenerateNodeRef = useRef<
+    (
+      mediaType: MediaType,
+      position: { x: number; y: number },
+      dataOverrides?: Partial<AssetFlowNode['data']>,
+    ) => AssetFlowNode
+  >(null!);
   const [runRecords, setRunRecords] = useState<Record<string, RunRecord>>({});
   const [saveState, setSaveState] = useState('准备就绪');
   const [projectId, setProjectId] = useState<string | null>(null);
@@ -2590,15 +2612,33 @@ export function WorkspaceApp({
         canvasRevisionRef.current = loaded.revision;
         setCanvasRevision(loaded.revision);
         const flowCanvas = fromCanvasDocument(loaded);
-        nodesRef.current = flowCanvas.nodes;
+        let initialNodes = flowCanvas.nodes;
+        let defaultCreatedNodeId: string | null = null;
+        if (initialNodes.length === 0 && !localDraft) {
+          const defaultImageNode = createGenerateNodeRef.current('image', { x: 160, y: 120 });
+          initialNodes = [defaultImageNode];
+          defaultCreatedNodeId = defaultImageNode.id;
+        }
+        nodesRef.current = initialNodes;
         edgesRef.current = flowCanvas.edges;
         groupsRef.current = flowCanvas.groups;
-        seedAssets(canvasAssetSeeds(flowCanvas.nodes));
-        setNodes(flowCanvas.nodes);
+        seedAssets(canvasAssetSeeds(initialNodes));
+        setNodes(initialNodes);
         setEdges(flowCanvas.edges);
         setGroups(flowCanvas.groups);
         setSelectedGroupId(null);
-        setSelectedNodeId(null);
+        setSelectedNodeId(defaultCreatedNodeId);
+        setAutoExpandNodeRequest(
+          defaultCreatedNodeId ? { nodeId: defaultCreatedNodeId, token: Date.now() } : null,
+        );
+        if (
+          !onboardingCheckedRef.current &&
+          import.meta.env.MODE !== 'test' &&
+          !hasCompletedCanvasOnboarding()
+        ) {
+          onboardingCheckedRef.current = true;
+          setOnboardingTourOpen(true);
+        }
         runRecordsRef.current = {};
         setRunRecords({});
         promptRequestRef.current += 1;
@@ -3176,8 +3216,12 @@ export function WorkspaceApp({
             error instanceof Error ? error.message : '无法读取本机模型偏好';
         }
       }
-      const catalogModel = modelCatalog[0];
-      if (!selection && catalogModel && mayUsePreference && !inheritedSelection) {
+      const catalogModel =
+        modelCatalog.find(
+          (candidate) =>
+            candidate.mediaTypes.includes(mediaType) && candidate.availability !== 'unavailable',
+        ) ?? modelCatalog.find((candidate) => candidate.mediaTypes.includes(mediaType));
+      if (!selection && catalogModel && !inheritedSelection) {
         selection = {
           modelAlias: catalogModel.id,
           ...(catalogModel.credentialId ? { credentialId: catalogModel.credentialId } : {}),
@@ -3190,7 +3234,7 @@ export function WorkspaceApp({
               candidate.credentialId === selection.credentialId,
           )
         : undefined;
-      return withNodeAutoGrowthLimit({
+      const createdNode = withNodeAutoGrowthLimit({
         id: `node_${mediaType}_${mode}_${crypto.randomUUID()}`,
         type: mediaType,
         position,
@@ -3220,14 +3264,71 @@ export function WorkspaceApp({
           model,
         ),
       });
+      if (!createdNode.data.modelAlias && !inheritedSelection && authUser?.id) {
+        pendingAutoModelNodesRef.current.set(createdNode.id, mediaType);
+        if (!autoModelSyncInFlightRef.current) {
+          const syncUserId = authUser.id;
+          autoModelSyncInFlightRef.current = (async () => {
+            try {
+              await synchronizeNewApiAccount(queryClient, syncUserId).catch(() => undefined);
+              const refreshed = await platformModelsQuery.refetch();
+              const latestCatalog = [
+                ...(refreshed.data ?? modelCatalogRef.current),
+                ...customGroupsQueries
+                  .filter((query) => query.isSuccess && query.data)
+                  .flatMap((query) => query.data ?? []),
+              ];
+              const pending = Array.from(pendingAutoModelNodesRef.current.entries());
+              pendingAutoModelNodesRef.current.clear();
+              if (!pending.length || !latestCatalog.length) return;
+              setNodes((current) => {
+                let changed = false;
+                const next = current.map((candidate) => {
+                  const targetMediaType = pending.find(([id]) => id === candidate.id)?.[1];
+                  if (!targetMediaType || candidate.data.modelAlias) return candidate;
+                  const fallbackModel =
+                    latestCatalog.find(
+                      (item) =>
+                        item.mediaTypes.includes(targetMediaType) &&
+                        item.availability !== 'unavailable',
+                    ) ?? latestCatalog.find((item) => item.mediaTypes.includes(targetMediaType));
+                  if (!fallbackModel) return candidate;
+                  changed = true;
+                  return {
+                    ...candidate,
+                    data: applyNodeGenerationDefaults(
+                      {
+                        ...candidate.data,
+                        modelAlias: fallbackModel.id,
+                        ...(fallbackModel.credentialId
+                          ? { credentialId: fallbackModel.credentialId }
+                          : {}),
+                      },
+                      fallbackModel,
+                    ),
+                  };
+                });
+                if (changed) nodesRef.current = next;
+                return changed ? next : current;
+              });
+            } finally {
+              autoModelSyncInFlightRef.current = null;
+            }
+          })();
+        }
+      }
+      return createdNode;
     },
     [
       authUser,
+      customGroupsQueries,
       modelCatalog,
-      platformModelsQuery.isSuccess,
+      platformModelsQuery,
+      queryClient,
       defaultsQuery.data,
       defaultsQuery.isSuccess,
       defaultsQuery.error,
+      setNodes,
     ],
   );
 
@@ -3239,6 +3340,7 @@ export function WorkspaceApp({
     ) => createOperationNode(mediaType, position, 'generate', dataOverrides),
     [createOperationNode],
   );
+  createGenerateNodeRef.current = createGenerateNode;
 
   /**
    * 资产来源节点不能直接 POST /runs。提升为 generate 并保留当前回显，
@@ -7447,6 +7549,16 @@ export function WorkspaceApp({
                     ? []
                     : [
                         {
+                          key: 'onboarding-tour',
+                          label: '新手引导',
+                          icon: <HelpCircle size={15} aria-hidden="true" />,
+                          title: '重新查看画布新手操作引导',
+                          onSelect: () => {
+                            setShowMobileMenu(false);
+                            setOnboardingTourOpen(true);
+                          },
+                        },
+                        {
                           key: 'settings',
                           label: '设置',
                           icon: <Settings size={15} aria-hidden="true" />,
@@ -7790,6 +7902,7 @@ export function WorkspaceApp({
             revealNodesRequest={revealNodesRequest}
             focusOfferRequest={focusOfferRequest}
             onCompletedNodeOffscreen={offerFocusToCompletedNode}
+            autoExpandNodeRequest={autoExpandNodeRequest}
             edges={edges}
             selectedNode={selectedNode}
             assets={assets}
@@ -7895,6 +8008,10 @@ export function WorkspaceApp({
             isAdmin={authUser?.role === 'admin' || getCustomApiVisibleForUsers()}
           />
         )}
+        <CanvasOnboardingTour
+          open={onboardingTourOpen}
+          onClose={() => setOnboardingTourOpen(false)}
+        />
       </main>
     </WorkspaceProviders>
   );
