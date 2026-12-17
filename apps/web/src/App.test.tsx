@@ -1394,13 +1394,19 @@ describe('App 资源抽屉集成', () => {
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/uploads/'))).toBe(false);
   });
 
-  it('画布右上角保留积分、Agent 和账户，设置、导出、运行位于账户悬浮菜单', async () => {
+  it('画布右上角只保留三合一胶囊（积分、Agent 和账户），移除复合工具按钮，设置、导出、运行位于账户悬浮菜单', async () => {
     const user = userEvent.setup();
     await renderCanvas();
     const topbarActions = document.querySelector('.topbar-actions') as HTMLElement;
-    const accountTrigger = within(topbarActions).getByRole('button', { name: '账户菜单' });
+    const rightCluster = topbarActions.querySelector('.topbar-right-cluster') as HTMLElement;
+    expect(rightCluster).toBeInTheDocument();
+    expect(topbarActions.children).toHaveLength(1);
+    expect(
+      within(topbarActions).queryByRole('button', { name: '画布编辑工具' }),
+    ).not.toBeInTheDocument();
+    const accountTrigger = within(rightCluster).getByRole('button', { name: '账户菜单' });
 
-    expect(within(topbarActions).getByRole('button', { name: '连接 Agent' })).toBeInTheDocument();
+    expect(within(rightCluster).getByRole('button', { name: '连接 Agent' })).toBeInTheDocument();
     expect(
       within(topbarActions).queryByRole('button', { name: '打开设置' }),
     ).not.toBeInTheDocument();
@@ -1581,8 +1587,7 @@ describe('App 组件库迁移', () => {
     expect(view.canvas!.busyNodeIds).toEqual(new Set(['a']));
     expect(await accountMenuAction('停止')).toBeEnabled();
     await userEvent.keyboard('{Escape}');
-    await userEvent.click(screen.getByRole('button', { name: '画布编辑工具' }));
-    await userEvent.click(screen.getByRole('button', { name: '打开命令面板' }));
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
     expect(screen.getByRole('option', { name: /停止「图片生成节点」/ })).toBeEnabled();
     expect(screen.queryByRole('option', { name: /运行「图片生成节点」/ })).not.toBeInTheDocument();
     act(() => view.canvas!.onNodeSelect(b));

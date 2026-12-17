@@ -1,5 +1,5 @@
 import { Button } from '@multimodal-canvas/ui';
-import { Dropdown, Modal, type MenuProps } from 'antd';
+import { Dropdown, Modal, Tooltip, type MenuProps } from 'antd';
 import {
   createContext,
   useContext,
@@ -129,16 +129,19 @@ export function AccountMenu({
 
   if (!user) {
     return (
-      <Button
-        type="button"
-        className="mc-navigation-icon-button mc-account-trigger"
-        ref={triggerRef}
-        aria-label="登录账户"
-        title="登录"
-        onClick={onRequestLogin}
-      >
-        <LogIn size={17} aria-hidden="true" />
-      </Button>
+      <Tooltip title="登录账户" placement="bottom">
+        <span className="mc-account-tooltip-anchor">
+          <Button
+            type="button"
+            className="mc-navigation-icon-button mc-account-trigger"
+            ref={triggerRef}
+            aria-label="登录账户"
+            onClick={onRequestLogin}
+          >
+            <LogIn size={17} aria-hidden="true" />
+          </Button>
+        </span>
+      </Tooltip>
     );
   }
 
@@ -240,7 +243,6 @@ export function AccountMenu({
           className="mc-navigation-icon-button mc-account-trigger"
           ref={triggerRef}
           aria-label="账户菜单"
-          title={`账户：${user.displayName ?? user.email}`}
           aria-haspopup="menu"
           aria-expanded={open}
           aria-controls={open ? menuId : undefined}

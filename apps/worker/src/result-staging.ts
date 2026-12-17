@@ -341,14 +341,21 @@ function validateExecution(
   if (!result.success || result.data.targetNodeId !== identity.nodeId) {
     throw new ResultStagingError('invalid_execution');
   }
+  const primaryImageIsGrid = value.primaryImageIsGrid;
+  if (primaryImageIsGrid !== undefined && typeof primaryImageIsGrid !== 'boolean') {
+    throw new ResultStagingError('invalid_execution');
+  }
   const additional = value.additionalImages;
+  const minAdditional = primaryImageIsGrid ? 2 : 1;
+  const maxAdditional = primaryImageIsGrid ? 4 : 3;
   if (
-    additional !== undefined &&
-    (result.data.mediaType !== 'image' ||
-      value.output === undefined ||
-      !Array.isArray(additional) ||
-      additional.length < 1 ||
-      additional.length > 3)
+    (primaryImageIsGrid && additional === undefined) ||
+    (additional !== undefined &&
+      (result.data.mediaType !== 'image' ||
+        value.output === undefined ||
+        !Array.isArray(additional) ||
+        additional.length < minAdditional ||
+        additional.length > maxAdditional))
   )
     throw new ResultStagingError('invalid_execution');
   const outputs: ProviderOutput[] = [];
@@ -424,6 +431,7 @@ function validateExecution(
     result: result.data,
     ...(outputs.length ? { output: outputs[0] } : {}),
     ...(outputs.length > 1 ? { additionalImages: outputs.slice(1) } : {}),
+    ...(primaryImageIsGrid ? { primaryImageIsGrid: true } : {}),
     ...(providerJob ? { providerJob } : {}),
     ...(usage ? { usage } : {}),
   };

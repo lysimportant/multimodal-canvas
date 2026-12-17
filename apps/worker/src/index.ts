@@ -120,6 +120,7 @@ export type ProviderExecution = {
   output?: ProviderOutput;
   /** 同一次同步图片请求返回的其余图片，仅进入加密暂存和归档。 */
   additionalImages?: ProviderOutput[];
+  primaryImageIsGrid?: boolean;
   providerJob?: Partial<ProviderJob> & Pick<ProviderJob, 'provider'>;
   usage?: ProviderUsage;
 };
@@ -2320,13 +2321,17 @@ export function createRunWorker(options: {
             throw new Error(`provider returned a result for the wrong workflow node: ${node.id}`);
           }
           const additionalImages = execution.additionalImages;
+          const primaryImageIsGrid = execution.primaryImageIsGrid === true;
+          const minAdditionalImages = primaryImageIsGrid ? 2 : 1;
+          const maxAdditionalImages = primaryImageIsGrid ? 4 : 3;
           if (
-            additionalImages !== undefined &&
-            (executionResult.mediaType !== 'image' ||
-              node.id !== executionSnapshot.targetNodeId ||
-              !Array.isArray(additionalImages) ||
-              additionalImages.length < 1 ||
-              additionalImages.length > 3)
+            (primaryImageIsGrid && !additionalImages) ||
+            (additionalImages !== undefined &&
+              (executionResult.mediaType !== 'image' ||
+                node.id !== executionSnapshot.targetNodeId ||
+                !Array.isArray(additionalImages) ||
+                additionalImages.length < minAdditionalImages ||
+                additionalImages.length > maxAdditionalImages))
           )
             throw new Error('图片批次与当前目标不匹配');
           const effectiveOutput =
@@ -2500,16 +2505,20 @@ export function createRunWorker(options: {
           // 串行复用单图的下载、媒体校验和取消边界。全部成功后才发布整组结果。
           let imageAssets: RunResult['imageAssets'];
           if (additionalImages && asset?.version) {
-            imageAssets = [
-              { assetId: asset.assetId, version: asset.version, mimeType: asset.mimeType },
-            ];
+            imageAssets = primaryImageIsGrid
+              ? []
+              : [{ assetId: asset.assetId, version: asset.version, mimeType: asset.mimeType }];
             for (const [index, image] of additionalImages.entries()) {
               if (await cancellationRequested()) throw workerCancellationError();
               output = normalizeProviderOutput(image, 'image');
               archiveInput = output && providerOutputToArchiveInput(output, 'image');
               if (!output || !archiveInput) throw new Error('图片批次存在无效输出');
               const next = await archiveCurrentOutput(index + 1);
-              if (!next?.version || imageAssets.some((item) => item.assetId === next.assetId))
+              if (
+                !next?.version ||
+                next.assetId === asset.assetId ||
+                imageAssets.some((item) => item.assetId === next.assetId)
+              )
                 throw new Error('图片批次归档缺少独立的版本资产');
               imageAssets.push({
                 assetId: next.assetId,

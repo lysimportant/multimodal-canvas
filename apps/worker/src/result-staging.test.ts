@@ -216,6 +216,26 @@ describe('Redis result staging', () => {
     expect(values.size).toBe(1);
   });
 
+  it('支持暂存并恢复四合一拼图主图加 4 张单图的批次结果', async () => {
+    const { store, options } = setup({ maxBytes: 1024 });
+    const batch = execution();
+    batch.output = {
+      kind: 'url',
+      mediaType: 'image',
+      url: 'https://cdn.example.test/grid.png',
+      mimeType: 'image/png',
+    };
+    batch.additionalImages = [1, 2, 3, 4].map((index) => ({
+      kind: 'url' as const,
+      mediaType: 'image' as const,
+      url: `https://cdn.example.test/single-${index}.png`,
+      mimeType: 'image/png',
+    }));
+    batch.primaryImageIsGrid = true;
+    await store.save(identity(), batch);
+    expect(await createRedisResultStagingStore(options).load(identity())).toEqual(batch);
+  });
+
   it('allows result-only executions without inventing output or metadata', async () => {
     const { store } = setup();
     const expected = { result: execution().result };

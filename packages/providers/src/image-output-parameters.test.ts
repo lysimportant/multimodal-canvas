@@ -108,6 +108,25 @@ describe('标准同步 Images 批量输出', () => {
     expect(result.usage).toEqual({ metadata: { images: 4 } });
   });
 
+  it('响应包含 grid_image_url 与 4 张单图时，以四合一拼图为主图并保留 4 张单图', async () => {
+    const { provider, fetchImpl } = imageProvider();
+    const gridUrl = 'https://cdn.example.test/mj-grid.png';
+    const data = [1, 2, 3, 4].map((index) => ({
+      url: `https://cdn.example.test/mj-${index}.png`,
+    }));
+    fetchImpl.mockResolvedValueOnce(Response.json({ data, grid_image_url: gridUrl }));
+    const result = await provider.execute({
+      snapshot: imageSnapshot({ n: 1 }),
+      acceptImageBatch: true,
+    });
+    expect(result.primaryImageIsGrid).toBe(true);
+    expect(result.output).toMatchObject({ kind: 'url', url: gridUrl, mimeType: 'image/png' });
+    expect(result.additionalImages).toHaveLength(4);
+    expect(result.additionalImages?.map((item) => (item.kind === 'url' ? item.url : ''))).toEqual(
+      data.map((item) => item.url),
+    );
+  });
+
   it.each([1, 2, 3])('返回 %i 张时保留逐项格式，单图不新增字段', async (n) => {
     const { provider, fetchImpl } = imageProvider();
     const data = [first, second, { url: 'data:image/webp;base64,Mw==' }].slice(0, n);

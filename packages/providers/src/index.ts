@@ -382,6 +382,8 @@ export type ProviderExecution<Output extends ProviderOutput = ProviderOutput> = 
   output: Output;
   /** 首张仍在 output，后续图片按上游顺序排列；单图不返回此字段。 */
   additionalImages?: ImageProviderOutput[];
+  /** 上游同时返回拼图（grid_image_url）与多张单图时，output 为拼图，additionalImages 为全部单图。 */
+  primaryImageIsGrid?: boolean;
   providerJob?: ProviderJobUpdate;
   usage?: ProviderUsage;
 };
@@ -742,9 +744,13 @@ export class NewApiProvider {
     );
     let output: StandardProviderOutput;
     let additionalImages: ImageProviderOutput[] | undefined;
+    let primaryImageIsGrid: boolean | undefined;
     try {
       if (imageBatch) {
-        ({ output, additionalImages } = parseImageBatch(response.payload, snapshot));
+        ({ output, additionalImages, primaryImageIsGrid } = parseImageBatch(
+          response.payload,
+          snapshot,
+        ));
       } else if (target.data.mediaType === 'text') {
         output = parseTextOutput(response.payload);
       } else if (target.data.mediaType === 'image') {
@@ -795,6 +801,7 @@ export class NewApiProvider {
       },
       output,
       ...(additionalImages ? { additionalImages } : {}),
+      ...(primaryImageIsGrid ? { primaryImageIsGrid } : {}),
       ...(hasProviderJob
         ? {
             providerJob: {
@@ -5014,7 +5021,11 @@ const mediaCollectionKeys = ['data', 'images', 'output', 'results'] as const;
 function parseImageBatch(
   payload: unknown,
   snapshot: RunSnapshot,
-): { output: ImageProviderOutput; additionalImages?: ImageProviderOutput[] } {
+): {
+  output: ImageProviderOutput;
+  additionalImages?: ImageProviderOutput[];
+  primaryImageIsGrid?: boolean;
+} {
   const items = Array.isArray(payload)
     ? payload
     : isRecord(payload)
@@ -5029,6 +5040,21 @@ function parseImageBatch(
   }
   const parse = (item: unknown) =>
     parseImageOutput(payload, snapshot, isRecord(item) ? item : { data: item });
+  const rawGridUrl = isRecord(payload)
+    ? nonEmptyString(payload.grid_image_url)
+      ? payload.grid_image_url
+      : nonEmptyString(payload.gridImageUrl)
+        ? payload.gridImageUrl
+        : undefined
+    : undefined;
+  const gridUrl = rawGridUrl ? providerRemoteUrl(rawGridUrl) : undefined;
+  if (gridUrl && items.length >= 2) {
+    return {
+      output: parseImageOutput(payload, snapshot, { url: gridUrl }),
+      additionalImages: items.map(parse),
+      primaryImageIsGrid: true,
+    };
+  }
   const [first, ...rest] = items;
   return { output: parse(first), ...(rest.length ? { additionalImages: rest.map(parse) } : {}) };
 }

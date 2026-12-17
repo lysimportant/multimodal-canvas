@@ -1,3 +1,4 @@
+import { Tooltip } from 'antd';
 import { Coins } from 'lucide-react';
 import './user-credits-badge.css';
 
@@ -29,20 +30,24 @@ export function UserCreditsBadge({
     return null;
   }
   const formatted = formatCreditsDisplay(credits);
+  const tooltipTitle = onRefresh ? '当前积分，点击刷新' : '当前积分';
   return (
-    <button
-      type="button"
-      className={['mc-user-credits-badge', refreshing ? 'is-refreshing' : '', className]
-        .filter(Boolean)
-        .join(' ')}
-      aria-label={`当前积分 ${formatted} 积分${onRefresh ? '，点击刷新' : ''}`}
-      title={onRefresh ? '当前积分，点击刷新' : '当前积分'}
-      aria-busy={refreshing || undefined}
-      disabled={!onRefresh || refreshing}
-      onClick={onRefresh}
-    >
-      <Coins size={14} aria-hidden="true" />
-      <span className="mc-user-credits-value">{formatted} 积分</span>
-    </button>
+    <Tooltip title={tooltipTitle} placement="bottom">
+      <span className="mc-user-credits-tooltip-anchor">
+        <button
+          type="button"
+          className={['mc-user-credits-badge', refreshing ? 'is-refreshing' : '', className]
+            .filter(Boolean)
+            .join(' ')}
+          aria-label={`当前积分 ${formatted} 积分${onRefresh ? '，点击刷新' : ''}`}
+          aria-busy={refreshing || undefined}
+          disabled={!onRefresh || refreshing}
+          onClick={onRefresh}
+        >
+          <Coins size={14} aria-hidden="true" />
+          <span className="mc-user-credits-value">{formatted} 积分</span>
+        </button>
+      </span>
+    </Tooltip>
   );
 }

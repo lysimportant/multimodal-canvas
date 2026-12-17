@@ -25,12 +25,20 @@ export async function appendImageResultNodes(
   const images = result.imageAssets;
   if (!images || images.length < 2) return;
   const snapshot = runSnapshotSchema.parse(run.snapshot);
+  const primaryAsset = result.asset;
+  const primaryMatchesFirst =
+    primaryAsset !== undefined &&
+    images[0]!.assetId === primaryAsset.assetId &&
+    images[0]!.version === primaryAsset.version;
+  const primaryIsSeparateGrid =
+    primaryAsset !== undefined &&
+    typeof primaryAsset.version === 'number' &&
+    images.every((item) => item.assetId !== primaryAsset.assetId);
   if (
     snapshot.projectId !== run.projectId ||
     snapshot.targetNodeId !== result.targetNodeId ||
     images.length > 4 ||
-    images[0]!.assetId !== result.asset?.assetId ||
-    images[0]!.version !== result.asset.version
+    (!primaryMatchesFirst && !primaryIsSeparateGrid)
   ) {
     throw new Error('Image result does not match the run target or primary asset');
   }

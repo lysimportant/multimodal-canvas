@@ -1929,17 +1929,21 @@ h2 {
   justify-content: center;
   min-height: 0;
   max-height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   overflow: hidden;
   position: relative;
   min-width: 0;
   width: 100%;
 }
 
+/*
+ * 节点内的图片与视频均按真实画幅完整显示，不裁剪、不放大，
+ * 竖图/横图/异形比例都可以直接看到完整画面。
+ */
 .flow-node-preview-content.asset-preview-image,
 .flow-node-preview-content.asset-preview-audio {
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   width: 100%;
 }
 
@@ -5087,12 +5091,69 @@ textarea:focus-visible {
   box-shadow: none;
 }
 
-/* 画布顶部右侧固定区：积分和 Agent 始终可见 */
+/* 画布顶部右侧三合一胶囊：积分、Agent、账户合并在同一容器内 */
 .topbar-right-cluster {
   align-items: center;
-  display: flex;
-  gap: 8px;
+  background: var(--mc-surface, rgba(255, 255, 255, 0.94));
+  border: 1px solid var(--mc-border-strong, #d3dce0);
+  border-radius: 999px;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+  display: inline-flex;
+  gap: 2px;
   margin-left: auto;
+  padding: 3px 4px;
+}
+
+.app-shell[data-theme='dark'] .topbar-right-cluster,
+.app-shell[data-theme='midnight'] .topbar-right-cluster {
+  background: color-mix(in srgb, var(--mc-surface, #1a2028) 92%, transparent);
+  border-color: var(--mc-border-strong, rgba(255, 255, 255, 0.16));
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.28);
+}
+
+.topbar-cluster-tooltip-anchor,
+.mc-user-credits-tooltip-anchor,
+.mc-account-tooltip-anchor {
+  align-items: center;
+  display: inline-flex;
+}
+
+.topbar-cluster-divider {
+  background: var(--mc-border, #dce2e0);
+  flex: 0 0 1px;
+  height: 14px;
+  margin: 0 2px;
+  width: 1px;
+}
+
+.topbar-right-cluster .mc-user-credits-badge {
+  background: transparent;
+  border: 0;
+  border-radius: 999px;
+  height: 28px;
+  padding: 0 8px;
+}
+
+.topbar-right-cluster .mc-user-credits-badge:hover:not(:disabled),
+.topbar-right-cluster .mc-user-credits-badge:focus-visible:not(:disabled) {
+  background: var(--mc-surface-muted, #f0f5f2);
+}
+
+.topbar-right-cluster .topbar-agent-button,
+.topbar-right-cluster .mc-account-trigger {
+  background: transparent;
+  border: 0;
+  border-radius: 999px;
+  box-shadow: none;
+  height: 28px;
+  min-width: 28px;
+  padding: 0;
+  width: 28px;
+}
+
+.topbar-right-cluster .topbar-agent-button:hover:not(:disabled),
+.topbar-right-cluster .mc-account-trigger:hover:not(:disabled) {
+  background: var(--mc-surface-muted, #f0f5f2);
 }
 
 /* 画布顶部悬浮工具：默认隐藏，hover 时显示 */
@@ -5110,7 +5171,7 @@ textarea:focus-visible {
 
 /* Agent 按钮保持图标样式 */
 .topbar-agent-button {
-  min-width: 32px;
+  min-width: 28px;
 }
 
 /* 画布底部工具胶囊：创建节点、节点组、系统组三段排列，组间使用分隔线。 */

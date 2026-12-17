@@ -186,4 +186,22 @@ describe('Worker 多图结果节点', () => {
       data: expect.objectContaining({ status: 'SUCCEEDED', result: single }),
     });
   });
+
+  it('主资产为四合一拼图时保留主资产并独立追加 4 张单图子节点', async () => {
+    const { persistence, nodes, run } = fixture();
+    const gridAsset = { assetId: 'asset-grid', version: 1, mimeType: 'image/png' };
+    const gridResult = { ...result, asset: gridAsset, imageAssets };
+    await persistence.updateRun({ ...success, result: gridResult });
+    expect(run.result).toEqual(gridResult);
+    expect(nodes).toHaveLength(5);
+    expect(nodes.slice(1).map((node) => node.assetId)).toEqual(
+      imageAssets.map((item) => item.assetId),
+    );
+    expect(nodes.slice(1).map((node) => node.label)).toEqual([
+      '新标题 · 1',
+      '新标题 · 2',
+      '新标题 · 3',
+      '新标题 · 4',
+    ]);
+  });
 });
