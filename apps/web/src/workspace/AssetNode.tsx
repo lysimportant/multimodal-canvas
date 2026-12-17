@@ -687,6 +687,7 @@ export function resolveNodeSplitImage(
   const runOwnsResult = matches(run?.result?.asset) || run?.result?.imageAssets?.some(matches);
   const effectiveModelAlias = runOwnsResult ? run?.modelAlias : data.modelAlias;
   if (
+    (runOwnsResult && (run?.result?.imageAssets?.length ?? 0) > 1) ||
     (runOwnsResult && run?.result?.midjourneyAction === 'UPSCALE') ||
     midjourneyModelAction(effectiveModelAlias) === 'upscale'
   ) {

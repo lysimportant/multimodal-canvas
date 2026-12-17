@@ -3276,6 +3276,47 @@ describe('归档失败诊断', () => {
     expect(screen.queryByRole('region', { name: 'Midjourney 变体卡片' })).toBeNull();
   });
 
+  it('已返回多张成图的 midjourney-v8.2 节点不显示「拆成四图」和 U/V 卡片', () => {
+    const multiNode = makeNode({
+      mediaType: 'image',
+      mode: 'generate',
+      modelAlias: 'midjourney-v8.2',
+      runStatus: 'succeeded',
+      resultAsset: { assetId: 'asset_mj_1', version: 1 },
+    });
+    const multiRun = {
+      id: 'run_mj_multi',
+      status: 'succeeded',
+      modelAlias: 'midjourney-v8.2',
+      snapshot: { credentialId: 'cred-1' },
+      result: {
+        asset: { assetId: 'asset_mj_1', version: 1 },
+        imageAssets: [
+          { assetId: 'asset_mj_1', version: 1 },
+          { assetId: 'asset_mj_2', version: 1 },
+          { assetId: 'asset_mj_3', version: 1 },
+          { assetId: 'asset_mj_4', version: 1 },
+        ],
+      },
+    } as unknown as RunRecord;
+
+    renderNode(multiNode, undefined, undefined, undefined, true, undefined, undefined, {
+      splitImage: vi.fn(),
+      midjourneyActions: {
+        models: [
+          { id: 'mj_upscale', name: 'mj_upscale', mediaTypes: ['image'], credentialId: 'cred-1' },
+        ],
+        onAction: vi.fn(),
+      },
+      runs: { node_1: multiRun },
+    });
+
+    expect(screen.queryByRole('button', { name: '拆成四图' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'U/V 放大与变体' })).toBeNull();
+    expect(screen.queryByRole('region', { name: 'Midjourney 放大卡片' })).toBeNull();
+    expect(screen.queryByRole('region', { name: 'Midjourney 变体卡片' })).toBeNull();
+  });
+
   it('拆图后的单个子图节点直接显示对应象限的放大/变体按钮，未配置模型时禁用提示', async () => {
     const onAction = vi.fn();
     const quadrantNode = makeNode({
