@@ -243,9 +243,13 @@ describe('video prompt reference labels', () => {
 
   it.each([
     ['unknown-video-model', undefined, 'Image 1'],
+    ['gemini-omni-1.2-flash', undefined, 'Image 1'],
     ['seedance-2.5', undefined, '@图片1'],
-    ['doubao-seedance-2-5-260628', undefined, '图 1'],
+    ['doubao-seedance-2-5-260628', undefined, '图片1'],
     ['wan3.0-video', undefined, '图1'],
+    ['happywan', undefined, '图1'],
+    ['kling-4.5', undefined, '<<<image_1>>>'],
+    ['muse-video-2.0', undefined, '@Image1'],
     ['minimax-h3-1', 'wan' as const, '图1'],
   ])(
     'uses the automatic family for %s and keeps explicit syntax %s authoritative',

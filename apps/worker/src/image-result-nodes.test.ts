@@ -203,5 +203,8 @@ describe('Worker 多图结果节点', () => {
       '新标题 · 3',
       '新标题 · 4',
     ]);
+    expect(
+      nodes.slice(1).map((node) => (node.data as Record<string, unknown>).derivedFromNodeId),
+    ).toEqual([targetNodeId, targetNodeId, targetNodeId, targetNodeId]);
   });
 });

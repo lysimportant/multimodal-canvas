@@ -4370,10 +4370,10 @@ textarea:focus-visible {
   --mc-text-strong: #f4f7fa;
   --mc-text-muted: #a7b3c0;
   --mc-text-faint: #8794a2;
-  --mc-accent: #62c28d;
-  --mc-accent-strong: #8ad9aa;
-  --mc-accent-soft: #1d3a2b;
-  --mc-focus: rgb(98 194 141 / 34%);
+  --mc-accent: #6e92c6;
+  --mc-accent-strong: #93b4e4;
+  --mc-accent-soft: #1f2b3c;
+  --mc-focus: rgb(110 146 198 / 28%);
   --mc-shadow: rgb(0 0 0 / 42%);
   --mc-canvas: #11151a;
 }
@@ -5197,13 +5197,13 @@ textarea:focus-visible {
 
 .app-shell[data-theme='dark'] .topbar-right-cluster .topbar-topup-button,
 .app-shell[data-theme='midnight'] .topbar-right-cluster .topbar-topup-button {
-  background: rgba(52, 211, 153, 0.16);
-  color: #6ee7b7;
+  background: color-mix(in srgb, var(--mc-accent) 20%, transparent);
+  color: var(--mc-accent-strong);
 }
 
 .app-shell[data-theme='dark'] .topbar-right-cluster .topbar-topup-button:hover:not(:disabled),
 .app-shell[data-theme='midnight'] .topbar-right-cluster .topbar-topup-button:hover:not(:disabled) {
-  background: rgba(52, 211, 153, 0.26);
+  background: color-mix(in srgb, var(--mc-accent) 30%, transparent);
 }
 
 .topbar-right-cluster .topbar-onboarding-button,

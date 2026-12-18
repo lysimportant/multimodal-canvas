@@ -477,6 +477,12 @@ describe('视频内联引用模型编号', () => {
   it.each([
     ['/seadanco2.5/KL', 'Use Image 2 / Image 1 / Video 1 / Audio 1 / Image 2 / '],
     ['/future/channel-model', 'Use Image 2 / Image 1 / Video 1 / Audio 1 / Image 2 / '],
+    ['happywan', 'Use 图2 / 图1 / 视频1 / 音频1 / 图2 / '],
+    [
+      'kling-4.5',
+      'Use <<<image_2>>> / <<<image_1>>> / <<<video_1>>> / <<<voice_1>>> / <<<image_2>>> / ',
+    ],
+    ['muse-video-2.0', 'Use @Image2 / @Image1 / @Video1 / @Audio1 / @Image2 / '],
     ['wan3.0-video', 'Use 图2 / 图1 / 视频1 / 音频1 / 图2 / '],
   ])('%s 按渠道契约编号并保留混合媒体顺序', async (model, expectedPrompt) => {
     const snapshot = channelSnapshot(model);
@@ -861,7 +867,7 @@ describe('视频内联引用模型编号', () => {
   });
 
   it.each([
-    ['doubao-seedance-2-5-260628', '图 1', '图 2', '视频 1', '音频 1'],
+    ['doubao-seedance-2-5-260628', '图片1', '图片2', '视频1', '音频1'],
     ['wan3.0-video', '图1', '图2', '视频1', '音频1'],
     ['MiniMax-H3', '<Picture 1>', '<Picture 2>', '<Video 1>', '<Audio 1>'],
   ])(
@@ -931,7 +937,7 @@ describe('视频内联引用模型编号', () => {
   );
 
   it.each([
-    ['doubao-seedance-2-5-260628', '图 1 '],
+    ['doubao-seedance-2-5-260628', '图片1 '],
     ['wan3.0-video', '图1 '],
     ['MiniMax-H3', '<Picture 1>'],
   ])('%s 只隔离插入编号与相邻数字，不重写普通文本或跨越静默资料', async (model, token) => {
@@ -1066,8 +1072,8 @@ describe('视频内联引用模型编号', () => {
   });
 
   it.each([
-    ['doubao-seedance-2-0-260128', '图 2', '图 1', '视频 1', '音频 1'],
-    ['doubao-seedance-2-5-260628', '图 2', '图 1', '视频 1', '音频 1'],
+    ['doubao-seedance-2-0-260128', '图片2', '图片1', '视频1', '音频1'],
+    ['doubao-seedance-2-5-260628', '图片2', '图片1', '视频1', '音频1'],
     ['wan3.0-video', '图2', '图1', '视频1', '音频1'],
     ['MiniMax-H3', '<Picture 2>', '<Picture 1>', '<Video 1>', '<Audio 1>'],
   ])('%s 按实际素材顺序渲染原位置，并复用重复引用', async (model, second, first, video, audio) => {
@@ -1120,7 +1126,7 @@ describe('视频内联引用模型编号', () => {
     ];
     const before = structuredClone(document);
     for (const [model, token] of [
-      ['doubao-seedance-2-5-260628', '图 1'],
+      ['doubao-seedance-2-5-260628', '图片1'],
       ['wan3.0-video', '图1'],
       ['MiniMax-H3', '<Picture 1>'],
       ['wan3.0-video', '图1'],

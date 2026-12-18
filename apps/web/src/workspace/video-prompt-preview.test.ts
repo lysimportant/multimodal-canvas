@@ -28,9 +28,13 @@ const videoReferences: VideoReferenceCapability = {
 describe('视频输入正文预览', () => {
   it.each([
     ['arbitrary-channel-alias', 'Image 1 / Video 1 / Audio 1'],
-    ['doubao-seedance-2-0-260128', '图 1 / 视频 1 / 音频 1'],
+    ['gemini-omni-1.2-flash', 'Image 1 / Video 1 / Audio 1'],
+    ['doubao-seedance-2-0-260128', '图片1 / 视频1 / 音频1'],
     ['wan3.0-video', '图1 / 视频1 / 音频1'],
+    ['happywan', '图1 / 视频1 / 音频1'],
     ['minimax-h3', '<Picture 1> / <Video 1> / <Audio 1>'],
+    ['kling-4.5', '<<<image_1>>> / <<<video_1>>> / <<<voice_1>>>'],
+    ['muse-video-2.0', '@Image1 / @Video1 / @Audio1'],
   ])('有渠道契约时 %s 仍按模型家族分别编号图片、视频和音频', (modelAlias, prompt) => {
     expect(
       previewVideoPrompt(
@@ -126,7 +130,8 @@ describe('视频输入正文预览', () => {
   });
 
   it.each([
-    ['doubao-seedance-2-0-260128', '图 1'],
+    ['doubao-seedance-2-0-260128', '图片1'],
+    ['G-sd2.0-fast-official', '图片1'],
     ['wan3.0-video', '图1'],
     ['minimax-h3', '<Picture 1>'],
     ['mt-h3', '<Picture 1>'],

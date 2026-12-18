@@ -63,7 +63,7 @@ export type WorkspacePreferencesState = PreferenceValues & {
 
 export const workspacePreferenceDefaults: PreferenceValues = {
   canvasBackground: 'dots',
-  canvasTheme: 'eye-care',
+  canvasTheme: 'dark',
   canvasEdgePathStyle: 'bezier',
   canvasEdgeEffect: 'meteor',
   isResourcePanelCollapsed: true,

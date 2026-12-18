@@ -23,11 +23,22 @@ describe('video prompt references', () => {
 
   it.each([
     ['seedance-2.5', '@图片1'],
-    ['doubao-seedance-2-5-260628', '图 1'],
+    ['doubao-seedance-2-5-260628', '图片1'],
+    ['G-sd2.0-fast-260128', '图片1'],
     ['wan3.0-video', '图1'],
+    ['happywan', '图1'],
+    ['HappyWan-Prime', '图1'],
     ['MiniMax-H3', '<Picture 1>'],
     ['mt-h3', '<Picture 1>'],
+    ['kling-video/v4.5-preview', '<<<image_1>>>'],
+    ['kling-4.5', '<<<image_1>>>'],
+    ['kling-3.0-omni', '<<<image_1>>>'],
+    ['muse-video-2.0', '@Image1'],
+    ['gemini-omni-1.2-flash', 'Image 1'],
+    ['omni_720P', 'Image 1'],
     ['grok-imagine-video-1.5.1', 'Image 1'],
+    ['sparkling-video', 'Image 1'],
+    ['museum-video', 'Image 1'],
   ])('renders %s references with the same tokens used for submission', (modelAlias, token) => {
     const refs = buildVideoPromptReferences(
       [{ ...mention, role: 'referenceImage', mediaType: 'image' as const }],
@@ -90,6 +101,8 @@ describe('video prompt references', () => {
     expect(videoPromptTokenFamilyForNode('mt-h3', 'wan')).toBe('wan');
     expect(videoPromptTokenFamilyForNode('doubao-seedance-2-5-260628', 'generic')).toBe('generic');
     expect(videoPromptTokenFamilyForNode('MiniMax-H3', 'seedance')).toBe('seedance');
+    expect(videoPromptTokenFamilyForNode('unknown', 'kling')).toBe('kling');
+    expect(videoPromptTokenFamilyForNode('unknown', 'muse')).toBe('muse');
     expect(videoPromptTokenFamilyForNode(undefined, 'h3')).toBe('h3');
   });
 
@@ -160,12 +173,36 @@ describe('video prompt references', () => {
       'Audio1',
     ]);
     expect(buildVideoPromptReferences(items, 'seedance').map((item) => item.token)).toEqual([
-      '图 1',
-      '视频 1',
-      '图 1',
-      '图 2',
-      '图 3',
-      '音频 1',
+      '图片1',
+      '视频1',
+      '图片1',
+      '图片2',
+      '图片3',
+      '音频1',
+    ]);
+    expect(buildVideoPromptReferences(items, 'generic').map((item) => item.token)).toEqual([
+      'Image 1',
+      'Video 1',
+      'Image 1',
+      'Image 2',
+      'Image 3',
+      'Audio 1',
+    ]);
+    expect(buildVideoPromptReferences(items, 'kling').map((item) => item.token)).toEqual([
+      '<<<image_1>>>',
+      '<<<video_1>>>',
+      '<<<image_1>>>',
+      '<<<image_2>>>',
+      '<<<image_3>>>',
+      '<<<voice_1>>>',
+    ]);
+    expect(buildVideoPromptReferences(items, 'muse').map((item) => item.token)).toEqual([
+      '@Image1',
+      '@Video1',
+      '@Image1',
+      '@Image2',
+      '@Image3',
+      '@Audio1',
     ]);
     expect(buildVideoPromptReferences(items, 'wan').map((item) => item.token)).toEqual([
       '图1',

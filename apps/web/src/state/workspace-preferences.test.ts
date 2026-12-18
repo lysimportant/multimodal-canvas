@@ -207,7 +207,7 @@ describe('workspace preferences store', () => {
     await useWorkspacePreferences.persist.rehydrate();
 
     expect(useWorkspacePreferences.getState()).toMatchObject({
-      canvasTheme: 'eye-care',
+      canvasTheme: 'dark',
       canvasBackground: 'lines',
       canvasEdgePathStyle: 'bezier',
       canvasEdgeEffect: 'meteor',

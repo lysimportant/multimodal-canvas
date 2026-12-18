@@ -12,7 +12,7 @@ const inlineScripts = Array.from(parsed.querySelectorAll('script:not([src])')).m
 /** 挂载无主模块的启动页，存储和计时器均由当前用例控制。 */
 function startShell() {
   document.body.innerHTML = parsed.body.innerHTML;
-  document.documentElement.dataset.theme = 'eye-care';
+  document.documentElement.dataset.theme = 'dark';
   inlineScripts.forEach((script) => new Function(script)());
 }
 
@@ -53,7 +53,7 @@ describe('HTML 启动占位', () => {
   it('非法主题或存储受限时仍能启动', () => {
     localStorage.setItem('multimodal-canvas:theme', 'invalid');
     startShell();
-    expect(document.documentElement.dataset.theme).toBe('eye-care');
+    expect(document.documentElement.dataset.theme).toBe('dark');
     vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
       throw new DOMException('storage disabled', 'SecurityError');
     });

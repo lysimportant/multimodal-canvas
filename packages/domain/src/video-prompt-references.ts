@@ -15,7 +15,8 @@ export type VideoPromptMediaDescriptor = {
   role?: string;
 };
 
-export type VideoPromptTokenFamily = 'seedance' | 'manju' | 'wan' | 'h3' | 'generic';
+export type VideoPromptTokenFamily =
+  'seedance' | 'manju' | 'wan' | 'h3' | 'kling' | 'muse' | 'generic';
 
 /** Manju 文档中的精确型号。不得把其他渠道的同家族别名改成该协议。 */
 export const MANJU_SEEDANCE_MODEL = 'seedance-2.5';
@@ -23,17 +24,23 @@ export const MANJU_SEEDANCE_MODEL = 'seedance-2.5';
 /** 独立出现的 h3 段（如 `mt-h3`、`h3-official`），用于识别家族表未收录的 H3 渠道别名。 */
 const H3_ALIAS_PATTERN = /(?:^|[-_.])h3(?:$|[-_.])/i;
 
+/** 独立出现的 kling / muse 段，避免误匹配 `sparkling`、`museum` 等词。 */
+const KLING_ALIAS_PATTERN = /(?:^|[^a-z])kling(?=$|[^a-z])/i;
+const MUSE_ALIAS_PATTERN = /(?:^|[^a-z])muse(?=$|[^a-z])/i;
+
 /** 预览和 Provider 使用同一套模型素材编号语法。 */
 export function videoPromptTokenFamilyForModel(modelAlias?: string): VideoPromptTokenFamily {
-  if (modelAlias === MANJU_SEEDANCE_MODEL) return 'manju';
-  const family = videoFamilyForModel(modelAlias);
+  const normalized = (modelAlias ?? '').trim();
+  if (normalized === MANJU_SEEDANCE_MODEL) return 'manju';
+  if (KLING_ALIAS_PATTERN.test(normalized)) return 'kling';
+  if (MUSE_ALIAS_PATTERN.test(normalized)) return 'muse';
+  const family = videoFamilyForModel(normalized);
   if (family.includes('seedance')) return 'seedance';
   if (family.startsWith('wan')) return 'wan';
   // 933 / ManSui 等渠道把官方 H3 暴露为家族表未收录的别名（如 `mt-h3`）：
   // 这些模型仍按 H3 官方六段格式使用 `<Picture N>` / `<Video N>` / `<Audio N>`，
   // 不能因为家族未知就退化成通用 `Image N`。
-  if (family.includes('minimax-h3') || H3_ALIAS_PATTERN.test((modelAlias ?? '').trim()))
-    return 'h3';
+  if (family.includes('minimax-h3') || H3_ALIAS_PATTERN.test(normalized)) return 'h3';
   return 'generic';
 }
 
@@ -112,7 +119,10 @@ export function videoPromptReferenceIdentity(item: VideoPromptMediaDescriptor): 
 
 /**
  * 按实际发送顺序分类型计数，重复的同身份项复用编号。
- * Seedance / Wan 使用中文指南的素材指代，H3 保留专用标签。
+ * Seedance API 使用 `图片N` / `视频N` / `音频N`，Manju 保留 `@图片N` / `@视频N` / `@音频N`，
+ * Wan / HappyWan 使用 `图N` / `视频N` / `音频N`，H3 使用 `<Picture N>` / `<Video N>` / `<Audio N>`，
+ * Kling 使用 `<<<image_N>>>` / `<<<video_N>>>` / `<<<voice_N>>>`，Muse 使用 `@ImageN` / `@VideoN` / `@AudioN`，
+ * 通用英文（含 Google Omni）使用 `Image N` / `Video N` / `Audio N`。
  * 来源与替换边界见 docs/video-prompt-references.md；不改写用户普通文本。
  */
 export function buildVideoPromptReferences<T extends VideoPromptMediaDescriptor>(
@@ -135,12 +145,16 @@ export function buildVideoPromptReferences<T extends VideoPromptMediaDescriptor>
       family === 'manju'
         ? `@${item.mediaType === 'image' ? '图片' : chinese}${index}`
         : family === 'seedance'
-          ? `${chinese} ${index}`
+          ? `${item.mediaType === 'image' ? '图片' : chinese}${index}`
           : family === 'wan'
             ? `${chinese}${index}`
             : family === 'h3'
               ? `<${item.mediaType === 'image' ? 'Picture' : english} ${index}>`
-              : `${english} ${index}`;
+              : family === 'kling'
+                ? `<<<${item.mediaType === 'audio' ? 'voice' : item.mediaType}_${index}>>>`
+                : family === 'muse'
+                  ? `@${english}${index}`
+                  : `${english} ${index}`;
     return { ...item, identity, index, displayLabel: `${english}${index}`, token };
   });
 }

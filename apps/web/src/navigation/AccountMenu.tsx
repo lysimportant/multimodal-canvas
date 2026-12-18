@@ -74,7 +74,8 @@ export type AccountMenuAction = {
   icon: ReactNode;
   title?: string;
   disabled?: boolean;
-  onSelect: () => void;
+  onSelect?: () => void;
+  children?: AccountMenuAction[];
 };
 
 /** 显示账户资料中的头像；加载失败时保留可识别的默认账户图标。 */
@@ -200,17 +201,37 @@ export function AccountMenu({
                 </div>
               ),
               children: [
-                ...actions.map((action) => ({
-                  key: `action:${action.key}`,
-                  icon: action.icon,
-                  label: action.label,
-                  title: action.title,
-                  disabled: action.disabled,
-                  onClick: () => {
-                    setOpen(false);
-                    action.onSelect();
-                  },
-                })),
+                ...actions.map((action): NonNullable<MenuProps['items']>[number] =>
+                  action.children?.length
+                    ? {
+                        key: `action:${action.key}`,
+                        icon: action.icon,
+                        label: action.label,
+                        disabled: action.disabled,
+                        children: action.children.map((child) => ({
+                          key: `action:${child.key}`,
+                          icon: child.icon,
+                          label: child.label,
+                          title: child.title,
+                          disabled: child.disabled,
+                          onClick: () => {
+                            setOpen(false);
+                            child.onSelect?.();
+                          },
+                        })),
+                      }
+                    : {
+                        key: `action:${action.key}`,
+                        icon: action.icon,
+                        label: action.label,
+                        title: action.title,
+                        disabled: action.disabled,
+                        onClick: () => {
+                          setOpen(false);
+                          action.onSelect?.();
+                        },
+                      },
+                ),
                 ...(actions.length > 0
                   ? [{ type: 'divider' as const, key: 'actions-divider' }]
                   : []),

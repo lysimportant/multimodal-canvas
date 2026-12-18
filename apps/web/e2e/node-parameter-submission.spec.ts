@@ -810,7 +810,7 @@ test.describe('节点参数保存回显', () => {
     const panel = page.getByRole('region', { name: '生成参数', exact: true });
     const group = panel.getByRole('group', { name: '素材编号语法', exact: true });
     const automatic = group.getByRole('button', { name: '自动（H3：<Picture 1>）', exact: true });
-    const seedance = group.getByRole('button', { name: 'Seedance：图 1', exact: true });
+    const seedance = group.getByRole('button', { name: 'Seedance：图片1', exact: true });
     await openParameters(page);
     await expect(automatic).toHaveAttribute('aria-pressed', 'true');
     await expect(seedance).toHaveAttribute('aria-pressed', 'false');

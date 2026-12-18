@@ -10,7 +10,6 @@ import {
   Search,
   Undo2,
   Upload,
-  WandSparkles,
 } from 'lucide-react';
 import {
   useEffect,
@@ -25,7 +24,6 @@ import type { CanvasBackground } from '../app-contract-utils';
 import type { CanvasTheme } from '../state/workspace-preferences';
 import type { CanvasEdgeEffect, CanvasEdgePathStyle } from './canvas-edge-appearance';
 import { CanvasToolFlyout, type NodeToolsMode } from './CanvasToolFlyout';
-import { AppearancePicker } from './AppearancePicker';
 import { ClearCanvasMenu, type ClearActionCounts } from './ClearCanvasMenu';
 import { mediaIcons, mediaLabels } from './contracts';
 import { useMobileWorkspace } from './MobileWorkspacePanel';
@@ -37,7 +35,7 @@ import './CanvasNodeToolbar.mobile.css';
  * 左侧固定四个媒体入口；桌面把节点工具放在系统组首位，手机仍共用更多工具弹层。
  */
 export function CanvasNodeToolbar({
-  onOpenSkillWorkbench,
+  onOpenSkillWorkbench: _onOpenSkillWorkbench,
   onAddGenerateNode,
   onFitView,
   onRequestUpload,
@@ -50,14 +48,14 @@ export function CanvasNodeToolbar({
   onUndoCanvas,
   onRedoCanvas,
   onOpenSearch,
-  canvasTheme,
-  onThemeChange,
-  canvasBackground,
-  onBackgroundChange,
-  canvasEdgePathStyle,
-  onEdgePathStyleChange,
-  canvasEdgeEffect,
-  onEdgeEffectChange,
+  canvasTheme: _canvasTheme,
+  onThemeChange: _onThemeChange,
+  canvasBackground: _canvasBackground,
+  onBackgroundChange: _onBackgroundChange,
+  canvasEdgePathStyle: _canvasEdgePathStyle,
+  onEdgePathStyleChange: _onEdgePathStyleChange,
+  canvasEdgeEffect: _canvasEdgeEffect,
+  onEdgeEffectChange: _onEdgeEffectChange,
   canClearCanvas = true,
   canUndo = true,
   canRedo = true,
@@ -131,26 +129,8 @@ export function CanvasNodeToolbar({
   }, [showMore]);
   /** 节点图相关操作：上传、分组、整理、清空、撤销、重做。 */
   const nodeActions: ReactNode[] = [];
-  /** 工作台系统操作：搜索、外观、适配缩放。 */
+  /** 工作台系统操作：搜索、适配缩放（主题与技能工作台已移至右上角悬停菜单）。 */
   const systemActions: ReactNode[] = [];
-  if (onOpenSkillWorkbench)
-    systemActions.push(
-      <Button
-        type="button"
-        className="canvas-node-tool canvas-node-action-tool"
-        aria-label="技能工作台"
-        title="技能工作台"
-        key="skills"
-        onPointerDown={(event) => event.stopPropagation()}
-        onClick={(event) => {
-          event.stopPropagation();
-          setShowMore(false);
-          onOpenSkillWorkbench();
-        }}
-      >
-        <WandSparkles size={16} aria-hidden="true" />
-      </Button>,
-    );
   /** 防止底部按钮点击被 React Flow 解释为画布交互。 */
   const stopCanvasEvent = (event: ReactPointerEvent<HTMLButtonElement>) => {
     event.stopPropagation();
@@ -300,24 +280,6 @@ export function CanvasNodeToolbar({
       >
         <Search size={16} aria-hidden="true" />
       </Button>,
-    );
-  }
-
-  if (onThemeChange && canvasTheme && onBackgroundChange && canvasBackground) {
-    systemActions.push(
-      <AppearancePicker
-        key="appearance"
-        compact
-        placement={mobile ? 'top' : 'bottom'}
-        canvasTheme={canvasTheme}
-        onThemeChange={onThemeChange}
-        canvasBackground={canvasBackground}
-        onBackgroundChange={onBackgroundChange}
-        canvasEdgePathStyle={canvasEdgePathStyle}
-        onEdgePathStyleChange={onEdgePathStyleChange}
-        canvasEdgeEffect={canvasEdgeEffect}
-        onEdgeEffectChange={onEdgeEffectChange}
-      />,
     );
   }
 

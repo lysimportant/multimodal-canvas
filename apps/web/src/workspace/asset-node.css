@@ -98,6 +98,19 @@
   z-index: 2;
 }
 
+/* 暗夜主题下采用低饱和度主题色边框与柔和微光，避免刺眼高亮框。 */
+:is([data-theme='dark'], [data-theme='midnight']) .react-flow__node .flow-asset-node.is-selected,
+:is([data-theme='dark'], [data-theme='midnight'])
+  .react-flow__node
+  .flow-asset-node.is-selected:hover {
+  border-color: color-mix(in srgb, var(--mc-accent-strong) 72%, var(--mc-border-strong));
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--mc-accent-strong) 58%, transparent),
+    0 0 0 3px color-mix(in srgb, var(--mc-accent) 16%, transparent),
+    0 0 12px color-mix(in srgb, var(--mc-accent) 18%, transparent),
+    0 2px 8px color-mix(in srgb, var(--mc-shadow) 45%, transparent);
+}
+
 .flow-node-external-label {
   align-items: center;
   box-sizing: border-box;

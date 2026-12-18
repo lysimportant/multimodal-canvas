@@ -249,7 +249,7 @@ describe('CanvasNodeToolbar', () => {
     expect(capsuleLevel).toBeLessThan(quickEditorLevel);
   });
 
-  it('移除框选和复刻入口后仍可使用技能工作台和搜索', async () => {
+  it('移除底部主题和工作台入口后仍可使用搜索', async () => {
     const user = userEvent.setup();
     const onOpenSkillWorkbench = vi.fn();
     const onOpenSearch = vi.fn();
@@ -258,12 +258,16 @@ describe('CanvasNodeToolbar', () => {
         onAddGenerateNode={vi.fn()}
         onOpenSkillWorkbench={onOpenSkillWorkbench}
         onOpenSearch={onOpenSearch}
+        canvasTheme="dark"
+        onThemeChange={vi.fn()}
+        canvasBackground="dots"
+        onBackgroundChange={vi.fn()}
       />,
     );
     expect(screen.queryByRole('group', { name: '节点组' })).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '技能工作台' }));
+    expect(screen.queryByRole('button', { name: '技能工作台' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /外观/ })).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '搜索' }));
-    expect(onOpenSkillWorkbench).toHaveBeenCalledOnce();
     expect(onOpenSearch).toHaveBeenCalledOnce();
   });
 });

@@ -126,6 +126,7 @@ export async function appendImageResultNodes(
         createdAt: now,
         mediaType: 'image',
         mode: 'source',
+        derivedFromNodeId: source.id,
         assetId,
         contentUrl,
         mimeType: typeof versionMime === 'string' ? versionMime : stored.asset.mimeType,

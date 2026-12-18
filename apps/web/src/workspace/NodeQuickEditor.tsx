@@ -543,9 +543,11 @@ export function NodeQuickEditor({
   );
   /** 转换语法器：默认按模型家族自动匹配，用户可手动覆盖且仅对当前节点生效。 */
   const videoReferenceSyntaxLabels: Record<VideoReferenceSyntax, string> = {
-    seedance: 'Seedance：图 1',
+    seedance: 'Seedance：图片1',
     wan: 'Wan：图1',
     h3: 'H3：<Picture 1>',
+    kling: 'Kling：<<<image_1>>>',
+    muse: 'Muse：@Image1',
     generic: '通用：Image 1',
   };
   const autoVideoReferenceSyntax = videoPromptTokenFamilyForModel(node.data.modelAlias);

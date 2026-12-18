@@ -1420,6 +1420,8 @@ describe('App 资源抽屉集成', () => {
     // 悬停胶囊内任意位置（如 Agent 按钮）即可触发下拉菜单，无需仅悬停账户头像。
     await user.hover(agentTrigger);
     await waitFor(() => expect(screen.getByRole('menu', { name: '账户操作' })).toBeVisible());
+    expect(screen.getByRole('menuitem', { name: '技能工作台' })).toBeVisible();
+    expect(screen.getByRole('menuitem', { name: /切换主题/ })).toBeVisible();
     expect(screen.getByRole('menuitem', { name: '设置' })).toBeVisible();
     expect(screen.getByRole('menuitem', { name: '导出工作流 JSON' })).toBeVisible();
     expect(screen.getByRole('menuitem', { name: '导出结果 ZIP' })).toBeVisible();

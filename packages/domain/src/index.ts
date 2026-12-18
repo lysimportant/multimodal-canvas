@@ -975,7 +975,14 @@ export function getNodeGenerationCount(data: { generationCount?: unknown }): num
 }
 
 /** 视频素材编号语法覆盖；缺省按模型家族自动匹配，用户可在单个节点上手动切换。 */
-export const videoReferenceSyntaxSchema = z.enum(['seedance', 'wan', 'h3', 'generic']);
+export const videoReferenceSyntaxSchema = z.enum([
+  'seedance',
+  'wan',
+  'h3',
+  'kling',
+  'muse',
+  'generic',
+]);
 export type VideoReferenceSyntax = z.infer<typeof videoReferenceSyntaxSchema>;
 
 export const nodeDataSchema = z.object({
@@ -1056,6 +1063,8 @@ export const nodeDataSchema = z.object({
   imageEditSource: imageEditSourceSchema.optional(),
   /** 拆分 Midjourney 四宫格时记录的原任务与象限序号，用于发起 U/V 操作。 */
   midjourneySource: midjourneySourceSchema.optional(),
+  /** 多图批量结果或四宫格拆分节点对应的主节点 ID，用于渲染一对多衍生连线且不作为提示词输入边。 */
+  derivedFromNodeId: z.string().min(1).optional(),
   /** 整条短视频复刻专属工作流；保持普通video媒体与Provider合同。 */
   videoRecreation: videoRecreationConfigSchema.optional(),
   /** 未选择来源的短视频复刻草稿；冻结来源后移除，不为旧节点补默认值。 */
@@ -1953,6 +1962,7 @@ export function videoFamilyForModel(modelAlias?: string): VideoModelFamily {
  * 单纯的 `2.5` / `2-5` 别名也按 Seedance 2.5 处理，用户可在节点上手动改回其他语法。
  */
 function seedanceFamilyFromAlias(id: string): VideoModelFamily | undefined {
+  if (/(?:^|[^a-z])(?:kling|muse)(?=$|[^a-z])/i.test(id)) return undefined;
   const version25 =
     /(?:sd|seedance)[-_.]?2[._-]?5(?=$|[-_.])/.test(id) ||
     /(?:^|[-_.])2[._-]?5(?:$|[-_.])/.test(id);

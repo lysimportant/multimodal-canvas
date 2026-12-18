@@ -80,6 +80,7 @@ import {
   reconcileGenerationBatchChanges,
 } from './generation-batch-view';
 import { projectDraggingEdges, reuseNodeContentSnapshot } from './canvas-drag-performance';
+import { DERIVED_LINEAGE_EDGE_PREFIX, buildDerivedLineageEdges } from './derived-lineage-edges';
 import type { NodeRunTarget } from './fork-generate-node';
 import {
   NodeRunControlStoreContext,
@@ -943,9 +944,13 @@ function WorkflowCanvasSession({
     () => new Map(assets.map((asset) => [asset.id, asset])),
     [assets],
   );
+  const displayEdgesWithLineage = useMemo(
+    () => buildDerivedLineageEdges(nodes, edges, runRecords),
+    [nodes, edges, runRecords],
+  );
   const dragDisplayEdges = useMemo(
-    () => projectDraggingEdges(edges, JSON.parse(draggingNodeIdsKey) as string[]),
-    [edges, draggingNodeIdsKey],
+    () => projectDraggingEdges(displayEdgesWithLineage, JSON.parse(draggingNodeIdsKey) as string[]),
+    [displayEdgesWithLineage, draggingNodeIdsKey],
   );
   /** 拖动和批量折叠都只投影显示状态，不修改真实节点与连线。 */
   const projectBatches = useMemo(() => createGenerationBatchProjector(), []);
@@ -1083,6 +1088,20 @@ function WorkflowCanvasSession({
       current.onNodesChange(snapped.changes);
     },
     [flowStore, alignmentGuideStore],
+  );
+  const handleEdgesChange = useCallback<OnEdgesChange<FlowEdge>>(
+    (changes) => {
+      const filtered = changes.filter(
+        (change) =>
+          !(
+            'id' in change &&
+            typeof change.id === 'string' &&
+            change.id.startsWith(DERIVED_LINEAGE_EDGE_PREFIX)
+          ),
+      );
+      if (filtered.length > 0) onEdgesChange(filtered);
+    },
+    [onEdgesChange],
   );
   /** 连线起点只写 ref；已选输出端起拖时冻结画布顺序的可见选区。 */
   const handleConnectStart = useCallback<OnConnectStart>((_event, params) => {
@@ -2353,7 +2372,7 @@ function WorkflowCanvasSession({
                                                         connectionLineComponent
                                                       }
                                                       onNodesChange={handleNodesChange}
-                                                      onEdgesChange={onEdgesChange}
+                                                      onEdgesChange={handleEdgesChange}
                                                       // 删除统一走 App 的控件边界、历史记录及保存，避免库默认 Backspace 穿透菜单。
                                                       deleteKeyCode={null}
                                                       onConnect={handleFlowConnect}

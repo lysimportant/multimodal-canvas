@@ -108,7 +108,7 @@ describe('画布无状态 Streamable HTTP MCP', () => {
     );
     expect(client.getInstructions()).toContain('pin 与来源节点最新成功结果不一致');
     expect(client.getInstructions()).toContain('视频参考边的顺序必须与【固定资产】顺序一致');
-    expect(client.getInstructions()).toContain('图 1 必须对应固定资产第 1 行');
+    expect(client.getInstructions()).toContain('图片1 必须对应固定资产第 1 行');
     expect(client.getInstructions()).toContain('边 order 是目标节点的全局顺序');
     expect(client.getInstructions()).toContain('参考图输入边优先直连原生成节点');
     expect(client.getInstructions()).toContain('同剧人物画风统一');

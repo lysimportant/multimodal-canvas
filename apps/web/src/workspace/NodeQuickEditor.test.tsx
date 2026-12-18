@@ -5524,7 +5524,12 @@ describe('用户选择由上游判断模型能力', () => {
     expect(
       choices.getByRole('button', { name: '自动（Manju：@图片1）', pressed: true }),
     ).toBeInTheDocument();
-    expect(choices.getByRole('button', { name: 'Seedance：图 1', pressed: false })).toBeEnabled();
+    expect(choices.getByRole('button', { name: 'Seedance：图片1', pressed: false })).toBeEnabled();
+    expect(
+      choices.getByRole('button', { name: 'Kling：<<<image_1>>>', pressed: false }),
+    ).toBeEnabled();
+    expect(choices.getByRole('button', { name: 'Muse：@Image1', pressed: false })).toBeEnabled();
+    expect(choices.getByRole('button', { name: '通用：Image 1', pressed: false })).toBeEnabled();
   });
 
   it('视频节点默认按模型家族显示素材编号语法，也可只对当前节点手动切换', async () => {
@@ -5555,7 +5560,7 @@ describe('用户选择由上游判断模型能力', () => {
       choices.getByRole('button', { name: '自动（H3：<Picture 1>）', pressed: true }),
     ).toBeInTheDocument();
     const user = userEvent.setup();
-    await user.click(choices.getByRole('button', { name: 'Seedance：图 1', pressed: false }));
+    await user.click(choices.getByRole('button', { name: 'Seedance：图片1', pressed: false }));
     expect(onVideoReferenceSyntaxChange).toHaveBeenCalledWith('seedance');
     rerender(
       <NodeQuickEditor
@@ -5564,7 +5569,7 @@ describe('用户选择由上游判断模型能力', () => {
       />,
     );
     expect(
-      choices.getByRole('button', { name: 'Seedance：图 1', pressed: true }),
+      choices.getByRole('button', { name: 'Seedance：图片1', pressed: true }),
     ).toBeInTheDocument();
     await user.click(
       choices.getByRole('button', { name: '自动（H3：<Picture 1>）', pressed: false }),

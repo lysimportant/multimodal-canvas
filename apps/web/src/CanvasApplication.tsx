@@ -52,6 +52,7 @@ import {
   Undo2,
   Upload,
   Video,
+  WandSparkles,
   X,
 } from 'lucide-react';
 import {
@@ -2382,10 +2383,15 @@ export function WorkspaceApp({
       awaitingRemoteCanvasRef.current = false;
       historyRef.current = new CanvasHistory();
       resizingNodeIdsRef.current.clear();
-      /** 新节点来自画布外同步（如 Agent 生成）时，按偏好把视口聚焦过去。 */
+      /** 新节点来自画布外同步（如 Agent 生成）时，按偏好把视口聚焦过去；MJ/批量生成及拆图衍生节点不自动聚焦。 */
       if (options?.revealNewNodes && autoFocusNewNodes) {
         const addedNodeIds = next.nodes
-          .filter((node) => !previousNodeIds.has(node.id))
+          .filter(
+            (node) =>
+              !previousNodeIds.has(node.id) &&
+              !node.id.startsWith('image-result-') &&
+              !node.data.derivedFromNodeId,
+          )
           .map((node) => node.id);
         if (addedNodeIds.length > 0) {
           setRevealNodesRequest((previous) => ({
@@ -2617,11 +2623,9 @@ export function WorkspaceApp({
         setCanvasRevision(loaded.revision);
         const flowCanvas = fromCanvasDocument(loaded);
         let initialNodes = flowCanvas.nodes;
-        let defaultCreatedNodeId: string | null = null;
         if (initialNodes.length === 0 && !localDraft) {
           const defaultImageNode = createGenerateNodeRef.current('image', { x: 160, y: 120 });
-          initialNodes = [defaultImageNode];
-          defaultCreatedNodeId = defaultImageNode.id;
+          initialNodes = [{ ...defaultImageNode, selected: false }];
         }
         nodesRef.current = initialNodes;
         edgesRef.current = flowCanvas.edges;
@@ -2631,10 +2635,8 @@ export function WorkspaceApp({
         setEdges(flowCanvas.edges);
         setGroups(flowCanvas.groups);
         setSelectedGroupId(null);
-        setSelectedNodeId(defaultCreatedNodeId);
-        setAutoExpandNodeRequest(
-          defaultCreatedNodeId ? { nodeId: defaultCreatedNodeId, token: Date.now() } : null,
-        );
+        setSelectedNodeId(null);
+        setAutoExpandNodeRequest(null);
         if (
           !onboardingCheckedRef.current &&
           import.meta.env.MODE !== 'test' &&
@@ -3579,6 +3581,7 @@ export function WorkspaceApp({
             data: {
               ...node.data,
               label,
+              derivedFromNodeId: sourceNodeId,
               ...(sourceActions?.mode === 'grid'
                 ? {
                     midjourneySource: {
@@ -3600,14 +3603,34 @@ export function WorkspaceApp({
         upsertAssets(uploaded);
         rememberHistory();
         canvasDirtyRef.current = true;
-        appendNodesAndSelect(newNodes);
+        if (newNodes.length > 0) {
+          recordOperationLog(authUser?.id, {
+            category: 'canvas',
+            action: '添加节点',
+            projectId: initialProject.id,
+            nodeIds: newNodes.map((node) => node.id),
+            nodeTypes: newNodes.map((node) => node.data.mediaType),
+            count: newNodes.length,
+          });
+          setNodes((current) => {
+            let nextZIndex = getNextElevatedNodeZIndex(current);
+            return [
+              ...current,
+              ...newNodes.map((node) => ({
+                ...node,
+                selected: false,
+                zIndex: nextZIndex++,
+              })),
+            ];
+          });
+        }
         setNotice({ kind: 'success', message: '已从当前原图拆分并添加四张图片' });
       } finally {
         if (imageGridSplitsRef.current.get(sourceNodeId) === controller)
           imageGridSplitsRef.current.delete(sourceNodeId);
       }
     },
-    [appendNodesAndSelect, createNodeForAsset, rememberHistory, upsertAssets],
+    [authUser?.id, createNodeForAsset, initialProject.id, rememberHistory, setNodes, upsertAssets],
   );
 
   /** 将手动文件保存为独立资产并替换当前节点引用，失败保留草稿与已上传资源。 */
@@ -7591,6 +7614,36 @@ export function WorkspaceApp({
                             setShowMobileMenu(false);
                             setOnboardingTourOpen(true);
                           },
+                        },
+                        {
+                          key: 'skill-workbench',
+                          label: '技能工作台',
+                          icon: <WandSparkles size={15} aria-hidden="true" />,
+                          title: '打开技能工作台',
+                          onSelect: () => {
+                            setShowMobileMenu(false);
+                            handleOpenSkillWorkbench();
+                          },
+                        },
+                        {
+                          key: 'theme',
+                          label: '切换主题',
+                          icon: <Palette size={15} aria-hidden="true" />,
+                          title: '切换界面主题',
+                          children: themeOptions.map((option) => ({
+                            key: `theme:${option.value}`,
+                            label: option.label,
+                            icon:
+                              canvasTheme === option.value ? (
+                                <Check size={14} aria-hidden="true" />
+                              ) : (
+                                <span
+                                  className={`theme-swatch ${option.swatch}`}
+                                  aria-hidden="true"
+                                />
+                              ),
+                            onSelect: () => setCanvasTheme(option.value),
+                          })),
                         },
                         {
                           key: 'settings',
