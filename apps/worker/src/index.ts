@@ -3777,7 +3777,38 @@ function redisConnectionFromUrl(redisUrl: string): ConnectionOptions {
   };
 }
 
+const UNDICI_GLOBAL_DISPATCHER_SYMBOL = Symbol.for('undici.globalDispatcher.1');
+
+/**
+ * 提升 Node 内置 fetch（undici）的 headersTimeout 与 bodyTimeout，
+ * 避免同步图片生成（如 Midjourney relax 队列超过 5 分钟）在业务超时前被默认 300s 掐断。
+ */
+export async function configureWorkerFetchTimeouts(timeoutMs: number): Promise<boolean> {
+  const effectiveTimeoutMs =
+    Number.isFinite(timeoutMs) && timeoutMs > 300_000 ? Math.floor(timeoutMs) : 900_000;
+  try {
+    const store = globalThis as Record<symbol, unknown>;
+    if (!store[UNDICI_GLOBAL_DISPATCHER_SYMBOL]) {
+      await fetch('data:,').catch(() => undefined);
+    }
+    const current = store[UNDICI_GLOBAL_DISPATCHER_SYMBOL] as
+      | { constructor?: new (options: { headersTimeout: number; bodyTimeout: number }) => unknown }
+      | undefined;
+    const AgentCtor = current?.constructor;
+    if (typeof AgentCtor !== 'function') return false;
+    store[UNDICI_GLOBAL_DISPATCHER_SYMBOL] = new AgentCtor({
+      headersTimeout: effectiveTimeoutMs,
+      bodyTimeout: effectiveTimeoutMs,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 if (shouldStartWorkerProcess()) {
+  const configuredTimeoutMs = Number(process.env.NEW_API_TIMEOUT_MS?.trim() || 900_000);
+  void configureWorkerFetchTimeouts(configuredTimeoutMs);
   const connection = redisConnectionFromUrl(process.env.REDIS_URL ?? 'redis://localhost:6379');
   const configuredQueueName = process.env.RUN_QUEUE_NAME?.trim();
   const processLogger = createWorkerLogger();

@@ -1678,13 +1678,17 @@ export class NewApiProvider {
         throw withNewApiRequestIds(error, requestIds, [this.apiKey]);
       if (abortContext.wasExternallyAborted())
         throw withNewApiRequestIds(providerCancellationError(), requestIds, [this.apiKey]);
-      const isTimeout = getErrorName(error) === 'AbortError';
+      const causeCode = readNetworkErrorCauseCode(error);
+      const isTimeout =
+        getErrorName(error) === 'AbortError' ||
+        causeCode === 'UND_ERR_HEADERS_TIMEOUT' ||
+        causeCode === 'UND_ERR_BODY_TIMEOUT';
       throw new NewApiProviderError(
         isTimeout
-          ? 'New API 请求超时'
-          : error instanceof Error
-            ? sanitizeProviderErrorMessage(error.message, [this.apiKey])
-            : 'New API 请求失败',
+          ? causeCode
+            ? `New API 请求超时（${causeCode}）`
+            : 'New API 请求超时'
+          : formatProviderNetworkError(error, [this.apiKey]),
         { code: isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR', retryable: true, ...requestIds },
       );
     } finally {
@@ -1765,13 +1769,17 @@ export class NewApiProvider {
       if (abortContext.wasExternallyAborted()) {
         throw withNewApiRequestIds(providerCancellationError(), requestIds, [this.apiKey]);
       }
-      const isTimeout = getErrorName(error) === 'AbortError';
+      const causeCode = readNetworkErrorCauseCode(error);
+      const isTimeout =
+        getErrorName(error) === 'AbortError' ||
+        causeCode === 'UND_ERR_HEADERS_TIMEOUT' ||
+        causeCode === 'UND_ERR_BODY_TIMEOUT';
       throw new NewApiProviderError(
         isTimeout
-          ? 'New API 请求超时'
-          : error instanceof Error
-            ? sanitizeProviderErrorMessage(error.message, [this.apiKey])
-            : 'New API 请求失败',
+          ? causeCode
+            ? `New API 请求超时（${causeCode}）`
+            : 'New API 请求超时'
+          : formatProviderNetworkError(error, [this.apiKey]),
         {
           code: isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR',
           retryable: true,
@@ -2713,16 +2721,20 @@ export class NewApiVideoProvider {
     } catch (error) {
       if (error instanceof NewApiProviderError)
         throw withNewApiRequestIds(error, requestIds, [this.apiKey]);
-      const isTimeout = getErrorName(error) === 'AbortError';
+      const causeCode = readNetworkErrorCauseCode(error);
+      const isTimeout =
+        getErrorName(error) === 'AbortError' ||
+        causeCode === 'UND_ERR_HEADERS_TIMEOUT' ||
+        causeCode === 'UND_ERR_BODY_TIMEOUT';
       if (abortContext.wasExternallyAborted()) {
         throw withNewApiRequestIds(providerCancellationError(), requestIds, [this.apiKey]);
       }
       throw new NewApiProviderError(
         isTimeout
-          ? 'New API 请求超时'
-          : error instanceof Error
-            ? sanitizeProviderErrorMessage(error.message, [this.apiKey])
-            : 'New API 请求失败',
+          ? causeCode
+            ? `New API 请求超时（${causeCode}）`
+            : 'New API 请求超时'
+          : formatProviderNetworkError(error, [this.apiKey]),
         { code: isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR', retryable: true, ...requestIds },
       );
     } finally {
@@ -2737,6 +2749,30 @@ export class NewApiVideoProvider {
  * An explicit `true` remains useful for staging and other non-production
  * environments; production cannot opt out of TLS through this option.
  */
+/** 读取 Node/undici 底层网络异常的安全错误码，避免仅剩泛化的 fetch failed。 */
+function readNetworkErrorCauseCode(error: unknown): string | undefined {
+  if (!(error instanceof Error)) return undefined;
+  const cause = (error as Error & { cause?: unknown }).cause;
+  const raw =
+    isRecord(cause) && typeof cause.code === 'string'
+      ? cause.code.trim()
+      : isRecord(error) && typeof (error as Record<string, unknown>).code === 'string'
+        ? String((error as Record<string, unknown>).code).trim()
+        : '';
+  return /^[A-Z0-9_]{3,64}$/.test(raw) ? raw : undefined;
+}
+
+/** 格式化可公开的网络错误摘要，附加安全的底层传输错误码便于区分超时与连接断开。 */
+function formatProviderNetworkError(error: unknown, secrets: readonly string[]): string {
+  if (!(error instanceof Error)) return 'New API 请求失败';
+  const base = sanitizeProviderErrorMessage(error.message, secrets);
+  const causeCode = readNetworkErrorCauseCode(error);
+  if (causeCode && !base.includes(causeCode)) {
+    return `${base} (${causeCode})`;
+  }
+  return base;
+}
+
 function shouldRequireHttps(explicit: boolean | undefined): boolean {
   const processLike = (
     globalThis as {
