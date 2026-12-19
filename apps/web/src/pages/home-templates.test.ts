@@ -5,14 +5,32 @@ import {
   buildComposerCanvasDocument,
   buildImageStudioCanvasDocument,
   buildTemplateCanvasDocument,
+  composeSkillPrompt,
   HOME_PUBLIC_TEMPLATES,
+  HOME_TEMPLATE_CATEGORIES,
 } from './home-templates';
 
 describe('home-templates', () => {
-  it('builds valid revision-0 CanvasDocument for every public template without credentials or assets', () => {
-    expect(HOME_PUBLIC_TEMPLATES).toHaveLength(12);
+  it('builds valid revision-0 CanvasDocument for all 21 skills across 7 categories without credentials or assets', () => {
+    expect(HOME_TEMPLATE_CATEGORIES).toHaveLength(7);
+    expect(HOME_PUBLIC_TEMPLATES).toHaveLength(21);
+
+    const ids = new Set<string>();
+    const slugs = new Set<string>();
+    const categoryCounts = new Map<string, number>();
 
     for (const template of HOME_PUBLIC_TEMPLATES) {
+      expect(ids.has(template.id)).toBe(false);
+      ids.add(template.id);
+      expect(template.slug.startsWith('/')).toBe(true);
+      expect(slugs.has(template.slug)).toBe(false);
+      slugs.add(template.slug);
+      expect(template.usageGuide.trim().length).toBeGreaterThan(0);
+      expect(template.inputPlaceholder.trim().length).toBeGreaterThan(0);
+      expect(template.skillDirective.trim().length).toBeGreaterThan(0);
+
+      categoryCounts.set(template.category, (categoryCounts.get(template.category) ?? 0) + 1);
+
       if (template.coverSrc) {
         expect(template.coverSrc).not.toMatch(/^https?:\/\//i);
         expect(template.coverSrc.startsWith('/')).toBe(true);
@@ -32,6 +50,34 @@ describe('home-templates', () => {
         expect(node.data.assetId).toBeUndefined();
       }
     }
+
+    for (const category of HOME_TEMPLATE_CATEGORIES) {
+      expect(categoryCounts.get(category)).toBeGreaterThanOrEqual(3);
+    }
+
+    const imageSkillCount = HOME_PUBLIC_TEMPLATES.filter((item) => item.kind === 'image').length;
+    const videoSkillCount = HOME_PUBLIC_TEMPLATES.filter((item) => item.kind === 'video').length;
+    expect(imageSkillCount).toBe(9);
+    expect(videoSkillCount).toBe(12);
+  });
+
+  it('composes skill prompts cleanly without duplicating directives', () => {
+    expect(composeSkillPrompt(null, '  雪山晨雾  ')).toBe('雪山晨雾');
+
+    const turnaround = HOME_PUBLIC_TEMPLATES.find(
+      (item) => item.id === 'lovetv-character-turnaround',
+    )!;
+    const composed = composeSkillPrompt(turnaround, '蓝发少女');
+    expect(composed).toContain('蓝发少女');
+    expect(composed).not.toContain('{{input}}');
+    expect(composed).toContain('16:9 纯白背景');
+
+    // 若用户输入为空，回退到该 Skill 的标准 promptPattern
+    expect(composeSkillPrompt(turnaround, '   ')).toBe(turnaround.promptPattern.trim());
+
+    // 重复提交已包含 directive/pattern 的文本时不重复叠加
+    const duplicate = composeSkillPrompt(turnaround, turnaround.promptPattern);
+    expect(duplicate).toBe(turnaround.promptPattern.trim());
   });
 
   it('builds valid CanvasDocument from the homepage composer for both general and drama modes', () => {

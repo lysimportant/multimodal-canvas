@@ -1,10 +1,11 @@
 import type { CanvasDocument } from '@multimodal-canvas/domain';
 import { Button, Input } from '@multimodal-canvas/ui';
-import { Alert, Collapse, Drawer, Dropdown, Modal, Select, Tooltip } from 'antd';
+import { Alert, Collapse, Drawer, Dropdown, Modal, Popover, Select, Tooltip } from 'antd';
 import {
   ArrowRight,
   ArrowUp,
   Check,
+  ChevronDown,
   ChevronRight,
   Compass,
   Copy,
@@ -38,12 +39,14 @@ import { UserCreditsBadge } from '../navigation/UserCreditsBadge';
 import { AppLink, appPaths } from '../routing';
 import { HOME_FAQ_ITEMS } from '../seo/site-content';
 import { useWorkspacePreferences, type CanvasTheme } from '../state/workspace-preferences';
+import { HomeComposerAssetPopover } from './HomeComposerAssetPopover';
 import { HomeGallery, useHomeGeneratedGallery } from './HomeGallery';
 import { HomeGenerationResults } from './HomeGenerationResults';
 import { HomeImageStudioView } from './HomeImageStudioView';
 import {
   buildComposerCanvasDocument,
   buildTemplateCanvasDocument,
+  composeSkillPrompt,
   HOME_ASPECT_RATIOS,
   HOME_PUBLIC_TEMPLATES,
   HOME_STYLE_OPTIONS,
@@ -76,7 +79,24 @@ type HomeView = 'studio' | 'imageStudio' | 'assets';
 type HomeTopMode = 'general' | 'drama';
 type TemplateScope = 'public' | 'favorites' | 'works';
 
-const RESOLUTION_OPTIONS = ['', '1K', '2K', '4K'] as const;
+const RATIO_META: Record<
+  (typeof HOME_ASPECT_RATIOS)[number],
+  { label: string; w: number; h: number }
+> = {
+  '16:9': { label: '横屏', w: 28, h: 16 },
+  '9:16': { label: '竖屏', w: 16, h: 28 },
+  '1:1': { label: '方形', w: 22, h: 22 },
+  '4:3': { label: '标准', w: 24, h: 18 },
+  '3:4': { label: '人像', w: 18, h: 24 },
+  '21:9': { label: '超宽', w: 30, h: 13 },
+};
+
+const RESOLUTION_META: ReadonlyArray<{ value: string; label: string; hint: string }> = [
+  { value: '', label: '默认', hint: '模型自动' },
+  { value: '1K', label: '1K', hint: '标准快出' },
+  { value: '2K', label: '2K', hint: '高清推荐' },
+  { value: '4K', label: '4K', hint: '超清细节' },
+];
 
 export type HomePageProps = {
   /** 当前账户最近打开的项目，只复用现有跳转路径。 */
@@ -228,9 +248,16 @@ export function HomePage({
   const [composerText, setComposerText] = useState('');
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
   const [selectedStyle, setSelectedStyle] = useState<string | null>(null);
-  const [aspectRatioIndex, setAspectRatioIndex] = useState(0);
-  const [resolutionIndex, setResolutionIndex] = useState(0);
+  const [activeAspectRatio, setActiveAspectRatio] = useState<string>('16:9');
+  const [activeResolution, setActiveResolution] = useState<string | undefined>(undefined);
+  const [aspectPopoverOpen, setAspectPopoverOpen] = useState(false);
+  const [resolutionPopoverOpen, setResolutionPopoverOpen] = useState(false);
+  const [assetPopoverOpen, setAssetPopoverOpen] = useState(false);
+  const [skillPopoverOpen, setSkillPopoverOpen] = useState(false);
+  const [skillPickerFilter, setSkillPickerFilter] = useState<'all' | 'image' | 'video'>('all');
+  const [skillPickerQuery, setSkillPickerQuery] = useState('');
   const tempFileInputRef = useRef<HTMLInputElement | null>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const { bind: composerBinding } = useImeDraft<HTMLTextAreaElement>({
     value: composerText,
     onCommit: setComposerText,
@@ -252,13 +279,20 @@ export function HomePage({
   const [faqOpen, setFaqOpen] = useState(false);
   const [mcpInfoOpen, setMcpInfoOpen] = useState(false);
 
-  const activeAspectRatio = HOME_ASPECT_RATIOS[aspectRatioIndex] ?? '16:9';
-  const activeResolution = RESOLUTION_OPTIONS[resolutionIndex] || undefined;
   const selectedTemplate = useMemo(
     () => HOME_PUBLIC_TEMPLATES.find((item) => item.id === selectedTemplateId) ?? null,
     [selectedTemplateId],
   );
-  const directGenerateMode = Boolean(imageStudio && !selectedTemplate);
+  const attachedAssetIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const file of imageStudio?.tempFiles ?? []) {
+      if (file.asset?.id) ids.add(file.asset.id);
+    }
+    return ids;
+  }, [imageStudio?.tempFiles]);
+  const directGenerateMode = Boolean(
+    imageStudio && (!selectedTemplate || selectedTemplate.kind === 'image'),
+  );
   const modelOptions = useMemo(
     () =>
       (imageStudio?.models ?? []).map((model) => ({
@@ -281,6 +315,7 @@ export function HomePage({
       if (!normalized) return true;
       const haystack = [
         template.title,
+        template.slug,
         template.description,
         template.category,
         template.kind === 'video' ? '视频' : '图片',
@@ -292,6 +327,28 @@ export function HomePage({
       return haystack.includes(normalized);
     });
   }, [activeCategory, favoriteIds, templateQuery, templateScope]);
+
+  const skillCounts = useMemo(() => {
+    let image = 0;
+    let video = 0;
+    for (const item of HOME_PUBLIC_TEMPLATES) {
+      if (item.kind === 'image') image += 1;
+      else video += 1;
+    }
+    return { all: HOME_PUBLIC_TEMPLATES.length, image, video };
+  }, []);
+
+  const pickerSkills = useMemo(() => {
+    const normalized = skillPickerQuery.trim().toLocaleLowerCase();
+    return HOME_PUBLIC_TEMPLATES.filter((item) => {
+      if (skillPickerFilter !== 'all' && item.kind !== skillPickerFilter) return false;
+      if (!normalized) return true;
+      return [item.title, item.slug, item.category, item.description, ...item.tags]
+        .join(' ')
+        .toLocaleLowerCase()
+        .includes(normalized);
+    });
+  }, [skillPickerFilter, skillPickerQuery]);
 
   const toggleFavorite = (templateId: string) => {
     setFavoriteIds((current) => {
@@ -347,6 +404,17 @@ export function HomePage({
     triggerCreateCanvas({ name: template.title, initialCanvas });
   };
 
+  const handleUseTemplate = (template: HomePublicTemplate) => {
+    setSelectedTemplateId(template.id);
+    setDetailTemplate(null);
+    setSkillPopoverOpen(false);
+    setActiveView('studio');
+    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+    window.setTimeout(() => composerInputRef.current?.focus(), 0);
+  };
+
   const handleFillTemplate = (template: HomePublicTemplate) => {
     setSelectedTemplateId(template.id);
     if (!composerText.trim()) {
@@ -398,17 +466,6 @@ export function HomePage({
       </span>
     ),
     onClick: () => setTheme(option.value),
-  }));
-
-  const quickTemplateItems = HOME_PUBLIC_TEMPLATES.slice(0, 6).map((template) => ({
-    key: template.id,
-    label: (
-      <span className="mc-home-dropdown-row">
-        <span>{template.title}</span>
-        <small>{template.kind === 'video' ? '视频' : '图片'}</small>
-      </span>
-    ),
-    onClick: () => setSelectedTemplateId(template.id),
   }));
 
   const quickStyleItems = [
@@ -781,8 +838,8 @@ export function HomePage({
                   </div>
                   <p className="mc-home-subtitle">
                     {topMode === 'drama'
-                      ? '短漫剧工作台 · 从公开分镜模板开始创作'
-                      : '从模板或灵感开始创作，点击下方卡片预览结构并一键克隆'}
+                      ? '短漫剧工作台 · 从分镜 Skill 开始创作'
+                      : '选一个 Skill 开始创作，点击下方卡片预览结构或直接使用'}
                   </p>
                   {continueProject && continueHref && (
                     <AppLink
@@ -867,43 +924,19 @@ export function HomePage({
                         </button>
                       </span>
                     ))}
-
-                    {selectedTemplate && (
-                      <span className="mc-home-selected-chip">
-                        <strong>模板</strong>
-                        <span>{selectedTemplate.title}</span>
-                        <button
-                          type="button"
-                          aria-label="移除已选模板"
-                          onClick={() => setSelectedTemplateId(null)}
-                        >
-                          <X size={13} aria-hidden="true" />
-                        </button>
-                      </span>
-                    )}
-
-                    {selectedStyle && (
-                      <span className="mc-home-selected-chip is-subtle">
-                        <span>{selectedStyle}</span>
-                        <button
-                          type="button"
-                          aria-label="移除风格预设"
-                          onClick={() => setSelectedStyle(null)}
-                        >
-                          <X size={13} aria-hidden="true" />
-                        </button>
-                      </span>
-                    )}
                   </div>
 
                   <textarea
-                    rows={3}
+                    ref={composerInputRef}
+                    rows={5}
                     className="mc-home-composer-input"
                     aria-label="创作想法或提示词"
                     placeholder={
-                      directGenerateMode
-                        ? '输入画面描述，点击右上上传参考图，选好模型后直接生成图片…'
-                        : '点「模板」挑一个公开工作流，或直接输入你的画面与分镜想法…'
+                      selectedTemplate
+                        ? selectedTemplate.inputPlaceholder
+                        : directGenerateMode
+                          ? '输入画面描述，点击左上 + 上传参考图，选好模型后直接生成图片…'
+                          : '点「技能」挑一个创作流，或直接输入你的画面与分镜想法…'
                     }
                     {...composerBinding}
                   />
@@ -989,51 +1022,302 @@ export function HomePage({
                         </div>
                       )}
 
-                      <Dropdown menu={{ items: quickTemplateItems }} trigger={['click']}>
-                        <button type="button" className="mc-home-tool-btn">
-                          <Sparkles size={14} aria-hidden="true" />
-                          <span>模板</span>
-                        </button>
-                      </Dropdown>
+                      <div className="mc-home-tool-pill-group">
+                        <Popover
+                          open={skillPopoverOpen}
+                          onOpenChange={setSkillPopoverOpen}
+                          trigger={['click']}
+                          placement="topLeft"
+                          destroyOnHidden
+                          styles={{ container: { padding: 0 } }}
+                          content={
+                            <div
+                              className="mc-home-skill-popover"
+                              role="region"
+                              aria-label="选择技能"
+                            >
+                              <div
+                                className="mc-home-skill-picker-tabs"
+                                role="group"
+                                aria-label="技能类型筛选"
+                              >
+                                <button
+                                  type="button"
+                                  className={skillPickerFilter === 'all' ? 'is-active' : undefined}
+                                  aria-pressed={skillPickerFilter === 'all'}
+                                  onClick={() => setSkillPickerFilter('all')}
+                                >
+                                  全部 ({skillCounts.all})
+                                </button>
+                                <button
+                                  type="button"
+                                  className={
+                                    skillPickerFilter === 'image' ? 'is-active' : undefined
+                                  }
+                                  aria-pressed={skillPickerFilter === 'image'}
+                                  onClick={() => setSkillPickerFilter('image')}
+                                >
+                                  图片 ({skillCounts.image})
+                                </button>
+                                <button
+                                  type="button"
+                                  className={
+                                    skillPickerFilter === 'video' ? 'is-active' : undefined
+                                  }
+                                  aria-pressed={skillPickerFilter === 'video'}
+                                  onClick={() => setSkillPickerFilter('video')}
+                                >
+                                  视频 ({skillCounts.video})
+                                </button>
+                              </div>
 
-                      <Dropdown menu={{ items: quickStyleItems }} trigger={['click']}>
-                        <button type="button" className="mc-home-tool-btn">
-                          <Palette size={14} aria-hidden="true" />
-                          <span>{selectedStyle ?? '风格'}</span>
-                        </button>
-                      </Dropdown>
+                              <label className="mc-home-skill-picker-search">
+                                <Search size={13} aria-hidden="true" />
+                                <input
+                                  type="search"
+                                  value={skillPickerQuery}
+                                  placeholder="搜索名称、分类或 /slug"
+                                  aria-label="筛选技能"
+                                  onChange={(event) => setSkillPickerQuery(event.target.value)}
+                                />
+                              </label>
 
-                      <button
-                        type="button"
-                        className="mc-home-tool-btn"
-                        onClick={() => selectView('assets')}
-                      >
-                        <Images size={14} aria-hidden="true" />
-                        <span>资产</span>
-                      </button>
+                              {selectedTemplate && (
+                                <button
+                                  type="button"
+                                  className="mc-home-skill-picker-clear"
+                                  onClick={() => {
+                                    setSelectedTemplateId(null);
+                                    setSkillPopoverOpen(false);
+                                  }}
+                                >
+                                  <X size={12} aria-hidden="true" />
+                                  <span>取消使用当前技能</span>
+                                </button>
+                              )}
 
-                      <button
-                        type="button"
-                        className="mc-home-tool-btn"
-                        aria-label={`切换画幅，当前 ${activeAspectRatio}`}
-                        onClick={() =>
-                          setAspectRatioIndex((idx) => (idx + 1) % HOME_ASPECT_RATIOS.length)
-                        }
-                      >
-                        <span>{activeAspectRatio}</span>
-                      </button>
-
-                      {imageStudio && (
-                        <button
-                          type="button"
-                          className="mc-home-tool-btn"
-                          aria-label={`切换分辨率，当前 ${activeResolution ?? '默认分辨率'}`}
-                          onClick={() =>
-                            setResolutionIndex((idx) => (idx + 1) % RESOLUTION_OPTIONS.length)
+                              <div className="mc-home-skill-picker-list" role="list">
+                                {pickerSkills.length === 0 ? (
+                                  <div className="mc-home-skill-picker-empty">没有匹配的技能</div>
+                                ) : (
+                                  pickerSkills.map((item) => {
+                                    const active = selectedTemplateId === item.id;
+                                    return (
+                                      <div key={item.id} role="listitem">
+                                        <button
+                                          type="button"
+                                          className={`mc-home-skill-picker-item${active ? ' is-active' : ''}`}
+                                          aria-pressed={active}
+                                          onClick={() => handleUseTemplate(item)}
+                                        >
+                                          <span className="mc-home-skill-picker-item-main">
+                                            <strong>{item.title}</strong>
+                                            <code className="mc-home-skill-picker-slug">
+                                              {item.slug}
+                                            </code>
+                                          </span>
+                                          <span className="mc-home-skill-picker-item-meta">
+                                            <small>{item.category}</small>
+                                            <em
+                                              className={`mc-home-skill-kind-tag is-${item.kind}`}
+                                            >
+                                              {item.kind === 'video' ? '视频' : '图片'}
+                                            </em>
+                                          </span>
+                                        </button>
+                                      </div>
+                                    );
+                                  })
+                                )}
+                              </div>
+                            </div>
                           }
                         >
-                          <span>{activeResolution ?? '默认'}</span>
+                          <button
+                            type="button"
+                            className={`mc-home-tool-btn${selectedTemplate ? ' is-selected-skill' : ''}${skillPopoverOpen ? ' is-open' : ''}`}
+                            aria-expanded={skillPopoverOpen}
+                          >
+                            <Sparkles size={14} aria-hidden="true" />
+                            <span>{selectedTemplate ? selectedTemplate.title : '技能'}</span>
+                            {selectedTemplate && <ChevronDown size={12} aria-hidden="true" />}
+                          </button>
+                        </Popover>
+                        {selectedTemplate && (
+                          <button
+                            type="button"
+                            className="mc-home-inline-clear"
+                            aria-label="移除已选技能"
+                            onClick={() => setSelectedTemplateId(null)}
+                          >
+                            <X size={12} aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="mc-home-tool-pill-group">
+                        <Dropdown menu={{ items: quickStyleItems }} trigger={['click']}>
+                          <button
+                            type="button"
+                            className={`mc-home-tool-btn${selectedStyle ? ' is-selected-style' : ''}`}
+                          >
+                            <Palette size={14} aria-hidden="true" />
+                            <span>{selectedStyle ?? '风格'}</span>
+                          </button>
+                        </Dropdown>
+                        {selectedStyle && (
+                          <button
+                            type="button"
+                            className="mc-home-inline-clear"
+                            aria-label="移除风格预设"
+                            onClick={() => setSelectedStyle(null)}
+                          >
+                            <X size={12} aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
+
+                      <Popover
+                        open={assetPopoverOpen}
+                        onOpenChange={setAssetPopoverOpen}
+                        trigger={['hover', 'click']}
+                        placement="top"
+                        mouseEnterDelay={0.08}
+                        mouseLeaveDelay={0.18}
+                        destroyOnHidden
+                        styles={{ container: { padding: 0 } }}
+                        content={
+                          <HomeComposerAssetPopover
+                            open={assetPopoverOpen}
+                            userId={account?.user?.id}
+                            refreshKey={galleryRefreshKey}
+                            attachedAssetIds={attachedAssetIds}
+                            onSelectAsset={(asset) => {
+                              imageStudio?.attachExistingAsset(asset);
+                              setAssetPopoverOpen(false);
+                            }}
+                            onRequestLogin={() => {
+                              setAssetPopoverOpen(false);
+                              account?.onRequestLogin();
+                            }}
+                            onViewAllAssets={() => {
+                              setAssetPopoverOpen(false);
+                              selectView('assets');
+                            }}
+                          />
+                        }
+                      >
+                        <button
+                          type="button"
+                          className={`mc-home-tool-btn${assetPopoverOpen ? ' is-open' : ''}`}
+                          aria-label="选择个人资产"
+                          aria-expanded={assetPopoverOpen}
+                          onClick={() => setAssetPopoverOpen((open) => !open)}
+                        >
+                          <Images size={14} aria-hidden="true" />
+                          <span>资产</span>
                         </button>
+                      </Popover>
+
+                      <Popover
+                        open={aspectPopoverOpen}
+                        onOpenChange={setAspectPopoverOpen}
+                        trigger={['hover', 'click']}
+                        placement="top"
+                        mouseEnterDelay={0.08}
+                        mouseLeaveDelay={0.15}
+                        destroyOnHidden
+                        styles={{ container: { padding: 0 } }}
+                        content={
+                          <div className="mc-home-popover-card" role="group" aria-label="画面比例">
+                            <p className="mc-home-popover-title">画面比例</p>
+                            <div className="mc-home-ratio-grid">
+                              {HOME_ASPECT_RATIOS.map((ratio) => {
+                                const meta = RATIO_META[ratio];
+                                const active = activeAspectRatio === ratio;
+                                return (
+                                  <button
+                                    key={ratio}
+                                    type="button"
+                                    className={`mc-home-ratio-option${active ? ' is-active' : ''}`}
+                                    aria-pressed={active}
+                                    onClick={() => {
+                                      setActiveAspectRatio(ratio);
+                                      setAspectPopoverOpen(false);
+                                    }}
+                                  >
+                                    <span className="mc-home-ratio-box-wrap" aria-hidden="true">
+                                      <span
+                                        className="mc-home-ratio-box"
+                                        style={{ width: meta.w, height: meta.h }}
+                                      />
+                                    </span>
+                                    <strong>{ratio}</strong>
+                                    <span>{meta.label}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        }
+                      >
+                        <button
+                          type="button"
+                          className={`mc-home-tool-btn${aspectPopoverOpen ? ' is-open' : ''}`}
+                          aria-label={`选择画面比例，当前 ${activeAspectRatio}`}
+                          aria-expanded={aspectPopoverOpen}
+                          onClick={() => setAspectPopoverOpen((open) => !open)}
+                        >
+                          <span>{activeAspectRatio}</span>
+                        </button>
+                      </Popover>
+
+                      {imageStudio && (
+                        <Popover
+                          open={resolutionPopoverOpen}
+                          onOpenChange={setResolutionPopoverOpen}
+                          trigger={['hover', 'click']}
+                          placement="top"
+                          mouseEnterDelay={0.08}
+                          mouseLeaveDelay={0.15}
+                          destroyOnHidden
+                          styles={{ container: { padding: 0 } }}
+                          content={
+                            <div className="mc-home-popover-card" role="group" aria-label="清晰度">
+                              <p className="mc-home-popover-title">清晰度</p>
+                              <div className="mc-home-resolution-grid">
+                                {RESOLUTION_META.map((item) => {
+                                  const selected = (activeResolution ?? '') === item.value;
+                                  return (
+                                    <button
+                                      key={item.value || 'default'}
+                                      type="button"
+                                      className={`mc-home-resolution-option${selected ? ' is-active' : ''}`}
+                                      aria-pressed={selected}
+                                      onClick={() => {
+                                        setActiveResolution(item.value || undefined);
+                                        setResolutionPopoverOpen(false);
+                                      }}
+                                    >
+                                      <strong>{item.label}</strong>
+                                      <span>{item.hint}</span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          }
+                        >
+                          <button
+                            type="button"
+                            className={`mc-home-tool-btn${resolutionPopoverOpen ? ' is-open' : ''}`}
+                            aria-label={`选择清晰度，当前 ${activeResolution ?? '默认'}`}
+                            aria-expanded={resolutionPopoverOpen}
+                            onClick={() => setResolutionPopoverOpen((open) => !open)}
+                          >
+                            <span>{activeResolution ?? '默认'}</span>
+                          </button>
+                        </Popover>
                       )}
                     </div>
 
@@ -1045,8 +1329,12 @@ export function HomePage({
                           aria-label="生成图片"
                           disabled={imageStudio.submitting}
                           onClick={() => {
+                            const combinedPrompt = composeSkillPrompt(
+                              selectedTemplate,
+                              composerText,
+                            );
                             void imageStudio.generateImage({
-                              prompt: composerText,
+                              prompt: combinedPrompt,
                               styleLabel: selectedStyle,
                               aspectRatio: activeAspectRatio,
                               resolution: activeResolution,
@@ -1089,12 +1377,6 @@ export function HomePage({
                   />
                 )}
 
-                <p className="mc-home-safe-note">
-                  {directGenerateMode
-                    ? '点击发送将使用所选模型直接生成图片（按上游计费）；选择「模板」后发送则创建工作流画布。'
-                    : '仅创建项目与预设节点，进入画布确认模型后手动点击运行才会扣费。'}
-                </p>
-
                 {imageStudio && imageStudio.jobs.length > 0 && (
                   <HomeGenerationResults
                     jobs={imageStudio.jobs}
@@ -1119,7 +1401,7 @@ export function HomePage({
                     className={templateScope === 'public' ? 'is-active' : undefined}
                     onClick={() => setTemplateScope('public')}
                   >
-                    公开模板
+                    技能
                   </button>
                   <button
                     type="button"
@@ -1148,7 +1430,7 @@ export function HomePage({
                 ) : (
                   <>
                     <div className="mc-home-filter-row">
-                      <div className="mc-home-categories" role="group" aria-label="模板分类">
+                      <div className="mc-home-categories" role="group" aria-label="技能分类">
                         <button
                           type="button"
                           className={`mc-home-cat-chip${activeCategory === 'all' ? ' is-active' : ''}`}
@@ -1172,8 +1454,12 @@ export function HomePage({
 
                       <div className="mc-home-search-wrap">
                         <label className="mc-home-search">
-                          <span className="mc-visually-hidden">搜索公开模板</span>
-                          <Input type="search" placeholder="搜索模板 / Skill" {...searchBinding} />
+                          <span className="mc-visually-hidden">搜索技能</span>
+                          <Input
+                            type="search"
+                            placeholder="搜索 Skill / 分类 / /slug"
+                            {...searchBinding}
+                          />
                           <Search size={14} aria-hidden="true" />
                         </label>
                         <Tooltip title="新建空白画布">
@@ -1192,18 +1478,19 @@ export function HomePage({
 
                     {filteredTemplates.length === 0 ? (
                       <div className="mc-home-empty-templates">
-                        <strong>没有匹配的公开模板</strong>
+                        <strong>没有匹配的技能</strong>
                         <span>试试切换分类，或清空搜索关键词。</span>
                       </div>
                     ) : (
-                      <div className="mc-home-templates-grid" role="list" aria-label="公开模板列表">
+                      <div className="mc-home-templates-grid" role="list" aria-label="技能列表">
                         {filteredTemplates.map((template) => {
                           const isFav = favoriteIds.includes(template.id);
+                          const isSelected = selectedTemplateId === template.id;
                           return (
                             <article
                               key={template.id}
                               role="listitem"
-                              className="mc-home-template-card"
+                              className={`mc-home-template-card${isSelected ? ' is-selected' : ''}`}
                             >
                               <div
                                 className="mc-home-template-cover"
@@ -1212,17 +1499,50 @@ export function HomePage({
                                 }}
                                 onClick={() => setDetailTemplate(template)}
                               >
-                                {template.coverSrc && (
+                                {template.coverSrc ? (
                                   <img
                                     src={template.coverSrc}
                                     alt=""
                                     loading="lazy"
                                     aria-hidden="true"
                                   />
+                                ) : (
+                                  <svg
+                                    className="mc-home-template-cover-art"
+                                    viewBox="0 0 240 150"
+                                    preserveAspectRatio="xMidYMid slice"
+                                    aria-hidden="true"
+                                  >
+                                    <circle cx="196" cy="34" r="54" fill="rgba(255,255,255,0.08)" />
+                                    <circle cx="42" cy="132" r="46" fill="rgba(255,255,255,0.05)" />
+                                    <path
+                                      d="M0 108 Q64 78 128 96 T240 62"
+                                      fill="none"
+                                      stroke="rgba(255,255,255,0.16)"
+                                      strokeWidth="1.2"
+                                    />
+                                    <path
+                                      d="M0 124 Q72 94 140 112 T240 80"
+                                      fill="none"
+                                      stroke="rgba(255,255,255,0.1)"
+                                      strokeWidth="1"
+                                    />
+                                    <rect
+                                      x="162"
+                                      y="48"
+                                      width="52"
+                                      height="32"
+                                      rx="6"
+                                      fill="rgba(255,255,255,0.06)"
+                                      stroke="rgba(255,255,255,0.16)"
+                                      strokeWidth="1"
+                                    />
+                                  </svg>
                                 )}
                                 <span className="mc-home-template-kind">
                                   {template.kind === 'video' ? '视频' : '图片'}
                                 </span>
+                                <code className="mc-home-template-slug">{template.slug}</code>
                               </div>
 
                               <div className="mc-home-template-body">
@@ -1234,23 +1554,6 @@ export function HomePage({
                                   >
                                     {template.title}
                                   </button>
-                                  <button
-                                    type="button"
-                                    className={`mc-home-fav-btn${isFav ? ' is-active' : ''}`}
-                                    aria-label={
-                                      isFav
-                                        ? `取消收藏 ${template.title}`
-                                        : `收藏 ${template.title}`
-                                    }
-                                    aria-pressed={isFav}
-                                    onClick={() => toggleFavorite(template.id)}
-                                  >
-                                    <Star
-                                      size={14}
-                                      fill={isFav ? 'currentColor' : 'none'}
-                                      aria-hidden="true"
-                                    />
-                                  </button>
                                 </div>
 
                                 <p
@@ -1261,10 +1564,37 @@ export function HomePage({
                                 </p>
 
                                 <div className="mc-home-template-meta">
-                                  <span>{template.category}</span>
                                   <span className="mc-home-template-license">
-                                    {template.license}
+                                    {template.category} · {template.license}
                                   </span>
+                                  <div className="mc-home-template-card-actions">
+                                    <button
+                                      type="button"
+                                      className={`mc-home-fav-btn${isFav ? ' is-active' : ''}`}
+                                      aria-label={
+                                        isFav
+                                          ? `取消收藏 ${template.title}`
+                                          : `收藏 ${template.title}`
+                                      }
+                                      aria-pressed={isFav}
+                                      onClick={() => toggleFavorite(template.id)}
+                                    >
+                                      <Star
+                                        size={14}
+                                        fill={isFav ? 'currentColor' : 'none'}
+                                        aria-hidden="true"
+                                      />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className={`mc-home-template-use-btn${isSelected ? ' is-active' : ''}`}
+                                      aria-label={`使用 ${template.title}`}
+                                      aria-pressed={isSelected}
+                                      onClick={() => handleUseTemplate(template)}
+                                    >
+                                      {isSelected ? '已使用' : '使用'}
+                                    </button>
+                                  </div>
                                 </div>
                               </div>
                             </article>
@@ -1295,7 +1625,8 @@ export function HomePage({
             <div className="mc-home-modal-title">
               <span>{detailTemplate.title}</span>
               <div className="mc-home-modal-badges">
-                <span>{detailTemplate.kind === 'video' ? '视频模板' : '图片模板'}</span>
+                <span>{detailTemplate.slug}</span>
+                <span>{detailTemplate.kind === 'video' ? '视频 Skill' : '图片 Skill'}</span>
                 <span>{detailTemplate.category}</span>
                 <span>{detailTemplate.license}</span>
               </div>
@@ -1306,6 +1637,11 @@ export function HomePage({
         {detailTemplate && (
           <div className="mc-home-modal-body">
             <p className="mc-home-modal-desc">{detailTemplate.description}</p>
+
+            <div className="mc-home-modal-usage">
+              <strong>使用方法</strong>
+              <p>{detailTemplate.usageGuide}</p>
+            </div>
 
             <div className="mc-home-modal-meta-row">
               <span>
@@ -1398,6 +1734,13 @@ export function HomePage({
                 {favoriteIds.includes(detailTemplate.id) ? '已收藏' : '收藏'}
               </button>
               <div className="mc-home-modal-actions-right">
+                <Button
+                  type="button"
+                  className="mc-home-ghost-btn"
+                  onClick={() => handleUseTemplate(detailTemplate)}
+                >
+                  使用此 Skill
+                </Button>
                 <Button
                   type="button"
                   className="mc-home-ghost-btn"

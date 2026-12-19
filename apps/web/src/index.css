@@ -930,33 +930,43 @@ h2 {
 }
 
 .upload-progress {
-  background: #f6faf8;
-  border-bottom: 1px solid #e6efe9;
+  background: var(--mc-surface-soft, #f6faf8);
+  border: 1px solid var(--mc-border, #e2e7eb);
+  border-radius: 8px;
   flex: 0 0 auto;
-  padding: 11px 2px 12px;
+  margin-top: 8px;
+  padding: 10px 12px;
 }
 
 .upload-progress-label {
-  color: #527060;
+  align-items: center;
+  color: var(--mc-text-muted, #687386);
   display: flex;
-  font-size: 11px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
   justify-content: space-between;
-  margin-bottom: 6px;
+  margin-bottom: 7px;
+}
+
+.upload-progress-label > span:last-child {
+  color: var(--mc-text-strong, #18212f);
+  font-weight: 600;
 }
 
 .upload-progress-track {
-  background: #dce9e1;
+  background: color-mix(in srgb, var(--mc-text-strong, #18212f) 12%, transparent);
   border-radius: 999px;
-  height: 4px;
+  height: 5px;
   overflow: hidden;
 }
 
 .upload-progress-track span {
-  background: #18794e;
+  background: linear-gradient(90deg, var(--mc-accent, #18794e), var(--mc-accent-strong, #12613e));
   border-radius: inherit;
   display: block;
   height: 100%;
-  transition: width 120ms ease;
+  transition: width 160ms ease;
 }
 
 .resource-filter {

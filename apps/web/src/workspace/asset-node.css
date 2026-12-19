@@ -342,9 +342,9 @@
 .flow-node-progress-fill {
   background: linear-gradient(
     90deg,
-    var(--mc-accent-strong, #12613e),
-    var(--mc-accent, #18794e) 58%,
-    #78d6af
+    var(--mc-accent, #18794e),
+    var(--mc-accent-strong, #12613e) 62%,
+    color-mix(in srgb, var(--mc-accent-strong, #12613e) 76%, #ffffff)
   );
   border-radius: inherit;
   box-shadow: 0 0 10px color-mix(in srgb, var(--mc-accent, #18794e) 34%, transparent);
