@@ -79,24 +79,29 @@ function HomeResultLightboxImage({ asset }: { asset: Asset }) {
 
 export type HomeGenerationResultsProps = {
   jobs: HomeGenerationJob[];
+  layout?: 'inline' | 'sideStack';
   onUseAsReference?: (asset: Asset) => void;
   onCancelJob?: (runId: string) => void;
   onRemoveJob?: (runId: string) => void;
   onNavigate?: (href: string, event: MouseEvent<HTMLAnchorElement>) => void;
 };
 
-/** 首页直接调用模型后的任务进度与结果卡片列表。 */
+/** 首页直接调用模型后的任务进度与结果卡片列表；支持底部网格（inline）与右侧堆叠卡片（sideStack）。 */
 export function HomeGenerationResults({
   jobs,
+  layout = 'inline',
   onUseAsReference,
   onCancelJob,
   onRemoveJob,
   onNavigate,
 }: HomeGenerationResultsProps) {
   const [lightboxAsset, setLightboxAsset] = useState<Asset | null>(null);
+  const [allModalOpen, setAllModalOpen] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
 
   if (jobs.length === 0) return null;
+
+  const hasActiveJob = jobs.some((job) => isJobActive(job.status));
 
   const handleDownload = async (asset: Asset) => {
     if (downloadingId) return;
@@ -121,102 +126,183 @@ export function HomeGenerationResults({
     }
   };
 
+  const renderJobCard = (job: HomeGenerationJob) => {
+    const active = isJobActive(job.status);
+    const canvasHref = appPaths.project(job.projectId);
+    return (
+      <article key={job.runId} className="mc-home-result-card" role="listitem">
+        <div className="mc-home-result-head">
+          <div className="mc-home-result-meta">
+            <span className={`mc-home-result-status is-${job.status}`}>
+              {active && <Loader2 size={11} className="mc-home-spin" aria-hidden="true" />}
+              {STATUS_LABELS[job.status]}
+              {active && job.progress > 0 ? ` ${Math.round(job.progress)}%` : ''}
+            </span>
+            <strong title={job.modelAlias}>{job.modelName}</strong>
+            {job.aspectRatio && <span>{job.aspectRatio}</span>}
+            {job.resolution && <span>{job.resolution}</span>}
+          </div>
+          {onRemoveJob && !active && (
+            <button
+              type="button"
+              className="mc-home-result-dismiss"
+              aria-label="移除该记录"
+              onClick={() => onRemoveJob(job.runId)}
+            >
+              <X size={13} aria-hidden="true" />
+            </button>
+          )}
+        </div>
+
+        <div className="mc-home-result-body">
+          {job.status === 'succeeded' && job.resultAsset ? (
+            <HomeResultThumbnail asset={job.resultAsset} onOpen={setLightboxAsset} />
+          ) : active ? (
+            <div className="mc-home-result-progress-box">
+              <div className="mc-home-result-progress-track">
+                <div
+                  className="mc-home-result-progress-fill"
+                  style={{ width: `${Math.max(8, Math.min(100, job.progress))}%` }}
+                />
+              </div>
+              <p className="mc-home-result-prompt-snippet">{job.prompt}</p>
+              {onCancelJob && (
+                <button
+                  type="button"
+                  className="mc-home-result-cancel"
+                  onClick={() => onCancelJob(job.runId)}
+                >
+                  取消生成
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="mc-home-result-error">
+              <p>{job.error || (job.status === 'cancelled' ? '任务已取消' : '生成失败')}</p>
+            </div>
+          )}
+        </div>
+
+        <div className="mc-home-result-foot">
+          {job.status === 'succeeded' && job.resultAsset && (
+            <>
+              {onUseAsReference && (
+                <button
+                  type="button"
+                  className="mc-home-result-action"
+                  onClick={() => onUseAsReference(job.resultAsset!)}
+                >
+                  <ImagePlus size={13} aria-hidden="true" />
+                  <span>作为参考图</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="mc-home-result-action"
+                disabled={downloadingId === job.resultAsset.id}
+                onClick={() => void handleDownload(job.resultAsset!)}
+              >
+                <Download size={13} aria-hidden="true" />
+                <span>{downloadingId === job.resultAsset.id ? '下载中…' : '下载'}</span>
+              </button>
+            </>
+          )}
+          <AppLink
+            className="mc-home-result-action is-link"
+            to={canvasHref}
+            onClick={(event) => onNavigate?.(canvasHref, event)}
+          >
+            <ExternalLink size={13} aria-hidden="true" />
+            <span>画布打开</span>
+          </AppLink>
+        </div>
+      </article>
+    );
+  };
+
+  if (layout === 'sideStack') {
+    const topJob = jobs[0]!;
+    const peekJobs = jobs.slice(1, 3);
+    return (
+      <aside className="mc-home-results-dock" role="region" aria-label="本次生成结果">
+        <div className="mc-home-results-dock-head">
+          <div className="mc-home-results-dock-title">
+            <span
+              className={`mc-home-results-dock-dot${hasActiveJob ? ' is-active' : ''}`}
+              aria-hidden="true"
+            />
+            <strong>生成记录</strong>
+            <span className="mc-home-results-dock-count">{jobs.length}</span>
+          </div>
+          <button
+            type="button"
+            className="mc-home-results-all-btn"
+            aria-label="查看全部生成结果"
+            onClick={() => setAllModalOpen(true)}
+          >
+            查看全部
+          </button>
+        </div>
+
+        <div className={`mc-home-result-stack has-depth-${peekJobs.length}`}>
+          {peekJobs
+            .slice()
+            .reverse()
+            .map((job, idx) => {
+              const depth = peekJobs.length - idx;
+              return (
+                <button
+                  key={job.runId}
+                  type="button"
+                  className={`mc-home-result-stack-peek is-depth-${depth}`}
+                  aria-label={`查看历史记录 ${job.modelName}`}
+                  onClick={() => setAllModalOpen(true)}
+                >
+                  <span className="mc-home-result-peek-label">
+                    {STATUS_LABELS[job.status]} · {job.modelName}
+                  </span>
+                </button>
+              );
+            })}
+          <div className="mc-home-result-stack-top" role="list">
+            {renderJobCard(topJob)}
+          </div>
+        </div>
+
+        <Modal
+          open={allModalOpen}
+          onCancel={() => setAllModalOpen(false)}
+          footer={null}
+          width={920}
+          centered
+          title={`全部生成结果（${jobs.length}）`}
+          destroyOnHidden
+        >
+          <div className="mc-home-results-grid is-modal" role="list" aria-label="全部生成记录列表">
+            {jobs.map(renderJobCard)}
+          </div>
+        </Modal>
+
+        <Modal
+          open={Boolean(lightboxAsset)}
+          onCancel={() => setLightboxAsset(null)}
+          footer={null}
+          width={880}
+          centered
+          zIndex={1100}
+          title={lightboxAsset?.name ?? '图片预览'}
+          destroyOnHidden
+        >
+          {lightboxAsset && <HomeResultLightboxImage asset={lightboxAsset} />}
+        </Modal>
+      </aside>
+    );
+  }
+
   return (
     <section className="mc-home-results-section" aria-label="本次生成结果">
       <div className="mc-home-results-grid" role="list">
-        {jobs.map((job) => {
-          const active = isJobActive(job.status);
-          const canvasHref = appPaths.project(job.projectId);
-          return (
-            <article key={job.runId} className="mc-home-result-card" role="listitem">
-              <div className="mc-home-result-head">
-                <div className="mc-home-result-meta">
-                  <span className={`mc-home-result-status is-${job.status}`}>
-                    {active && <Loader2 size={11} className="mc-home-spin" aria-hidden="true" />}
-                    {STATUS_LABELS[job.status]}
-                    {active && job.progress > 0 ? ` ${Math.round(job.progress)}%` : ''}
-                  </span>
-                  <strong title={job.modelAlias}>{job.modelName}</strong>
-                  {job.aspectRatio && <span>{job.aspectRatio}</span>}
-                  {job.resolution && <span>{job.resolution}</span>}
-                </div>
-                {onRemoveJob && !active && (
-                  <button
-                    type="button"
-                    className="mc-home-result-dismiss"
-                    aria-label="移除该记录"
-                    onClick={() => onRemoveJob(job.runId)}
-                  >
-                    <X size={13} aria-hidden="true" />
-                  </button>
-                )}
-              </div>
-
-              <div className="mc-home-result-body">
-                {job.status === 'succeeded' && job.resultAsset ? (
-                  <HomeResultThumbnail asset={job.resultAsset} onOpen={setLightboxAsset} />
-                ) : active ? (
-                  <div className="mc-home-result-progress-box">
-                    <div className="mc-home-result-progress-track">
-                      <div
-                        className="mc-home-result-progress-fill"
-                        style={{ width: `${Math.max(8, Math.min(100, job.progress))}%` }}
-                      />
-                    </div>
-                    <p className="mc-home-result-prompt-snippet">{job.prompt}</p>
-                    {onCancelJob && (
-                      <button
-                        type="button"
-                        className="mc-home-result-cancel"
-                        onClick={() => onCancelJob(job.runId)}
-                      >
-                        取消生成
-                      </button>
-                    )}
-                  </div>
-                ) : (
-                  <div className="mc-home-result-error">
-                    <p>{job.error || (job.status === 'cancelled' ? '任务已取消' : '生成失败')}</p>
-                  </div>
-                )}
-              </div>
-
-              <div className="mc-home-result-foot">
-                {job.status === 'succeeded' && job.resultAsset && (
-                  <>
-                    {onUseAsReference && (
-                      <button
-                        type="button"
-                        className="mc-home-result-action"
-                        onClick={() => onUseAsReference(job.resultAsset!)}
-                      >
-                        <ImagePlus size={13} aria-hidden="true" />
-                        <span>作为参考图</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="mc-home-result-action"
-                      disabled={downloadingId === job.resultAsset.id}
-                      onClick={() => void handleDownload(job.resultAsset!)}
-                    >
-                      <Download size={13} aria-hidden="true" />
-                      <span>{downloadingId === job.resultAsset.id ? '下载中…' : '下载'}</span>
-                    </button>
-                  </>
-                )}
-                <AppLink
-                  className="mc-home-result-action is-link"
-                  to={canvasHref}
-                  onClick={(event) => onNavigate?.(canvasHref, event)}
-                >
-                  <ExternalLink size={13} aria-hidden="true" />
-                  <span>画布打开</span>
-                </AppLink>
-              </div>
-            </article>
-          );
-        })}
+        {jobs.map(renderJobCard)}
       </div>
 
       <Modal

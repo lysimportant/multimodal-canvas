@@ -33,6 +33,7 @@ import { API_BASE_URL, type ModelEntry } from '../workspace/contracts';
 
 const WORKBENCH_PROJECT_STORAGE_PREFIX = 'multimodal-canvas:home-workbench-project:';
 const SELECTED_MODEL_STORAGE_PREFIX = 'multimodal-canvas:home-image-model:';
+const SELECTED_VIDEO_MODEL_STORAGE_PREFIX = 'multimodal-canvas:home-video-model:';
 const WORKBENCH_PROJECT_NAME = '首页工作台出图';
 const RUN_POLL_INTERVAL_MS = 2000;
 
@@ -59,11 +60,13 @@ export type HomeGenerationJob = {
   runId: string;
   projectId: string;
   nodeId: string;
+  mediaType?: 'image' | 'video';
   modelName: string;
   modelAlias: string;
   prompt: string;
   aspectRatio?: string;
   resolution?: string;
+  duration?: number;
   status: RunRecord['status'];
   progress: number;
   error?: string;
@@ -78,13 +81,25 @@ export type HomeGenerateImageInput = {
   resolution?: string;
 };
 
+export type HomeGenerateVideoInput = {
+  prompt: string;
+  aspectRatio?: string;
+  resolution?: string;
+  duration?: number;
+  referenceMode?: 'omni' | 'firstFrame';
+};
+
 export type HomeImageStudioController = {
   models: ModelEntry[];
+  videoModels?: ModelEntry[];
   modelsLoading: boolean;
   modelsError: string | null;
   selectedModelKey: string | undefined;
   selectedModel: ModelEntry | null;
   setSelectedModelKey: (key: string) => void;
+  selectedVideoModelKey?: string;
+  selectedVideoModel?: ModelEntry | null;
+  setSelectedVideoModelKey?: (key: string) => void;
   refreshModels: () => void;
   tempFiles: HomeTempFile[];
   uploadTempFiles: (files: FileList | File[]) => Promise<void>;
@@ -92,10 +107,12 @@ export type HomeImageStudioController = {
   removeTempFile: (localId: string) => void;
   clearTempFiles: () => void;
   jobs: HomeGenerationJob[];
+  videoJobs?: HomeGenerationJob[];
   submitting: boolean;
   submitError: string | null;
   clearSubmitError: () => void;
   generateImage: (input: HomeGenerateImageInput) => Promise<boolean>;
+  generateVideo?: (input: HomeGenerateVideoInput) => Promise<boolean>;
   cancelJob: (runId: string) => Promise<void>;
   removeJob: (runId: string) => void;
 };
@@ -105,10 +122,13 @@ export function modelSelectionKey(model: Pick<ModelEntry, 'id' | 'credentialId'>
   return `${model.credentialId ?? ''}\u0000${model.id}`;
 }
 
-/** 仅保留可用图片模型，按推荐置顶 → 分组 → 名称排序（与画布选模规则一致）。 */
-export function sortImageModels(models: readonly ModelEntry[]): ModelEntry[] {
+/** 按媒体类型筛选可用模型，按推荐置顶 → 分组 → 名称排序（与画布选模规则一致）。 */
+export function sortModelsByMediaType(
+  models: readonly ModelEntry[],
+  mediaType: 'image' | 'video',
+): ModelEntry[] {
   return models
-    .filter((model) => model.mediaTypes.includes('image') && model.availability !== 'unavailable')
+    .filter((model) => model.mediaTypes.includes(mediaType) && model.availability !== 'unavailable')
     .slice()
     .sort((a, b) => {
       const aRec = a.recommended === true ? 0 : 1;
@@ -123,6 +143,11 @@ export function sortImageModels(models: readonly ModelEntry[]): ModelEntry[] {
       if (groupCompare !== 0) return groupCompare;
       return a.name.localeCompare(b.name, 'zh-CN');
     });
+}
+
+/** 仅保留可用图片模型，按推荐置顶 → 分组 → 名称排序（与画布选模规则一致）。 */
+export function sortImageModels(models: readonly ModelEntry[]): ModelEntry[] {
+  return sortModelsByMediaType(models, 'image');
 }
 
 function inferMediaType(mimeType: string, fileName: string): MediaType {
@@ -161,15 +186,23 @@ function removeLocalStorage(key: string): void {
   }
 }
 
-function buildResultAssetFromRun(run: RunRecord, prompt: string): Asset | undefined {
+function buildResultAssetFromRun(
+  run: RunRecord,
+  prompt: string,
+  fallbackMediaType: 'image' | 'video' = 'image',
+): Asset | undefined {
   const raw = run.result?.asset;
   if (!raw?.assetId) return undefined;
   const version = raw.version ?? 1;
+  const isVideo =
+    fallbackMediaType === 'video' || Boolean(raw.mimeType?.toLowerCase().startsWith('video/'));
+  const ext = isVideo ? 'mp4' : 'png';
+  const fallbackName = isVideo ? '工作台生成视频' : '工作台生成图';
   return {
     id: raw.assetId,
-    name: `${prompt.slice(0, 24) || '工作台生成图'}.png`,
-    mediaType: 'image',
-    mimeType: raw.mimeType ?? 'image/png',
+    name: `${prompt.slice(0, 24) || fallbackName}.${ext}`,
+    mediaType: isVideo ? 'video' : 'image',
+    mimeType: raw.mimeType ?? (isVideo ? 'video/mp4' : 'image/png'),
     sizeBytes: raw.sizeBytes ?? 0,
     latestVersion: version,
     status: 'ready',
@@ -329,7 +362,7 @@ export function useHomeImageStudio({
   const customConfig = userId ? rawCustomConfig : DISABLED_CUSTOM_API_GROUPS;
   const customQueries = useCustomGroupsModelQuery(customConfig);
 
-  const models = useMemo(() => {
+  const allCatalogModels = useMemo(() => {
     if (!userId) return [];
     const merged: ModelEntry[] = [
       ...(platformQuery.data ?? []),
@@ -337,8 +370,17 @@ export function useHomeImageStudio({
         .filter((query) => query.isSuccess && query.data)
         .flatMap((query) => query.data ?? []),
     ];
-    return sortImageModels(merged);
+    return merged;
   }, [customQueries, platformQuery.data, userId]);
+
+  const models = useMemo(
+    () => sortModelsByMediaType(allCatalogModels, 'image'),
+    [allCatalogModels],
+  );
+  const videoModels = useMemo(
+    () => sortModelsByMediaType(allCatalogModels, 'video'),
+    [allCatalogModels],
+  );
 
   const modelsLoading = Boolean(
     userId && (platformQuery.isLoading || customQueries.some((query) => query.isLoading)),
@@ -380,6 +422,40 @@ export function useHomeImageStudio({
     [modelStorageKey],
   );
 
+  const videoModelStorageKey = userId
+    ? `${SELECTED_VIDEO_MODEL_STORAGE_PREFIX}${userId}`
+    : undefined;
+  const [selectedVideoKeyState, setSelectedVideoKeyState] = useState<string | undefined>(() =>
+    videoModelStorageKey ? (readLocalStorage(videoModelStorageKey) ?? undefined) : undefined,
+  );
+
+  useEffect(() => {
+    setSelectedVideoKeyState(
+      videoModelStorageKey ? (readLocalStorage(videoModelStorageKey) ?? undefined) : undefined,
+    );
+  }, [videoModelStorageKey]);
+
+  const selectedVideoModel = useMemo(() => {
+    if (videoModels.length === 0) return null;
+    if (selectedVideoKeyState) {
+      const matched = videoModels.find((item) => modelSelectionKey(item) === selectedVideoKeyState);
+      if (matched) return matched;
+    }
+    return videoModels[0] ?? null;
+  }, [selectedVideoKeyState, videoModels]);
+
+  const selectedVideoModelKey = selectedVideoModel
+    ? modelSelectionKey(selectedVideoModel)
+    : undefined;
+
+  const setSelectedVideoModelKey = useCallback(
+    (key: string) => {
+      setSelectedVideoKeyState(key);
+      if (videoModelStorageKey) writeLocalStorage(videoModelStorageKey, key);
+    },
+    [videoModelStorageKey],
+  );
+
   const refreshModels = useCallback(() => {
     if (!userId) return;
     void platformQuery.refetch();
@@ -397,9 +473,12 @@ export function useHomeImageStudio({
   callbacksRef.current = { onRequestLogin, onRefreshCredits, onGenerationSucceeded };
 
   const [tempFiles, setTempFiles] = useState<HomeTempFile[]>([]);
-  const [jobs, setJobs] = useState<HomeGenerationJob[]>([]);
+  const [allJobs, setAllJobs] = useState<HomeGenerationJob[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+
+  const jobs = useMemo(() => allJobs.filter((job) => job.mediaType !== 'video'), [allJobs]);
+  const videoJobs = useMemo(() => allJobs.filter((job) => job.mediaType === 'video'), [allJobs]);
 
   const revokePreviewUrl = useCallback((url: string | undefined) => {
     if (!url || !url.startsWith('blob:')) return;
@@ -438,7 +517,7 @@ export function useHomeImageStudio({
     for (const timer of pollTimersRef.current.values()) clearTimeout(timer);
     pollTimersRef.current.clear();
     setTempFiles([]);
-    setJobs([]);
+    setAllJobs([]);
     setSubmitError(null);
   }, [userId]);
 
@@ -571,60 +650,70 @@ export function useHomeImageStudio({
     });
   }, [revokePreviewUrl]);
 
-  const schedulePoll = useCallback((runId: string, prompt: string, authGeneration: number) => {
-    const existing = pollTimersRef.current.get(runId);
-    if (existing) clearTimeout(existing);
+  const schedulePoll = useCallback(
+    (
+      runId: string,
+      prompt: string,
+      authGeneration: number,
+      mediaType: 'image' | 'video' = 'image',
+    ) => {
+      const existing = pollTimersRef.current.get(runId);
+      if (existing) clearTimeout(existing);
 
-    const timer = setTimeout(async () => {
-      pollTimersRef.current.delete(runId);
-      if (!mountedRef.current || getAuthSessionGeneration() !== authGeneration) return;
-      try {
-        const response = await apiFetch(
-          `${API_BASE_URL}/v1/runs/${encodeURIComponent(runId)}`,
-          {},
-          { expectedAuthGeneration: authGeneration },
-        );
-        if (!response.ok) {
-          if (response.status === 404) return;
-          schedulePoll(runId, prompt, authGeneration);
-          return;
-        }
-        const payload = (await response.json().catch(() => ({}))) as { run?: RunRecord };
-        const run = payload.run;
-        if (!run || !mountedRef.current || getAuthSessionGeneration() !== authGeneration) return;
-
-        const resultAsset =
-          run.status === 'succeeded' ? buildResultAssetFromRun(run, prompt) : undefined;
-        setJobs((current) =>
-          current.map((job) =>
-            job.runId === runId
-              ? {
-                  ...job,
-                  status: run.status,
-                  progress: run.progress,
-                  error: run.error,
-                  ...(resultAsset ? { resultAsset } : {}),
-                }
-              : job,
-          ),
-        );
-
-        if (isTerminalStatus(run.status)) {
-          if (run.status === 'succeeded') {
-            callbacksRef.current.onRefreshCredits?.();
-            callbacksRef.current.onGenerationSucceeded?.();
-          }
-          return;
-        }
-        schedulePoll(runId, prompt, authGeneration);
-      } catch {
+      const timer = setTimeout(async () => {
+        pollTimersRef.current.delete(runId);
         if (!mountedRef.current || getAuthSessionGeneration() !== authGeneration) return;
-        schedulePoll(runId, prompt, authGeneration);
-      }
-    }, RUN_POLL_INTERVAL_MS);
+        try {
+          const response = await apiFetch(
+            `${API_BASE_URL}/v1/runs/${encodeURIComponent(runId)}`,
+            {},
+            { expectedAuthGeneration: authGeneration },
+          );
+          if (!response.ok) {
+            if (response.status === 404) return;
+            schedulePoll(runId, prompt, authGeneration, mediaType);
+            return;
+          }
+          const payload = (await response.json().catch(() => ({}))) as { run?: RunRecord };
+          const run = payload.run;
+          if (!run || !mountedRef.current || getAuthSessionGeneration() !== authGeneration) return;
 
-    pollTimersRef.current.set(runId, timer);
-  }, []);
+          const resultAsset =
+            run.status === 'succeeded'
+              ? buildResultAssetFromRun(run, prompt, mediaType)
+              : undefined;
+          setAllJobs((current) =>
+            current.map((job) =>
+              job.runId === runId
+                ? {
+                    ...job,
+                    status: run.status,
+                    progress: run.progress,
+                    error: run.error,
+                    ...(resultAsset ? { resultAsset } : {}),
+                  }
+                : job,
+            ),
+          );
+
+          if (isTerminalStatus(run.status)) {
+            if (run.status === 'succeeded') {
+              callbacksRef.current.onRefreshCredits?.();
+              callbacksRef.current.onGenerationSucceeded?.();
+            }
+            return;
+          }
+          schedulePoll(runId, prompt, authGeneration, mediaType);
+        } catch {
+          if (!mountedRef.current || getAuthSessionGeneration() !== authGeneration) return;
+          schedulePoll(runId, prompt, authGeneration, mediaType);
+        }
+      }, RUN_POLL_INTERVAL_MS);
+
+      pollTimersRef.current.set(runId, timer);
+    },
+    [],
+  );
 
   const resolveWorkbenchProject = useCallback(
     async (
@@ -862,14 +951,14 @@ export function useHomeImageStudio({
         };
 
         if (mountedRef.current && getAuthSessionGeneration() === authGeneration) {
-          setJobs((current) => [nextJob, ...current]);
+          setAllJobs((current) => [{ ...nextJob, mediaType: 'image' }, ...current]);
           if (isTerminalStatus(run.status)) {
             if (run.status === 'succeeded') {
               callbacksRef.current.onRefreshCredits?.();
               callbacksRef.current.onGenerationSucceeded?.();
             }
           } else {
-            schedulePoll(run.id, finalPrompt, authGeneration);
+            schedulePoll(run.id, finalPrompt, authGeneration, 'image');
           }
         }
         return true;
@@ -883,6 +972,242 @@ export function useHomeImageStudio({
       }
     },
     [resolveWorkbenchProject, schedulePoll, selectedModel, submitting, tempFiles],
+  );
+
+  const generateVideo = useCallback(
+    async ({
+      prompt,
+      aspectRatio,
+      resolution,
+      duration,
+      referenceMode = 'omni',
+    }: HomeGenerateVideoInput) => {
+      const session = readAuthSession();
+      if (!session) {
+        callbacksRef.current.onRequestLogin?.();
+        return false;
+      }
+      if (submitting) return false;
+      if (tempFiles.some((item) => item.status === 'uploading')) {
+        setSubmitError('参考文件仍在上传中，请稍候');
+        return false;
+      }
+      if (!selectedVideoModel) {
+        setSubmitError('请先选择一个可用的视频模型（或前往设置配置模型连接）');
+        return false;
+      }
+      const trimmedPrompt = prompt.trim();
+      const readyAssets = tempFiles
+        .filter(
+          (item): item is HomeTempFile & { asset: Asset } =>
+            item.status === 'ready' && Boolean(item.asset),
+        )
+        .map((item) => item.asset);
+      if (!trimmedPrompt && readyAssets.length === 0) {
+        setSubmitError('请输入运镜描述或上传参考素材后再生成视频');
+        return false;
+      }
+
+      const authGeneration = getAuthSessionGeneration();
+      setSubmitting(true);
+      setSubmitError(null);
+
+      try {
+        const buildGraph = (baseCanvas: CanvasDocument) => {
+          const maxY = baseCanvas.nodes.reduce((acc, node) => Math.max(acc, node.position.y), -260);
+          const baseY = baseCanvas.nodes.length === 0 ? 80 : maxY + 340;
+          const targetNodeId = makeUniqueId('home_vid', seqRef);
+
+          const sourceNodes = readyAssets.map((asset, index) => ({
+            id: makeUniqueId('home_src', seqRef),
+            type: asset.mediaType,
+            position: { x: 80, y: baseY + index * 220 },
+            data: {
+              label: asset.name.slice(0, 60) || '参考素材',
+              mediaType: asset.mediaType,
+              mode: 'source' as const,
+              assetId: asset.id,
+              assetVersion: asset.latestVersion ?? 1,
+              mimeType: asset.mimeType,
+              enabled: true,
+            },
+          }));
+
+          let firstFrameAssigned = false;
+          const newEdges = sourceNodes.map((sourceNode, index) => {
+            const asset = readyAssets[index]!;
+            let targetHandle = 'input:content';
+            if (asset.mediaType === 'image') {
+              if (referenceMode === 'firstFrame' && !firstFrameAssigned) {
+                targetHandle = 'input:firstFrame';
+                firstFrameAssigned = true;
+              } else {
+                targetHandle = 'input:referenceImage';
+              }
+            } else if (asset.mediaType === 'audio') {
+              targetHandle = 'input:audioTrack';
+            } else if (asset.mediaType === 'text') {
+              targetHandle = 'input:prompt';
+            }
+            return {
+              id: makeUniqueId('home_edge', seqRef),
+              sourceNodeId: sourceNode.id,
+              targetNodeId,
+              sourceHandle: `output:${asset.mediaType}`,
+              targetHandle,
+              order: index,
+            };
+          });
+
+          const videoMode =
+            readyAssets.length === 0
+              ? ('text_to_video' as const)
+              : newEdges.length === 1 && newEdges[0]?.targetHandle === 'input:firstFrame'
+                ? ('first_frame' as const)
+                : ('omni_reference' as const);
+
+          const parameters: Record<string, unknown> = {
+            ...(trimmedPrompt ? { prompt: trimmedPrompt } : {}),
+            ...(aspectRatio ? { aspectRatio } : {}),
+            ...(resolution ? { resolution } : {}),
+            ...(typeof duration === 'number' && Number.isFinite(duration) ? { duration } : {}),
+          };
+
+          const generateNode = {
+            id: targetNodeId,
+            type: 'video' as const,
+            position: { x: readyAssets.length > 0 ? 440 : 80, y: baseY },
+            data: {
+              label: trimmedPrompt.slice(0, 24) || '短漫剧视频',
+              mediaType: 'video' as const,
+              mode: 'generate' as const,
+              videoMode,
+              modelAlias: selectedVideoModel.id,
+              ...(selectedVideoModel.credentialId
+                ? { credentialId: selectedVideoModel.credentialId }
+                : {}),
+              ...(trimmedPrompt ? { prompt: trimmedPrompt } : {}),
+              parameters,
+              enabled: true,
+            },
+          };
+
+          const nextCanvas: CanvasDocument = {
+            revision: baseCanvas.revision,
+            nodes: [...baseCanvas.nodes, ...sourceNodes, generateNode],
+            edges: [...baseCanvas.edges, ...newEdges],
+            groups: baseCanvas.groups ?? [],
+          };
+          return { targetNodeId, parameters, nextCanvas };
+        };
+
+        const patchCanvas = async (projectId: string, canvasDoc: CanvasDocument) => {
+          return apiFetch(
+            `${API_BASE_URL}/v1/projects/${encodeURIComponent(projectId)}/canvas`,
+            {
+              method: 'PATCH',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(canvasDoc),
+            },
+            { expectedAuthGeneration: authGeneration },
+          );
+        };
+
+        const resolved = await resolveWorkbenchProject(session.user.id, authGeneration);
+        let graph = buildGraph(resolved.canvas);
+        let patchResponse = await patchCanvas(resolved.projectId, graph.nextCanvas);
+
+        if (patchResponse.status === 409) {
+          const retryGet = await apiFetch(
+            `${API_BASE_URL}/v1/projects/${encodeURIComponent(resolved.projectId)}/canvas`,
+            {},
+            { expectedAuthGeneration: authGeneration },
+          );
+          const retryPayload = (await retryGet.json().catch(() => ({}))) as {
+            canvas?: CanvasDocument;
+          };
+          if (!retryGet.ok || !retryPayload.canvas) {
+            throw new Error('工作台画布版本冲突，请重试');
+          }
+          graph = buildGraph(retryPayload.canvas);
+          patchResponse = await patchCanvas(resolved.projectId, graph.nextCanvas);
+        }
+
+        const patchResult = (await patchResponse.json().catch(() => ({}))) as {
+          canvas?: CanvasDocument;
+          error?: string;
+        };
+        if (!patchResponse.ok || !patchResult.canvas) {
+          throw new Error(patchResult.error ?? '保存短漫剧视频节点失败');
+        }
+
+        const savedRevision = patchResult.canvas.revision;
+        const runResponse = await submitGenerationRequest(API_BASE_URL, {
+          path: `/v1/nodes/${encodeURIComponent(graph.targetNodeId)}/runs`,
+          body: {
+            projectId: resolved.projectId,
+            canvasRevision: savedRevision,
+            modelAlias: selectedVideoModel.id,
+            ...(selectedVideoModel.credentialId
+              ? { credentialId: selectedVideoModel.credentialId }
+              : {}),
+            idempotencyKey: `home:${graph.targetNodeId}`,
+            parameters: graph.parameters,
+          },
+        });
+        const runResult = (await runResponse.json().catch(() => ({}))) as {
+          run?: RunRecord;
+          error?: string;
+        };
+        if (!runResponse.ok || !runResult.run) {
+          throw new Error(runResult.error ?? `提交视频生成失败（${runResponse.status}）`);
+        }
+
+        const run = runResult.run;
+        const resultAsset =
+          run.status === 'succeeded'
+            ? buildResultAssetFromRun(run, trimmedPrompt, 'video')
+            : undefined;
+        const nextJob: HomeGenerationJob = {
+          runId: run.id,
+          projectId: resolved.projectId,
+          nodeId: graph.targetNodeId,
+          mediaType: 'video',
+          modelName: selectedVideoModel.name,
+          modelAlias: selectedVideoModel.id,
+          prompt: trimmedPrompt || '参考素材生成视频',
+          aspectRatio,
+          resolution,
+          duration,
+          status: run.status,
+          progress: run.progress,
+          error: run.error,
+          resultAsset,
+          createdAt: run.createdAt ?? new Date().toISOString(),
+        };
+
+        if (mountedRef.current && getAuthSessionGeneration() === authGeneration) {
+          setAllJobs((current) => [nextJob, ...current]);
+          if (isTerminalStatus(run.status)) {
+            if (run.status === 'succeeded') {
+              callbacksRef.current.onRefreshCredits?.();
+              callbacksRef.current.onGenerationSucceeded?.();
+            }
+          } else {
+            schedulePoll(run.id, trimmedPrompt, authGeneration, 'video');
+          }
+        }
+        return true;
+      } catch (error) {
+        if (mountedRef.current && getAuthSessionGeneration() === authGeneration) {
+          setSubmitError(error instanceof Error ? error.message : '提交视频生成失败，请稍后重试');
+        }
+        return false;
+      } finally {
+        if (mountedRef.current) setSubmitting(false);
+      }
+    },
+    [resolveWorkbenchProject, schedulePoll, selectedVideoModel, submitting, tempFiles],
   );
 
   const cancelJob = useCallback(async (runId: string) => {
@@ -900,7 +1225,7 @@ export function useHomeImageStudio({
         clearTimeout(timer);
         pollTimersRef.current.delete(runId);
       }
-      setJobs((current) =>
+      setAllJobs((current) =>
         current.map((job) =>
           job.runId === runId
             ? {
@@ -922,16 +1247,20 @@ export function useHomeImageStudio({
       clearTimeout(timer);
       pollTimersRef.current.delete(runId);
     }
-    setJobs((current) => current.filter((job) => job.runId !== runId));
+    setAllJobs((current) => current.filter((job) => job.runId !== runId));
   }, []);
 
   return {
     models,
+    videoModels,
     modelsLoading,
     modelsError,
     selectedModelKey,
     selectedModel,
     setSelectedModelKey,
+    selectedVideoModelKey,
+    selectedVideoModel,
+    setSelectedVideoModelKey,
     refreshModels,
     tempFiles,
     uploadTempFiles,
@@ -939,10 +1268,12 @@ export function useHomeImageStudio({
     removeTempFile,
     clearTempFiles,
     jobs,
+    videoJobs,
     submitting,
     submitError,
     clearSubmitError: () => setSubmitError(null),
     generateImage,
+    generateVideo,
     cancelJob,
     removeJob,
   };

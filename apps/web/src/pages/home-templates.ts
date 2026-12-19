@@ -63,8 +63,8 @@ export type HomePublicTemplate = {
   edges: readonly HomeTemplateEdgeSpec[];
 };
 
-/** 制图工作台支持的 4 种轻量出图模式。 */
-export type HomeImageStudioMode = 't2i' | 'edit' | 'turnaround' | 'emptyScene';
+/** 制图工作台支持的 5 种轻量直出模式。 */
+export type HomeImageStudioMode = 'mjSingle' | 't2i' | 'edit' | 'turnaround' | 'emptyScene';
 
 export const HOME_STYLE_OPTIONS = [
   '国漫 3D 半写实',
@@ -75,8 +75,27 @@ export const HOME_STYLE_OPTIONS = [
 
 export const HOME_ASPECT_RATIOS = ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'] as const;
 
+export const HOME_RATIO_META: Record<
+  (typeof HOME_ASPECT_RATIOS)[number],
+  { label: string; w: number; h: number }
+> = {
+  '16:9': { label: '横屏', w: 28, h: 16 },
+  '9:16': { label: '竖屏', w: 16, h: 28 },
+  '1:1': { label: '方形', w: 22, h: 22 },
+  '4:3': { label: '标准', w: 24, h: 18 },
+  '3:4': { label: '人像', w: 18, h: 24 },
+  '21:9': { label: '超宽', w: 30, h: 13 },
+};
+
+export const HOME_RESOLUTION_META: ReadonlyArray<{ value: string; label: string; hint: string }> = [
+  { value: '', label: '默认', hint: '模型自动' },
+  { value: '1K', label: '1K', hint: '标准快出' },
+  { value: '2K', label: '2K', hint: '高清推荐' },
+  { value: '4K', label: '4K', hint: '超清细节' },
+];
+
 /**
- * 21 个精选 LoveTV Skill（7 分类 × 3 个，9 个图片 Skill + 12 个视频 Skill）。
+ * 22 个精选 LoveTV Skill（10 个图片 Skill + 12 个视频 Skill）。
  * 融合 LoveTV 内部创作规范与明确 MIT 开源仓库思路，全部使用原创名称、原创 slug 与本地/渐变封面。
  */
 export const HOME_PUBLIC_TEMPLATES: readonly HomePublicTemplate[] = [
@@ -468,6 +487,41 @@ export const HOME_PUBLIC_TEMPLATES: readonly HomePublicTemplate[] = [
         parameters: { aspectRatio: '16:9' },
         prompt:
           '电影感剧照构图：层次清晰的前中远景、自然侧逆光、真实空气颗粒与柔和冷暖色调，16:9，无文字水印。',
+      },
+    ],
+    edges: [],
+  },
+  {
+    id: 'lovetv-mj-cinema-single',
+    slug: '/mj-cinema-single',
+    title: 'MJ 电影级单图提示词',
+    description:
+      '专为 Midjourney 单图直出优化，将简短想法扩展为电影光影、镜头构图与真实材质细节提示词。',
+    usageGuide:
+      '选好 Midjourney 或其他图片模型后，输入一句话画面想法即可在首页直接出图，支持附带风格或角色参考图。',
+    inputPlaceholder: '输入一句话画面想法，例如：雨夜霓虹街角打伞回眸的少女，电影宽银幕光影…',
+    skillDirective:
+      'Midjourney 电影级单图摄影与视觉表达：{{input}}。强化主体视觉焦点与前中远景纵深层次，电影级冷暖侧逆光与细腻空气体积感，真实胶片颗粒与精致材质肌理，构图高级克制，纯净画面无文字无水印。',
+    kind: 'image',
+    category: '影视镜头',
+    sourceLabel: 'LoveTV 官方',
+    license: '内置规范',
+    coverGradient: ['#48587a', '#1b2030'],
+    tags: ['Midjourney', '单图直出', '电影光影'],
+    models: ['Midjourney V8', 'Midjourney V7'],
+    referenceSlots: ['无必填参考图，可上传风格或主体参考图'],
+    promptPattern:
+      'Midjourney 电影级单图构图：主体醒目、前中远景层次清晰、冷暖侧逆光与细腻胶片材质肌理，纯净画面无文字无水印。',
+    nodes: [
+      {
+        id: 'tpl_mj_single',
+        label: 'MJ 单图直出',
+        mediaType: 'image',
+        mode: 'generate',
+        position: { x: 260, y: 200 },
+        parameters: { aspectRatio: '16:9' },
+        prompt:
+          'Midjourney 电影级单图摄影构图，清晰的主体视觉焦点、电影级冷暖侧逆光与细腻胶片材质，16:9，无文字水印。',
       },
     ],
     edges: [],
@@ -1312,10 +1366,17 @@ function mergePromptText(base: string, styleLabel?: string, userPrompt?: string)
  */
 export function buildTemplateCanvasDocument(
   template: HomePublicTemplate,
-  options: { userPrompt?: string; styleLabel?: string; aspectRatio?: string } = {},
+  options: {
+    userPrompt?: string;
+    styleLabel?: string;
+    aspectRatio?: string;
+    selectedModel?: { id: string; credentialId?: string } | null;
+  } = {},
 ): CanvasDocument {
   const nodes: CanvasDocument['nodes'] = template.nodes.map((spec) => {
     const isPrimaryGenerate = spec.mode === 'generate';
+    const applySelectedModel =
+      isPrimaryGenerate && spec.mediaType === template.kind && Boolean(options.selectedModel?.id);
     const nextPrompt =
       isPrimaryGenerate && (options.userPrompt?.trim() || options.styleLabel?.trim())
         ? mergePromptText(spec.prompt ?? '', options.styleLabel, options.userPrompt)
@@ -1337,6 +1398,14 @@ export function buildTemplateCanvasDocument(
         label: spec.label,
         mediaType: spec.mediaType,
         mode: spec.mode,
+        ...(applySelectedModel && options.selectedModel
+          ? {
+              modelAlias: options.selectedModel.id,
+              ...(options.selectedModel.credentialId
+                ? { credentialId: options.selectedModel.credentialId }
+                : {}),
+            }
+          : {}),
         ...(nextPrompt !== undefined ? { prompt: nextPrompt } : {}),
         ...(spec.videoMode ? { videoMode: spec.videoMode } : {}),
         ...(spec.videoRecreationDraft ? { videoRecreationDraft: true as const } : {}),
@@ -1445,6 +1514,10 @@ export function buildImageStudioCanvasDocument(input: {
   styleLabel?: string;
 }): CanvasDocument {
   const modePromptDefaults: Record<HomeImageStudioMode, { label: string; hint: string }> = {
+    mjSingle: {
+      label: 'MJ 单图直出节点',
+      hint: 'Midjourney 电影级单图构图，主体醒目，电影侧逆光与细腻胶片材质，无文字无水印。',
+    },
     t2i: {
       label: '文生图节点',
       hint: '电影感主画面，主体清晰，光影层次自然，无文字无水印。',

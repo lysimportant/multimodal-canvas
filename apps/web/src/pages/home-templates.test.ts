@@ -11,9 +11,9 @@ import {
 } from './home-templates';
 
 describe('home-templates', () => {
-  it('builds valid revision-0 CanvasDocument for all 21 skills across 7 categories without credentials or assets', () => {
+  it('builds valid revision-0 CanvasDocument for all 22 skills across 7 categories without credentials or assets', () => {
     expect(HOME_TEMPLATE_CATEGORIES).toHaveLength(7);
-    expect(HOME_PUBLIC_TEMPLATES).toHaveLength(21);
+    expect(HOME_PUBLIC_TEMPLATES).toHaveLength(22);
 
     const ids = new Set<string>();
     const slugs = new Set<string>();
@@ -57,8 +57,14 @@ describe('home-templates', () => {
 
     const imageSkillCount = HOME_PUBLIC_TEMPLATES.filter((item) => item.kind === 'image').length;
     const videoSkillCount = HOME_PUBLIC_TEMPLATES.filter((item) => item.kind === 'video').length;
-    expect(imageSkillCount).toBe(9);
+    expect(imageSkillCount).toBe(10);
     expect(videoSkillCount).toBe(12);
+
+    const mjSingle = HOME_PUBLIC_TEMPLATES.find((item) => item.id === 'lovetv-mj-cinema-single');
+    expect(mjSingle).toBeDefined();
+    expect(mjSingle?.kind).toBe('image');
+    expect(composeSkillPrompt(mjSingle!, '雨夜霓虹少女')).toContain('Midjourney');
+    expect(composeSkillPrompt(mjSingle!, '雨夜霓虹少女')).toContain('雨夜霓虹少女');
   });
 
   it('composes skill prompts cleanly without duplicating directives', () => {
@@ -106,8 +112,8 @@ describe('home-templates', () => {
     expect(drama.edges).toHaveLength(1);
   });
 
-  it('builds valid CanvasDocument for all four Image Studio modes', () => {
-    for (const mode of ['t2i', 'edit', 'turnaround', 'emptyScene'] as const) {
+  it('builds valid CanvasDocument for all five Image Studio modes', () => {
+    for (const mode of ['mjSingle', 't2i', 'edit', 'turnaround', 'emptyScene'] as const) {
       const doc = canvasDocumentSchema.parse(
         buildImageStudioCanvasDocument({
           mode,

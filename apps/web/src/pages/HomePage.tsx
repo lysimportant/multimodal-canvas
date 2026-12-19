@@ -1,6 +1,6 @@
 import type { CanvasDocument } from '@multimodal-canvas/domain';
 import { Button, Input } from '@multimodal-canvas/ui';
-import { Alert, Collapse, Drawer, Dropdown, Modal, Popover, Select, Tooltip } from 'antd';
+import { Alert, Collapse, Drawer, Dropdown, Modal, Popover, Tooltip } from 'antd';
 import {
   ArrowRight,
   ArrowUp,
@@ -11,6 +11,7 @@ import {
   Copy,
   ExternalLink,
   FileText,
+  Film,
   FolderOpen,
   GitBranch,
   HelpCircle,
@@ -24,7 +25,6 @@ import {
   MessageSquare,
   Palette,
   Plus,
-  RefreshCw,
   Search,
   Settings,
   Sparkles,
@@ -40,6 +40,8 @@ import { AppLink, appPaths } from '../routing';
 import { HOME_FAQ_ITEMS } from '../seo/site-content';
 import { useWorkspacePreferences, type CanvasTheme } from '../state/workspace-preferences';
 import { HomeComposerAssetPopover } from './HomeComposerAssetPopover';
+import { HomeComposerModelPopover } from './HomeComposerModelPopover';
+import { HomeDramaStudioView } from './HomeDramaStudioView';
 import { HomeGallery, useHomeGeneratedGallery } from './HomeGallery';
 import { HomeGenerationResults } from './HomeGenerationResults';
 import { HomeImageStudioView } from './HomeImageStudioView';
@@ -49,12 +51,14 @@ import {
   composeSkillPrompt,
   HOME_ASPECT_RATIOS,
   HOME_PUBLIC_TEMPLATES,
+  HOME_RATIO_META,
+  HOME_RESOLUTION_META,
   HOME_STYLE_OPTIONS,
   HOME_TEMPLATE_CATEGORIES,
   type HomePublicTemplate,
   type HomeTemplateCategory,
 } from './home-templates';
-import { modelSelectionKey, type HomeImageStudioController } from './use-home-image-studio';
+import { type HomeImageStudioController } from './use-home-image-studio';
 import './home-faq.css';
 import './home-page.css';
 
@@ -75,28 +79,9 @@ type HomeProjectItem = {
   name: string;
 };
 
-type HomeView = 'studio' | 'imageStudio' | 'assets';
+type HomeView = 'studio' | 'imageStudio' | 'dramaStudio' | 'assets';
 type HomeTopMode = 'general' | 'drama';
 type TemplateScope = 'public' | 'favorites' | 'works';
-
-const RATIO_META: Record<
-  (typeof HOME_ASPECT_RATIOS)[number],
-  { label: string; w: number; h: number }
-> = {
-  '16:9': { label: '横屏', w: 28, h: 16 },
-  '9:16': { label: '竖屏', w: 16, h: 28 },
-  '1:1': { label: '方形', w: 22, h: 22 },
-  '4:3': { label: '标准', w: 24, h: 18 },
-  '3:4': { label: '人像', w: 18, h: 24 },
-  '21:9': { label: '超宽', w: 30, h: 13 },
-};
-
-const RESOLUTION_META: ReadonlyArray<{ value: string; label: string; hint: string }> = [
-  { value: '', label: '默认', hint: '模型自动' },
-  { value: '1K', label: '1K', hint: '标准快出' },
-  { value: '2K', label: '2K', hint: '高清推荐' },
-  { value: '4K', label: '4K', hint: '超清细节' },
-];
 
 export type HomePageProps = {
   /** 当前账户最近打开的项目，只复用现有跳转路径。 */
@@ -290,18 +275,25 @@ export function HomePage({
     }
     return ids;
   }, [imageStudio?.tempFiles]);
-  const directGenerateMode = Boolean(
-    imageStudio && (!selectedTemplate || selectedTemplate.kind === 'image'),
-  );
-  const modelOptions = useMemo(
-    () =>
-      (imageStudio?.models ?? []).map((model) => ({
-        value: modelSelectionKey(model),
-        label: model.group ? `${model.name} · ${model.group}` : model.name,
-        model,
-      })),
-    [imageStudio?.models],
-  );
+  const activeModelKind: 'image' | 'video' = selectedTemplate?.kind === 'video' ? 'video' : 'image';
+  const directGenerateMode = Boolean(imageStudio && activeModelKind === 'image');
+  const activeModels =
+    activeModelKind === 'video' ? (imageStudio?.videoModels ?? []) : (imageStudio?.models ?? []);
+  const activeSelectedModel =
+    activeModelKind === 'video'
+      ? (imageStudio?.selectedVideoModel ?? null)
+      : (imageStudio?.selectedModel ?? null);
+  const activeSelectedModelKey =
+    activeModelKind === 'video'
+      ? imageStudio?.selectedVideoModelKey
+      : imageStudio?.selectedModelKey;
+  const handleSelectModel = (key: string) => {
+    if (activeModelKind === 'video') {
+      imageStudio?.setSelectedVideoModelKey?.(key);
+    } else {
+      imageStudio?.setSelectedModelKey(key);
+    }
+  };
   const recentProjects = useMemo(() => {
     const list = projects.length > 0 ? projects : continueProject ? [continueProject] : [];
     return list.slice(0, 5);
@@ -378,6 +370,9 @@ export function HomePage({
         userPrompt: trimmed,
         styleLabel: selectedStyle ?? undefined,
         aspectRatio: activeAspectRatio,
+        selectedModel: activeSelectedModel
+          ? { id: activeSelectedModel.id, credentialId: activeSelectedModel.credentialId }
+          : undefined,
       });
       triggerCreateCanvas({ name: selectedTemplate.title, initialCanvas });
       return;
@@ -447,12 +442,13 @@ export function HomePage({
       selectView('imageStudio');
       return;
     }
+    if (mode === 'drama') {
+      selectView('dramaStudio');
+      return;
+    }
     setTopMode(mode);
     selectView('studio');
-    if (mode === 'drama') {
-      setActiveCategory('短剧漫剧');
-      setTemplateScope('public');
-    } else if (activeCategory === '短剧漫剧') {
+    if (activeCategory === '短剧漫剧') {
       setActiveCategory('all');
     }
   };
@@ -524,6 +520,7 @@ export function HomePage({
           >
             <Plus size={16} aria-hidden="true" />
             <span>新建画布</span>
+            <ArrowRight size={14} className="mc-home-rail-create-arrow" aria-hidden="true" />
           </button>
 
           <button
@@ -544,6 +541,17 @@ export function HomePage({
           >
             <ImagePlus size={16} aria-hidden="true" />
             <span>制图工作台</span>
+            <em className="mc-home-rail-badge">新</em>
+          </button>
+
+          <button
+            type="button"
+            className={`mc-home-rail-item is-featured${activeView === 'dramaStudio' ? ' is-active' : ''}`}
+            aria-current={activeView === 'dramaStudio' ? 'page' : undefined}
+            onClick={() => selectView('dramaStudio')}
+          >
+            <Film size={16} aria-hidden="true" />
+            <span>短漫剧工作台</span>
             <em className="mc-home-rail-badge">新</em>
           </button>
 
@@ -689,6 +697,11 @@ export function HomePage({
       </Drawer>
 
       <div className="mc-home-workspace">
+        <div className="mc-home-ambient-bg" aria-hidden="true">
+          <span className="mc-home-ambient-orb is-a" />
+          <span className="mc-home-ambient-orb is-b" />
+          <span className="mc-home-ambient-orb is-c" />
+        </div>
         <header className="mc-home-topbar">
           <div className="mc-home-topbar-left">
             <button
@@ -716,8 +729,8 @@ export function HomePage({
               <button
                 type="button"
                 role="tab"
-                aria-selected={activeView === 'studio' && topMode === 'drama'}
-                className={activeView === 'studio' && topMode === 'drama' ? 'is-active' : undefined}
+                aria-selected={activeView === 'dramaStudio'}
+                className={activeView === 'dramaStudio' ? 'is-active' : undefined}
                 onClick={() => handleTopModeClick('drama')}
               >
                 短漫剧工作台
@@ -791,8 +804,20 @@ export function HomePage({
             <HomeImageStudioView
               galleryState={galleryState}
               imageStudio={imageStudio}
-              busy={creatingCanvas}
-              onLaunchCanvas={triggerCreateCanvas}
+              userId={account?.user?.id}
+              galleryRefreshKey={galleryRefreshKey}
+              onRequestLogin={() => account?.onRequestLogin()}
+              onViewAllAssets={() => selectView('assets')}
+              onBackToStudio={() => selectView('studio')}
+              onNavigate={onNavigate}
+            />
+          ) : activeView === 'dramaStudio' ? (
+            <HomeDramaStudioView
+              imageStudio={imageStudio}
+              userId={account?.user?.id}
+              galleryRefreshKey={galleryRefreshKey}
+              onRequestLogin={() => account?.onRequestLogin()}
+              onViewAllAssets={() => selectView('assets')}
               onBackToStudio={() => selectView('studio')}
               onNavigate={onNavigate}
             />
@@ -841,7 +866,7 @@ export function HomePage({
                       ? '短漫剧工作台 · 从分镜 Skill 开始创作'
                       : '选一个 Skill 开始创作，点击下方卡片预览结构或直接使用'}
                   </p>
-                  {continueProject && continueHref && (
+                  {continueProject && continueHref ? (
                     <AppLink
                       className="mc-home-continue-pill"
                       to={continueHref}
@@ -849,8 +874,19 @@ export function HomePage({
                     >
                       <GitBranch size={14} aria-hidden="true" />
                       <span>继续「{continueProject.name}」</span>
-                      <ArrowRight size={14} aria-hidden="true" />
+                      <ArrowRight size={14} className="mc-home-pill-arrow" aria-hidden="true" />
                     </AppLink>
+                  ) : (
+                    <button
+                      type="button"
+                      className="mc-home-continue-pill"
+                      disabled={creatingCanvas}
+                      onClick={() => triggerCreateCanvas({ name: '未命名画布' })}
+                    >
+                      <GitBranch size={14} aria-hidden="true" />
+                      <span>进入自由画布</span>
+                      <ArrowRight size={14} className="mc-home-pill-arrow" aria-hidden="true" />
+                    </button>
                   )}
                 </div>
 
@@ -944,82 +980,19 @@ export function HomePage({
                   <div className="mc-home-composer-bar">
                     <div className="mc-home-composer-actions">
                       {imageStudio && (
-                        <div className="mc-home-model-picker">
-                          <Select
-                            className="mc-home-model-select"
-                            aria-label="选择图片模型"
-                            showSearch
-                            optionFilterProp="label"
-                            size="small"
-                            variant="borderless"
-                            loading={imageStudio.modelsLoading}
-                            value={imageStudio.selectedModelKey}
-                            placeholder={
-                              imageStudio.modelsLoading
-                                ? '加载模型…'
-                                : imageStudio.modelsError
-                                  ? '模型加载失败'
-                                  : account?.user
-                                    ? '无可用图片模型'
-                                    : '登录后选模型'
-                            }
-                            popupMatchSelectWidth={280}
-                            options={modelOptions}
-                            onChange={(val) => imageStudio.setSelectedModelKey(val)}
-                            optionRender={(option) => {
-                              const model = option.data.model;
-                              return (
-                                <div className="mc-home-model-option">
-                                  <span className="mc-home-model-option-name">
-                                    {model.recommended && (
-                                      <Star size={11} aria-hidden="true" className="is-rec" />
-                                    )}
-                                    <span>{model.name}</span>
-                                  </span>
-                                  {model.group && (
-                                    <span className="mc-home-model-option-group">
-                                      {model.group}
-                                    </span>
-                                  )}
-                                </div>
-                              );
-                            }}
-                            notFoundContent={
-                              account?.user ? (
-                                <div className="mc-home-model-empty">
-                                  <span>{imageStudio.modelsError ?? '暂无可用图片模型'}</span>
-                                  <AppLink
-                                    to={appPaths.settings()}
-                                    onClick={(event) => onNavigate?.(appPaths.settings(), event)}
-                                  >
-                                    前往设置
-                                  </AppLink>
-                                </div>
-                              ) : (
-                                <button
-                                  type="button"
-                                  className="mc-home-model-login-btn"
-                                  onClick={() => account?.onRequestLogin()}
-                                >
-                                  登录后加载模型
-                                </button>
-                              )
-                            }
-                          />
-                          {account?.user && (
-                            <Tooltip title="刷新模型列表">
-                              <button
-                                type="button"
-                                className="mc-home-model-refresh"
-                                aria-label="刷新模型列表"
-                                disabled={imageStudio.modelsLoading}
-                                onClick={imageStudio.refreshModels}
-                              >
-                                <RefreshCw size={12} aria-hidden="true" />
-                              </button>
-                            </Tooltip>
-                          )}
-                        </div>
+                        <HomeComposerModelPopover
+                          mediaKind={activeModelKind}
+                          models={activeModels}
+                          selectedModel={activeSelectedModel}
+                          selectedModelKey={activeSelectedModelKey}
+                          loading={imageStudio.modelsLoading}
+                          error={imageStudio.modelsError}
+                          signedIn={Boolean(account?.user)}
+                          onSelectModel={handleSelectModel}
+                          onRefresh={imageStudio.refreshModels}
+                          onRequestLogin={() => account?.onRequestLogin()}
+                          onNavigate={onNavigate}
+                        />
                       )}
 
                       <div className="mc-home-tool-pill-group">
@@ -1233,7 +1206,7 @@ export function HomePage({
                             <p className="mc-home-popover-title">画面比例</p>
                             <div className="mc-home-ratio-grid">
                               {HOME_ASPECT_RATIOS.map((ratio) => {
-                                const meta = RATIO_META[ratio];
+                                const meta = HOME_RATIO_META[ratio];
                                 const active = activeAspectRatio === ratio;
                                 return (
                                   <button
@@ -1272,7 +1245,7 @@ export function HomePage({
                         </button>
                       </Popover>
 
-                      {imageStudio && (
+                      {imageStudio && activeModelKind === 'image' && (
                         <Popover
                           open={resolutionPopoverOpen}
                           onOpenChange={setResolutionPopoverOpen}
@@ -1286,7 +1259,7 @@ export function HomePage({
                             <div className="mc-home-popover-card" role="group" aria-label="清晰度">
                               <p className="mc-home-popover-title">清晰度</p>
                               <div className="mc-home-resolution-grid">
-                                {RESOLUTION_META.map((item) => {
+                                {HOME_RESOLUTION_META.map((item) => {
                                   const selected = (activeResolution ?? '') === item.value;
                                   return (
                                     <button
@@ -1374,16 +1347,6 @@ export function HomePage({
                       'aria-label': '关闭生成错误提示',
                       onClose: imageStudio.clearSubmitError,
                     }}
-                  />
-                )}
-
-                {imageStudio && imageStudio.jobs.length > 0 && (
-                  <HomeGenerationResults
-                    jobs={imageStudio.jobs}
-                    onUseAsReference={(asset) => imageStudio.attachExistingAsset(asset)}
-                    onCancelJob={(runId) => void imageStudio.cancelJob(runId)}
-                    onRemoveJob={imageStudio.removeJob}
-                    onNavigate={onNavigate}
                   />
                 )}
               </section>
@@ -1608,6 +1571,17 @@ export function HomePage({
             </>
           )}
         </main>
+
+        {activeView === 'studio' && imageStudio && imageStudio.jobs.length > 0 && (
+          <HomeGenerationResults
+            layout="sideStack"
+            jobs={imageStudio.jobs}
+            onUseAsReference={(asset) => imageStudio.attachExistingAsset(asset)}
+            onCancelJob={(runId) => void imageStudio.cancelJob(runId)}
+            onRemoveJob={imageStudio.removeJob}
+            onNavigate={onNavigate}
+          />
+        )}
       </div>
 
       {/* 公开模板详情弹窗 */}

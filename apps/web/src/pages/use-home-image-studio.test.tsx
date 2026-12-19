@@ -12,7 +12,12 @@ import {
   workspacePreferenceDefaults,
 } from '../state/workspace-preferences';
 import type { ModelEntry } from '../workspace/contracts';
-import { modelSelectionKey, sortImageModels, useHomeImageStudio } from './use-home-image-studio';
+import {
+  modelSelectionKey,
+  sortImageModels,
+  sortModelsByMediaType,
+  useHomeImageStudio,
+} from './use-home-image-studio';
 
 function makeWrapper() {
   const client = new QueryClient({
@@ -53,8 +58,17 @@ describe('useHomeImageStudio helpers', () => {
       makeModel({ id: 'img-b', name: 'Bravo', group: 'alpha' }),
       makeModel({ id: 'img-rec-2', name: 'Rec 2', recommended: true, recommendedOrder: 2 }),
       makeModel({ id: 'img-rec-1', name: 'Rec 1', recommended: true, recommendedOrder: 1 }),
+      makeModel({ id: 'vid-1', name: 'Seedance 2.5', mediaTypes: ['video'], group: 'video' }),
+      makeModel({
+        id: 'vid-rec',
+        name: 'Wan 3',
+        mediaTypes: ['video'],
+        recommended: true,
+        recommendedOrder: 1,
+      }),
     ];
     expect(sortImageModels(models).map((m) => m.id)).toEqual(['img-rec-1', 'img-rec-2', 'img-b']);
+    expect(sortModelsByMediaType(models, 'video').map((m) => m.id)).toEqual(['vid-rec', 'vid-1']);
     expect(modelSelectionKey({ id: 'm1', credentialId: 'c1' })).not.toBe(
       modelSelectionKey({ id: 'm1', credentialId: 'c2' }),
     );
@@ -146,6 +160,20 @@ describe('useHomeImageStudio hook', () => {
               credentialId: 'cred-best',
               recommended: true,
               recommendedOrder: 1,
+            }),
+            makeModel({
+              id: 'vid-a',
+              name: 'Seedance 2.5',
+              mediaTypes: ['video'],
+              credentialId: 'cred-vid-a',
+              recommended: true,
+              recommendedOrder: 1,
+            }),
+            makeModel({
+              id: 'vid-b',
+              name: 'Wan 3',
+              mediaTypes: ['video'],
+              credentialId: 'cred-vid-b',
             }),
           ],
         });
@@ -242,6 +270,17 @@ describe('useHomeImageStudio hook', () => {
 
       await waitFor(() => expect(result.current.models).toHaveLength(2));
       expect(result.current.selectedModel?.id).toBe('img-best');
+      expect(result.current.videoModels?.map((m) => m.id)).toEqual(['vid-a', 'vid-b']);
+      expect(result.current.selectedVideoModel?.id).toBe('vid-a');
+
+      // 独立切换视频模型并验证持久化不影响图片模型选择
+      act(() => {
+        result.current.setSelectedVideoModelKey?.(
+          modelSelectionKey({ id: 'vid-b', credentialId: 'cred-vid-b' }),
+        );
+      });
+      expect(result.current.selectedVideoModel?.id).toBe('vid-b');
+      expect(result.current.selectedModel?.id).toBe('img-best');
 
       const file = new File([new Uint8Array([137, 80, 78, 71])], 'ref.png', {
         type: 'image/png',
@@ -299,5 +338,142 @@ describe('useHomeImageStudio hook', () => {
     } finally {
       globalThis.XMLHttpRequest = origXhr;
     }
+  });
+
+  it('submits a 45s video generation job into videoJobs without mixing into image jobs', async () => {
+    persistAuthSession({
+      user: {
+        id: 'user-1',
+        email: 'sui@example.com',
+        displayName: 'Sui',
+        role: 'user',
+        createdAt: '2026-12-01T00:00:00.000Z',
+      },
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    });
+
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const path = new URL(url, 'http://localhost:3000').pathname;
+      const method = init?.method ?? 'GET';
+      const parsedBody =
+        typeof init?.body === 'string' ? (JSON.parse(init.body) as unknown) : undefined;
+      calls.push({ method, path, body: parsedBody });
+
+      if (path === '/v1/models') {
+        return jsonResponse({
+          models: [
+            makeModel({
+              id: 'seedance-2.5',
+              name: 'Seedance 2.5',
+              mediaTypes: ['video'],
+              credentialId: 'cred-vid-1',
+            }),
+          ],
+        });
+      }
+      if (path === '/v1/projects' && method === 'POST') {
+        return jsonResponse({
+          project: {
+            id: 'proj-wb-vid',
+            name: '首页工作台出图',
+            createdAt: '2026-12-19T00:00:00.000Z',
+            updatedAt: '2026-12-19T00:00:00.000Z',
+          },
+        });
+      }
+      if (path === '/v1/projects/proj-wb-vid/canvas' && method === 'PATCH') {
+        return jsonResponse({
+          canvas: {
+            ...(parsedBody as Record<string, unknown>),
+            revision: 1,
+          },
+        });
+      }
+      if (/^\/v1\/nodes\/home_vid_.+\/runs$/.test(path) && method === 'POST') {
+        return jsonResponse(
+          {
+            run: {
+              id: 'run-vid-1',
+              projectId: 'proj-wb-vid',
+              targetNodeId: path.split('/')[3],
+              status: 'succeeded',
+              progress: 100,
+              result: {
+                asset: {
+                  assetId: 'asset-vid-1',
+                  version: 1,
+                  mimeType: 'video/mp4',
+                  sizeBytes: 9876,
+                  contentUrl: '/v1/assets/asset-vid-1/versions/1/content',
+                },
+              },
+            },
+          },
+          202,
+        );
+      }
+      return jsonResponse({ error: `unexpected ${method} ${path}` }, 404);
+    });
+    vi.stubGlobal('fetch', fetcher);
+
+    const { result } = renderHook(() => useHomeImageStudio({ userId: 'user-1' }), {
+      wrapper: makeWrapper(),
+    });
+
+    await waitFor(() => expect(result.current.videoModels).toHaveLength(1));
+
+    act(() => {
+      result.current.attachExistingAsset({
+        id: 'asset-ref-img',
+        name: 'hero.png',
+        mediaType: 'image',
+        mimeType: 'image/png',
+        sizeBytes: 100,
+        latestVersion: 1,
+        status: 'ready',
+        contentUrl: '/v1/assets/asset-ref-img/versions/1/content',
+        tags: [],
+      });
+    });
+
+    let ok = false;
+    await act(async () => {
+      ok =
+        (await result.current.generateVideo?.({
+          prompt: '镜头缓缓推进雨夜长街 @图1',
+          aspectRatio: '16:9',
+          resolution: '720p',
+          duration: 45,
+          referenceMode: 'omni',
+        })) ?? false;
+    });
+
+    expect(ok).toBe(true);
+    expect(result.current.jobs).toHaveLength(0);
+    expect(result.current.videoJobs).toHaveLength(1);
+    expect(result.current.videoJobs?.[0]?.duration).toBe(45);
+    expect(result.current.videoJobs?.[0]?.resultAsset?.mediaType).toBe('video');
+
+    const runCall = calls.find(
+      (c) => c.method === 'POST' && /^\/v1\/nodes\/home_vid_.+\/runs$/.test(c.path),
+    );
+    expect(runCall?.body).toMatchObject({
+      modelAlias: 'seedance-2.5',
+      credentialId: 'cred-vid-1',
+      parameters: {
+        aspectRatio: '16:9',
+        resolution: '720p',
+        duration: 45,
+      },
+    });
+    const patchCall = calls.find(
+      (c) => c.method === 'PATCH' && c.path === '/v1/projects/proj-wb-vid/canvas',
+    );
+    const patchedCanvas = patchCall?.body as {
+      edges: Array<{ targetHandle: string }>;
+    };
+    expect(patchedCanvas.edges[0]?.targetHandle).toBe('input:referenceImage');
   });
 });

@@ -161,10 +161,46 @@ describe('HomePage', () => {
     expect(parsed.nodes.length).toBeGreaterThanOrEqual(2);
   });
 
-  it('opens the embedded Image Studio view, switches modes, and creates a preset canvas', async () => {
+  it('opens the embedded Image Studio view with MJ single-image mode and generates directly without entering canvas', async () => {
     const user = userEvent.setup();
     const onCreateCanvas = vi.fn();
-    render(<HomePage onCreateCanvas={onCreateCanvas} />);
+    const generateImage = vi.fn<HomeImageStudioController['generateImage']>(async () => true);
+    const model = {
+      id: 'midjourney-v8',
+      name: 'Midjourney V8',
+      mediaTypes: ['image' as const],
+      group: 'MJ',
+      credentialId: 'cred-mj-1',
+      available: true,
+      availability: 'available' as const,
+    };
+    const imageStudio: HomeImageStudioController = {
+      models: [model],
+      modelsLoading: false,
+      modelsError: null,
+      selectedModelKey: 'cred-mj-1\u0000midjourney-v8',
+      selectedModel: model,
+      setSelectedModelKey: vi.fn(),
+      refreshModels: vi.fn(),
+      tempFiles: [],
+      uploadTempFiles: vi.fn(async () => undefined),
+      attachExistingAsset: vi.fn(),
+      removeTempFile: vi.fn(),
+      clearTempFiles: vi.fn(),
+      jobs: [],
+      submitting: false,
+      submitError: null,
+      clearSubmitError: vi.fn(),
+      generateImage,
+      cancelJob: vi.fn(async () => undefined),
+      removeJob: vi.fn(),
+    };
+
+    render(
+      <AccountProvider value={makeAccountActions()}>
+        <HomePage imageStudio={imageStudio} onCreateCanvas={onCreateCanvas} />
+      </AccountProvider>,
+    );
 
     await user.click(
       within(screen.getByRole('navigation', { name: '工作台导航' })).getByRole('button', {
@@ -172,16 +208,28 @@ describe('HomePage', () => {
       }),
     );
     expect(screen.getByRole('heading', { level: 1, name: '制图工作台' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'MJ 单图直出' })).toBeVisible();
+    expect(screen.getByRole('button', { name: '图生图编辑' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: '创建出图画布并进入' })).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: '图生图编辑' }));
-    await user.click(screen.getByRole('button', { name: '创建出图画布并进入' }));
+    await user.click(screen.getByRole('button', { name: '选择画面比例，当前 16:9' }));
+    const ratioGroup = await screen.findByRole('group', { name: '画面比例' });
+    await user.click(within(ratioGroup).getByRole('button', { name: /3:4/ }));
 
-    expect(onCreateCanvas).toHaveBeenCalledTimes(1);
-    const payload = onCreateCanvas.mock.calls[0]![0];
-    expect(payload.name).toBe('制图 · 图生图编辑');
-    const parsed = canvasDocumentSchema.parse(payload.initialCanvas);
-    expect(parsed.nodes).toHaveLength(2);
-    expect(parsed.edges[0]?.targetHandle).toBe('input:imageEdit');
+    await user.click(screen.getByRole('button', { name: '选择清晰度，当前 默认' }));
+    const resGroup = await screen.findByRole('group', { name: '清晰度' });
+    await user.click(within(resGroup).getByRole('button', { name: /2K/ }));
+
+    await user.type(screen.getByRole('textbox', { name: '制图画面提示词' }), '赛博雨夜猫咪');
+    await user.click(screen.getByRole('button', { name: '直接生成图片' }));
+
+    expect(generateImage).toHaveBeenCalledTimes(1);
+    const callArg = generateImage.mock.calls[0]![0];
+    expect(callArg.prompt).toContain('赛博雨夜猫咪');
+    expect(callArg.prompt).toContain('Midjourney');
+    expect(callArg.aspectRatio).toBe('3:4');
+    expect(callArg.resolution).toBe('2K');
+    expect(onCreateCanvas).not.toHaveBeenCalled();
   });
 
   it('opens FAQ modal with shared copy and renders gallery in Assets view', async () => {
@@ -456,12 +504,307 @@ describe('HomePage', () => {
     // 打开底栏「技能」Popover，按「图片」筛选并切换到另一个 Skill
     await user.click(within(composer).getByRole('button', { name: '角色纯白底三视图与换装' }));
     const skillPopover = await screen.findByRole('region', { name: '选择技能' });
-    await user.click(within(skillPopover).getByRole('button', { name: /图片 \(9\)/ }));
+    await user.click(within(skillPopover).getByRole('button', { name: /图片 \(10\)/ }));
     await user.click(within(skillPopover).getByRole('button', { name: /爆款短视频吸睛封面/ }));
     expect(within(composer).getByText('爆款短视频吸睛封面')).toBeVisible();
 
     // 可通过底栏清除按钮移除已选 Skill
     await user.click(within(composer).getByRole('button', { name: '移除已选技能' }));
     expect(within(composer).queryByText('爆款短视频吸睛封面')).not.toBeInTheDocument();
+  });
+
+  it('switches the model popover between image and video models based on selected skill and passes the chosen video model to the draft canvas', async () => {
+    const user = userEvent.setup();
+    const onCreateCanvas = vi.fn();
+    const setSelectedModelKey = vi.fn();
+    const setSelectedVideoModelKey = vi.fn();
+    const imgModelA = {
+      id: 'flux-schnell',
+      name: 'Flux Schnell',
+      mediaTypes: ['image' as const],
+      group: 'NB生图',
+      credentialId: 'cred-img-1',
+      available: true,
+      availability: 'available' as const,
+    };
+    const imgModelB = {
+      id: 'gpt-image-2',
+      name: 'GPT Image 2',
+      mediaTypes: ['image' as const],
+      group: '官方',
+      credentialId: 'cred-img-2',
+      available: true,
+      availability: 'available' as const,
+    };
+    const vidModelA = {
+      id: 'seedance-2.5',
+      name: 'Seedance 2.5',
+      mediaTypes: ['video' as const],
+      group: '视频组',
+      credentialId: 'cred-vid-1',
+      available: true,
+      availability: 'available' as const,
+      recommended: true,
+      recommendedOrder: 1,
+    };
+    const vidModelB = {
+      id: 'wan-3',
+      name: 'Wan 3',
+      mediaTypes: ['video' as const],
+      group: '视频组',
+      credentialId: 'cred-vid-2',
+      available: true,
+      availability: 'available' as const,
+    };
+
+    const imageStudio: HomeImageStudioController = {
+      models: [imgModelA, imgModelB],
+      videoModels: [vidModelA, vidModelB],
+      modelsLoading: false,
+      modelsError: null,
+      selectedModelKey: 'cred-img-1\u0000flux-schnell',
+      selectedModel: imgModelA,
+      setSelectedModelKey,
+      selectedVideoModelKey: 'cred-vid-2\u0000wan-3',
+      selectedVideoModel: vidModelB,
+      setSelectedVideoModelKey,
+      refreshModels: vi.fn(),
+      tempFiles: [],
+      uploadTempFiles: vi.fn(async () => undefined),
+      attachExistingAsset: vi.fn(),
+      removeTempFile: vi.fn(),
+      clearTempFiles: vi.fn(),
+      jobs: [],
+      submitting: false,
+      submitError: null,
+      clearSubmitError: vi.fn(),
+      generateImage: vi.fn(async () => true),
+      cancelJob: vi.fn(async () => undefined),
+      removeJob: vi.fn(),
+    };
+
+    render(
+      <AccountProvider value={makeAccountActions()}>
+        <HomePage imageStudio={imageStudio} onCreateCanvas={onCreateCanvas} />
+      </AccountProvider>,
+    );
+
+    const composer = screen.getByRole('region', { name: '快捷创作台' });
+
+    // 默认未选 Skill：显示图片模型与清晰度
+    expect(within(composer).getByRole('button', { name: '选择图片模型' })).toBeVisible();
+    expect(within(composer).getByRole('button', { name: /选择清晰度/ })).toBeVisible();
+
+    await user.click(within(composer).getByRole('button', { name: '选择图片模型' }));
+    const imageList = await screen.findByRole('region', { name: '图片模型列表' });
+    await user.click(within(imageList).getByRole('button', { name: /GPT Image 2/ }));
+    expect(setSelectedModelKey).toHaveBeenCalledWith('cred-img-2\u0000gpt-image-2');
+
+    // 选择视频 Skill：自动切换为视频模型并隐藏图片清晰度按钮
+    await user.click(screen.getByRole('button', { name: '使用 短剧分镜动作导演' }));
+    expect(within(composer).getByRole('button', { name: '选择视频模型' })).toBeVisible();
+    expect(
+      within(composer).queryByRole('button', { name: '选择图片模型' }),
+    ).not.toBeInTheDocument();
+    expect(within(composer).queryByRole('button', { name: /选择清晰度/ })).not.toBeInTheDocument();
+
+    await user.click(within(composer).getByRole('button', { name: '选择视频模型' }));
+    const videoList = await screen.findByRole('region', { name: '视频模型列表' });
+    await user.click(within(videoList).getByRole('button', { name: /Seedance 2\.5/ }));
+    expect(setSelectedVideoModelKey).toHaveBeenCalledWith('cred-vid-1\u0000seedance-2.5');
+
+    // 提交创建视频画布：携带当前选中的视频模型 alias 与 credentialId
+    await user.click(screen.getByRole('button', { name: '创建画布并进入' }));
+    expect(onCreateCanvas).toHaveBeenCalledTimes(1);
+    const createdCanvas = canvasDocumentSchema.parse(
+      onCreateCanvas.mock.calls[0]![0].initialCanvas,
+    );
+    const videoNode = createdCanvas.nodes.find(
+      (n) => n.data.mediaType === 'video' && n.data.mode === 'generate',
+    );
+    expect(videoNode?.data.modelAlias).toBe('wan-3');
+    expect(videoNode?.data.credentialId).toBe('cred-vid-2');
+
+    // 清除视频 Skill：自动切回图片模型与清晰度按钮
+    await user.click(within(composer).getByRole('button', { name: '移除已选技能' }));
+    expect(within(composer).getByRole('button', { name: '选择图片模型' })).toBeVisible();
+    expect(within(composer).getByRole('button', { name: /选择清晰度/ })).toBeVisible();
+  });
+
+  it('shows generation jobs in a right-side stacked dock with latest on top and opens all jobs in a modal', async () => {
+    const user = userEvent.setup();
+    const model = {
+      id: 'flux-schnell',
+      name: 'Flux Schnell',
+      mediaTypes: ['image' as const],
+      group: 'default',
+      credentialId: 'cred-1',
+      available: true,
+      availability: 'available' as const,
+    };
+    const imageStudio: HomeImageStudioController = {
+      models: [model],
+      modelsLoading: false,
+      modelsError: null,
+      selectedModelKey: 'cred-1\u0000flux-schnell',
+      selectedModel: model,
+      setSelectedModelKey: vi.fn(),
+      refreshModels: vi.fn(),
+      tempFiles: [],
+      uploadTempFiles: vi.fn(async () => undefined),
+      attachExistingAsset: vi.fn(),
+      removeTempFile: vi.fn(),
+      clearTempFiles: vi.fn(),
+      jobs: [
+        {
+          runId: 'run-latest',
+          projectId: 'proj-wb-1',
+          nodeId: 'home_img_3',
+          modelName: 'Latest Model',
+          modelAlias: 'latest-model',
+          prompt: '最新作品',
+          status: 'running',
+          progress: 60,
+          createdAt: '2026-12-19T03:00:00.000Z',
+        },
+        {
+          runId: 'run-prev-1',
+          projectId: 'proj-wb-1',
+          nodeId: 'home_img_2',
+          modelName: 'Older Model 1',
+          modelAlias: 'older-1',
+          prompt: '历史作品 1',
+          status: 'failed',
+          progress: 0,
+          error: '超时',
+          createdAt: '2026-12-19T02:00:00.000Z',
+        },
+        {
+          runId: 'run-prev-2',
+          projectId: 'proj-wb-1',
+          nodeId: 'home_img_1',
+          modelName: 'Older Model 2',
+          modelAlias: 'older-2',
+          prompt: '历史作品 2',
+          status: 'cancelled',
+          progress: 0,
+          createdAt: '2026-12-19T01:00:00.000Z',
+        },
+      ],
+      submitting: false,
+      submitError: null,
+      clearSubmitError: vi.fn(),
+      generateImage: vi.fn(async () => true),
+      cancelJob: vi.fn(async () => undefined),
+      removeJob: vi.fn(),
+    };
+
+    render(<HomePage imageStudio={imageStudio} />);
+
+    // 无最近项目时仍展示中间「进入自由画布」入口
+    expect(screen.getByRole('button', { name: '进入自由画布' })).toBeVisible();
+
+    const dock = screen.getByRole('region', { name: '本次生成结果' });
+    expect(within(dock).getByText('Latest Model')).toBeVisible();
+    expect(within(dock).getByRole('button', { name: /查看历史记录 Older Model 1/ })).toBeVisible();
+    expect(within(dock).getByRole('button', { name: /查看历史记录 Older Model 2/ })).toBeVisible();
+
+    await user.click(within(dock).getByRole('button', { name: '查看全部生成结果' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('全部生成结果（3）')).toBeInTheDocument();
+    expect(within(dialog).getByText('Latest Model')).toBeInTheDocument();
+    expect(within(dialog).getByText('Older Model 1')).toBeInTheDocument();
+    expect(within(dialog).getByText('Older Model 2')).toBeInTheDocument();
+  });
+
+  it('opens the double-column Drama Studio from the left rail below Image Studio with 45s duration and no API key setup', async () => {
+    const user = userEvent.setup();
+    const generateVideo = vi.fn(async () => true);
+    const videoModel = {
+      id: 'seedance-2.5',
+      name: 'Seedance 2.5',
+      mediaTypes: ['video' as const],
+      group: '视频组',
+      credentialId: 'cred-vid-1',
+      available: true,
+      availability: 'available' as const,
+    };
+    const imageStudio: HomeImageStudioController = {
+      models: [],
+      videoModels: [videoModel],
+      modelsLoading: false,
+      modelsError: null,
+      selectedModelKey: undefined,
+      selectedModel: null,
+      setSelectedModelKey: vi.fn(),
+      selectedVideoModelKey: 'cred-vid-1\u0000seedance-2.5',
+      selectedVideoModel: videoModel,
+      setSelectedVideoModelKey: vi.fn(),
+      refreshModels: vi.fn(),
+      tempFiles: [],
+      uploadTempFiles: vi.fn(async () => undefined),
+      attachExistingAsset: vi.fn(),
+      removeTempFile: vi.fn(),
+      clearTempFiles: vi.fn(),
+      jobs: [],
+      videoJobs: [],
+      submitting: false,
+      submitError: null,
+      clearSubmitError: vi.fn(),
+      generateImage: vi.fn(async () => true),
+      generateVideo,
+      cancelJob: vi.fn(async () => undefined),
+      removeJob: vi.fn(),
+    };
+
+    render(
+      <AccountProvider value={makeAccountActions()}>
+        <HomePage imageStudio={imageStudio} />
+      </AccountProvider>,
+    );
+
+    const railNav = screen.getByRole('navigation', { name: '工作台导航' });
+    const railButtons = within(railNav).getAllByRole('button');
+    const imageStudioIndex = railButtons.findIndex((btn) =>
+      btn.textContent?.includes('制图工作台'),
+    );
+    const dramaStudioIndex = railButtons.findIndex((btn) =>
+      btn.textContent?.includes('短漫剧工作台'),
+    );
+    expect(imageStudioIndex).toBeGreaterThanOrEqual(0);
+    expect(dramaStudioIndex).toBe(imageStudioIndex + 1);
+
+    await user.click(railButtons[dramaStudioIndex]!);
+    expect(screen.getByRole('region', { name: '短漫剧创作参数' })).toBeVisible();
+    expect(screen.getByRole('region', { name: '视频放映舞台' })).toBeVisible();
+    expect(screen.queryByText(/配置密钥/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '选择视频模型' })).toBeVisible();
+
+    await user.click(
+      within(screen.getByRole('group', { name: '视频画幅比例' })).getByRole('button', {
+        name: '9:16',
+      }),
+    );
+    await user.click(
+      within(screen.getByRole('group', { name: '视频清晰度' })).getByRole('button', {
+        name: '1080p',
+      }),
+    );
+    await user.click(
+      within(screen.getByRole('group', { name: '镜头时长档位' })).getByRole('button', {
+        name: '45s',
+      }),
+    );
+    expect(screen.getByText('1080p / 9:16 / 45s')).toBeVisible();
+
+    await user.type(screen.getByRole('textbox', { name: '运镜与动作描述' }), '雨夜长镜头推进');
+    await user.click(screen.getByRole('button', { name: '生成视频' }));
+    expect(generateVideo).toHaveBeenCalledWith({
+      prompt: '雨夜长镜头推进',
+      aspectRatio: '9:16',
+      resolution: '1080p',
+      duration: 45,
+      referenceMode: 'omni',
+    });
   });
 });

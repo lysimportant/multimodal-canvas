@@ -1,87 +1,120 @@
-import type { CanvasDocument } from '@multimodal-canvas/domain';
 import { Button } from '@multimodal-canvas/ui';
-import { Alert, Select, Tooltip } from 'antd';
+import { Alert, Dropdown, Popover, Tooltip } from 'antd';
 import {
   ArrowLeft,
-  ArrowRight,
+  ArrowUp,
+  Check,
   FileText,
   ImagePlus,
+  Images,
   LayoutGrid,
   Loader2,
+  Palette,
   Plus,
-  RefreshCw,
   Sparkles,
-  Star,
   Wand2,
   X,
 } from 'lucide-react';
 import { useMemo, useRef, useState, type MouseEvent } from 'react';
 
 import { useImeDraft } from '../ime';
-import { AppLink, appPaths } from '../routing';
+import { HomeComposerAssetPopover } from './HomeComposerAssetPopover';
+import { HomeComposerModelPopover } from './HomeComposerModelPopover';
 import { HomeGallery, type HomeGalleryState } from './HomeGallery';
 import { HomeGenerationResults } from './HomeGenerationResults';
 import {
-  buildImageStudioCanvasDocument,
   HOME_ASPECT_RATIOS,
+  HOME_RATIO_META,
+  HOME_RESOLUTION_META,
   HOME_STYLE_OPTIONS,
   type HomeImageStudioMode,
 } from './home-templates';
-import { modelSelectionKey, type HomeImageStudioController } from './use-home-image-studio';
-
-const RESOLUTION_OPTIONS = ['', '1K', '2K', '4K'] as const;
+import type { HomeImageStudioController } from './use-home-image-studio';
 
 const IMAGE_MODE_META: Record<
   HomeImageStudioMode,
-  { label: string; description: string; samplePrompt: string }
+  {
+    label: string;
+    description: string;
+    placeholder: string;
+    samplePrompt: string;
+    directive: string;
+  }
 > = {
+  mjSingle: {
+    label: 'MJ 单图直出',
+    description: '专为 Midjourney 及高清图片模型设计的电影级单图直出，无需进入画布。',
+    placeholder: '输入一句话画面想法，例如：雨夜霓虹街角打伞回眸的少女，电影宽银幕光影…',
+    samplePrompt:
+      '雨夜霓虹街角，打透明雨伞回眸的短发少女，湿润柏油路倒映暖金与青蓝霓虹，电影宽银幕侧逆光，细腻胶片颗粒，无文字无水印。',
+    directive:
+      'Midjourney 电影级单图摄影与视觉表达：{{input}}。强化主体视觉焦点与前中远景纵深层次，电影级冷暖侧逆光与细腻空气体积感，真实胶片颗粒与精致材质肌理，构图高级克制，纯净画面无文字无水印。',
+  },
   t2i: {
     label: '文生图',
     description: '从文字描述直接构建单张高清画面或关键帧。',
+    placeholder: '描述画面主体、环境光影与氛围，例如：黄昏雨后的青石巷弄，暖黄灯笼倒映积水…',
     samplePrompt: '黄昏雨后的青石巷弄，暖黄灯笼倒映在积水路面，电影级侧逆光，无文字无水印。',
+    directive: '高清视觉画面：{{input}}。主体清晰，光影层次自然细腻，材质真实，无文字无水印。',
   },
   edit: {
     label: '图生图编辑',
-    description: '上传临时参考图后直接调用模型精修，或建画布继续连线。',
+    description: '上传临时参考图或从个人资产选取原图，直接调用模型精修。',
+    placeholder: '说明想修改的光影、服装或局部细节，例如：保持人物脸型不变，改为冷色月光细雨…',
     samplePrompt: '保持原图人物面部骨相与姿态不变，将背景光线改为冷色月光并增加细雨氛围。',
+    directive:
+      '基于参考图精准编辑：{{input}}。严格保持原图主体面部结构、身份特征与比例不变，过渡自然无拼接痕迹。',
   },
   turnaround: {
     label: '角色三视图',
     description: '16:9 纯白底左中右协调取景（胸像 / 肩线穿着 / 完整背面）。',
+    placeholder: '描述角色外观与服饰设定，例如：黑发清冷剑客，月白暗纹交领长袍，束发玉簪…',
     samplePrompt:
       '16:9 纯白背景（#FFFFFF）三栏人物参考页：左正面平视胸像，中肩线水平裁切正面穿着（无头颈），右完整正后方全身，同尺度水平对齐，无标签无边框。',
+    directive:
+      '16:9 纯白背景（#FFFFFF）三块独立协调取景的人物参考页，角色设定：{{input}}。左栏为唯一正面平视居中头顶至胸口肖像（头顶留白），中栏为沿衣料肩线水平裁切的正面穿着栏（无头颈发丝），右栏为带完整头部的正后方全身。正背同身高同尺度同站姿，肩线/腰线/足底水平对齐，双手自然下垂，无分隔线无外框无文字。',
   },
   emptyScene: {
     label: '平视空场单视角',
-    description: '生成几何合理、无人物的 16:9 单视角空场母版，供分镜和视频直连。',
+    description: '生成几何合理、无人物的 16:9 单视角空场母版，供后续分镜与视频复用。',
+    placeholder: '描述室内外空间与光向，例如：极简现代客厅，左侧落地窗午后暖阳，浅灰布艺沙发…',
     samplePrompt:
       '16:9 平视单视角无人物空场图：极简现代客厅，左侧落地窗引入柔和午后阳光，右侧浅灰沙发与原木茶几，透视自然无拼图分割线。',
+    directive:
+      '16:9 平视单视角纯净无人物空场图：{{input}}。门窗、台阶与家具建筑几何透视合理无粘连伪影，光向统一自然，画面中无人物、无拼图分割线、无水印无文字。',
   },
 };
 
 export type HomeImageStudioViewProps = {
   galleryState: HomeGalleryState;
   imageStudio?: HomeImageStudioController;
-  busy?: boolean;
-  onLaunchCanvas: (payload: { name: string; initialCanvas: CanvasDocument }) => void;
+  userId?: string;
+  galleryRefreshKey?: number;
+  onRequestLogin?: () => void;
+  onViewAllAssets?: () => void;
   onBackToStudio: () => void;
   onNavigate?: (href: string, event: MouseEvent<HTMLAnchorElement>) => void;
 };
 
-/** 首页内嵌「制图工作台」：支持复用画布模型直接生成图片 + 上传临时参考图，也可一键建画布继续编排。 */
+/** 首页内嵌「制图工作台」：复用首页纯黑居中创作框、模型/资产/比例/清晰度悬浮卡与右侧堆叠结果，直接出图不跳画布。 */
 export function HomeImageStudioView({
   galleryState,
   imageStudio,
-  busy = false,
-  onLaunchCanvas,
+  userId,
+  galleryRefreshKey = 0,
+  onRequestLogin,
+  onViewAllAssets,
   onBackToStudio,
   onNavigate,
 }: HomeImageStudioViewProps) {
-  const [mode, setMode] = useState<HomeImageStudioMode>('turnaround');
+  const [mode, setMode] = useState<HomeImageStudioMode>('mjSingle');
   const [prompt, setPrompt] = useState('');
-  const [styleLabel, setStyleLabel] = useState<string>(HOME_STYLE_OPTIONS[0]);
+  const [selectedStyle, setSelectedStyle] = useState<string | null>(null);
   const [aspectRatio, setAspectRatio] = useState<string>('16:9');
-  const [resolution, setResolution] = useState<string>('');
+  const [resolution, setResolution] = useState<string | undefined>(undefined);
+  const [assetPopoverOpen, setAssetPopoverOpen] = useState(false);
+  const [aspectPopoverOpen, setAspectPopoverOpen] = useState(false);
+  const [resolutionPopoverOpen, setResolutionPopoverOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const { bind: promptBinding } = useImeDraft<HTMLTextAreaElement>({
     value: prompt,
@@ -89,355 +122,424 @@ export function HomeImageStudioView({
   });
 
   const activeMeta = IMAGE_MODE_META[mode];
-  const modelOptions = useMemo(
-    () =>
-      (imageStudio?.models ?? []).map((model) => ({
-        value: modelSelectionKey(model),
-        label: model.group ? `${model.name} · ${model.group}` : model.name,
-        model,
-      })),
-    [imageStudio?.models],
-  );
-
-  const handleLaunchCanvas = () => {
-    const initialCanvas = buildImageStudioCanvasDocument({
-      mode,
-      prompt: prompt.trim() || activeMeta.samplePrompt,
-      aspectRatio,
-      styleLabel,
-    });
-    const projectName = `制图 · ${activeMeta.label}`;
-    onLaunchCanvas({ name: projectName, initialCanvas });
-  };
+  const attachedAssetIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const file of imageStudio?.tempFiles ?? []) {
+      if (file.asset?.id) ids.add(file.asset.id);
+    }
+    return ids;
+  }, [imageStudio?.tempFiles]);
 
   const handleDirectGenerate = () => {
-    if (!imageStudio) return;
+    if (!imageStudio) {
+      onRequestLogin?.();
+      return;
+    }
+    if (imageStudio.submitting) return;
+    const trimmed = prompt.trim();
+    const composedPrompt = trimmed
+      ? activeMeta.directive.includes('{{input}}') && !trimmed.includes(activeMeta.samplePrompt)
+        ? activeMeta.directive.replaceAll('{{input}}', trimmed)
+        : trimmed
+      : activeMeta.samplePrompt;
     void imageStudio.generateImage({
-      prompt: prompt.trim() || activeMeta.samplePrompt,
-      styleLabel,
+      prompt: composedPrompt,
+      styleLabel: selectedStyle,
       aspectRatio,
-      resolution: resolution || undefined,
+      resolution,
     });
   };
+
+  const quickStyleItems = [
+    {
+      key: '__none__',
+      label: '不预设风格',
+      onClick: () => setSelectedStyle(null),
+    },
+    ...HOME_STYLE_OPTIONS.map((option) => ({
+      key: option,
+      label: (
+        <span className="mc-home-dropdown-row">
+          <span>{option}</span>
+          {selectedStyle === option && <Check size={14} aria-hidden="true" />}
+        </span>
+      ),
+      onClick: () => setSelectedStyle(option),
+    })),
+  ];
 
   return (
     <section className="mc-home-image-studio" aria-labelledby="mc-home-image-studio-title">
-      <div className="mc-home-view-header">
-        <div>
-          <p className="mc-home-eyebrow">IMAGE STUDIO</p>
-          <h1 id="mc-home-image-studio-title">制图工作台</h1>
-          <p className="mc-home-view-lead">
-            直接复用画布已获取的图片模型与上传链路，在工作台上传参考图并立即出图；也可一键建画布继续连线。
-          </p>
-        </div>
-        <Button type="button" className="mc-home-ghost-btn" onClick={onBackToStudio}>
-          <ArrowLeft size={15} aria-hidden="true" />
-          返回工作台
-        </Button>
-      </div>
-
-      <div className="mc-home-image-studio-grid">
-        <div className="mc-home-studio-panel">
-          <div className="mc-home-mode-grid" role="group" aria-label="制图模式">
-            {(Object.keys(IMAGE_MODE_META) as HomeImageStudioMode[]).map((key) => {
-              const item = IMAGE_MODE_META[key];
-              const active = mode === key;
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  className={`mc-home-mode-pill${active ? ' is-active' : ''}`}
-                  aria-pressed={active}
-                  onClick={() => setMode(key)}
-                >
-                  {key === 'edit' ? (
-                    <Wand2 size={14} aria-hidden="true" />
-                  ) : key === 'turnaround' ? (
-                    <LayoutGrid size={14} aria-hidden="true" />
-                  ) : (
-                    <ImagePlus size={14} aria-hidden="true" />
-                  )}
-                  <span>{item.label}</span>
-                </button>
-              );
-            })}
+      <div className="mc-home-studio-centered">
+        <div className="mc-home-view-header">
+          <div>
+            <p className="mc-home-eyebrow">IMAGE STUDIO</p>
+            <h1 id="mc-home-image-studio-title">制图工作台</h1>
+            <p className="mc-home-view-lead">
+              选择出图模式与模型直接生成图片，支持上传临时参考图或选择个人资产，无需进入画布。
+            </p>
           </div>
+          <Button type="button" className="mc-home-ghost-btn" onClick={onBackToStudio}>
+            <ArrowLeft size={15} aria-hidden="true" />
+            返回工作台
+          </Button>
+        </div>
 
-          <p className="mc-home-panel-hint">{activeMeta.description}</p>
+        <div className="mc-home-studio-mode-bar" role="group" aria-label="制图模式">
+          {(Object.keys(IMAGE_MODE_META) as HomeImageStudioMode[]).map((key) => {
+            const item = IMAGE_MODE_META[key];
+            const active = mode === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                className={`mc-home-studio-mode-pill${active ? ' is-active' : ''}`}
+                aria-pressed={active}
+                onClick={() => setMode(key)}
+              >
+                {key === 'mjSingle' ? (
+                  <Sparkles size={14} aria-hidden="true" />
+                ) : key === 'edit' ? (
+                  <Wand2 size={14} aria-hidden="true" />
+                ) : key === 'turnaround' ? (
+                  <LayoutGrid size={14} aria-hidden="true" />
+                ) : (
+                  <ImagePlus size={14} aria-hidden="true" />
+                )}
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
 
-          {imageStudio && (
-            <div className="mc-home-field">
-              <span className="mc-home-field-head">
-                <span className="mc-home-field-label">图片模型</span>
-                <Tooltip title="刷新模型列表">
+        <p className="mc-home-studio-mode-hint">{activeMeta.description}</p>
+
+        <div className="mc-home-composer" role="region" aria-label="制图创作台">
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept="image/*,audio/*,video/*,text/*,.md,.json"
+            aria-label="选择制图临时参考文件"
+            className="mc-home-hidden-file-input"
+            onChange={(event) => {
+              const files = event.target.files;
+              if (files && files.length > 0 && imageStudio) {
+                void imageStudio.uploadTempFiles(files);
+              }
+              event.target.value = '';
+            }}
+          />
+
+          <div className="mc-home-composer-top mc-home-studio-composer-top">
+            <div className="mc-home-studio-top-left">
+              <Tooltip title="上传临时参考文件给模型使用">
+                <button
+                  type="button"
+                  className="mc-home-composer-plus"
+                  aria-label="上传制图临时参考文件"
+                  onClick={() => {
+                    if (imageStudio) {
+                      fileInputRef.current?.click();
+                    } else {
+                      onRequestLogin?.();
+                    }
+                  }}
+                >
+                  <Plus size={16} aria-hidden="true" />
+                </button>
+              </Tooltip>
+
+              {imageStudio?.tempFiles.map((file) => (
+                <span
+                  key={file.localId}
+                  className={`mc-home-temp-file-chip is-${file.status}`}
+                  title={file.error ?? file.name}
+                >
+                  {file.previewUrl ? (
+                    <img
+                      src={file.previewUrl}
+                      alt=""
+                      className="mc-home-temp-file-thumb"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <FileText size={13} aria-hidden="true" />
+                  )}
+                  <span className="mc-home-temp-file-name">{file.name}</span>
+                  {file.status === 'uploading' && (
+                    <span className="mc-home-temp-file-meta">
+                      <Loader2 size={11} className="mc-home-spin" aria-hidden="true" />
+                      {file.progress}%
+                    </span>
+                  )}
+                  {file.status === 'error' && (
+                    <span className="mc-home-temp-file-meta is-error">失败</span>
+                  )}
                   <button
                     type="button"
-                    className="mc-home-inline-link"
-                    disabled={imageStudio.modelsLoading}
-                    onClick={imageStudio.refreshModels}
+                    aria-label={`移除参考文件 ${file.name}`}
+                    onClick={() => imageStudio.removeTempFile(file.localId)}
                   >
-                    <RefreshCw size={12} aria-hidden="true" />
-                    刷新
+                    <X size={13} aria-hidden="true" />
                   </button>
-                </Tooltip>
-              </span>
-              <Select
-                className="mc-home-studio-model-select"
-                aria-label="选择制图模型"
-                showSearch
-                optionFilterProp="label"
-                loading={imageStudio.modelsLoading}
-                value={imageStudio.selectedModelKey}
-                placeholder={
-                  imageStudio.modelsLoading
-                    ? '正在读取模型目录…'
-                    : imageStudio.modelsError
-                      ? '模型加载失败'
-                      : '暂无可用图片模型'
+                </span>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              className="mc-home-studio-sample-btn"
+              onClick={() => setPrompt(activeMeta.samplePrompt)}
+            >
+              <Sparkles size={13} aria-hidden="true" />
+              <span>填入示例</span>
+            </button>
+          </div>
+
+          <textarea
+            rows={5}
+            className="mc-home-composer-input"
+            aria-label="制图画面提示词"
+            placeholder={activeMeta.placeholder}
+            {...promptBinding}
+          />
+
+          <div className="mc-home-composer-bar">
+            <div className="mc-home-composer-actions">
+              {imageStudio && (
+                <HomeComposerModelPopover
+                  mediaKind="image"
+                  models={imageStudio.models}
+                  selectedModel={imageStudio.selectedModel}
+                  selectedModelKey={imageStudio.selectedModelKey}
+                  loading={imageStudio.modelsLoading}
+                  error={imageStudio.modelsError}
+                  signedIn={Boolean(userId)}
+                  onSelectModel={imageStudio.setSelectedModelKey}
+                  onRefresh={imageStudio.refreshModels}
+                  onRequestLogin={onRequestLogin}
+                  onNavigate={onNavigate}
+                />
+              )}
+
+              <div className="mc-home-tool-pill-group">
+                <Dropdown menu={{ items: quickStyleItems }} trigger={['click']}>
+                  <button
+                    type="button"
+                    className={`mc-home-tool-btn${selectedStyle ? ' is-selected-style' : ''}`}
+                  >
+                    <Palette size={14} aria-hidden="true" />
+                    <span>{selectedStyle ?? '风格'}</span>
+                  </button>
+                </Dropdown>
+                {selectedStyle && (
+                  <button
+                    type="button"
+                    className="mc-home-inline-clear"
+                    aria-label="移除风格预设"
+                    onClick={() => setSelectedStyle(null)}
+                  >
+                    <X size={12} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+
+              <Popover
+                open={assetPopoverOpen}
+                onOpenChange={setAssetPopoverOpen}
+                trigger={['hover', 'click']}
+                placement="top"
+                mouseEnterDelay={0.08}
+                mouseLeaveDelay={0.18}
+                destroyOnHidden
+                styles={{ container: { padding: 0 } }}
+                content={
+                  <HomeComposerAssetPopover
+                    open={assetPopoverOpen}
+                    userId={userId}
+                    refreshKey={galleryRefreshKey}
+                    attachedAssetIds={attachedAssetIds}
+                    onSelectAsset={(asset) => {
+                      imageStudio?.attachExistingAsset(asset);
+                      setAssetPopoverOpen(false);
+                    }}
+                    onRequestLogin={() => {
+                      setAssetPopoverOpen(false);
+                      onRequestLogin?.();
+                    }}
+                    onViewAllAssets={
+                      onViewAllAssets
+                        ? () => {
+                            setAssetPopoverOpen(false);
+                            onViewAllAssets();
+                          }
+                        : undefined
+                    }
+                  />
                 }
-                options={modelOptions}
-                onChange={(val) => imageStudio.setSelectedModelKey(val)}
-                optionRender={(option) => {
-                  const model = option.data.model;
-                  return (
-                    <div className="mc-home-model-option">
-                      <span className="mc-home-model-option-name">
-                        {model.recommended && (
-                          <Star size={11} aria-hidden="true" className="is-rec" />
-                        )}
-                        <span>{model.name}</span>
-                      </span>
-                      {model.group && (
-                        <span className="mc-home-model-option-group">{model.group}</span>
-                      )}
+              >
+                <button
+                  type="button"
+                  className={`mc-home-tool-btn${assetPopoverOpen ? ' is-open' : ''}`}
+                  aria-label="选择个人资产"
+                  aria-expanded={assetPopoverOpen}
+                >
+                  <Images size={14} aria-hidden="true" />
+                  <span>资产</span>
+                </button>
+              </Popover>
+
+              <Popover
+                open={aspectPopoverOpen}
+                onOpenChange={setAspectPopoverOpen}
+                trigger={['hover', 'click']}
+                placement="top"
+                mouseEnterDelay={0.08}
+                mouseLeaveDelay={0.15}
+                destroyOnHidden
+                styles={{ container: { padding: 0 } }}
+                content={
+                  <div className="mc-home-popover-card" role="group" aria-label="画面比例">
+                    <p className="mc-home-popover-title">画面比例</p>
+                    <div className="mc-home-ratio-grid">
+                      {HOME_ASPECT_RATIOS.map((ratio) => {
+                        const meta = HOME_RATIO_META[ratio];
+                        const active = aspectRatio === ratio;
+                        return (
+                          <button
+                            key={ratio}
+                            type="button"
+                            className={`mc-home-ratio-option${active ? ' is-active' : ''}`}
+                            aria-pressed={active}
+                            onClick={() => {
+                              setAspectRatio(ratio);
+                              setAspectPopoverOpen(false);
+                            }}
+                          >
+                            <span className="mc-home-ratio-box-wrap" aria-hidden="true">
+                              <span
+                                className="mc-home-ratio-box"
+                                style={{ width: meta.w, height: meta.h }}
+                              />
+                            </span>
+                            <strong>{ratio}</strong>
+                            <span>{meta.label}</span>
+                          </button>
+                        );
+                      })}
                     </div>
-                  );
-                }}
-                notFoundContent={
-                  <div className="mc-home-model-empty">
-                    <span>{imageStudio.modelsError ?? '暂无可用图片模型'}</span>
-                    <AppLink
-                      to={appPaths.settings()}
-                      onClick={(event) => onNavigate?.(appPaths.settings(), event)}
-                    >
-                      前往设置
-                    </AppLink>
                   </div>
                 }
-              />
-            </div>
-          )}
-
-          {imageStudio && (
-            <div className="mc-home-field">
-              <span className="mc-home-field-head">
-                <span className="mc-home-field-label">临时参考文件</span>
+              >
                 <button
                   type="button"
-                  className="mc-home-inline-link"
-                  onClick={() => fileInputRef.current?.click()}
+                  className={`mc-home-tool-btn${aspectPopoverOpen ? ' is-open' : ''}`}
+                  aria-label={`选择画面比例，当前 ${aspectRatio}`}
+                  aria-expanded={aspectPopoverOpen}
                 >
-                  <Plus size={13} aria-hidden="true" />
-                  上传临时参考文件
+                  <span>{aspectRatio}</span>
                 </button>
-              </span>
-              <input
-                ref={fileInputRef}
-                type="file"
-                multiple
-                accept="image/*,audio/*,video/*,text/*,.md,.json"
-                aria-label="选择制图临时参考文件"
-                className="mc-home-hidden-file-input"
-                onChange={(event) => {
-                  const files = event.target.files;
-                  if (files && files.length > 0) {
-                    void imageStudio.uploadTempFiles(files);
+              </Popover>
+
+              {imageStudio && (
+                <Popover
+                  open={resolutionPopoverOpen}
+                  onOpenChange={setResolutionPopoverOpen}
+                  trigger={['hover', 'click']}
+                  placement="top"
+                  mouseEnterDelay={0.08}
+                  mouseLeaveDelay={0.15}
+                  destroyOnHidden
+                  styles={{ container: { padding: 0 } }}
+                  content={
+                    <div className="mc-home-popover-card" role="group" aria-label="清晰度">
+                      <p className="mc-home-popover-title">清晰度</p>
+                      <div className="mc-home-resolution-grid">
+                        {HOME_RESOLUTION_META.map((item) => {
+                          const selected = (resolution ?? '') === item.value;
+                          return (
+                            <button
+                              key={item.value || 'default'}
+                              type="button"
+                              className={`mc-home-resolution-option${selected ? ' is-active' : ''}`}
+                              aria-pressed={selected}
+                              onClick={() => {
+                                setResolution(item.value || undefined);
+                                setResolutionPopoverOpen(false);
+                              }}
+                            >
+                              <strong>{item.label}</strong>
+                              <span>{item.hint}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
                   }
-                  event.target.value = '';
-                }}
-              />
-              {imageStudio.tempFiles.length > 0 ? (
-                <div className="mc-home-studio-temp-list">
-                  {imageStudio.tempFiles.map((file) => (
-                    <span
-                      key={file.localId}
-                      className={`mc-home-temp-file-chip is-${file.status}`}
-                      title={file.error ?? file.name}
-                    >
-                      {file.previewUrl ? (
-                        <img
-                          src={file.previewUrl}
-                          alt=""
-                          className="mc-home-temp-file-thumb"
-                          aria-hidden="true"
-                        />
-                      ) : (
-                        <FileText size={13} aria-hidden="true" />
-                      )}
-                      <span className="mc-home-temp-file-name">{file.name}</span>
-                      {file.status === 'uploading' && (
-                        <span className="mc-home-temp-file-meta">
-                          <Loader2 size={11} className="mc-home-spin" aria-hidden="true" />
-                          {file.progress}%
-                        </span>
-                      )}
-                      {file.status === 'error' && (
-                        <span className="mc-home-temp-file-meta is-error">失败</span>
-                      )}
-                      <button
-                        type="button"
-                        aria-label={`移除参考文件 ${file.name}`}
-                        onClick={() => imageStudio.removeTempFile(file.localId)}
-                      >
-                        <X size={13} aria-hidden="true" />
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              ) : (
-                <p className="mc-home-temp-empty">未上传参考图（纯文生图可直接提交）。</p>
+                >
+                  <button
+                    type="button"
+                    className={`mc-home-tool-btn${resolutionPopoverOpen ? ' is-open' : ''}`}
+                    aria-label={`选择清晰度，当前 ${resolution ?? '默认'}`}
+                    aria-expanded={resolutionPopoverOpen}
+                  >
+                    <span>{resolution ?? '默认'}</span>
+                  </button>
+                </Popover>
               )}
             </div>
-          )}
 
-          <label className="mc-home-field">
-            <span className="mc-home-field-head">
-              <span>画面提示词</span>
+            <Tooltip title="使用所选模型直接生成图片（不跳转画布）">
               <button
                 type="button"
-                className="mc-home-inline-link"
-                onClick={() => setPrompt(activeMeta.samplePrompt)}
-              >
-                <Sparkles size={13} aria-hidden="true" />
-                填入示例
-              </button>
-            </span>
-            <textarea
-              rows={5}
-              className="mc-home-textarea"
-              placeholder={activeMeta.samplePrompt}
-              {...promptBinding}
-            />
-          </label>
-
-          <div className="mc-home-field">
-            <span className="mc-home-field-label">风格预设</span>
-            <div className="mc-home-chip-wrap" role="group" aria-label="风格预设">
-              {HOME_STYLE_OPTIONS.map((option) => (
-                <button
-                  key={option}
-                  type="button"
-                  className={`mc-home-chip${styleLabel === option ? ' is-active' : ''}`}
-                  aria-pressed={styleLabel === option}
-                  onClick={() => setStyleLabel(option)}
-                >
-                  {option}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="mc-home-field">
-            <span className="mc-home-field-label">画幅比例</span>
-            <div className="mc-home-chip-wrap" role="group" aria-label="画幅比例">
-              {HOME_ASPECT_RATIOS.map((ratio) => (
-                <button
-                  key={ratio}
-                  type="button"
-                  className={`mc-home-chip${aspectRatio === ratio ? ' is-active' : ''}`}
-                  aria-pressed={aspectRatio === ratio}
-                  onClick={() => setAspectRatio(ratio)}
-                >
-                  {ratio}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {imageStudio && (
-            <div className="mc-home-field">
-              <span className="mc-home-field-label">分辨率</span>
-              <div className="mc-home-chip-wrap" role="group" aria-label="分辨率">
-                {RESOLUTION_OPTIONS.map((opt) => (
-                  <button
-                    key={opt || 'default'}
-                    type="button"
-                    className={`mc-home-chip${resolution === opt ? ' is-active' : ''}`}
-                    aria-pressed={resolution === opt}
-                    onClick={() => setResolution(opt)}
-                  >
-                    {opt || '默认'}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {imageStudio?.submitError && (
-            <Alert
-              type="error"
-              showIcon
-              title={imageStudio.submitError}
-              closable={{
-                'aria-label': '关闭生成错误提示',
-                onClose: imageStudio.clearSubmitError,
-              }}
-            />
-          )}
-
-          <div className="mc-home-studio-actions">
-            {imageStudio && (
-              <Button
-                type="button"
-                className="mc-home-primary-btn"
-                disabled={imageStudio.submitting}
+                className="mc-home-send-btn"
+                aria-label="直接生成图片"
+                disabled={imageStudio?.submitting}
                 onClick={handleDirectGenerate}
               >
-                {imageStudio.submitting ? (
-                  <Loader2 size={15} className="mc-home-spin" aria-hidden="true" />
+                {imageStudio?.submitting ? (
+                  <Loader2 size={16} className="mc-home-spin" aria-hidden="true" />
                 ) : (
-                  <Sparkles size={15} aria-hidden="true" />
+                  <ArrowUp size={16} aria-hidden="true" />
                 )}
-                <span>{imageStudio.submitting ? '正在提交生成…' : '直接生成图片'}</span>
-              </Button>
-            )}
-            <Button
-              type="button"
-              className={imageStudio ? 'mc-home-ghost-btn' : 'mc-home-primary-btn'}
-              disabled={busy}
-              onClick={handleLaunchCanvas}
-            >
-              <span>{busy ? '正在创建画布…' : '创建出图画布并进入'}</span>
-              <ArrowRight size={15} aria-hidden="true" />
-            </Button>
+              </button>
+            </Tooltip>
           </div>
         </div>
 
-        <div className="mc-home-studio-side">
-          {imageStudio && imageStudio.jobs.length > 0 && (
-            <div className="mc-home-studio-gallery-card">
-              <div className="mc-home-studio-gallery-head">
-                <h2>本次生成结果</h2>
-                <span>可点击「作为参考图」继续迭代</span>
-              </div>
-              <HomeGenerationResults
-                jobs={imageStudio.jobs}
-                onUseAsReference={(asset) => imageStudio.attachExistingAsset(asset)}
-                onCancelJob={(runId) => void imageStudio.cancelJob(runId)}
-                onRemoveJob={imageStudio.removeJob}
-                onNavigate={onNavigate}
-              />
-            </div>
-          )}
-          <div className="mc-home-studio-gallery-card">
-            <div className="mc-home-studio-gallery-head">
-              <h2>近期出图与参考</h2>
-              <span>满意的图可在画布内复用固定版本</span>
-            </div>
-            <HomeGallery state={galleryState} />
+        {imageStudio?.submitError && (
+          <Alert
+            className="mc-home-alert"
+            type="error"
+            showIcon
+            title={imageStudio.submitError}
+            closable={{
+              'aria-label': '关闭生成错误提示',
+              onClose: imageStudio.clearSubmitError,
+            }}
+          />
+        )}
+
+        <div className="mc-home-studio-gallery-section">
+          <div className="mc-home-studio-gallery-head">
+            <h2>近期出图与参考</h2>
+            <span>满意的结果可悬浮「资产」随时复用</span>
           </div>
+          <HomeGallery state={galleryState} />
         </div>
       </div>
+
+      {imageStudio && imageStudio.jobs.length > 0 && (
+        <HomeGenerationResults
+          layout="sideStack"
+          jobs={imageStudio.jobs}
+          onUseAsReference={(asset) => imageStudio.attachExistingAsset(asset)}
+          onCancelJob={(runId) => void imageStudio.cancelJob(runId)}
+          onRemoveJob={imageStudio.removeJob}
+          onNavigate={onNavigate}
+        />
+      )}
     </section>
   );
 }
