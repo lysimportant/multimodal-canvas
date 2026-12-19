@@ -526,6 +526,45 @@ export const HOME_PUBLIC_TEMPLATES: readonly HomePublicTemplate[] = [
     ],
     edges: [],
   },
+  {
+    id: 'lovetv-mj-flagship-donghua',
+    slug: '/mj-flagship-donghua',
+    title: '旗舰版 MJ 提示词（国漫白玉 CG）',
+    description:
+      'V7.3 官方合规 3D 国漫唯美 CG 旗舰配方：通体德化白玉瓷肌、双脸型底座、高调冷白泛光与单概念 --no，直接用于 MJ 出图。',
+    usageGuide:
+      '选中 Midjourney 模型后，输入角色/穿搭/氛围描述即可直接套用旗舰版 3D 国漫唯美 CG 英文结构出图，或一键克隆至画布精调。',
+    inputPlaceholder:
+      '输入角色与穿搭，例如：黑茶色长发少女，奶白露肩毛衣与淡紫雪纺短裙，柔润鹅蛋脸…',
+    skillDirective:
+      'Stylized 3D Chinese anime game CG illustration, donghua character art, {{input}}, translucent snow-white Dehua porcelain and white-jade skin uniformly ultra-fair across face, slender neck, shoulders, delicate hands, and legs, faint peach-blossom blush, soft rounded East Asian heroine features, clear dark-tea brown eyes, soft coral petal lips, bright high-key dreamy white glow, soft pearlescent bloom, dreamy pastel mist bokeh --no photorealistic, cosplay, pores, freckles, moles, tan, bronze, caucasian, pixar, doll',
+    kind: 'image',
+    category: '动漫二次元',
+    sourceLabel: 'LoveTV 旗舰',
+    license: '内置规范',
+    coverGradient: ['#5c4d7d', '#1c182a'],
+    tags: ['Midjourney', '旗舰版', '3D国漫白玉'],
+    models: ['Midjourney V8', 'Midjourney V7'],
+    referenceSlots: ['无必填参考图，可附角色/氛围参考图'],
+    promptPattern:
+      'Stylized 3D Chinese anime game CG illustration, donghua art, three-quarter portrait of a sweet youthful Chinese heroine, serene gaze. Soft rounded oval East Asian face, short midface, full cheeks, rounded chin, petite nose, clear dark-tea brown eyes, coral petal lips. Translucent snow-white Dehua porcelain and white-jade skin, uniformly ultra-fair across face, neck, shoulders, hands, and legs, faint peach-blossom blush. Sleek silky long dark-tea brown hair, wispy bangs, pearl choker. Fine plush cream-lilac off-shoulder angora sweater, clasped hands, layered lilac-white chiffon mini skirt, knit socks. Bright high-key white glow, blurred lilac-white foreground sparkle haze, milky-white mist bokeh --no photorealistic, cosplay, pores, freckles, moles, tan, bronze, caucasian, pixar, doll',
+    nodes: [
+      {
+        id: 'tpl_mj_flagship_donghua',
+        label: '旗舰版 MJ 国漫白玉 CG',
+        mediaType: 'image',
+        mode: 'generate',
+        position: { x: 260, y: 200 },
+        parameters: {
+          aspectRatio: '3:4',
+          midjourney: { stylize: 550, weird: 0, chaos: 10 },
+        },
+        prompt:
+          'Stylized 3D Chinese anime game CG illustration, donghua art, three-quarter portrait of a sweet youthful Chinese heroine, serene gaze. Soft rounded oval East Asian face, short midface, full cheeks, rounded chin, petite nose, clear dark-tea brown eyes, coral petal lips. Translucent snow-white Dehua porcelain and white-jade skin, uniformly ultra-fair across face, neck, shoulders, hands, and legs, faint peach-blossom blush. Bright high-key white glow, milky-white mist bokeh --no photorealistic, cosplay, pores, freckles, moles, tan, bronze, caucasian, pixar, doll',
+      },
+    ],
+    edges: [],
+  },
 
   // ---------- 视觉资产（3 个 image） ----------
   {

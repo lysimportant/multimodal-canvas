@@ -45,12 +45,13 @@ const IMAGE_MODE_META: Record<
 > = {
   mjSingle: {
     label: 'MJ 单图直出',
-    description: '专为 Midjourney 及高清图片模型设计的电影级单图直出，无需进入画布。',
-    placeholder: '输入一句话画面想法，例如：雨夜霓虹街角打伞回眸的少女，电影宽银幕光影…',
+    description: '内置旗舰版 MJ 3D 国漫白玉 CG 配方，专为 Midjourney 单图直出优化，无需进入画布。',
+    placeholder:
+      '输入角色、穿搭或画面想法，例如：黑茶色长发少女，奶白露肩毛衣与淡紫雪纺短裙，柔润鹅蛋脸…',
     samplePrompt:
-      '雨夜霓虹街角，打透明雨伞回眸的短发少女，湿润柏油路倒映暖金与青蓝霓虹，电影宽银幕侧逆光，细腻胶片颗粒，无文字无水印。',
+      'Stylized 3D Chinese anime game CG illustration, donghua art, three-quarter portrait of a sweet youthful Chinese heroine, serene gaze. Soft rounded oval East Asian face, short midface, full cheeks, rounded chin, petite nose, clear dark-tea brown eyes, coral petal lips. Translucent snow-white Dehua porcelain and white-jade skin, uniformly ultra-fair across face, neck, shoulders, hands, and legs, faint peach-blossom blush. Sleek silky long dark-tea brown hair, wispy bangs, pearl choker. Fine plush cream-lilac off-shoulder angora sweater, clasped hands, layered lilac-white chiffon mini skirt, knit socks. Bright high-key white glow, blurred lilac-white foreground sparkle haze, milky-white mist bokeh --no photorealistic, cosplay, pores, freckles, moles, tan, bronze, caucasian, pixar, doll',
     directive:
-      'Midjourney 电影级单图摄影与视觉表达：{{input}}。强化主体视觉焦点与前中远景纵深层次，电影级冷暖侧逆光与细腻空气体积感，真实胶片颗粒与精致材质肌理，构图高级克制，纯净画面无文字无水印。',
+      'Stylized 3D Chinese anime game CG illustration, donghua character art, {{input}}, translucent snow-white Dehua porcelain and white-jade skin uniformly ultra-fair across face, slender neck, shoulders, delicate hands, and legs, faint peach-blossom blush, bright high-key dreamy white glow, soft pearlescent bloom, dreamy pastel mist bokeh --no photorealistic, cosplay, pores, freckles, moles, tan, bronze, caucasian, pixar, doll',
   },
   t2i: {
     label: '文生图',
@@ -435,70 +436,20 @@ export function HomeImageStudioView({
                 </button>
               </Popover>
 
-              <Popover
-                open={aspectPopoverOpen}
-                onOpenChange={setAspectPopoverOpen}
-                trigger={['hover', 'click']}
-                placement="top"
-                mouseEnterDelay={0.08}
-                mouseLeaveDelay={0.15}
-                destroyOnHidden
-                styles={{ container: { padding: 0 } }}
-                content={
-                  <div className="mc-home-popover-card" role="group" aria-label="画面比例">
-                    <p className="mc-home-popover-title">画面比例</p>
-                    <div className="mc-home-ratio-grid">
-                      {HOME_ASPECT_RATIOS.map((ratio) => {
-                        const meta = HOME_RATIO_META[ratio];
-                        const active = aspectRatio === ratio;
-                        return (
-                          <button
-                            key={ratio}
-                            type="button"
-                            className={`mc-home-ratio-option${active ? ' is-active' : ''}`}
-                            aria-pressed={active}
-                            onClick={() => {
-                              setAspectRatio(ratio);
-                              setAspectPopoverOpen(false);
-                            }}
-                          >
-                            <span className="mc-home-ratio-box-wrap" aria-hidden="true">
-                              <span
-                                className="mc-home-ratio-box"
-                                style={{ width: meta.w, height: meta.h }}
-                              />
-                            </span>
-                            <strong>{ratio}</strong>
-                            <span>{meta.label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                }
-              >
-                <button
-                  type="button"
-                  className={`mc-home-tool-btn${aspectPopoverOpen ? ' is-open' : ''}`}
-                  aria-label={`选择画面比例，当前 ${aspectRatio}`}
-                  aria-expanded={aspectPopoverOpen}
-                >
-                  <span>{aspectRatio}</span>
-                </button>
-              </Popover>
-
               {showMjParams ? (
                 <HomeComposerMidjourneyPopover
                   value={mjParams}
                   prompt={prompt}
+                  aspectRatio={aspectRatio}
                   disabled={imageStudio?.submitting}
+                  onAspectRatioChange={setAspectRatio}
                   onChange={setMjParams}
                 />
               ) : (
-                imageStudio && (
+                <>
                   <Popover
-                    open={resolutionPopoverOpen}
-                    onOpenChange={setResolutionPopoverOpen}
+                    open={aspectPopoverOpen}
+                    onOpenChange={setAspectPopoverOpen}
                     trigger={['hover', 'click']}
                     placement="top"
                     mouseEnterDelay={0.08}
@@ -506,24 +457,31 @@ export function HomeImageStudioView({
                     destroyOnHidden
                     styles={{ container: { padding: 0 } }}
                     content={
-                      <div className="mc-home-popover-card" role="group" aria-label="清晰度">
-                        <p className="mc-home-popover-title">清晰度</p>
-                        <div className="mc-home-resolution-grid">
-                          {HOME_RESOLUTION_META.map((item) => {
-                            const selected = (resolution ?? '') === item.value;
+                      <div className="mc-home-popover-card" role="group" aria-label="画面比例">
+                        <p className="mc-home-popover-title">画面比例</p>
+                        <div className="mc-home-ratio-grid">
+                          {HOME_ASPECT_RATIOS.map((ratio) => {
+                            const meta = HOME_RATIO_META[ratio];
+                            const active = aspectRatio === ratio;
                             return (
                               <button
-                                key={item.value || 'default'}
+                                key={ratio}
                                 type="button"
-                                className={`mc-home-resolution-option${selected ? ' is-active' : ''}`}
-                                aria-pressed={selected}
+                                className={`mc-home-ratio-option${active ? ' is-active' : ''}`}
+                                aria-pressed={active}
                                 onClick={() => {
-                                  setResolution(item.value || undefined);
-                                  setResolutionPopoverOpen(false);
+                                  setAspectRatio(ratio);
+                                  setAspectPopoverOpen(false);
                                 }}
                               >
-                                <strong>{item.label}</strong>
-                                <span>{item.hint}</span>
+                                <span className="mc-home-ratio-box-wrap" aria-hidden="true">
+                                  <span
+                                    className="mc-home-ratio-box"
+                                    style={{ width: meta.w, height: meta.h }}
+                                  />
+                                </span>
+                                <strong>{ratio}</strong>
+                                <span>{meta.label}</span>
                               </button>
                             );
                           })}
@@ -533,14 +491,61 @@ export function HomeImageStudioView({
                   >
                     <button
                       type="button"
-                      className={`mc-home-tool-btn${resolutionPopoverOpen ? ' is-open' : ''}`}
-                      aria-label={`选择清晰度，当前 ${resolution ?? '默认'}`}
-                      aria-expanded={resolutionPopoverOpen}
+                      className={`mc-home-tool-btn${aspectPopoverOpen ? ' is-open' : ''}`}
+                      aria-label={`选择画面比例，当前 ${aspectRatio}`}
+                      aria-expanded={aspectPopoverOpen}
                     >
-                      <span>{resolution ?? '默认'}</span>
+                      <span>{aspectRatio}</span>
                     </button>
                   </Popover>
-                )
+
+                  {imageStudio && (
+                    <Popover
+                      open={resolutionPopoverOpen}
+                      onOpenChange={setResolutionPopoverOpen}
+                      trigger={['hover', 'click']}
+                      placement="top"
+                      mouseEnterDelay={0.08}
+                      mouseLeaveDelay={0.15}
+                      destroyOnHidden
+                      styles={{ container: { padding: 0 } }}
+                      content={
+                        <div className="mc-home-popover-card" role="group" aria-label="清晰度">
+                          <p className="mc-home-popover-title">清晰度</p>
+                          <div className="mc-home-resolution-grid">
+                            {HOME_RESOLUTION_META.map((item) => {
+                              const selected = (resolution ?? '') === item.value;
+                              return (
+                                <button
+                                  key={item.value || 'default'}
+                                  type="button"
+                                  className={`mc-home-resolution-option${selected ? ' is-active' : ''}`}
+                                  aria-pressed={selected}
+                                  onClick={() => {
+                                    setResolution(item.value || undefined);
+                                    setResolutionPopoverOpen(false);
+                                  }}
+                                >
+                                  <strong>{item.label}</strong>
+                                  <span>{item.hint}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      }
+                    >
+                      <button
+                        type="button"
+                        className={`mc-home-tool-btn${resolutionPopoverOpen ? ' is-open' : ''}`}
+                        aria-label={`选择清晰度，当前 ${resolution ?? '默认'}`}
+                        aria-expanded={resolutionPopoverOpen}
+                      >
+                        <span>{resolution ?? '默认'}</span>
+                      </button>
+                    </Popover>
+                  )}
+                </>
               )}
             </div>
 

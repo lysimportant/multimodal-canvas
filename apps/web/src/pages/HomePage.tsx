@@ -1232,72 +1232,20 @@ export function HomePage({
                         </button>
                       </Popover>
 
-                      <Popover
-                        open={aspectPopoverOpen}
-                        onOpenChange={setAspectPopoverOpen}
-                        trigger={['hover', 'click']}
-                        placement="top"
-                        mouseEnterDelay={0.08}
-                        mouseLeaveDelay={0.15}
-                        destroyOnHidden
-                        styles={{ container: { padding: 0 } }}
-                        content={
-                          <div className="mc-home-popover-card" role="group" aria-label="画面比例">
-                            <p className="mc-home-popover-title">画面比例</p>
-                            <div className="mc-home-ratio-grid">
-                              {HOME_ASPECT_RATIOS.map((ratio) => {
-                                const meta = HOME_RATIO_META[ratio];
-                                const active = activeAspectRatio === ratio;
-                                return (
-                                  <button
-                                    key={ratio}
-                                    type="button"
-                                    className={`mc-home-ratio-option${active ? ' is-active' : ''}`}
-                                    aria-pressed={active}
-                                    onClick={() => {
-                                      setActiveAspectRatio(ratio);
-                                      setAspectPopoverOpen(false);
-                                    }}
-                                  >
-                                    <span className="mc-home-ratio-box-wrap" aria-hidden="true">
-                                      <span
-                                        className="mc-home-ratio-box"
-                                        style={{ width: meta.w, height: meta.h }}
-                                      />
-                                    </span>
-                                    <strong>{ratio}</strong>
-                                    <span>{meta.label}</span>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        }
-                      >
-                        <button
-                          type="button"
-                          className={`mc-home-tool-btn${aspectPopoverOpen ? ' is-open' : ''}`}
-                          aria-label={`选择画面比例，当前 ${activeAspectRatio}`}
-                          aria-expanded={aspectPopoverOpen}
-                          onClick={() => setAspectPopoverOpen((open) => !open)}
-                        >
-                          <span>{activeAspectRatio}</span>
-                        </button>
-                      </Popover>
-
-                      {imageStudio &&
-                        activeModelKind === 'image' &&
-                        (isMjImageModel ? (
-                          <HomeComposerMidjourneyPopover
-                            value={mjParams}
-                            prompt={composerText}
-                            disabled={imageStudio.submitting}
-                            onChange={setMjParams}
-                          />
-                        ) : (
+                      {imageStudio && activeModelKind === 'image' && isMjImageModel ? (
+                        <HomeComposerMidjourneyPopover
+                          value={mjParams}
+                          prompt={composerText}
+                          aspectRatio={activeAspectRatio}
+                          disabled={imageStudio.submitting}
+                          onAspectRatioChange={setActiveAspectRatio}
+                          onChange={setMjParams}
+                        />
+                      ) : (
+                        <>
                           <Popover
-                            open={resolutionPopoverOpen}
-                            onOpenChange={setResolutionPopoverOpen}
+                            open={aspectPopoverOpen}
+                            onOpenChange={setAspectPopoverOpen}
                             trigger={['hover', 'click']}
                             placement="top"
                             mouseEnterDelay={0.08}
@@ -1308,25 +1256,32 @@ export function HomePage({
                               <div
                                 className="mc-home-popover-card"
                                 role="group"
-                                aria-label="清晰度"
+                                aria-label="画面比例"
                               >
-                                <p className="mc-home-popover-title">清晰度</p>
-                                <div className="mc-home-resolution-grid">
-                                  {HOME_RESOLUTION_META.map((item) => {
-                                    const selected = (activeResolution ?? '') === item.value;
+                                <p className="mc-home-popover-title">画面比例</p>
+                                <div className="mc-home-ratio-grid">
+                                  {HOME_ASPECT_RATIOS.map((ratio) => {
+                                    const meta = HOME_RATIO_META[ratio];
+                                    const active = activeAspectRatio === ratio;
                                     return (
                                       <button
-                                        key={item.value || 'default'}
+                                        key={ratio}
                                         type="button"
-                                        className={`mc-home-resolution-option${selected ? ' is-active' : ''}`}
-                                        aria-pressed={selected}
+                                        className={`mc-home-ratio-option${active ? ' is-active' : ''}`}
+                                        aria-pressed={active}
                                         onClick={() => {
-                                          setActiveResolution(item.value || undefined);
-                                          setResolutionPopoverOpen(false);
+                                          setActiveAspectRatio(ratio);
+                                          setAspectPopoverOpen(false);
                                         }}
                                       >
-                                        <strong>{item.label}</strong>
-                                        <span>{item.hint}</span>
+                                        <span className="mc-home-ratio-box-wrap" aria-hidden="true">
+                                          <span
+                                            className="mc-home-ratio-box"
+                                            style={{ width: meta.w, height: meta.h }}
+                                          />
+                                        </span>
+                                        <strong>{ratio}</strong>
+                                        <span>{meta.label}</span>
                                       </button>
                                     );
                                   })}
@@ -1336,15 +1291,68 @@ export function HomePage({
                           >
                             <button
                               type="button"
-                              className={`mc-home-tool-btn${resolutionPopoverOpen ? ' is-open' : ''}`}
-                              aria-label={`选择清晰度，当前 ${activeResolution ?? '默认'}`}
-                              aria-expanded={resolutionPopoverOpen}
-                              onClick={() => setResolutionPopoverOpen((open) => !open)}
+                              className={`mc-home-tool-btn${aspectPopoverOpen ? ' is-open' : ''}`}
+                              aria-label={`选择画面比例，当前 ${activeAspectRatio}`}
+                              aria-expanded={aspectPopoverOpen}
+                              onClick={() => setAspectPopoverOpen((open) => !open)}
                             >
-                              <span>{activeResolution ?? '默认'}</span>
+                              <span>{activeAspectRatio}</span>
                             </button>
                           </Popover>
-                        ))}
+
+                          {imageStudio && activeModelKind === 'image' && (
+                            <Popover
+                              open={resolutionPopoverOpen}
+                              onOpenChange={setResolutionPopoverOpen}
+                              trigger={['hover', 'click']}
+                              placement="top"
+                              mouseEnterDelay={0.08}
+                              mouseLeaveDelay={0.15}
+                              destroyOnHidden
+                              styles={{ container: { padding: 0 } }}
+                              content={
+                                <div
+                                  className="mc-home-popover-card"
+                                  role="group"
+                                  aria-label="清晰度"
+                                >
+                                  <p className="mc-home-popover-title">清晰度</p>
+                                  <div className="mc-home-resolution-grid">
+                                    {HOME_RESOLUTION_META.map((item) => {
+                                      const selected = (activeResolution ?? '') === item.value;
+                                      return (
+                                        <button
+                                          key={item.value || 'default'}
+                                          type="button"
+                                          className={`mc-home-resolution-option${selected ? ' is-active' : ''}`}
+                                          aria-pressed={selected}
+                                          onClick={() => {
+                                            setActiveResolution(item.value || undefined);
+                                            setResolutionPopoverOpen(false);
+                                          }}
+                                        >
+                                          <strong>{item.label}</strong>
+                                          <span>{item.hint}</span>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              }
+                            >
+                              <button
+                                type="button"
+                                className={`mc-home-tool-btn${resolutionPopoverOpen ? ' is-open' : ''}`}
+                                aria-label={`选择清晰度，当前 ${activeResolution ?? '默认'}`}
+                                aria-expanded={resolutionPopoverOpen}
+                                onClick={() => setResolutionPopoverOpen((open) => !open)}
+                              >
+                                <span>{activeResolution ?? '默认'}</span>
+                              </button>
+                            </Popover>
+                          )}
+                        </>
+                      )}
                     </div>
 
                     {directGenerateMode && imageStudio ? (

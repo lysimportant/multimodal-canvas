@@ -720,4 +720,21 @@ describe('Skill 升级元技能', () => {
     ).toThrow('资源引用');
     expect(source).toEqual(original);
   });
+
+  it('内置旗舰版 MJ 提示词技能可被检索且指令在 12000 字符以内', () => {
+    const skill = getPromptSkill('midjourney-flagship-prompt');
+    expect(skill).toBeDefined();
+    expect(skill?.name).toBe('旗舰版国漫提示词');
+    expect(skill?.instruction.length).toBeGreaterThan(500);
+    expect(skill?.instruction.length).toBeLessThanOrEqual(12_000);
+    expect(skill?.instruction).toContain('Stylized 3D Chinese anime game CG illustration');
+    expect(skill?.instruction).toContain('--s 550');
+    expect(skill?.instruction).toContain('--no photorealistic, cosplay');
+    const canvas = createPromptOptimizationCanvas({
+      skillId: 'midjourney-flagship-prompt',
+      input,
+      mediaType: 'image',
+    });
+    expect(canvasDocumentSchema.safeParse(canvas).success).toBe(true);
+  });
 });

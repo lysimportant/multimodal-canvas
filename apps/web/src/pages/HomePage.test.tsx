@@ -216,15 +216,16 @@ describe('HomePage', () => {
     expect(screen.getByRole('button', { name: '图生图编辑' })).toBeVisible();
     expect(screen.queryByRole('button', { name: '创建出图画布并进入' })).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: '选择画面比例，当前 16:9' }));
-    const ratioGroup = await screen.findByRole('group', { name: '画面比例' });
-    await user.click(within(ratioGroup).getByRole('button', { name: /3:4/ }));
-
-    // Midjourney 模型直接显示 SWCP 参数入口（S / W / C / P + 模式 + 画质）
+    // Midjourney 模型把比例（--ar）与 SWCP（S / W / C / P + 模式 + 画质）统一收进 MJ 参数面板
+    expect(screen.queryByRole('button', { name: /选择画面比例/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /选择清晰度/ })).not.toBeInTheDocument();
     const mjTrigger = screen.getByRole('button', { name: '调整 Midjourney 参数' });
-    expect(mjTrigger).toHaveTextContent('MJ · S100 · W0 · C0');
+    expect(mjTrigger).toHaveTextContent('MJ · 16:9 · S100 · W0 · C0');
     await user.click(mjTrigger);
     const mjRegion = await screen.findByRole('region', { name: 'Midjourney 参数' });
+    const ratioGroup = within(mjRegion).getByRole('group', { name: '画面比例' });
+    await user.click(within(ratioGroup).getByRole('button', { name: /3:4/ }));
+    expect(mjTrigger).toHaveTextContent('MJ · 3:4 · S100 · W0 · C0');
     await user.type(within(mjRegion).getByLabelText('MJ 个性化代码（--p）'), 'pcode99');
     await user.type(within(mjRegion).getByRole('spinbutton', { name: '风格化程度数值' }), '250');
 
@@ -234,7 +235,7 @@ describe('HomePage', () => {
     expect(generateImage).toHaveBeenCalledTimes(1);
     const callArg = generateImage.mock.calls[0]![0];
     expect(callArg.prompt).toContain('赛博雨夜猫咪');
-    expect(callArg.prompt).toContain('Midjourney');
+    expect(callArg.prompt).toContain('Stylized 3D Chinese anime game CG illustration');
     expect(callArg.aspectRatio).toBe('3:4');
     expect(callArg.resolution).toBeUndefined();
     expect(callArg.midjourney).toMatchObject({ profile: 'pcode99', stylize: 250 });
@@ -513,7 +514,7 @@ describe('HomePage', () => {
     // 打开底栏「技能」Popover，按「图片」筛选并切换到另一个 Skill
     await user.click(within(composer).getByRole('button', { name: '角色纯白底三视图与换装' }));
     const skillPopover = await screen.findByRole('region', { name: '选择技能' });
-    await user.click(within(skillPopover).getByRole('button', { name: /图片 \(10\)/ }));
+    await user.click(within(skillPopover).getByRole('button', { name: /图片 \(11\)/ }));
     await user.click(within(skillPopover).getByRole('button', { name: /爆款短视频吸睛封面/ }));
     expect(within(composer).getByText('爆款短视频吸睛封面')).toBeVisible();
 
@@ -854,10 +855,17 @@ describe('HomePage', () => {
 
     render(<HomePage imageStudio={imageStudio} />);
 
+    expect(screen.queryByRole('button', { name: /选择画面比例/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /选择清晰度/ })).not.toBeInTheDocument();
     const mjTrigger = screen.getByRole('button', { name: '调整 Midjourney 参数' });
-    expect(mjTrigger).toHaveTextContent('MJ · S100 · W0 · C0');
+    expect(mjTrigger).toHaveTextContent('MJ · 16:9 · S100 · W0 · C0');
     await user.click(mjTrigger);
     const mjRegion = await screen.findByRole('region', { name: 'Midjourney 参数' });
+    await user.click(
+      within(within(mjRegion).getByRole('group', { name: '画面比例' })).getByRole('button', {
+        name: /3:4/,
+      }),
+    );
     await user.type(within(mjRegion).getByLabelText('MJ 个性化代码（--p）'), 'myprof');
     await user.type(screen.getByRole('textbox', { name: '创作想法或提示词' }), '星空列车');
     await user.click(screen.getByRole('button', { name: '生成图片' }));
@@ -865,6 +873,7 @@ describe('HomePage', () => {
     expect(generateImage).toHaveBeenCalledTimes(1);
     expect(generateImage.mock.calls[0]![0]).toMatchObject({
       prompt: '星空列车',
+      aspectRatio: '3:4',
       midjourney: { profile: 'myprof' },
     });
   });

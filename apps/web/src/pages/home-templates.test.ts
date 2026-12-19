@@ -11,9 +11,9 @@ import {
 } from './home-templates';
 
 describe('home-templates', () => {
-  it('builds valid revision-0 CanvasDocument for all 22 skills across 7 categories without credentials or assets', () => {
+  it('builds valid revision-0 CanvasDocument for all 23 skills across 7 categories without credentials or assets', () => {
     expect(HOME_TEMPLATE_CATEGORIES).toHaveLength(7);
-    expect(HOME_PUBLIC_TEMPLATES).toHaveLength(22);
+    expect(HOME_PUBLIC_TEMPLATES).toHaveLength(23);
 
     const ids = new Set<string>();
     const slugs = new Set<string>();
@@ -57,8 +57,18 @@ describe('home-templates', () => {
 
     const imageSkillCount = HOME_PUBLIC_TEMPLATES.filter((item) => item.kind === 'image').length;
     const videoSkillCount = HOME_PUBLIC_TEMPLATES.filter((item) => item.kind === 'video').length;
-    expect(imageSkillCount).toBe(10);
+    expect(imageSkillCount).toBe(11);
     expect(videoSkillCount).toBe(12);
+
+    const mjFlagship = HOME_PUBLIC_TEMPLATES.find(
+      (item) => item.id === 'lovetv-mj-flagship-donghua',
+    );
+    expect(mjFlagship).toBeDefined();
+    expect(mjFlagship?.kind).toBe('image');
+    expect(composeSkillPrompt(mjFlagship!, '银发冰晶修仙少女')).toContain(
+      'Stylized 3D Chinese anime game CG illustration',
+    );
+    expect(composeSkillPrompt(mjFlagship!, '银发冰晶修仙少女')).toContain('银发冰晶修仙少女');
 
     const mjSingle = HOME_PUBLIC_TEMPLATES.find((item) => item.id === 'lovetv-mj-cinema-single');
     expect(mjSingle).toBeDefined();
