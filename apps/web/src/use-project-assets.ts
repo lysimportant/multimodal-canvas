@@ -34,6 +34,8 @@ export type ProjectAssetOptions = {
   query: string;
   activeFilter: AssetFilter;
   showArchived: boolean;
+  /** 为 true 时仅查询当前项目资源，排除跨项目个人资源（`projectId = null`）。 */
+  projectOnly?: boolean;
 };
 
 /** 列表绑定完整查询，防止切换条件后的首帧显示旧结果。 */
@@ -70,6 +72,7 @@ export function useProjectAssets({
   query,
   activeFilter,
   showArchived,
+  projectOnly = false,
 }: ProjectAssetOptions) {
   const generation = useSyncExternalStore(subscribeAuthSession, getAuthSessionGeneration);
   const enabled = Boolean(projectId && userId && readStoredAuthSession()?.user.id === userId);
@@ -79,7 +82,7 @@ export function useProjectAssets({
     [scope],
   );
   const search = query.trim();
-  const filterKey = JSON.stringify([scope, search, activeFilter, showArchived]);
+  const filterKey = JSON.stringify([scope, search, activeFilter, showArchived, projectOnly]);
   const [selection, setSelection] = useState({ key: filterKey, page: 1 });
   const page = selection.key === filterKey ? selection.page : 1;
   const [revision, setRevision] = useState(0);
@@ -141,6 +144,7 @@ export function useProjectAssets({
         });
         if (search) params.set('query', search);
         if (activeFilter !== 'all') params.set('mediaType', activeFilter);
+        if (projectOnly) params.set('scope', 'project');
         const response = await apiFetch(
           `${API_BASE_URL}/v1/assets?${params}`,
           { signal: controller.signal },
@@ -248,6 +252,7 @@ export function useProjectAssets({
     search,
     activeFilter,
     showArchived,
+    projectOnly,
     page,
   ]);
 

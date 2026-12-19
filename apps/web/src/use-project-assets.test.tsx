@@ -570,6 +570,19 @@ describe('useProjectAssets App 集成边界', () => {
       expect(requests).toHaveLength(2);
     },
   );
+
+  it('projectOnly=true 时向服务端传递 scope=project，切换时重新查询', async () => {
+    const hook = renderHook(useProjectAssets, {
+      initialProps: { ...options, projectOnly: true },
+    });
+    expect(new URL(requests[0].url).searchParams.get('scope')).toBe('project');
+    await respond(0, [asset('proj-only')]);
+
+    hook.rerender({ ...options, projectOnly: false });
+    expect(requests).toHaveLength(2);
+    expect(new URL(requests[1].url).searchParams.get('scope')).toBeNull();
+    await respond(1, [asset('proj-only'), asset('personal')]);
+  });
 });
 
 it('画布索引只补明确资源，保留冻结地址但不虚构 latestVersion', () => {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { AssetFlowNode } from '../canvas-utils';
-import { collectDeletableNodeAssets } from './node-delete-assets';
+import { collectCanvasReferencedAssetIds, collectDeletableNodeAssets } from './node-delete-assets';
 
 function node(id: string, data: Partial<AssetFlowNode['data']> = {}): AssetFlowNode {
   return {
@@ -83,6 +83,45 @@ describe('collectDeletableNodeAssets', () => {
     expect(result).toEqual({
       deletableAssetIds: ['asset-exclusive'],
       sharedAssetIds: ['asset-ref', 'asset-mention', 'asset-edit'],
+    });
+  });
+
+  it('包含历史运行产物（重跑旧产物或末次失败前已成功的产物），仍保护保留节点的共享引用', () => {
+    const failedLatest = node('n-failed-latest', {
+      runStatus: 'failed',
+      resultAsset: undefined,
+    });
+    const rerunNode = node('n-rerun', {
+      resultAsset: {
+        assetId: 'asset-latest',
+        version: 1,
+        contentUrl: '/v1/assets/asset-latest/content',
+        mimeType: 'image/png',
+      },
+    });
+    const survivingNode = node('keep-ref', {
+      resourceRefs: [
+        { id: 'ref-old', name: '旧图引用', assetId: 'asset-old-shared', mediaType: 'image' },
+      ],
+    });
+    const historical = new Map<string, ReadonlySet<string>>([
+      ['n-failed-latest', new Set(['asset-prev-success'])],
+      ['n-rerun', new Set(['asset-old-exclusive', 'asset-old-shared', 'asset-latest'])],
+    ]);
+
+    expect([...collectCanvasReferencedAssetIds([failedLatest, rerunNode, survivingNode])]).toEqual([
+      'asset-latest',
+      'asset-old-shared',
+    ]);
+    expect(
+      collectDeletableNodeAssets(
+        [failedLatest, rerunNode],
+        [failedLatest, rerunNode, survivingNode],
+        historical,
+      ),
+    ).toEqual({
+      deletableAssetIds: ['asset-prev-success', 'asset-latest', 'asset-old-exclusive'],
+      sharedAssetIds: ['asset-old-shared'],
     });
   });
 });

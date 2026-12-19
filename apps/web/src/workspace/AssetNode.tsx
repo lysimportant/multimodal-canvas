@@ -2643,7 +2643,7 @@ export function AssetNode({
                   className="flow-node-action-button flow-node-delete-button nodrag nopan nowheel"
                   data-node-action="delete"
                   aria-label={`删除节点：${data.label}`}
-                  title="删除当前节点及关联连线；项目资源仍保留在右侧资源库"
+                  title="删除当前节点及关联连线；未被其他节点引用的独占素材将同步删除"
                   onPointerDown={(event) => event.stopPropagation()}
                   onClick={(event) => {
                     event.stopPropagation();
@@ -2756,7 +2756,7 @@ export function AssetNode({
             <NodeSideActionButton
               action="delete"
               label="删除"
-              title="删除当前节点及关联连线；项目资源仍保留在右侧资源库"
+              title="删除当前节点及关联连线；未被其他节点引用的独占素材将同步删除"
               icon={<Trash2 size={18} strokeWidth={2.2} aria-hidden="true" />}
               onActivate={activateFloatingAction}
             />

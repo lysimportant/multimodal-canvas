@@ -48,9 +48,12 @@ export const ResourcePanel = memo(function ResourcePanel({
   showArchived,
   activeFilter,
   query,
+  projectOnly = false,
+  referencedAssetIds,
   isUploading,
   uploadProgress,
   onToggleArchived,
+  onToggleProjectOnly,
   onFilterChange,
   onQueryChange,
   onFilesSelected,
@@ -75,9 +78,14 @@ export const ResourcePanel = memo(function ResourcePanel({
   showArchived: boolean;
   activeFilter: AssetFilter;
   query: string;
+  /** 为 true 时仅展示当前项目资源（不含跨项目个人资源）。 */
+  projectOnly?: boolean;
+  /** 当前画布节点正在引用的资产 ID 集合，用于「清理未引用」筛选。 */
+  referencedAssetIds?: ReadonlySet<string>;
   isUploading: boolean;
   uploadProgress: number | null;
   onToggleArchived: () => void;
+  onToggleProjectOnly?: () => void;
   onFilterChange: (filter: AssetFilter) => void;
   onQueryChange: (query: string) => void;
   onFilesSelected: (files: FileList | File[]) => void;
@@ -208,6 +216,10 @@ export const ResourcePanel = memo(function ResourcePanel({
       });
   const visibleSelectionKey = filteredAssets.map((asset) => asset.id).join('\u0000');
   const selectedAssets = filteredAssets.filter((asset) => selectedAssetIds.has(asset.id));
+  const unusedAssets =
+    referencedAssetIds && !showArchived
+      ? filteredAssets.filter((asset) => !referencedAssetIds.has(asset.id))
+      : [];
   const allVisibleSelected =
     filteredAssets.length > 0 && selectedAssets.length === filteredAssets.length;
   const someVisibleSelected = selectedAssets.length > 0 && !allVisibleSelected;
@@ -391,6 +403,55 @@ export const ResourcePanel = memo(function ResourcePanel({
           </Button>
         )}
       </label>
+      {(onToggleProjectOnly || (referencedAssetIds && onDeleteAssets && !showArchived)) && (
+        <div className="resource-scope-toolbar">
+          {onToggleProjectOnly ? (
+            <Checkbox
+              aria-label="仅显示当前项目资源"
+              checked={projectOnly}
+              onChange={onToggleProjectOnly}
+            >
+              <span title="仅显示当前项目资源；取消勾选可查看跨项目个人资源">仅当前项目</span>
+            </Checkbox>
+          ) : (
+            <span />
+          )}
+          {referencedAssetIds && onDeleteAssets && !showArchived && (
+            <Button
+              type="button"
+              className="resource-clean-unused-button"
+              disabled={unusedAssets.length === 0}
+              title="永久删除本页中未被画布任何节点引用的资源（同步清除本地与 R2 文件）"
+              onClick={() => {
+                const targets = [...unusedAssets];
+                setConfirmationOpen(true);
+                modal.confirm({
+                  title: '清理本页未引用资源',
+                  afterClose: () => setConfirmationOpen(false),
+                  content: `将永久删除本页中未被当前画布任何节点引用的 ${targets.length} 项资源（同步清除本地与 R2 文件，不可恢复）。确定继续吗？`,
+                  okText: `清理 ${targets.length} 项`,
+                  cancelText: '取消',
+                  okButtonProps: { danger: true },
+                  focusable: { autoFocusButton: 'cancel' },
+                  onOk: async () => {
+                    try {
+                      await onDeleteAssets(targets);
+                      const removedIds = new Set(targets.map((asset) => asset.id));
+                      setSelectedAssetIds(
+                        (current) => new Set([...current].filter((id) => !removedIds.has(id))),
+                      );
+                    } catch {
+                      // 父级已显示失败提示。
+                    }
+                  },
+                });
+              }}
+            >
+              清理未引用（{unusedAssets.length}）
+            </Button>
+          )}
+        </div>
+      )}
       <div className="resource-selection-toolbar">
         <Checkbox
           aria-label="全选本页资源"

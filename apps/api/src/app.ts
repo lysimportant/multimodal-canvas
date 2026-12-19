@@ -266,8 +266,10 @@ const ASSET_SHARE_UNLOCK_RATE_LIMIT = 10;
 const ASSET_SHARE_UNLOCK_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1_000;
 
 type AssetListQuery = {
-  /** 资源所属项目；提供后只返回该项目资源和当前用户的个人资源。 */
+  /** 资源所属项目；提供后默认返回该项目资源和当前用户的个人资源。 */
   projectId?: string;
+  /** `project` 仅返回当前项目资源，不包含 `projectId: null` 的个人资源。 */
+  scope?: string;
   query?: string;
   mediaType?: string;
   status?: string;
@@ -278,6 +280,7 @@ type AssetListQuery = {
 
 const assetListQuerySchema = z.object({
   projectId: z.string().trim().min(1).max(512).optional(),
+  scope: z.enum(['all', 'project']).optional(),
   query: z.string().trim().max(512).optional(),
   mediaType: z.enum(['text', 'image', 'audio', 'video']).optional(),
   status: z.enum(['ready', 'archived']).optional(),
@@ -4296,7 +4299,12 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       if (!project) return reply.code(404).send({ error: 'project not found' });
     }
 
-    const scopes = assetListScopes(requestPrincipals, request, requestedProjectId);
+    const scopes = assetListScopes(
+      requestPrincipals,
+      request,
+      requestedProjectId,
+      parsedQuery.data.scope,
+    );
     const result = await listAssetsForScopes(assetStore, scopes, options);
     return { assets: result.assets, total: result.total, page, pageSize };
   });
@@ -5233,10 +5241,12 @@ function assetListScopes(
   principals: WeakMap<object, AuthPrincipal>,
   request: object,
   projectId: string | undefined,
+  scope?: 'all' | 'project',
 ): AssetScope[] {
   if (projectId === undefined) return [assetScope(principals, request)];
   const userId = principals.get(request)?.userId;
   const projectScope: AssetScope = { projectId };
+  if (scope === 'project') return [projectScope];
   const personalScope: AssetScope = {
     projectId: null,
     ...(userId ? { ownerId: userId } : {}),

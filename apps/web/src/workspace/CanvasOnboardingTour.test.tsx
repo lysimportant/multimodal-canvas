@@ -38,7 +38,7 @@ describe('CanvasOnboardingTour', () => {
     expect(screen.getByText('第五步：按住 Ctrl + 鼠标拖动多选节点')).toBeVisible();
 
     fireEvent.click(screen.getByRole('button', { name: '下一步' }));
-    expect(screen.getByText('第六步：点击节点后按空格自动聚焦')).toBeVisible();
+    expect(screen.getByText('第六步：选中节点后按空格自动聚焦')).toBeVisible();
 
     fireEvent.click(screen.getByRole('button', { name: '演示一遍' }));
     expect(onDemoSpaceFocus).toHaveBeenCalledOnce();
@@ -57,9 +57,9 @@ describe('CanvasOnboardingTour', () => {
       fireEvent.click(screen.getByRole('button', { name: '下一步' }));
     }
 
-    expect(screen.getByText('第六步：点击节点后按空格自动聚焦')).toBeVisible();
+    expect(screen.getByText('第六步：选中节点后按空格自动聚焦')).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: '演示一遍' }));
     expect(onDemoSpaceFocus).toHaveBeenCalledOnce();
-    expect(screen.getByText(/当前画布暂无节点；新建并单击任意节点/)).toBeVisible();
+    expect(screen.getByText(/当前画布暂无节点；新建并选中任意节点/)).toBeVisible();
   });
 });

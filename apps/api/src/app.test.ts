@@ -711,6 +711,66 @@ describe('asset endpoints', () => {
     }
   });
 
+  it('filters out personal assets when GET /v1/assets uses scope=project', async () => {
+    vi.stubEnv('NODE_ENV', 'test');
+    vi.stubEnv('API_AUTH_TOKEN', '');
+    vi.stubEnv('API_JWT_SECRET', 'asset-scope-project-secret');
+    const assetStore = new MemoryAssetStore();
+    const projectStore = new MemoryProjectStore();
+    const mail = new TestAuthContext();
+    const scopedApp = buildApp({ logger: false, assetStore, projectStore, ...mail.appOptions });
+    try {
+      const sessionRes = await issueTestSession(scopedApp, mail, {
+        email: 'scope-project-owner@example.test',
+        password: 'strong-password-123',
+      });
+      expect(sessionRes.statusCode).toBe(200);
+      const owner = sessionRes.json() as { accessToken: string; user: { id: string } };
+      const project = await projectStore.create(
+        { name: 'Scoped Project' },
+        { ownerId: owner.user.id },
+      );
+      const projectAsset = await assetStore.create({
+        ownerId: owner.user.id,
+        projectId: project.id,
+        name: 'proj.txt',
+        mediaType: 'text',
+        mimeType: 'text/plain',
+        content: Buffer.from('proj'),
+      });
+      const personalAsset = await assetStore.create({
+        ownerId: owner.user.id,
+        name: 'personal.txt',
+        mediaType: 'text',
+        mimeType: 'text/plain',
+        content: Buffer.from('personal'),
+      });
+
+      const allRes = await scopedApp.inject({
+        method: 'GET',
+        url: `/v1/assets?projectId=${encodeURIComponent(project.id)}`,
+        headers: { authorization: `Bearer ${owner.accessToken}` },
+      });
+      expect(allRes.statusCode).toBe(200);
+      expect(
+        (allRes.json() as { assets: Array<{ id: string }> }).assets.map((a) => a.id).sort(),
+      ).toEqual([personalAsset.id, projectAsset.id].sort());
+
+      const onlyProjectRes = await scopedApp.inject({
+        method: 'GET',
+        url: `/v1/assets?projectId=${encodeURIComponent(project.id)}&scope=project`,
+        headers: { authorization: `Bearer ${owner.accessToken}` },
+      });
+      expect(onlyProjectRes.statusCode).toBe(200);
+      expect(
+        (onlyProjectRes.json() as { assets: Array<{ id: string }> }).assets.map((a) => a.id),
+      ).toEqual([projectAsset.id]);
+    } finally {
+      await scopedApp.close();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('validates batch-delete payloads before deleting assets', async () => {
     const empty = await app.inject({
       method: 'POST',

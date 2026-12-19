@@ -209,7 +209,10 @@ import {
 } from './workspace/empty-node-rules';
 import type { ClearActionCounts } from './workspace/ClearCanvasMenu';
 import { evictImageThumbnailAsset } from './workspace/image-thumbnail-cache';
-import { collectDeletableNodeAssets } from './workspace/node-delete-assets';
+import {
+  collectCanvasReferencedAssetIds,
+  collectDeletableNodeAssets,
+} from './workspace/node-delete-assets';
 import {
   RequestPromptDialog,
   type RequestPromptDialogState,
@@ -880,6 +883,7 @@ export function WorkspaceApp({
   }, [authUser]);
   const [activeFilter, setActiveFilter] = useState<AssetFilter>('all');
   const [query, setQuery] = useState('');
+  const [projectOnlyAssets, setProjectOnlyAssets] = useState(true);
   const {
     knownAssets: assets,
     pageAssets,
@@ -894,6 +898,7 @@ export function WorkspaceApp({
     query,
     activeFilter,
     showArchived,
+    projectOnly: projectOnlyAssets,
   });
   const assetsRef = useRef(assets);
   assetsRef.current = assets;
@@ -1097,6 +1102,8 @@ export function WorkspaceApp({
   const [unreadableCanvasDraft, setUnreadableCanvasDraft] = useState(false);
   const refreshedResultAssetKeysRef = useRef(new Set<string>());
   const runRecordsRef = useRef<Record<string, RunRecord>>({});
+  /** 记录每个节点在当前项目所有已知运行中产生过的资产 ID，避免重跑或末次失败导致删节点漏删旧产物。 */
+  const nodeHistoricalAssetIdsRef = useRef<Map<string, Set<string>>>(new Map());
   const nodeRunControlStoreRef = useRef<NodeRunControlStore | null>(null);
   if (!nodeRunControlStoreRef.current) {
     nodeRunControlStoreRef.current = createNodeRunControlStore();
@@ -1133,6 +1140,7 @@ export function WorkspaceApp({
   const resizingNodeIdsRef = useRef(new Set<string>());
   const clipboardRef = useRef<CanvasClipboard | null>(null);
   const [nodes, setNodes, applyNodesChange] = useNodesState<AssetFlowNode>([]);
+  const canvasReferencedAssetIds = useMemo(() => collectCanvasReferencedAssetIds(nodes), [nodes]);
   /** 画布外同步新增节点后下发给画布的聚焦请求；requestId 递增触发一次聚焦。 */
   const [revealNodesRequest, setRevealNodesRequest] = useState<{
     nodeIds: readonly string[];
@@ -1602,6 +1610,9 @@ export function WorkspaceApp({
       nodesRef.current = remainingNodes;
       edgesRef.current = remainingEdges;
       groupsRef.current = remainingGroups;
+      for (const nodeId of removable) {
+        nodeHistoricalAssetIdsRef.current.delete(nodeId);
+      }
       setNodes(remainingNodes);
       setEdges(remainingEdges);
       setGroups(remainingGroups);
@@ -2646,6 +2657,7 @@ export function WorkspaceApp({
           setOnboardingTourOpen(true);
         }
         runRecordsRef.current = {};
+        nodeHistoricalAssetIdsRef.current.clear();
         setRunRecords({});
         promptRequestRef.current += 1;
         setPromptDialog(undefined);
@@ -4934,6 +4946,7 @@ export function WorkspaceApp({
       const { deletableAssetIds, sharedAssetIds } = collectDeletableNodeAssets(
         removableNodes,
         previewNodes,
+        nodeHistoricalAssetIdsRef.current,
       );
       // 只有全选目标均为空模板且无待删/共享素材时才绕过确认；混合选择沿用原流程。
       if (
@@ -5047,6 +5060,7 @@ export function WorkspaceApp({
       const { deletableAssetIds, sharedAssetIds } = collectDeletableNodeAssets(
         memberNodes,
         previewNodes,
+        nodeHistoricalAssetIdsRef.current,
       );
       setDeleteConfirmation({
         kind: 'group',
@@ -5099,6 +5113,7 @@ export function WorkspaceApp({
       const { deletableAssetIds } = collectDeletableNodeAssets(
         liveTargets,
         edgeDisconnectPreflight.result.nodes,
+        nodeHistoricalAssetIdsRef.current,
       );
       let deletedAssetCount = 0;
       if (deletableAssetIds.length > 0) {
@@ -5156,6 +5171,9 @@ export function WorkspaceApp({
       nodesRef.current = remainingNodes;
       edgesRef.current = remainingEdges;
       groupsRef.current = remainingGroups;
+      for (const nodeId of selectedNodeIds) {
+        nodeHistoricalAssetIdsRef.current.delete(nodeId);
+      }
       setNodes(remainingNodes);
       setEdges(remainingEdges);
       setGroups(remainingGroups);
@@ -5397,6 +5415,18 @@ export function WorkspaceApp({
         }
       }
       const upstreamTaskId = upstreamTaskIdForRun(run);
+      const runOutputAssetIds = [
+        run.result?.asset?.assetId,
+        ...(run.result?.imageAssets ?? []).map((item) => item.assetId),
+      ].filter((assetId): assetId is string => Boolean(assetId?.trim()));
+      if (runOutputAssetIds.length > 0) {
+        let bucket = nodeHistoricalAssetIdsRef.current.get(nodeId);
+        if (!bucket) {
+          bucket = new Set<string>();
+          nodeHistoricalAssetIdsRef.current.set(nodeId, bucket);
+        }
+        for (const assetId of runOutputAssetIds) bucket.add(assetId.trim());
+      }
       runRecordsRef.current = { ...runRecordsRef.current, [nodeId]: run };
       pendingRunUpdateRef.current.delete(nodeId);
       setRunRecords(runRecordsRef.current);
@@ -7965,9 +7995,12 @@ export function WorkspaceApp({
               showArchived={showArchived}
               activeFilter={activeFilter}
               query={query}
+              projectOnly={projectOnlyAssets}
+              referencedAssetIds={canvasReferencedAssetIds}
               isUploading={isUploading}
               uploadProgress={uploadProgress}
               onToggleArchived={handleToggleArchived}
+              onToggleProjectOnly={() => setProjectOnlyAssets((current) => !current)}
               onFilterChange={setActiveFilter}
               onQueryChange={setQuery}
               onFilesSelected={handleResourceFilesSelected}

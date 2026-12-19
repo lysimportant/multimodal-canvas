@@ -2,7 +2,7 @@ type Size = { width: number; height: number };
 type NodeBounds = Size & { x: number; y: number };
 
 export const AUTO_FOCUS_MAX_ZOOM = 0.9;
-export const CANVAS_MAX_ZOOM = 2;
+export const CANVAS_MAX_ZOOM = 1.2;
 const MIN_READABLE_ZOOM = 0.5;
 const TOP_CLEARANCE = 88;
 const BOTTOM_EDITOR_MAX_HEIGHT = 430;

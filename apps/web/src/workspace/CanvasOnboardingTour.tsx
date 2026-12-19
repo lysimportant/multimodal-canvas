@@ -63,7 +63,7 @@ export function CanvasOnboardingTour({
     setDemoFeedback(
       focused
         ? '已演示：视口已自动居中聚焦到当前节点（自动聚焦最高放大至 90%）。'
-        : '当前画布暂无节点；新建并单击任意节点（不点进提示词框），再按 Space 空格键即可体验。',
+        : '当前画布暂无节点；新建并选中任意节点（提示词框未聚焦时），按 Space 空格键即可体验。',
     );
   }, [onDemoSpaceFocus]);
 
@@ -120,19 +120,19 @@ export function CanvasOnboardingTour({
         nextButtonProps: { children: '下一步' },
       },
       {
-        title: '第六步：点击节点后按空格自动聚焦',
+        title: '第六步：选中节点后按空格自动聚焦',
         description: (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <div>
-              首次单击选中节点且下方提示词输入框未聚焦时，按下 <kbd style={kbdStyle}>Space</kbd>
+              选中节点且下方提示词输入框未聚焦时，随时按下 <kbd style={kbdStyle}>Space</kbd>
               （空格键）即可自动居中并适度放大聚焦到该节点（自动聚焦最高放大至 90%，不会过大）。
             </div>
             <div style={{ fontSize: 12, color: 'var(--mc-text-muted)' }}>
-              ① 首次单击节点（不点进提示词框） → ② 按 <kbd style={kbdStyle}>Space</kbd> 空格 → ③
+              ① 选中节点（提示词框未聚焦） → ② 按 <kbd style={kbdStyle}>Space</kbd> 空格 → ③
               自动聚焦（≤ 90%）
             </div>
             <div style={{ fontSize: 12, color: 'var(--mc-text-muted)' }}>
-              若已点击进入提示词输入框打字或再次点击同一节点，按空格将保持正常输入，不会误触聚焦。
+              光标在提示词输入框内打字时按空格保持正常输入；点击节点切回节点焦点后，可随时再次按空格聚焦。
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <Button size="small" type="primary" ghost onClick={handleDemoSpaceFocus}>
