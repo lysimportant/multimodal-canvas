@@ -1172,7 +1172,7 @@
   justify-content: center;
   gap: 10px;
   padding: 16px;
-  color: var(--mc-text-secondary);
+  color: var(--mc-text-muted);
 }
 
 .flow-node-summary-label {
@@ -1197,7 +1197,7 @@
   max-height: 46vh;
   overflow-y: auto;
   padding-top: 12px;
-  border-top: 1px solid var(--mc-border-subtle, rgba(148, 163, 184, 0.24));
+  border-top: 1px solid var(--mc-border);
 }
 
 .flow-node-mj-menu {
@@ -1221,7 +1221,7 @@
 }
 
 .flow-node-mj-row-label {
-  color: var(--mc-text-secondary);
+  color: var(--mc-text-muted);
   font-size: 12px;
   font-weight: 600;
 }
@@ -1249,11 +1249,11 @@
   justify-content: space-between;
   gap: 8px;
   padding-top: 6px;
-  border-top: 1px solid var(--mc-border-subtle, rgba(148, 163, 184, 0.24));
+  border-top: 1px solid var(--mc-border);
 }
 
 .flow-node-mj-summary {
-  color: var(--mc-text-secondary);
+  color: var(--mc-text-muted);
   font-size: 12px;
 }
 
@@ -1286,10 +1286,10 @@
 }
 
 .flow-node-mj-card {
-  background: var(--mc-surface-overlay, var(--mc-surface));
-  border: 1px solid var(--mc-border-subtle, rgba(148, 163, 184, 0.28));
+  background: var(--mc-surface);
+  border: 1px solid var(--mc-border);
   border-radius: 10px;
-  box-shadow: var(--mc-shadow-card, 0 10px 26px rgba(15, 23, 42, 0.14));
+  box-shadow: 0 10px 26px var(--mc-shadow);
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -1339,7 +1339,7 @@
 }
 
 .flow-node-mj-card-target {
-  color: var(--mc-text-secondary);
+  color: var(--mc-text-muted);
   font-size: 12px;
 }
 
@@ -1365,7 +1365,7 @@
 
 .flow-node-mj-native-select {
   background: var(--mc-surface);
-  border: 1px solid var(--mc-border-subtle, rgba(148, 163, 184, 0.35));
+  border: 1px solid var(--mc-border);
   border-radius: 6px;
   color: var(--mc-text);
   font-size: 11px;
@@ -1399,7 +1399,7 @@
 
 .flow-node-mj-card-btn {
   background: var(--mc-surface);
-  border: 1px solid var(--mc-border-subtle, rgba(148, 163, 184, 0.35));
+  border: 1px solid var(--mc-border);
   border-radius: 6px;
   color: var(--mc-text);
   cursor: pointer;
@@ -1435,7 +1435,7 @@
 
 .flow-node-mj-card-submit:disabled {
   background: var(--mc-surface-muted, rgba(148, 163, 184, 0.2));
-  border-color: var(--mc-border-subtle, rgba(148, 163, 184, 0.35));
+  border-color: var(--mc-border);
   color: var(--mc-text-muted);
   cursor: not-allowed;
 }

@@ -1,5 +1,5 @@
 .public-asset-share {
-  background: var(--mc-bg, #f5f7f9);
+  background: var(--mc-page-bg, #f5f7f9);
   color: var(--mc-text, #18212f);
   height: 100dvh;
   overflow: auto;

@@ -291,7 +291,7 @@ describe('NodeQuickEditor model search & recommended pinning', () => {
 
     const popover = screen.getByRole('tooltip', { name: 'happywan-fixed 价格详情' });
     expect(within(popover).getByText('按条计费')).toBeInTheDocument();
-    expect(within(popover).getByText('当前分组折后参考积分（来源：New API）')).toBeInTheDocument();
+    expect(within(popover).queryByText(/来源：New API|实际扣费以/)).not.toBeInTheDocument();
     expect(popover.textContent).not.toMatch(/1\s*元\s*=\s*100/);
     expect(within(popover).getByText('350 – 1200 积分 / 条')).toBeInTheDocument();
     expect(within(popover).getByText('480p')).toBeInTheDocument();
@@ -299,7 +299,6 @@ describe('NodeQuickEditor model search & recommended pinning', () => {
     expect(within(popover).getByText('1080p')).toBeInTheDocument();
     expect(within(popover).getByText('1200 积分 / 条')).toBeInTheDocument();
     expect(within(popover).getByText('参考视频附加 13 – 31 积分 / 秒')).toBeInTheDocument();
-    expect(within(popover).getByText('实际扣费以 New API 结算为准')).toBeInTheDocument();
 
     const t4Option = within(popup).getByText('T4-seedance-2.5').closest('.node-parameter-option')!;
     fireEvent.mouseEnter(t4Option);

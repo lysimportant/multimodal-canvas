@@ -191,7 +191,7 @@
 }
 
 .request-prompt-close:hover {
-  background: var(--mc-hover, #f2f5f6);
+  background: var(--mc-surface-muted);
   color: var(--mc-text, #18212f);
 }
 
@@ -4315,6 +4315,10 @@ textarea:focus-visible {
   --mc-focus: rgb(24 121 78 / 22%);
   --mc-shadow: rgb(29 46 39 / 14%);
   --mc-canvas: #f7f8fa;
+  --mc-danger: #b42318;
+  --mc-danger-soft: #fff2f1;
+  --mc-danger-border: #f2c3bf;
+  --mc-warning-text: #8a4b08;
 }
 
 [data-theme='light'],
@@ -4376,6 +4380,10 @@ textarea:focus-visible {
   --mc-focus: rgb(110 146 198 / 28%);
   --mc-shadow: rgb(0 0 0 / 42%);
   --mc-canvas: #11151a;
+  --mc-danger: #f87171;
+  --mc-danger-soft: rgb(239 68 68 / 16%);
+  --mc-danger-border: rgb(248 113 113 / 36%);
+  --mc-warning-text: #fbbf24;
 }
 
 [data-theme='sepia'],
@@ -5359,7 +5367,7 @@ textarea:focus-visible {
 
 .canvas-clear-menu-item:hover:not(:disabled),
 .canvas-clear-menu-item:focus-visible {
-  background: var(--mc-hover, #f2f5f6);
+  background: var(--mc-surface-muted);
 }
 
 .canvas-clear-menu-item:disabled {
@@ -5370,8 +5378,8 @@ textarea:focus-visible {
 
 .canvas-clear-menu-item-destructive:hover:not(:disabled),
 .canvas-clear-menu-item-destructive:focus-visible {
-  background: #fff1ef;
-  color: #9b4035;
+  background: var(--mc-danger-soft);
+  color: var(--mc-danger);
 }
 
 @media (max-width: 900px) {

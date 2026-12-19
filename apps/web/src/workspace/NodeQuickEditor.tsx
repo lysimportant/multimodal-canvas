@@ -2803,9 +2803,6 @@ export function NodeParameterSelect({
                     所属分组：{hoveredOption.trailingLabel}
                   </div>
                 )}
-                <div className="node-parameter-price-caption">
-                  当前分组折后参考积分（来源：New API）
-                </div>
                 <div className="node-parameter-price-headline">{hoveredPricing.headline}</div>
                 {hoveredPricing.tiers && hoveredPricing.tiers.length > 0 && (
                   <div className="node-parameter-price-tiers">
@@ -2820,7 +2817,6 @@ export function NodeParameterSelect({
                 {hoveredPricing.note && (
                   <p className="node-parameter-price-note">{hoveredPricing.note}</p>
                 )}
-                <div className="node-parameter-price-foot">实际扣费以 New API 结算为准</div>
               </aside>
             )}
             {allowCustomValue && (
