@@ -204,13 +204,13 @@ describe('canvas connection validation', () => {
 
 describe('connection drop create options', () => {
   it.each([
-    ['image', 'referenceImage'],
-    ['text', 'prompt'],
-    ['video', 'content'],
-    ['audio', 'audioTrack'],
+    ['image', 'referenceImage', ['全能参考', '视频首帧', '视频尾帧']],
+    ['text', 'prompt', ['全能参考', '文生视频']],
+    ['video', 'content', ['全能参考']],
+    ['audio', 'audioTrack', ['全能参考']],
   ] as const)(
-    'offers exactly one omni-reference video option for a %s output',
-    (mediaType, expectedRole) => {
+    'puts omni-reference first and keeps single-source shortcuts for a %s output',
+    (mediaType, expectedRole, expectedLabels) => {
       const groups = getConnectionDropCreateGroups({
         node: node(`source-${mediaType}`, mediaType),
         handleType: 'source',
@@ -220,17 +220,42 @@ describe('connection drop create options', () => {
         group.options.filter((option) => option.mediaType === 'video'),
       );
 
-      expect(videoOptions).toEqual([
+      expect(videoOptions.map((option) => option.label)).toEqual(expectedLabels);
+      expect(videoOptions[0]).toEqual(
         expect.objectContaining({
           id: `downstream:video:${expectedRole}`,
           role: expectedRole,
           label: '全能参考',
           videoMode: 'omni_reference',
         }),
-      ]);
-      expect(videoOptions.map((option) => option.label)).not.toContain('视频首帧');
-      expect(videoOptions.map((option) => option.label)).not.toContain('视频尾帧');
-      expect(videoOptions.map((option) => option.label)).not.toContain('文生视频');
+      );
+      if (mediaType === 'image') {
+        expect(videoOptions[1]).toEqual(
+          expect.objectContaining({
+            id: 'downstream:video:firstFrame',
+            role: 'firstFrame',
+            label: '视频首帧',
+            videoMode: 'first_frame',
+          }),
+        );
+        expect(videoOptions[2]).toEqual(
+          expect.objectContaining({
+            id: 'downstream:video:lastFrame',
+            role: 'lastFrame',
+            label: '视频尾帧',
+            videoMode: 'first_last_frame',
+          }),
+        );
+      } else if (mediaType === 'text') {
+        expect(videoOptions[1]).toEqual(
+          expect.objectContaining({
+            id: 'downstream:video:text_to_video',
+            role: 'prompt',
+            label: '文生视频',
+            videoMode: 'text_to_video',
+          }),
+        );
+      }
     },
   );
 
@@ -246,6 +271,7 @@ describe('connection drop create options', () => {
       '文生图',
       '文生音频',
       '全能参考',
+      '文生视频',
     ]);
   });
 
@@ -287,6 +313,18 @@ describe('connection drop create options', () => {
         role: 'referenceImage',
         label: '全能参考',
         videoMode: 'omni_reference',
+      }),
+      expect.objectContaining({
+        id: 'downstream:video:firstFrame',
+        role: 'firstFrame',
+        label: '视频首帧',
+        videoMode: 'first_frame',
+      }),
+      expect.objectContaining({
+        id: 'downstream:video:lastFrame',
+        role: 'lastFrame',
+        label: '视频尾帧',
+        videoMode: 'first_last_frame',
       }),
     ]);
   });

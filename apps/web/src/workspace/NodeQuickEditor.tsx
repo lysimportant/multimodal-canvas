@@ -53,7 +53,9 @@ import {
   resolveVideoCompletionAction,
   midjourneyModelAction,
   readMidjourneyOperation,
+  videoModeDescriptions,
   videoModeLabels,
+  videoModes,
   videoPromptTokenFamilyForModel,
 } from '@multimodal-canvas/domain';
 import { renderPromptDocument } from '@multimodal-canvas/domain';
@@ -1079,38 +1081,29 @@ export function NodeQuickEditor({
   /** 切换模式只保存用户选择，不改写已保存的媒体参数。 */
   const changeVideoMode = (nextMode: VideoMode) => onVideoModeChange?.(nextMode);
 
-  /** 普通视频节点固定使用全能参考；只回显历史明确模式，并允许用户迁移到全能参考。 */
+  /** 视频节点默认使用全能参考，并允许用户按需切换到文生视频、首帧、首尾帧、编辑和延长模式。 */
   const currentVideoMode = displayVideoMode(node.data, connectedInputRoles);
+  const orderedVideoModes: readonly VideoMode[] = [
+    'omni_reference',
+    ...videoModes.filter((mode) => mode !== 'omni_reference'),
+  ];
   const videoModeEditor =
-    node.data.mediaType !== 'video' || isRecreation ? null : currentVideoMode ===
-      'omni_reference' ? (
-      <span
-        className="compact-select node-quick-editor-video-mode-static"
-        role="status"
-        aria-label="全能参考"
-      >
-        全能参考
-      </span>
-    ) : (
-      <div
-        className="compact-select node-quick-editor-video-mode-legacy"
-        role="group"
-        aria-label="生成模式"
-      >
-        <span className="compact-select-label">生成模式</span>
-        <span className="node-quick-editor-video-mode-current">
-          {videoModeLabels[currentVideoMode]}
-        </span>
-        <Button
-          type="button"
-          className="node-quick-editor-video-mode-switch"
-          disabled={!onVideoModeChange}
-          onClick={() => changeVideoMode('omni_reference')}
-        >
-          切换到全能参考
-        </Button>
-      </div>
-    );
+    node.data.mediaType === 'video' && !isRecreation ? (
+      <NodeParameterSelect
+        label="生成模式"
+        placeholder="请选择生成模式"
+        value={currentVideoMode}
+        disabled={!onVideoModeChange}
+        options={orderedVideoModes.map((mode) => ({
+          value: mode,
+          label: videoModeLabels[mode],
+          description: videoModeDescriptions[mode],
+        }))}
+        onChange={(value) => changeVideoMode(value as VideoMode)}
+        className="node-quick-editor-select-group node-quick-editor-video-mode"
+        placement={topPopupPlacement}
+      />
+    ) : null;
 
   const mediaParameterEditor = mjOperation ? (
     <div className="node-quick-editor-media-settings" role="group" aria-label="Midjourney 操作">

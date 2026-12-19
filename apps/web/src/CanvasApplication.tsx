@@ -3264,7 +3264,9 @@ export function WorkspaceApp({
               ? { inferenceStrength: previous.inferenceStrength }
               : {}),
             ...(dataOverrides ?? {}),
-            ...(mediaType === 'video' ? { videoMode: 'omni_reference' as const } : {}),
+            ...(mediaType === 'video'
+              ? { videoMode: dataOverrides?.videoMode ?? ('omni_reference' as const) }
+              : {}),
             createdAt: new Date().toISOString(),
           },
           model,
@@ -4044,7 +4046,13 @@ export function WorkspaceApp({
       if (!existing) return;
       let node: AssetFlowNode;
       try {
-        node = createGenerateNode(request.mediaType, request.position);
+        node = createGenerateNode(
+          request.mediaType,
+          request.position,
+          request.mediaType === 'video' && request.videoMode
+            ? { videoMode: request.videoMode }
+            : undefined,
+        );
       } catch (error) {
         setNotice({
           kind: 'error',
@@ -4056,10 +4064,7 @@ export function WorkspaceApp({
         request.mediaType === 'video'
           ? {
               ...request,
-              videoMode: 'omni_reference' as const,
-              ...(request.handleType === 'source' && existing.data.mediaType === 'image'
-                ? { role: 'referenceImage' as const }
-                : {}),
+              videoMode: request.videoMode ?? ('omni_reference' as const),
             }
           : request;
       const connection = buildConnectedGenerateNodeConnection(connectionRequest, node.id, existing);

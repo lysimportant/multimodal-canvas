@@ -2726,10 +2726,8 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const videoNode = findNodeByLabel('视频生成节点')!;
     await user.click(videoNode);
     const videoEditor = await screen.findByRole('region', { name: /生成设置$/ });
+    expect(within(videoEditor).getByRole('combobox', { name: /生成模式/ })).toBeInTheDocument();
     expect(within(videoEditor).getByText('全能参考')).toBeInTheDocument();
-    expect(
-      within(videoEditor).queryByRole('combobox', { name: /^生成模式：/ }),
-    ).not.toBeInTheDocument();
 
     // 隐藏的语义端口仅用于连线定位，用户通过左侧通用入口连接参考图。
     const audioTrackHandle = handleFor(videoNode, 'input:audioTrack');
@@ -2796,6 +2794,32 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     await waitFor(() => {
       const savedNode = canvas.nodes.find((node) => node.id === createdId);
       expect(savedNode?.data.videoMode).toBe('omni_reference');
+    });
+  });
+
+  it('从图片节点拖线到空白处创建视频首帧并连接首帧角色', async () => {
+    const { user } = await renderCanvas();
+
+    await user.click(screen.getByRole('button', { name: '新建图片生成节点' }));
+    const source = findNodeByLabel('图片生成节点')!;
+    await user.click(handleFor(source, 'output:image'));
+    await user.click(screen.getByRole('button', { name: '画布空白' }));
+    await user.click(await screen.findByRole('menuitem', { name: '视频首帧' }));
+
+    const created = await waitFor(() => {
+      const node = findNodeByLabel('视频生成节点');
+      expect(node).toBeTruthy();
+      return node!;
+    });
+    const createdId = created.getAttribute('data-id');
+    const edge = screen.getByTestId('flow-edge');
+    expect(edge).toHaveAttribute('data-source', source.getAttribute('data-id'));
+    expect(edge).toHaveAttribute('data-target', createdId);
+    expect(edge).toHaveAttribute('data-target-handle', 'input:firstFrame');
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    await waitFor(() => {
+      const savedNode = canvas.nodes.find((node) => node.id === createdId);
+      expect(savedNode?.data.videoMode).toBe('first_frame');
     });
   });
 

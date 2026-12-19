@@ -2804,9 +2804,9 @@ describe('WorkflowCanvas connection drop create', () => {
     expectContextMenuAnchor(menu, { x: 320, y: 210 });
     expect(screen.getByRole('menuitem', { name: '图生图' })).toBeInTheDocument();
     expect(screen.getByRole('menuitem', { name: '全能参考' })).toBeInTheDocument();
-    expect(
-      screen.queryByRole('menuitem', { name: /视频首帧|视频尾帧|文生视频/ }),
-    ).not.toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: '视频首帧' })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: '视频尾帧' })).toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: /文生视频/ })).not.toBeInTheDocument();
     expect(props.onConnect).not.toHaveBeenCalled();
     expect(props.onClearNodeSelection).not.toHaveBeenCalled();
 
@@ -2829,7 +2829,7 @@ describe('WorkflowCanvas connection drop create', () => {
     ['video', 'content'],
     ['audio', 'audioTrack'],
   ] as const)(
-    'creates only an omni-reference video from a %s output drop with its resolved role',
+    'puts omni-reference first and keeps single-source shortcuts for a %s output drop',
     async (mediaType, role) => {
       const user = userEvent.setup();
       const source: AssetFlowNode = {
@@ -2844,9 +2844,20 @@ describe('WorkflowCanvas connection drop create', () => {
       const menu = await screen.findByRole('menu', { name: '选择要创建的节点' });
       const videoItems = within(menu).getAllByRole('menuitem', { name: '全能参考' });
       expect(videoItems).toHaveLength(1);
-      expect(
-        within(menu).queryByRole('menuitem', { name: /视频首帧|视频尾帧|文生视频/ }),
-      ).not.toBeInTheDocument();
+      if (mediaType === 'image') {
+        expect(within(menu).getByRole('menuitem', { name: '视频首帧' })).toBeInTheDocument();
+        expect(within(menu).getByRole('menuitem', { name: '视频尾帧' })).toBeInTheDocument();
+        expect(within(menu).queryByRole('menuitem', { name: /文生视频/ })).not.toBeInTheDocument();
+      } else if (mediaType === 'text') {
+        expect(within(menu).getByRole('menuitem', { name: '文生视频' })).toBeInTheDocument();
+        expect(
+          within(menu).queryByRole('menuitem', { name: /视频首帧|视频尾帧/ }),
+        ).not.toBeInTheDocument();
+      } else {
+        expect(
+          within(menu).queryByRole('menuitem', { name: /视频首帧|视频尾帧|文生视频/ }),
+        ).not.toBeInTheDocument();
+      }
       await user.click(videoItems[0]!);
 
       expect(props.onAddConnectedGenerateNode).toHaveBeenCalledWith({

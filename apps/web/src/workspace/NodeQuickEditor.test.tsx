@@ -4682,19 +4682,34 @@ describe('NodeQuickEditor', () => {
     expect(screen.getByRole('button', { name: '生成' })).toBeEnabled();
   });
 
-  it('普通全能参考节点显示静态标识，不显示模式下拉或无用切换按钮', () => {
+  it('普通全能参考节点显示生成模式下拉且全能参考排在首位', async () => {
+    const user = userEvent.setup();
     const onVideoModeChange = vi.fn();
     const node = structuredClone(videoNode);
     render(<NodeQuickEditor {...makeProps({ node, onVideoModeChange })} />);
 
-    expect(screen.getByRole('status', { name: '全能参考' })).toBeInTheDocument();
-    expect(screen.queryByRole('combobox', { name: /生成模式/ })).not.toBeInTheDocument();
+    const modeSelect = screen.getByRole('combobox', { name: /生成模式/ });
+    expect(modeSelect).toBeInTheDocument();
+    expect(screen.queryByRole('status', { name: '全能参考' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '切换到全能参考' })).not.toBeInTheDocument();
+    expect(screen.getByText('全能参考')).toBeInTheDocument();
+
+    await user.click(modeSelect);
+    const listbox = await screen.findByRole('listbox', { name: '生成模式选项' });
+    const options = within(listbox).getAllByRole('option');
+    expect(options.map((item) => item.textContent)).toEqual([
+      expect.stringContaining('全能参考'),
+      expect.stringContaining('文生视频'),
+      expect.stringContaining('首帧'),
+      expect.stringContaining('首尾帧'),
+      expect.stringContaining('视频编辑'),
+      expect.stringContaining('视频延长'),
+    ]);
     expect(onVideoModeChange).not.toHaveBeenCalled();
     expect(node.data.videoMode).toBe('omni_reference');
   });
 
-  it('历史未写入模式字段的节点按既有默认语义显示，打开时不补写数据', () => {
+  it('历史未写入模式字段的节点在下拉框中回显推断模式，打开时不补写数据', () => {
     const onVideoModeChange = vi.fn();
     const node = {
       ...videoNode,
@@ -4702,8 +4717,9 @@ describe('NodeQuickEditor', () => {
     } as AssetFlowNode;
     render(<NodeQuickEditor {...makeProps({ node, onVideoModeChange })} />);
 
+    expect(screen.getByRole('combobox', { name: /生成模式/ })).toBeInTheDocument();
     expect(screen.getByText(videoModeLabels.text_to_video)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '切换到全能参考' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '切换到全能参考' })).not.toBeInTheDocument();
     expect(onVideoModeChange).not.toHaveBeenCalled();
     expect(node.data.videoMode).toBeUndefined();
   });
@@ -4724,13 +4740,9 @@ describe('NodeQuickEditor', () => {
       } as AssetFlowNode;
       render(<NodeQuickEditor {...makeProps({ node, onParametersChange, onVideoModeChange })} />);
 
-      if (videoMode === 'omni_reference') {
-        expect(screen.getByRole('status', { name: '全能参考' })).toBeInTheDocument();
-        expect(screen.queryByRole('button', { name: '切换到全能参考' })).not.toBeInTheDocument();
-      } else {
-        expect(screen.getByText(videoModeLabels[videoMode])).toBeInTheDocument();
-        expect(screen.getByRole('button', { name: '切换到全能参考' })).toBeInTheDocument();
-      }
+      expect(screen.getByRole('combobox', { name: /生成模式/ })).toBeInTheDocument();
+      expect(screen.getByText(videoModeLabels[videoMode])).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '切换到全能参考' })).not.toBeInTheDocument();
       expect(
         ratioButtons('视频比例').getByRole('button', { name: '16:9', pressed: true }),
       ).toBeInTheDocument();
@@ -4829,8 +4841,9 @@ describe('NodeQuickEditor', () => {
       />,
     );
     expect(screen.getByText('文生视频')).toBeInTheDocument();
-    expect(screen.queryByRole('combobox', { name: /生成模式/ })).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '切换到全能参考' }));
+    await user.click(screen.getByRole('combobox', { name: /生成模式/ }));
+    const listbox = await screen.findByRole('listbox', { name: '生成模式选项' });
+    await user.click(within(listbox).getByRole('option', { name: /^全能参考/ }));
     expect(onParametersChange).not.toHaveBeenCalled();
     expect(onVideoModeChange).toHaveBeenCalledWith('omni_reference');
     await user.click(screen.getByRole('button', { name: '媒体参数' }));
@@ -5392,7 +5405,8 @@ describe('用户选择由上游判断模型能力', () => {
     'first_last_frame',
     'video_edit',
     'video_extend',
-  ] as const)('历史明确 %s 模式如实显示，且只允许主动切换到全能参考', async (videoMode) => {
+  ] as const)('明确 %s 模式如实显示，并可通过下拉框切换且不改写媒体参数', async (videoMode) => {
+    const user = userEvent.setup();
     const onVideoModeChange = vi.fn();
     const onParametersChange = vi.fn();
     const node = {
@@ -5407,14 +5421,15 @@ describe('用户选择由上游判断模型能力', () => {
     render(<NodeQuickEditor {...props} />);
 
     expect(screen.getByText(videoModeLabels[videoMode])).toBeInTheDocument();
-    expect(screen.queryByRole('combobox', { name: /生成模式/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole('listbox', { name: '生成模式选项' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '切换到全能参考' })).not.toBeInTheDocument();
     expect(onVideoModeChange).not.toHaveBeenCalled();
     expect(onParametersChange).not.toHaveBeenCalled();
     expect(node.data.videoMode).toBe(videoMode);
     expect(node.data.parameters).toEqual({ duration: 8.5, aspectRatio: '21:9', custom: true });
 
-    await userEvent.setup().click(screen.getByRole('button', { name: '切换到全能参考' }));
+    await user.click(screen.getByRole('combobox', { name: /生成模式/ }));
+    const listbox = await screen.findByRole('listbox', { name: '生成模式选项' });
+    await user.click(within(listbox).getByRole('option', { name: /^全能参考/ }));
     expect(onVideoModeChange).toHaveBeenCalledExactlyOnceWith('omni_reference');
     expect(onParametersChange).not.toHaveBeenCalled();
     expect(node.data.videoMode).toBe(videoMode);

@@ -526,6 +526,49 @@ export function getConnectionDropCreateGroups(
         videoMode: 'omni_reference',
       });
     }
+
+    if (!hasVisibleMultiSelection) {
+      if (source.node.data.mediaType === 'image') {
+        const frameShortcuts: readonly DropCreateSeed[] = [
+          {
+            mediaType: 'video',
+            role: 'firstFrame',
+            label: '视频首帧',
+            description: '创建首帧模式视频节点，并以当前输出作为起始画面',
+            videoMode: 'first_frame',
+          },
+          {
+            mediaType: 'video',
+            role: 'lastFrame',
+            label: '视频尾帧',
+            description: '创建首尾帧模式视频节点，并以当前输出作为结束画面',
+            videoMode: 'first_last_frame',
+          },
+        ];
+        for (const seed of frameShortcuts) {
+          const target = portProbeNode('video');
+          target.data = { ...target.data, videoMode: seed.videoMode };
+          if (!canConnectMediaToRole('image', target, seed.role)) continue;
+          options.push({
+            id: `downstream:video:${seed.role}`,
+            ...seed,
+          });
+        }
+      } else if (source.node.data.mediaType === 'text') {
+        const target = portProbeNode('video');
+        target.data = { ...target.data, videoMode: 'text_to_video' };
+        if (canConnectMediaToRole('text', target, 'prompt')) {
+          options.push({
+            id: 'downstream:video:text_to_video',
+            mediaType: 'video',
+            role: 'prompt',
+            label: '文生视频',
+            description: '创建文生视频节点，并以这段文字作为提示词',
+            videoMode: 'text_to_video',
+          });
+        }
+      }
+    }
   }
 
   const groupOrder = hasVisibleMultiSelection
