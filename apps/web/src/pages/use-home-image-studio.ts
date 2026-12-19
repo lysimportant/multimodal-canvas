@@ -1,11 +1,12 @@
 import {
+  isMidjourneyModel,
   normalizeImageOutputParameters,
   type Asset,
   type CanvasDocument,
   type MediaType,
+  type MidjourneyParameters,
   type RunRecord,
 } from '@multimodal-canvas/domain';
-import { useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import {
@@ -17,7 +18,6 @@ import {
 } from '../auth-client';
 import { submitGenerationRequest } from '../generation-client';
 import { useCustomGroupsModelQuery, usePlatformModelCatalogQuery } from '../query/models';
-import { projectQueryKeys, type ProjectSummary } from '../query/projects';
 import { useCustomApiGroupsStore } from '../state/workspace-preferences';
 import {
   assertUploadSize,
@@ -31,10 +31,8 @@ import {
 } from '../upload-utils';
 import { API_BASE_URL, type ModelEntry } from '../workspace/contracts';
 
-const WORKBENCH_PROJECT_STORAGE_PREFIX = 'multimodal-canvas:home-workbench-project:';
 const SELECTED_MODEL_STORAGE_PREFIX = 'multimodal-canvas:home-image-model:';
 const SELECTED_VIDEO_MODEL_STORAGE_PREFIX = 'multimodal-canvas:home-video-model:';
-const WORKBENCH_PROJECT_NAME = '首页工作台出图';
 const RUN_POLL_INTERVAL_MS = 2000;
 
 const DISABLED_CUSTOM_API_GROUPS = {
@@ -79,6 +77,7 @@ export type HomeGenerateImageInput = {
   styleLabel?: string | null;
   aspectRatio?: string;
   resolution?: string;
+  midjourney?: MidjourneyParameters;
 };
 
 export type HomeGenerateVideoInput = {
@@ -172,15 +171,6 @@ function writeLocalStorage(key: string, value: string): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(key, value);
-  } catch {
-    // 忽略隐私模式存储限制。
-  }
-}
-
-function removeLocalStorage(key: string): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.removeItem(key);
   } catch {
     // 忽略隐私模式存储限制。
   }
@@ -356,7 +346,6 @@ export function useHomeImageStudio({
   onRefreshCredits?: () => void;
   onGenerationSucceeded?: () => void;
 }): HomeImageStudioController {
-  const queryClient = useQueryClient();
   const platformQuery = usePlatformModelCatalogQuery(userId);
   const rawCustomConfig = useCustomApiGroupsStore((state) => state.config);
   const customConfig = userId ? rawCustomConfig : DISABLED_CUSTOM_API_GROUPS;
@@ -717,64 +706,32 @@ export function useHomeImageStudio({
 
   const resolveWorkbenchProject = useCallback(
     async (
-      currentUserId: string,
+      _currentUserId: string,
       authGeneration: number,
     ): Promise<{ projectId: string; canvas: CanvasDocument }> => {
-      const storageKey = `${WORKBENCH_PROJECT_STORAGE_PREFIX}${currentUserId}`;
-      const cachedId = readLocalStorage(storageKey);
-
-      if (cachedId) {
-        const response = await apiFetch(
-          `${API_BASE_URL}/v1/projects/${encodeURIComponent(cachedId)}/canvas`,
-          {},
-          { expectedAuthGeneration: authGeneration },
-        );
-        if (response.ok) {
-          const payload = (await response.json().catch(() => ({}))) as { canvas?: CanvasDocument };
-          if (payload.canvas) {
-            return { projectId: cachedId, canvas: payload.canvas };
-          }
-        }
-        if (response.status === 404 || response.status === 403) {
-          removeLocalStorage(storageKey);
-        } else if (!response.ok) {
-          throw new Error(`工作台项目读取失败（${response.status}）`);
-        }
-      }
-
-      const createResponse = await apiFetch(
-        `${API_BASE_URL}/v1/projects`,
-        {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ name: WORKBENCH_PROJECT_NAME }),
-        },
+      const response = await apiFetch(
+        `${API_BASE_URL}/v1/workbench/project`,
+        { method: 'POST' },
         { expectedAuthGeneration: authGeneration },
       );
-      const createPayload = (await createResponse.json().catch(() => ({}))) as {
-        project?: ProjectSummary;
+      const payload = (await response.json().catch(() => ({}))) as {
+        projectId?: string;
+        canvas?: CanvasDocument;
         error?: string;
       };
-      if (!createResponse.ok || !createPayload.project) {
-        throw new Error(createPayload.error ?? '创建工作台出图项目失败，请稍后重试');
+      if (!response.ok || !payload.projectId) {
+        throw new Error(payload.error ?? `工作台执行容器获取失败（${response.status}）`);
       }
-      const project = createPayload.project;
-      writeLocalStorage(storageKey, project.id);
-      queryClient.setQueryData<ProjectSummary[]>(projectQueryKeys.list(false), (current = []) => [
-        project,
-        ...current.filter((item) => item.id !== project.id),
-      ]);
-      queryClient.setQueryData(projectQueryKeys.detail(project.id), project);
       return {
-        projectId: project.id,
-        canvas: { revision: 0, nodes: [], edges: [], groups: [] },
+        projectId: payload.projectId,
+        canvas: payload.canvas ?? { revision: 0, nodes: [], edges: [], groups: [] },
       };
     },
-    [queryClient],
+    [],
   );
 
   const generateImage = useCallback(
-    async ({ prompt, styleLabel, aspectRatio, resolution }: HomeGenerateImageInput) => {
+    async ({ prompt, styleLabel, aspectRatio, resolution, midjourney }: HomeGenerateImageInput) => {
       const session = readAuthSession();
       if (!session) {
         callbacksRef.current.onRequestLogin?.();
@@ -827,10 +784,12 @@ export function useHomeImageStudio({
             },
           }));
 
+          const isMj = isMidjourneyModel(selectedModel.id);
           const rawParams: Record<string, unknown> = {
             prompt: finalPrompt,
             ...(aspectRatio ? { aspectRatio } : {}),
-            ...(resolution ? { resolution } : {}),
+            ...(!isMj && resolution ? { resolution } : {}),
+            ...(isMj && midjourney && Object.keys(midjourney).length > 0 ? { midjourney } : {}),
           };
           const parameters = normalizeImageOutputParameters(rawParams, selectedModel.id);
 

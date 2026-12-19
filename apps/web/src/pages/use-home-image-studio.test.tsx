@@ -191,14 +191,10 @@ describe('useHomeImageStudio hook', () => {
       if (path === '/v1/assets/uploads/complete' && method === 'POST') {
         return jsonResponse({ asset: uploadedAsset });
       }
-      if (path === '/v1/projects' && method === 'POST') {
+      if (path === '/v1/workbench/project' && method === 'POST') {
         return jsonResponse({
-          project: {
-            id: 'proj-wb-1',
-            name: '首页工作台出图',
-            createdAt: '2026-12-19T00:00:00.000Z',
-            updatedAt: '2026-12-19T00:00:00.000Z',
-          },
+          projectId: 'proj-wb-1',
+          canvas: { revision: 0, nodes: [], edges: [], groups: [] },
         });
       }
       if (path === '/v1/projects/proj-wb-1/canvas' && method === 'PATCH') {
@@ -305,6 +301,10 @@ describe('useHomeImageStudio hook', () => {
       });
 
       expect(ok).toBe(true);
+      expect(calls.some((c) => c.method === 'POST' && c.path === '/v1/projects')).toBe(false);
+      expect(calls.some((c) => c.method === 'POST' && c.path === '/v1/workbench/project')).toBe(
+        true,
+      );
       const runCall = calls.find(
         (c) => c.method === 'POST' && /^\/v1\/nodes\/.+\/runs$/.test(c.path),
       );
@@ -373,14 +373,10 @@ describe('useHomeImageStudio hook', () => {
           ],
         });
       }
-      if (path === '/v1/projects' && method === 'POST') {
+      if (path === '/v1/workbench/project' && method === 'POST') {
         return jsonResponse({
-          project: {
-            id: 'proj-wb-vid',
-            name: '首页工作台出图',
-            createdAt: '2026-12-19T00:00:00.000Z',
-            updatedAt: '2026-12-19T00:00:00.000Z',
-          },
+          projectId: 'proj-wb-vid',
+          canvas: { revision: 0, nodes: [], edges: [], groups: [] },
         });
       }
       if (path === '/v1/projects/proj-wb-vid/canvas' && method === 'PATCH') {
@@ -471,9 +467,109 @@ describe('useHomeImageStudio hook', () => {
     const patchCall = calls.find(
       (c) => c.method === 'PATCH' && c.path === '/v1/projects/proj-wb-vid/canvas',
     );
+    expect(calls.some((c) => c.method === 'POST' && c.path === '/v1/projects')).toBe(false);
+    expect(calls.some((c) => c.method === 'POST' && c.path === '/v1/workbench/project')).toBe(true);
     const patchedCanvas = patchCall?.body as {
       edges: Array<{ targetHandle: string }>;
     };
     expect(patchedCanvas.edges[0]?.targetHandle).toBe('input:referenceImage');
+  });
+
+  it('forwards Midjourney SWCP parameters when generating with a Midjourney model', async () => {
+    persistAuthSession({
+      user: {
+        id: 'user-1',
+        email: 'sui@example.com',
+        displayName: 'Sui',
+        role: 'user',
+        createdAt: '2026-12-01T00:00:00.000Z',
+      },
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    });
+
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const path = new URL(url, 'http://localhost:3000').pathname;
+      const method = init?.method ?? 'GET';
+      const parsedBody =
+        typeof init?.body === 'string' ? (JSON.parse(init.body) as unknown) : undefined;
+      calls.push({ method, path, body: parsedBody });
+
+      if (path === '/v1/models') {
+        return jsonResponse({
+          models: [
+            makeModel({
+              id: 'midjourney-v8',
+              name: 'Midjourney V8',
+              mediaTypes: ['image'],
+              credentialId: 'cred-mj-1',
+            }),
+          ],
+        });
+      }
+      if (path === '/v1/workbench/project' && method === 'POST') {
+        return jsonResponse({
+          projectId: 'proj-wb-mj',
+          canvas: { revision: 0, nodes: [], edges: [], groups: [] },
+        });
+      }
+      if (path === '/v1/projects/proj-wb-mj/canvas' && method === 'PATCH') {
+        return jsonResponse({
+          canvas: {
+            ...(parsedBody as Record<string, unknown>),
+            revision: 1,
+          },
+        });
+      }
+      if (/^\/v1\/nodes\/home_img_.+\/runs$/.test(path) && method === 'POST') {
+        return jsonResponse(
+          {
+            run: {
+              id: 'run-mj-1',
+              projectId: 'proj-wb-mj',
+              targetNodeId: path.split('/')[3],
+              status: 'succeeded',
+              progress: 100,
+            },
+          },
+          202,
+        );
+      }
+      return jsonResponse({ error: `unexpected ${method} ${path}` }, 404);
+    });
+    vi.stubGlobal('fetch', fetcher);
+
+    const { result } = renderHook(() => useHomeImageStudio({ userId: 'user-1' }), {
+      wrapper: makeWrapper(),
+    });
+    await waitFor(() => expect(result.current.selectedModel?.id).toBe('midjourney-v8'));
+
+    let ok = false;
+    await act(async () => {
+      ok = await result.current.generateImage({
+        prompt: '霓虹雨夜少女',
+        aspectRatio: '16:9',
+        midjourney: { stylize: 250, weird: 50, chaos: 15, profile: 'abc123', raw: true },
+      });
+    });
+
+    expect(ok).toBe(true);
+    expect(calls.some((c) => c.method === 'POST' && c.path === '/v1/projects')).toBe(false);
+    const runCall = calls.find(
+      (c) => c.method === 'POST' && /^\/v1\/nodes\/home_img_.+\/runs$/.test(c.path),
+    );
+    expect(runCall?.body).toMatchObject({
+      modelAlias: 'midjourney-v8',
+      parameters: {
+        midjourney: {
+          stylize: 250,
+          weird: 50,
+          chaos: 15,
+          profile: 'abc123',
+          raw: true,
+        },
+      },
+    });
   });
 });

@@ -256,6 +256,25 @@ describe('MemoryProjectStore listing', () => {
     });
     await expect(store.list()).resolves.toMatchObject([{ id: project.id, name: 'Final' }]);
   });
+
+  it('hides internal workbench project from default listing and prevents deleting it', async () => {
+    const store = new MemoryProjectStore();
+    const internal = await store.create({ name: '__lovetv_workbench_internal__' });
+    const visible = await store.create({ name: 'My Canvas' });
+
+    await expect(store.list()).resolves.toEqual([expect.objectContaining({ id: visible.id })]);
+    await expect(store.list({}, { includeArchived: true })).resolves.toEqual([
+      expect.objectContaining({ id: visible.id }),
+    ]);
+    await expect(store.list({}, { includeInternal: true })).resolves.toHaveLength(2);
+
+    await expect(store.delete(internal.id)).resolves.toBe(false);
+    await expect(store.get(internal.id)).resolves.toMatchObject({ id: internal.id });
+
+    await expect(store.delete(visible.id)).resolves.toBe(true);
+    await expect(store.get(visible.id)).resolves.toBeUndefined();
+    await expect(store.list()).resolves.toEqual([]);
+  });
 });
 
 describe('FileProjectStore persistence', () => {
@@ -481,7 +500,7 @@ describe('PrismaProjectStore canvas mapping', () => {
       { id: 'project_1', name: 'First', ownerId: 'owner-1' },
     ]);
     expect(findMany).toHaveBeenCalledWith({
-      where: { archivedAt: null },
+      where: { archivedAt: null, name: { not: '__lovetv_workbench_internal__' } },
       orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
       select: {
         id: true,

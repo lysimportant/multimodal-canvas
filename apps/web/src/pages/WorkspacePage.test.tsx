@@ -182,4 +182,25 @@ describe('WorkspacePage', () => {
     expect(screen.queryByText('归档概念稿')).not.toBeInTheDocument();
     expect(screen.getByText('1 / 2 个项目')).toBeInTheDocument();
   });
+
+  it('renders delete buttons outside project links for active and archived projects', async () => {
+    const user = userEvent.setup();
+    const onDeleteProject = vi.fn();
+    render(<WorkspacePage projects={projects} onDeleteProject={onDeleteProject} />);
+
+    const card = screen.getByRole('link', { name: '品牌短片' });
+    expect(card.querySelector('a, button')).toBeNull();
+
+    const activeDelete = screen.getByRole('button', { name: '删除项目 品牌短片' });
+    const archivedDelete = screen.getByRole('button', { name: '删除项目 归档概念稿' });
+    expect(activeDelete).toBeVisible();
+    expect(archivedDelete).toBeVisible();
+
+    await user.click(activeDelete);
+    expect(onDeleteProject).not.toHaveBeenCalled();
+    const confirmBtn = await screen.findByRole('button', { name: /^删\s*除$/ });
+    await user.click(confirmBtn);
+    expect(onDeleteProject).toHaveBeenCalledTimes(1);
+    expect(onDeleteProject).toHaveBeenCalledWith(projects[0]);
+  });
 });

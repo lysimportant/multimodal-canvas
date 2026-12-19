@@ -208,6 +208,10 @@ describe('HomePage', () => {
       }),
     );
     expect(screen.getByRole('heading', { level: 1, name: '制图工作台' })).toBeVisible();
+    expect(screen.getByText('推荐使用 MJ - Midjourney 模型~')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '关闭推荐提示' }));
+    expect(screen.queryByText('推荐使用 MJ - Midjourney 模型~')).not.toBeInTheDocument();
+    expect(window.localStorage.getItem('multimodal-canvas:home-mj-tip-dismissed')).toBe('1');
     expect(screen.getByRole('button', { name: 'MJ 单图直出' })).toBeVisible();
     expect(screen.getByRole('button', { name: '图生图编辑' })).toBeVisible();
     expect(screen.queryByRole('button', { name: '创建出图画布并进入' })).not.toBeInTheDocument();
@@ -216,9 +220,13 @@ describe('HomePage', () => {
     const ratioGroup = await screen.findByRole('group', { name: '画面比例' });
     await user.click(within(ratioGroup).getByRole('button', { name: /3:4/ }));
 
-    await user.click(screen.getByRole('button', { name: '选择清晰度，当前 默认' }));
-    const resGroup = await screen.findByRole('group', { name: '清晰度' });
-    await user.click(within(resGroup).getByRole('button', { name: /2K/ }));
+    // Midjourney 模型直接显示 SWCP 参数入口（S / W / C / P + 模式 + 画质）
+    const mjTrigger = screen.getByRole('button', { name: '调整 Midjourney 参数' });
+    expect(mjTrigger).toHaveTextContent('MJ · S100 · W0 · C0');
+    await user.click(mjTrigger);
+    const mjRegion = await screen.findByRole('region', { name: 'Midjourney 参数' });
+    await user.type(within(mjRegion).getByLabelText('MJ 个性化代码（--p）'), 'pcode99');
+    await user.type(within(mjRegion).getByRole('spinbutton', { name: '风格化程度数值' }), '250');
 
     await user.type(screen.getByRole('textbox', { name: '制图画面提示词' }), '赛博雨夜猫咪');
     await user.click(screen.getByRole('button', { name: '直接生成图片' }));
@@ -228,7 +236,8 @@ describe('HomePage', () => {
     expect(callArg.prompt).toContain('赛博雨夜猫咪');
     expect(callArg.prompt).toContain('Midjourney');
     expect(callArg.aspectRatio).toBe('3:4');
-    expect(callArg.resolution).toBe('2K');
+    expect(callArg.resolution).toBeUndefined();
+    expect(callArg.midjourney).toMatchObject({ profile: 'pcode99', stylize: 250 });
     expect(onCreateCanvas).not.toHaveBeenCalled();
   });
 
@@ -775,6 +784,7 @@ describe('HomePage', () => {
     expect(dramaStudioIndex).toBe(imageStudioIndex + 1);
 
     await user.click(railButtons[dramaStudioIndex]!);
+    expect(screen.getByRole('main')).toHaveClass('is-full-bleed');
     expect(screen.getByRole('region', { name: '短漫剧创作参数' })).toBeVisible();
     expect(screen.getByRole('region', { name: '视频放映舞台' })).toBeVisible();
     expect(screen.queryByText(/配置密钥/)).not.toBeInTheDocument();
@@ -806,5 +816,79 @@ describe('HomePage', () => {
       duration: 45,
       referenceMode: 'omni',
     });
+  });
+
+  it('shows Midjourney SWCP summary button on the main homepage composer when a Midjourney model is selected', async () => {
+    const user = userEvent.setup();
+    const generateImage = vi.fn<HomeImageStudioController['generateImage']>(async () => true);
+    const mjModel = {
+      id: 'midjourney-v8.2',
+      name: 'Midjourney V8.2',
+      mediaTypes: ['image' as const],
+      group: 'MJ',
+      credentialId: 'cred-mj-1',
+      available: true,
+      availability: 'available' as const,
+    };
+    const imageStudio: HomeImageStudioController = {
+      models: [mjModel],
+      modelsLoading: false,
+      modelsError: null,
+      selectedModelKey: 'cred-mj-1\u0000midjourney-v8.2',
+      selectedModel: mjModel,
+      setSelectedModelKey: vi.fn(),
+      refreshModels: vi.fn(),
+      tempFiles: [],
+      uploadTempFiles: vi.fn(async () => undefined),
+      attachExistingAsset: vi.fn(),
+      removeTempFile: vi.fn(),
+      clearTempFiles: vi.fn(),
+      jobs: [],
+      submitting: false,
+      submitError: null,
+      clearSubmitError: vi.fn(),
+      generateImage,
+      cancelJob: vi.fn(async () => undefined),
+      removeJob: vi.fn(),
+    };
+
+    render(<HomePage imageStudio={imageStudio} />);
+
+    const mjTrigger = screen.getByRole('button', { name: '调整 Midjourney 参数' });
+    expect(mjTrigger).toHaveTextContent('MJ · S100 · W0 · C0');
+    await user.click(mjTrigger);
+    const mjRegion = await screen.findByRole('region', { name: 'Midjourney 参数' });
+    await user.type(within(mjRegion).getByLabelText('MJ 个性化代码（--p）'), 'myprof');
+    await user.type(screen.getByRole('textbox', { name: '创作想法或提示词' }), '星空列车');
+    await user.click(screen.getByRole('button', { name: '生成图片' }));
+
+    expect(generateImage).toHaveBeenCalledTimes(1);
+    expect(generateImage.mock.calls[0]![0]).toMatchObject({
+      prompt: '星空列车',
+      midjourney: { profile: 'myprof' },
+    });
+  });
+
+  it('renders delete button on sidebar recent projects and invokes onDeleteProject after confirmation', async () => {
+    const user = userEvent.setup();
+    const onDeleteProject = vi.fn();
+    render(
+      <HomePage
+        projects={[
+          { id: 'proj-1', name: '测试画布一' },
+          { id: 'proj-2', name: '测试画布二' },
+        ]}
+        onDeleteProject={onDeleteProject}
+      />,
+    );
+
+    const deleteBtn = screen.getByRole('button', { name: '删除项目 测试画布一' });
+    await user.click(deleteBtn);
+    expect(onDeleteProject).not.toHaveBeenCalled();
+
+    const confirmBtn = await screen.findByRole('button', { name: /^删\s*除$/ });
+    await user.click(confirmBtn);
+    expect(onDeleteProject).toHaveBeenCalledTimes(1);
+    expect(onDeleteProject).toHaveBeenCalledWith({ id: 'proj-1', name: '测试画布一' });
   });
 });

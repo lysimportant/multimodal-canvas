@@ -1,3 +1,4 @@
+import { isMidjourneyModel, type MidjourneyParameters } from '@multimodal-canvas/domain';
 import { Button } from '@multimodal-canvas/ui';
 import { Alert, Dropdown, Popover, Tooltip } from 'antd';
 import {
@@ -19,6 +20,7 @@ import { useMemo, useRef, useState, type MouseEvent } from 'react';
 
 import { useImeDraft } from '../ime';
 import { HomeComposerAssetPopover } from './HomeComposerAssetPopover';
+import { HomeComposerMidjourneyPopover } from './HomeComposerMidjourneyPopover';
 import { HomeComposerModelPopover } from './HomeComposerModelPopover';
 import { HomeGallery, type HomeGalleryState } from './HomeGallery';
 import { HomeGenerationResults } from './HomeGenerationResults';
@@ -85,6 +87,26 @@ const IMAGE_MODE_META: Record<
   },
 };
 
+const MJ_TIP_DISMISSED_KEY = 'multimodal-canvas:home-mj-tip-dismissed';
+
+function readMjTipDismissed(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(MJ_TIP_DISMISSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeMjTipDismissed(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(MJ_TIP_DISMISSED_KEY, '1');
+  } catch {
+    // 隐私模式或存储禁用不影响提示气泡展示。
+  }
+}
+
 export type HomeImageStudioViewProps = {
   galleryState: HomeGalleryState;
   imageStudio?: HomeImageStudioController;
@@ -112,9 +134,11 @@ export function HomeImageStudioView({
   const [selectedStyle, setSelectedStyle] = useState<string | null>(null);
   const [aspectRatio, setAspectRatio] = useState<string>('16:9');
   const [resolution, setResolution] = useState<string | undefined>(undefined);
+  const [mjParams, setMjParams] = useState<MidjourneyParameters>({});
   const [assetPopoverOpen, setAssetPopoverOpen] = useState(false);
   const [aspectPopoverOpen, setAspectPopoverOpen] = useState(false);
   const [resolutionPopoverOpen, setResolutionPopoverOpen] = useState(false);
+  const [mjTipDismissed, setMjTipDismissed] = useState<boolean>(readMjTipDismissed);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const { bind: promptBinding } = useImeDraft<HTMLTextAreaElement>({
     value: prompt,
@@ -122,6 +146,8 @@ export function HomeImageStudioView({
   });
 
   const activeMeta = IMAGE_MODE_META[mode];
+  const isMjModelSelected = isMidjourneyModel(imageStudio?.selectedModel?.id);
+  const showMjParams = Boolean(imageStudio && (isMjModelSelected || mode === 'mjSingle'));
   const attachedAssetIds = useMemo(() => {
     const ids = new Set<string>();
     for (const file of imageStudio?.tempFiles ?? []) {
@@ -146,7 +172,8 @@ export function HomeImageStudioView({
       prompt: composedPrompt,
       styleLabel: selectedStyle,
       aspectRatio,
-      resolution,
+      resolution: isMjModelSelected ? undefined : resolution,
+      ...(isMjModelSelected ? { midjourney: mjParams } : {}),
     });
   };
 
@@ -213,6 +240,24 @@ export function HomeImageStudioView({
         </div>
 
         <p className="mc-home-studio-mode-hint">{activeMeta.description}</p>
+
+        {!mjTipDismissed && (
+          <div className="mc-home-mj-tip-bubble" role="status">
+            <Sparkles size={14} className="mc-home-mj-tip-icon" aria-hidden="true" />
+            <span>推荐使用 MJ - Midjourney 模型~</span>
+            <button
+              type="button"
+              className="mc-home-mj-tip-close"
+              aria-label="关闭推荐提示"
+              onClick={() => {
+                setMjTipDismissed(true);
+                writeMjTipDismissed();
+              }}
+            >
+              <X size={13} aria-hidden="true" />
+            </button>
+          </div>
+        )}
 
         <div className="mc-home-composer" role="region" aria-label="制图创作台">
           <input
@@ -442,51 +487,60 @@ export function HomeImageStudioView({
                 </button>
               </Popover>
 
-              {imageStudio && (
-                <Popover
-                  open={resolutionPopoverOpen}
-                  onOpenChange={setResolutionPopoverOpen}
-                  trigger={['hover', 'click']}
-                  placement="top"
-                  mouseEnterDelay={0.08}
-                  mouseLeaveDelay={0.15}
-                  destroyOnHidden
-                  styles={{ container: { padding: 0 } }}
-                  content={
-                    <div className="mc-home-popover-card" role="group" aria-label="清晰度">
-                      <p className="mc-home-popover-title">清晰度</p>
-                      <div className="mc-home-resolution-grid">
-                        {HOME_RESOLUTION_META.map((item) => {
-                          const selected = (resolution ?? '') === item.value;
-                          return (
-                            <button
-                              key={item.value || 'default'}
-                              type="button"
-                              className={`mc-home-resolution-option${selected ? ' is-active' : ''}`}
-                              aria-pressed={selected}
-                              onClick={() => {
-                                setResolution(item.value || undefined);
-                                setResolutionPopoverOpen(false);
-                              }}
-                            >
-                              <strong>{item.label}</strong>
-                              <span>{item.hint}</span>
-                            </button>
-                          );
-                        })}
+              {showMjParams ? (
+                <HomeComposerMidjourneyPopover
+                  value={mjParams}
+                  prompt={prompt}
+                  disabled={imageStudio?.submitting}
+                  onChange={setMjParams}
+                />
+              ) : (
+                imageStudio && (
+                  <Popover
+                    open={resolutionPopoverOpen}
+                    onOpenChange={setResolutionPopoverOpen}
+                    trigger={['hover', 'click']}
+                    placement="top"
+                    mouseEnterDelay={0.08}
+                    mouseLeaveDelay={0.15}
+                    destroyOnHidden
+                    styles={{ container: { padding: 0 } }}
+                    content={
+                      <div className="mc-home-popover-card" role="group" aria-label="清晰度">
+                        <p className="mc-home-popover-title">清晰度</p>
+                        <div className="mc-home-resolution-grid">
+                          {HOME_RESOLUTION_META.map((item) => {
+                            const selected = (resolution ?? '') === item.value;
+                            return (
+                              <button
+                                key={item.value || 'default'}
+                                type="button"
+                                className={`mc-home-resolution-option${selected ? ' is-active' : ''}`}
+                                aria-pressed={selected}
+                                onClick={() => {
+                                  setResolution(item.value || undefined);
+                                  setResolutionPopoverOpen(false);
+                                }}
+                              >
+                                <strong>{item.label}</strong>
+                                <span>{item.hint}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
-                    </div>
-                  }
-                >
-                  <button
-                    type="button"
-                    className={`mc-home-tool-btn${resolutionPopoverOpen ? ' is-open' : ''}`}
-                    aria-label={`选择清晰度，当前 ${resolution ?? '默认'}`}
-                    aria-expanded={resolutionPopoverOpen}
+                    }
                   >
-                    <span>{resolution ?? '默认'}</span>
-                  </button>
-                </Popover>
+                    <button
+                      type="button"
+                      className={`mc-home-tool-btn${resolutionPopoverOpen ? ' is-open' : ''}`}
+                      aria-label={`选择清晰度，当前 ${resolution ?? '默认'}`}
+                      aria-expanded={resolutionPopoverOpen}
+                    >
+                      <span>{resolution ?? '默认'}</span>
+                    </button>
+                  </Popover>
+                )
               )}
             </div>
 

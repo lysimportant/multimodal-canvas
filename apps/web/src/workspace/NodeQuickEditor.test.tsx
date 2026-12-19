@@ -2426,8 +2426,9 @@ describe('NodeQuickEditor', () => {
     await user.tab();
     expect(card).toBeVisible();
     expect(
-      within(screen.getByRole('group', { name: '完成后' })).getByRole('button', {
-        name: '不提取末帧',
+      within(screen.getByRole('region', { name: '生成参数' })).getByRole('button', {
+        name: /更多设置/,
+        expanded: false,
       }),
     ).toHaveFocus();
     expect(onParametersChange).toHaveBeenCalledTimes(4);
@@ -2927,6 +2928,10 @@ describe('NodeQuickEditor', () => {
     const trigger = screen.getByRole('button', { name: '媒体参数' });
     await user.click(trigger);
     const panel = screen.getByRole('region', { name: '生成参数' });
+    expect(within(panel).queryByRole('group', { name: '完成后' })).not.toBeInTheDocument();
+    const moreToggle = within(panel).getByRole('button', { name: /更多设置/, expanded: false });
+    await user.click(moreToggle);
+    expect(moreToggle).toHaveAttribute('aria-expanded', 'true');
     const buttons = within(within(panel).getByRole('group', { name: '完成后' }));
     expect(buttons.getAllByRole('button')).toHaveLength(5);
     await waitFor(() =>
@@ -5539,12 +5544,14 @@ describe('用户选择由上游判断模型能力', () => {
     expect(props.onRun).not.toHaveBeenCalled();
   });
 
-  it('Manju 精确型号自动展示文档编号语法，手动 Seedance 选项仍可用', () => {
+  it('Manju 精确型号自动展示文档编号语法，手动 Seedance 选项仍可用', async () => {
+    const user = userEvent.setup();
     const props = makeProps({
       node: { ...videoNode, data: { ...videoNode.data, modelAlias: 'seedance-2.5' } },
       onVideoReferenceSyntaxChange: vi.fn(),
     });
     render(<NodeQuickEditor {...props} />);
+    await user.click(screen.getByRole('button', { name: /更多设置/, expanded: false }));
     const choices = parameterChoices('素材编号语法');
     expect(
       choices.getByRole('button', { name: '自动（Manju：@图片1）', pressed: true }),
@@ -5580,11 +5587,12 @@ describe('用户选择由上游判断模型能力', () => {
       onVideoReferenceSyntaxChange,
     });
     const { rerender } = render(<NodeQuickEditor {...props} />);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: /更多设置/, expanded: false }));
     const choices = parameterChoices('素材编号语法');
     expect(
       choices.getByRole('button', { name: '自动（H3：<Picture 1>）', pressed: true }),
     ).toBeInTheDocument();
-    const user = userEvent.setup();
     await user.click(choices.getByRole('button', { name: 'Seedance：图片1', pressed: false }));
     expect(onVideoReferenceSyntaxChange).toHaveBeenCalledWith('seedance');
     rerender(
@@ -5601,6 +5609,65 @@ describe('用户选择由上游判断模型能力', () => {
     );
     expect(onVideoReferenceSyntaxChange).toHaveBeenNthCalledWith(2, undefined);
     expectParameterPanelWithoutDropdowns(screen.getByRole('region', { name: '生成参数' }));
+  });
+
+  it('视频生成参数默认折叠完成后与素材编号语法，并将比例和清晰度自定义输入合并为行内容器', async () => {
+    const user = userEvent.setup();
+    renderRaw(<NodeQuickEditor {...makeProps({ node: videoNode })} />);
+    await user.click(screen.getByRole('button', { name: '媒体参数' }));
+    const panel = screen.getByRole('region', { name: '生成参数' });
+
+    const ratioGroup = within(panel).getByRole('group', { name: '视频比例' });
+    expect(ratioGroup.parentElement).toHaveClass('node-parameter-ratios-body', 'is-inline-custom');
+    expect(within(ratioGroup).getAllByRole('button')).toHaveLength(9);
+
+    const resolutionGroup = within(panel).getByRole('group', { name: '视频清晰度' });
+    expect(
+      resolutionGroup.querySelector('.node-parameter-choices-body.is-inline-custom'),
+    ).not.toBeNull();
+
+    const moreToggle = within(panel).getByRole('button', { name: /更多设置/, expanded: false });
+    expect(moreToggle).toHaveTextContent('不提取末帧 · 自动');
+    expect(within(panel).queryByRole('group', { name: '完成后' })).not.toBeInTheDocument();
+    expect(within(panel).queryByRole('group', { name: '素材编号语法' })).not.toBeInTheDocument();
+
+    await user.click(moreToggle);
+    expect(moreToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(within(panel).getByRole('group', { name: '完成后' })).toBeInTheDocument();
+    expect(within(panel).getByRole('group', { name: '素材编号语法' })).toBeInTheDocument();
+  });
+
+  it('视频时长滑块在 12、15、30、45 秒位置显示可直接点选的大圆点且不打乱 Tab 顺序', async () => {
+    const user = userEvent.setup();
+    const onParametersChange = vi.fn();
+    function StatefulDurationEditor() {
+      const [duration, setDuration] = useState<number | undefined>(10);
+      return (
+        <NodeQuickEditor
+          {...makeProps({
+            node: {
+              ...videoNode,
+              data: { ...videoNode.data, parameters: duration === undefined ? {} : { duration } },
+            },
+            onParametersChange: (params) => {
+              onParametersChange(params);
+              setDuration(typeof params.duration === 'number' ? params.duration : undefined);
+            },
+          })}
+        />
+      );
+    }
+
+    renderRaw(<StatefulDurationEditor />);
+    await user.click(screen.getByRole('button', { name: '媒体参数' }));
+    const durationGroup = durationControls();
+    for (const preset of [12, 15, 30, 45]) {
+      const mark = durationGroup.getByRole('button', { name: `选择 ${preset} 秒` });
+      expect(mark).toHaveAttribute('tabindex', '-1');
+      await user.click(mark);
+      expect(onParametersChange).toHaveBeenLastCalledWith({ duration: preset });
+      expect(mark).toHaveAttribute('aria-pressed', 'true');
+    }
   });
 
   it('自定义秒数输入可保存小数和滑块范围之外的数值，不触发生成', async () => {

@@ -1,10 +1,9 @@
 import type { Asset } from '@multimodal-canvas/domain';
 import { Modal } from 'antd';
-import { Download, ExternalLink, ImagePlus, Loader2, X } from 'lucide-react';
+import { Download, ImagePlus, Loader2, X } from 'lucide-react';
 import { useState, type MouseEvent } from 'react';
 
 import { apiFetch } from '../auth-client';
-import { AppLink, appPaths } from '../routing';
 import { API_BASE_URL } from '../workspace/contracts';
 import { getImageThumbnailSource } from '../workspace/image-thumbnail-cache';
 import { useImageThumbnail } from '../workspace/use-image-thumbnail';
@@ -93,7 +92,6 @@ export function HomeGenerationResults({
   onUseAsReference,
   onCancelJob,
   onRemoveJob,
-  onNavigate,
 }: HomeGenerationResultsProps) {
   const [lightboxAsset, setLightboxAsset] = useState<Asset | null>(null);
   const [allModalOpen, setAllModalOpen] = useState(false);
@@ -128,7 +126,6 @@ export function HomeGenerationResults({
 
   const renderJobCard = (job: HomeGenerationJob) => {
     const active = isJobActive(job.status);
-    const canvasHref = appPaths.project(job.projectId);
     return (
       <article key={job.runId} className="mc-home-result-card" role="listitem">
         <div className="mc-home-result-head">
@@ -207,14 +204,6 @@ export function HomeGenerationResults({
               </button>
             </>
           )}
-          <AppLink
-            className="mc-home-result-action is-link"
-            to={canvasHref}
-            onClick={(event) => onNavigate?.(canvasHref, event)}
-          >
-            <ExternalLink size={13} aria-hidden="true" />
-            <span>画布打开</span>
-          </AppLink>
         </div>
       </article>
     );

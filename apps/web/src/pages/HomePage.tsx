@@ -1,6 +1,10 @@
-import type { CanvasDocument } from '@multimodal-canvas/domain';
+import {
+  isMidjourneyModel,
+  type CanvasDocument,
+  type MidjourneyParameters,
+} from '@multimodal-canvas/domain';
 import { Button, Input } from '@multimodal-canvas/ui';
-import { Alert, Collapse, Drawer, Dropdown, Modal, Popover, Tooltip } from 'antd';
+import { Alert, Collapse, Drawer, Dropdown, Modal, Popconfirm, Popover, Tooltip } from 'antd';
 import {
   ArrowRight,
   ArrowUp,
@@ -29,6 +33,7 @@ import {
   Settings,
   Sparkles,
   Star,
+  Trash2,
   X,
 } from 'lucide-react';
 import { useMemo, useRef, useState, type MouseEvent } from 'react';
@@ -40,6 +45,7 @@ import { AppLink, appPaths } from '../routing';
 import { HOME_FAQ_ITEMS } from '../seo/site-content';
 import { useWorkspacePreferences, type CanvasTheme } from '../state/workspace-preferences';
 import { HomeComposerAssetPopover } from './HomeComposerAssetPopover';
+import { HomeComposerMidjourneyPopover } from './HomeComposerMidjourneyPopover';
 import { HomeComposerModelPopover } from './HomeComposerModelPopover';
 import { HomeDramaStudioView } from './HomeDramaStudioView';
 import { HomeGallery, useHomeGeneratedGallery } from './HomeGallery';
@@ -95,6 +101,10 @@ export type HomePageProps = {
     name: string;
     initialCanvas?: CanvasDocument;
   }) => void | Promise<void>;
+  /** 删除项目（画布永久删除，已生成资产保留在资产库）。 */
+  onDeleteProject?: (project: HomeProjectItem) => void | Promise<void>;
+  /** 当前正在删除的项目 ID。 */
+  deletingProjectId?: string | null;
   /** 是否正在创建新画布项目。 */
   creatingCanvas?: boolean;
   /** 项目创建失败时的公开错误提示。 */
@@ -214,6 +224,8 @@ export function HomePage({
   projects = [],
   onNavigate,
   onCreateCanvas,
+  onDeleteProject,
+  deletingProjectId = null,
   creatingCanvas = false,
   createError = null,
   onClearCreateError,
@@ -235,6 +247,7 @@ export function HomePage({
   const [selectedStyle, setSelectedStyle] = useState<string | null>(null);
   const [activeAspectRatio, setActiveAspectRatio] = useState<string>('16:9');
   const [activeResolution, setActiveResolution] = useState<string | undefined>(undefined);
+  const [mjParams, setMjParams] = useState<MidjourneyParameters>({});
   const [aspectPopoverOpen, setAspectPopoverOpen] = useState(false);
   const [resolutionPopoverOpen, setResolutionPopoverOpen] = useState(false);
   const [assetPopoverOpen, setAssetPopoverOpen] = useState(false);
@@ -276,6 +289,8 @@ export function HomePage({
     return ids;
   }, [imageStudio?.tempFiles]);
   const activeModelKind: 'image' | 'video' = selectedTemplate?.kind === 'video' ? 'video' : 'image';
+  const isMjImageModel =
+    activeModelKind === 'image' && isMidjourneyModel(imageStudio?.selectedModel?.id);
   const directGenerateMode = Boolean(imageStudio && activeModelKind === 'image');
   const activeModels =
     activeModelKind === 'video' ? (imageStudio?.videoModels ?? []) : (imageStudio?.models ?? []);
@@ -586,18 +601,40 @@ export function HomePage({
               {recentProjects.map((project) => {
                 const href = appPaths.project(project.id);
                 return (
-                  <AppLink
-                    key={project.id}
-                    className="mc-home-recent-item"
-                    to={href}
-                    onClick={(event) => {
-                      setMobileMenuOpen(false);
-                      onNavigate?.(href, event);
-                    }}
-                  >
-                    <Layers size={13} aria-hidden="true" />
-                    <span>{project.name}</span>
-                  </AppLink>
+                  <div key={project.id} className="mc-home-recent-row">
+                    <AppLink
+                      className="mc-home-recent-item"
+                      to={href}
+                      onClick={(event) => {
+                        setMobileMenuOpen(false);
+                        onNavigate?.(href, event);
+                      }}
+                    >
+                      <Layers size={13} aria-hidden="true" />
+                      <span>{project.name}</span>
+                    </AppLink>
+                    {onDeleteProject && (
+                      <Popconfirm
+                        title={`删除项目「${project.name}」？`}
+                        description="画布内容将被永久删除，已生成的资产仍保留在资产库中。"
+                        okText="删除"
+                        cancelText="取消"
+                        okButtonProps={{ danger: true }}
+                        placement="right"
+                        onConfirm={() => onDeleteProject(project)}
+                      >
+                        <button
+                          type="button"
+                          className="mc-home-recent-delete"
+                          aria-label={`删除项目 ${project.name}`}
+                          title="删除项目"
+                          disabled={deletingProjectId === project.id}
+                        >
+                          <Trash2 size={13} aria-hidden="true" />
+                        </button>
+                      </Popconfirm>
+                    )}
+                  </div>
                 );
               })}
             </div>
@@ -782,7 +819,10 @@ export function HomePage({
           </div>
         </header>
 
-        <main id="mc-page-main" className="mc-home-stage">
+        <main
+          id="mc-page-main"
+          className={`mc-home-stage${activeView === 'dramaStudio' ? ' is-full-bleed' : ''}`}
+        >
           {createError && (
             <Alert
               className="mc-home-alert"
@@ -1245,53 +1285,66 @@ export function HomePage({
                         </button>
                       </Popover>
 
-                      {imageStudio && activeModelKind === 'image' && (
-                        <Popover
-                          open={resolutionPopoverOpen}
-                          onOpenChange={setResolutionPopoverOpen}
-                          trigger={['hover', 'click']}
-                          placement="top"
-                          mouseEnterDelay={0.08}
-                          mouseLeaveDelay={0.15}
-                          destroyOnHidden
-                          styles={{ container: { padding: 0 } }}
-                          content={
-                            <div className="mc-home-popover-card" role="group" aria-label="清晰度">
-                              <p className="mc-home-popover-title">清晰度</p>
-                              <div className="mc-home-resolution-grid">
-                                {HOME_RESOLUTION_META.map((item) => {
-                                  const selected = (activeResolution ?? '') === item.value;
-                                  return (
-                                    <button
-                                      key={item.value || 'default'}
-                                      type="button"
-                                      className={`mc-home-resolution-option${selected ? ' is-active' : ''}`}
-                                      aria-pressed={selected}
-                                      onClick={() => {
-                                        setActiveResolution(item.value || undefined);
-                                        setResolutionPopoverOpen(false);
-                                      }}
-                                    >
-                                      <strong>{item.label}</strong>
-                                      <span>{item.hint}</span>
-                                    </button>
-                                  );
-                                })}
+                      {imageStudio &&
+                        activeModelKind === 'image' &&
+                        (isMjImageModel ? (
+                          <HomeComposerMidjourneyPopover
+                            value={mjParams}
+                            prompt={composerText}
+                            disabled={imageStudio.submitting}
+                            onChange={setMjParams}
+                          />
+                        ) : (
+                          <Popover
+                            open={resolutionPopoverOpen}
+                            onOpenChange={setResolutionPopoverOpen}
+                            trigger={['hover', 'click']}
+                            placement="top"
+                            mouseEnterDelay={0.08}
+                            mouseLeaveDelay={0.15}
+                            destroyOnHidden
+                            styles={{ container: { padding: 0 } }}
+                            content={
+                              <div
+                                className="mc-home-popover-card"
+                                role="group"
+                                aria-label="清晰度"
+                              >
+                                <p className="mc-home-popover-title">清晰度</p>
+                                <div className="mc-home-resolution-grid">
+                                  {HOME_RESOLUTION_META.map((item) => {
+                                    const selected = (activeResolution ?? '') === item.value;
+                                    return (
+                                      <button
+                                        key={item.value || 'default'}
+                                        type="button"
+                                        className={`mc-home-resolution-option${selected ? ' is-active' : ''}`}
+                                        aria-pressed={selected}
+                                        onClick={() => {
+                                          setActiveResolution(item.value || undefined);
+                                          setResolutionPopoverOpen(false);
+                                        }}
+                                      >
+                                        <strong>{item.label}</strong>
+                                        <span>{item.hint}</span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
                               </div>
-                            </div>
-                          }
-                        >
-                          <button
-                            type="button"
-                            className={`mc-home-tool-btn${resolutionPopoverOpen ? ' is-open' : ''}`}
-                            aria-label={`选择清晰度，当前 ${activeResolution ?? '默认'}`}
-                            aria-expanded={resolutionPopoverOpen}
-                            onClick={() => setResolutionPopoverOpen((open) => !open)}
+                            }
                           >
-                            <span>{activeResolution ?? '默认'}</span>
-                          </button>
-                        </Popover>
-                      )}
+                            <button
+                              type="button"
+                              className={`mc-home-tool-btn${resolutionPopoverOpen ? ' is-open' : ''}`}
+                              aria-label={`选择清晰度，当前 ${activeResolution ?? '默认'}`}
+                              aria-expanded={resolutionPopoverOpen}
+                              onClick={() => setResolutionPopoverOpen((open) => !open)}
+                            >
+                              <span>{activeResolution ?? '默认'}</span>
+                            </button>
+                          </Popover>
+                        ))}
                     </div>
 
                     {directGenerateMode && imageStudio ? (
@@ -1310,7 +1363,8 @@ export function HomePage({
                               prompt: combinedPrompt,
                               styleLabel: selectedStyle,
                               aspectRatio: activeAspectRatio,
-                              resolution: activeResolution,
+                              resolution: isMjImageModel ? undefined : activeResolution,
+                              ...(isMjImageModel ? { midjourney: mjParams } : {}),
                             });
                           }}
                         >

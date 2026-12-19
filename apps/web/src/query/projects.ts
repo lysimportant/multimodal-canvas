@@ -66,6 +66,15 @@ export async function fetchProject(
   return result.project;
 }
 
+export async function deleteProject(projectId: string): Promise<void> {
+  const response = await apiFetch(`${API_BASE_URL}/v1/projects/${encodeURIComponent(projectId)}`, {
+    method: 'DELETE',
+  });
+  if (response.ok) return;
+  const result = (await response.json().catch(() => ({}))) as { error?: string };
+  throw new ProjectQueryError(result.error ?? '项目删除失败，请稍后重试', response.status);
+}
+
 /** 查询项目列表；未认证时传入 enabled=false，避免公开页面触发私有 API。 */
 export function useProjectsQuery(includeArchived = false, enabled = true) {
   return useQuery({

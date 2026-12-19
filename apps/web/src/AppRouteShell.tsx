@@ -1,4 +1,4 @@
-import { readLastProjectId, rememberProject } from './state/last-project';
+import { clearRememberedProject, readLastProjectId, rememberProject } from './state/last-project';
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { UserCircle } from 'lucide-react';
@@ -8,6 +8,7 @@ import { apiFetch, readAuthSession, type AuthUser } from './auth-client';
 import { useAppNotice } from './use-app-notice';
 import { API_BASE_URL } from './workspace/contracts';
 import {
+  deleteProject,
   ProjectQueryError,
   projectQueryKeys,
   useProjectQuery,
@@ -75,6 +76,7 @@ function RoutedApplication({
   const [projectCreateName, setProjectCreateName] = useState('未命名项目');
   const [projectCreateError, setProjectCreateError] = useState('');
   const [isCreatingProject, setIsCreatingProject] = useState(false);
+  const [deletingProjectId, setDeletingProjectId] = useState<string | null>(null);
   /** 表单只对发起或明确续接该操作的用户显示，换号时不回显前一账户的输入。 */
   const [projectCreateOwnerId, setProjectCreateOwnerId] = useState<string | null>(null);
   const setPageNotice = useAppNotice();
@@ -159,6 +161,42 @@ function RoutedApplication({
     }
   }, [navigate, onRequestLogin, projectCreateName, queryClient]);
 
+  const handleDeleteProject = useCallback(
+    async (project: ProjectSummary) => {
+      if (deletingProjectId) return;
+      if (!readAuthSession()) {
+        onRequestLogin();
+        return;
+      }
+      const requestingUserId = readAuthSession()?.user.id;
+      setDeletingProjectId(project.id);
+      try {
+        await deleteProject(project.id);
+        if (readAuthSession()?.user.id !== requestingUserId) return;
+        queryClient.setQueryData<ProjectSummary[]>(projectQueryKeys.list(false), (current = []) =>
+          current.filter((item) => item.id !== project.id),
+        );
+        queryClient.setQueryData<ProjectSummary[]>(projectQueryKeys.list(true), (current = []) =>
+          current.filter((item) => item.id !== project.id),
+        );
+        queryClient.removeQueries({ queryKey: projectQueryKeys.detail(project.id) });
+        clearRememberedProject(project.id);
+      } catch (error) {
+        if (readAuthSession()?.user.id === requestingUserId) {
+          setPageNotice({
+            kind: 'error',
+            message: error instanceof Error ? error.message : '项目删除失败',
+          });
+        }
+      } finally {
+        if (!readAuthSession() || readAuthSession()?.user.id === requestingUserId) {
+          setDeletingProjectId(null);
+        }
+      }
+    },
+    [deletingProjectId, onRequestLogin, queryClient, setPageNotice],
+  );
+
   let content;
   if (route.id === 'authentication') {
     content = <AuthenticationPage authUser={authUser} />;
@@ -186,6 +224,8 @@ function RoutedApplication({
         }
         onRetry={isAuthenticated ? () => void projectsQuery.refetch() : undefined}
         onCreateProject={openProjectCreate}
+        onDeleteProject={isAuthenticated ? handleDeleteProject : undefined}
+        deletingProjectId={deletingProjectId}
         onRequestLogin={isAuthenticated ? undefined : () => onRequestLogin()}
       />
     );

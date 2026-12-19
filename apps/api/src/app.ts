@@ -27,6 +27,7 @@ import {
   type AssetStore,
 } from './assets';
 import {
+  INTERNAL_WORKBENCH_PROJECT_NAME,
   MemoryProjectStore,
   ProjectStoreError,
   type ProjectModelDefaults,
@@ -2399,12 +2400,32 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     if (!result.success) {
       return reply.code(400).send({ error: 'project name is required' });
     }
+    if (result.data.name === INTERNAL_WORKBENCH_PROJECT_NAME) {
+      return reply.code(400).send({ error: 'project name is reserved' });
+    }
 
     const project = await projectStore.create(
       result.data,
       projectScope(requestPrincipals, request),
     );
     return reply.code(201).send({ project });
+  });
+
+  app.post('/v1/workbench/project', async (request, reply) => {
+    const scope = projectScope(requestPrincipals, request);
+    const existingProjects = await projectStore.list(scope, {
+      includeArchived: false,
+      includeInternal: true,
+    });
+    const project =
+      existingProjects.find((item) => item.name === INTERNAL_WORKBENCH_PROJECT_NAME) ??
+      (await projectStore.create({ name: INTERNAL_WORKBENCH_PROJECT_NAME }, scope));
+    const canvas = (await projectStore.getCanvas(project.id, scope)) ?? {
+      revision: 0,
+      nodes: [],
+      edges: [],
+    };
+    return reply.code(200).send({ projectId: project.id, canvas });
   });
 
   app.get<{ Querystring: { includeArchived?: string } }>('/v1/projects', async (request) => ({
@@ -2430,6 +2451,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         .strict()
         .safeParse(request.body);
       if (!result.success) return reply.code(400).send({ error: 'project name is required' });
+      if (result.data.name === INTERNAL_WORKBENCH_PROJECT_NAME) {
+        return reply.code(400).send({ error: 'project name is reserved' });
+      }
       const project = await projectStore.update(
         request.params.projectId,
         result.data,
@@ -2463,6 +2487,18 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       );
       if (!project) return reply.code(404).send({ error: 'project not found' });
       return { project };
+    },
+  );
+
+  app.delete<{ Params: { projectId: string } }>(
+    '/v1/projects/:projectId',
+    async (request, reply) => {
+      const deleted = await projectStore.delete(
+        request.params.projectId,
+        projectScope(requestPrincipals, request),
+      );
+      if (!deleted) return reply.code(404).send({ error: 'project not found' });
+      return { deleted: true, projectId: request.params.projectId };
     },
   );
 

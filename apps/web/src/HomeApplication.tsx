@@ -6,9 +6,14 @@ import { apiFetch, readAuthSession } from './auth-client';
 import { useAccountActions } from './navigation/AccountMenu';
 import { HomePage } from './pages/HomePage';
 import { useHomeImageStudio } from './pages/use-home-image-studio';
-import { projectQueryKeys, useProjectsQuery, type ProjectSummary } from './query/projects';
+import {
+  deleteProject,
+  projectQueryKeys,
+  useProjectsQuery,
+  type ProjectSummary,
+} from './query/projects';
 import { appPaths, useAppNavigate } from './routing';
-import { readLastProjectId, rememberProject } from './state/last-project';
+import { clearRememberedProject, readLastProjectId, rememberProject } from './state/last-project';
 import { API_BASE_URL } from './workspace/contracts';
 
 /** 首页创建画布请求参数；只创建项目与初始文档，绝不自动触发模型生成。 */
@@ -30,6 +35,7 @@ export function HomeApplication() {
     projects.find((project) => project.id === lastProjectId) ?? projects[0] ?? null;
 
   const [creatingCanvas, setCreatingCanvas] = useState(false);
+  const [deletingProjectId, setDeletingProjectId] = useState<string | null>(null);
   const [createError, setCreateError] = useState<string | null>(null);
   const [galleryRefreshKey, setGalleryRefreshKey] = useState(0);
 
@@ -108,11 +114,47 @@ export function HomeApplication() {
     [accountActions, creatingCanvas, navigate, queryClient],
   );
 
+  const handleDeleteProject = useCallback(
+    async (project: { id: string; name: string }) => {
+      if (deletingProjectId) return;
+      if (!readAuthSession()) {
+        accountActions?.onRequestLogin();
+        return;
+      }
+      const requestingUserId = readAuthSession()?.user.id;
+      setDeletingProjectId(project.id);
+      setCreateError(null);
+      try {
+        await deleteProject(project.id);
+        if (readAuthSession()?.user.id !== requestingUserId) return;
+        queryClient.setQueryData<ProjectSummary[]>(projectQueryKeys.list(false), (current = []) =>
+          current.filter((item) => item.id !== project.id),
+        );
+        queryClient.setQueryData<ProjectSummary[]>(projectQueryKeys.list(true), (current = []) =>
+          current.filter((item) => item.id !== project.id),
+        );
+        queryClient.removeQueries({ queryKey: projectQueryKeys.detail(project.id) });
+        clearRememberedProject(project.id);
+      } catch (error) {
+        if (readAuthSession()?.user.id === requestingUserId) {
+          setCreateError(error instanceof Error ? error.message : '项目删除失败，请稍后重试');
+        }
+      } finally {
+        if (!readAuthSession() || readAuthSession()?.user.id === requestingUserId) {
+          setDeletingProjectId(null);
+        }
+      }
+    },
+    [accountActions, deletingProjectId, queryClient],
+  );
+
   return (
     <HomePage
       continueProject={continueProject}
       projects={projects}
       onCreateCanvas={handleCreateCanvas}
+      onDeleteProject={handleDeleteProject}
+      deletingProjectId={deletingProjectId}
       creatingCanvas={creatingCanvas}
       createError={createError}
       onClearCreateError={() => setCreateError(null)}

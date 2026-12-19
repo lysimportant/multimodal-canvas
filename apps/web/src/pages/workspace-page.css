@@ -309,6 +309,59 @@
   white-space: nowrap;
 }
 
+.mc-workspace-project-item {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.mc-workspace-project-item.has-delete .mc-workspace-project {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.mc-workspace-project-footer {
+  display: flex;
+  justify-content: flex-end;
+  padding: 6px 10px;
+  border: 1px solid var(--mc-border, #e2e7eb);
+  border-top: 0;
+  border-bottom-left-radius: 6px;
+  border-bottom-right-radius: 6px;
+  background: var(--mc-surface-soft, #f7f8fa);
+}
+
+.mc-workspace-project-delete {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--mc-text-muted, #687386);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    color 0.16s ease,
+    border-color 0.16s ease,
+    background-color 0.16s ease;
+}
+
+.mc-workspace-project-delete:hover:not(:disabled),
+.mc-workspace-project-delete:focus-visible {
+  color: #dc2626;
+  border-color: rgba(220, 38, 38, 0.35);
+  background: rgba(220, 38, 38, 0.08);
+}
+
+.mc-workspace-project-delete:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
 .mc-workspace-project.is-archived .mc-workspace-project-action > span {
   color: var(--mc-text-faint, #8993a3);
 }

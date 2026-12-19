@@ -36,8 +36,11 @@ export type UpdateProjectInput = {
   name?: string;
 };
 
+export const INTERNAL_WORKBENCH_PROJECT_NAME = '__lovetv_workbench_internal__';
+
 export type ProjectListOptions = {
   includeArchived?: boolean;
+  includeInternal?: boolean;
 };
 
 /** Project-scoped model aliases. Omitted media types inherit global settings. */
@@ -59,6 +62,7 @@ export interface ProjectStore {
   get(id: string, scope?: ProjectScope): Promise<Project | undefined>;
   update(id: string, input: UpdateProjectInput, scope?: ProjectScope): Promise<Project | undefined>;
   setArchived(id: string, archived: boolean, scope?: ProjectScope): Promise<Project | undefined>;
+  delete(id: string, scope?: ProjectScope): Promise<boolean>;
   getCanvas(id: string, scope?: ProjectScope): Promise<CanvasDocument | undefined>;
   /** 按 revision 保存画布；导入传入的默认模型与画布一并提交，任一写入失败不得部分生效。 */
   updateCanvas(
@@ -126,7 +130,8 @@ export class MemoryProjectStore implements ProjectStore {
       .filter(
         (project) =>
           (!scope.ownerId || project.ownerId === scope.ownerId) &&
-          (options.includeArchived || !project.archivedAt),
+          (options.includeArchived || !project.archivedAt) &&
+          (options.includeInternal || project.name !== INTERNAL_WORKBENCH_PROJECT_NAME),
       )
       .sort((left, right) => {
         const updatedOrder = right.updatedAt.localeCompare(left.updatedAt);
@@ -176,6 +181,20 @@ export class MemoryProjectStore implements ProjectStore {
     this.projects.set(id, next);
     const { canvas: _canvas, ...summary } = next;
     return summary;
+  }
+
+  async delete(id: string, scope: ProjectScope = {}): Promise<boolean> {
+    const project = this.projects.get(id);
+    if (
+      !project ||
+      (scope.ownerId && project.ownerId !== scope.ownerId) ||
+      project.name === INTERNAL_WORKBENCH_PROJECT_NAME
+    ) {
+      return false;
+    }
+    this.projects.delete(id);
+    this.modelDefaults.delete(id);
+    return true;
   }
 
   async getCanvas(id: string, scope: ProjectScope = {}): Promise<CanvasDocument | undefined> {
@@ -299,7 +318,8 @@ export class FileProjectStore implements ProjectStore {
       .filter(
         (project) =>
           (!scope.ownerId || project.ownerId === scope.ownerId) &&
-          (options.includeArchived || !project.archivedAt),
+          (options.includeArchived || !project.archivedAt) &&
+          (options.includeInternal || project.name !== INTERNAL_WORKBENCH_PROJECT_NAME),
       )
       .sort(compareProjects)
       .map((project) => this.summary(project));
@@ -346,6 +366,21 @@ export class FileProjectStore implements ProjectStore {
     this.projects.set(id, updated);
     await this.persist();
     return this.summary(updated);
+  }
+
+  async delete(id: string, scope: ProjectScope = {}): Promise<boolean> {
+    await this.ready;
+    const project = this.projects.get(id);
+    if (
+      !project ||
+      (scope.ownerId && project.ownerId !== scope.ownerId) ||
+      project.name === INTERNAL_WORKBENCH_PROJECT_NAME
+    ) {
+      return false;
+    }
+    this.projects.delete(id);
+    await this.persist();
+    return true;
   }
 
   async getCanvas(id: string, scope: ProjectScope = {}): Promise<CanvasDocument | undefined> {
@@ -627,6 +662,7 @@ export class PrismaProjectStore implements ProjectStore {
       where: {
         ...(scope.ownerId ? { ownerId: scope.ownerId } : {}),
         ...(options.includeArchived ? {} : { archivedAt: null }),
+        ...(options.includeInternal ? {} : { name: { not: INTERNAL_WORKBENCH_PROJECT_NAME } }),
       },
       orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
       select: {
@@ -704,6 +740,16 @@ export class PrismaProjectStore implements ProjectStore {
       },
     });
     return mapProject(updated);
+  }
+
+  async delete(id: string, scope: ProjectScope = {}): Promise<boolean> {
+    const project = await this.prisma.project.findFirst({
+      where: { id, ...(scope.ownerId ? { ownerId: scope.ownerId } : {}) },
+      select: { id: true, name: true },
+    });
+    if (!project || project.name === INTERNAL_WORKBENCH_PROJECT_NAME) return false;
+    await this.prisma.project.delete({ where: { id: project.id } });
+    return true;
   }
 
   async getCanvas(id: string, scope: ProjectScope = {}): Promise<CanvasDocument | undefined> {

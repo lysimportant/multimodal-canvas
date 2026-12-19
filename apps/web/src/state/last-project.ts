@@ -16,3 +16,13 @@ export function rememberProject(projectId: string): void {
     // 下次从项目列表进入即可。
   }
 }
+
+export function clearRememberedProject(projectId?: string): void {
+  try {
+    if (!projectId || localStorage.getItem(PROJECT_STORAGE_KEY) === projectId) {
+      localStorage.removeItem(PROJECT_STORAGE_KEY);
+    }
+  } catch {
+    // 忽略存储不可用场景。
+  }
+}

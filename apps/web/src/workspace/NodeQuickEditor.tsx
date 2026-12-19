@@ -1,5 +1,6 @@
 import type { ProjectResourceSearch } from '../project-resource-search';
 import {
+  ChevronDown,
   Expand,
   EyeOff,
   GitFork,
@@ -534,8 +535,16 @@ export function NodeQuickEditor({
   const expandedDialogRef = useRef<HTMLDivElement>(null);
   const dialogTitleId = useId();
 
+  const [videoAdvancedOpen, setVideoAdvancedOpen] = useState(false);
+  useEffect(() => {
+    setVideoAdvancedOpen(false);
+  }, [node.id]);
+
   /** 关闭参数配置不改变已持久化参数。 */
-  const closeMediaSettings = () => setMediaSettingsOpen(false);
+  const closeMediaSettings = () => {
+    setMediaSettingsOpen(false);
+    setVideoAdvancedOpen(false);
+  };
   const storedModelAlias = node.data.modelAlias ?? '';
   const currentCredentialId = node.data.credentialId;
   const availableModels = models;
@@ -560,6 +569,19 @@ export function NodeQuickEditor({
   const videoReferenceSyntaxOptions = (
     Object.entries(videoReferenceSyntaxLabels) as Array<[VideoReferenceSyntax, string]>
   ).map(([value, label]) => ({ value, label }));
+  const videoCompletionActionLabels: Record<VideoCompletionAction, string> = {
+    none: '不提取末帧',
+    preview_final_frame: '预览末帧',
+    create_asset: '创建末帧图片',
+    append_image_node: '追加图片节点',
+    fill_designated_image_node: '填入指定空节点',
+  };
+  const resolvedVideoCompletionAction = resolveVideoCompletionAction(node.data);
+  const videoCompletionLabel = videoCompletionActionLabels[resolvedVideoCompletionAction];
+  const videoReferenceSyntaxLabel = node.data.videoReferenceSyntax
+    ? (videoReferenceSyntaxOptions.find((option) => option.value === node.data.videoReferenceSyntax)
+        ?.label ?? '自定义')
+    : '自动';
   /** 素材登记表：按实际发送顺序展示编号，节点与上游用同一份指代。 */
   const referenceRegistry = (() => {
     if (node.data.mediaType !== 'video') return [];
@@ -1210,29 +1232,6 @@ export function NodeQuickEditor({
                   updateVideoParameter('duration', Number(value));
               }}
             />
-            <ParameterButtonGroup<VideoCompletionAction>
-              label="完成后"
-              value={resolveVideoCompletionAction(node.data)}
-              options={[
-                { value: 'none', label: '不提取末帧' },
-                { value: 'preview_final_frame', label: '预览末帧' },
-                { value: 'create_asset', label: '创建末帧图片' },
-                { value: 'append_image_node', label: '追加图片节点' },
-                { value: 'fill_designated_image_node', label: '填入指定空节点' },
-              ]}
-              onChange={(value) => onCompletionActionChange?.(value)}
-            />
-            {resolveVideoCompletionAction(node.data) === 'fill_designated_image_node' ? (
-              <ParameterButtonGroup
-                label="填充目标"
-                value={node.data.completionTargetNodeId ?? ''}
-                options={[
-                  { value: '', label: '未指定' },
-                  ...emptyImageNodes.map((item) => ({ value: item.id, label: item.label })),
-                ]}
-                onChange={(value) => onCompletionTargetNodeIdChange?.(value || undefined)}
-              />
-            ) : null}
           </div>
         </>
       )}
@@ -1401,23 +1400,70 @@ export function NodeQuickEditor({
             )}
             {mediaParameterEditor}
             {node.data.mediaType === 'video' && (
-              // 转换语法器：默认按模型匹配，可手动覆盖；仅影响当前节点的编号写法。
-              <div className="node-quick-editor-reference-syntax">
-                <ParameterButtonGroup<VideoReferenceSyntax | ''>
-                  label="素材编号语法"
-                  value={node.data.videoReferenceSyntax ?? ''}
-                  options={[
-                    {
-                      value: '',
-                      label: `自动（${autoVideoReferenceLabel}）`,
-                      description: '按模型家族自动匹配；手动选择后仅对当前节点生效',
-                    },
-                    ...videoReferenceSyntaxOptions,
-                  ]}
-                  onChange={(value) =>
-                    onVideoReferenceSyntaxChange?.(value === '' ? undefined : value)
-                  }
-                />
+              // 二级折叠：默认收起低频的末帧动作与素材编号语法，缩短参数面板高度。
+              <div className="node-quick-editor-advanced-section">
+                <button
+                  type="button"
+                  className={`node-quick-editor-advanced-toggle${videoAdvancedOpen ? ' is-open' : ''}`}
+                  aria-expanded={videoAdvancedOpen}
+                  onClick={() => setVideoAdvancedOpen((open) => !open)}
+                >
+                  <span className="node-quick-editor-advanced-toggle-title">
+                    <ChevronDown
+                      size={14}
+                      className="node-quick-editor-advanced-chevron"
+                      aria-hidden="true"
+                    />
+                    <span>更多设置</span>
+                  </span>
+                  <span className="node-quick-editor-advanced-summary">
+                    {videoCompletionLabel} · {videoReferenceSyntaxLabel}
+                  </span>
+                </button>
+                {videoAdvancedOpen && (
+                  <div className="node-quick-editor-advanced-body">
+                    <ParameterButtonGroup<VideoCompletionAction>
+                      label="完成后"
+                      value={resolvedVideoCompletionAction}
+                      options={[
+                        { value: 'none', label: '不提取末帧' },
+                        { value: 'preview_final_frame', label: '预览末帧' },
+                        { value: 'create_asset', label: '创建末帧图片' },
+                        { value: 'append_image_node', label: '追加图片节点' },
+                        { value: 'fill_designated_image_node', label: '填入指定空节点' },
+                      ]}
+                      onChange={(value) => onCompletionActionChange?.(value)}
+                    />
+                    {resolvedVideoCompletionAction === 'fill_designated_image_node' ? (
+                      <ParameterButtonGroup
+                        label="填充目标"
+                        value={node.data.completionTargetNodeId ?? ''}
+                        options={[
+                          { value: '', label: '未指定' },
+                          ...emptyImageNodes.map((item) => ({ value: item.id, label: item.label })),
+                        ]}
+                        onChange={(value) => onCompletionTargetNodeIdChange?.(value || undefined)}
+                      />
+                    ) : null}
+                    <div className="node-quick-editor-reference-syntax">
+                      <ParameterButtonGroup<VideoReferenceSyntax | ''>
+                        label="素材编号语法"
+                        value={node.data.videoReferenceSyntax ?? ''}
+                        options={[
+                          {
+                            value: '',
+                            label: `自动（${autoVideoReferenceLabel}）`,
+                            description: '按模型家族自动匹配；手动选择后仅对当前节点生效',
+                          },
+                          ...videoReferenceSyntaxOptions,
+                        ]}
+                        onChange={(value) =>
+                          onVideoReferenceSyntaxChange?.(value === '' ? undefined : value)
+                        }
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
             )}
             {referenceRegistry.length > 0 && (
@@ -2388,34 +2434,58 @@ function VideoDurationControl({
           }
         }}
       >
-        <Slider
-          id={inputId}
-          min={sliderMin}
-          max={sliderMax}
-          step={1}
-          value={sliderValue}
-          tooltip={{ open: false }}
-          ariaLabelForHandle="视频时长（秒）"
-          ariaValueTextFormatterForHandle={() =>
-            fixedDuration && !outsideSlider
-              ? selectionLabel
-              : selectionLabel + '，滑块参考起点 ' + sliderValue + ' 秒'
-          }
-          disabled={inputDisabled}
-          onChange={(nextValue) => onChange(String(nextValue))}
-          onChangeComplete={() => {
-            if (!inputDisabled)
-              contentRef.current
-                ?.querySelector<HTMLElement>('[role="slider"]')
-                ?.focus({ preventScroll: true });
-          }}
-        />
-        <div className="node-quick-editor-duration-scale" aria-hidden="true">
-          {[5, 10, 15, 20, 25, 30, 35, 40, 45]
-            .filter((seconds, index, values) => values.indexOf(seconds) === index)
-            .map((seconds) => (
-              <span key={seconds}>{seconds}</span>
-            ))}
+        <div className="node-quick-editor-duration-slider-wrap">
+          <Slider
+            id={inputId}
+            min={sliderMin}
+            max={sliderMax}
+            step={1}
+            value={sliderValue}
+            tooltip={{ open: false }}
+            ariaLabelForHandle="视频时长（秒）"
+            ariaValueTextFormatterForHandle={() =>
+              fixedDuration && !outsideSlider
+                ? selectionLabel
+                : selectionLabel + '，滑块参考起点 ' + sliderValue + ' 秒'
+            }
+            disabled={inputDisabled}
+            onChange={(nextValue) => onChange(String(nextValue))}
+            onChangeComplete={() => {
+              if (!inputDisabled)
+                contentRef.current
+                  ?.querySelector<HTMLElement>('[role="slider"]')
+                  ?.focus({ preventScroll: true });
+            }}
+          />
+          <div className="node-quick-editor-duration-marks" role="presentation">
+            {[12, 15, 30, 45]
+              .filter((markSeconds) => markSeconds >= sliderMin && markSeconds <= sliderMax)
+              .map((markSeconds) => {
+                const span = sliderMax - sliderMin;
+                const percent = span > 0 ? ((markSeconds - sliderMin) / span) * 100 : 0;
+                const isSelected = fixedDuration && seconds === markSeconds;
+                const isPassed = fixedDuration && !outsideSlider && seconds >= markSeconds;
+                return (
+                  <button
+                    key={markSeconds}
+                    type="button"
+                    tabIndex={-1}
+                    aria-label={`选择 ${markSeconds} 秒`}
+                    aria-pressed={isSelected}
+                    disabled={inputDisabled}
+                    style={{ left: `${percent}%` }}
+                    className={`node-quick-editor-duration-mark${isSelected ? ' is-selected' : ''}${isPassed ? ' is-passed' : ''}`}
+                    onMouseDown={(event) => event.stopPropagation()}
+                    onClick={() => {
+                      if (!inputDisabled) onChange(String(markSeconds));
+                    }}
+                  >
+                    <span className="node-quick-editor-duration-mark-dot" aria-hidden="true" />
+                    <span className="node-quick-editor-duration-mark-label">{markSeconds}</span>
+                  </button>
+                );
+              })}
+          </div>
         </div>
       </div>
       <div className="node-quick-editor-duration-hints">
@@ -2892,37 +2962,51 @@ function ParameterButtonGroup<T extends string>({
   options,
   onChange,
   disabled,
+  inlineChildren = false,
   children,
 }: {
   label: string;
   value: T;
   options: readonly { value: T; label: string; description?: string; disabled?: boolean }[];
   disabled?: boolean;
+  inlineChildren?: boolean;
   children?: ReactNode;
   onChange: (value: T) => void;
 }) {
+  const buttons = (
+    <div className="node-parameter-choice-buttons">
+      {options.map((option) => (
+        <button
+          key={option.value}
+          type="button"
+          aria-label={option.label}
+          aria-pressed={option.value === value}
+          disabled={disabled || option.disabled}
+          onClick={() => onChange(option.value)}
+        >
+          {option.label}
+          {option.description && <small>{option.description}</small>}
+        </button>
+      ))}
+    </div>
+  );
   return (
     <div className="node-parameter-choices" role="group" aria-label={label}>
       <strong>{label}</strong>
       {!options.some((option) => option.value === value) && (
         <span>{value ? '其他' : '未设置'}</span>
       )}
-      <div className="node-parameter-choice-buttons">
-        {options.map((option) => (
-          <button
-            key={option.value}
-            type="button"
-            aria-label={option.label}
-            aria-pressed={option.value === value}
-            disabled={disabled || option.disabled}
-            onClick={() => onChange(option.value)}
-          >
-            {option.label}
-            {option.description && <small>{option.description}</small>}
-          </button>
-        ))}
-      </div>
-      {children}
+      {inlineChildren && children ? (
+        <div className="node-parameter-choices-body is-inline-custom">
+          {buttons}
+          {children}
+        </div>
+      ) : (
+        <>
+          {buttons}
+          {children}
+        </>
+      )}
     </div>
   );
 }
@@ -2947,6 +3031,7 @@ function CustomizableParameterGroup({
       value={value}
       options={options}
       disabled={disabled}
+      inlineChildren
       onChange={onChange}
     >
       <CustomParameterValue label={label} disabled={disabled} onChange={onChange} />
@@ -2974,24 +3059,30 @@ function AspectRatioButtons({
   return (
     <div className="node-parameter-ratios">
       <strong>{midjourney ? '比例' : label}</strong>
-      <div className="node-parameter-ratio-buttons" role="group" aria-label={label}>
-        {options.map((option) => (
-          <button
-            key={option.value}
-            type="button"
-            aria-label={option.label}
-            aria-pressed={selected === option.value}
-            autoFocus={midjourney && selected === option.value}
-            disabled={disabled || option.disabled}
-            title={option.description}
-            onClick={() => onChange(option.value)}
-          >
-            <AspectRatioPreview ratio={option.previewAspectRatio} />
-            {option.label}
-          </button>
-        ))}
+      <div
+        className={
+          midjourney ? 'node-parameter-ratios-body' : 'node-parameter-ratios-body is-inline-custom'
+        }
+      >
+        <div className="node-parameter-ratio-buttons" role="group" aria-label={label}>
+          {options.map((option) => (
+            <button
+              key={option.value}
+              type="button"
+              aria-label={option.label}
+              aria-pressed={selected === option.value}
+              autoFocus={midjourney && selected === option.value}
+              disabled={disabled || option.disabled}
+              title={option.description}
+              onClick={() => onChange(option.value)}
+            >
+              <AspectRatioPreview ratio={option.previewAspectRatio} />
+              {option.label}
+            </button>
+          ))}
+        </div>
+        {!midjourney && <CustomParameterValue label={label} onChange={onChange} />}
       </div>
-      {!midjourney && <CustomParameterValue label={label} onChange={onChange} />}
     </div>
   );
 }

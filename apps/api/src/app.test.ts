@@ -115,6 +115,60 @@ describe('project management endpoints', () => {
       expect(restoredList.json().projects).toMatchObject([
         { id: projectId, name: 'Final project' },
       ]);
+
+      const deleted = await projectApp.inject({
+        method: 'DELETE',
+        url: `/v1/projects/${projectId}`,
+      });
+      expect(deleted.statusCode).toBe(200);
+      expect(deleted.json()).toEqual({ deleted: true, projectId });
+      expect(
+        (await projectApp.inject({ method: 'GET', url: '/v1/projects' })).json().projects,
+      ).toEqual([]);
+      expect(
+        (await projectApp.inject({ method: 'GET', url: `/v1/projects/${projectId}` })).statusCode,
+      ).toBe(404);
+      expect(
+        (await projectApp.inject({ method: 'DELETE', url: `/v1/projects/${projectId}` }))
+          .statusCode,
+      ).toBe(404);
+    } finally {
+      await projectApp.close();
+    }
+  });
+
+  it('reuses a hidden workbench container without exposing it in /v1/projects', async () => {
+    const projectApp = buildApp({ logger: false, projectStore: new MemoryProjectStore() });
+    try {
+      const reservedCreate = await projectApp.inject({
+        method: 'POST',
+        url: '/v1/projects',
+        payload: { name: '__lovetv_workbench_internal__' },
+      });
+      expect(reservedCreate.statusCode).toBe(400);
+
+      const first = await projectApp.inject({ method: 'POST', url: '/v1/workbench/project' });
+      expect(first.statusCode).toBe(200);
+      const { projectId, canvas } = first.json();
+      expect(projectId).toBeTruthy();
+      expect(canvas).toMatchObject({ revision: 0, nodes: [], edges: [] });
+
+      const second = await projectApp.inject({ method: 'POST', url: '/v1/workbench/project' });
+      expect(second.statusCode).toBe(200);
+      expect(second.json().projectId).toBe(projectId);
+
+      const list = await projectApp.inject({
+        method: 'GET',
+        url: '/v1/projects?includeArchived=true',
+      });
+      expect(list.statusCode).toBe(200);
+      expect(list.json().projects).toEqual([]);
+
+      const deleteInternal = await projectApp.inject({
+        method: 'DELETE',
+        url: `/v1/projects/${projectId}`,
+      });
+      expect(deleteInternal.statusCode).toBe(404);
     } finally {
       await projectApp.close();
     }

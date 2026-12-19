@@ -1,4 +1,4 @@
-import { Alert } from 'antd';
+import { Alert, Popconfirm } from 'antd';
 import { Button, Input } from '@multimodal-canvas/ui';
 import {
   AlertTriangle,
@@ -9,6 +9,7 @@ import {
   LogIn,
   Plus,
   Search,
+  Trash2,
 } from 'lucide-react';
 import { useMemo, useState, type MouseEvent } from 'react';
 
@@ -29,6 +30,8 @@ export type WorkspacePageProps = {
   missingProjectId?: string | null;
   onRetry?: () => void;
   onCreateProject?: () => void;
+  onDeleteProject?: (project: ProjectSummary) => Promise<void> | void;
+  deletingProjectId?: string | null;
   onRequestLogin?: () => void;
   onSelectProject?: (project: ProjectSummary, event: MouseEvent<HTMLAnchorElement>) => void;
   onNavigate?: (href: string, event: MouseEvent<HTMLAnchorElement>) => void;
@@ -54,6 +57,8 @@ export function WorkspacePage({
   missingProjectId,
   onRetry,
   onCreateProject,
+  onDeleteProject,
+  deletingProjectId = null,
   onRequestLogin,
   onSelectProject,
   onNavigate,
@@ -215,27 +220,57 @@ export function WorkspacePage({
                 </>
               );
 
+              const deleteFooter = onDeleteProject ? (
+                <div className="mc-workspace-project-footer">
+                  <Popconfirm
+                    title={`删除项目「${project.name}」？`}
+                    description="画布内容将被永久删除，已生成的资产仍保留在个人资产库中。"
+                    okText="删除"
+                    cancelText="取消"
+                    okButtonProps={{ danger: true }}
+                    onConfirm={() => onDeleteProject(project)}
+                  >
+                    <button
+                      type="button"
+                      className="mc-workspace-project-delete"
+                      aria-label={`删除项目 ${project.name}`}
+                      disabled={deletingProjectId === project.id}
+                    >
+                      <Trash2 size={14} aria-hidden="true" />
+                      <span>删除</span>
+                    </button>
+                  </Popconfirm>
+                </div>
+              ) : null;
+
+              const itemClassName = `mc-workspace-project-item${onDeleteProject ? ' has-delete' : ''}`;
+
               if (isArchived) {
                 return (
-                  <article key={project.id} className={className} aria-labelledby={titleId}>
-                    {cardContent}
-                  </article>
+                  <div key={project.id} className={itemClassName}>
+                    <article className={className} aria-labelledby={titleId}>
+                      {cardContent}
+                    </article>
+                    {deleteFooter}
+                  </div>
                 );
               }
 
               return (
-                <AppLink
-                  key={project.id}
-                  className={className}
-                  to={href}
-                  aria-labelledby={titleId}
-                  onClick={(event) => {
-                    onSelectProject?.(project, event);
-                    onNavigate?.(href, event);
-                  }}
-                >
-                  {cardContent}
-                </AppLink>
+                <div key={project.id} className={itemClassName}>
+                  <AppLink
+                    className={className}
+                    to={href}
+                    aria-labelledby={titleId}
+                    onClick={(event) => {
+                      onSelectProject?.(project, event);
+                      onNavigate?.(href, event);
+                    }}
+                  >
+                    {cardContent}
+                  </AppLink>
+                  {deleteFooter}
+                </div>
               );
             })}
           </div>
