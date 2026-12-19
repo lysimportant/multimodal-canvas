@@ -453,11 +453,54 @@ describe('PrismaResultAssetArchiver', () => {
       parameters: { temperature: 0.2 },
     });
     const metadata = rows[0].metadata as Record<string, unknown>;
-    // 生成时不再写死 72 小时保留期，只保留生成标记供存储水位淘汰使用。
-    expect(metadata.retentionHours).toBeUndefined();
-    expect(metadata.expiresAt).toBeUndefined();
-    expect(Number.isFinite(Date.parse(String(metadata.generatedAt)))).toBe(true);
+    const generatedAtMs = Date.parse(String(metadata.generatedAt));
+    const expiresAtMs = Date.parse(String(metadata.expiresAt));
+    expect(Number.isFinite(generatedAtMs)).toBe(true);
+    expect(metadata.retentionHours).toBe(72);
+    expect(expiresAtMs - generatedAtMs).toBe(72 * 60 * 60 * 1000);
     expect(rows[1].metadata).toEqual(metadata);
+    expect(archived?.metadata).toEqual(metadata);
+  });
+
+  it('does not stamp expiresAt or retentionHours for admin owners', async () => {
+    const blob = createBlobStore();
+    const rows: Array<Record<string, unknown>> = [];
+    const prisma = {
+      async $transaction(callback: (transaction: unknown) => Promise<unknown>) {
+        return callback({
+          user: { findUnique: async () => ({ role: 'ADMIN' }) },
+          asset: {
+            create: async ({ data }: { data: Record<string, unknown> }) => {
+              rows.push(data);
+            },
+          },
+          assetVersion: {
+            create: async ({ data }: { data: Record<string, unknown> }) => {
+              rows.push(data);
+            },
+          },
+        });
+      },
+    } as unknown as PrismaClient;
+    const archiver = new PrismaResultAssetArchiver(prisma, { blobStore: blob });
+
+    const archived = await archiver.archive({
+      runId: 'run_admin',
+      userId,
+      snapshot,
+      result,
+      providerJob,
+      archiveInput: {
+        mediaType: 'text',
+        mimeType: 'text/plain',
+        content: Buffer.from('admin asset', 'utf8'),
+      },
+    });
+
+    const metadata = rows[0].metadata as Record<string, unknown>;
+    expect(metadata.generated).toBe(true);
+    expect(metadata.expiresAt).toBeUndefined();
+    expect(metadata.retentionHours).toBeUndefined();
     expect(archived?.metadata).toEqual(metadata);
   });
 

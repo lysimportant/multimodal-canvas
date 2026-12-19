@@ -132,7 +132,7 @@
   background: var(--mc-surface-soft, #f7f8fa);
 }
 
-.skill-workbench :is(button, input, textarea, select):focus-visible,
+.skill-workbench button:focus-visible,
 .skill-workbench-confirm button:focus-visible {
   outline: 2px solid var(--mc-accent, #18794e);
   outline-offset: 2px;

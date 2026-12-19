@@ -1008,16 +1008,24 @@ describe('ResourcePanel 服务端分页', () => {
     expect(screen.getByRole('checkbox', { name: `选择 ${assets[1].name}` })).not.toBeChecked();
   });
 
-  it('支持切换「仅当前项目」并仅清理本页未被画布引用的资源', async () => {
+  it('支持切换「仅当前项目」且不渲染「清理未引用」按钮，并仅对有过期时间的资源展示倒计时', async () => {
     const onToggleProjectOnly = vi.fn();
-    const onDeleteAssets = vi.fn().mockResolvedValue(undefined);
+    const expiringAssets = [
+      {
+        ...assets[0],
+        metadata: {
+          generated: true,
+          expiresAt: new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString(),
+          retentionHours: 72,
+        },
+      },
+      assets[1],
+    ];
     const props = panelProps({
-      assets,
-      pagination: paginationProps({ total: assets.length }),
+      assets: expiringAssets,
+      pagination: paginationProps({ total: expiringAssets.length }),
       projectOnly: true,
       onToggleProjectOnly,
-      referencedAssetIds: new Set([assets[0].id]),
-      onDeleteAssets,
     });
     render(<ResourcePanel {...props} />);
     const user = userEvent.setup();
@@ -1027,12 +1035,7 @@ describe('ResourcePanel 服务端分页', () => {
     await user.click(scopeToggle);
     expect(onToggleProjectOnly).toHaveBeenCalledTimes(1);
 
-    await user.click(screen.getByRole('button', { name: /清理未引用（2）/ }));
-    const dialog = await screen.findByRole('dialog', { name: '清理本页未引用资源' });
-    expect(dialog).toHaveTextContent('未被当前画布任何节点引用的 2 项资源');
-    await user.click(within(dialog).getByRole('button', { name: '清理 2 项' }));
-    await waitFor(() =>
-      expect(onDeleteAssets).toHaveBeenCalledExactlyOnceWith([assets[1], assets[2]]),
-    );
+    expect(screen.queryByRole('button', { name: /清理未引用/ })).not.toBeInTheDocument();
+    expect(screen.getAllByText(/后过期/)).toHaveLength(1);
   });
 });

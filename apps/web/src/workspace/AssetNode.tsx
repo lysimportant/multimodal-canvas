@@ -101,7 +101,12 @@ import {
   isUnknownVideoSubmission,
 } from '../FailureDiagnostics';
 import { formatAssetFileSize, resolveAssetFileSize } from './asset-file-size';
-import { AssetRetentionContext } from './asset-retention';
+import {
+  AssetRetentionContext,
+  formatRetentionCountdown,
+  getAssetRetention,
+  useAssetExpiryClock,
+} from './asset-retention';
 import { CanvasPerformanceContext, getNodeRenderDetail } from './canvas-render-detail';
 import { NodeRunControlStoreContext, NodeStopContext, useNodeRunControl } from './node-run-control';
 import { MobileWorkspacePanel, useMobileWorkspace } from './MobileWorkspacePanel';
@@ -1052,6 +1057,7 @@ export function AssetNode({
   const [recoverError, setRecoverError] = useState<string | null>(null);
   const [renameOpen, setRenameOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
+  const [retentionOpen, setRetentionOpen] = useState(false);
   const [hovered, setHovered] = useState(false);
   const [focusWithin, setFocusWithin] = useState(false);
   const [mjCardMenusOpen, setMjCardMenusOpen] = useState<{ upscale: boolean; variation: boolean }>({
@@ -1066,6 +1072,7 @@ export function AssetNode({
     previewInteracting ||
     mobileActionsOpen ||
     infoOpen ||
+    retentionOpen ||
     renameOpen ||
     isDownloading ||
     isSplitting ||
@@ -1254,6 +1261,17 @@ export function AssetNode({
           ? resultRecord.metadata
           : undefined))
       : sourceRecord?.metadata;
+  const retention = getAssetRetention(retentionMetadata);
+  const retentionNow = useAssetExpiryClock(retention?.expiresAt.timestamp);
+  const retentionCountdown = retention
+    ? formatRetentionCountdown(retention.expiresAt.timestamp, retentionNow)
+    : undefined;
+  const retentionRemainingMs = retention ? retention.expiresAt.timestamp - retentionNow : undefined;
+  const retentionExpired = retentionRemainingMs !== undefined && retentionRemainingMs <= 0;
+  const retentionExpiringSoon =
+    retentionRemainingMs !== undefined &&
+    retentionRemainingMs > 0 &&
+    retentionRemainingMs <= 12 * 3_600_000;
   const resultPreviewAsset = displayedResultAsset
     ? ({
         id: displayedResultAsset.assetId,
@@ -2643,7 +2661,7 @@ export function AssetNode({
                   className="flow-node-action-button flow-node-delete-button nodrag nopan nowheel"
                   data-node-action="delete"
                   aria-label={`删除节点：${data.label}`}
-                  title="删除当前节点及关联连线；未被其他节点引用的独占素材将同步删除"
+                  title="删除当前节点及关联连线（支持撤销）"
                   onPointerDown={(event) => event.stopPropagation()}
                   onClick={(event) => {
                     event.stopPropagation();
@@ -2756,7 +2774,7 @@ export function AssetNode({
             <NodeSideActionButton
               action="delete"
               label="删除"
-              title="删除当前节点及关联连线；未被其他节点引用的独占素材将同步删除"
+              title="删除当前节点及关联连线（支持撤销）"
               icon={<Trash2 size={18} strokeWidth={2.2} aria-hidden="true" />}
               onActivate={activateFloatingAction}
             />
@@ -3062,6 +3080,15 @@ export function AssetNode({
                   <dd>上游已变更，节点待更新</dd>
                 </div>
               ) : null}
+              {retention ? (
+                <div>
+                  <dt>过期时间</dt>
+                  <dd>
+                    <time dateTime={retention.expiresAt.dateTime}>{retention.expiresAt.label}</time>
+                    {retentionCountdown ? `（${retentionCountdown}）` : null}
+                  </dd>
+                </div>
+              ) : null}
             </dl>
             {latestRun && archiveFailure ? (
               <div className="flow-node-dialog-diagnostics">
@@ -3109,6 +3136,71 @@ export function AssetNode({
         nodeStateContent
       )}
       {!floatingControls && nodeLabel}
+      {retention && previewAsset && renderDetail === 'full' ? (
+        <Popover
+          open={retentionOpen}
+          onOpenChange={setRetentionOpen}
+          trigger={mobile ? ['click'] : ['hover', 'focus', 'click']}
+          placement="bottom"
+          destroyOnHidden
+          getPopupContainer={() => document.body}
+          title="资源过期时间"
+          content={
+            <div
+              className="flow-node-retention-card nodrag nopan nowheel"
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={(event) => event.stopPropagation()}
+            >
+              <p
+                className={`flow-node-retention-countdown${
+                  retentionExpired
+                    ? ' is-expired'
+                    : retentionExpiringSoon
+                      ? ' is-expiring-soon'
+                      : ''
+                }`}
+              >
+                {retentionCountdown}
+              </p>
+              <dl className="flow-node-retention-meta">
+                <div>
+                  <dt>自动清除</dt>
+                  <dd>
+                    <time dateTime={retention.expiresAt.dateTime}>{retention.expiresAt.label}</time>
+                  </dd>
+                </div>
+                {retention.generatedAt ? (
+                  <div>
+                    <dt>生成时间</dt>
+                    <dd>
+                      <time dateTime={retention.generatedAt.dateTime}>
+                        {retention.generatedAt.label}
+                      </time>
+                    </dd>
+                  </div>
+                ) : null}
+              </dl>
+              <p className="flow-node-retention-hint">
+                非管理员生成资源将在 {retention.retentionHours ?? 72}{' '}
+                小时后自动清除，请及时下载备份。
+              </p>
+            </div>
+          }
+        >
+          <button
+            type="button"
+            className={`flow-node-expiry-bar nodrag nopan nowheel${
+              retentionExpired ? ' is-expired' : retentionExpiringSoon ? ' is-expiring-soon' : ''
+            }`}
+            aria-label={`资源过期时间：${retention.expiresAt.label}（${retentionCountdown}）`}
+            onPointerDown={(event) => event.stopPropagation()}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <Clock3 size={12} aria-hidden="true" />
+            <time dateTime={retention.expiresAt.dateTime}>{retentionCountdown}</time>
+          </button>
+        </Popover>
+      ) : null}
       {isDownloading && (
         <div className="flow-node-download-overlay" role="status" aria-live="polite">
           <span className="flow-node-download-pill">

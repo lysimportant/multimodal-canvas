@@ -7,7 +7,7 @@ import {
   type CanvasGroup,
 } from '@multimodal-canvas/domain';
 
-import { arrangeCanvasNodes } from './canvas-auto-arrange';
+import { arrangeCanvasNodes, arrangeSelectedCanvasNodes } from './canvas-auto-arrange';
 import {
   CANVAS_GROUP_PADDING,
   DEFAULT_FLOW_NODE_HEIGHT,
@@ -712,5 +712,55 @@ describe('连接节点按依赖列排列', () => {
     const origin = arranged.nodes[0].position;
     expect(arranged.nodes[4999].position).toEqual({ x: origin.x + 4999 * 260, y: origin.y });
     expect(arrangeCanvasNodes(arranged.nodes, [], edges).nodes).toBe(arranged.nodes);
+  });
+});
+
+describe('arrangeSelectedCanvasNodes', () => {
+  it('按选中节点自身左上角锚点原地排序排布，保持未选中节点不动且重复整理复用引用', () => {
+    const unselected = node(0, { position: { x: 900, y: 900 } });
+    const rightTop = node(1, { position: { x: 500, y: 200 } });
+    const leftTop = node(2, { position: { x: 200, y: 220 } });
+    const bottomNode = node(3, { position: { x: 350, y: 520 } });
+    const nodes = [unselected, rightTop, leftTop, bottomNode];
+    const selectedIds = new Set([rightTop.id, leftTop.id, bottomNode.id]);
+
+    const arranged = arrangeSelectedCanvasNodes(nodes, selectedIds, []);
+    // 未选中节点位置与引用保持不变
+    expect(arranged.nodes[0]).toBe(unselected);
+    // 左上角锚点保持在原选区最小 x/y (200, 200)
+    expect(arranged.nodes[2].position).toEqual({ x: 200, y: 200 });
+    expect(arranged.nodes[1].position.x).toBeGreaterThan(arranged.nodes[2].position.x);
+    expect(arranged.nodes[3].position.x).toBeGreaterThan(arranged.nodes[1].position.x);
+    // 再次整理完全幂等，复用数组引用
+    expect(arrangeSelectedCanvasNodes(arranged.nodes, selectedIds, []).nodes).toBe(arranged.nodes);
+  });
+
+  it('选中节点存在内部连线时按上下游从左到右排列，并自动扩展包含它们的分组外框', () => {
+    const source = node(1, { position: { x: 600, y: 120 } });
+    const target = node(2, { position: { x: 120, y: 120 } });
+    const outside = node(3, { position: { x: 1200, y: 800 } });
+    const containingGroup = {
+      id: 'group-selected',
+      name: '选区组',
+      position: { x: 100, y: 100 },
+      width: 240,
+      height: 180,
+      nodeIds: [source.id, target.id],
+    };
+    const nodes = [source, target, outside];
+    const selectedIds = new Set([source.id, target.id]);
+
+    const arranged = arrangeSelectedCanvasNodes(
+      nodes,
+      selectedIds,
+      [containingGroup],
+      [edge(1, 2)],
+    );
+    expect(arranged.nodes[0].position.x).toBe(120);
+    expect(arranged.nodes[1].position.x).toBeGreaterThan(arranged.nodes[0].position.x);
+    expect(arranged.nodes[2]).toBe(outside);
+    expect(arranged.groups[0].position.x + arranged.groups[0].width).toBeGreaterThanOrEqual(
+      arranged.nodes[1].position.x + 200,
+    );
   });
 });

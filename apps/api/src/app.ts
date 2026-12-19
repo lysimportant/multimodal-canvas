@@ -1409,6 +1409,12 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   const requestSpans = new WeakMap<object, ObservabilitySpan>();
   const projectStore = options.projectStore ?? new MemoryProjectStore();
   const sourceAssetStore = options.assetStore ?? new MemoryAssetStore();
+  const resolvedAuthStore = options.authStore;
+  if (sourceAssetStore instanceof MemoryAssetStore && resolvedAuthStore) {
+    sourceAssetStore.setAdminOwnerChecker(
+      async (ownerId) => (await resolvedAuthStore.findUserById(ownerId))?.role === 'admin',
+    );
+  }
   registerAssetExpiration(app, sourceAssetStore, {
     orphanPruneEnabled:
       options.assetOrphanPruneEnabled ?? process.env.ASSET_ORPHAN_PRUNE_ENABLED === 'true',

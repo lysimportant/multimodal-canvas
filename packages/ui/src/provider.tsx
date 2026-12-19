@@ -22,9 +22,25 @@ function readTheme(): ThemeConfig {
       borderRadius: 6,
       fontSize: 13,
       controlHeight: 32,
+      controlOutline: 'transparent',
+      controlOutlineWidth: 0,
       motion: !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches,
     },
-    components: { Select: { optionFontSize: 13 } },
+    components: {
+      Input: {
+        activeShadow: 'none',
+        activeBorderColor: color('--mc-border', '#e2e7eb'),
+      },
+      InputNumber: {
+        activeShadow: 'none',
+        activeBorderColor: color('--mc-border', '#e2e7eb'),
+      },
+      Select: {
+        optionFontSize: 13,
+        activeOutlineColor: 'transparent',
+        activeBorderColor: color('--mc-border', '#e2e7eb'),
+      },
+    },
   };
 }
 

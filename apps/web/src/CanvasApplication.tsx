@@ -14,7 +14,7 @@ import { useAppNotice } from './use-app-notice';
 import { useNodeFocusOffer } from './use-node-focus-offer';
 import { mergeRemoteCanvasRuntime, remoteCanvasMatches } from './canvas-remote-sync';
 import { CanvasHistory } from './canvas-history';
-import { arrangeCanvasNodes } from './canvas-auto-arrange';
+import { arrangeCanvasNodes, arrangeSelectedCanvasNodes } from './canvas-auto-arrange';
 import './workspace/canvas-arrange-button.css';
 import { MobileWorkspacePanel, useMobileWorkspace } from './workspace/MobileWorkspacePanel';
 import {
@@ -201,7 +201,6 @@ import { ReversePromptPanel } from './workspace/ReversePromptPanel';
 import { prepareGenerationRequests } from './generation-client';
 import { isUnknownVideoSubmission } from './FailureDiagnostics';
 import {
-  classifyEmptyPromptNodeForManualDelete,
   collectEmptyNodeCandidates,
   hasRetainedResult,
   isActiveRunStatus,
@@ -209,10 +208,6 @@ import {
 } from './workspace/empty-node-rules';
 import type { ClearActionCounts } from './workspace/ClearCanvasMenu';
 import { evictImageThumbnailAsset } from './workspace/image-thumbnail-cache';
-import {
-  collectCanvasReferencedAssetIds,
-  collectDeletableNodeAssets,
-} from './workspace/node-delete-assets';
 import {
   RequestPromptDialog,
   type RequestPromptDialogState,
@@ -337,18 +332,6 @@ function readLocalCanvasDraft(encoded: string): LocalCanvasDraft {
     ),
   };
 }
-
-type PendingCanvasDelete = {
-  kind: 'single-node' | 'multi-node' | 'group';
-  groupId?: string;
-  groupName?: string;
-  nodeIds: string[];
-  nodeLabels: string[];
-  edgeIds: string[];
-  blockedLabels: string[];
-  deletableAssetIds: string[];
-  sharedAssetIds: string[];
-};
 
 /** 画布运行相关异步任务共享的本地生命周期令牌。 */
 type RunPollingLifecycle = { active: boolean };
@@ -648,25 +631,6 @@ function collectDeletionDisconnectEdgeIds(
       )
       .map((edge) => edge.id),
   );
-}
-
-/**
- * 仅在存在指向保留下游节点的出边时预演断线后的节点引用，供删除确认统计可删素材；
- * 无出边时直接返回原节点数组，避免额外触发断线流程。
- */
-function previewDeletionNodes(
-  nodes: readonly AssetFlowNode[],
-  edges: readonly FlowEdge[],
-  assets: readonly Asset[],
-  deletingNodeIds: ReadonlySet<string>,
-): readonly AssetFlowNode[] {
-  const outgoingEdgeIds = collectDeletionDisconnectEdgeIds(edges, deletingNodeIds);
-  if (outgoingEdgeIds.size === 0) return nodes;
-  try {
-    return disconnectCanvasEdges(nodes, edges, assets, outgoingEdgeIds).nodes;
-  } catch {
-    return nodes;
-  }
 }
 
 /**
@@ -1058,14 +1022,6 @@ export function WorkspaceApp({
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [showAgentConnections, setShowAgentConnections] = useState(false);
   useEffect(() => setShowAgentConnections(false), [projectId, authUser?.id]);
-  const [deleteConfirmation, setDeleteConfirmation] = useState<PendingCanvasDelete | null>(null);
-  const [isDeletingSelection, setIsDeletingSelection] = useState(false);
-  const deletingSelectionRef = useRef(false);
-  useEffect(() => {
-    setDeleteConfirmation(null);
-    setIsDeletingSelection(false);
-    deletingSelectionRef.current = false;
-  }, [projectId, authUser?.id]);
   const isResourceCollapsed = useWorkspacePreferences((state) => state.isResourcePanelCollapsed);
   const setIsResourceCollapsed = useWorkspacePreferences(
     (state) => state.setResourcePanelCollapsed,
@@ -1140,7 +1096,6 @@ export function WorkspaceApp({
   const resizingNodeIdsRef = useRef(new Set<string>());
   const clipboardRef = useRef<CanvasClipboard | null>(null);
   const [nodes, setNodes, applyNodesChange] = useNodesState<AssetFlowNode>([]);
-  const canvasReferencedAssetIds = useMemo(() => collectCanvasReferencedAssetIds(nodes), [nodes]);
   /** 画布外同步新增节点后下发给画布的聚焦请求；requestId 递增触发一次聚焦。 */
   const [revealNodesRequest, setRevealNodesRequest] = useState<{
     nodeIds: readonly string[];
@@ -1351,6 +1306,41 @@ export function WorkspaceApp({
       setNotice({
         kind: 'error',
         message: error instanceof Error ? error.message : '整理节点失败',
+      });
+    }
+  }, [
+    applyHistorySnapshot,
+    currentCanvasSnapshot,
+    isCanvasReady,
+    isProjectLoading,
+    rememberHistory,
+  ]);
+
+  /** 仅整理当前选中的节点，保留未选中节点位置与引用，只记录一步撤销。 */
+  const arrangeSelectedCanvas = useCallback(() => {
+    if (!isCanvasReady || isProjectLoading) return;
+    const current = currentCanvasSnapshot();
+    if (current.nodes.some((node) => node.dragging || node.resizing)) return;
+    const selectedIds = new Set(
+      current.nodes.filter((node) => node.selected && !node.hidden).map((node) => node.id),
+    );
+    if (selectedIds.size < 2) return;
+    try {
+      const groups = reconcileCanvasGroupMembers(current.groups, current.nodes);
+      const arranged = arrangeSelectedCanvasNodes(
+        current.nodes,
+        selectedIds,
+        groups,
+        current.edges,
+      );
+      if (arranged.nodes === current.nodes && arranged.groups === current.groups) return;
+      rememberHistory();
+      applyHistorySnapshot({ ...current, ...arranged });
+      setDropTargetGroupId(null);
+    } catch (error) {
+      setNotice({
+        kind: 'error',
+        message: error instanceof Error ? error.message : '整理选中节点失败',
       });
     }
   }, [
@@ -3796,6 +3786,11 @@ export function WorkspaceApp({
 
   /** 切换归档视图，不捕获当前开关值。 */
   const handleToggleArchived = useCallback(() => setShowArchived((current) => !current), []);
+  /** 切换仅显示当前项目资源，保持资源抽屉回调引用稳定。 */
+  const handleToggleProjectOnly = useCallback(
+    () => setProjectOnlyAssets((current) => !current),
+    [],
+  );
 
   /** 文件选择只上传到资源库，保留 uploadFiles 的当前依赖。 */
   const handleResourceFilesSelected = useCallback(
@@ -4889,7 +4884,7 @@ export function WorkspaceApp({
     [rememberHistory, effectiveSelectedNodeId, updateNodeDataAndMarkDownstreamStale],
   );
 
-  /** 删除选区或指定节点前弹出确认窗口；仅删除连线时直接移除并记入撤销。 */
+  /** 直接删除选区或指定节点与关联连线（不弹窗、不销毁已入库资产，支持撤销）。 */
   const deleteCanvasSelection = useCallback(
     (nodeIds?: readonly string[]) => {
       const requestedNodeIds = new Set(
@@ -4929,98 +4924,59 @@ export function WorkspaceApp({
         return true;
       }
       const removableNodes = nodesRef.current.filter((node) => selectedNodeIds.has(node.id));
-      const resolveEmptyNodeRuntime = buildEmptyNodeRuntimeState({
-        edges: edgesRef.current,
-        nodes: nodesRef.current,
-        runRecords: runRecordsRef.current,
-        pendingUpdateNodeIds: pendingRunUpdateRef.current,
-        contentLocks: nodeContentLocksRef.current,
-        runLocks: nodeRunLocksRef.current,
-      });
-      const previewNodes = previewDeletionNodes(
-        nodesRef.current,
+      const edgesToDisconnect = collectDeletionDisconnectEdgeIds(
         edgesRef.current,
-        assets,
         selectedNodeIds,
+        selectedEdgeIds,
       );
-      const { deletableAssetIds, sharedAssetIds } = collectDeletableNodeAssets(
-        removableNodes,
-        previewNodes,
-        nodeHistoricalAssetIdsRef.current,
-      );
-      // 只有全选目标均为空模板且无待删/共享素材时才绕过确认；混合选择沿用原流程。
-      if (
-        blockedNodes.length === 0 &&
-        removableNodes.length > 0 &&
-        removableNodes.length === requestedNodeIds.size &&
-        deletableAssetIds.length === 0 &&
-        sharedAssetIds.length === 0 &&
-        removableNodes.every(
-          (node) =>
-            classifyEmptyPromptNodeForManualDelete(node, resolveEmptyNodeRuntime(node)).isEmpty,
-        )
-      ) {
-        const edgesToDisconnect = collectDeletionDisconnectEdgeIds(
-          edgesRef.current,
-          selectedNodeIds,
-          selectedEdgeIds,
-        );
-        const prepared = prepareManualEdgeDisconnect(edgesToDisconnect);
-        if (!prepared.ok) {
-          setNotice({ kind: 'error', message: prepared.message });
-          return true;
-        }
-        const remainingNodes = prepared.result.nodes.filter(
-          (node) => !selectedNodeIds.has(node.id),
-        );
-        const remainingEdges = prepared.result.edges.filter(
-          (edge) => !selectedNodeIds.has(edge.source) && !selectedNodeIds.has(edge.target),
-        );
-        const remainingGroups = pruneGroupMembers(
-          groupsRef.current,
-          remainingNodes.map((node) => node.id),
-        );
-        const removedEdgeCount = edgesRef.current.length - remainingEdges.length;
-        rememberHistory();
-        recordOperationLog(authUser?.id, {
-          category: 'canvas',
-          action: '删除节点',
-          projectId: initialProject.id,
-          nodeIds: removableNodes.map((node) => node.id),
-          nodeTypes: removableNodes.map((node) => node.data.mediaType),
-          count: removableNodes.length,
-        });
-        nodesRef.current = remainingNodes;
-        edgesRef.current = remainingEdges;
-        groupsRef.current = remainingGroups;
-        setNodes(remainingNodes);
-        setEdges(remainingEdges);
-        setGroups(remainingGroups);
-        setSelectedNodeId((current) => (current && selectedNodeIds.has(current) ? null : current));
-        if (promptDialogRef.current && selectedNodeIds.has(promptDialogRef.current.nodeId)) {
-          promptRequestRef.current += 1;
-          setPromptDialog(undefined);
-        }
-        canvasDirtyRef.current = true;
-        setNotice({
-          kind: 'success',
-          message: `已从画布移除 ${removableNodes.length} 个空节点及 ${removedEdgeCount} 条关联连线。项目资源库中的素材与生成结果仍保留，可通过撤销恢复。`,
-        });
+      const prepared = prepareManualEdgeDisconnect(edgesToDisconnect);
+      if (!prepared.ok) {
+        setNotice({ kind: 'error', message: prepared.message });
         return true;
       }
-      setDeleteConfirmation({
-        kind: removableNodes.length === 1 ? 'single-node' : 'multi-node',
+      const remainingNodes = prepared.result.nodes.filter((node) => !selectedNodeIds.has(node.id));
+      const remainingEdges = prepared.result.edges.filter(
+        (edge) => !selectedNodeIds.has(edge.source) && !selectedNodeIds.has(edge.target),
+      );
+      const remainingGroups = pruneGroupMembers(
+        groupsRef.current,
+        remainingNodes.map((node) => node.id),
+      );
+      const removedEdgeCount = edgesRef.current.length - remainingEdges.length;
+      rememberHistory();
+      recordOperationLog(authUser?.id, {
+        category: 'canvas',
+        action: '删除节点',
+        projectId: initialProject.id,
         nodeIds: removableNodes.map((node) => node.id),
-        nodeLabels: removableNodes.map((node) => node.data.label || node.id),
-        edgeIds: [...selectedEdgeIds],
-        blockedLabels: blockedNodes.map((node) => node.data.label || node.id),
-        deletableAssetIds,
-        sharedAssetIds,
+        nodeTypes: removableNodes.map((node) => node.data.mediaType),
+        count: removableNodes.length,
+      });
+      nodesRef.current = remainingNodes;
+      edgesRef.current = remainingEdges;
+      groupsRef.current = remainingGroups;
+      for (const nodeId of selectedNodeIds) {
+        nodeHistoricalAssetIdsRef.current.delete(nodeId);
+      }
+      setNodes(remainingNodes);
+      setEdges(remainingEdges);
+      setGroups(remainingGroups);
+      setSelectedNodeId((current) => (current && selectedNodeIds.has(current) ? null : current));
+      if (promptDialogRef.current && selectedNodeIds.has(promptDialogRef.current.nodeId)) {
+        promptRequestRef.current += 1;
+        setPromptDialog(undefined);
+      }
+      canvasDirtyRef.current = true;
+      const skipped = blockedNodes.length
+        ? `运行中或保存中的节点未删除：${blockedNodes.map((node) => `「${node.data.label || node.id}」`).join('、')}。`
+        : '';
+      setNotice({
+        kind: blockedNodes.length > 0 ? 'error' : 'success',
+        message: `已从画布移除 ${removableNodes.length} 个节点及 ${removedEdgeCount} 条关联连线，可通过撤销恢复。${skipped}`,
       });
       return true;
     },
     [
-      assets,
       authUser?.id,
       initialProject.id,
       isNodeBusy,
@@ -5033,7 +4989,7 @@ export function WorkspaceApp({
     ],
   );
 
-  /** 请求删除分组及组内全部节点与关联素材；若组内存在运行中节点则拒绝删除。 */
+  /** 直接删除分组及组内全部节点与关联连线（不弹窗、不销毁已入库资产，支持撤销）。 */
   const deleteGroup = useCallback(
     (groupId: string) => {
       const group = groupsRef.current.find((candidate) => candidate.id === groupId);
@@ -5048,186 +5004,64 @@ export function WorkspaceApp({
         });
         return;
       }
-      const memberEdgeIds = edgesRef.current
-        .filter((edge) => memberIdSet.has(edge.source) || memberIdSet.has(edge.target))
-        .map((edge) => edge.id);
-      const previewNodes = previewDeletionNodes(
-        nodesRef.current,
-        edgesRef.current,
-        assets,
-        memberIdSet,
-      );
-      const { deletableAssetIds, sharedAssetIds } = collectDeletableNodeAssets(
-        memberNodes,
-        previewNodes,
-        nodeHistoricalAssetIdsRef.current,
-      );
-      setDeleteConfirmation({
-        kind: 'group',
-        groupId: group.id,
-        groupName: group.name,
-        nodeIds: memberNodes.map((node) => node.id),
-        nodeLabels: memberNodes.map((node) => node.data.label || node.id),
-        edgeIds: memberEdgeIds,
-        blockedLabels: [],
-        deletableAssetIds,
-        sharedAssetIds,
-      });
-    },
-    [assets, isNodeBusy, setNotice],
-  );
-
-  /** 确认执行节点或分组删除，并按安全清单同步清除后端本地与 R2 素材文件。 */
-  const confirmCanvasDelete = useCallback(async () => {
-    const pending = deleteConfirmation;
-    if (!pending || deletingSelectionRef.current) return;
-    deletingSelectionRef.current = true;
-    setIsDeletingSelection(true);
-    const generation = getAuthSessionGeneration();
-    const currentProjectId = projectIdRef.current;
-    try {
-      const pendingNodeIdSet = new Set(pending.nodeIds);
-      const liveTargets = nodesRef.current.filter((node) => pendingNodeIdSet.has(node.id));
-      const newlyBlocked = liveTargets.filter((node) => isNodeBusy(node.id));
-      if (newlyBlocked.length > 0) {
-        setNotice({
-          kind: 'error',
-          message: `${newlyBlocked.map((node) => `「${node.data.label || node.id}」`).join('、')}正在运行或保存，已取消删除。`,
-        });
-        setDeleteConfirmation(null);
+      const edgesToDisconnect = collectDeletionDisconnectEdgeIds(edgesRef.current, memberIdSet);
+      const prepared = prepareManualEdgeDisconnect(edgesToDisconnect);
+      if (!prepared.ok) {
+        setNotice({ kind: 'error', message: prepared.message });
         return;
       }
-      const selectedNodeIds = new Set(liveTargets.map((node) => node.id));
-      const selectedEdgeIds = new Set(pending.edgeIds);
-      const edgesToDisconnect = collectDeletionDisconnectEdgeIds(
-        edgesRef.current,
-        selectedNodeIds,
-        selectedEdgeIds,
-      );
-      const edgeDisconnectPreflight = prepareManualEdgeDisconnect(edgesToDisconnect);
-      if (!edgeDisconnectPreflight.ok) {
-        setNotice({ kind: 'error', message: edgeDisconnectPreflight.message });
-        setDeleteConfirmation(null);
-        return;
-      }
-      const { deletableAssetIds } = collectDeletableNodeAssets(
-        liveTargets,
-        edgeDisconnectPreflight.result.nodes,
-        nodeHistoricalAssetIdsRef.current,
-      );
-      let deletedAssetCount = 0;
-      if (deletableAssetIds.length > 0) {
-        const deletedIds = await permanentlyDeleteAssetIds(deletableAssetIds);
-        deletedAssetCount = deletedIds.length;
-        if (
-          generation !== getAuthSessionGeneration() ||
-          projectIdRef.current !== currentProjectId
-        ) {
-          return;
-        }
-      }
-      let edgeDisconnectError: string | undefined;
-      let currentNodes = nodesRef.current;
-      let currentEdges = edgesRef.current;
-      const latestEdgesToDisconnect = collectDeletionDisconnectEdgeIds(
-        edgesRef.current,
-        selectedNodeIds,
-        selectedEdgeIds,
-      );
-      if (latestEdgesToDisconnect.size > 0) {
-        // 永久删除可能异步等待很久；必须基于等待后最新图重新同步引用，不能写回预检快照。
-        const latestDisconnect = prepareManualEdgeDisconnect(latestEdgesToDisconnect);
-        if (latestDisconnect.ok) {
-          currentNodes = latestDisconnect.result.nodes;
-          currentEdges = latestDisconnect.result.edges;
-        } else {
-          // 素材删除已成功，节点删除仍须完成；断线失败时保留独立边及其绑定，避免半断开。
-          edgeDisconnectError = latestDisconnect.message;
-        }
-      }
-      if (liveTargets.length > 0) {
+      rememberHistory();
+      if (memberNodes.length > 0) {
         recordOperationLog(authUser?.id, {
           category: 'canvas',
           action: '删除节点',
           projectId: initialProject.id,
-          nodeIds: liveTargets.map((node) => node.id),
-          nodeTypes: liveTargets.map((node) => node.data.mediaType),
-          count: liveTargets.length,
+          nodeIds: memberNodes.map((node) => node.id),
+          nodeTypes: memberNodes.map((node) => node.data.mediaType),
+          count: memberNodes.length,
         });
       }
-      rememberHistory();
-      const remainingNodes = currentNodes.filter((node) => !selectedNodeIds.has(node.id));
-      const remainingEdges = currentEdges.filter(
-        (edge) => !selectedNodeIds.has(edge.source) && !selectedNodeIds.has(edge.target),
+      const remainingNodes = prepared.result.nodes.filter((node) => !memberIdSet.has(node.id));
+      const remainingEdges = prepared.result.edges.filter(
+        (edge) => !memberIdSet.has(edge.source) && !memberIdSet.has(edge.target),
       );
-      const baseGroups =
-        pending.kind === 'group' && pending.groupId
-          ? groupsRef.current.filter((group) => group.id !== pending.groupId)
-          : groupsRef.current;
       const remainingGroups = pruneGroupMembers(
-        baseGroups,
+        groupsRef.current.filter((candidate) => candidate.id !== group.id),
         remainingNodes.map((node) => node.id),
       );
       nodesRef.current = remainingNodes;
       edgesRef.current = remainingEdges;
       groupsRef.current = remainingGroups;
-      for (const nodeId of selectedNodeIds) {
+      for (const nodeId of memberIdSet) {
         nodeHistoricalAssetIdsRef.current.delete(nodeId);
       }
       setNodes(remainingNodes);
       setEdges(remainingEdges);
       setGroups(remainingGroups);
-      setSelectedNodeId((current) => (current && selectedNodeIds.has(current) ? null : current));
-      if (pending.kind === 'group' && pending.groupId) {
-        setSelectedGroupId((current) => (current === pending.groupId ? null : current));
+      setSelectedNodeId((current) => (current && memberIdSet.has(current) ? null : current));
+      setSelectedGroupId((current) => (current === group.id ? null : current));
+      if (promptDialogRef.current && memberIdSet.has(promptDialogRef.current.nodeId)) {
+        promptRequestRef.current += 1;
+        setPromptDialog(undefined);
       }
       canvasDirtyRef.current = true;
-      setDeleteConfirmation(null);
-      const skipped = pending.blockedLabels.length
-        ? `运行中或保存中的节点未删除：${pending.blockedLabels.map((label) => `「${label}」`).join('、')}。`
-        : '';
-      if (pending.kind === 'group') {
-        setNotice({
-          kind: edgeDisconnectError ? 'error' : 'success',
-          message: edgeDisconnectError
-            ? `已删除分组「${pending.groupName ?? ''}」及 ${liveTargets.length} 个节点，但${edgeDisconnectError}。`
-            : `已删除分组「${pending.groupName ?? ''}」（含 ${liveTargets.length} 个节点）${
-                deletedAssetCount > 0
-                  ? `，并永久删除 ${deletedAssetCount} 项关联素材`
-                  : '。项目资源库中的素材与生成结果仍保留'
-              }。`,
-        });
-      } else {
-        setNotice({
-          kind: pending.blockedLabels.length || edgeDisconnectError ? 'error' : 'success',
-          message: edgeDisconnectError
-            ? `已从画布移除 ${liveTargets.length} 个节点及其关联连线，但${edgeDisconnectError}。${skipped}`
-            : `已从画布移除 ${liveTargets.length} 个节点及关联连线${
-                deletedAssetCount > 0
-                  ? `，并永久删除 ${deletedAssetCount} 项关联素材`
-                  : '。项目资源库中的素材与生成结果仍保留，可从右侧项目资源重新添加'
-              }。${skipped}`,
-        });
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : '删除关联素材失败，节点未移除';
-      setNotice({ kind: 'error', message });
-    } finally {
-      deletingSelectionRef.current = false;
-      setIsDeletingSelection(false);
-    }
-  }, [
-    authUser?.id,
-    deleteConfirmation,
-    initialProject.id,
-    isNodeBusy,
-    prepareManualEdgeDisconnect,
-    permanentlyDeleteAssetIds,
-    rememberHistory,
-    setEdges,
-    setNodes,
-    setNotice,
-  ]);
+      setNotice({
+        kind: 'success',
+        message: `已删除分组「${group.name}」（含 ${memberNodes.length} 个节点），可通过撤销恢复。`,
+      });
+    },
+    [
+      authUser?.id,
+      initialProject.id,
+      isNodeBusy,
+      prepareManualEdgeDisconnect,
+      rememberHistory,
+      setEdges,
+      setGroups,
+      setNodes,
+      setNotice,
+    ],
+  );
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -7276,57 +7110,6 @@ export function WorkspaceApp({
           不能因用户取消退款；上游明确失败时系统会处理退款。
         </p>
       </Modal>
-      <Modal
-        open={Boolean(deleteConfirmation)}
-        title={
-          deleteConfirmation?.kind === 'group'
-            ? `删除分组「${deleteConfirmation.groupName ?? ''}」？`
-            : deleteConfirmation?.kind === 'single-node'
-              ? `删除节点「${deleteConfirmation.nodeLabels[0] ?? '未命名节点'}」？`
-              : `删除选中的 ${deleteConfirmation?.nodeIds.length ?? 0} 个节点？`
-        }
-        okText="确认删除"
-        cancelText="取消"
-        okButtonProps={{ danger: true, loading: isDeletingSelection, autoInsertSpace: false }}
-        cancelButtonProps={{ disabled: isDeletingSelection, autoInsertSpace: false }}
-        closable={false}
-        destroyOnHidden
-        mask={{ closable: false }}
-        onCancel={() => {
-          if (!isDeletingSelection) setDeleteConfirmation(null);
-        }}
-        onOk={() => void confirmCanvasDelete()}
-      >
-        {deleteConfirmation && (
-          <div style={{ display: 'grid', gap: 10 }}>
-            <p style={{ margin: 0 }}>
-              {deleteConfirmation.kind === 'group'
-                ? `确认删除分组「${deleteConfirmation.groupName ?? ''}」以及组内的 ${deleteConfirmation.nodeIds.length} 个节点和关联连线吗？`
-                : deleteConfirmation.kind === 'single-node'
-                  ? `确认从画布中删除节点「${deleteConfirmation.nodeLabels[0] ?? '未命名节点'}」及其关联连线吗？`
-                  : `确认从画布中删除选中的 ${deleteConfirmation.nodeIds.length} 个节点及其关联连线吗？`}
-            </p>
-            {deleteConfirmation.blockedLabels.length > 0 && (
-              <p style={{ margin: 0, color: '#b42318' }}>
-                以下节点正在运行或保存，将自动跳过：
-                {deleteConfirmation.blockedLabels.map((label) => `「${label}」`).join('、')}
-              </p>
-            )}
-            {deleteConfirmation.deletableAssetIds.length > 0 && (
-              <p style={{ margin: 0 }}>
-                同时永久删除关联的 {deleteConfirmation.deletableAssetIds.length}{' '}
-                项素材（同步清除本地与 R2 文件，不可恢复）
-              </p>
-            )}
-            {deleteConfirmation.sharedAssetIds.length > 0 && (
-              <p style={{ margin: 0, fontSize: 12, color: '#64748b' }}>
-                另有 {deleteConfirmation.sharedAssetIds.length}{' '}
-                项关联素材仍被画布中其他节点引用，将予以保留。
-              </p>
-            )}
-          </div>
-        )}
-      </Modal>
       <AssetRenameDialog
         asset={renamingAsset}
         onClose={() => setRenamingAsset(null)}
@@ -7996,11 +7779,10 @@ export function WorkspaceApp({
               activeFilter={activeFilter}
               query={query}
               projectOnly={projectOnlyAssets}
-              referencedAssetIds={canvasReferencedAssetIds}
               isUploading={isUploading}
               uploadProgress={uploadProgress}
               onToggleArchived={handleToggleArchived}
-              onToggleProjectOnly={() => setProjectOnlyAssets((current) => !current)}
+              onToggleProjectOnly={handleToggleProjectOnly}
               onFilterChange={setActiveFilter}
               onQueryChange={setQuery}
               onFilesSelected={handleResourceFilesSelected}
@@ -8113,6 +7895,7 @@ export function WorkspaceApp({
             onGroupInteractionStart={startGroupInteraction}
             onGroupInteractionEnd={endGroupInteraction}
             onArrangeNodes={arrangeCanvas}
+            onArrangeSelection={arrangeSelectedCanvas}
             canArrangeNodes={isCanvasReady && !isProjectLoading && nodes.length >= 2}
             onNodeDrag={handleNodeDrag}
             onNodeDragStop={handleNodeDragStop}

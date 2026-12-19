@@ -15,6 +15,13 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { PrismaClient, Prisma } from '@prisma/client';
 import type { Asset, AssetStatus, MediaType } from '@multimodal-canvas/domain';
 import type { AssetByteRange } from './asset-shares';
+import {
+  isGeneratedAsset,
+  isGeneratedAssetExpired,
+  projectAssetRetentionMetadata,
+  resolveGeneratedAssetExpiresAt,
+  type AssetExpirationResult,
+} from './asset-retention-policy';
 
 /** 一次孤儿对象回收的结果。 */
 export type AssetEvictionResult = { evicted: number; bytes: number };
@@ -534,6 +541,11 @@ export type StoredAssetDerivative = {
 
 export interface AssetStore {
   /**
+   * 清除已过期的非管理员生成资源（管理员资源、无主历史资源与上传资源不清除）。
+   * @returns 实际删除的资产数与失败重试数。
+   */
+  expireGeneratedAssets?(now?: number): Promise<AssetExpirationResult>;
+  /**
    * 清理对象存储中没有资源行指向的孤儿对象（宽限期内新建的对象不处理）。
    * @returns 实际删除的对象数与字节数。
    */
@@ -646,6 +658,72 @@ export class MemoryAssetStore implements AssetStore {
     string,
     Map<number, AssetVersionRecord & { content: Buffer }>
   >();
+  private isAdminOwnerChecker?: (ownerId: string) => boolean | Promise<boolean>;
+
+  constructor(options: { isAdminOwner?: (ownerId: string) => boolean | Promise<boolean> } = {}) {
+    this.isAdminOwnerChecker = options.isAdminOwner;
+  }
+
+  /** 允许 buildApp 挂载 authStore 角色查询，不破坏无参构造调用。 */
+  setAdminOwnerChecker(checker: (ownerId: string) => boolean | Promise<boolean>): void {
+    this.isAdminOwnerChecker = checker;
+  }
+
+  private async isAdminOwner(ownerId: string | undefined): Promise<boolean> {
+    if (!ownerId || !this.isAdminOwnerChecker) return false;
+    return Boolean(await this.isAdminOwnerChecker(ownerId));
+  }
+
+  private async isExpiredMemoryAsset(id: string, now = Date.now()): Promise<boolean> {
+    const asset = this.assets.get(id);
+    if (!asset || !isGeneratedAsset(asset.metadata)) return false;
+    const ownerId = this.owners.get(id);
+    if (!ownerId) return false;
+    const ownerIsAdmin = await this.isAdminOwner(ownerId);
+    if (ownerIsAdmin) return false;
+    return isGeneratedAssetExpired({
+      metadata: asset.metadata,
+      createdAt: this.assetTimes.get(id)?.createdAt,
+      ownerIsAdmin: false,
+      now,
+    });
+  }
+
+  private async projectMemoryAsset<T extends { id: string; metadata?: Record<string, unknown> }>(
+    asset: T,
+  ): Promise<T> {
+    const ownerId = this.owners.get(asset.id);
+    const ownerIsAdmin = await this.isAdminOwner(ownerId);
+    const projected = projectAssetRetentionMetadata({
+      metadata: asset.metadata,
+      createdAt: this.assetTimes.get(asset.id)?.createdAt,
+      ownerIsAdmin,
+    });
+    if (projected === asset.metadata) return asset;
+    if (projected === undefined) {
+      const next = { ...asset };
+      delete next.metadata;
+      return next;
+    }
+    return { ...asset, metadata: projected };
+  }
+
+  async expireGeneratedAssets(now = Date.now()): Promise<AssetExpirationResult> {
+    let deleted = 0;
+    const candidateIds = Array.from(this.assets.keys());
+    for (const id of candidateIds) {
+      if (!(await this.isExpiredMemoryAsset(id, now))) continue;
+      this.assets.delete(id);
+      this.projects.delete(id);
+      this.owners.delete(id);
+      this.assetTimes.delete(id);
+      this.versions.delete(id);
+      this.derivatives.delete(id);
+      this.derivativeVersions.delete(id);
+      deleted++;
+    }
+    return { deleted, failed: 0 };
+  }
 
   async create(input: CreateAssetInput): Promise<StoredAsset> {
     const id = `asset_${randomUUID()}`;
@@ -704,12 +782,17 @@ export class MemoryAssetStore implements AssetStore {
   }
 
   async list(scope: AssetScope = {}, options: AssetListOptions = {}): Promise<Asset[]> {
-    const filtered = Array.from(this.assets.values())
+    const candidates = Array.from(this.assets.values())
       .filter((asset) => this.matchesScope(asset.id, scope))
-      .filter((asset) => matchesAssetListOptions(asset, options))
-      .map(({ content: _content, ...asset }) =>
+      .filter((asset) => matchesAssetListOptions(asset, options));
+    const filtered: Asset[] = [];
+    for (const { content: _content, ...asset } of candidates) {
+      if (await this.isExpiredMemoryAsset(asset.id)) continue;
+      const projected = await this.projectMemoryAsset(
         withLatestAssetVersion(asset, this.latestVersionFor(asset.id)),
       );
+      filtered.push(projected);
+    }
     return paginateAssets(filtered, options);
   }
 
@@ -752,12 +835,21 @@ export class MemoryAssetStore implements AssetStore {
         matchesAssetListOptions(asset, options),
     );
     const start = (page - 1) * pageSize;
-    const assets = [...projectAssets, ...personalAssets]
-      .slice(start, start + pageSize)
-      .map(({ content: _content, ...asset }) =>
-        withLatestAssetVersion(asset, this.latestVersionFor(asset.id)),
+    const merged: Asset[] = [];
+    for (const { content: _content, ...asset } of [...projectAssets, ...personalAssets]) {
+      if (await this.isExpiredMemoryAsset(asset.id)) continue;
+      merged.push(
+        await this.projectMemoryAsset(
+          withLatestAssetVersion(asset, this.latestVersionFor(asset.id)),
+        ),
       );
-    return { assets, total: projectAssets.length + personalAssets.length, page, pageSize };
+    }
+    return {
+      assets: merged.slice(start, start + pageSize),
+      total: merged.length,
+      page,
+      pageSize,
+    };
   }
 
   /** 将私有归属索引与资源元数据合并，不返回资源内容。 */
@@ -781,19 +873,26 @@ export class MemoryAssetStore implements AssetStore {
     scope: AssetScope = {},
     options: Omit<AssetListOptions, 'page' | 'pageSize'> = {},
   ): Promise<number> {
-    return Array.from(this.assets.values())
+    const candidates = Array.from(this.assets.values())
       .filter((asset) => this.matchesScope(asset.id, scope))
-      .filter((asset) => matchesAssetListOptions(asset, options)).length;
+      .filter((asset) => matchesAssetListOptions(asset, options));
+    let total = 0;
+    for (const asset of candidates) {
+      if (!(await this.isExpiredMemoryAsset(asset.id))) total++;
+    }
+    return total;
   }
 
   async get(id: string, scope: AssetScope = {}): Promise<StoredAsset | undefined> {
     const asset = this.assets.get(id);
-    return asset && this.matchesScope(id, scope)
-      ? withLatestAssetVersion(
-          { ...asset, content: Buffer.from(asset.content) },
-          this.latestVersionFor(id),
-        )
-      : undefined;
+    if (!asset || !this.matchesScope(id, scope) || (await this.isExpiredMemoryAsset(id)))
+      return undefined;
+    return this.projectMemoryAsset(
+      withLatestAssetVersion(
+        { ...asset, content: Buffer.from(asset.content) },
+        this.latestVersionFor(id),
+      ),
+    );
   }
 
   /** 读取当前内存对象的长度；HEAD 不复制内容，打开流时确认该对象仍是当前内容。 */
@@ -802,11 +901,13 @@ export class MemoryAssetStore implements AssetStore {
     scope: AssetScope = {},
   ): Promise<AssetContentSource | undefined> {
     const asset = this.assets.get(id);
-    if (!asset || !this.matchesScope(id, scope)) return undefined;
+    if (!asset || !this.matchesScope(id, scope) || (await this.isExpiredMemoryAsset(id)))
+      return undefined;
     return {
       sizeBytes: asset.content.byteLength,
       open: async (range) => {
-        if (this.assets.get(id) !== asset) return undefined;
+        if (this.assets.get(id) !== asset || (await this.isExpiredMemoryAsset(id)))
+          return undefined;
         const content = range ? asset.content.subarray(range.start, range.end + 1) : asset.content;
         return Readable.from([Buffer.from(content)]);
       },
@@ -819,9 +920,10 @@ export class MemoryAssetStore implements AssetStore {
    */
   async getMetadata(id: string, scope: AssetScope = {}): Promise<Asset | undefined> {
     const asset = this.assets.get(id);
-    if (!asset || !this.matchesScope(id, scope)) return undefined;
+    if (!asset || !this.matchesScope(id, scope) || (await this.isExpiredMemoryAsset(id)))
+      return undefined;
     const { content: _content, ...metadata } = asset;
-    return withLatestAssetVersion(metadata, this.latestVersionFor(id));
+    return this.projectMemoryAsset(withLatestAssetVersion(metadata, this.latestVersionFor(id)));
   }
 
   /**
@@ -908,7 +1010,12 @@ export class MemoryAssetStore implements AssetStore {
     version: number,
     scope: AssetScope = {},
   ): Promise<Buffer | undefined> {
-    if (!this.assets.has(assetId) || !this.matchesScope(assetId, scope)) return undefined;
+    if (
+      !this.assets.has(assetId) ||
+      !this.matchesScope(assetId, scope) ||
+      (await this.isExpiredMemoryAsset(assetId))
+    )
+      return undefined;
     const record = this.versions.get(assetId)?.get(version);
     return record ? Buffer.from(record.content) : undefined;
   }
@@ -919,13 +1026,22 @@ export class MemoryAssetStore implements AssetStore {
     version: number,
     scope: AssetScope = {},
   ): Promise<AssetContentSource | undefined> {
-    if (!this.assets.has(assetId) || !this.matchesScope(assetId, scope)) return undefined;
+    if (
+      !this.assets.has(assetId) ||
+      !this.matchesScope(assetId, scope) ||
+      (await this.isExpiredMemoryAsset(assetId))
+    )
+      return undefined;
     const record = this.versions.get(assetId)?.get(version);
     if (!record) return undefined;
     return {
       sizeBytes: record.content.byteLength,
       open: async (range) => {
-        if (this.versions.get(assetId)?.get(version) !== record) return undefined;
+        if (
+          this.versions.get(assetId)?.get(version) !== record ||
+          (await this.isExpiredMemoryAsset(assetId))
+        )
+          return undefined;
         const content = range
           ? record.content.subarray(range.start, range.end + 1)
           : record.content;
@@ -939,7 +1055,7 @@ export class MemoryAssetStore implements AssetStore {
     kind: string,
     scope: AssetScope = {},
   ): Promise<StoredAssetDerivative | undefined> {
-    if (!this.matchesScope(id, scope)) return undefined;
+    if (!this.matchesScope(id, scope) || (await this.isExpiredMemoryAsset(id))) return undefined;
     const derivative = this.derivatives.get(id)?.get(kind);
     return derivative ? { ...derivative, content: Buffer.from(derivative.content) } : undefined;
   }
@@ -955,6 +1071,7 @@ export class MemoryAssetStore implements AssetStore {
       version < 1 ||
       !isSafeDerivativeKind(kind) ||
       !this.matchesScope(id, scope) ||
+      (await this.isExpiredMemoryAsset(id)) ||
       this.latestVersionFor(id) !== version
     )
       return undefined;
@@ -1090,6 +1207,50 @@ export class PrismaAssetStore implements AssetStore {
     this.ownerId = options.ownerId;
     this.keyPrefix = trimPrefix(options.keyPrefix ?? 'assets');
     this.contentUrl = options.contentUrl ?? ((assetId) => `/v1/assets/${assetId}/content`);
+  }
+
+  /**
+   * 自动清除已超过 72 小时的非管理员生成资源（管理员、上传与无主历史资源绝不删除）。
+   * 单条删除失败计入 failed，不中断其余到期项清理。
+   */
+  async expireGeneratedAssets(now = Date.now()): Promise<AssetExpirationResult> {
+    const result: AssetExpirationResult = { deleted: 0, failed: 0 };
+    let cursor: string | undefined;
+    while (true) {
+      const rows = await this.prisma.asset.findMany({
+        where: {
+          ...(cursor ? { id: { gt: cursor } } : {}),
+          metadata: { path: ['generated'], equals: true },
+          owner: { is: { role: { not: 'ADMIN' } } },
+        },
+        orderBy: { id: 'asc' },
+        take: EVICTION_PAGE_SIZE,
+        select: {
+          id: true,
+          contentKey: true,
+          metadata: true,
+          createdAt: true,
+        },
+      });
+      for (const row of rows) {
+        const expiresAt = resolveGeneratedAssetExpiresAt({
+          metadata: asRecord(row.metadata),
+          createdAt: row.createdAt,
+          ownerIsAdmin: false,
+        });
+        if (expiresAt === undefined || expiresAt > now) continue;
+        try {
+          await this.deleteRowAndObjects(row.id, row);
+          result.deleted++;
+        } catch (error) {
+          result.failed++;
+          console.warn('[asset] 到期生成资源清理失败，将自动重试', { assetId: row.id }, error);
+        }
+      }
+      if (rows.length < EVICTION_PAGE_SIZE) break;
+      cursor = rows[rows.length - 1]!.id;
+    }
+    return result;
   }
 
   /**
@@ -1284,7 +1445,10 @@ export class PrismaAssetStore implements AssetStore {
     const rows = await this.prisma.asset.findMany({
       where: this.scopeWhere(scope),
       orderBy: [{ updatedAt: 'desc' }, { id: 'asc' }],
-      include: { versions: { orderBy: { version: 'desc' }, take: 1, select: { version: true } } },
+      include: {
+        versions: { orderBy: { version: 'desc' }, take: 1, select: { version: true } },
+        owner: { select: { role: true } },
+      },
     });
     return rows.map((row) => ({
       ...mapAsset(row, this.contentUrl, row.versions[0]?.version),
@@ -1318,8 +1482,9 @@ export class PrismaAssetStore implements AssetStore {
   async get(id: string, scope: AssetScope = {}): Promise<StoredAsset | undefined> {
     const row = await this.prisma.asset.findFirst({
       where: { id, ...this.scopeWhere(scope) },
+      include: { owner: { select: { role: true } } },
     });
-    if (!row) return undefined;
+    if (!row || isExpiredPrismaRow(row)) return undefined;
     const content = await this.blobStore.get(row.contentKey);
     if (!content) return undefined;
     return {
@@ -1335,9 +1500,14 @@ export class PrismaAssetStore implements AssetStore {
   ): Promise<AssetContentSource | undefined> {
     const row = await this.prisma.asset.findFirst({
       where: { id, ...this.scopeWhere(scope) },
-      select: { contentKey: true },
+      select: {
+        contentKey: true,
+        metadata: true,
+        createdAt: true,
+        owner: { select: { role: true } },
+      },
     });
-    if (!row) return undefined;
+    if (!row || isExpiredPrismaRow(row)) return undefined;
     return this.blobContentSource(row.contentKey);
   }
 
@@ -1349,8 +1519,10 @@ export class PrismaAssetStore implements AssetStore {
   async getMetadata(id: string, scope: AssetScope = {}): Promise<Asset | undefined> {
     const row = await this.prisma.asset.findFirst({
       where: { id, ...this.scopeWhere(scope) },
+      include: { owner: { select: { role: true } } },
     });
-    return row ? mapAsset(row, this.contentUrl, await this.latestVersionFor(id)) : undefined;
+    if (!row || isExpiredPrismaRow(row)) return undefined;
+    return mapAsset(row, this.contentUrl, await this.latestVersionFor(id));
   }
 
   /**
@@ -1394,6 +1566,14 @@ export class PrismaAssetStore implements AssetStore {
       select: { contentKey: true, metadata: true },
     });
     if (!row) return false;
+    await this.deleteRowAndObjects(id, row);
+    return true;
+  }
+
+  private async deleteRowAndObjects(
+    id: string,
+    row: { contentKey: string; metadata: unknown },
+  ): Promise<void> {
     const versions = await this.prisma.assetVersion.findMany({
       where: { assetId: id },
       select: { contentKey: true, metadata: true },
@@ -1415,7 +1595,6 @@ export class PrismaAssetStore implements AssetStore {
         ),
       ),
     );
-    return true;
   }
 
   /** 在项目/所有者范围内读取预览；新键缺失时只读回退旧 S3 键，存储错误不会触发回退。 */
@@ -1426,9 +1605,15 @@ export class PrismaAssetStore implements AssetStore {
   ): Promise<StoredAssetDerivative | undefined> {
     const row = await this.prisma.asset.findFirst({
       where: { id, ...this.scopeWhere(scope) },
-      select: { contentKey: true, metadata: true },
+      select: {
+        contentKey: true,
+        metadata: true,
+        createdAt: true,
+        owner: { select: { role: true } },
+      },
     });
-    return row ? this.readDerivativeAtContentKey(row.contentKey, row.metadata, kind) : undefined;
+    if (!row || isExpiredPrismaRow(row)) return undefined;
+    return this.readDerivativeAtContentKey(row.contentKey, row.metadata, kind);
   }
 
   async getDerivativeForVersion(
@@ -1641,9 +1826,9 @@ export class PrismaAssetStore implements AssetStore {
   ): Promise<Buffer | undefined> {
     const asset = await this.prisma.asset.findFirst({
       where: { id: assetId, ...this.scopeWhere(scope) },
-      select: { id: true },
+      select: { id: true, metadata: true, createdAt: true, owner: { select: { role: true } } },
     });
-    if (!asset) return undefined;
+    if (!asset || isExpiredPrismaRow(asset)) return undefined;
     const row = await this.prisma.assetVersion.findFirst({ where: { assetId, version } });
     return row ? this.blobStore.get(row.contentKey) : undefined;
   }
@@ -1656,9 +1841,9 @@ export class PrismaAssetStore implements AssetStore {
   ): Promise<AssetContentSource | undefined> {
     const asset = await this.prisma.asset.findFirst({
       where: { id: assetId, ...this.scopeWhere(scope) },
-      select: { id: true },
+      select: { id: true, metadata: true, createdAt: true, owner: { select: { role: true } } },
     });
-    if (!asset) return undefined;
+    if (!asset || isExpiredPrismaRow(asset)) return undefined;
     const row = await this.prisma.assetVersion.findFirst({
       where: { assetId, version },
       select: { contentKey: true },
@@ -1745,9 +1930,15 @@ export class PrismaAssetStore implements AssetStore {
     if (!presigner) return undefined;
     const asset = await this.prisma.asset.findFirst({
       where: { id: assetId, ...this.scopeWhere(scope) },
-      select: { contentKey: true, mimeType: true, metadata: true },
+      select: {
+        contentKey: true,
+        mimeType: true,
+        metadata: true,
+        createdAt: true,
+        owner: { select: { role: true } },
+      },
     });
-    if (!asset) return undefined;
+    if (!asset || isExpiredPrismaRow(asset)) return undefined;
     let key = asset.contentKey;
     let contentType = asset.mimeType;
     if (options.version !== undefined) {
@@ -1977,6 +2168,8 @@ const assetListSelect = {
   tags: true,
   archivedAt: true,
   metadata: true,
+  createdAt: true,
+  owner: { select: { role: true } },
   versions: { orderBy: { version: 'desc' }, take: 1, select: { version: true } },
 } satisfies Prisma.AssetSelect;
 
@@ -2119,6 +2312,23 @@ function toPrismaMediaType(mediaType: MediaType): 'TEXT' | 'IMAGE' | 'AUDIO' | '
   return mediaType.toUpperCase() as 'TEXT' | 'IMAGE' | 'AUDIO' | 'VIDEO';
 }
 
+function isExpiredPrismaRow(
+  row: {
+    metadata?: Prisma.JsonValue | null;
+    createdAt?: Date | null;
+    owner?: { role: string } | null;
+  },
+  now = Date.now(),
+): boolean {
+  if (!row.owner || row.owner.role === 'ADMIN') return false;
+  return isGeneratedAssetExpired({
+    metadata: asRecord(row.metadata),
+    createdAt: row.createdAt,
+    ownerIsAdmin: false,
+    now,
+  });
+}
+
 function mapAsset(
   row: {
     id: string;
@@ -2131,6 +2341,8 @@ function mapAsset(
     status: string;
     tags: string[];
     archivedAt: Date | null;
+    createdAt?: Date | null;
+    owner?: { role: string } | null;
   },
   contentUrl: (assetId: string) => string,
   latestVersion?: number,
@@ -2140,10 +2352,16 @@ function mapAsset(
       ? (row.metadata as Record<string, unknown>)
       : undefined;
   const resolvedLatestVersion = latestVersion ?? positiveVersion(metadata?.version);
+  const ownerIsAdmin = row.owner?.role === 'ADMIN';
+  const retentionMetadata = projectAssetRetentionMetadata({
+    metadata,
+    createdAt: row.createdAt,
+    ownerIsAdmin,
+  });
   const publicMetadata =
     resolvedLatestVersion === undefined
-      ? metadata
-      : { ...(metadata ?? {}), version: resolvedLatestVersion };
+      ? retentionMetadata
+      : { ...(retentionMetadata ?? {}), version: resolvedLatestVersion };
   return {
     id: row.id,
     name: row.name,

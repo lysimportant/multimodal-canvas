@@ -45,3 +45,20 @@
 .ui-button.ant-btn:disabled {
   cursor: not-allowed;
 }
+
+/* 统一移除输入框、文本域与选择器聚焦时的外框高亮。 */
+:is(
+  .ui-input,
+  .ui-textarea,
+  .ant-input,
+  .ant-input-affix-wrapper,
+  .ant-input-number,
+  .ant-select-selector
+):is(:focus, :focus-visible, :focus-within),
+.ant-input-focused,
+.ant-input-affix-wrapper-focused,
+.ant-input-number-focused,
+.ant-select-focused .ant-select-selector {
+  box-shadow: none;
+  outline: none;
+}

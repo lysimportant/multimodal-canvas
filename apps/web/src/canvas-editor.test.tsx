@@ -74,6 +74,7 @@ vi.mock('@xyflow/react', async (importOriginal) => {
   /** 画布浮层直接读取当前视口；替身保持稳定的 store 身份。 */
   const storeApi = {
     setState: vi.fn(),
+    subscribe: vi.fn(() => () => {}),
     getState: () => ({
       transform: [0, 0, 1] as const,
       domNode: document.querySelector<HTMLElement>('[data-testid="rf__wrapper"]'),
@@ -1235,48 +1236,25 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     );
   });
 
-  it('多选确认删除等待期间断开连线时基于最新图保留新增连线', async () => {
+  it('多选直接删除节点与连线时保留其余连线、提示词与引用且不调用 batch-delete', async () => {
     canvas = threeReferenceCanvas();
-    const deleteSource = versionedSourceNode('asset-delete-race', '确认后删除', 'image', 5);
-    const interimSource = versionedSourceNode('interim-source', '等待期间来源', 'image', 4);
+    const deleteSource = versionedSourceNode('asset-delete-direct', '直接删除', 'image', 5);
+    const interimSource = versionedSourceNode('interim-source', '保留来源', 'image', 4);
     canvas.nodes.push(deleteSource, interimSource);
-    const deletedAssetId = deleteSource.data.assetId!;
-    const originalFetch = fetchMock.getMockImplementation()!;
-    let finishDelete: (() => void) | undefined;
-    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const rawUrl =
-        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (new URL(rawUrl, 'http://localhost:3000').pathname === '/v1/assets/batch-delete') {
-        return await new Promise<Response>((resolve) => {
-          finishDelete = () =>
-            resolve(jsonResponse({ deletedAssetIds: [deletedAssetId], missingAssetIds: [] }));
-        });
-      }
-      return originalFetch(input, init);
-    });
     const { user } = await renderCanvas();
 
-    await user.click(findNodeByLabel('确认后删除')!);
+    await user.click(findNodeByLabel('直接删除')!);
     await user.click(
       flowEdges().find((edge) => edge.getAttribute('data-edge-id') === 'reference-edge-a')!,
     );
     fireEvent.keyDown(window, { key: 'Delete' });
-    const dialog = await screen.findByRole('dialog');
-    await user.click(within(dialog).getByRole('button', { name: '确认删除' }));
-    await waitFor(() => expect(finishDelete).toBeTypeOf('function'));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 
-    fireEvent.click(handleFor(findNodeByLabel('等待期间来源')!, 'output:image'));
-    fireEvent.click(handleFor(findNodeByLabel('引用目标')!, 'input:content'));
-    await waitFor(() => expect(flowEdges()).toHaveLength(4));
-    await act(async () => {
-      finishDelete!();
-    });
-
-    await waitFor(() => expect(findNodeByLabel('确认后删除')).toBeUndefined());
+    await waitFor(() => expect(findNodeByLabel('直接删除')).toBeUndefined());
     const remainingEdgeIds = flowEdges().map((edge) => edge.getAttribute('data-edge-id'));
     expect(remainingEdgeIds).toContain('reference-edge-b');
     expect(remainingEdgeIds).toContain('reference-edge-c');
-    expect(remainingEdgeIds).toHaveLength(3);
+    expect(remainingEdgeIds).toHaveLength(2);
     expect(
       fetchMock.mock.calls.some(([input, init]) => {
         const rawUrl =
@@ -1286,9 +1264,9 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
           init?.method === 'POST'
         );
       }),
-    ).toBe(true);
+    ).toBe(false);
     fireEvent.keyDown(window, { key: 's', ctrlKey: true });
-    await waitFor(() => expect(canvas.edges).toHaveLength(3));
+    await waitFor(() => expect(canvas.edges).toHaveLength(2));
     expect(canvas.nodes.find((node) => node.id === 'reference-target')?.data.prompt).toBe(
       '保持原文：素材甲、素材乙、素材丙。',
     );
@@ -1299,45 +1277,31 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     ).toEqual(['asset-reference-source-b', 'asset-reference-source-c']);
   });
 
-  it('确认删除后断开连线异常仍移除节点且不部分改写引用', async () => {
+  it('直接删除时断开连线异常会中止删除并提示错误，不部分改写引用', async () => {
     canvas = threeReferenceCanvas();
-    const deleteSource = versionedSourceNode('asset-delete-error', '确认后删除', 'image', 5);
+    const deleteSource = versionedSourceNode('asset-delete-error', '直接删除异常', 'image', 5);
     canvas.nodes.push(deleteSource);
-    const deletedAssetId = deleteSource.data.assetId!;
-    const originalDisconnect = nodeResourceActions.disconnectCanvasEdges;
     const disconnectSpy = vi.spyOn(nodeResourceActions, 'disconnectCanvasEdges');
-    disconnectSpy
-      .mockImplementationOnce((...args) => originalDisconnect(...args))
-      .mockImplementationOnce(() => {
-        throw new Error('测试断线异常');
-      });
-    const originalFetch = fetchMock.getMockImplementation()!;
-    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const rawUrl =
-        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (new URL(rawUrl, 'http://localhost:3000').pathname === '/v1/assets/batch-delete') {
-        return jsonResponse({ deletedAssetIds: [deletedAssetId], missingAssetIds: [] });
-      }
-      return originalFetch(input, init);
+    disconnectSpy.mockImplementationOnce(() => {
+      throw new Error('测试断线异常');
     });
     const { user } = await renderCanvas();
 
-    await user.click(findNodeByLabel('确认后删除')!);
+    await user.click(findNodeByLabel('直接删除异常')!);
     await user.click(
       flowEdges().find((edge) => edge.getAttribute('data-edge-id') === 'reference-edge-a')!,
     );
     fireEvent.keyDown(window, { key: 'Delete' });
-    const dialog = await screen.findByRole('dialog');
-    await user.click(within(dialog).getByRole('button', { name: '确认删除' }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 
-    await waitFor(() => expect(findNodeByLabel('确认后删除')).toBeUndefined());
-    expect(flowEdges()).toHaveLength(3);
     expect(
       screen.getAllByRole('alert').some((alert) => alert.textContent?.includes('测试断线异常')),
     ).toBe(true);
+    expect(findNodeByLabel('直接删除异常')).toBeDefined();
+    expect(flowEdges()).toHaveLength(3);
     fireEvent.keyDown(window, { key: 's', ctrlKey: true });
     await waitFor(() =>
-      expect(canvas.nodes.some((node) => node.id === deleteSource.id)).toBe(false),
+      expect(canvas.nodes.some((node) => node.id === deleteSource.id)).toBe(true),
     );
     const savedTarget = canvas.nodes.find((node) => node.id === 'reference-target')!;
     expect(savedTarget.data.prompt).toBe('保持原文：素材甲、素材乙、素材丙。');
@@ -1368,7 +1332,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     );
   });
 
-  it('手动删除含提示词的节点仍要求确认', async () => {
+  it('手动删除含提示词的节点直接移除且不弹确认弹窗，并可撤销恢复', async () => {
     canvas = {
       revision: 1,
       nodes: [
@@ -1391,12 +1355,13 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     await user.click(node);
     await user.click(within(node).getByRole('button', { name: '删除节点：有提示词' }));
 
-    const dialog = await screen.findByRole('dialog');
-    expect(dialog).toHaveTextContent('删除节点「有提示词」');
-    expect(flowNodes()).toHaveLength(1);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    await waitFor(() => expect(flowNodes()).toHaveLength(0));
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
+    await waitFor(() => expect(flowNodes()).toHaveLength(1));
   });
 
-  it('空节点与有内容节点的混合选择仍要求确认', async () => {
+  it('空节点与有内容节点的混合选择直接移除且不弹确认弹窗，并可撤销恢复', async () => {
     canvas = {
       revision: 1,
       nodes: [
@@ -1427,9 +1392,10 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     );
 
     fireEvent.keyDown(window, { key: 'Delete' });
-    const dialog = await screen.findByRole('dialog');
-    expect(dialog).toHaveTextContent('删除选中的 2 个节点');
-    expect(flowNodes()).toHaveLength(2);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    await waitFor(() => expect(flowNodes()).toHaveLength(0));
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
+    await waitFor(() => expect(flowNodes()).toHaveLength(2));
   });
 
   it('可以直接在画布节点上启用或停用节点', async () => {
@@ -1891,8 +1857,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     ).toBe(true);
     expect(flowNodes()).toHaveLength(3);
     await user.click(screen.getByRole('button', { name: '删除节点：文字生成节点' }));
-    expect(await screen.findByRole('dialog')).toHaveTextContent('删除节点「文字生成节点」');
-    await user.click(screen.getByRole('button', { name: '确认删除' }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     await waitFor(() => expect(flowNodes()).toHaveLength(2));
     expect(findNodeByLabel('文字生成节点')).toBeUndefined();
   });
@@ -2225,15 +2190,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
       const { user } = await renderCanvas();
       await user.click(screen.getByRole('button', { name: /^待删分组/ }));
       await user.click(screen.getByLabelText('删除组 待删分组'));
-
-      const dialog = await screen.findByRole('dialog');
-      expect(dialog).toHaveTextContent('删除分组「待删分组」');
-      expect(dialog).toHaveTextContent(
-        '同时永久删除关联的 1 项素材（同步清除本地与 R2 文件，不可恢复）',
-      );
-      expect(within(dialog).queryByRole('checkbox')).not.toBeInTheDocument();
-
-      await user.click(within(dialog).getByRole('button', { name: '确认删除' }));
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 
       await waitFor(() =>
         expect(screen.queryByRole('button', { name: /^待删分组/ })).not.toBeInTheDocument(),
@@ -2241,13 +2198,13 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
       await waitFor(() => expect(flowNodes()).toHaveLength(1));
       expect(findNodeByLabel('分组素材')).toBeUndefined();
       expect(findNodeByLabel('外部节点')).toBeDefined();
-      expect(assets.some((entry) => entry.id === disposableAsset.id)).toBe(false);
+      expect(assets.some((entry) => entry.id === disposableAsset.id)).toBe(true);
       expect(
         fetchMock.mock.calls.some(
           ([input, init]) =>
             String(input).endsWith('/v1/assets/batch-delete') && init?.method === 'POST',
         ),
-      ).toBe(true);
+      ).toBe(false);
     } finally {
       for (let i = assets.length - 1; i >= 0; i -= 1) {
         if (assets[i]!.id === disposableAsset.id) assets.splice(i, 1);

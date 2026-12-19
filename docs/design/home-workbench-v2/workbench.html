@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=1440, initial-scale=1" />
+    <title>LoveTV 制图工作台 · 首页设计示意稿</title>
+    <link rel="stylesheet" href="workbench.css" />
+  </head>
+  <body>
+    <div class="stage">
+      <aside class="side">
+        <div class="brand-row">
+          <div class="wordmark">LoveTV<span>.</span></div>
+          <span class="brand-badge">STUDIO</span>
+        </div>
+        <div class="brand-sub">多模态创作工作台 <span>/</span> WORKBENCH</div>
+
+        <a class="new-project" href="#new"><span class="ico" data-icon="plus"></span>新建创作</a>
+
+        <nav class="side-nav" aria-label="工作台导航">
+          <a class="side-item is-active" href="#workbench"><span class="ico" data-icon="dashboard"></span><span>制图工作台</span></a>
+
+          <div class="side-group">
+            <div class="side-group-head"><span class="ico" data-icon="folder"></span><span>我的项目</span><span class="count">12</span><span class="ico chev" data-icon="chevron-down"></span></div>
+            <div class="side-projects">
+              <a class="side-project is-current" href="#project-moon">
+                <img src="../../../apps/web/public/demo/vista-moon.webp" alt="" />
+                <span class="side-project-text"><strong>月下独行</strong><small>先导片 · 制作中</small></span>
+                <i class="current-mark"></i>
+              </a>
+              <a class="side-project" href="#project-flower">
+                <img src="../../../apps/web/public/demo/field-study-poster.jpg" alt="" />
+                <span class="side-project-text"><strong>花间实验室</strong><small>微距练习 · 今天</small></span>
+              </a>
+              <a class="side-project" href="#project-aurora">
+                <img src="../../../apps/web/public/demo/vista-aurora.webp" alt="" />
+                <span class="side-project-text"><strong>极光之境</strong><small>封面系列 · 昨天</small></span>
+              </a>
+              <a class="side-project" href="#project-ember">
+                <img src="../../../apps/web/public/demo/vista-ember.webp" alt="" />
+                <span class="side-project-text"><strong>暮色山谷</strong><small>分镜练习 · 昨天</small></span>
+              </a>
+            </div>
+          </div>
+
+          <a class="side-item" href="#assets"><span class="ico" data-icon="images"></span><span>我的资产</span></a>
+          <a class="side-item" href="#tasks"><span class="ico" data-icon="activity"></span><span>我的任务</span><span class="count is-live">1</span></a>
+        </nav>
+
+        <div class="side-bottom">
+          <div class="side-divider"></div>
+          <a class="side-link" href="#models"><span class="ico" data-icon="sliders"></span>模型与设置</a>
+          <a class="side-link" href="#help"><span class="ico" data-icon="help"></span>帮助与反馈</a>
+          <div class="side-sign">LOVETV STUDIO <span>·</span> MMXXVI</div>
+        </div>
+      </aside>
+
+      <div class="main">
+        <header class="topbar">
+          <div class="crumb"><span class="pulse"></span>制图工作台<span class="crumb-sub">/ HOME</span></div>
+          <div class="top-actions">
+            <div class="top-search"><span class="ico" data-icon="search"></span><span>搜索项目、模板、资产</span><kbd>Ctrl K</kbd></div>
+            <div class="credits"><i class="credit-spark"></i><span>积分</span><b>2,480</b></div>
+            <span class="icon-button"><span class="ico" data-icon="bell"></span><i class="notice"></i></span>
+            <img class="avatar" src="../../../apps/web/public/brand/lovetv-icon-192.png" alt="用户头像" />
+          </div>
+        </header>
+
+        <main class="workbench">
+          <section class="hero" aria-label="开始创作">
+            <div class="hero-title-row">
+              <span class="hero-emblem"><span class="ico" data-icon="sparkles"></span></span>
+              <h1><span class="grad">LoveTV</span> 制图工作台</h1>
+            </div>
+            <p class="hero-sub">从一句话、一张图，或一个公开模板开始。你的下一张作品，就在这里发生。</p>
+
+            <div class="prompt-wrap">
+              <div class="prompt-card">
+                <div class="prompt-top">
+                  <span class="attach-button"><span class="ico" data-icon="plus"></span></span>
+                  <span class="prompt-hint"><span class="ico" data-icon="sparkles"></span>描述一个画面，或从参考素材开始</span>
+                  <span class="example-switch"><span class="ico" data-icon="rotate"></span>换个示例</span>
+                </div>
+                <div class="prompt-text">一个披着红斗篷的旅人，在满月下穿过雾中的山谷。<br /><span class="soft">电影感，缓慢推镜，冷色调。</span><span class="caret"></span></div>
+                <div class="prompt-tools">
+                  <div class="tools">
+                    <span class="tool is-accent"><span class="ico" data-icon="wand"></span>技能<span class="tool-value">图生视频</span><span class="ico chev" data-icon="chevron-down"></span></span>
+                    <span class="tool"><span class="ico" data-icon="palette"></span>风格<span class="ico chev" data-icon="chevron-down"></span></span>
+                    <span class="tool"><span class="ico" data-icon="images"></span>资产<span class="ico chev" data-icon="chevron-down"></span></span>
+                  </div>
+                  <div class="send-area">
+                    <span class="enter-key">↵</span>
+                    <span class="send-button"><span class="ico" data-icon="arrow-up"></span></span>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="hero-footnote"><span class="ico" data-icon="shield"></span>提交后，带着提示词和所选技能进入画布；由你确认后再运行。</div>
+          </section>
+
+          <section class="shelf" id="templates" aria-label="公开模板">
+            <div class="shelf-tabs">
+              <a class="tab is-active" href="#templates">公开模板</a>
+              <a class="tab" href="#favorites">我的收藏</a>
+              <a class="tab" href="#history">最近用过</a>
+              <a class="shelf-all" href="#all-templates">浏览全部模板<span class="ico" data-icon="arrow-up-right"></span></a>
+            </div>
+
+            <div class="shelf-controls">
+              <div class="chips" aria-label="模板分类">
+                <span class="chip is-active">全部</span>
+                <span class="chip">图像生成</span>
+                <span class="chip">图生视频</span>
+                <span class="chip">短视频复刻</span>
+                <span class="chip">分镜工作流</span>
+              </div>
+              <div class="shelf-search"><span class="ico" data-icon="search"></span><span>搜索模板、风格或作者</span></div>
+            </div>
+
+            <div class="template-grid">
+              <a class="tcard" href="#use-template-1">
+                <div class="tcard-cover"><img src="../../../apps/web/public/demo/vista-moon.webp" alt="月夜旅人模板示意封面" /><span class="tcard-kind">图生视频</span></div>
+                <div class="tcard-body">
+                  <h3>月夜旅人 · 电影感开场</h3>
+                  <p>一段场景描述加一张参考图，生成 5 秒缓慢推镜。</p>
+                  <div class="tcard-foot"><span class="t-author"><i class="t-avatar tone-ember">凛</i>阿凛</span><span class="t-uses">1.2k 次使用</span><span class="t-use">用此模板<span class="ico" data-icon="arrow-up-right"></span></span></div>
+                </div>
+              </a>
+
+              <a class="tcard" href="#use-template-2">
+                <div class="tcard-cover"><img src="../../../apps/web/public/demo/field-study-poster.jpg" alt="花间商品短片模板示意封面" /><span class="tcard-kind">短视频复刻</span></div>
+                <div class="tcard-body">
+                  <h3>花间 · 微距商品短片</h3>
+                  <p>拆解原片节奏，替换主体与商品，保留镜头语言。</p>
+                  <div class="tcard-foot"><span class="t-author"><i class="t-avatar tone-mint">雀</i>山雀</span><span class="t-uses">864 次使用</span><span class="t-use">用此模板<span class="ico" data-icon="arrow-up-right"></span></span></div>
+                </div>
+              </a>
+
+              <a class="tcard" href="#use-template-3">
+                <div class="tcard-cover"><img src="../../../apps/web/public/demo/vista-aurora.webp" alt="极光之境模板示意封面" /><span class="tcard-kind">图像生成</span></div>
+                <div class="tcard-body">
+                  <h3>极光之境 · 多比例封面</h3>
+                  <p>复用同一画风与主视觉，延展出不同画幅的系列封面。</p>
+                  <div class="tcard-foot"><span class="t-author"><i class="t-avatar tone-violet">M</i>Mori</span><span class="t-uses">2.1k 次使用</span><span class="t-use">用此模板<span class="ico" data-icon="arrow-up-right"></span></span></div>
+                </div>
+              </a>
+
+              <a class="tcard" href="#use-template-4">
+                <div class="tcard-cover"><img src="../../../apps/web/public/demo/vista-ember.webp" alt="暮色山谷模板示意封面" /><span class="tcard-kind">分镜工作流</span></div>
+                <div class="tcard-body">
+                  <h3>暮色山谷 · 分镜先导</h3>
+                  <p>从故事梗概拆出分镜脚本，再到场景参考与关键帧。</p>
+                  <div class="tcard-foot"><span class="t-author"><i class="t-avatar tone-gold">禾</i>青禾</span><span class="t-uses">642 次使用</span><span class="t-use">用此模板<span class="ico" data-icon="arrow-up-right"></span></span></div>
+                </div>
+              </a>
+
+              <a class="tcard" href="#use-template-5">
+                <div class="tcard-cover"><img class="mascot-cover" src="../../../apps/web/public/brand/lovetv-mascot.webp" alt="星海少女角色头像模板示意封面" /><span class="tcard-kind">图像生成</span></div>
+                <div class="tcard-body">
+                  <h3>星海少女 · 角色头像集</h3>
+                  <p>锁定发色、瞳色与服装设定，批量生成同一角色的表情头像。</p>
+                  <div class="tcard-foot"><span class="t-author"><i class="t-avatar tone-sky">L</i>LoveTV</span><span class="t-uses">3.4k 次使用</span><span class="t-use">用此模板<span class="ico" data-icon="arrow-up-right"></span></span></div>
+                </div>
+              </a>
+
+              <a class="tcard" href="#use-template-6">
+                <div class="tcard-cover poster-cover"><img src="../../../apps/web/public/demo/vista-moon.webp" alt="月下独行电影海报模板示意封面" /><span class="tcard-kind">图像生成</span><span class="poster-title">月下独行</span><span class="poster-sub">A NIGHT IN THE VALLEY</span></div>
+                <div class="tcard-body">
+                  <h3>月下独行 · 电影海报</h3>
+                  <p>把片名、主视觉与情绪关键词，排成一张电影海报。</p>
+                  <div class="tcard-foot"><span class="t-author"><i class="t-avatar tone-rose">川</i>一川</span><span class="t-uses">936 次使用</span><span class="t-use">用此模板<span class="ico" data-icon="arrow-up-right"></span></span></div>
+                </div>
+              </a>
+            </div>
+
+            <div class="shelf-note"><span class="ico" data-icon="shield"></span>公开模板会复制成一个属于你的新项目；确认前不会运行或消耗积分。</div>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <script>
+      const ICONS = {
+        plus: '<path d="M12 5v14M5 12h14"/>',
+        dashboard: '<rect x="3" y="3" width="7" height="9" rx="1.6"/><rect x="14" y="3" width="7" height="5" rx="1.6"/><rect x="14" y="12" width="7" height="9" rx="1.6"/><rect x="3" y="16" width="7" height="5" rx="1.6"/>',
+        folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+        images: '<rect width="18" height="18" x="3" y="3" rx="2.5"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>',
+        activity: '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
+        sliders: '<line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/>',
+        help: '<circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/>',
+        search: '<circle cx="11" cy="11" r="7.5"/><path d="m20.5 20.5-4.3-4.3"/>',
+        bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
+        sparkles: '<path d="M9.94 15.5A2 2 0 0 0 8.5 14.06l-6.14-1.58a.5.5 0 0 1 0-.96L8.5 9.94A2 2 0 0 0 9.94 8.5l1.58-6.14a.5.5 0 0 1 .96 0l1.58 6.14a2 2 0 0 0 1.44 1.44l6.14 1.58a.5.5 0 0 1 0 .96l-6.14 1.58a2 2 0 0 0-1.44 1.44l-1.58 6.14a.5.5 0 0 1-.96 0z"/><path d="M20 2v4M22 4h-4"/>',
+        rotate: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
+        shield: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>',
+        wand: '<path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72Z"/><path d="m14 7 3 3M5 6v4M19 14v4M10 2v2M7 8H3M21 16h-4M11 3H9"/>',
+        palette: '<circle cx="13.5" cy="6.5" r=".8" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".8" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".8" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".8" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.9 0 1.7-.7 1.7-1.7 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1 0-.9.8-1.7 1.7-1.7H16c3.3 0 6-2.7 6-6 0-5-4.5-9.4-10-9.4Z"/>',
+        'chevron-down': '<path d="m6 9 6 6 6-6"/>',
+        'arrow-up': '<path d="M12 19V5M5 12l7-7 7 7"/>',
+        'arrow-up-right': '<path d="M7 17 17 7M7 7h10v10"/>'
+      };
+      document.querySelectorAll('[data-icon]').forEach((node) => {
+        const name = node.getAttribute('data-icon');
+        if (!ICONS[name]) return;
+        node.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + ICONS[name] + '</svg>';
+      });
+    </script>
+  </body>
+</html>

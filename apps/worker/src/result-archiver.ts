@@ -805,10 +805,34 @@ export class PrismaResultAssetArchiver {
       await this.prisma.$transaction(async (transaction) => {
         throwIfCancelled(input.signal);
         const generatedAt = new Date();
-        // 生成时不再写死保留期：只记录「这是生成资源」，是否淘汰由用户存储水位决定。
+        // 管理员生成的资源不过期、由管理员手动删除；非管理员生成资源保留 72 小时自动清除。
+        const userDelegate = (
+          transaction as unknown as {
+            user?: {
+              findUnique?: (args: {
+                where: { id: string };
+                select: { role: true };
+              }) => Promise<{ role?: string } | null>;
+            };
+          }
+        ).user;
+        const owner =
+          input.userId && userDelegate?.findUnique
+            ? await userDelegate.findUnique({
+                where: { id: input.userId },
+                select: { role: true },
+              })
+            : null;
+        const ownerIsAdmin = owner?.role === 'ADMIN';
         Object.assign(metadata, {
           generated: true,
           generatedAt: generatedAt.toISOString(),
+          ...(ownerIsAdmin
+            ? {}
+            : {
+                expiresAt: new Date(generatedAt.getTime() + 72 * 60 * 60 * 1000).toISOString(),
+                retentionHours: 72,
+              }),
         });
         await transaction.asset.create({
           data: {

@@ -188,7 +188,7 @@
 .mj-segments button {
   min-height: 32px;
 }
-.mj-adjuster :is(button, input):focus-visible {
+.mj-adjuster button:focus-visible {
   outline: 2px solid var(--mc-accent);
   outline-offset: 0;
 }

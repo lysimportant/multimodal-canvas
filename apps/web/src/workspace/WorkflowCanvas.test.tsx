@@ -303,7 +303,9 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     ...actual,
     Background: () => null,
     BackgroundVariant: { Dots: 'dots', Lines: 'lines', Cross: 'cross' },
-    Controls: () => null,
+    Controls: ({ children }: { children?: React.ReactNode }) => (
+      <div className="react-flow__controls">{children}</div>
+    ),
     Handle: () => null,
     NodeResizer: () => null,
     NodeToolbar: ({ children }: { children?: React.ReactNode }) => (
@@ -2197,9 +2199,11 @@ describe('WorkflowCanvas context menu', () => {
     const user = userEvent.setup();
     render(<WorkflowCanvas {...createProps({ nodes: [generateNode] })} />);
 
-    await user.click(screen.getByRole('button', { name: '自动适配缩放' }));
+    const toolbar = screen.getByLabelText('画布工具');
+    await user.click(within(toolbar).getByRole('button', { name: '自动适配缩放' }));
 
     expect(reactFlowMock.fitView).toHaveBeenCalledWith({
+      nodes: [{ id: generateNode.id }],
       padding: 0.16,
       maxZoom: 0.9,
       minZoom: 0.25,
@@ -4335,5 +4339,66 @@ describe('WorkflowCanvas 拖动左侧 x 与底部 y 全屏对齐虚线', () => {
       selectionOnDrag: false,
       panOnDrag: [0, 1],
     });
+  });
+
+  it('多选操作条展示整理按钮并触发 onArrangeSelection', async () => {
+    const user = userEvent.setup();
+    const onArrangeSelection = vi.fn();
+    const nodes = [
+      { ...generateNode, id: 'sel-a', selected: true },
+      { ...generateNode, id: 'sel-b', selected: true, position: { x: 400, y: 200 } },
+    ];
+    render(
+      <WorkflowCanvas
+        {...createProps({
+          nodes,
+          onArrangeSelection,
+        })}
+      />,
+    );
+
+    const toolbar = screen.getByRole('toolbar', { name: '多选节点操作' });
+    const arrangeButton = within(toolbar).getByRole('button', { name: '整理选中的 2 个节点' });
+    expect(arrangeButton).toHaveTextContent('整理');
+    await user.click(arrangeButton);
+    expect(onArrangeSelection).toHaveBeenCalledOnce();
+  });
+
+  it('自动适配缩放与重置 100% 优先以选中节点为中心，未选中时以全部可见节点为中心', async () => {
+    const user = userEvent.setup();
+    const nodeA = { ...generateNode, id: 'zoom-a', selected: true, position: { x: 100, y: 200 } };
+    const nodeB = { ...generateNode, id: 'zoom-b', selected: false, position: { x: 600, y: 300 } };
+    reactFlowMock.getNodesBounds.mockReturnValue({ x: 100, y: 200, width: 200, height: 100 });
+
+    const view = render(<WorkflowCanvas {...createProps({ nodes: [nodeA, nodeB] })} />);
+    const controls = document.querySelector<HTMLElement>('.react-flow__controls')!;
+    await user.click(within(controls).getByRole('button', { name: '自动适配缩放' }));
+    expect(reactFlowMock.fitView).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        nodes: [{ id: 'zoom-a' }],
+      }),
+    );
+
+    await user.click(screen.getByRole('button', { name: /点击以节点为中心重置为 100%/ }));
+    expect(reactFlowMock.getNodesBounds).toHaveBeenLastCalledWith(['zoom-a']);
+    expect(reactFlowMock.setCenter).toHaveBeenLastCalledWith(200, 250, { zoom: 1, duration: 200 });
+
+    reactFlowMock.fitView.mockClear();
+    view.rerender(
+      <WorkflowCanvas
+        {...createProps({
+          nodes: [
+            { ...nodeA, selected: false },
+            { ...nodeB, selected: false },
+          ],
+        })}
+      />,
+    );
+    await user.click(within(controls).getByRole('button', { name: '自动适配缩放' }));
+    expect(reactFlowMock.fitView).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        nodes: [{ id: 'zoom-a' }, { id: 'zoom-b' }],
+      }),
+    );
   });
 });

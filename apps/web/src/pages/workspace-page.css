@@ -146,8 +146,7 @@
 }
 
 .mc-workspace-search:focus-within {
-  border-color: var(--mc-accent, #18794e);
-  box-shadow: 0 0 0 3px var(--mc-focus, rgb(24 121 78 / 22%));
+  box-shadow: none;
 }
 
 .mc-workspace-search input {
@@ -363,8 +362,7 @@
 }
 
 .mc-workspace-page a:focus-visible,
-.mc-workspace-page button:focus-visible,
-.mc-workspace-page input:focus-visible {
+.mc-workspace-page button:focus-visible {
   outline: 2px solid var(--mc-accent, #18794e);
   outline-offset: 2px;
 }

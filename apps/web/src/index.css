@@ -682,8 +682,7 @@ input:disabled {
 }
 
 .project-create-field input:focus {
-  border-color: #86b8a1;
-  box-shadow: 0 0 0 3px rgb(24 121 78 / 9%);
+  box-shadow: none;
   outline: 0;
 }
 
@@ -893,8 +892,7 @@ h2 {
 }
 
 .search-field:focus-within {
-  border-color: #86b8a1;
-  box-shadow: 0 0 0 3px rgb(24 121 78 / 9%);
+  box-shadow: none;
 }
 
 .search-field input {
@@ -2113,8 +2111,8 @@ h2 {
 
 .node-quick-editor-field textarea:focus,
 .node-quick-editor-field select:focus {
-  border-color: #18794e;
-  box-shadow: 0 0 0 3px rgb(24 121 78 / 16%);
+  box-shadow: none;
+  outline: 0;
 }
 
 .node-quick-editor-field select:hover {
@@ -3440,8 +3438,7 @@ h2 {
 }
 
 .inspector-field input:focus {
-  border-color: #86b8a1;
-  box-shadow: 0 0 0 3px rgb(24 121 78 / 9%);
+  box-shadow: none;
   outline: 0;
 }
 
@@ -3459,8 +3456,7 @@ h2 {
 
 .inspector-prompt textarea:focus,
 .inspector-field select:focus {
-  border-color: #86b8a1;
-  box-shadow: 0 0 0 3px rgb(24 121 78 / 9%);
+  box-shadow: none;
   outline: 0;
 }
 
@@ -4108,10 +4104,7 @@ h2 {
   margin-top: 14px;
 }
 
-button:focus-visible,
-input:focus-visible,
-select:focus-visible,
-textarea:focus-visible {
+button:focus-visible {
   outline: 2px solid #18794e;
   outline-offset: 2px;
 }
@@ -4632,8 +4625,8 @@ h2 {
 .inspector-prompt textarea:focus,
 .node-quick-editor-field textarea:focus,
 .node-quick-editor-field select:focus {
-  border-color: var(--mc-accent);
-  box-shadow: 0 0 0 3px var(--mc-focus);
+  box-shadow: none;
+  outline: none;
 }
 
 .resource-filter:hover,
@@ -4747,10 +4740,7 @@ h2 {
   color: var(--mc-text);
 }
 
-button:focus-visible,
-input:focus-visible,
-select:focus-visible,
-textarea:focus-visible {
+button:focus-visible {
   outline-color: var(--mc-accent);
 }
 
@@ -5818,4 +5808,119 @@ textarea:focus-visible {
 
 .canvas-area .canvas-flow-edge-path:not(.is-selected) {
   stroke: var(--canvas-edge-stroke);
+}
+
+.flow-node-expiry-bar {
+  align-items: center;
+  appearance: none;
+  background: color-mix(in srgb, var(--mc-surface) 92%, transparent);
+  border: 1px solid var(--mc-border);
+  border-radius: 999px;
+  bottom: -24px;
+  box-shadow: 0 2px 8px var(--mc-shadow);
+  color: var(--mc-text-muted);
+  cursor: pointer;
+  display: inline-flex;
+  font-size: 11px;
+  font-weight: 500;
+  gap: 4px;
+  left: 50%;
+  line-height: 1;
+  max-width: calc(100% - 8px);
+  overflow: hidden;
+  padding: 4px 8px;
+  position: absolute;
+  text-overflow: ellipsis;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  z-index: 6;
+}
+
+.flow-node-expiry-bar:hover,
+.flow-node-expiry-bar:focus-visible {
+  border-color: var(--mc-border-strong);
+  color: var(--mc-text-strong);
+  outline: none;
+}
+
+.flow-node-expiry-bar.is-expiring-soon {
+  border-color: color-mix(in srgb, var(--mc-warning-text, #8a4b08) 42%, var(--mc-border));
+  color: var(--mc-warning-text, #8a4b08);
+}
+
+.flow-node-expiry-bar.is-expired {
+  background: var(--mc-danger-soft);
+  border-color: var(--mc-danger-border);
+  color: var(--mc-danger);
+}
+
+.flow-node-retention-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 240px;
+}
+
+.flow-node-retention-countdown {
+  color: var(--mc-text-strong);
+  font-size: 13px;
+  font-weight: 600;
+  margin: 0;
+}
+
+.flow-node-retention-countdown.is-expiring-soon {
+  color: var(--mc-warning-text, #8a4b08);
+}
+
+.flow-node-retention-countdown.is-expired {
+  color: var(--mc-danger);
+}
+
+.flow-node-retention-meta {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+}
+
+.flow-node-retention-meta > div {
+  align-items: baseline;
+  display: flex;
+  gap: 8px;
+  justify-content: space-between;
+}
+
+.flow-node-retention-meta dt {
+  color: var(--mc-text-muted);
+  font-size: 12px;
+}
+
+.flow-node-retention-meta dd {
+  color: var(--mc-text-strong);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  margin: 0;
+}
+
+.flow-node-retention-hint {
+  color: var(--mc-text-muted);
+  font-size: 11px;
+  line-height: 1.45;
+  margin: 0;
+}
+
+:is(input, textarea, select, [contenteditable='true'], [contenteditable='']):is(
+  :focus,
+  :focus-visible
+),
+:is(.ant-input, .ant-input-affix-wrapper, .ant-input-number, .ant-select-selector):is(
+  :focus,
+  :focus-visible,
+  :focus-within
+),
+.ant-input-focused,
+.ant-input-affix-wrapper-focused,
+.ant-input-number-focused,
+.ant-select-focused .ant-select-selector {
+  box-shadow: none !important;
+  outline: none !important;
 }

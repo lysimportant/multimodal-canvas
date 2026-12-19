@@ -1,6 +1,7 @@
 import { Button, Input, FilePicker, type FilePickerHandle } from '@multimodal-canvas/ui';
 import { Alert, Button as AntdButton, Checkbox, Modal, Select } from 'antd';
 import {
+  Clock3,
   LoaderCircle,
   History,
   ChevronDown,
@@ -31,6 +32,11 @@ import { useImeDraft } from '../ime';
 import type { ProjectAssetPagination } from '../use-project-assets';
 import { AssetPreview, AssetViewerDialog } from './AssetPreview';
 import { AssetGenerationHistory } from './AssetGenerationHistory';
+import {
+  formatRetentionCountdown,
+  getAssetRetention,
+  useAssetExpiryClock,
+} from './asset-retention';
 import { mediaLabels, type AssetFilter } from './contracts';
 import './CompactSelect.css';
 import './ResourcePanel.css';
@@ -49,7 +55,6 @@ export const ResourcePanel = memo(function ResourcePanel({
   activeFilter,
   query,
   projectOnly = false,
-  referencedAssetIds,
   isUploading,
   uploadProgress,
   onToggleArchived,
@@ -80,8 +85,6 @@ export const ResourcePanel = memo(function ResourcePanel({
   query: string;
   /** 为 true 时仅展示当前项目资源（不含跨项目个人资源）。 */
   projectOnly?: boolean;
-  /** 当前画布节点正在引用的资产 ID 集合，用于「清理未引用」筛选。 */
-  referencedAssetIds?: ReadonlySet<string>;
   isUploading: boolean;
   uploadProgress: number | null;
   onToggleArchived: () => void;
@@ -216,10 +219,14 @@ export const ResourcePanel = memo(function ResourcePanel({
       });
   const visibleSelectionKey = filteredAssets.map((asset) => asset.id).join('\u0000');
   const selectedAssets = filteredAssets.filter((asset) => selectedAssetIds.has(asset.id));
-  const unusedAssets =
-    referencedAssetIds && !showArchived
-      ? filteredAssets.filter((asset) => !referencedAssetIds.has(asset.id))
-      : [];
+  const nextExpiry = filteredAssets.reduce<number | undefined>((soonest, asset) => {
+    const info = getAssetRetention(asset.metadata);
+    if (!info) return soonest;
+    return soonest === undefined
+      ? info.expiresAt.timestamp
+      : Math.min(soonest, info.expiresAt.timestamp);
+  }, undefined);
+  const retentionNow = useAssetExpiryClock(nextExpiry);
   const allVisibleSelected =
     filteredAssets.length > 0 && selectedAssets.length === filteredAssets.length;
   const someVisibleSelected = selectedAssets.length > 0 && !allVisibleSelected;
@@ -403,55 +410,17 @@ export const ResourcePanel = memo(function ResourcePanel({
           </Button>
         )}
       </label>
-      {(onToggleProjectOnly || (referencedAssetIds && onDeleteAssets && !showArchived)) && (
+      {onToggleProjectOnly ? (
         <div className="resource-scope-toolbar">
-          {onToggleProjectOnly ? (
-            <Checkbox
-              aria-label="仅显示当前项目资源"
-              checked={projectOnly}
-              onChange={onToggleProjectOnly}
-            >
-              <span title="仅显示当前项目资源；取消勾选可查看跨项目个人资源">仅当前项目</span>
-            </Checkbox>
-          ) : (
-            <span />
-          )}
-          {referencedAssetIds && onDeleteAssets && !showArchived && (
-            <Button
-              type="button"
-              className="resource-clean-unused-button"
-              disabled={unusedAssets.length === 0}
-              title="永久删除本页中未被画布任何节点引用的资源（同步清除本地与 R2 文件）"
-              onClick={() => {
-                const targets = [...unusedAssets];
-                setConfirmationOpen(true);
-                modal.confirm({
-                  title: '清理本页未引用资源',
-                  afterClose: () => setConfirmationOpen(false),
-                  content: `将永久删除本页中未被当前画布任何节点引用的 ${targets.length} 项资源（同步清除本地与 R2 文件，不可恢复）。确定继续吗？`,
-                  okText: `清理 ${targets.length} 项`,
-                  cancelText: '取消',
-                  okButtonProps: { danger: true },
-                  focusable: { autoFocusButton: 'cancel' },
-                  onOk: async () => {
-                    try {
-                      await onDeleteAssets(targets);
-                      const removedIds = new Set(targets.map((asset) => asset.id));
-                      setSelectedAssetIds(
-                        (current) => new Set([...current].filter((id) => !removedIds.has(id))),
-                      );
-                    } catch {
-                      // 父级已显示失败提示。
-                    }
-                  },
-                });
-              }}
-            >
-              清理未引用（{unusedAssets.length}）
-            </Button>
-          )}
+          <Checkbox
+            aria-label="仅显示当前项目资源"
+            checked={projectOnly}
+            onChange={onToggleProjectOnly}
+          >
+            <span title="仅显示当前项目资源；取消勾选可查看跨项目个人资源">仅当前项目</span>
+          </Checkbox>
         </div>
-      )}
+      ) : null}
       <div className="resource-selection-toolbar">
         <Checkbox
           aria-label="全选本页资源"
@@ -518,149 +487,178 @@ export const ResourcePanel = memo(function ResourcePanel({
         aria-hidden={!expanded}
         inert={!expanded}
       >
-        {filteredAssets.map((asset) => (
-          <article
-            className={`asset-card ${asset.status === 'archived' ? 'is-archived' : ''}`}
-            draggable={asset.status !== 'archived'}
-            key={asset.id}
-            onDragStart={(event) => {
-              clearTimeout(dragResetTimerRef.current);
-              draggedRef.current = true;
-              setDraggingOutside(false);
-              onAssetDragStart(event, asset);
-            }}
-            onDragEnd={(event) => {
-              // 原生拖拽可能没有外部 mouseout；以落点清除残留悬停，不依赖 dragleave 的旧坐标。
-              const bounds = panelRef.current?.getBoundingClientRect();
-              if (
-                bounds &&
-                (event.clientX < bounds.left ||
-                  event.clientX >= bounds.right ||
-                  event.clientY < bounds.top ||
-                  event.clientY >= bounds.bottom)
-              ) {
-                setPointerInside(false);
-                setFocusInside(false);
-                setDismissed(true);
-              }
-              setDraggingOutside(false);
-              clearTimeout(dragResetTimerRef.current);
-              dragResetTimerRef.current = setTimeout(() => {
-                draggedRef.current = false;
-              }, 50);
-            }}
-            title={
-              asset.status === 'archived'
-                ? '已归档资源'
-                : '拖到提示词中引用，使用添加按钮放入画布。点击预览。'
-            }
-          >
-            <Checkbox
-              className="asset-select-checkbox"
-              aria-label={`选择 ${asset.name}`}
-              checked={selectedAssetIds.has(asset.id)}
-              onChange={(event) => {
-                setSelectedAssetIds((current) => {
-                  const next = new Set(current);
-                  if (event.target.checked) next.add(asset.id);
-                  else next.delete(asset.id);
-                  return next;
-                });
+        {filteredAssets.map((asset) => {
+          const retention = getAssetRetention(asset.metadata);
+          const retentionCountdown = retention
+            ? formatRetentionCountdown(retention.expiresAt.timestamp, retentionNow)
+            : undefined;
+          const retentionRemainingMs = retention
+            ? retention.expiresAt.timestamp - retentionNow
+            : undefined;
+          const retentionExpired = retentionRemainingMs !== undefined && retentionRemainingMs <= 0;
+          const retentionExpiringSoon =
+            retentionRemainingMs !== undefined &&
+            retentionRemainingMs > 0 &&
+            retentionRemainingMs <= 12 * 3_600_000;
+          return (
+            <article
+              className={`asset-card ${asset.status === 'archived' ? 'is-archived' : ''}`}
+              draggable={asset.status !== 'archived'}
+              key={asset.id}
+              onDragStart={(event) => {
+                clearTimeout(dragResetTimerRef.current);
+                draggedRef.current = true;
+                setDraggingOutside(false);
+                onAssetDragStart(event, asset);
               }}
-              onClick={(event) => event.stopPropagation()}
-            />
-            <div
-              className="asset-card-hit"
-              role="button"
-              tabIndex={0}
-              aria-label={`预览 ${asset.name}`}
-              title={asset.name}
-              onClick={() => openPreview(asset)}
-              onKeyDown={(event) => handlePreviewKeyDown(event, asset)}
+              onDragEnd={(event) => {
+                // 原生拖拽可能没有外部 mouseout；以落点清除残留悬停，不依赖 dragleave 的旧坐标。
+                const bounds = panelRef.current?.getBoundingClientRect();
+                if (
+                  bounds &&
+                  (event.clientX < bounds.left ||
+                    event.clientX >= bounds.right ||
+                    event.clientY < bounds.top ||
+                    event.clientY >= bounds.bottom)
+                ) {
+                  setPointerInside(false);
+                  setFocusInside(false);
+                  setDismissed(true);
+                }
+                setDraggingOutside(false);
+                clearTimeout(dragResetTimerRef.current);
+                dragResetTimerRef.current = setTimeout(() => {
+                  draggedRef.current = false;
+                }, 50);
+              }}
+              title={
+                asset.status === 'archived'
+                  ? '已归档资源'
+                  : '拖到提示词中引用，使用添加按钮放入画布。点击预览。'
+              }
             >
-              <AssetPreview asset={asset} thumbnail className="asset-card-preview" />
-            </div>
-            <div className="asset-card-actions">
-              <Button
-                type="button"
-                id={`asset-history-${asset.id}`}
-                className="asset-add-button"
-                aria-label={`生成记录 ${asset.name}`}
-                title="生成记录"
-                onClick={() => setHistoryAsset(asset)}
+              <Checkbox
+                className="asset-select-checkbox"
+                aria-label={`选择 ${asset.name}`}
+                checked={selectedAssetIds.has(asset.id)}
+                onChange={(event) => {
+                  setSelectedAssetIds((current) => {
+                    const next = new Set(current);
+                    if (event.target.checked) next.add(asset.id);
+                    else next.delete(asset.id);
+                    return next;
+                  });
+                }}
+                onClick={(event) => event.stopPropagation()}
+              />
+              <div
+                className="asset-card-hit"
+                role="button"
+                tabIndex={0}
+                aria-label={`预览 ${asset.name}`}
+                title={asset.name}
+                onClick={() => openPreview(asset)}
+                onKeyDown={(event) => handlePreviewKeyDown(event, asset)}
               >
-                <History size={14} />
-              </Button>
-              <Button
-                type="button"
-                className="asset-add-button"
-                aria-label={
-                  asset.status === 'archived' ? `恢复 ${asset.name}` : `添加 ${asset.name} 到画布`
-                }
-                title={asset.status === 'archived' ? '恢复资源' : '添加到画布'}
-                onClick={() =>
-                  asset.status === 'archived' ? onArchiveAsset(asset) : onAddAsset(asset)
-                }
-              >
-                {asset.status === 'archived' ? <RotateCcw size={15} /> : <SquarePlus size={16} />}
-              </Button>
-              {asset.status === 'archived' && (
+                <AssetPreview asset={asset} thumbnail className="asset-card-preview" />
+              </div>
+              <div className="asset-card-actions">
                 <Button
                   type="button"
-                  className="asset-add-button asset-delete-button"
-                  aria-label={`永久删除 ${asset.name}`}
-                  title="永久删除资源，删除后无法找回"
-                  onClick={() => {
-                    setConfirmationOpen(true);
-                    modal.confirm({
-                      title: '永久删除资源',
-                      afterClose: () => setConfirmationOpen(false),
-                      content: `资源“${asset.name}”将被永久删除，删除后无法找回。确定继续吗？`,
-                      okText: '永久删除',
-                      cancelText: '取消',
-                      okButtonProps: { danger: true },
-                      focusable: { autoFocusButton: 'cancel' },
-                      onOk: () => onDeleteAsset?.(asset),
-                    });
-                  }}
+                  id={`asset-history-${asset.id}`}
+                  className="asset-add-button"
+                  aria-label={`生成记录 ${asset.name}`}
+                  title="生成记录"
+                  onClick={() => setHistoryAsset(asset)}
                 >
-                  <Trash2 size={14} />
+                  <History size={14} />
                 </Button>
-              )}
-              <Button
-                type="button"
-                className="asset-add-button"
-                aria-label={`重命名 ${asset.name}`}
-                title="重命名"
-                onClick={() => onRenameAsset(asset)}
-              >
-                <Pencil size={14} />
-              </Button>
-              {asset.status !== 'archived' && (
                 <Button
                   type="button"
-                  className="asset-add-button asset-archive-button"
-                  aria-label={`删除 ${asset.name}`}
-                  title="删除资源（归档）"
-                  onClick={() => {
-                    setConfirmationOpen(true);
-                    modal.confirm({
-                      title: '归档资源',
-                      afterClose: () => setConfirmationOpen(false),
-                      content: `将“${asset.name}”移入已归档？可在已归档列表恢复。`,
-                      okText: '移入已归档',
-                      cancelText: '取消',
-                      focusable: { autoFocusButton: 'cancel' },
-                      onOk: () => onArchiveAsset(asset),
-                    });
-                  }}
+                  className="asset-add-button"
+                  aria-label={
+                    asset.status === 'archived' ? `恢复 ${asset.name}` : `添加 ${asset.name} 到画布`
+                  }
+                  title={asset.status === 'archived' ? '恢复资源' : '添加到画布'}
+                  onClick={() =>
+                    asset.status === 'archived' ? onArchiveAsset(asset) : onAddAsset(asset)
+                  }
                 >
-                  <Trash2 size={14} />
+                  {asset.status === 'archived' ? <RotateCcw size={15} /> : <SquarePlus size={16} />}
                 </Button>
-              )}
-            </div>
-          </article>
-        ))}
+                {asset.status === 'archived' && (
+                  <Button
+                    type="button"
+                    className="asset-add-button asset-delete-button"
+                    aria-label={`永久删除 ${asset.name}`}
+                    title="永久删除资源，删除后无法找回"
+                    onClick={() => {
+                      setConfirmationOpen(true);
+                      modal.confirm({
+                        title: '永久删除资源',
+                        afterClose: () => setConfirmationOpen(false),
+                        content: `资源“${asset.name}”将被永久删除，删除后无法找回。确定继续吗？`,
+                        okText: '永久删除',
+                        cancelText: '取消',
+                        okButtonProps: { danger: true },
+                        focusable: { autoFocusButton: 'cancel' },
+                        onOk: () => onDeleteAsset?.(asset),
+                      });
+                    }}
+                  >
+                    <Trash2 size={14} />
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  className="asset-add-button"
+                  aria-label={`重命名 ${asset.name}`}
+                  title="重命名"
+                  onClick={() => onRenameAsset(asset)}
+                >
+                  <Pencil size={14} />
+                </Button>
+                {asset.status !== 'archived' && (
+                  <Button
+                    type="button"
+                    className="asset-add-button asset-archive-button"
+                    aria-label={`删除 ${asset.name}`}
+                    title="删除资源（归档）"
+                    onClick={() => {
+                      setConfirmationOpen(true);
+                      modal.confirm({
+                        title: '归档资源',
+                        afterClose: () => setConfirmationOpen(false),
+                        content: `将“${asset.name}”移入已归档？可在已归档列表恢复。`,
+                        okText: '移入已归档',
+                        cancelText: '取消',
+                        focusable: { autoFocusButton: 'cancel' },
+                        onOk: () => onArchiveAsset(asset),
+                      });
+                    }}
+                  >
+                    <Trash2 size={14} />
+                  </Button>
+                )}
+              </div>
+              {retention ? (
+                <div
+                  className={`asset-card-expiry-badge${
+                    retentionExpired
+                      ? ' is-expired'
+                      : retentionExpiringSoon
+                        ? ' is-expiring-soon'
+                        : ''
+                  }`}
+                  title={`过期时间：${retention.expiresAt.label}`}
+                >
+                  <Clock3 size={11} aria-hidden="true" />
+                  <time dateTime={retention.expiresAt.dateTime}>{retentionCountdown}</time>
+                </div>
+              ) : null}
+            </article>
+          );
+        })}
         {pagination?.loading && (
           <div className="empty-panel compact-empty" role="status">
             <LoaderCircle className="spin" size={22} aria-hidden="true" />

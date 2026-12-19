@@ -8,6 +8,7 @@ import {
   CANVAS_GROUP_PADDING,
   DEFAULT_FLOW_NODE_HEIGHT,
   DEFAULT_FLOW_NODE_WIDTH,
+  expandGroupToFitNode,
   type AssetFlowNode,
   type FlowEdge,
 } from './canvas-utils';
@@ -451,4 +452,75 @@ export function arrangeCanvasNodes(
     nodes: nextNodes.every((node, index) => node === nodes[index]) ? nodes : nextNodes,
     groups: nextGroups.every((group, index) => group === groups[index]) ? groups : nextGroups,
   };
+}
+
+/**
+ * 仅整理当前选中的节点并按其原左上角锚点原地排序排布；未选中节点位置与引用保持不变。
+ * 选中节点之间存在连线时按上下游从左到右排列，否则按原位置从上到下、从左到右网格排列（每行最多 5 个）。
+ * 若选中节点属于已有分组，则自动扩充对应分组外框以包裹整理后的成员。
+ */
+export function arrangeSelectedCanvasNodes(
+  nodes: AssetFlowNode[],
+  selectedIds: ReadonlySet<string>,
+  groups: CanvasGroup[],
+  edges: readonly FlowEdge[] = [],
+): { nodes: AssetFlowNode[]; groups: CanvasGroup[] } {
+  const selectedNodes = nodes.filter((node) => selectedIds.has(node.id));
+  if (selectedNodes.length < 2) return { nodes, groups };
+
+  let anchorX = Number.POSITIVE_INFINITY;
+  let anchorY = Number.POSITIVE_INFINITY;
+  for (const node of selectedNodes) {
+    anchorX = Math.min(anchorX, node.position.x);
+    anchorY = Math.min(anchorY, node.position.y);
+  }
+
+  const orderedSelectedNodes = [...selectedNodes].sort(
+    (a, b) =>
+      Math.round((a.position.y - anchorY) / 120) - Math.round((b.position.y - anchorY) / 120) ||
+      a.position.x - b.position.x ||
+      a.position.y - b.position.y ||
+      a.id.localeCompare(b.id),
+  );
+  const internalEdges = edges.filter(
+    (edge) => selectedIds.has(edge.source) && selectedIds.has(edge.target),
+  );
+  const components = connectedComponents(orderedSelectedNodes, internalEdges);
+  const { levels, outgoing } = dependencyLevels(orderedSelectedNodes, internalEdges);
+  const sections = separateConnectedNodes(orderedSelectedNodes, components);
+  const layout = measureBlocks(
+    sections,
+    Math.min(MAX_COLUMNS, orderedSelectedNodes.length),
+    levels,
+    outgoing,
+  );
+
+  const nextNodes = nodes.map((node) => {
+    if (!selectedIds.has(node.id)) return node;
+    const local = layout.positions.get(node.id);
+    if (!local) return node;
+    const nextX = anchorX + local.x;
+    const nextY = anchorY + local.y;
+    return node.position.x === nextX && node.position.y === nextY
+      ? node
+      : { ...node, position: { x: nextX, y: nextY } };
+  });
+  const resolvedNodes = nextNodes.every((node, index) => node === nodes[index]) ? nodes : nextNodes;
+  const nodeById = new Map(resolvedNodes.map((node) => [node.id, node]));
+
+  const nextGroups = groups.map((group) => {
+    if (!group.nodeIds.some((id) => selectedIds.has(id))) return group;
+    let updated = group;
+    for (const id of group.nodeIds) {
+      if (!selectedIds.has(id)) continue;
+      const member = nodeById.get(id);
+      if (member) updated = expandGroupToFitNode(updated, member);
+    }
+    return updated;
+  });
+  const resolvedGroups = nextGroups.every((group, index) => group === groups[index])
+    ? groups
+    : nextGroups;
+
+  return { nodes: resolvedNodes, groups: resolvedGroups };
 }

@@ -305,37 +305,50 @@ function mockRecreationPlayback() {
   };
 }
 
-describe('生成资源不设限时销毁', () => {
-  it('即使结果携带历史 expiresAt/retentionHours 元数据也不展示销毁入口且允许正常操作', () => {
-    const editImage = vi.fn();
+describe('非管理员生成资源过期时间展示', () => {
+  it('结果携带 expiresAt 时在节点底部展示倒计时并在悬浮卡片与信息弹窗显示过期时间', async () => {
+    const user = userEvent.setup();
+    const expiresAt = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString();
     renderNode(
       makeNode({
         mediaType: 'image',
         runStatus: 'succeeded',
         resultAsset: {
-          assetId: 'legacy-retained-image',
+          assetId: 'expiring-image',
           version: 1,
           mimeType: 'image/png',
           metadata: {
-            generatedAt: '2020-10-23T00:00:00Z',
-            expiresAt: '2020-10-26T00:00:00Z',
+            generated: true,
+            generatedAt: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
+            expiresAt,
             retentionHours: 72,
           },
         },
       }),
-      undefined,
-      undefined,
-      undefined,
-      false,
-      undefined,
-      undefined,
-      { editImage },
     );
-    expect(screen.queryByRole('button', { name: /查看销毁时间/ })).not.toBeInTheDocument();
-    expect(screen.queryByText('生成资源已到期')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '下载图片' })).toBeEnabled();
-    expect(screen.getByRole('button', { name: '查看节点信息' })).toBeEnabled();
-    expect(screen.queryByRole('button', { name: '修改图片：文案生成' })).toBeNull();
+    const expiryButton = screen.getByRole('button', { name: /资源过期时间：/ });
+    expect(expiryButton).toBeInTheDocument();
+    await user.hover(expiryButton);
+    expect(await screen.findByText(/非管理员生成资源将在 72 小时后自动清除/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '查看节点信息' }));
+    expect(await screen.findByText('过期时间')).toBeInTheDocument();
+  });
+
+  it('无 expiresAt 的管理员或上传资源不展示过期时间条', () => {
+    renderNode(
+      makeNode({
+        mediaType: 'image',
+        runStatus: 'succeeded',
+        resultAsset: {
+          assetId: 'admin-image',
+          version: 1,
+          mimeType: 'image/png',
+          metadata: { generated: true },
+        },
+      }),
+    );
+    expect(screen.queryByRole('button', { name: /资源过期时间：/ })).not.toBeInTheDocument();
   });
 });
 
@@ -578,7 +591,7 @@ describe('AssetNode result presentation', () => {
       ['查看节点信息', '查看节点类型、运行状态与资源信息'],
       ['上传到节点：产品图', '上传本地文件并替换当前节点内容'],
       ['下载图片', '下载当前回显的图片文件'],
-      ['删除节点：产品图', '删除当前节点及关联连线；项目资源仍保留在右侧资源库'],
+      ['删除节点：产品图', '删除当前节点及关联连线（支持撤销）'],
     ]) {
       const button = within(toolbar).getByRole('button', { name });
       expect(button.parentElement).toBe(toolbar);

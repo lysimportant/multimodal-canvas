@@ -1,19 +1,36 @@
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryAssetStore, MemoryBlobStore, PrismaAssetStore, type BlobObjectInfo } from './assets';
+import {
+  GENERATED_ASSET_RETENTION_HOURS,
+  GENERATED_ASSET_RETENTION_MS,
+} from './asset-retention-policy';
 import { registerAssetExpiration } from './asset-expiration';
 import { buildApp } from './fixtures/test-app';
 import { TestAuthContext } from './fixtures/auth-session';
 
-const legacyGeneratedAt = '2026-10-23T00:00:00.000Z';
-const legacyExpiresAt = '2026-10-26T00:00:00.000Z';
-const legacyMetadata = {
+const nowMs = Date.parse('2026-10-26T12:00:00.000Z');
+const expiredGeneratedAt = new Date(nowMs - GENERATED_ASSET_RETENTION_MS - 60_000).toISOString();
+const expiredExpiresAt = new Date(nowMs - 60_000).toISOString();
+const activeGeneratedAt = new Date(nowMs - 60 * 60 * 1000).toISOString();
+const activeExpiresAt = new Date(nowMs + 71 * 60 * 60 * 1000).toISOString();
+
+const expiredGeneratedMetadata = {
   source: 'run',
-  runId: 'run-test',
+  runId: 'run-expired',
   generated: true,
-  generatedAt: legacyGeneratedAt,
-  expiresAt: legacyExpiresAt,
-  retentionHours: 72,
+  generatedAt: expiredGeneratedAt,
+  expiresAt: expiredExpiresAt,
+  retentionHours: GENERATED_ASSET_RETENTION_HOURS,
+};
+
+const activeGeneratedMetadata = {
+  source: 'run',
+  runId: 'run-active',
+  generated: true,
+  generatedAt: activeGeneratedAt,
+  expiresAt: activeExpiresAt,
+  retentionHours: GENERATED_ASSET_RETENTION_HOURS,
 };
 
 /** 模拟支持列举的对象存储，让孤儿回收单测不依赖真实 S3。 */
@@ -45,23 +62,41 @@ function listableBlobStore(entries: Array<[string, number, number | undefined]>)
   };
 }
 
-describe('asset retention removal and optional orphan pruning', () => {
+describe('non-admin 72h generated asset expiration and admin exemption', () => {
   afterEach(() => {
     vi.useRealTimers();
   });
 
-  it('keeps generated assets readable even when legacy expiresAt or retentionHours metadata exists', async () => {
+  it('expires non-admin generated assets after 72 hours while keeping active ones readable with expiry metadata', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(nowMs);
     const auth = new TestAuthContext();
-    const session = await auth.session({ email: 'retention-owner@example.com' });
+    const userSession = await auth.session({ email: 'member@example.com', role: 'user' });
     const store = new MemoryAssetStore();
-    const asset = await store.create({
-      name: 'generated.png',
+    const activeAsset = await store.create({
+      name: 'active-generated.png',
       mediaType: 'image',
       mimeType: 'image/png',
-      ownerId: session.user.id,
-      content: Buffer.from('png-bytes'),
-      metadata: legacyMetadata,
+      ownerId: userSession.user.id,
+      content: Buffer.from('active-png'),
+      metadata: activeGeneratedMetadata,
+    });
+    const expiredAsset = await store.create({
+      name: 'expired-generated.png',
+      mediaType: 'image',
+      mimeType: 'image/png',
+      ownerId: userSession.user.id,
+      content: Buffer.from('expired-png'),
+      metadata: expiredGeneratedMetadata,
       derivatives: { thumbnail: { mimeType: 'image/jpeg', content: Buffer.from('thumb') } },
+    });
+    const uploadedAsset = await store.create({
+      name: 'uploaded.png',
+      mediaType: 'image',
+      mimeType: 'image/png',
+      ownerId: userSession.user.id,
+      content: Buffer.from('uploaded-png'),
+      metadata: { expiresAt: expiredExpiresAt },
     });
 
     const app = buildApp({
@@ -71,56 +106,132 @@ describe('asset retention removal and optional orphan pruning', () => {
     });
     await app.ready();
     try {
-      const headers = { authorization: `Bearer ${session.accessToken}` };
-      const read = await app.inject({
-        method: 'GET',
-        url: `/v1/assets/${asset.id}/content`,
-        headers,
-      });
-      expect(read.statusCode).toBe(200);
-      expect(read.rawPayload).toEqual(Buffer.from('png-bytes'));
+      const headers = { authorization: `Bearer ${userSession.accessToken}` };
 
-      const version = await app.inject({
+      const listResponse = await app.inject({
         method: 'GET',
-        url: `/v1/assets/${asset.id}/versions/1/content`,
+        url: '/v1/assets',
         headers,
       });
-      expect(version.statusCode).toBe(200);
+      expect(listResponse.statusCode).toBe(200);
+      const listed = listResponse.json().assets as Array<{
+        id: string;
+        metadata?: Record<string, unknown>;
+      }>;
+      expect(listed.map((entry) => entry.id)).toContain(activeAsset.id);
+      expect(listed.map((entry) => entry.id)).toContain(uploadedAsset.id);
+      expect(listed.map((entry) => entry.id)).not.toContain(expiredAsset.id);
+      expect(listed.find((entry) => entry.id === activeAsset.id)?.metadata).toMatchObject({
+        generated: true,
+        expiresAt: activeExpiresAt,
+        retentionHours: 72,
+      });
 
-      const thumb = await app.inject({
+      const activeRead = await app.inject({
         method: 'GET',
-        url: `/v1/assets/${asset.id}/derivatives/thumbnail`,
+        url: `/v1/assets/${activeAsset.id}/content`,
         headers,
       });
-      expect(thumb.statusCode).toBe(200);
+      expect(activeRead.statusCode).toBe(200);
+      expect(activeRead.rawPayload).toEqual(Buffer.from('active-png'));
 
-      const access = await app.inject({
-        method: 'POST',
-        url: `/v1/assets/${asset.id}/access-url`,
+      const expiredRead = await app.inject({
+        method: 'GET',
+        url: `/v1/assets/${expiredAsset.id}/content`,
         headers,
-        payload: { version: 1 },
       });
-      expect(access.statusCode).toBe(200);
+      expect(expiredRead.statusCode).toBe(404);
+
+      const uploadedRead = await app.inject({
+        method: 'GET',
+        url: `/v1/assets/${uploadedAsset.id}/content`,
+        headers,
+      });
+      expect(uploadedRead.statusCode).toBe(200);
+      expect(uploadedRead.rawPayload).toEqual(Buffer.from('uploaded-png'));
+
+      // 启动时的自动清理任务已删除 expiredAsset，再次执行保持幂等。
+      expect(await store.expireGeneratedAssets(nowMs)).toEqual({ deleted: 0, failed: 0 });
+      expect(await store.get(expiredAsset.id)).toBeUndefined();
+      expect(await store.get(activeAsset.id)).toBeDefined();
+      expect(await store.get(uploadedAsset.id)).toBeDefined();
+
+      // 超过 72 小时后，activeAsset 也会被自动清理，而上传资源仍保留。
+      const afterRetention = Date.parse(activeExpiresAt) + 1_000;
+      expect(await store.expireGeneratedAssets(afterRetention)).toEqual({ deleted: 1, failed: 0 });
+      expect(await store.get(activeAsset.id)).toBeUndefined();
+      expect(await store.get(uploadedAsset.id)).toBeDefined();
     } finally {
       await app.close();
     }
   });
 
-  it('preserves full presigned URL TTL even when legacy expiresAt metadata exists in PrismaAssetStore', async () => {
+  it('never expires admin generated assets and strips expiry metadata', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(nowMs);
+    const auth = new TestAuthContext();
+    const adminSession = await auth.session({ email: 'admin@example.com', role: 'admin' });
+    const store = new MemoryAssetStore();
+    const adminAsset = await store.create({
+      name: 'admin-generated.png',
+      mediaType: 'image',
+      mimeType: 'image/png',
+      ownerId: adminSession.user.id,
+      content: Buffer.from('admin-png'),
+      metadata: expiredGeneratedMetadata,
+    });
+
+    const app = buildApp({
+      assetStore: store,
+      logger: false,
+      ...auth.appOptions,
+    });
+    await app.ready();
+    try {
+      const headers = { authorization: `Bearer ${adminSession.accessToken}` };
+
+      const read = await app.inject({
+        method: 'GET',
+        url: `/v1/assets/${adminAsset.id}/content`,
+        headers,
+      });
+      expect(read.statusCode).toBe(200);
+      expect(read.rawPayload).toEqual(Buffer.from('admin-png'));
+
+      const listResponse = await app.inject({
+        method: 'GET',
+        url: '/v1/assets',
+        headers,
+      });
+      expect(listResponse.statusCode).toBe(200);
+      const listed = listResponse.json().assets as Array<{
+        id: string;
+        metadata?: Record<string, unknown>;
+      }>;
+      const adminEntry = listed.find((entry) => entry.id === adminAsset.id);
+      expect(adminEntry).toBeDefined();
+      expect(adminEntry?.metadata?.expiresAt).toBeUndefined();
+      expect(adminEntry?.metadata?.retentionHours).toBeUndefined();
+
+      expect(await store.expireGeneratedAssets(nowMs)).toEqual({ deleted: 0, failed: 0 });
+      expect(await store.get(adminAsset.id)).toBeDefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('preserves full presigned URL TTL for admin/ownerless rows and blocks expired non-admin rows in PrismaAssetStore', async () => {
     const blobStore = new MemoryBlobStore();
     const presign = vi.fn(async () => 'https://objects.example/signed');
     Object.assign(blobStore, { createPresignedGetUrl: presign });
-    const prisma = {
-      asset: {
-        findFirst: vi.fn(async () => ({
-          id: 'asset-1',
-          contentKey: 'assets/asset-1/v1',
-          mimeType: 'image/png',
-          metadata: legacyMetadata,
-        })),
-      },
-    };
-    const store = new PrismaAssetStore(prisma as never, { blobStore });
+    const findFirst = vi.fn(async () => ({
+      id: 'asset-1',
+      contentKey: 'assets/asset-1/v1',
+      mimeType: 'image/png',
+      metadata: expiredGeneratedMetadata,
+    }));
+    const store = new PrismaAssetStore({ asset: { findFirst } } as never, { blobStore });
+
     await expect(store.createPresignedGetUrl('asset-1', { expiresIn: 300 })).resolves.toBe(
       'https://objects.example/signed',
     );
@@ -128,6 +239,90 @@ describe('asset retention removal and optional orphan pruning', () => {
       expiresIn: 300,
       contentType: 'image/png',
     });
+
+    findFirst.mockResolvedValueOnce({
+      id: 'asset-expired',
+      contentKey: 'assets/asset-expired/v1',
+      mimeType: 'image/png',
+      metadata: expiredGeneratedMetadata,
+      createdAt: new Date(expiredGeneratedAt),
+      owner: { role: 'USER' },
+    } as never);
+    await expect(
+      store.createPresignedGetUrl('asset-expired', { expiresIn: 300 }),
+    ).resolves.toBeUndefined();
+
+    findFirst.mockResolvedValueOnce({
+      id: 'asset-admin',
+      contentKey: 'assets/asset-admin/v1',
+      mimeType: 'image/png',
+      metadata: expiredGeneratedMetadata,
+      createdAt: new Date(expiredGeneratedAt),
+      owner: { role: 'ADMIN' },
+    } as never);
+    await expect(store.createPresignedGetUrl('asset-admin', { expiresIn: 300 })).resolves.toBe(
+      'https://objects.example/signed',
+    );
+  });
+
+  it('deletes only expired non-admin generated rows in PrismaAssetStore.expireGeneratedAssets', async () => {
+    const deletedKeys: string[] = [];
+    const blobStore = {
+      async put() {},
+      async get() {
+        return undefined;
+      },
+      async delete(key: string) {
+        deletedKeys.push(key);
+      },
+    };
+    const rows = [
+      {
+        id: 'a-expired',
+        contentKey: 'assets/a-expired/v1',
+        createdAt: new Date(expiredGeneratedAt),
+        metadata: expiredGeneratedMetadata,
+        owner: { role: 'USER' },
+        versions: [{ contentKey: 'assets/a-expired/v1', metadata: expiredGeneratedMetadata }],
+      },
+      {
+        id: 'a-active',
+        contentKey: 'assets/a-active/v1',
+        createdAt: new Date(activeGeneratedAt),
+        metadata: activeGeneratedMetadata,
+        owner: { role: 'USER' },
+        versions: [{ contentKey: 'assets/a-active/v1', metadata: activeGeneratedMetadata }],
+      },
+      {
+        id: 'a-admin',
+        contentKey: 'assets/a-admin/v1',
+        createdAt: new Date(expiredGeneratedAt),
+        metadata: expiredGeneratedMetadata,
+        owner: { role: 'ADMIN' },
+        versions: [{ contentKey: 'assets/a-admin/v1', metadata: expiredGeneratedMetadata }],
+      },
+    ];
+    const deleteRow = vi.fn(async () => ({}));
+    const prisma = {
+      asset: {
+        findMany: vi.fn(async ({ where }: { where?: { id?: { gt?: string } } } = {}) => {
+          const filtered = rows.filter((row) => row.owner.role !== 'ADMIN');
+          return where?.id?.gt ? filtered.filter((row) => row.id > where.id!.gt!) : filtered;
+        }),
+        delete: deleteRow,
+      },
+      assetVersion: {
+        findMany: vi.fn(async ({ where }: { where?: { assetId?: string } } = {}) => {
+          const target = rows.find((row) => row.id === where?.assetId);
+          return target?.versions ?? [];
+        }),
+      },
+    };
+    const store = new PrismaAssetStore(prisma as never, { blobStore });
+    expect(await store.expireGeneratedAssets(nowMs)).toEqual({ deleted: 1, failed: 0 });
+    expect(deleteRow).toHaveBeenCalledTimes(1);
+    expect(deleteRow).toHaveBeenCalledWith({ where: { id: 'a-expired' } });
+    expect(deletedKeys).toContain('assets/a-expired/v1');
   });
 
   it('deletes only unreferenced orphan objects older than grace period when pruneOrphanAssets is invoked directly', async () => {
@@ -139,7 +334,6 @@ describe('asset retention removal and optional orphan pruning', () => {
       ['assets/ver/v2', 10, old],
       ['assets/legacy/v1', 10, old],
       ['assets/orphan/v1', 10, old],
-      // 宽限期内的新对象不动，避免删掉「写完字节但事务未提交」的资源。
       ['assets/fresh/v1', 10, now - 60 * 60 * 1000],
     ]);
     const prisma = {
@@ -179,25 +373,31 @@ describe('asset retention removal and optional orphan pruning', () => {
     expect(await store.pruneOrphanAssets()).toEqual({ evicted: 0, bytes: 0 });
   });
 
-  it('does not schedule any background asset deletion by default', async () => {
+  it('runs expiration sweep on startup and every minute while keeping orphan pruning off by default', async () => {
     vi.useFakeTimers();
     const store = new MemoryAssetStore();
+    const expire = vi.fn(async () => ({ deleted: 0, failed: 0 }));
     const prune = vi.fn(async () => ({ evicted: 0, bytes: 0 }));
-    Object.assign(store, { pruneOrphanAssets: prune });
+    Object.assign(store, { expireGeneratedAssets: expire, pruneOrphanAssets: prune });
     const app = Fastify();
     registerAssetExpiration(app, store);
     await app.ready();
+    expect(expire).toHaveBeenCalledTimes(1);
     expect(prune).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000);
+    await vi.advanceTimersByTimeAsync(60 * 1000);
+    expect(expire).toHaveBeenCalledTimes(2);
     expect(prune).not.toHaveBeenCalled();
     await app.close();
+    await vi.advanceTimersByTimeAsync(60 * 1000);
+    expect(expire).toHaveBeenCalledTimes(2);
   });
 
   it('prunes orphans on startup and periodically only when explicitly enabled', async () => {
     vi.useFakeTimers();
     const store = new MemoryAssetStore();
+    const expire = vi.fn(async () => ({ deleted: 0, failed: 0 }));
     const prune = vi.fn(async () => ({ evicted: 0, bytes: 0 }));
-    Object.assign(store, { pruneOrphanAssets: prune });
+    Object.assign(store, { expireGeneratedAssets: expire, pruneOrphanAssets: prune });
     const app = Fastify();
     registerAssetExpiration(app, store, { orphanPruneEnabled: true });
     await app.ready();

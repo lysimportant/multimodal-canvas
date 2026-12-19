@@ -610,8 +610,8 @@
 }
 .mg-field input:focus,
 .mg-field textarea:focus {
-  border-color: var(--mc-accent, #18794e);
-  outline: 2px solid var(--mc-focus, rgb(24 121 78 / 22%));
+  box-shadow: none;
+  outline: none;
 }
 .mg-field input:disabled {
   background: var(--mc-surface-muted, #f0f3f5);

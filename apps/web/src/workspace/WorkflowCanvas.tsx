@@ -27,7 +27,7 @@ import {
   type OnNodesChange,
   type NodeProps,
 } from '@xyflow/react';
-import { FileText, Group, LayoutGrid, Trash2, Upload } from 'lucide-react';
+import { FileText, Group, LayoutGrid, Maximize2, Minus, Plus, Trash2, Upload } from 'lucide-react';
 import { createPortal } from 'react-dom';
 import {
   memo,
@@ -222,18 +222,28 @@ const FLOW_FIT_VIEW_OPTIONS = {
   minZoom: FIT_VIEW_MIN_ZOOM,
 };
 
+/** 解析缩放目标节点：优先以当前选中可见节点为中心，否则以全部可见节点为中心。 */
+function resolveZoomTargetNodes(allNodes: readonly AssetFlowNode[]): AssetFlowNode[] {
+  const visibleNodes = allNodes.filter((node) => !node.hidden);
+  const selectedVisible = visibleNodes.filter((node) => node.selected);
+  return selectedVisible.length > 0 ? selectedVisible : visibleNodes;
+}
+
 /** 右下角实时显示当前画布缩放百分比，独立订阅视口变化避免触发整张画布重渲染。 */
-const CanvasZoomBadge = memo(function CanvasZoomBadge() {
+const CanvasZoomBadge = memo(function CanvasZoomBadge({
+  onResetZoom,
+}: {
+  onResetZoom: () => void;
+}) {
   const { zoom } = useViewport();
-  const { zoomTo } = useReactFlow();
   const percent = Math.round((Number.isFinite(zoom) ? zoom : 1) * 100);
   return (
     <button
       type="button"
       className="canvas-zoom-badge"
-      aria-label={`当前画布缩放 ${percent}%，点击重置为 100%`}
-      title="当前画布缩放倍数，点击重置为 100%"
-      onClick={() => void zoomTo(1, { duration: 200 })}
+      aria-label={`当前画布缩放 ${percent}%，点击以节点为中心重置为 100%`}
+      title="当前画布缩放倍数，点击以节点为中心重置为 100%"
+      onClick={onResetZoom}
     >
       {percent}%
     </button>
@@ -461,6 +471,8 @@ export type WorkflowCanvasProps = {
   ) => void;
   /** 整理全部节点，由 App 原子更新布局与历史。 */
   onArrangeNodes?: () => void;
+  /** 整理当前多选节点，由 App 原子更新布局与历史。 */
+  onArrangeSelection?: () => void;
   /** 装载完成且至少有两个节点时允许整理。 */
   canArrangeNodes?: boolean;
   /** 整组移动或缩放前记录一次历史。 */
@@ -601,6 +613,7 @@ function WorkflowCanvasSession({
   onGroupInteractionStart,
   onGroupInteractionEnd,
   onArrangeNodes,
+  onArrangeSelection,
   canArrangeNodes,
   onUndoCanvas,
   onRedoCanvas,
@@ -630,7 +643,16 @@ function WorkflowCanvasSession({
     [onRunNode, onRunNodeWithTrigger],
   );
   useCanvasPageZoomLock();
-  const { screenToFlowPosition, getNodesBounds, getZoom, setCenter, fitView } = useReactFlow();
+  const {
+    screenToFlowPosition,
+    getNodesBounds,
+    getZoom,
+    setCenter,
+    fitView,
+    zoomIn,
+    zoomOut,
+    zoomTo,
+  } = useReactFlow();
   const flowStore = useStoreApi();
   const [initialViewport] = useState(() => {
     const saved =
@@ -1476,10 +1498,67 @@ function WorkflowCanvasSession({
     [onAddGenerateNode, screenToFlowPosition],
   );
 
-  /** 将视口缩放到能完整看到当前画布节点的范围。 */
+  /** 以当前选中可见节点（或全部可见节点）的几何中心执行目标缩放。 */
+  const zoomCenteredOnNodes = useCallback(
+    (targetZoom: number, duration = 200): boolean => {
+      const clampedZoom = Math.min(CANVAS_MAX_ZOOM, Math.max(FIT_VIEW_MIN_ZOOM, targetZoom));
+      const targetNodes = resolveZoomTargetNodes(nodeActionsRef.current.nodes);
+      if (
+        targetNodes.length === 0 ||
+        typeof getNodesBounds !== 'function' ||
+        typeof setCenter !== 'function'
+      ) {
+        return false;
+      }
+      const bounds = getNodesBounds(targetNodes.map((node) => node.id));
+      if (
+        !Number.isFinite(bounds.x) ||
+        !Number.isFinite(bounds.y) ||
+        !Number.isFinite(bounds.width) ||
+        !Number.isFinite(bounds.height) ||
+        bounds.width <= 0 ||
+        bounds.height <= 0
+      ) {
+        return false;
+      }
+      void setCenter(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2, {
+        zoom: clampedZoom,
+        duration,
+      });
+      return true;
+    },
+    [getNodesBounds, setCenter],
+  );
+
+  const handleZoomIn = useCallback(() => {
+    const current = typeof getZoom === 'function' ? getZoom() : 1;
+    const baseZoom = Number.isFinite(current) && current > 0 ? current : 1;
+    if (!zoomCenteredOnNodes(baseZoom * 1.2, 200) && typeof zoomIn === 'function') {
+      void zoomIn({ duration: 200 });
+    }
+  }, [getZoom, zoomCenteredOnNodes, zoomIn]);
+
+  const handleZoomOut = useCallback(() => {
+    const current = typeof getZoom === 'function' ? getZoom() : 1;
+    const baseZoom = Number.isFinite(current) && current > 0 ? current : 1;
+    if (!zoomCenteredOnNodes(baseZoom / 1.2, 200) && typeof zoomOut === 'function') {
+      void zoomOut({ duration: 200 });
+    }
+  }, [getZoom, zoomCenteredOnNodes, zoomOut]);
+
+  const handleResetZoom = useCallback(() => {
+    if (!zoomCenteredOnNodes(1, 200) && typeof zoomTo === 'function') {
+      void zoomTo(1, { duration: 200 });
+    }
+  }, [zoomCenteredOnNodes, zoomTo]);
+
+  /** 将视口以当前选中节点或全部可见节点为中心缩放到完整可见范围。 */
   const handleFitView = useCallback(() => {
     if (typeof fitView !== 'function') return;
+    const targetNodes = resolveZoomTargetNodes(nodeActionsRef.current.nodes);
+    if (targetNodes.length === 0) return;
     void fitView({
+      nodes: targetNodes.map((node) => ({ id: node.id })),
       padding: 0.16,
       maxZoom: AUTO_FOCUS_MAX_ZOOM,
       minZoom: FIT_VIEW_MIN_ZOOM,
@@ -2267,7 +2346,7 @@ function WorkflowCanvasSession({
       )}
       {selectedResourceNodes.length > 1 &&
         !referenceTargetId &&
-        (onCreateGroup || onDeleteSelection) && (
+        (onArrangeSelection || onCreateGroup || onDeleteSelection) && (
           <div
             className="canvas-selection-bar nodrag nopan nowheel"
             role="toolbar"
@@ -2275,6 +2354,18 @@ function WorkflowCanvasSession({
             onPointerDown={(event) => event.stopPropagation()}
           >
             <span>已选中 {selectedResourceNodes.length} 个节点</span>
+            {onArrangeSelection && (
+              <Button
+                type="button"
+                className="canvas-selection-bar-btn"
+                aria-label={`整理选中的 ${selectedResourceNodes.length} 个节点`}
+                title="整理并排序选中的节点（可撤销）"
+                onClick={onArrangeSelection}
+              >
+                <LayoutGrid size={14} aria-hidden="true" />
+                <span>整理</span>
+              </Button>
+            )}
             {onCreateGroup && (
               <Button
                 type="button"
@@ -2467,9 +2558,41 @@ function WorkflowCanvasSession({
                                                       )}
                                                       <Controls
                                                         showInteractive={false}
+                                                        showZoom={false}
+                                                        showFitView={false}
                                                         position="bottom-right"
+                                                      >
+                                                        <button
+                                                          type="button"
+                                                          className="react-flow__controls-button"
+                                                          aria-label="放大画布"
+                                                          title="以节点为中心放大"
+                                                          onClick={handleZoomIn}
+                                                        >
+                                                          <Plus size={14} aria-hidden="true" />
+                                                        </button>
+                                                        <button
+                                                          type="button"
+                                                          className="react-flow__controls-button"
+                                                          aria-label="缩小画布"
+                                                          title="以节点为中心缩小"
+                                                          onClick={handleZoomOut}
+                                                        >
+                                                          <Minus size={14} aria-hidden="true" />
+                                                        </button>
+                                                        <button
+                                                          type="button"
+                                                          className="react-flow__controls-button"
+                                                          aria-label="自动适配缩放"
+                                                          title="以节点为中心自动适配缩放"
+                                                          onClick={handleFitView}
+                                                        >
+                                                          <Maximize2 size={14} aria-hidden="true" />
+                                                        </button>
+                                                      </Controls>
+                                                      <CanvasZoomBadge
+                                                        onResetZoom={handleResetZoom}
                                                       />
-                                                      <CanvasZoomBadge />
                                                     </ReactFlow>
                                                     <ViewportAlignmentGuideLayer
                                                       store={alignmentGuideStore}
