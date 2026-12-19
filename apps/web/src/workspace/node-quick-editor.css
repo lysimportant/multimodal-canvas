@@ -511,6 +511,57 @@
   white-space: nowrap;
 }
 
+.node-parameter-options-two-col {
+  width: min(560px, calc(100vw - 32px));
+  max-width: min(640px, calc(100vw - 32px));
+}
+
+.node-parameter-options .node-parameter-two-col .ant-select-dropdown-list-holder-inner,
+.node-parameter-options .node-parameter-two-col [role='listbox']:not(.ant-select-item-empty) {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 4px 6px;
+  padding: 4px;
+}
+
+.node-parameter-options .node-parameter-two-col .ant-select-item-group {
+  grid-column: 1 / -1;
+}
+
+.node-parameter-options .node-parameter-two-col .ant-select-item-option {
+  min-width: 0;
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.node-parameter-options .node-parameter-two-col .ant-select-item-option-grouped {
+  padding-inline-start: 8px;
+}
+
+.node-parameter-options .node-parameter-two-col .ant-select-item-option-content {
+  min-width: 0;
+}
+
+.node-parameter-options .node-parameter-two-col .node-parameter-option {
+  gap: 6px;
+  align-items: flex-start;
+}
+
+.node-parameter-options .node-parameter-two-col .node-parameter-option-title strong {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 540px) {
+  .node-parameter-options-two-col {
+    width: calc(100vw - 24px);
+  }
+
+  .node-parameter-options .node-parameter-two-col .ant-select-dropdown-list-holder-inner,
+  .node-parameter-options .node-parameter-two-col [role='listbox']:not(.ant-select-item-empty) {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+}
+
 .node-parameter-option {
   display: flex;
   align-items: center;

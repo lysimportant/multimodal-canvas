@@ -2463,7 +2463,7 @@ test('模型目录首个有效清晰度比例和默认 10 秒写入新节点，�
           credentialId: fixtureCredentialId,
           mediaTypes: ['video'],
           capabilities: {
-            resolutions: ['360p', '1440p', '2160p', '720p'],
+            resolutions: ['1440p', '2160p', '720p'],
             aspectRatios: ['1:1', '4:3', '16:9'],
             durations: [2, 6, 10],
           },
@@ -2492,6 +2492,7 @@ test('模型目录首个有效清晰度比例和默认 10 秒写入新节点，�
   await expect(summary).toHaveText('720p · 1:1 · 10s');
   await summary.click();
   await expect(resolutions.getByRole('button', { name: /^\d+[pk]$/i })).toHaveText([
+    '360p',
     '480p',
     '720p',
     '768p',
@@ -3013,7 +3014,7 @@ for (const model of [
     if (model === 'minimax-h3' || model === 'MiniMax-H3') {
       // 合成目录没有声明能力，两个别名都展示通用参数，模式不由模型名决定。
       const resolutions = panel.getByRole('group', { name: '视频清晰度', exact: true });
-      const commonResolutions = ['480p', '720p', '768p', '1080p', '2K', '4K'];
+      const commonResolutions = ['360p', '480p', '720p', '768p', '1080p', '2K', '4K'];
       const shortcuts = resolutions.getByRole('button', { name: /^\d+[pk]$/i });
       await expect(shortcuts).toHaveText(commonResolutions);
       for (const label of commonResolutions) {

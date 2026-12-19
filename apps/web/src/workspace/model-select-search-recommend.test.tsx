@@ -378,4 +378,15 @@ describe('NodeQuickEditor model search & recommended pinning', () => {
       ),
     ).toHaveValue('');
   });
+
+  it('模型下拉列表采用每行两个的双列网格布局', () => {
+    renderEditor();
+
+    const trigger = screen.getByRole('combobox', { name: /模型：normal-a/ });
+    fireEvent.mouseDown(trigger);
+
+    const popup = document.querySelector('.node-parameter-options-two-col');
+    expect(popup).toBeInTheDocument();
+    expect(popup?.querySelector('.node-parameter-two-col')).toBeInTheDocument();
+  });
 });

@@ -265,8 +265,8 @@ const imageSizeParameterAliases = ['size', 'image_size', 'imageSize', 'resolutio
 /** 供应商质量兼容字段；新编辑会把真实质量收敛到 quality。 */
 const imageQualityParameterAliases = ['quality', 'image_quality', 'imageQuality'] as const;
 
-const commonVideoResolutions = ['480p', '720p', '768p', '1080p', '2k', '4k'];
-const hiddenVideoResolutionPattern = /^(360|1440|2160)p$/i;
+const commonVideoResolutions = ['360p', '480p', '720p', '768p', '1080p', '2k', '4k'];
+const hiddenVideoResolutionPattern = /^(1440|2160)p$/i;
 
 const aspectRatioOptions: MediaOption[] = [
   { value: '1:1', label: '1:1', description: '方形', previewAspectRatio: '1 / 1' },
@@ -1493,6 +1493,7 @@ export function NodeQuickEditor({
           onChange={(value) => onModelChange(parseModelOptionValue(value))}
           className="node-quick-editor-select-group"
           placement={topPopupPlacement}
+          optionLayout="two-column"
           placeholder="请选择模型"
           searchable
           groupFilterable
@@ -2520,7 +2521,7 @@ export function NodeParameterSelect({
   className?: string;
   disabled?: boolean;
   placement?: SelectProps<string>['placement'];
-  optionLayout?: 'list' | 'grid';
+  optionLayout?: 'list' | 'grid' | 'two-column';
   allowCustomValue?: boolean;
   /** 推理档位等枚举同时展示原始请求值，保留已有可访问名称。 */
   showOptionValue?: boolean;
@@ -2663,8 +2664,16 @@ export function NodeParameterSelect({
         popupMatchSelectWidth={false}
         classNames={{
           popup: {
-            root: 'node-parameter-options',
-            list: optionLayout === 'grid' ? 'node-parameter-grid' : undefined,
+            root:
+              optionLayout === 'two-column'
+                ? 'node-parameter-options node-parameter-options-two-col'
+                : 'node-parameter-options',
+            list:
+              optionLayout === 'grid'
+                ? 'node-parameter-grid'
+                : optionLayout === 'two-column'
+                  ? 'node-parameter-two-col'
+                  : undefined,
           },
         }}
         labelRender={() => selectionLabel}

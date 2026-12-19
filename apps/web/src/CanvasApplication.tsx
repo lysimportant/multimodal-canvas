@@ -8112,6 +8112,12 @@ export function WorkspaceApp({
         <CanvasOnboardingTour
           open={onboardingTourOpen}
           onClose={() => setOnboardingTourOpen(false)}
+          onDemoSpaceFocus={() => {
+            const target = selectedNode ?? nodesRef.current[0];
+            if (!target) return false;
+            focusNodeInViewport(target.id);
+            return true;
+          }}
         />
       </main>
     </WorkspaceProviders>

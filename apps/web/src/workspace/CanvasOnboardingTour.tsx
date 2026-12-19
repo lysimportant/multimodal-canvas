@@ -1,5 +1,5 @@
-import { Tour, type TourProps, type TourStepProps } from 'antd';
-import { useMemo } from 'react';
+import { Button, Tour, type TourProps, type TourStepProps } from 'antd';
+import { useCallback, useMemo, useState } from 'react';
 
 export const CANVAS_ONBOARDING_STORAGE_KEY = 'multimodal-canvas:onboarding-tour:v1';
 
@@ -28,15 +28,45 @@ function tourTarget(selector: string): TourStepProps['target'] {
   }) as TourStepProps['target'];
 }
 
+const kbdStyle = {
+  display: 'inline-block',
+  padding: '1px 6px',
+  borderRadius: 4,
+  border: '1px solid var(--mc-border)',
+  background: 'var(--mc-surface-soft)',
+  color: 'var(--mc-text)',
+  fontSize: 12,
+  fontWeight: 600,
+  lineHeight: 1.4,
+} as const;
+
 export type CanvasOnboardingTourProps = {
   open: boolean;
   onClose: () => void;
+  /** 可选演示回调：由画布尝试聚焦一个示例节点，返回是否已演示。 */
+  onDemoSpaceFocus?: () => boolean;
 };
 
 /**
- * 画布新手引导：按实际创作顺序依次介绍创建图片节点、搜索与分组选模型、设置生成参数及点击生成。
+ * 画布新手引导：按实际创作顺序依次介绍创建图片节点、搜索与分组选模型、设置生成参数、
+ * 点击开始生成、按住 Ctrl + 鼠标拖动多选节点，以及点击节点后按空格自动聚焦。
  */
-export function CanvasOnboardingTour({ open, onClose }: CanvasOnboardingTourProps) {
+export function CanvasOnboardingTour({
+  open,
+  onClose,
+  onDemoSpaceFocus,
+}: CanvasOnboardingTourProps) {
+  const [demoFeedback, setDemoFeedback] = useState<string | null>(null);
+
+  const handleDemoSpaceFocus = useCallback(() => {
+    const focused = onDemoSpaceFocus?.() ?? false;
+    setDemoFeedback(
+      focused
+        ? '已演示：视口已自动居中聚焦到当前节点（自动聚焦最高放大至 90%）。'
+        : '当前画布暂无节点；新建并单击任意节点（不点进提示词框），再按 Space 空格键即可体验。',
+    );
+  }, [onDemoSpaceFocus]);
+
   const steps = useMemo<NonNullable<TourProps['steps']>>(
     () => [
       {
@@ -68,16 +98,67 @@ export function CanvasOnboardingTour({ open, onClose }: CanvasOnboardingTourProp
           '填好提示词后点击「生成」即可开始创作，结果会自动显示在节点内；之后可在右上角菜单随时重新打开本引导。',
         target: tourTarget('.node-quick-editor-run'),
         prevButtonProps: { children: '上一步' },
+        nextButtonProps: { children: '下一步' },
+      },
+      {
+        title: '第五步：按住 Ctrl + 鼠标拖动多选节点',
+        description: (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div>
+              在画布空白处按住 <kbd style={kbdStyle}>Ctrl</kbd>（macOS 为{' '}
+              <kbd style={kbdStyle}>Cmd</kbd>
+              ）并拖动鼠标左键即可框选多个节点，选中后可在上方批量操作条一键新建分组、整体拖动或删除。
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--mc-text-muted)' }}>
+              提示：按住 <kbd style={kbdStyle}>Ctrl</kbd> + 鼠标左键拖动
+              即可快速选多，松开鼠标自动恢复画布平移。
+            </div>
+          </div>
+        ),
+        target: tourTarget('.react-flow__pane, .canvas-area'),
+        prevButtonProps: { children: '上一步' },
+        nextButtonProps: { children: '下一步' },
+      },
+      {
+        title: '第六步：点击节点后按空格自动聚焦',
+        description: (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div>
+              首次单击选中节点且下方提示词输入框未聚焦时，按下 <kbd style={kbdStyle}>Space</kbd>
+              （空格键）即可自动居中并适度放大聚焦到该节点（自动聚焦最高放大至 90%，不会过大）。
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--mc-text-muted)' }}>
+              ① 首次单击节点（不点进提示词框） → ② 按 <kbd style={kbdStyle}>Space</kbd> 空格 → ③
+              自动聚焦（≤ 90%）
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--mc-text-muted)' }}>
+              若已点击进入提示词输入框打字或再次点击同一节点，按空格将保持正常输入，不会误触聚焦。
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <Button size="small" type="primary" ghost onClick={handleDemoSpaceFocus}>
+                演示一遍
+              </Button>
+              {demoFeedback && (
+                <span style={{ fontSize: 12, color: 'var(--mc-text)' }}>{demoFeedback}</span>
+              )}
+            </div>
+          </div>
+        ),
+        target: tourTarget('.react-flow__node, .canvas-area'),
+        prevButtonProps: { children: '上一步' },
         nextButtonProps: { children: '完成引导' },
       },
     ],
-    [],
+    [demoFeedback, handleDemoSpaceFocus],
   );
 
   const handleClose = () => {
+    setDemoFeedback(null);
     markCanvasOnboardingCompleted();
     onClose();
   };
 
-  return <Tour open={open} onClose={handleClose} steps={steps} />;
+  return (
+    <Tour open={open} onClose={handleClose} onChange={() => setDemoFeedback(null)} steps={steps} />
+  );
 }

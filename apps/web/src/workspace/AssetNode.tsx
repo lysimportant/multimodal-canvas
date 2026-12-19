@@ -417,6 +417,7 @@ const MidjourneyFloatingCards = memo(function MidjourneyFloatingCards({
             onOpenChange={(open) => onModelMenuOpenChange('upscale', open)}
             className="flow-node-mj-card-model-select"
             placement="bottomLeft"
+            optionLayout="two-column"
             searchable
             groupFilterable
             searchPlaceholder="搜索模型名称或分组..."
@@ -506,6 +507,7 @@ const MidjourneyFloatingCards = memo(function MidjourneyFloatingCards({
             onOpenChange={(open) => onModelMenuOpenChange('variation', open)}
             className="flow-node-mj-card-model-select"
             placement="bottomLeft"
+            optionLayout="two-column"
             searchable
             groupFilterable
             searchPlaceholder="搜索模型名称或分组..."

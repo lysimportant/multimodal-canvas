@@ -2587,8 +2587,8 @@ describe('NodeQuickEditor', () => {
   });
 
   it.each([
-    { resolutions: ['2160p', '360p', '1440p', '480p'], expected: '480p' },
-    { resolutions: ['1440p', '360p', '2160p'], expected: undefined },
+    { resolutions: ['2160p', '1440p', '480p'], expected: '480p' },
+    { resolutions: ['1440p', '2160p'], expected: undefined },
   ])('目录清晰度 $resolutions 移除旧档位按钮并跳过新建默认', ({ resolutions, expected }) => {
     const model = {
       id: 'video-resolution-model',
@@ -2604,15 +2604,25 @@ describe('NodeQuickEditor', () => {
       />,
     );
     const choices = parameterChoices('视频清晰度');
-    for (const name of ['360p', '1440p', '2160p']) {
+    for (const name of ['1440p', '2160p']) {
       expect(choices.queryByRole('button', { name })).not.toBeInTheDocument();
     }
+    expect(choices.getByRole('button', { name: '360p' })).toBeInTheDocument();
     expect(data.parameters?.resolution).toBe(expected);
     expectVideoResolution(expected ?? '未设置');
     expect(onParametersChange).not.toHaveBeenCalled();
   });
 
-  it.each(['360p', '1440p', '2160p'])(
+  it('视频清晰度支持选择 360p', async () => {
+    const user = userEvent.setup();
+    const onParametersChange = vi.fn();
+    render(<NodeQuickEditor {...makeProps({ node: videoNode, onParametersChange })} />);
+    const choice = parameterChoices('视频清晰度').getByRole('button', { name: '360p' });
+    await user.click(choice);
+    expect(onParametersChange).toHaveBeenCalledWith({ resolution: '360p' });
+  });
+
+  it.each(['1440p', '2160p'])(
     '历史视频清晰度 %s 回显原值，修改比例时不改写',
     async (resolution) => {
       const onParametersChange = vi.fn();
@@ -4859,7 +4869,7 @@ describe('NodeQuickEditor', () => {
       resolutionChoices
         .getAllByRole('button')
         .filter((button) => button.hasAttribute('aria-pressed')),
-    ).toHaveLength(6);
+    ).toHaveLength(7);
     expect(within(ratioGroup).getAllByRole('button')).toHaveLength(9);
 
     const slider = durationControls().getByRole('slider', { name: '视频时长（秒）' });
@@ -4875,10 +4885,10 @@ describe('NodeQuickEditor', () => {
     expect(
       resolutionChoices.getByRole('button', { name: '720p', pressed: true }),
     ).toBeInTheDocument();
-    for (const name of ['360p', '1440p', '2160p']) {
+    for (const name of ['1440p', '2160p']) {
       expect(resolutionChoices.queryByRole('button', { name })).not.toBeInTheDocument();
     }
-    for (const name of ['480p', '768p', '1080p', '2K', '4K']) {
+    for (const name of ['360p', '480p', '768p', '1080p', '2K', '4K']) {
       expect(resolutionChoices.getByRole('button', { name, pressed: false })).toBeInTheDocument();
     }
 

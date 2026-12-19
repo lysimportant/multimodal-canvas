@@ -504,8 +504,14 @@ describe('WorkflowCanvas 视口记忆', () => {
   });
 });
 
-describe('WorkflowCanvas 点击聚焦', () => {
-  function setupFocus({ zoom = 0.25, width = 1000, height = 720, nodes = [sourceNode] } = {}) {
+describe('WorkflowCanvas 节点点击不自动聚焦与空格键聚焦', () => {
+  function setupFocus({
+    zoom = 0.25,
+    width = 1000,
+    height = 720,
+    nodes = [sourceNode],
+    selectedNode = null as AssetFlowNode | null,
+  } = {}) {
     reactFlowMock.getZoom.mockReturnValue(zoom);
     reactFlowMock.getNodesBounds.mockReturnValue({ x: 100, y: 200, width: 300, height: 200 });
     reactFlowMock.nodeProbe = () => (
@@ -523,83 +529,52 @@ describe('WorkflowCanvas 点击聚焦', () => {
         <span className="react-flow__handle">连接点</span>
       </>
     );
-    const props = createProps({ nodes });
+    const props = createProps({ nodes, selectedNode });
     const user = userEvent.setup();
-    render(<WorkflowCanvas {...props} />);
+    const view = render(<WorkflowCanvas {...props} />);
     vi.spyOn(screen.getByTestId('react-flow'), 'getBoundingClientRect').mockReturnValue(
       createMockRect(40, 70, width, height),
     );
-    const node = screen.getByTestId(`canvas-node-${sourceNode.id}`);
-    return { props, user, node, body: within(node).getByText('节点正文') };
+    const node = screen.getByTestId(`canvas-node-${nodes[0].id}`);
+    return { props, user, view, node, body: within(node).getByText('节点正文') };
   }
 
-  it.each([0.25, 0.2999])('缩放为 %s 时单击 nopan 节点外壳内的正文 SVG 可聚焦', async (zoom) => {
-    const { props, user, node } = setupFocus({ zoom });
-    expect(node).toHaveClass('react-flow__node', 'nopan');
-    await user.click(within(node).getByTestId('node-body-icon'));
-    expect(props.onNodeSelect).toHaveBeenCalledExactlyOnceWith(sourceNode);
-    expect(reactFlowMock.setCenter).toHaveBeenCalledOnce();
-    const [x, y, options] = reactFlowMock.setCenter.mock.calls[0];
-    expect(x).toBe(250);
-    expect(y).toBeCloseTo(287.27);
-    expect(options).toEqual({ zoom: 1.1, duration: 220 });
-  });
-
-  it.each(['prompt', 'recreation'])('低缩放首次只选中和放大，第二次才打开 %s', async (type) => {
-    const node = {
-      ...generateNode,
-      selected: false,
-      ...(type === 'recreation' && { type: 'video' }),
-      data: {
-        ...generateNode.data,
-        ...(type === 'recreation' && { mediaType: 'video', videoRecreationDraft: true }),
-      },
-    } as AssetFlowNode;
-    const user = userEvent.setup();
-    reactFlowMock.getZoom.mockReturnValue(0.25);
-    reactFlowMock.nodeProbe = () => <span>可点击正文</span>;
-    const props = createProps({ nodes: [node] });
-    const screenView = render(<WorkflowCanvas {...props} />);
-    vi.spyOn(screen.getByTestId('react-flow'), 'getBoundingClientRect').mockReturnValue(
-      createMockRect(0, 0, 1000, 720),
-    );
-    const body = screen.getByText('可点击正文');
-    await user.click(body);
-    expect(props.onNodeSelect).toHaveBeenCalledExactlyOnceWith(node);
-    expect(reactFlowMock.setCenter).toHaveBeenCalledOnce();
-    screenView.rerender(<WorkflowCanvas {...props} selectedNode={node} />);
-    expect(document.querySelector('.quick-editor-overlay')).not.toBeInTheDocument();
-    expect(screen.queryByRole('dialog', { name: /短视频复刻/ })).not.toBeInTheDocument();
-
-    await user.keyboard('{Alt>}');
-    await user.click(body);
-    await user.keyboard('{/Alt}');
-    expect(document.querySelector('.quick-editor-overlay')).not.toBeInTheDocument();
-    expect(screen.queryByRole('dialog', { name: /短视频复刻/ })).not.toBeInTheDocument();
-
-    reactFlowMock.getZoom.mockReturnValue(1.1);
-    await user.click(body);
-    expect(reactFlowMock.setCenter).toHaveBeenCalledOnce();
-    if (type === 'recreation') {
-      await waitFor(() => expect(screen.getByRole('dialog', { name: /短视频复刻/ })).toBeVisible());
-    } else {
-      await waitFor(() => expect(document.querySelector('.quick-editor-overlay')).toBeVisible());
-    }
-  });
-
-  it.each([0.3, 0.305, 0.358, 0.4, 0.5, 0.75, 0.85, 1, 1.6])(
-    '实时缩放为 %s 时照常选择，视口保持原位',
+  it.each([0.25, 0.5, 1, 1.2])(
+    '缩放为 %s 时单击节点只选中不自动聚焦，可打开快捷编辑器',
     async (zoom) => {
-      const { props, user, body } = setupFocus();
-      reactFlowMock.getZoom.mockReturnValue(zoom);
-      await user.click(body);
-      expect(props.onNodeSelect).toHaveBeenCalledExactlyOnceWith(sourceNode);
-      expect(reactFlowMock.getNodesBounds).not.toHaveBeenCalled();
+      const { props, user, view, node } = setupFocus({ zoom, nodes: [generateNode] });
+      expect(node).toHaveClass('react-flow__node', 'nopan');
+      await user.click(within(node).getByTestId('node-body-icon'));
+      expect(props.onNodeSelect).toHaveBeenCalledExactlyOnceWith(generateNode);
+      expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
+      expect(reactFlowMock.fitView).not.toHaveBeenCalled();
+
+      view.rerender(<WorkflowCanvas {...props} selectedNode={generateNode} />);
+      await waitFor(() => expect(document.querySelector('.quick-editor-overlay')).toBeVisible());
       expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
     },
   );
 
-  it('小屏幕的大节点保留左上区域与可读比例，减少动态效果时不做过渡', async () => {
+  it('首次点击节点且提示词框未聚焦时按空格自动聚焦，缩放最高不超过 90%', async () => {
+    const { props, user, view, node } = setupFocus({ zoom: 0.25, nodes: [generateNode] });
+    await user.click(within(node).getByTestId('node-body-icon'));
+    view.rerender(<WorkflowCanvas {...props} selectedNode={generateNode} />);
+    expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
+
+    await user.keyboard(' ');
+    expect(reactFlowMock.setCenter).toHaveBeenCalledOnce();
+    const [x, y, options] = reactFlowMock.setCenter.mock.calls[0];
+    expect(x).toBe(250);
+    expect(y).toBeCloseTo(459.11, 2);
+    expect(options).toEqual({ zoom: 0.9, duration: 220 });
+    expect(options.zoom).toBeLessThanOrEqual(0.9);
+
+    // 同一节点按过一次空格后，再按空格不重复触发聚焦。
+    await user.keyboard(' ');
+    expect(reactFlowMock.setCenter).toHaveBeenCalledOnce();
+  });
+
+  it('小屏幕大节点在减少动态效果时按空格聚焦无过渡动画且缩放限制在 90% 以内', async () => {
     const { user, body } = setupFocus({ width: 320, height: 360 });
     reactFlowMock.getNodesBounds.mockReturnValue({ x: 100, y: 200, width: 900, height: 700 });
     const previousMatchMedia = window.matchMedia;
@@ -608,55 +583,109 @@ describe('WorkflowCanvas 点击聚焦', () => {
     }));
     try {
       await user.click(body);
+      expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
+      await user.keyboard(' ');
     } finally {
       vi.stubGlobal('matchMedia', previousMatchMedia);
     }
-    expect(reactFlowMock.setCenter).toHaveBeenCalledExactlyOnceWith(236, 328, {
-      zoom: 1,
-      duration: 0,
-    });
+    expect(reactFlowMock.setCenter).toHaveBeenCalledOnce();
+    const [x, y, options] = reactFlowMock.setCenter.mock.calls[0];
+    expect(x).toBe(550);
+    expect(y).toBe(554);
+    expect(options.duration).toBe(0);
+    expect(options.zoom).toBe(0.5);
+    expect(options.zoom).toBeLessThanOrEqual(0.9);
   });
 
-  it('视口或节点尚未测量时只执行选择', async () => {
-    const { props, user, body } = setupFocus({ width: 0 });
+  it('同一节点连续第二次点击后解除空格聚焦资格', async () => {
+    const { props, user, view, body } = setupFocus({ nodes: [generateNode] });
     await user.click(body);
-    expect(props.onNodeSelect).toHaveBeenCalledExactlyOnceWith(sourceNode);
+    view.rerender(<WorkflowCanvas {...props} selectedNode={generateNode} />);
+    await user.click(body);
+    await user.keyboard(' ');
     expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
   });
 
-  it('控件、连接点、非主键、合成点击和组合键都不触发聚焦', async () => {
+  it('聚焦提示词输入框时按空格保持输入，失焦后也不再触发空格聚焦直到重新选回', async () => {
+    const { props, user, view, body } = setupFocus({ nodes: [generateNode] });
+    await user.click(body);
+    view.rerender(<WorkflowCanvas {...props} selectedNode={generateNode} />);
+    const promptInput = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '.quick-editor-overlay textarea, .quick-editor-overlay [contenteditable="true"]',
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    fireEvent.focusIn(promptInput);
+    promptInput.focus();
+    fireEvent.keyDown(promptInput, { key: ' ', code: 'Space' });
+    expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
+
+    promptInput.blur();
+    fireEvent.keyDown(window, { key: ' ', code: 'Space' });
+    expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
+
+    // 取消选择后再重新单击节点，恢复首次点击按空格聚焦资格。
+    fireEvent.click(screen.getByTestId('canvas-pane'));
+    view.rerender(<WorkflowCanvas {...props} selectedNode={null} />);
+    await user.click(body);
+    view.rerender(<WorkflowCanvas {...props} selectedNode={generateNode} />);
+    await user.keyboard(' ');
+    expect(reactFlowMock.setCenter).toHaveBeenCalledOnce();
+  });
+
+  it('视口或节点尚未测量时按空格不移动视口', async () => {
+    const { props, user, body } = setupFocus({ width: 0 });
+    await user.click(body);
+    expect(props.onNodeSelect).toHaveBeenCalledExactlyOnceWith(sourceNode);
+    await user.keyboard(' ');
+    expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
+  });
+
+  it('控件、连接点、非主键、合成点击和组合键点击后按空格不触发聚焦', async () => {
     const { user, node } = setupFocus();
     const icon = within(node).getByTestId('node-body-icon');
     await user.click(within(node).getByRole('button', { name: '节点内控件' }));
+    await user.keyboard(' ');
     await user.click(within(node).getByText('节点内交互区域'));
+    await user.keyboard(' ');
     await user.click(within(node).getByText('连接点'));
+    await user.keyboard(' ');
     await user.pointer({ keys: '[MouseRight]', target: icon });
+    await user.keyboard(' ');
     fireEvent.click(icon);
+    await user.keyboard(' ');
     for (const key of ['Control', 'Meta', 'Shift', 'Alt']) {
       await user.keyboard(`{${key}>}`);
       await user.click(icon);
       await user.keyboard(`{/${key}}`);
+      await user.keyboard(' ');
     }
     expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
   });
 
-  it('拖动后即使指针回到原处、框选、取消手势或开始连线，尾随点击也不聚焦', async () => {
+  it('拖动后即使指针回到原处、框选、取消手势或开始连线，按空格也不聚焦', async () => {
     const { user, body } = setupFocus();
     const down = { keys: '[MouseLeft>]', target: body, coords: { x: 20, y: 20 } };
     const up = { keys: '[/MouseLeft]', target: body, coords: { x: 20, y: 20 } };
     await user.pointer([down, { target: body, coords: { x: 45, y: 20 } }, up]);
+    await user.keyboard(' ');
     expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
 
     const pane = screen.getByTestId('canvas-pane');
     fireEvent.pointerEnter(screen.getByRole('region', { name: '工作流画布' }));
     fireEvent.keyDown(pane, { key: 'Tab' });
     await user.pointer([down, up]);
+    await user.keyboard(' ');
     expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
     fireEvent.keyDown(pane, { key: 'Escape' });
 
     await user.pointer(down);
     fireEvent.pointerCancel(body);
     await user.pointer(up);
+    await user.keyboard(' ');
     expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
 
     await user.pointer(down);
@@ -667,14 +696,16 @@ describe('WorkflowCanvas 点击聚焦', () => {
       });
     });
     await user.pointer(up);
+    await user.keyboard(' ');
     expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
   });
 
-  it('已有多选时单击仍走选择回调且不移动视口', async () => {
+  it('已有多选时单击仍走选择回调，且按空格不移动视口', async () => {
     const selectedSource = { ...sourceNode, selected: true };
     const { props, user, body } = setupFocus({ nodes: [selectedSource, generateNode] });
     await user.click(body);
     expect(props.onNodeSelect).toHaveBeenCalledExactlyOnceWith(selectedSource);
+    await user.keyboard(' ');
     expect(reactFlowMock.setCenter).not.toHaveBeenCalled();
   });
 });
@@ -987,6 +1018,18 @@ describe('WorkflowCanvas context menu', () => {
     expect(reactFlowMock.getZoom).toHaveBeenCalledTimes(1);
     expect(reactFlowMock.setCenter).toHaveBeenCalledWith(400, 250, {
       zoom: 0.75,
+      duration: 220,
+    });
+
+    reactFlowMock.setCenter.mockClear();
+    reactFlowMock.getZoom.mockReturnValue(1.5);
+    fireEvent.contextMenu(screen.getByTestId(`canvas-node-${generateNode.id}`), {
+      clientX: 140,
+      clientY: 120,
+    });
+    await user.click(screen.getByRole('menuitem', { name: '定位并居中节点' }));
+    expect(reactFlowMock.setCenter).toHaveBeenCalledWith(400, 250, {
+      zoom: 0.9,
       duration: 220,
     });
   });
@@ -2190,8 +2233,8 @@ describe('WorkflowCanvas context menu', () => {
     await user.click(screen.getByRole('button', { name: '自动适配缩放' }));
 
     expect(reactFlowMock.fitView).toHaveBeenCalledWith({
-      padding: 0.3,
-      maxZoom: 1.1,
+      padding: 0.16,
+      maxZoom: 0.9,
       minZoom: 0.25,
       duration: 220,
     });
@@ -4083,8 +4126,8 @@ describe('WorkflowCanvas 新增节点自动聚焦', () => {
     expect(reactFlowMock.fitView).toHaveBeenCalledWith(
       expect.objectContaining({
         nodes: [{ id: generateNode.id }],
-        padding: 0.4,
-        maxZoom: 1.1,
+        padding: 0.18,
+        maxZoom: 0.9,
         duration: 220,
       }),
     );

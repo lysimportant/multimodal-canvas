@@ -64,11 +64,8 @@ import type { CanvasTheme } from '../state/workspace-preferences';
 import type { AssetFlowNode, FlowEdge } from '../canvas-utils';
 import { getNewNodeDimensions } from '../canvas-utils';
 import { isNodeInViewport } from './viewport-visibility';
-import {
-  CANVAS_MAX_ZOOM,
-  CLICK_FOCUS_ZOOM_THRESHOLD,
-  getCanvasClickFocus,
-} from './canvas-click-focus';
+import { AUTO_FOCUS_MAX_ZOOM, CANVAS_MAX_ZOOM, getCanvasClickFocus } from './canvas-click-focus';
+import { isCanvasShortcutTarget } from '../keyboard-utils';
 import { readCanvasViewport, writeCanvasViewport } from './canvas-viewport-memory';
 import { emptyNodeRunRecords, NodeRunStoreProvider } from './node-run-context';
 import { collectConnectedPromptAssets } from './connected-prompt-assets';
@@ -221,7 +218,7 @@ function isValidCanvasViewport({ x, y, zoom }: Viewport) {
 /** 静态配置不随拖动重建，避免 React Flow 对每个新引用分别广播全图 store。 */
 const FLOW_FIT_VIEW_OPTIONS = {
   padding: 0.16,
-  maxZoom: 1.25,
+  maxZoom: AUTO_FOCUS_MAX_ZOOM,
   minZoom: FIT_VIEW_MIN_ZOOM,
 };
 
@@ -674,8 +671,13 @@ function WorkflowCanvasSession({
       persistViewport();
     };
   }, [flowStore, persistViewport, viewportMemoryKey]);
-  const [focusOnlyNodeId, setFocusOnlyNodeId] = useState<string | null>(null);
   const [recreationDialogNodeId, setRecreationDialogNodeId] = useState<string | null>(null);
+  /** 首次纯左键点击节点（且提示词框未聚焦）后，允许按一次 Space 自动聚焦到该节点。 */
+  const spaceFocusArmedNodeIdRef = useRef<string | null>(null);
+  /** 本次选中周期内已消费空格聚焦（已按空格、已二次点击或已聚焦提示词框）的节点 ID。 */
+  const spaceFocusConsumedNodeIdRef = useRef<string | null>(null);
+  const selectedNodeIdRef = useRef<string | null>(selectedNode?.id ?? null);
+  selectedNodeIdRef.current = selectedNode?.id ?? null;
   /** 发生节点拖动后关闭提示词输入框，松手不再自动弹出，直到用户再次点击节点聚焦时才重新打开。 */
   const [editorClosedByDrag, setEditorClosedByDrag] = useState(false);
   /** 右键选中节点时不弹出下方提示词输入面板，直到用户左键点击节点才恢复。 */
@@ -813,6 +815,7 @@ function WorkflowCanvasSession({
 
   /** 取消库内的指针捕获与自动平移，然后恢复普通画布操作。 */
   const cancelSelectionGesture = useCallback(() => {
+    spaceFocusArmedNodeIdRef.current = null;
     const gesture = selectionGesture.current;
     selectionGesture.current = null;
     tabSelectionActiveRef.current = false;
@@ -1009,9 +1012,15 @@ function WorkflowCanvasSession({
     const prevSelectedId = previousSelectedIdRef.current;
     previousSelectedIdRef.current = nextSelectedId;
     if (nextSelectedId !== prevSelectedId) {
-      setFocusOnlyNodeId((current) => (current === nextSelectedId ? current : null));
+      if (spaceFocusArmedNodeIdRef.current !== nextSelectedId) {
+        spaceFocusArmedNodeIdRef.current = null;
+      }
+      if (spaceFocusConsumedNodeIdRef.current !== nextSelectedId) {
+        spaceFocusConsumedNodeIdRef.current = null;
+      }
     }
     if (isNodeDragging) {
+      spaceFocusArmedNodeIdRef.current = null;
       setEditorClosedByDrag(true);
     } else if (nextSelectedId !== prevSelectedId) {
       if (
@@ -1040,7 +1049,6 @@ function WorkflowCanvasSession({
     !isNodeDragging &&
     !editorClosedByDrag &&
     editorCandidate &&
-    editorCandidate.id !== focusOnlyNodeId &&
     !batchProjection.views.get(editorCandidate.id)?.hidden
       ? editorCandidate
       : null;
@@ -1106,6 +1114,7 @@ function WorkflowCanvasSession({
   /** 连线起点只写 ref；已选输出端起拖时冻结画布顺序的可见选区。 */
   const handleConnectStart = useCallback<OnConnectStart>((_event, params) => {
     clickFocusPress.current = null;
+    spaceFocusArmedNodeIdRef.current = null;
     const { nodes, batchViews } = nodeActionsRef.current;
     const selectedSources =
       params.handleType === 'source'
@@ -1153,11 +1162,14 @@ function WorkflowCanvasSession({
       return;
     }
     focusedRecreationNodeRef.current = null;
+    spaceFocusArmedNodeIdRef.current = null;
+    spaceFocusConsumedNodeIdRef.current = null;
     setContextMenu(null);
     onClearNodeSelection();
   }, [onClearNodeSelection, referenceMessageApi, exitReferencePick]);
   const handleNodeDragStart = useCallback(() => {
     focusedRecreationNodeRef.current = null;
+    spaceFocusArmedNodeIdRef.current = null;
     setEditorClosedByDrag(true);
     suppressNextNodeClickRef.current = true;
     clickFocusPress.current = null;
@@ -1434,7 +1446,9 @@ function WorkflowCanvasSession({
       const focus = viewport
         ? getCanvasClickFocus(bounds, viewport.getBoundingClientRect())
         : undefined;
-      const targetZoom = focus ? Math.max(zoom, focus.zoom) : Math.max(zoom, 1.25);
+      const targetZoom = focus
+        ? Math.min(AUTO_FOCUS_MAX_ZOOM, focus.zoom)
+        : Math.min(AUTO_FOCUS_MAX_ZOOM, zoom);
 
       void setCenter(
         focus ? focus.x : bounds.x + bounds.width / 2,
@@ -1485,7 +1499,7 @@ function WorkflowCanvasSession({
     if (typeof fitView !== 'function') return;
     void fitView({
       padding: 0.16,
-      maxZoom: 1.25,
+      maxZoom: AUTO_FOCUS_MAX_ZOOM,
       minZoom: FIT_VIEW_MIN_ZOOM,
       duration: 220,
     });
@@ -1510,7 +1524,7 @@ function WorkflowCanvasSession({
       void fitView({
         nodes: targetIds.map((id) => ({ id })),
         padding: 0.18,
-        maxZoom: 1.25,
+        maxZoom: AUTO_FOCUS_MAX_ZOOM,
         minZoom: FIT_VIEW_MIN_ZOOM,
         duration: 220,
       });
@@ -1646,7 +1660,7 @@ function WorkflowCanvasSession({
     [clickFocusBlocked],
   );
 
-  const focusClickedNode = useCallback(
+  const focusNodeBySpace = useCallback(
     (nodeId: string) => {
       const zoom = getZoom();
       if (!Number.isFinite(zoom) || zoom <= 0) return false;
@@ -1654,15 +1668,90 @@ function WorkflowCanvasSession({
       if (!viewport) return false;
       const focus = getCanvasClickFocus(getNodesBounds([nodeId]), viewport.getBoundingClientRect());
       if (!focus) return false;
-      const shouldZoomIn = zoom < focus.zoom - 0.05;
-      if (!shouldZoomIn) return false;
       const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-      void setCenter(focus.x, focus.y, { zoom: focus.zoom, duration: reduceMotion ? 0 : 220 });
-      // 仅在极小总览缩放下先纯聚焦不弹编辑器；常规缩放点击直接放大并同步打开编辑。
-      return zoom < CLICK_FOCUS_ZOOM_THRESHOLD;
+      void setCenter(focus.x, focus.y, {
+        zoom: Math.min(AUTO_FOCUS_MAX_ZOOM, focus.zoom),
+        duration: reduceMotion ? 0 : 220,
+      });
+      return true;
     },
     [flowStore, getNodesBounds, getZoom, setCenter],
   );
+
+  useEffect(() => {
+    const consumePromptFocus = (target: EventTarget | null) => {
+      if (!(target instanceof Element)) return;
+      if (
+        !target.closest('.quick-editor-overlay, [role="dialog"], .ant-modal') &&
+        !isCanvasShortcutTarget(target)
+      ) {
+        return;
+      }
+      const affectedId = spaceFocusArmedNodeIdRef.current ?? selectedNodeIdRef.current;
+      if (affectedId) {
+        spaceFocusConsumedNodeIdRef.current = affectedId;
+      }
+      spaceFocusArmedNodeIdRef.current = null;
+    };
+
+    const handleFocusIn = (event: FocusEvent) => {
+      consumePromptFocus(event.target);
+    };
+
+    const handleSpaceFocusKeyDown = (event: KeyboardEvent) => {
+      if (event.code !== 'Space' && event.key !== ' ') return;
+      if (
+        event.repeat ||
+        event.isComposing ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey ||
+        event.shiftKey ||
+        referenceTargetRef.current ||
+        clickFocusBlocked()
+      ) {
+        return;
+      }
+      const armedNodeId = spaceFocusArmedNodeIdRef.current;
+      if (!armedNodeId) return;
+      if (selectedNodeIdRef.current && selectedNodeIdRef.current !== armedNodeId) return;
+
+      const targetElement = event.target instanceof Element ? event.target : null;
+      const activeElement =
+        document.activeElement instanceof Element ? document.activeElement : null;
+      const isBlockedFocus = (element: Element | null) =>
+        Boolean(
+          element &&
+          (element.closest(
+            '.quick-editor-overlay, [role="dialog"], .ant-modal, [role="menu"], [role="listbox"], .ant-tour',
+          ) ||
+            isCanvasShortcutTarget(element)),
+        );
+      if (isBlockedFocus(targetElement) || isBlockedFocus(activeElement)) {
+        spaceFocusArmedNodeIdRef.current = null;
+        spaceFocusConsumedNodeIdRef.current = armedNodeId;
+        return;
+      }
+
+      if (!nodeActionsRef.current.nodes.some((candidate) => candidate.id === armedNodeId)) {
+        spaceFocusArmedNodeIdRef.current = null;
+        return;
+      }
+
+      event.preventDefault();
+      event.stopPropagation();
+      spaceFocusArmedNodeIdRef.current = null;
+      spaceFocusConsumedNodeIdRef.current = armedNodeId;
+      focusNodeBySpace(armedNodeId);
+    };
+
+    document.addEventListener('focusin', handleFocusIn, true);
+    window.addEventListener('keydown', handleSpaceFocusKeyDown, true);
+    return () => {
+      document.removeEventListener('focusin', handleFocusIn, true);
+      window.removeEventListener('keydown', handleSpaceFocusKeyDown, true);
+    };
+  }, [clickFocusBlocked, focusNodeBySpace]);
 
   /** 保持 React Flow 节点包装器的点击回调引用稳定，选择仍交给当前 App 回调。 */
   const handleNodeClick = useCallback(
@@ -1673,14 +1762,23 @@ function WorkflowCanvasSession({
       }
       selectNodeByData(node.data, event);
       const plainClick = consumePlainNodeClick(event, node.id);
-      if (focusOnlyNodeId === node.id) {
-        if (!plainClick) return;
-        setFocusOnlyNodeId(null);
-      } else if (plainClick && focusClickedNode(node.id)) {
-        setFocusOnlyNodeId(node.id);
-        focusedRecreationNodeRef.current = node.id;
-        setRecreationDialogNodeId(null);
-        return;
+      const activeEl = document.activeElement instanceof Element ? document.activeElement : null;
+      const promptOrInputFocused = Boolean(
+        activeEl &&
+        (activeEl.closest('.quick-editor-overlay, [role="dialog"], .ant-modal') ||
+          isCanvasShortcutTarget(activeEl)),
+      );
+      if (!plainClick || promptOrInputFocused) {
+        spaceFocusArmedNodeIdRef.current = null;
+      } else if (
+        spaceFocusArmedNodeIdRef.current === node.id ||
+        spaceFocusConsumedNodeIdRef.current === node.id
+      ) {
+        spaceFocusArmedNodeIdRef.current = null;
+        spaceFocusConsumedNodeIdRef.current = node.id;
+      } else {
+        spaceFocusArmedNodeIdRef.current = node.id;
+        spaceFocusConsumedNodeIdRef.current = null;
       }
       if (event.ctrlKey || event.metaKey || event.shiftKey) return;
       setEditorClosedByDrag(false);
@@ -1695,7 +1793,7 @@ function WorkflowCanvasSession({
         setRecreationDialogNodeId(null);
       }
     },
-    [consumePlainNodeClick, focusClickedNode, focusOnlyNodeId, selectNodeByData],
+    [consumePlainNodeClick, selectNodeByData],
   );
 
   /** App 的内联动作保持最新语义，但不因坐标刷新而广播整个节点树。 */

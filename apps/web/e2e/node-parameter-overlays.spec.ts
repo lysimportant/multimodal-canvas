@@ -391,7 +391,7 @@ for (const presentation of ['快捷', '完整'] as const) {
         .toBe(modelAlias === 'minimax-h3' ? '21:9' : 'adaptive');
       const resolutions = panel.getByRole('group', { name: '视频清晰度', exact: true });
       const options = resolutions.getByRole('button', { name: /^\d+[pk]$/i });
-      await expect(options).toHaveText(['480p', '720p', '768p', '1080p', '2K', '4K']);
+      await expect(options).toHaveText(['360p', '480p', '720p', '768p', '1080p', '2K', '4K']);
       await expect(resolutions).toBeInViewport({ ratio: 1 });
       const optionsFit = await options.evaluateAll((buttons) =>
         buttons.every((button) => button.scrollWidth <= button.clientWidth + 1),
