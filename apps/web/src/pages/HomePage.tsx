@@ -1,6 +1,6 @@
 import type { CanvasDocument } from '@multimodal-canvas/domain';
 import { Button, Input } from '@multimodal-canvas/ui';
-import { Alert, Collapse, Drawer, Dropdown, Modal, Tooltip } from 'antd';
+import { Alert, Collapse, Drawer, Dropdown, Modal, Select, Tooltip } from 'antd';
 import {
   ArrowRight,
   ArrowUp,
@@ -9,6 +9,7 @@ import {
   Compass,
   Copy,
   ExternalLink,
+  FileText,
   FolderOpen,
   GitBranch,
   HelpCircle,
@@ -16,18 +17,20 @@ import {
   Images,
   Layers,
   ListChecks,
+  Loader2,
   LogIn,
   Menu,
   MessageSquare,
   Palette,
   Plus,
+  RefreshCw,
   Search,
   Settings,
   Sparkles,
   Star,
   X,
 } from 'lucide-react';
-import { useMemo, useState, type MouseEvent } from 'react';
+import { useMemo, useRef, useState, type MouseEvent } from 'react';
 
 import { useImeDraft } from '../ime';
 import { AccountMenu, useAccountActions } from '../navigation/AccountMenu';
@@ -36,6 +39,7 @@ import { AppLink, appPaths } from '../routing';
 import { HOME_FAQ_ITEMS } from '../seo/site-content';
 import { useWorkspacePreferences, type CanvasTheme } from '../state/workspace-preferences';
 import { HomeGallery, useHomeGeneratedGallery } from './HomeGallery';
+import { HomeGenerationResults } from './HomeGenerationResults';
 import { HomeImageStudioView } from './HomeImageStudioView';
 import {
   buildComposerCanvasDocument,
@@ -47,6 +51,7 @@ import {
   type HomePublicTemplate,
   type HomeTemplateCategory,
 } from './home-templates';
+import { modelSelectionKey, type HomeImageStudioController } from './use-home-image-studio';
 import './home-faq.css';
 import './home-page.css';
 
@@ -71,6 +76,8 @@ type HomeView = 'studio' | 'imageStudio' | 'assets';
 type HomeTopMode = 'general' | 'drama';
 type TemplateScope = 'public' | 'favorites' | 'works';
 
+const RESOLUTION_OPTIONS = ['', '1K', '2K', '4K'] as const;
+
 export type HomePageProps = {
   /** 当前账户最近打开的项目，只复用现有跳转路径。 */
   continueProject?: HomeProjectItem | null;
@@ -89,6 +96,10 @@ export type HomePageProps = {
   createError?: string | null;
   /** 清除创建错误提示。 */
   onClearCreateError?: () => void;
+  /** 首页直出图片控制器（由 HomeApplication 注入，避免无 Provider 的单测强依赖网络/Query）。 */
+  imageStudio?: HomeImageStudioController;
+  /** 生成完成后递增以刷新我的资产画廊。 */
+  galleryRefreshKey?: number;
 };
 
 function readFavoriteTemplateIds(): string[] {
@@ -201,9 +212,11 @@ export function HomePage({
   creatingCanvas = false,
   createError = null,
   onClearCreateError,
+  imageStudio,
+  galleryRefreshKey = 0,
 }: HomePageProps) {
   const account = useAccountActions();
-  const galleryState = useHomeGeneratedGallery();
+  const galleryState = useHomeGeneratedGallery(galleryRefreshKey);
   const theme = useWorkspacePreferences((state) => state.canvasTheme);
   const setTheme = useWorkspacePreferences((state) => state.setCanvasTheme);
 
@@ -216,6 +229,8 @@ export function HomePage({
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
   const [selectedStyle, setSelectedStyle] = useState<string | null>(null);
   const [aspectRatioIndex, setAspectRatioIndex] = useState(0);
+  const [resolutionIndex, setResolutionIndex] = useState(0);
+  const tempFileInputRef = useRef<HTMLInputElement | null>(null);
   const { bind: composerBinding } = useImeDraft<HTMLTextAreaElement>({
     value: composerText,
     onCommit: setComposerText,
@@ -238,9 +253,20 @@ export function HomePage({
   const [mcpInfoOpen, setMcpInfoOpen] = useState(false);
 
   const activeAspectRatio = HOME_ASPECT_RATIOS[aspectRatioIndex] ?? '16:9';
+  const activeResolution = RESOLUTION_OPTIONS[resolutionIndex] || undefined;
   const selectedTemplate = useMemo(
     () => HOME_PUBLIC_TEMPLATES.find((item) => item.id === selectedTemplateId) ?? null,
     [selectedTemplateId],
+  );
+  const directGenerateMode = Boolean(imageStudio && !selectedTemplate);
+  const modelOptions = useMemo(
+    () =>
+      (imageStudio?.models ?? []).map((model) => ({
+        value: modelSelectionKey(model),
+        label: model.group ? `${model.name} · ${model.group}` : model.name,
+        model,
+      })),
+    [imageStudio?.models],
   );
   const recentProjects = useMemo(() => {
     const list = projects.length > 0 ? projects : continueProject ? [continueProject] : [];
@@ -707,9 +733,11 @@ export function HomePage({
           {activeView === 'imageStudio' ? (
             <HomeImageStudioView
               galleryState={galleryState}
+              imageStudio={imageStudio}
               busy={creatingCanvas}
               onLaunchCanvas={triggerCreateCanvas}
               onBackToStudio={() => selectView('studio')}
+              onNavigate={onNavigate}
             />
           ) : activeView === 'assets' ? (
             <section className="mc-home-assets-view" aria-labelledby="mc-home-assets-title">
@@ -770,18 +798,75 @@ export function HomePage({
                 </div>
 
                 <div className="mc-home-composer" role="region" aria-label="快捷创作台">
+                  <input
+                    ref={tempFileInputRef}
+                    type="file"
+                    multiple
+                    accept="image/*,audio/*,video/*,text/*,.md,.json"
+                    aria-label="选择临时参考文件"
+                    className="mc-home-hidden-file-input"
+                    onChange={(event) => {
+                      const files = event.target.files;
+                      if (files && files.length > 0 && imageStudio) {
+                        void imageStudio.uploadTempFiles(files);
+                      }
+                      event.target.value = '';
+                    }}
+                  />
                   <div className="mc-home-composer-top">
-                    <Tooltip title="新建空白画布">
+                    <Tooltip title={imageStudio ? '上传临时参考文件给模型使用' : '新建空白画布'}>
                       <button
                         type="button"
                         className="mc-home-composer-plus"
-                        aria-label="新建空白画布"
+                        aria-label={imageStudio ? '上传临时参考文件' : '新建空白画布'}
                         disabled={creatingCanvas}
-                        onClick={() => triggerCreateCanvas({ name: '未命名画布' })}
+                        onClick={() => {
+                          if (imageStudio) {
+                            tempFileInputRef.current?.click();
+                          } else {
+                            triggerCreateCanvas({ name: '未命名画布' });
+                          }
+                        }}
                       >
                         <Plus size={16} aria-hidden="true" />
                       </button>
                     </Tooltip>
+
+                    {imageStudio?.tempFiles.map((file) => (
+                      <span
+                        key={file.localId}
+                        className={`mc-home-temp-file-chip is-${file.status}`}
+                        title={file.error ?? file.name}
+                      >
+                        {file.previewUrl ? (
+                          <img
+                            src={file.previewUrl}
+                            alt=""
+                            className="mc-home-temp-file-thumb"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <FileText size={13} aria-hidden="true" />
+                        )}
+                        <span className="mc-home-temp-file-name">{file.name}</span>
+                        {file.status === 'uploading' && (
+                          <span className="mc-home-temp-file-meta">
+                            <Loader2 size={11} className="mc-home-spin" aria-hidden="true" />
+                            {file.progress}%
+                          </span>
+                        )}
+                        {file.status === 'error' && (
+                          <span className="mc-home-temp-file-meta is-error">失败</span>
+                        )}
+                        <button
+                          type="button"
+                          aria-label={`移除参考文件 ${file.name}`}
+                          onClick={() => imageStudio.removeTempFile(file.localId)}
+                        >
+                          <X size={13} aria-hidden="true" />
+                        </button>
+                      </span>
+                    ))}
 
                     {selectedTemplate && (
                       <span className="mc-home-selected-chip">
@@ -815,12 +900,95 @@ export function HomePage({
                     rows={3}
                     className="mc-home-composer-input"
                     aria-label="创作想法或提示词"
-                    placeholder="点「模板」挑一个公开工作流，或直接输入你的画面与分镜想法…"
+                    placeholder={
+                      directGenerateMode
+                        ? '输入画面描述，点击右上上传参考图，选好模型后直接生成图片…'
+                        : '点「模板」挑一个公开工作流，或直接输入你的画面与分镜想法…'
+                    }
                     {...composerBinding}
                   />
 
                   <div className="mc-home-composer-bar">
                     <div className="mc-home-composer-actions">
+                      {imageStudio && (
+                        <div className="mc-home-model-picker">
+                          <Select
+                            className="mc-home-model-select"
+                            aria-label="选择图片模型"
+                            showSearch
+                            optionFilterProp="label"
+                            size="small"
+                            variant="borderless"
+                            loading={imageStudio.modelsLoading}
+                            value={imageStudio.selectedModelKey}
+                            placeholder={
+                              imageStudio.modelsLoading
+                                ? '加载模型…'
+                                : imageStudio.modelsError
+                                  ? '模型加载失败'
+                                  : account?.user
+                                    ? '无可用图片模型'
+                                    : '登录后选模型'
+                            }
+                            popupMatchSelectWidth={280}
+                            options={modelOptions}
+                            onChange={(val) => imageStudio.setSelectedModelKey(val)}
+                            optionRender={(option) => {
+                              const model = option.data.model;
+                              return (
+                                <div className="mc-home-model-option">
+                                  <span className="mc-home-model-option-name">
+                                    {model.recommended && (
+                                      <Star size={11} aria-hidden="true" className="is-rec" />
+                                    )}
+                                    <span>{model.name}</span>
+                                  </span>
+                                  {model.group && (
+                                    <span className="mc-home-model-option-group">
+                                      {model.group}
+                                    </span>
+                                  )}
+                                </div>
+                              );
+                            }}
+                            notFoundContent={
+                              account?.user ? (
+                                <div className="mc-home-model-empty">
+                                  <span>{imageStudio.modelsError ?? '暂无可用图片模型'}</span>
+                                  <AppLink
+                                    to={appPaths.settings()}
+                                    onClick={(event) => onNavigate?.(appPaths.settings(), event)}
+                                  >
+                                    前往设置
+                                  </AppLink>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="mc-home-model-login-btn"
+                                  onClick={() => account?.onRequestLogin()}
+                                >
+                                  登录后加载模型
+                                </button>
+                              )
+                            }
+                          />
+                          {account?.user && (
+                            <Tooltip title="刷新模型列表">
+                              <button
+                                type="button"
+                                className="mc-home-model-refresh"
+                                aria-label="刷新模型列表"
+                                disabled={imageStudio.modelsLoading}
+                                onClick={imageStudio.refreshModels}
+                              >
+                                <RefreshCw size={12} aria-hidden="true" />
+                              </button>
+                            </Tooltip>
+                          )}
+                        </div>
+                      )}
+
                       <Dropdown menu={{ items: quickTemplateItems }} trigger={['click']}>
                         <button type="button" className="mc-home-tool-btn">
                           <Sparkles size={14} aria-hidden="true" />
@@ -854,25 +1022,88 @@ export function HomePage({
                       >
                         <span>{activeAspectRatio}</span>
                       </button>
+
+                      {imageStudio && (
+                        <button
+                          type="button"
+                          className="mc-home-tool-btn"
+                          aria-label={`切换分辨率，当前 ${activeResolution ?? '默认分辨率'}`}
+                          onClick={() =>
+                            setResolutionIndex((idx) => (idx + 1) % RESOLUTION_OPTIONS.length)
+                          }
+                        >
+                          <span>{activeResolution ?? '默认'}</span>
+                        </button>
+                      )}
                     </div>
 
-                    <Tooltip title="创建画布并进入（不自动扣费生成）">
-                      <button
-                        type="button"
-                        className="mc-home-send-btn"
-                        aria-label="创建画布并进入"
-                        disabled={creatingCanvas}
-                        onClick={handleComposerSubmit}
-                      >
-                        <ArrowUp size={16} aria-hidden="true" />
-                      </button>
-                    </Tooltip>
+                    {directGenerateMode && imageStudio ? (
+                      <Tooltip title="使用所选模型直接生成图片">
+                        <button
+                          type="button"
+                          className="mc-home-send-btn"
+                          aria-label="生成图片"
+                          disabled={imageStudio.submitting}
+                          onClick={() => {
+                            void imageStudio.generateImage({
+                              prompt: composerText,
+                              styleLabel: selectedStyle,
+                              aspectRatio: activeAspectRatio,
+                              resolution: activeResolution,
+                            });
+                          }}
+                        >
+                          {imageStudio.submitting ? (
+                            <Loader2 size={16} className="mc-home-spin" aria-hidden="true" />
+                          ) : (
+                            <ArrowUp size={16} aria-hidden="true" />
+                          )}
+                        </button>
+                      </Tooltip>
+                    ) : (
+                      <Tooltip title="创建画布并进入（不自动扣费生成）">
+                        <button
+                          type="button"
+                          className="mc-home-send-btn"
+                          aria-label="创建画布并进入"
+                          disabled={creatingCanvas}
+                          onClick={handleComposerSubmit}
+                        >
+                          <ArrowUp size={16} aria-hidden="true" />
+                        </button>
+                      </Tooltip>
+                    )}
                   </div>
                 </div>
 
+                {imageStudio?.submitError && (
+                  <Alert
+                    className="mc-home-alert"
+                    type="error"
+                    showIcon
+                    title={imageStudio.submitError}
+                    closable={{
+                      'aria-label': '关闭生成错误提示',
+                      onClose: imageStudio.clearSubmitError,
+                    }}
+                  />
+                )}
+
                 <p className="mc-home-safe-note">
-                  仅创建项目与预设节点，进入画布确认模型后手动点击运行才会扣费。
+                  {directGenerateMode
+                    ? '点击发送将使用所选模型直接生成图片（按上游计费）；选择「模板」后发送则创建工作流画布。'
+                    : '仅创建项目与预设节点，进入画布确认模型后手动点击运行才会扣费。'}
                 </p>
+
+                {imageStudio && imageStudio.jobs.length > 0 && (
+                  <HomeGenerationResults
+                    jobs={imageStudio.jobs}
+                    onUseAsReference={(asset) => imageStudio.attachExistingAsset(asset)}
+                    onCancelJob={(runId) => void imageStudio.cancelJob(runId)}
+                    onRemoveJob={imageStudio.removeJob}
+                    onNavigate={onNavigate}
+                  />
+                )}
               </section>
 
               <section

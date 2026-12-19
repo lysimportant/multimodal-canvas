@@ -12,6 +12,7 @@ import {
   workspacePreferenceDefaults,
 } from '../state/workspace-preferences';
 import { HomePage } from './HomePage';
+import type { HomeImageStudioController } from './use-home-image-studio';
 
 function makeAccountActions(overrides: Partial<AccountActions> = {}): AccountActions {
   return {
@@ -209,5 +210,93 @@ describe('HomePage', () => {
     fireEvent.click(screen.getByRole('link', { name: '我的项目' }));
     expect(onNavigate).toHaveBeenCalledWith('/workspace', expect.anything());
     expect(window.location.pathname).toBe('/');
+  });
+
+  it('supports direct model image generation, temp reference file upload, and inline results when imageStudio is provided', async () => {
+    const user = userEvent.setup();
+    const uploadTempFiles = vi.fn(async () => undefined);
+    const removeTempFile = vi.fn();
+    const generateImage = vi.fn(async () => true);
+    const setSelectedModelKey = vi.fn();
+    const model = {
+      id: 'flux-schnell',
+      name: 'Flux Schnell',
+      mediaTypes: ['image' as const],
+      group: 'default',
+      credentialId: 'cred-1',
+      available: true,
+      availability: 'available' as const,
+    };
+    const imageStudio: HomeImageStudioController = {
+      models: [model],
+      modelsLoading: false,
+      modelsError: null,
+      selectedModelKey: 'cred-1\u0000flux-schnell',
+      selectedModel: model,
+      setSelectedModelKey,
+      refreshModels: vi.fn(),
+      tempFiles: [
+        {
+          localId: 'tmp-1',
+          name: 'hero.png',
+          mimeType: 'image/png',
+          mediaType: 'image',
+          status: 'ready',
+          progress: 100,
+        },
+      ],
+      uploadTempFiles,
+      attachExistingAsset: vi.fn(),
+      removeTempFile,
+      clearTempFiles: vi.fn(),
+      jobs: [
+        {
+          runId: 'run-1',
+          projectId: 'proj-wb-1',
+          nodeId: 'home_img_1',
+          modelName: 'Flux Schnell',
+          modelAlias: 'flux-schnell',
+          prompt: '雪山日出',
+          aspectRatio: '16:9',
+          status: 'running',
+          progress: 45,
+          createdAt: '2026-12-19T00:00:00.000Z',
+        },
+      ],
+      submitting: false,
+      submitError: null,
+      clearSubmitError: vi.fn(),
+      generateImage,
+      cancelJob: vi.fn(async () => undefined),
+      removeJob: vi.fn(),
+    };
+
+    render(<HomePage imageStudio={imageStudio} />);
+
+    // 临时参考文件芯片渲染与删除
+    expect(screen.getByText('hero.png')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '移除参考文件 hero.png' }));
+    expect(removeTempFile).toHaveBeenCalledWith('tmp-1');
+
+    // + 按钮触发临时文件上传 input
+    const fileInput = screen.getByLabelText('选择临时参考文件') as HTMLInputElement;
+    const sampleFile = new File([new Uint8Array([1, 2, 3])], 'ref.png', { type: 'image/png' });
+    await user.upload(fileInput, sampleFile);
+    expect(uploadTempFiles).toHaveBeenCalledTimes(1);
+
+    // 直接生成图片提交
+    await user.type(screen.getByRole('textbox', { name: '创作想法或提示词' }), '雪山日出');
+    await user.click(screen.getByRole('button', { name: '生成图片' }));
+    expect(generateImage).toHaveBeenCalledWith({
+      prompt: '雪山日出',
+      styleLabel: null,
+      aspectRatio: '16:9',
+      resolution: undefined,
+    });
+
+    // 内嵌结果卡片渲染
+    const results = screen.getByRole('region', { name: '本次生成结果' });
+    expect(within(results).getByText('Flux Schnell')).toBeVisible();
+    expect(within(results).getByText(/生成中 45%/)).toBeVisible();
   });
 });

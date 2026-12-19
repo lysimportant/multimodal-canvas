@@ -1,0 +1,949 @@
+import {
+  normalizeImageOutputParameters,
+  type Asset,
+  type CanvasDocument,
+  type MediaType,
+  type RunRecord,
+} from '@multimodal-canvas/domain';
+import { useQueryClient } from '@tanstack/react-query';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+
+import {
+  apiFetch,
+  getAuthSessionGeneration,
+  readAuthSession,
+  readStoredAuthSession,
+  verifyUnauthorized,
+} from '../auth-client';
+import { submitGenerationRequest } from '../generation-client';
+import { useCustomGroupsModelQuery, usePlatformModelCatalogQuery } from '../query/models';
+import { projectQueryKeys, type ProjectSummary } from '../query/projects';
+import { useCustomApiGroupsStore } from '../state/workspace-preferences';
+import {
+  assertUploadSize,
+  buildUploadCompletePayload,
+  buildUploadInitPayload,
+  resolveCompleteUrl,
+  resolveUploadUrl,
+  sha256Hex,
+  UPLOAD_TIMEOUT_MS,
+  uploadFailureMessage,
+} from '../upload-utils';
+import { API_BASE_URL, type ModelEntry } from '../workspace/contracts';
+
+const WORKBENCH_PROJECT_STORAGE_PREFIX = 'multimodal-canvas:home-workbench-project:';
+const SELECTED_MODEL_STORAGE_PREFIX = 'multimodal-canvas:home-image-model:';
+const WORKBENCH_PROJECT_NAME = '首页工作台出图';
+const RUN_POLL_INTERVAL_MS = 2000;
+
+const DISABLED_CUSTOM_API_GROUPS = {
+  text: { baseUrl: '', apiKey: '', enabled: false },
+  image: { baseUrl: '', apiKey: '', enabled: false },
+  audio: { baseUrl: '', apiKey: '', enabled: false },
+  video: { baseUrl: '', apiKey: '', enabled: false },
+} as const;
+
+export type HomeTempFile = {
+  localId: string;
+  name: string;
+  mimeType: string;
+  mediaType: MediaType;
+  previewUrl?: string;
+  status: 'uploading' | 'ready' | 'error';
+  progress: number;
+  error?: string;
+  asset?: Asset;
+};
+
+export type HomeGenerationJob = {
+  runId: string;
+  projectId: string;
+  nodeId: string;
+  modelName: string;
+  modelAlias: string;
+  prompt: string;
+  aspectRatio?: string;
+  resolution?: string;
+  status: RunRecord['status'];
+  progress: number;
+  error?: string;
+  resultAsset?: Asset;
+  createdAt: string;
+};
+
+export type HomeGenerateImageInput = {
+  prompt: string;
+  styleLabel?: string | null;
+  aspectRatio?: string;
+  resolution?: string;
+};
+
+export type HomeImageStudioController = {
+  models: ModelEntry[];
+  modelsLoading: boolean;
+  modelsError: string | null;
+  selectedModelKey: string | undefined;
+  selectedModel: ModelEntry | null;
+  setSelectedModelKey: (key: string) => void;
+  refreshModels: () => void;
+  tempFiles: HomeTempFile[];
+  uploadTempFiles: (files: FileList | File[]) => Promise<void>;
+  attachExistingAsset: (asset: Asset) => void;
+  removeTempFile: (localId: string) => void;
+  clearTempFiles: () => void;
+  jobs: HomeGenerationJob[];
+  submitting: boolean;
+  submitError: string | null;
+  clearSubmitError: () => void;
+  generateImage: (input: HomeGenerateImageInput) => Promise<boolean>;
+  cancelJob: (runId: string) => Promise<void>;
+  removeJob: (runId: string) => void;
+};
+
+/** 结合凭据 ID 与模型别名生成唯一选择键，区分同名模型的不同分组。 */
+export function modelSelectionKey(model: Pick<ModelEntry, 'id' | 'credentialId'>): string {
+  return `${model.credentialId ?? ''}\u0000${model.id}`;
+}
+
+/** 仅保留可用图片模型，按推荐置顶 → 分组 → 名称排序（与画布选模规则一致）。 */
+export function sortImageModels(models: readonly ModelEntry[]): ModelEntry[] {
+  return models
+    .filter((model) => model.mediaTypes.includes('image') && model.availability !== 'unavailable')
+    .slice()
+    .sort((a, b) => {
+      const aRec = a.recommended === true ? 0 : 1;
+      const bRec = b.recommended === true ? 0 : 1;
+      if (aRec !== bRec) return aRec - bRec;
+      if (aRec === 0 && bRec === 0) {
+        const aOrder = a.recommendedOrder ?? Number.MAX_SAFE_INTEGER;
+        const bOrder = b.recommendedOrder ?? Number.MAX_SAFE_INTEGER;
+        if (aOrder !== bOrder) return aOrder - bOrder;
+      }
+      const groupCompare = (a.group ?? '').localeCompare(b.group ?? '', 'zh-CN');
+      if (groupCompare !== 0) return groupCompare;
+      return a.name.localeCompare(b.name, 'zh-CN');
+    });
+}
+
+function inferMediaType(mimeType: string, fileName: string): MediaType {
+  const lower = mimeType.toLowerCase();
+  if (lower.startsWith('image/')) return 'image';
+  if (lower.startsWith('video/')) return 'video';
+  if (lower.startsWith('audio/')) return 'audio';
+  if (lower.startsWith('text/') || /\.(md|txt|json)$/i.test(fileName)) return 'text';
+  return 'image';
+}
+
+function readLocalStorage(key: string): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalStorage(key: string, value: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // 忽略隐私模式存储限制。
+  }
+}
+
+function removeLocalStorage(key: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // 忽略隐私模式存储限制。
+  }
+}
+
+function buildResultAssetFromRun(run: RunRecord, prompt: string): Asset | undefined {
+  const raw = run.result?.asset;
+  if (!raw?.assetId) return undefined;
+  const version = raw.version ?? 1;
+  return {
+    id: raw.assetId,
+    name: `${prompt.slice(0, 24) || '工作台生成图'}.png`,
+    mediaType: 'image',
+    mimeType: raw.mimeType ?? 'image/png',
+    sizeBytes: raw.sizeBytes ?? 0,
+    latestVersion: version,
+    status: 'ready',
+    contentUrl: raw.contentUrl ?? `/v1/assets/${raw.assetId}/versions/${version}/content`,
+    tags: [],
+    metadata: raw.metadata,
+  };
+}
+
+function isTerminalStatus(status: RunRecord['status']): boolean {
+  return status === 'succeeded' || status === 'failed' || status === 'cancelled';
+}
+
+function makeUniqueId(prefix: string, seqRef: { current: number }): string {
+  seqRef.current += 1;
+  return `${prefix}_${Date.now()}_${seqRef.current}`;
+}
+
+async function readFileBytes(file: File): Promise<Uint8Array<ArrayBuffer>> {
+  const buffer =
+    typeof file.arrayBuffer === 'function'
+      ? await file.arrayBuffer()
+      : await new Response(file).arrayBuffer();
+  return new Uint8Array(buffer);
+}
+
+async function uploadSingleTempFile(
+  file: File,
+  signal: AbortSignal,
+  onProgress: (percent: number) => void,
+): Promise<Asset> {
+  assertUploadSize(file);
+  const content = await readFileBytes(file);
+  const sha256 = await sha256Hex(content);
+  const uploadSignal = () => AbortSignal.any([signal, AbortSignal.timeout(UPLOAD_TIMEOUT_MS)]);
+  const mimeType = file.type || 'application/octet-stream';
+  const metadata = {
+    name: file.name,
+    mimeType,
+    sizeBytes: content.byteLength,
+    sha256,
+  };
+
+  const initResponse = await apiFetch(`${API_BASE_URL}/v1/assets/uploads/init`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(buildUploadInitPayload(metadata)),
+    signal: uploadSignal(),
+  });
+  const initResult = (await initResponse.json().catch(() => ({}))) as {
+    uploadId?: string;
+    uploadUrl?: string;
+    completeUrl?: string;
+    error?: string;
+  };
+  if (
+    !initResponse.ok ||
+    !initResult.uploadId ||
+    !initResult.uploadUrl ||
+    !initResult.completeUrl
+  ) {
+    throw new Error(uploadFailureMessage(file.name, initResponse.status, initResult.error));
+  }
+
+  const uploadUrl = resolveUploadUrl(initResult.uploadUrl, API_BASE_URL);
+  const uploadGeneration = getAuthSessionGeneration();
+  const uploadExpiresAt = readStoredAuthSession()?.expiresAt;
+  signal.throwIfAborted();
+
+  if (typeof XMLHttpRequest !== 'undefined') {
+    await new Promise<void>((resolve, reject) => {
+      const request = new XMLHttpRequest();
+      request.open('PUT', uploadUrl);
+      request.withCredentials = true;
+      request.timeout = UPLOAD_TIMEOUT_MS;
+      request.setRequestHeader('content-type', 'application/octet-stream');
+      request.upload.onprogress = (event) => {
+        if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 90));
+      };
+      request.onerror = () => reject(new Error(`${file.name} 上传请求失败`));
+      request.ontimeout = () => reject(new Error(`${file.name} 上传超时，请检查网络后重试`));
+      const abortUpload = () => request.abort();
+      signal.addEventListener('abort', abortUpload, { once: true });
+      request.onabort = () => reject(signal.reason);
+      request.onloadend = () => signal.removeEventListener('abort', abortUpload);
+      request.onload = () => {
+        if (request.status < 200 || request.status >= 300) {
+          if (request.status === 401) {
+            void verifyUnauthorized(API_BASE_URL, uploadGeneration, uploadExpiresAt);
+          }
+          reject(new Error(uploadFailureMessage(file.name, request.status)));
+          return;
+        }
+        onProgress(90);
+        resolve();
+      };
+      request.send(content);
+    });
+  } else {
+    const putResponse = await fetch(uploadUrl, {
+      method: 'PUT',
+      credentials: 'include',
+      headers: { 'content-type': 'application/octet-stream' },
+      body: content,
+      signal: uploadSignal(),
+    });
+    if (!putResponse.ok) {
+      if (putResponse.status === 401) {
+        void verifyUnauthorized(API_BASE_URL, uploadGeneration, uploadExpiresAt);
+      }
+      throw new Error(uploadFailureMessage(file.name, putResponse.status));
+    }
+    onProgress(90);
+  }
+
+  signal.throwIfAborted();
+  const completeResponse = await apiFetch(
+    resolveCompleteUrl(initResult.completeUrl, API_BASE_URL),
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(buildUploadCompletePayload(initResult.uploadId, metadata)),
+      signal: uploadSignal(),
+    },
+  );
+  const completeResult = (await completeResponse.json().catch(() => ({}))) as {
+    asset?: Asset;
+    error?: string;
+  };
+  if (!completeResponse.ok || !completeResult.asset) {
+    throw new Error(uploadFailureMessage(file.name, completeResponse.status, completeResult.error));
+  }
+  onProgress(100);
+  return completeResult.asset;
+}
+
+/**
+ * 首页 `/` 直出制图工作台控制器：
+ * - 复用画布的模型目录查询（平台 + 自定义分组），匿名访问不发任何网络请求；
+ * - 支持上传临时参考文件（经既有上传链路写入个人资产库）；
+ * - 生成时写入独立的「首页工作台出图」项目并直接调用既有 `/v1/nodes/:id/runs`，绝不修改用户其他画布或画布组件。
+ */
+export function useHomeImageStudio({
+  userId,
+  onRequestLogin,
+  onRefreshCredits,
+  onGenerationSucceeded,
+}: {
+  userId?: string;
+  onRequestLogin?: () => void;
+  onRefreshCredits?: () => void;
+  onGenerationSucceeded?: () => void;
+}): HomeImageStudioController {
+  const queryClient = useQueryClient();
+  const platformQuery = usePlatformModelCatalogQuery(userId);
+  const rawCustomConfig = useCustomApiGroupsStore((state) => state.config);
+  const customConfig = userId ? rawCustomConfig : DISABLED_CUSTOM_API_GROUPS;
+  const customQueries = useCustomGroupsModelQuery(customConfig);
+
+  const models = useMemo(() => {
+    if (!userId) return [];
+    const merged: ModelEntry[] = [
+      ...(platformQuery.data ?? []),
+      ...customQueries
+        .filter((query) => query.isSuccess && query.data)
+        .flatMap((query) => query.data ?? []),
+    ];
+    return sortImageModels(merged);
+  }, [customQueries, platformQuery.data, userId]);
+
+  const modelsLoading = Boolean(
+    userId && (platformQuery.isLoading || customQueries.some((query) => query.isLoading)),
+  );
+  const modelsError =
+    userId && platformQuery.isError
+      ? platformQuery.error instanceof Error
+        ? platformQuery.error.message
+        : '模型列表加载失败'
+      : null;
+
+  const modelStorageKey = userId ? `${SELECTED_MODEL_STORAGE_PREFIX}${userId}` : undefined;
+  const [selectedKeyState, setSelectedKeyState] = useState<string | undefined>(() =>
+    modelStorageKey ? (readLocalStorage(modelStorageKey) ?? undefined) : undefined,
+  );
+
+  useEffect(() => {
+    setSelectedKeyState(
+      modelStorageKey ? (readLocalStorage(modelStorageKey) ?? undefined) : undefined,
+    );
+  }, [modelStorageKey]);
+
+  const selectedModel = useMemo(() => {
+    if (models.length === 0) return null;
+    if (selectedKeyState) {
+      const matched = models.find((item) => modelSelectionKey(item) === selectedKeyState);
+      if (matched) return matched;
+    }
+    return models[0] ?? null;
+  }, [models, selectedKeyState]);
+
+  const selectedModelKey = selectedModel ? modelSelectionKey(selectedModel) : undefined;
+
+  const setSelectedModelKey = useCallback(
+    (key: string) => {
+      setSelectedKeyState(key);
+      if (modelStorageKey) writeLocalStorage(modelStorageKey, key);
+    },
+    [modelStorageKey],
+  );
+
+  const refreshModels = useCallback(() => {
+    if (!userId) return;
+    void platformQuery.refetch();
+    for (const query of customQueries) {
+      void query.refetch();
+    }
+  }, [customQueries, platformQuery, userId]);
+
+  const seqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const uploadAbortRef = useRef<Map<string, AbortController>>(new Map());
+  const previewUrlsRef = useRef<Set<string>>(new Set());
+  const pollTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const callbacksRef = useRef({ onRequestLogin, onRefreshCredits, onGenerationSucceeded });
+  callbacksRef.current = { onRequestLogin, onRefreshCredits, onGenerationSucceeded };
+
+  const [tempFiles, setTempFiles] = useState<HomeTempFile[]>([]);
+  const [jobs, setJobs] = useState<HomeGenerationJob[]>([]);
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  const revokePreviewUrl = useCallback((url: string | undefined) => {
+    if (!url || !url.startsWith('blob:')) return;
+    if (previewUrlsRef.current.has(url)) {
+      previewUrlsRef.current.delete(url);
+      URL.revokeObjectURL(url);
+    }
+  }, []);
+
+  // 切换账户或卸载时清理所有本地预览 URL、上传请求与轮询定时器。
+  useEffect(() => {
+    mountedRef.current = true;
+    const aborts = uploadAbortRef.current;
+    const previews = previewUrlsRef.current;
+    const timers = pollTimersRef.current;
+    return () => {
+      mountedRef.current = false;
+      for (const controller of aborts.values()) controller.abort();
+      aborts.clear();
+      for (const url of previews) URL.revokeObjectURL(url);
+      previews.clear();
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
+
+  // 账号变化时清空会话相关临时文件与任务列表。
+  const prevUserIdRef = useRef(userId);
+  useEffect(() => {
+    if (prevUserIdRef.current === userId) return;
+    prevUserIdRef.current = userId;
+    for (const controller of uploadAbortRef.current.values()) controller.abort();
+    uploadAbortRef.current.clear();
+    for (const url of previewUrlsRef.current) URL.revokeObjectURL(url);
+    previewUrlsRef.current.clear();
+    for (const timer of pollTimersRef.current.values()) clearTimeout(timer);
+    pollTimersRef.current.clear();
+    setTempFiles([]);
+    setJobs([]);
+    setSubmitError(null);
+  }, [userId]);
+
+  const uploadTempFiles = useCallback(async (files: FileList | File[]) => {
+    const list = Array.from(files);
+    if (list.length === 0) return;
+    if (!readAuthSession()) {
+      callbacksRef.current.onRequestLogin?.();
+      return;
+    }
+    const expectedAuthGeneration = getAuthSessionGeneration();
+    setSubmitError(null);
+
+    await Promise.all(
+      list.map(async (file) => {
+        const localId = makeUniqueId('home_file', seqRef);
+        const mimeType = file.type || 'application/octet-stream';
+        const mediaType = inferMediaType(mimeType, file.name);
+        const previewUrl =
+          mediaType === 'image' && typeof URL.createObjectURL === 'function'
+            ? URL.createObjectURL(file)
+            : undefined;
+        if (previewUrl) previewUrlsRef.current.add(previewUrl);
+
+        const initialEntry: HomeTempFile = {
+          localId,
+          name: file.name,
+          mimeType,
+          mediaType,
+          previewUrl,
+          status: 'uploading',
+          progress: 0,
+        };
+        setTempFiles((current) => [...current, initialEntry]);
+
+        const controller = new AbortController();
+        uploadAbortRef.current.set(localId, controller);
+
+        try {
+          const asset = await uploadSingleTempFile(file, controller.signal, (progress) => {
+            if (
+              !mountedRef.current ||
+              controller.signal.aborted ||
+              getAuthSessionGeneration() !== expectedAuthGeneration
+            ) {
+              return;
+            }
+            setTempFiles((current) =>
+              current.map((item) => (item.localId === localId ? { ...item, progress } : item)),
+            );
+          });
+          if (
+            !mountedRef.current ||
+            controller.signal.aborted ||
+            getAuthSessionGeneration() !== expectedAuthGeneration
+          ) {
+            return;
+          }
+          setTempFiles((current) =>
+            current.map((item) =>
+              item.localId === localId
+                ? { ...item, status: 'ready', progress: 100, asset, error: undefined }
+                : item,
+            ),
+          );
+        } catch (error) {
+          if (!mountedRef.current || controller.signal.aborted) return;
+          const message = error instanceof Error ? error.message : `${file.name} 上传失败`;
+          setTempFiles((current) =>
+            current.map((item) =>
+              item.localId === localId ? { ...item, status: 'error', error: message } : item,
+            ),
+          );
+        } finally {
+          uploadAbortRef.current.delete(localId);
+        }
+      }),
+    );
+  }, []);
+
+  const attachExistingAsset = useCallback((asset: Asset) => {
+    setTempFiles((current) => {
+      const version = asset.latestVersion ?? 1;
+      if (
+        current.some(
+          (item) => item.asset?.id === asset.id && (item.asset?.latestVersion ?? 1) === version,
+        )
+      ) {
+        return current;
+      }
+      return [
+        ...current,
+        {
+          localId: makeUniqueId('home_ref', seqRef),
+          name: asset.name,
+          mimeType: asset.mimeType,
+          mediaType: asset.mediaType,
+          status: 'ready',
+          progress: 100,
+          asset,
+        },
+      ];
+    });
+  }, []);
+
+  const removeTempFile = useCallback(
+    (localId: string) => {
+      const controller = uploadAbortRef.current.get(localId);
+      if (controller) {
+        controller.abort();
+        uploadAbortRef.current.delete(localId);
+      }
+      setTempFiles((current) => {
+        const target = current.find((item) => item.localId === localId);
+        if (target?.previewUrl) revokePreviewUrl(target.previewUrl);
+        return current.filter((item) => item.localId !== localId);
+      });
+    },
+    [revokePreviewUrl],
+  );
+
+  const clearTempFiles = useCallback(() => {
+    for (const controller of uploadAbortRef.current.values()) controller.abort();
+    uploadAbortRef.current.clear();
+    setTempFiles((current) => {
+      for (const item of current) {
+        if (item.previewUrl) revokePreviewUrl(item.previewUrl);
+      }
+      return [];
+    });
+  }, [revokePreviewUrl]);
+
+  const schedulePoll = useCallback((runId: string, prompt: string, authGeneration: number) => {
+    const existing = pollTimersRef.current.get(runId);
+    if (existing) clearTimeout(existing);
+
+    const timer = setTimeout(async () => {
+      pollTimersRef.current.delete(runId);
+      if (!mountedRef.current || getAuthSessionGeneration() !== authGeneration) return;
+      try {
+        const response = await apiFetch(
+          `${API_BASE_URL}/v1/runs/${encodeURIComponent(runId)}`,
+          {},
+          { expectedAuthGeneration: authGeneration },
+        );
+        if (!response.ok) {
+          if (response.status === 404) return;
+          schedulePoll(runId, prompt, authGeneration);
+          return;
+        }
+        const payload = (await response.json().catch(() => ({}))) as { run?: RunRecord };
+        const run = payload.run;
+        if (!run || !mountedRef.current || getAuthSessionGeneration() !== authGeneration) return;
+
+        const resultAsset =
+          run.status === 'succeeded' ? buildResultAssetFromRun(run, prompt) : undefined;
+        setJobs((current) =>
+          current.map((job) =>
+            job.runId === runId
+              ? {
+                  ...job,
+                  status: run.status,
+                  progress: run.progress,
+                  error: run.error,
+                  ...(resultAsset ? { resultAsset } : {}),
+                }
+              : job,
+          ),
+        );
+
+        if (isTerminalStatus(run.status)) {
+          if (run.status === 'succeeded') {
+            callbacksRef.current.onRefreshCredits?.();
+            callbacksRef.current.onGenerationSucceeded?.();
+          }
+          return;
+        }
+        schedulePoll(runId, prompt, authGeneration);
+      } catch {
+        if (!mountedRef.current || getAuthSessionGeneration() !== authGeneration) return;
+        schedulePoll(runId, prompt, authGeneration);
+      }
+    }, RUN_POLL_INTERVAL_MS);
+
+    pollTimersRef.current.set(runId, timer);
+  }, []);
+
+  const resolveWorkbenchProject = useCallback(
+    async (
+      currentUserId: string,
+      authGeneration: number,
+    ): Promise<{ projectId: string; canvas: CanvasDocument }> => {
+      const storageKey = `${WORKBENCH_PROJECT_STORAGE_PREFIX}${currentUserId}`;
+      const cachedId = readLocalStorage(storageKey);
+
+      if (cachedId) {
+        const response = await apiFetch(
+          `${API_BASE_URL}/v1/projects/${encodeURIComponent(cachedId)}/canvas`,
+          {},
+          { expectedAuthGeneration: authGeneration },
+        );
+        if (response.ok) {
+          const payload = (await response.json().catch(() => ({}))) as { canvas?: CanvasDocument };
+          if (payload.canvas) {
+            return { projectId: cachedId, canvas: payload.canvas };
+          }
+        }
+        if (response.status === 404 || response.status === 403) {
+          removeLocalStorage(storageKey);
+        } else if (!response.ok) {
+          throw new Error(`工作台项目读取失败（${response.status}）`);
+        }
+      }
+
+      const createResponse = await apiFetch(
+        `${API_BASE_URL}/v1/projects`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ name: WORKBENCH_PROJECT_NAME }),
+        },
+        { expectedAuthGeneration: authGeneration },
+      );
+      const createPayload = (await createResponse.json().catch(() => ({}))) as {
+        project?: ProjectSummary;
+        error?: string;
+      };
+      if (!createResponse.ok || !createPayload.project) {
+        throw new Error(createPayload.error ?? '创建工作台出图项目失败，请稍后重试');
+      }
+      const project = createPayload.project;
+      writeLocalStorage(storageKey, project.id);
+      queryClient.setQueryData<ProjectSummary[]>(projectQueryKeys.list(false), (current = []) => [
+        project,
+        ...current.filter((item) => item.id !== project.id),
+      ]);
+      queryClient.setQueryData(projectQueryKeys.detail(project.id), project);
+      return {
+        projectId: project.id,
+        canvas: { revision: 0, nodes: [], edges: [], groups: [] },
+      };
+    },
+    [queryClient],
+  );
+
+  const generateImage = useCallback(
+    async ({ prompt, styleLabel, aspectRatio, resolution }: HomeGenerateImageInput) => {
+      const session = readAuthSession();
+      if (!session) {
+        callbacksRef.current.onRequestLogin?.();
+        return false;
+      }
+      if (submitting) return false;
+      if (tempFiles.some((item) => item.status === 'uploading')) {
+        setSubmitError('参考文件仍在上传中，请稍候');
+        return false;
+      }
+      if (!selectedModel) {
+        setSubmitError('请先选择一个可用的图片模型（或前往设置配置模型连接）');
+        return false;
+      }
+      const finalPrompt = [prompt.trim(), styleLabel?.trim()].filter(Boolean).join('，');
+      if (!finalPrompt) {
+        setSubmitError('请输入画面提示词后再生成');
+        return false;
+      }
+
+      const authGeneration = getAuthSessionGeneration();
+      const readyAssets = tempFiles
+        .filter(
+          (item): item is HomeTempFile & { asset: Asset } =>
+            item.status === 'ready' && Boolean(item.asset),
+        )
+        .map((item) => item.asset);
+
+      setSubmitting(true);
+      setSubmitError(null);
+
+      try {
+        const buildGraph = (baseCanvas: CanvasDocument) => {
+          const maxY = baseCanvas.nodes.reduce((acc, node) => Math.max(acc, node.position.y), -260);
+          const baseY = baseCanvas.nodes.length === 0 ? 80 : maxY + 340;
+          const targetNodeId = makeUniqueId('home_img', seqRef);
+
+          const sourceNodes = readyAssets.map((asset, index) => ({
+            id: makeUniqueId('home_src', seqRef),
+            type: asset.mediaType,
+            position: { x: 80, y: baseY + index * 220 },
+            data: {
+              label: asset.name.slice(0, 60) || '参考素材',
+              mediaType: asset.mediaType,
+              mode: 'source' as const,
+              assetId: asset.id,
+              assetVersion: asset.latestVersion ?? 1,
+              mimeType: asset.mimeType,
+              enabled: true,
+            },
+          }));
+
+          const rawParams: Record<string, unknown> = {
+            prompt: finalPrompt,
+            ...(aspectRatio ? { aspectRatio } : {}),
+            ...(resolution ? { resolution } : {}),
+          };
+          const parameters = normalizeImageOutputParameters(rawParams, selectedModel.id);
+
+          const generateNode = {
+            id: targetNodeId,
+            type: 'image' as const,
+            position: { x: readyAssets.length > 0 ? 440 : 80, y: baseY },
+            data: {
+              label: finalPrompt.slice(0, 24) || '工作台出图',
+              mediaType: 'image' as const,
+              mode: 'generate' as const,
+              modelAlias: selectedModel.id,
+              ...(selectedModel.credentialId ? { credentialId: selectedModel.credentialId } : {}),
+              prompt: finalPrompt,
+              parameters,
+              enabled: true,
+            },
+          };
+
+          const newEdges = sourceNodes.map((sourceNode, index) => {
+            const asset = readyAssets[index]!;
+            return {
+              id: makeUniqueId('home_edge', seqRef),
+              sourceNodeId: sourceNode.id,
+              targetNodeId,
+              sourceHandle: `output:${asset.mediaType}`,
+              targetHandle: asset.mediaType === 'image' ? 'input:referenceImage' : 'input:content',
+              order: index,
+            };
+          });
+
+          const nextCanvas: CanvasDocument = {
+            revision: baseCanvas.revision,
+            nodes: [...baseCanvas.nodes, ...sourceNodes, generateNode],
+            edges: [...baseCanvas.edges, ...newEdges],
+            groups: baseCanvas.groups ?? [],
+          };
+          return { targetNodeId, parameters, nextCanvas };
+        };
+
+        const patchCanvas = async (projectId: string, canvasDoc: CanvasDocument) => {
+          return apiFetch(
+            `${API_BASE_URL}/v1/projects/${encodeURIComponent(projectId)}/canvas`,
+            {
+              method: 'PATCH',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(canvasDoc),
+            },
+            { expectedAuthGeneration: authGeneration },
+          );
+        };
+
+        const resolved = await resolveWorkbenchProject(session.user.id, authGeneration);
+        let graph = buildGraph(resolved.canvas);
+        let patchResponse = await patchCanvas(resolved.projectId, graph.nextCanvas);
+
+        if (patchResponse.status === 409) {
+          const retryGet = await apiFetch(
+            `${API_BASE_URL}/v1/projects/${encodeURIComponent(resolved.projectId)}/canvas`,
+            {},
+            { expectedAuthGeneration: authGeneration },
+          );
+          const retryPayload = (await retryGet.json().catch(() => ({}))) as {
+            canvas?: CanvasDocument;
+          };
+          if (!retryGet.ok || !retryPayload.canvas) {
+            throw new Error('工作台画布版本冲突，请重试');
+          }
+          graph = buildGraph(retryPayload.canvas);
+          patchResponse = await patchCanvas(resolved.projectId, graph.nextCanvas);
+        }
+
+        const patchResult = (await patchResponse.json().catch(() => ({}))) as {
+          canvas?: CanvasDocument;
+          error?: string;
+        };
+        if (!patchResponse.ok || !patchResult.canvas) {
+          throw new Error(patchResult.error ?? '保存工作台生成节点失败');
+        }
+
+        const savedRevision = patchResult.canvas.revision;
+        const runResponse = await submitGenerationRequest(API_BASE_URL, {
+          path: `/v1/nodes/${encodeURIComponent(graph.targetNodeId)}/runs`,
+          body: {
+            projectId: resolved.projectId,
+            canvasRevision: savedRevision,
+            modelAlias: selectedModel.id,
+            ...(selectedModel.credentialId ? { credentialId: selectedModel.credentialId } : {}),
+            idempotencyKey: `home:${graph.targetNodeId}`,
+            parameters: graph.parameters,
+          },
+        });
+        const runResult = (await runResponse.json().catch(() => ({}))) as {
+          run?: RunRecord;
+          error?: string;
+        };
+        if (!runResponse.ok || !runResult.run) {
+          throw new Error(runResult.error ?? `提交生成失败（${runResponse.status}）`);
+        }
+
+        const run = runResult.run;
+        const resultAsset =
+          run.status === 'succeeded' ? buildResultAssetFromRun(run, finalPrompt) : undefined;
+        const nextJob: HomeGenerationJob = {
+          runId: run.id,
+          projectId: resolved.projectId,
+          nodeId: graph.targetNodeId,
+          modelName: selectedModel.name,
+          modelAlias: selectedModel.id,
+          prompt: finalPrompt,
+          aspectRatio,
+          resolution,
+          status: run.status,
+          progress: run.progress,
+          error: run.error,
+          resultAsset,
+          createdAt: run.createdAt ?? new Date().toISOString(),
+        };
+
+        if (mountedRef.current && getAuthSessionGeneration() === authGeneration) {
+          setJobs((current) => [nextJob, ...current]);
+          if (isTerminalStatus(run.status)) {
+            if (run.status === 'succeeded') {
+              callbacksRef.current.onRefreshCredits?.();
+              callbacksRef.current.onGenerationSucceeded?.();
+            }
+          } else {
+            schedulePoll(run.id, finalPrompt, authGeneration);
+          }
+        }
+        return true;
+      } catch (error) {
+        if (mountedRef.current && getAuthSessionGeneration() === authGeneration) {
+          setSubmitError(error instanceof Error ? error.message : '提交生成失败，请稍后重试');
+        }
+        return false;
+      } finally {
+        if (mountedRef.current) setSubmitting(false);
+      }
+    },
+    [resolveWorkbenchProject, schedulePoll, selectedModel, submitting, tempFiles],
+  );
+
+  const cancelJob = useCallback(async (runId: string) => {
+    const authGeneration = getAuthSessionGeneration();
+    try {
+      const response = await apiFetch(
+        `${API_BASE_URL}/v1/runs/${encodeURIComponent(runId)}/cancel`,
+        { method: 'POST' },
+        { expectedAuthGeneration: authGeneration },
+      );
+      if (!response.ok) return;
+      const payload = (await response.json().catch(() => ({}))) as { run?: RunRecord };
+      const timer = pollTimersRef.current.get(runId);
+      if (timer) {
+        clearTimeout(timer);
+        pollTimersRef.current.delete(runId);
+      }
+      setJobs((current) =>
+        current.map((job) =>
+          job.runId === runId
+            ? {
+                ...job,
+                status: payload.run?.status ?? 'cancelled',
+                progress: payload.run?.progress ?? job.progress,
+              }
+            : job,
+        ),
+      );
+    } catch {
+      // 取消失败不清除已有状态。
+    }
+  }, []);
+
+  const removeJob = useCallback((runId: string) => {
+    const timer = pollTimersRef.current.get(runId);
+    if (timer) {
+      clearTimeout(timer);
+      pollTimersRef.current.delete(runId);
+    }
+    setJobs((current) => current.filter((job) => job.runId !== runId));
+  }, []);
+
+  return {
+    models,
+    modelsLoading,
+    modelsError,
+    selectedModelKey,
+    selectedModel,
+    setSelectedModelKey,
+    refreshModels,
+    tempFiles,
+    uploadTempFiles,
+    attachExistingAsset,
+    removeTempFile,
+    clearTempFiles,
+    jobs,
+    submitting,
+    submitError,
+    clearSubmitError: () => setSubmitError(null),
+    generateImage,
+    cancelJob,
+    removeJob,
+  };
+}

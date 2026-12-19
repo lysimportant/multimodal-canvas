@@ -33,9 +33,15 @@ export type HomeGalleryState = {
 
 type ResolvedHomeGalleryState = HomeGalleryState & { identity: string };
 
-/** 返回认证代次与不可变用户 ID，换号或退出时让旧画廊在同一帧失效。 */
-function homeGallerySessionIdentity(): string {
-  return String(getAuthSessionGeneration()) + ':' + (readAuthSession()?.user.id ?? '');
+/** 返回认证代次、不可变用户 ID 与外部刷新序号，换号或退出时让旧画廊在同一帧失效。 */
+function homeGallerySessionIdentity(refreshKey: number): string {
+  return (
+    String(getAuthSessionGeneration()) +
+    ':' +
+    (readAuthSession()?.user.id ?? '') +
+    ':' +
+    String(refreshKey)
+  );
 }
 
 /** 适配 useSyncExternalStore 的无参数通知签名，不向 React 暴露会话对象。 */
@@ -72,12 +78,13 @@ export function selectHomeGalleryAssets(
  * 读取当前登录用户可见的一页生成媒体，不创建项目、运行或公开分享。
  * 页面卸载、退出和换号会中断请求；身份代次不一致的迟到结果不会进入状态。
  */
-export function useHomeGeneratedGallery(): HomeGalleryState {
-  const identity = useSyncExternalStore(
+export function useHomeGeneratedGallery(refreshKey = 0): HomeGalleryState {
+  const sessionIdentity = useSyncExternalStore(
     subscribeHomeGallerySession,
-    homeGallerySessionIdentity,
-    homeGallerySessionIdentity,
+    () => String(getAuthSessionGeneration()) + ':' + (readAuthSession()?.user.id ?? ''),
+    () => String(getAuthSessionGeneration()) + ':' + (readAuthSession()?.user.id ?? ''),
   );
+  const identity = homeGallerySessionIdentity(refreshKey);
   const userId = readAuthSession()?.user.id;
   const [resolved, setResolved] = useState<ResolvedHomeGalleryState>();
 
@@ -124,7 +131,7 @@ export function useHomeGeneratedGallery(): HomeGalleryState {
       });
 
     return () => controller.abort();
-  }, [identity, userId]);
+  }, [identity, sessionIdentity, userId]);
 
   if (!userId) return { status: 'anonymous', assets: [] };
   if (resolved?.identity !== identity) return { status: 'loading', assets: [] };

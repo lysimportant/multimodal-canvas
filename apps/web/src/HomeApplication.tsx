@@ -5,6 +5,7 @@ import { useCallback, useState } from 'react';
 import { apiFetch, readAuthSession } from './auth-client';
 import { useAccountActions } from './navigation/AccountMenu';
 import { HomePage } from './pages/HomePage';
+import { useHomeImageStudio } from './pages/use-home-image-studio';
 import { projectQueryKeys, useProjectsQuery, type ProjectSummary } from './query/projects';
 import { appPaths, useAppNavigate } from './routing';
 import { readLastProjectId, rememberProject } from './state/last-project';
@@ -30,6 +31,14 @@ export function HomeApplication() {
 
   const [creatingCanvas, setCreatingCanvas] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const [galleryRefreshKey, setGalleryRefreshKey] = useState(0);
+
+  const imageStudio = useHomeImageStudio({
+    userId: user?.id,
+    onRequestLogin: () => accountActions?.onRequestLogin(),
+    onRefreshCredits: () => accountActions?.onRefreshCredits?.(),
+    onGenerationSucceeded: () => setGalleryRefreshKey((current) => current + 1),
+  });
 
   const handleCreateCanvas = useCallback(
     async ({ name, initialCanvas }: HomeCreateCanvasRequest) => {
@@ -107,6 +116,8 @@ export function HomeApplication() {
       creatingCanvas={creatingCanvas}
       createError={createError}
       onClearCreateError={() => setCreateError(null)}
+      imageStudio={imageStudio}
+      galleryRefreshKey={galleryRefreshKey}
     />
   );
 }
