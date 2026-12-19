@@ -1,11 +1,26 @@
-import { readLastProjectId } from './state/last-project';
-import { useAccountActions } from './navigation/AccountMenu';
-import { useProjectsQuery, type ProjectSummary } from './query/projects';
-import { HomePage } from './pages/HomePage';
+import type { CanvasDocument } from '@multimodal-canvas/domain';
+import { useQueryClient } from '@tanstack/react-query';
+import { useCallback, useState } from 'react';
 
-/** 首页只呈现首页内容和最近项目；会话与账户操作由 AppContent 统一提供。 */
+import { apiFetch, readAuthSession } from './auth-client';
+import { useAccountActions } from './navigation/AccountMenu';
+import { HomePage } from './pages/HomePage';
+import { projectQueryKeys, useProjectsQuery, type ProjectSummary } from './query/projects';
+import { appPaths, useAppNavigate } from './routing';
+import { readLastProjectId, rememberProject } from './state/last-project';
+import { API_BASE_URL } from './workspace/contracts';
+
+/** 首页创建画布请求参数；只创建项目与初始文档，绝不自动触发模型生成。 */
+export type HomeCreateCanvasRequest = {
+  name: string;
+  initialCanvas?: CanvasDocument;
+};
+
+/** 首页容器：提供最近项目与安全创建入口，不引入重型画布模块以保持首屏代码分割。 */
 export function HomeApplication() {
   const accountActions = useAccountActions();
+  const navigate = useAppNavigate();
+  const queryClient = useQueryClient();
   const user = accountActions?.user ?? null;
   const projectsQuery = useProjectsQuery(false, Boolean(user));
   const projects = user ? (projectsQuery.data ?? []) : [];
@@ -13,5 +28,85 @@ export function HomeApplication() {
   const continueProject: ProjectSummary | null =
     projects.find((project) => project.id === lastProjectId) ?? projects[0] ?? null;
 
-  return <HomePage continueProject={continueProject} />;
+  const [creatingCanvas, setCreatingCanvas] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+
+  const handleCreateCanvas = useCallback(
+    async ({ name, initialCanvas }: HomeCreateCanvasRequest) => {
+      if (creatingCanvas) return;
+      if (!readAuthSession()) {
+        accountActions?.onRequestLogin();
+        return;
+      }
+
+      const trimmedName = name.trim().slice(0, 120) || '未命名画布';
+      const requestingUserId = readAuthSession()?.user.id;
+      setCreatingCanvas(true);
+      setCreateError(null);
+
+      try {
+        const createResponse = await apiFetch(`${API_BASE_URL}/v1/projects`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ name: trimmedName }),
+        });
+        if (createResponse.status === 401) {
+          accountActions?.onRequestLogin();
+          return;
+        }
+        const createResult = (await createResponse.json().catch(() => ({}))) as {
+          project?: ProjectSummary;
+          error?: string;
+        };
+        if (readAuthSession()?.user.id !== requestingUserId) return;
+        if (!createResponse.ok || !createResult.project) {
+          throw new Error(createResult.error ?? '项目创建失败，请稍后重试');
+        }
+
+        const project = createResult.project;
+
+        // 若携带初始模板/草稿画布，尝试以 revision=0 原子写入；失败时仍允许进入刚建好的空画布。
+        if (initialCanvas && initialCanvas.nodes.length > 0) {
+          try {
+            await apiFetch(`${API_BASE_URL}/v1/projects/${encodeURIComponent(project.id)}/canvas`, {
+              method: 'PATCH',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ ...initialCanvas, revision: 0 }),
+            });
+          } catch {
+            // 保留已创建的项目，避免因网络抖动重复建项目。
+          }
+        }
+
+        if (readAuthSession()?.user.id !== requestingUserId) return;
+        queryClient.setQueryData<ProjectSummary[]>(projectQueryKeys.list(false), (current = []) => [
+          project,
+          ...current.filter((item) => item.id !== project.id),
+        ]);
+        queryClient.setQueryData(projectQueryKeys.detail(project.id), project);
+        rememberProject(project.id);
+        navigate(appPaths.project(project.id));
+      } catch (error) {
+        if (readAuthSession()?.user.id === requestingUserId) {
+          setCreateError(error instanceof Error ? error.message : '项目创建失败，请稍后重试');
+        }
+      } finally {
+        if (!readAuthSession() || readAuthSession()?.user.id === requestingUserId) {
+          setCreatingCanvas(false);
+        }
+      }
+    },
+    [accountActions, creatingCanvas, navigate, queryClient],
+  );
+
+  return (
+    <HomePage
+      continueProject={continueProject}
+      projects={projects}
+      onCreateCanvas={handleCreateCanvas}
+      creatingCanvas={creatingCanvas}
+      createError={createError}
+      onClearCreateError={() => setCreateError(null)}
+    />
+  );
 }

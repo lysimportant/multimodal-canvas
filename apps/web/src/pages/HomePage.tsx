@@ -1,208 +1,1240 @@
-import { Button } from '@multimodal-canvas/ui';
-import { Collapse, Tooltip } from 'antd';
+import type { CanvasDocument } from '@multimodal-canvas/domain';
+import { Button, Input } from '@multimodal-canvas/ui';
+import { Alert, Collapse, Drawer, Dropdown, Modal, Tooltip } from 'antd';
 import {
   ArrowRight,
-  ChevronLeft,
+  ArrowUp,
+  Check,
   ChevronRight,
-  Clapperboard,
-  Layers3,
-  Sparkles,
-  Workflow,
+  Compass,
+  Copy,
+  ExternalLink,
+  FolderOpen,
+  GitBranch,
+  HelpCircle,
+  ImagePlus,
   Images,
-  Play,
-  Type,
+  Layers,
+  ListChecks,
+  LogIn,
+  Menu,
+  MessageSquare,
+  Palette,
+  Plus,
+  Search,
+  Settings,
+  Sparkles,
+  Star,
+  X,
 } from 'lucide-react';
-import { useState } from 'react';
-import { AppLink, appPaths, type AppRoute } from '../routing';
-import { HOME_FAQ_ITEMS } from '../seo/site-content';
-import { HomeDemoMedia } from './HomeDemoMedia';
-import { HomeDemoImage } from './HomeDemoImage';
-import { HomeGallery, useHomeGeneratedGallery } from './HomeGallery';
-import { useHomeMotion } from './HomeMotion';
-import { HomeHeroCopy, type HomeHeroCopyProps } from './HomeHeroCopy';
-import { HomeRevealField } from './HomeRevealField';
-import { homeScenes } from './home-scenes';
-import { PageFrame } from './PageFrame';
-import './home-page.css';
-import './home-faq.css';
+import { useMemo, useState, type MouseEvent } from 'react';
 
-const homeRoute: AppRoute = { id: 'home', pathname: '/' };
-export type HomePageProps = Omit<HomeHeroCopyProps, 'reveal'>;
+import { useImeDraft } from '../ime';
+import { AccountMenu, useAccountActions } from '../navigation/AccountMenu';
+import { UserCreditsBadge } from '../navigation/UserCreditsBadge';
+import { AppLink, appPaths } from '../routing';
+import { HOME_FAQ_ITEMS } from '../seo/site-content';
+import { useWorkspacePreferences, type CanvasTheme } from '../state/workspace-preferences';
+import { HomeGallery, useHomeGeneratedGallery } from './HomeGallery';
+import { HomeImageStudioView } from './HomeImageStudioView';
+import {
+  buildComposerCanvasDocument,
+  buildTemplateCanvasDocument,
+  HOME_ASPECT_RATIOS,
+  HOME_PUBLIC_TEMPLATES,
+  HOME_STYLE_OPTIONS,
+  HOME_TEMPLATE_CATEGORIES,
+  type HomePublicTemplate,
+  type HomeTemplateCategory,
+} from './home-templates';
+import './home-faq.css';
+import './home-page.css';
+
 export const homeFaqItems = HOME_FAQ_ITEMS;
 
-const features = [
-  {
-    icon: Workflow,
-    title: '多模态画布',
-    copy: '接入已授权的 API，用连线组织文字、图片、音频和视频参考。',
-  },
-  {
-    icon: Images,
-    title: '图像与视频生成',
-    copy: '在节点里选模型、调参数，从一张参考图开始设计下一个镜头。',
-  },
-  {
-    icon: Clapperboard,
-    title: '短视频复刻',
-    copy: '先分析原片，再逐个绑定角色与商品，确认后生成新版本。',
-  },
-  {
-    icon: Layers3,
-    title: '提示词与版本管理',
-    copy: '复用提示词 Skill，回看每次生成使用的素材、参数和结果。',
-  },
+const FAVORITE_TEMPLATES_STORAGE_KEY = 'multimodal-canvas:home-favorite-templates';
+
+const THEME_OPTIONS: Array<{ value: CanvasTheme; label: string }> = [
+  { value: 'eye-care', label: '护眼' },
+  { value: 'light', label: '明亮' },
+  { value: 'dark', label: '深色' },
+  { value: 'sepia', label: '暖白' },
+  { value: 'contrast', label: '高对比' },
 ];
 
-export function HomePage({ continueProject, onNavigate }: HomePageProps) {
-  const [motionEnabled, setMotionEnabled] = useState(true);
-  const motionRoot = useHomeMotion(motionEnabled);
-  const galleryState = useHomeGeneratedGallery();
-  const [index, setIndex] = useState(0);
-  const scene = homeScenes[index]!;
-  const changeScene = (delta: number) =>
-    setIndex((current) => (current + delta + homeScenes.length) % homeScenes.length);
+type HomeProjectItem = {
+  id: string;
+  name: string;
+};
+
+type HomeView = 'studio' | 'imageStudio' | 'assets';
+type HomeTopMode = 'general' | 'drama';
+type TemplateScope = 'public' | 'favorites' | 'works';
+
+export type HomePageProps = {
+  /** 当前账户最近打开的项目，只复用现有跳转路径。 */
+  continueProject?: HomeProjectItem | null;
+  /** 当前账户可见的项目列表，侧栏最多展示最近 5 个快捷入口。 */
+  projects?: readonly HomeProjectItem[];
+  /** 站内导航回调，保留外部拦截能力。 */
+  onNavigate?: (href: string, event: MouseEvent<HTMLAnchorElement>) => void;
+  /** 创建项目并写入可选初始画布（不自动触发付费生成）。 */
+  onCreateCanvas?: (payload: {
+    name: string;
+    initialCanvas?: CanvasDocument;
+  }) => void | Promise<void>;
+  /** 是否正在创建新画布项目。 */
+  creatingCanvas?: boolean;
+  /** 项目创建失败时的公开错误提示。 */
+  createError?: string | null;
+  /** 清除创建错误提示。 */
+  onClearCreateError?: () => void;
+};
+
+function readFavoriteTemplateIds(): string[] {
+  if (typeof window === 'undefined') return ['lovetv-guoman-3d-storyboard'];
+  try {
+    const raw = window.localStorage.getItem(FAVORITE_TEMPLATES_STORAGE_KEY);
+    if (raw === null) return ['lovetv-guoman-3d-storyboard'];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((id): id is string => typeof id === 'string');
+  } catch {
+    return [];
+  }
+}
+
+function writeFavoriteTemplateIds(ids: string[]) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(FAVORITE_TEMPLATES_STORAGE_KEY, JSON.stringify(ids));
+  } catch {
+    // 隐私模式或存储禁用不影响模板浏览。
+  }
+}
+
+/** 根据模板真实 nodes/edges 渲染紧凑 SVG 拓扑图，所有字号 >= 12px。 */
+function TemplateTopologySvg({ template }: { template: HomePublicTemplate }) {
+  const layoutNodes = useMemo(() => {
+    const xs = template.nodes.map((node) => node.position.x);
+    const ys = template.nodes.map((node) => node.position.y);
+    const minX = Math.min(...xs);
+    const maxX = Math.max(...xs);
+    const minY = Math.min(...ys);
+    const maxY = Math.max(...ys);
+    const spanX = Math.max(maxX - minX, 1);
+    const spanY = Math.max(maxY - minY, 1);
+    const boxW = 136;
+    const boxH = 38;
+    const map = new Map<
+      string,
+      { x: number; y: number; w: number; h: number; node: (typeof template.nodes)[number] }
+    >();
+    for (const node of template.nodes) {
+      const x =
+        template.nodes.length === 1
+          ? 202
+          : 24 + ((node.position.x - minX) / spanX) * (540 - boxW - 48);
+      const y = minY === maxY ? 64 : 20 + ((node.position.y - minY) / spanY) * (166 - boxH - 40);
+      map.set(node.id, { x, y, w: boxW, h: boxH, node });
+    }
+    return map;
+  }, [template.nodes]);
+
+  const items = Array.from(layoutNodes.values());
 
   return (
-    <PageFrame route={homeRoute} onNavigate={onNavigate} mainClassName="mc-home-page">
-      <div ref={motionRoot} className="mc-home-experience" data-home-motion="static">
-        <section className="mc-home-hero mc-home-hero-immersive" aria-labelledby="mc-home-title">
-          <img
-            className="mc-home-vista"
-            src={scene.src}
-            style={{ objectPosition: scene.focus }}
-            fetchPriority="high"
-            alt=""
+    <svg
+      className="mc-home-topology-svg"
+      viewBox="0 0 540 166"
+      role="img"
+      aria-label={`${template.title}节点结构图`}
+    >
+      {template.edges.map((edge) => {
+        const source = layoutNodes.get(edge.sourceNodeId);
+        const target = layoutNodes.get(edge.targetNodeId);
+        if (!source || !target) return null;
+        const x1 = source.x + source.w;
+        const y1 = source.y + source.h / 2;
+        const x2 = target.x;
+        const y2 = target.y + target.h / 2;
+        const mx = (x1 + x2) / 2;
+        return (
+          <path
+            key={edge.id}
+            d={`M${x1} ${y1} C${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`}
+            className="mc-home-topology-edge"
           />
-          <HomeHeroCopy continueProject={continueProject} onNavigate={onNavigate} />
-          <div className="mc-home-scene-caption">
-            <div className="mc-home-scene-picker" role="group" aria-label="切换首页插画">
-              <button type="button" aria-label="上一幅插画" onClick={() => changeScene(-1)}>
-                <ChevronLeft size={18} />
+        );
+      })}
+      {items.map(({ x, y, w, h, node }) => (
+        <g key={node.id}>
+          <rect
+            x={x}
+            y={y}
+            width={w}
+            height={h}
+            rx={9}
+            className={`mc-home-topology-node${node.mode === 'generate' ? ' is-generate' : ''}`}
+          />
+          <text
+            x={x + w / 2}
+            y={y + h / 2 + 4}
+            textAnchor="middle"
+            fontSize="12"
+            className={`mc-home-topology-label${node.mode === 'generate' ? ' is-generate' : ''}`}
+          >
+            {node.label.length > 9 ? `${node.label.slice(0, 8)}…` : node.label}
+          </text>
+        </g>
+      ))}
+    </svg>
+  );
+}
+
+/** LoveTV 极简点阵工作台首页：左侧窄栏（含制图工作台与最近项目）+ 居中创作台 + 公开模板广场。 */
+export function HomePage({
+  continueProject = null,
+  projects = [],
+  onNavigate,
+  onCreateCanvas,
+  creatingCanvas = false,
+  createError = null,
+  onClearCreateError,
+}: HomePageProps) {
+  const account = useAccountActions();
+  const galleryState = useHomeGeneratedGallery();
+  const theme = useWorkspacePreferences((state) => state.canvasTheme);
+  const setTheme = useWorkspacePreferences((state) => state.setCanvasTheme);
+
+  const [activeView, setActiveView] = useState<HomeView>('studio');
+  const [topMode, setTopMode] = useState<HomeTopMode>('general');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  // 居中创作台状态
+  const [composerText, setComposerText] = useState('');
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
+  const [selectedStyle, setSelectedStyle] = useState<string | null>(null);
+  const [aspectRatioIndex, setAspectRatioIndex] = useState(0);
+  const { bind: composerBinding } = useImeDraft<HTMLTextAreaElement>({
+    value: composerText,
+    onCommit: setComposerText,
+  });
+
+  // 公开模板广场状态
+  const [templateScope, setTemplateScope] = useState<TemplateScope>('public');
+  const [activeCategory, setActiveCategory] = useState<'all' | HomeTemplateCategory>('all');
+  const [templateQuery, setTemplateQuery] = useState('');
+  const [favoriteIds, setFavoriteIds] = useState<string[]>(readFavoriteTemplateIds);
+  const [detailTemplate, setDetailTemplate] = useState<HomePublicTemplate | null>(null);
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
+  const { bind: searchBinding } = useImeDraft<HTMLInputElement>({
+    value: templateQuery,
+    onCommit: setTemplateQuery,
+  });
+
+  // 轻量信息弹窗
+  const [faqOpen, setFaqOpen] = useState(false);
+  const [mcpInfoOpen, setMcpInfoOpen] = useState(false);
+
+  const activeAspectRatio = HOME_ASPECT_RATIOS[aspectRatioIndex] ?? '16:9';
+  const selectedTemplate = useMemo(
+    () => HOME_PUBLIC_TEMPLATES.find((item) => item.id === selectedTemplateId) ?? null,
+    [selectedTemplateId],
+  );
+  const recentProjects = useMemo(() => {
+    const list = projects.length > 0 ? projects : continueProject ? [continueProject] : [];
+    return list.slice(0, 5);
+  }, [continueProject, projects]);
+
+  const filteredTemplates = useMemo(() => {
+    const normalized = templateQuery.trim().toLocaleLowerCase();
+    return HOME_PUBLIC_TEMPLATES.filter((template) => {
+      if (templateScope === 'favorites' && !favoriteIds.includes(template.id)) return false;
+      if (activeCategory !== 'all' && template.category !== activeCategory) return false;
+      if (!normalized) return true;
+      const haystack = [
+        template.title,
+        template.description,
+        template.category,
+        template.kind === 'video' ? '视频' : '图片',
+        template.sourceLabel,
+        ...template.tags,
+      ]
+        .join(' ')
+        .toLocaleLowerCase();
+      return haystack.includes(normalized);
+    });
+  }, [activeCategory, favoriteIds, templateQuery, templateScope]);
+
+  const toggleFavorite = (templateId: string) => {
+    setFavoriteIds((current) => {
+      const next = current.includes(templateId)
+        ? current.filter((id) => id !== templateId)
+        : [...current, templateId];
+      writeFavoriteTemplateIds(next);
+      return next;
+    });
+  };
+
+  const triggerCreateCanvas = (payload: { name: string; initialCanvas?: CanvasDocument }) => {
+    if (onCreateCanvas) {
+      void onCreateCanvas(payload);
+      return;
+    }
+    if (account && !account.user) {
+      account.onRequestLogin();
+    }
+  };
+
+  const handleComposerSubmit = () => {
+    if (creatingCanvas) return;
+    const trimmed = composerText.trim();
+    if (selectedTemplate) {
+      const initialCanvas = buildTemplateCanvasDocument(selectedTemplate, {
+        userPrompt: trimmed,
+        styleLabel: selectedStyle ?? undefined,
+        aspectRatio: activeAspectRatio,
+      });
+      triggerCreateCanvas({ name: selectedTemplate.title, initialCanvas });
+      return;
+    }
+    const initialCanvas = buildComposerCanvasDocument({
+      prompt: trimmed,
+      styleLabel: selectedStyle ?? undefined,
+      aspectRatio: activeAspectRatio,
+      mode: topMode,
+    });
+    const fallbackName =
+      trimmed.slice(0, 20) || (topMode === 'drama' ? '新建短漫剧画布' : '新建灵感画布');
+    triggerCreateCanvas({ name: fallbackName, initialCanvas });
+  };
+
+  const handleCloneTemplate = (template: HomePublicTemplate) => {
+    if (creatingCanvas) return;
+    const initialCanvas = buildTemplateCanvasDocument(template, {
+      userPrompt: composerText.trim() || undefined,
+      styleLabel: selectedStyle ?? undefined,
+      aspectRatio: activeAspectRatio,
+    });
+    setDetailTemplate(null);
+    triggerCreateCanvas({ name: template.title, initialCanvas });
+  };
+
+  const handleFillTemplate = (template: HomePublicTemplate) => {
+    setSelectedTemplateId(template.id);
+    if (!composerText.trim()) {
+      setComposerText(template.promptPattern);
+    }
+    setDetailTemplate(null);
+    setActiveView('studio');
+    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
+  const handleCopyPattern = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedPrompt(true);
+      window.setTimeout(() => setCopiedPrompt(false), 1800);
+    } catch {
+      // 剪贴板受限时不抛出未捕获异常。
+    }
+  };
+
+  const selectView = (view: HomeView) => {
+    setActiveView(view);
+    setMobileMenuOpen(false);
+  };
+
+  const handleTopModeClick = (mode: 'general' | 'drama' | 'imageStudio') => {
+    if (mode === 'imageStudio') {
+      selectView('imageStudio');
+      return;
+    }
+    setTopMode(mode);
+    selectView('studio');
+    if (mode === 'drama') {
+      setActiveCategory('短剧漫剧');
+      setTemplateScope('public');
+    } else if (activeCategory === '短剧漫剧') {
+      setActiveCategory('all');
+    }
+  };
+
+  const themeMenuItems = THEME_OPTIONS.map((option) => ({
+    key: option.value,
+    label: (
+      <span className="mc-home-theme-option">
+        <span>{option.label}</span>
+        {theme === option.value && <Check size={14} aria-hidden="true" />}
+      </span>
+    ),
+    onClick: () => setTheme(option.value),
+  }));
+
+  const quickTemplateItems = HOME_PUBLIC_TEMPLATES.slice(0, 6).map((template) => ({
+    key: template.id,
+    label: (
+      <span className="mc-home-dropdown-row">
+        <span>{template.title}</span>
+        <small>{template.kind === 'video' ? '视频' : '图片'}</small>
+      </span>
+    ),
+    onClick: () => setSelectedTemplateId(template.id),
+  }));
+
+  const quickStyleItems = [
+    {
+      key: '__none__',
+      label: '不预设风格',
+      onClick: () => setSelectedStyle(null),
+    },
+    ...HOME_STYLE_OPTIONS.map((option) => ({
+      key: option,
+      label: (
+        <span className="mc-home-dropdown-row">
+          <span>{option}</span>
+          {selectedStyle === option && <Check size={14} aria-hidden="true" />}
+        </span>
+      ),
+      onClick: () => setSelectedStyle(option),
+    })),
+  ];
+
+  const renderRailContent = (inDrawer = false) => (
+    <div className={`mc-home-rail-inner${inDrawer ? ' is-drawer' : ''}`}>
+      <div className="mc-home-rail-top">
+        <AppLink
+          className="mc-home-brand"
+          to={appPaths.home}
+          aria-label="LoveTV 主页"
+          onClick={(event) => {
+            onNavigate?.(appPaths.home, event);
+            if (!event.defaultPrevented) {
+              setActiveView('studio');
+              setMobileMenuOpen(false);
+            }
+          }}
+        >
+          <img
+            src="/brand/lovetv-mascot.webp"
+            alt=""
+            width={28}
+            height={28}
+            className="mc-home-brand-mark"
+            aria-hidden="true"
+          />
+          <strong>LoveTV</strong>
+        </AppLink>
+
+        <nav className="mc-home-rail-nav" aria-label="工作台导航">
+          <button
+            type="button"
+            className="mc-home-rail-item is-create"
+            disabled={creatingCanvas}
+            onClick={() => {
+              setMobileMenuOpen(false);
+              triggerCreateCanvas({ name: '未命名画布' });
+            }}
+          >
+            <Plus size={16} aria-hidden="true" />
+            <span>新建画布</span>
+          </button>
+
+          <button
+            type="button"
+            className={`mc-home-rail-item${activeView === 'studio' ? ' is-active' : ''}`}
+            aria-current={activeView === 'studio' ? 'page' : undefined}
+            onClick={() => selectView('studio')}
+          >
+            <Compass size={16} aria-hidden="true" />
+            <span>LoveTV 工作台</span>
+          </button>
+
+          <button
+            type="button"
+            className={`mc-home-rail-item is-featured${activeView === 'imageStudio' ? ' is-active' : ''}`}
+            aria-current={activeView === 'imageStudio' ? 'page' : undefined}
+            onClick={() => selectView('imageStudio')}
+          >
+            <ImagePlus size={16} aria-hidden="true" />
+            <span>制图工作台</span>
+            <em className="mc-home-rail-badge">新</em>
+          </button>
+
+          <button
+            type="button"
+            className={`mc-home-rail-item${activeView === 'assets' ? ' is-active' : ''}`}
+            aria-current={activeView === 'assets' ? 'page' : undefined}
+            onClick={() => selectView('assets')}
+          >
+            <Images size={16} aria-hidden="true" />
+            <span>资产</span>
+          </button>
+        </nav>
+
+        <div className="mc-home-rail-section">
+          <AppLink
+            className="mc-home-rail-section-link"
+            to={appPaths.workspace}
+            onClick={(event) => {
+              setMobileMenuOpen(false);
+              onNavigate?.(appPaths.workspace, event);
+            }}
+          >
+            <FolderOpen size={15} aria-hidden="true" />
+            <span>我的项目</span>
+            <ChevronRight size={14} className="mc-home-rail-chevron" aria-hidden="true" />
+          </AppLink>
+
+          {recentProjects.length > 0 && (
+            <div className="mc-home-recent-list" aria-label="最近项目">
+              <span className="mc-home-recent-label">个人</span>
+              {recentProjects.map((project) => {
+                const href = appPaths.project(project.id);
+                return (
+                  <AppLink
+                    key={project.id}
+                    className="mc-home-recent-item"
+                    to={href}
+                    onClick={(event) => {
+                      setMobileMenuOpen(false);
+                      onNavigate?.(href, event);
+                    }}
+                  >
+                    <Layers size={13} aria-hidden="true" />
+                    <span>{project.name}</span>
+                  </AppLink>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="mc-home-rail-footer">
+        <button
+          type="button"
+          className="mc-home-mcp-pill"
+          onClick={() => {
+            setMobileMenuOpen(false);
+            setMcpInfoOpen(true);
+          }}
+        >
+          <span className="mc-home-status-dot" aria-hidden="true" />
+          <span>Canvas MCP 已就绪</span>
+        </button>
+
+        <div className="mc-home-rail-tools">
+          <Tooltip title="常见问题">
+            <button
+              type="button"
+              className="mc-home-rail-icon"
+              aria-label="常见问题"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                setFaqOpen(true);
+              }}
+            >
+              <HelpCircle size={15} aria-hidden="true" />
+            </button>
+          </Tooltip>
+          <Dropdown
+            menu={{ items: themeMenuItems, selectable: true, selectedKeys: [theme] }}
+            trigger={['click']}
+            placement="topLeft"
+          >
+            <button type="button" className="mc-home-rail-icon" aria-label="切换主题">
+              <Palette size={15} aria-hidden="true" />
+            </button>
+          </Dropdown>
+          <Tooltip title="操作日志">
+            <AppLink
+              className="mc-home-rail-icon"
+              to={appPaths.logs}
+              aria-label="操作日志"
+              onClick={(event) => {
+                setMobileMenuOpen(false);
+                onNavigate?.(appPaths.logs, event);
+              }}
+            >
+              <ListChecks size={15} aria-hidden="true" />
+            </AppLink>
+          </Tooltip>
+          <Tooltip title="联系我们">
+            <AppLink
+              className="mc-home-rail-icon"
+              to={appPaths.contact}
+              aria-label="联系我们"
+              onClick={(event) => {
+                setMobileMenuOpen(false);
+                onNavigate?.(appPaths.contact, event);
+              }}
+            >
+              <MessageSquare size={15} aria-hidden="true" />
+            </AppLink>
+          </Tooltip>
+        </div>
+      </div>
+    </div>
+  );
+
+  const continueHref = continueProject ? appPaths.project(continueProject.id) : null;
+
+  return (
+    <div className="mc-home-studio-shell">
+      <a className="mc-skip-link" href="#mc-page-main">
+        跳到主要内容
+      </a>
+
+      <aside className="mc-home-rail" aria-label="侧边导航">
+        {renderRailContent(false)}
+      </aside>
+
+      <Drawer
+        open={mobileMenuOpen}
+        onClose={() => setMobileMenuOpen(false)}
+        placement="left"
+        size={248}
+        closable={false}
+        className="mc-home-mobile-drawer"
+        styles={{ body: { padding: 0 } }}
+      >
+        {renderRailContent(true)}
+      </Drawer>
+
+      <div className="mc-home-workspace">
+        <header className="mc-home-topbar">
+          <div className="mc-home-topbar-left">
+            <button
+              type="button"
+              className="mc-home-mobile-trigger"
+              aria-label="打开主菜单"
+              aria-expanded={mobileMenuOpen}
+              onClick={() => setMobileMenuOpen(true)}
+            >
+              <Menu size={18} aria-hidden="true" />
+            </button>
+
+            <div className="mc-home-mode-tabs" role="tablist" aria-label="工作模式">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeView === 'studio' && topMode === 'general'}
+                className={
+                  activeView === 'studio' && topMode === 'general' ? 'is-active' : undefined
+                }
+                onClick={() => handleTopModeClick('general')}
+              >
+                综合工作台
               </button>
-              <button type="button" aria-label="下一幅插画" onClick={() => changeScene(1)}>
-                <ChevronRight size={18} />
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeView === 'studio' && topMode === 'drama'}
+                className={activeView === 'studio' && topMode === 'drama' ? 'is-active' : undefined}
+                onClick={() => handleTopModeClick('drama')}
+              >
+                短漫剧工作台
               </button>
-              <span aria-live="polite" aria-atomic="true">
-                <b>{String(index + 1).padStart(2, '0')}</b> /{' '}
-                {String(homeScenes.length).padStart(2, '0')}
-                <i />
-                {scene.name}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeView === 'imageStudio'}
+                className={activeView === 'imageStudio' ? 'is-active' : undefined}
+                onClick={() => handleTopModeClick('imageStudio')}
+              >
+                制图工作台
+              </button>
+            </div>
+          </div>
+
+          <div className="mc-home-topbar-right">
+            {account?.user && (
+              <UserCreditsBadge
+                credits={account.credits}
+                refreshing={account.creditsRefreshing}
+                onRefresh={account.onRefreshCredits}
+              />
+            )}
+
+            <Tooltip title="连接与模型设置">
+              <AppLink
+                className="mc-home-topbar-icon"
+                to={appPaths.settings()}
+                aria-label="设置"
+                onClick={(event) => onNavigate?.(appPaths.settings(), event)}
+              >
+                <Settings size={16} aria-hidden="true" />
+              </AppLink>
+            </Tooltip>
+
+            {account ? (
+              <AccountMenu {...account} onNavigate={onNavigate} />
+            ) : (
+              <AppLink
+                className="mc-home-login-pill"
+                to={appPaths.workspace}
+                onClick={(event) => onNavigate?.(appPaths.workspace, event)}
+              >
+                <LogIn size={14} aria-hidden="true" />
+                <span>进入工作台</span>
+              </AppLink>
+            )}
+          </div>
+        </header>
+
+        <main id="mc-page-main" className="mc-home-stage">
+          {createError && (
+            <Alert
+              className="mc-home-alert"
+              type="error"
+              showIcon
+              title={createError}
+              closable={
+                onClearCreateError
+                  ? {
+                      'aria-label': '关闭错误提示',
+                      onClose: onClearCreateError,
+                    }
+                  : undefined
+              }
+            />
+          )}
+
+          {activeView === 'imageStudio' ? (
+            <HomeImageStudioView
+              galleryState={galleryState}
+              busy={creatingCanvas}
+              onLaunchCanvas={triggerCreateCanvas}
+              onBackToStudio={() => selectView('studio')}
+            />
+          ) : activeView === 'assets' ? (
+            <section className="mc-home-assets-view" aria-labelledby="mc-home-assets-title">
+              <div className="mc-home-view-header">
+                <div>
+                  <p className="mc-home-eyebrow">ASSETS</p>
+                  <h1 id="mc-home-assets-title">
+                    {galleryState.status === 'anonymous' ? '灵感画廊' : '我的资产'}
+                  </h1>
+                  <p className="mc-home-view-lead">
+                    {galleryState.status === 'anonymous'
+                      ? '登录后显示当前账户的图片与视频固定版本缩略图。'
+                      : '展示当前账户近期生成结果，可在项目画布中直接复用。'}
+                  </p>
+                </div>
+                <AppLink
+                  className="mc-home-ghost-link"
+                  to={appPaths.workspace}
+                  onClick={(event) => onNavigate?.(appPaths.workspace, event)}
+                >
+                  查看所有项目
+                  <ArrowRight size={15} aria-hidden="true" />
+                </AppLink>
+              </div>
+              <HomeGallery state={galleryState} />
+            </section>
+          ) : (
+            <>
+              <section className="mc-home-hero-block" aria-labelledby="mc-home-title">
+                <div className="mc-home-hero-head">
+                  <div className="mc-home-title-row">
+                    <img
+                      src="/brand/lovetv-mascot.webp"
+                      alt=""
+                      width={34}
+                      height={34}
+                      className="mc-home-title-mark"
+                      aria-hidden="true"
+                    />
+                    <h1 id="mc-home-title">LoveTV</h1>
+                  </div>
+                  <p className="mc-home-subtitle">
+                    {topMode === 'drama'
+                      ? '短漫剧工作台 · 从公开分镜模板开始创作'
+                      : '从模板或灵感开始创作，点击下方卡片预览结构并一键克隆'}
+                  </p>
+                  {continueProject && continueHref && (
+                    <AppLink
+                      className="mc-home-continue-pill"
+                      to={continueHref}
+                      onClick={(event) => onNavigate?.(continueHref, event)}
+                    >
+                      <GitBranch size={14} aria-hidden="true" />
+                      <span>继续「{continueProject.name}」</span>
+                      <ArrowRight size={14} aria-hidden="true" />
+                    </AppLink>
+                  )}
+                </div>
+
+                <div className="mc-home-composer" role="region" aria-label="快捷创作台">
+                  <div className="mc-home-composer-top">
+                    <Tooltip title="新建空白画布">
+                      <button
+                        type="button"
+                        className="mc-home-composer-plus"
+                        aria-label="新建空白画布"
+                        disabled={creatingCanvas}
+                        onClick={() => triggerCreateCanvas({ name: '未命名画布' })}
+                      >
+                        <Plus size={16} aria-hidden="true" />
+                      </button>
+                    </Tooltip>
+
+                    {selectedTemplate && (
+                      <span className="mc-home-selected-chip">
+                        <strong>模板</strong>
+                        <span>{selectedTemplate.title}</span>
+                        <button
+                          type="button"
+                          aria-label="移除已选模板"
+                          onClick={() => setSelectedTemplateId(null)}
+                        >
+                          <X size={13} aria-hidden="true" />
+                        </button>
+                      </span>
+                    )}
+
+                    {selectedStyle && (
+                      <span className="mc-home-selected-chip is-subtle">
+                        <span>{selectedStyle}</span>
+                        <button
+                          type="button"
+                          aria-label="移除风格预设"
+                          onClick={() => setSelectedStyle(null)}
+                        >
+                          <X size={13} aria-hidden="true" />
+                        </button>
+                      </span>
+                    )}
+                  </div>
+
+                  <textarea
+                    rows={3}
+                    className="mc-home-composer-input"
+                    aria-label="创作想法或提示词"
+                    placeholder="点「模板」挑一个公开工作流，或直接输入你的画面与分镜想法…"
+                    {...composerBinding}
+                  />
+
+                  <div className="mc-home-composer-bar">
+                    <div className="mc-home-composer-actions">
+                      <Dropdown menu={{ items: quickTemplateItems }} trigger={['click']}>
+                        <button type="button" className="mc-home-tool-btn">
+                          <Sparkles size={14} aria-hidden="true" />
+                          <span>模板</span>
+                        </button>
+                      </Dropdown>
+
+                      <Dropdown menu={{ items: quickStyleItems }} trigger={['click']}>
+                        <button type="button" className="mc-home-tool-btn">
+                          <Palette size={14} aria-hidden="true" />
+                          <span>{selectedStyle ?? '风格'}</span>
+                        </button>
+                      </Dropdown>
+
+                      <button
+                        type="button"
+                        className="mc-home-tool-btn"
+                        onClick={() => selectView('assets')}
+                      >
+                        <Images size={14} aria-hidden="true" />
+                        <span>资产</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="mc-home-tool-btn"
+                        aria-label={`切换画幅，当前 ${activeAspectRatio}`}
+                        onClick={() =>
+                          setAspectRatioIndex((idx) => (idx + 1) % HOME_ASPECT_RATIOS.length)
+                        }
+                      >
+                        <span>{activeAspectRatio}</span>
+                      </button>
+                    </div>
+
+                    <Tooltip title="创建画布并进入（不自动扣费生成）">
+                      <button
+                        type="button"
+                        className="mc-home-send-btn"
+                        aria-label="创建画布并进入"
+                        disabled={creatingCanvas}
+                        onClick={handleComposerSubmit}
+                      >
+                        <ArrowUp size={16} aria-hidden="true" />
+                      </button>
+                    </Tooltip>
+                  </div>
+                </div>
+
+                <p className="mc-home-safe-note">
+                  仅创建项目与预设节点，进入画布确认模型后手动点击运行才会扣费。
+                </p>
+              </section>
+
+              <section
+                className="mc-home-templates-section"
+                aria-labelledby="mc-home-templates-title"
+              >
+                <div className="mc-home-scope-tabs" role="tablist" aria-label="广场视图">
+                  <button
+                    type="button"
+                    role="tab"
+                    id="mc-home-templates-title"
+                    aria-selected={templateScope === 'public'}
+                    className={templateScope === 'public' ? 'is-active' : undefined}
+                    onClick={() => setTemplateScope('public')}
+                  >
+                    公开模板
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={templateScope === 'favorites'}
+                    className={templateScope === 'favorites' ? 'is-active' : undefined}
+                    onClick={() => setTemplateScope('favorites')}
+                  >
+                    收藏 ({favoriteIds.length})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={templateScope === 'works'}
+                    className={templateScope === 'works' ? 'is-active' : undefined}
+                    onClick={() => setTemplateScope('works')}
+                  >
+                    我的作品
+                  </button>
+                </div>
+
+                {templateScope === 'works' ? (
+                  <div className="mc-home-inline-works">
+                    <HomeGallery state={galleryState} />
+                  </div>
+                ) : (
+                  <>
+                    <div className="mc-home-filter-row">
+                      <div className="mc-home-categories" role="group" aria-label="模板分类">
+                        <button
+                          type="button"
+                          className={`mc-home-cat-chip${activeCategory === 'all' ? ' is-active' : ''}`}
+                          aria-pressed={activeCategory === 'all'}
+                          onClick={() => setActiveCategory('all')}
+                        >
+                          全部
+                        </button>
+                        {HOME_TEMPLATE_CATEGORIES.map((category) => (
+                          <button
+                            key={category}
+                            type="button"
+                            className={`mc-home-cat-chip${activeCategory === category ? ' is-active' : ''}`}
+                            aria-pressed={activeCategory === category}
+                            onClick={() => setActiveCategory(category)}
+                          >
+                            {category}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="mc-home-search-wrap">
+                        <label className="mc-home-search">
+                          <span className="mc-visually-hidden">搜索公开模板</span>
+                          <Input type="search" placeholder="搜索模板 / Skill" {...searchBinding} />
+                          <Search size={14} aria-hidden="true" />
+                        </label>
+                        <Tooltip title="新建空白画布">
+                          <button
+                            type="button"
+                            className="mc-home-circle-add"
+                            aria-label="快速新建画布"
+                            disabled={creatingCanvas}
+                            onClick={() => triggerCreateCanvas({ name: '未命名画布' })}
+                          >
+                            <Plus size={16} aria-hidden="true" />
+                          </button>
+                        </Tooltip>
+                      </div>
+                    </div>
+
+                    {filteredTemplates.length === 0 ? (
+                      <div className="mc-home-empty-templates">
+                        <strong>没有匹配的公开模板</strong>
+                        <span>试试切换分类，或清空搜索关键词。</span>
+                      </div>
+                    ) : (
+                      <div className="mc-home-templates-grid" role="list" aria-label="公开模板列表">
+                        {filteredTemplates.map((template) => {
+                          const isFav = favoriteIds.includes(template.id);
+                          return (
+                            <article
+                              key={template.id}
+                              role="listitem"
+                              className="mc-home-template-card"
+                            >
+                              <div
+                                className="mc-home-template-cover"
+                                style={{
+                                  background: `linear-gradient(135deg, ${template.coverGradient[0]}, ${template.coverGradient[1]})`,
+                                }}
+                                onClick={() => setDetailTemplate(template)}
+                              >
+                                {template.coverSrc && (
+                                  <img
+                                    src={template.coverSrc}
+                                    alt=""
+                                    loading="lazy"
+                                    aria-hidden="true"
+                                  />
+                                )}
+                                <span className="mc-home-template-kind">
+                                  {template.kind === 'video' ? '视频' : '图片'}
+                                </span>
+                              </div>
+
+                              <div className="mc-home-template-body">
+                                <div className="mc-home-template-head">
+                                  <button
+                                    type="button"
+                                    className="mc-home-template-title"
+                                    onClick={() => setDetailTemplate(template)}
+                                  >
+                                    {template.title}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className={`mc-home-fav-btn${isFav ? ' is-active' : ''}`}
+                                    aria-label={
+                                      isFav
+                                        ? `取消收藏 ${template.title}`
+                                        : `收藏 ${template.title}`
+                                    }
+                                    aria-pressed={isFav}
+                                    onClick={() => toggleFavorite(template.id)}
+                                  >
+                                    <Star
+                                      size={14}
+                                      fill={isFav ? 'currentColor' : 'none'}
+                                      aria-hidden="true"
+                                    />
+                                  </button>
+                                </div>
+
+                                <p
+                                  className="mc-home-template-desc"
+                                  onClick={() => setDetailTemplate(template)}
+                                >
+                                  {template.description}
+                                </p>
+
+                                <div className="mc-home-template-meta">
+                                  <span>{template.category}</span>
+                                  <span className="mc-home-template-license">
+                                    {template.license}
+                                  </span>
+                                </div>
+                              </div>
+                            </article>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                )}
+              </section>
+            </>
+          )}
+        </main>
+      </div>
+
+      {/* 公开模板详情弹窗 */}
+      <Modal
+        open={Boolean(detailTemplate)}
+        onCancel={() => {
+          setDetailTemplate(null);
+          setCopiedPrompt(false);
+        }}
+        width={680}
+        footer={null}
+        destroyOnHidden
+        title={
+          detailTemplate ? (
+            <div className="mc-home-modal-title">
+              <span>{detailTemplate.title}</span>
+              <div className="mc-home-modal-badges">
+                <span>{detailTemplate.kind === 'video' ? '视频模板' : '图片模板'}</span>
+                <span>{detailTemplate.category}</span>
+                <span>{detailTemplate.license}</span>
+              </div>
+            </div>
+          ) : null
+        }
+      >
+        {detailTemplate && (
+          <div className="mc-home-modal-body">
+            <p className="mc-home-modal-desc">{detailTemplate.description}</p>
+
+            <div className="mc-home-modal-meta-row">
+              <span>
+                来源：
+                {detailTemplate.sourceRepoUrl ? (
+                  <a
+                    href={detailTemplate.sourceRepoUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="mc-home-source-link"
+                  >
+                    {detailTemplate.sourceLabel}
+                    <ExternalLink size={12} aria-hidden="true" />
+                  </a>
+                ) : (
+                  <strong>{detailTemplate.sourceLabel}</strong>
+                )}
+              </span>
+              <span>
+                {detailTemplate.nodes.length} 节点 · {detailTemplate.edges.length} 连线
               </span>
             </div>
-            <div className="mc-home-motion-control">
-              <Tooltip
-                title={motionEnabled ? '关闭动态效果' : '开启动态效果'}
-                placement="topRight"
-                trigger={['hover', 'focus']}
+
+            <div className="mc-home-modal-block">
+              <div className="mc-home-modal-block-head">
+                <strong>工作流节点结构（脱敏预览）</strong>
+              </div>
+              <div className="mc-home-topology-wrap">
+                <TemplateTopologySvg template={detailTemplate} />
+              </div>
+            </div>
+
+            <div className="mc-home-modal-grid">
+              <div className="mc-home-modal-card">
+                <strong>克隆后需替换的参考槽位</strong>
+                <ul>
+                  {detailTemplate.referenceSlots.map((slot) => (
+                    <li key={slot}>{slot}</li>
+                  ))}
+                </ul>
+              </div>
+              <div className="mc-home-modal-card">
+                <strong>推荐模型（进入画布自选分组）</strong>
+                <div className="mc-home-chip-wrap">
+                  {detailTemplate.models.map((model) => (
+                    <span key={model} className="mc-home-model-tag">
+                      {model}
+                    </span>
+                  ))}
+                </div>
+                <p>不携带原账号凭据与私有素材，手动运行前不会扣费。</p>
+              </div>
+            </div>
+
+            <div className="mc-home-modal-block">
+              <div className="mc-home-modal-block-head">
+                <strong>参考提示词范式</strong>
+                <button
+                  type="button"
+                  className="mc-home-inline-link"
+                  onClick={() => void handleCopyPattern(detailTemplate.promptPattern)}
+                >
+                  {copiedPrompt ? (
+                    <>
+                      <Check size={13} aria-hidden="true" />
+                      已复制
+                    </>
+                  ) : (
+                    <>
+                      <Copy size={13} aria-hidden="true" />
+                      复制范式
+                    </>
+                  )}
+                </button>
+              </div>
+              <pre className="mc-home-prompt-pre">{detailTemplate.promptPattern}</pre>
+            </div>
+
+            <div className="mc-home-modal-actions">
+              <button
+                type="button"
+                className="mc-home-ghost-btn"
+                onClick={() => toggleFavorite(detailTemplate.id)}
               >
+                <Star
+                  size={14}
+                  fill={favoriteIds.includes(detailTemplate.id) ? 'currentColor' : 'none'}
+                  aria-hidden="true"
+                />
+                {favoriteIds.includes(detailTemplate.id) ? '已收藏' : '收藏'}
+              </button>
+              <div className="mc-home-modal-actions-right">
                 <Button
                   type="button"
-                  className="mc-home-icon-action"
-                  aria-label="首页动态效果"
-                  aria-pressed={motionEnabled}
-                  onClick={() => setMotionEnabled((enabled) => !enabled)}
+                  className="mc-home-ghost-btn"
+                  onClick={() => handleFillTemplate(detailTemplate)}
                 >
-                  <Sparkles size={16} aria-hidden="true" />
+                  填入创作框
                 </Button>
-              </Tooltip>
-            </div>
-          </div>
-          <div className="mc-home-reveal-layer" aria-hidden="true" inert>
-            <HomeRevealField scene={scene} />
-            <HomeHeroCopy continueProject={continueProject} reveal />
-          </div>
-          <span className="mc-home-pointer" aria-hidden="true" />
-        </section>
-        <section
-          className="mc-home-capabilities mc-page-container"
-          aria-label="创作功能"
-          data-home-reveal
-        >
-          {features.map(({ icon: Icon, title, copy }, i) => (
-            <article key={title}>
-              <div>
-                <Icon size={25} strokeWidth={1.6} aria-hidden="true" />
-                <span className="mc-home-feature-number">{String(i + 1).padStart(2, '0')}</span>
+                <Button
+                  type="button"
+                  className="mc-home-primary-btn"
+                  disabled={creatingCanvas}
+                  onClick={() => handleCloneTemplate(detailTemplate)}
+                >
+                  <span>克隆到我的画布</span>
+                  <ArrowRight size={15} aria-hidden="true" />
+                </Button>
               </div>
-              <h2>{title}</h2>
-              <p>{copy}</p>
-            </article>
-          ))}
-        </section>
-        <section
-          className="mc-home-workflow-preview mc-page-container"
-          id="home-demo-media"
-          aria-label="多模态生成工作流预览"
-          data-home-reveal
-        >
-          <div className="mc-home-demo-copy">
-            <p className="mc-home-eyebrow">WORKFLOW DEMO</p>
-            <h2>自然观察</h2>
-            <p>从一段描述和一张参考图，构思一支微距短片。</p>
-            <div className="node-prompt">
-              <Type size={17} aria-hidden="true" />
-              自然观察，微距视角。记录花瓣间细微的光影变化。
             </div>
-            <div className="node-image">
-              <HomeDemoImage alt="自然观察演示素材：阳光下的花朵近景" />
-              <span>
-                参考画面<small>960 × 540</small>
-              </span>
-            </div>
-            <a className="node-video" href="#home-demo-video" aria-label="查看自然观察演示视频">
-              <Play size={15} aria-hidden="true" />
-              查看样片 <ArrowRight size={15} aria-hidden="true" />
-            </a>
           </div>
-          <div className="mc-home-player" id="home-demo-video">
-            <HomeDemoMedia />
-            <p>公开素材 · 独立演示，播放不会创建生成任务。</p>
-          </div>
-        </section>
-        <section
-          className="mc-home-gallery-section mc-page-container"
-          aria-labelledby="home-gallery-title"
-          data-home-reveal
-        >
-          <p className="mc-home-eyebrow">GALLERY</p>
-          <h2 id="home-gallery-title">
-            {galleryState.status === 'anonymous' ? '灵感画廊' : '我的作品'}
-          </h2>
-          <HomeGallery state={galleryState} />
-        </section>
-        <section
-          className="mc-home-faq mc-page-container"
-          aria-labelledby="home-faq-title"
-          data-home-reveal
-        >
-          <div className="mc-home-faq-heading">
-            <p className="mc-home-eyebrow">FAQ</p>
-            <h2 id="home-faq-title">常见问题</h2>
-          </div>
-          <Collapse
-            className="mc-home-faq-list"
-            ghost
-            expandIconPlacement="end"
-            items={homeFaqItems.map((item) => ({
-              key: item.question,
-              label: item.question,
-              children: <p>{item.answer}</p>,
-            }))}
-          />
-        </section>
-        <section className="mc-home-final-cta" data-home-reveal>
-          <div className="mc-page-container">
-            <h2>下一帧，由你创作。</h2>
-            <AppLink
-              className="mc-home-primary-action"
-              to={appPaths.workspace}
-              onClick={(event) => onNavigate?.(appPaths.workspace, event)}
-            >
-              查看所有项目 <ArrowRight size={17} aria-hidden="true" />
-            </AppLink>
-          </div>
-        </section>
-      </div>
-    </PageFrame>
+        )}
+      </Modal>
+
+      {/* 常见问题弹窗 */}
+      <Modal
+        open={faqOpen}
+        onCancel={() => setFaqOpen(false)}
+        footer={null}
+        width={620}
+        title="常见问题"
+      >
+        <Collapse
+          className="mc-home-faq-list"
+          ghost
+          expandIconPlacement="end"
+          items={homeFaqItems.map((item) => ({
+            key: item.question,
+            label: item.question,
+            children: <p>{item.answer}</p>,
+          }))}
+        />
+      </Modal>
+
+      {/* Canvas MCP 提示弹窗 */}
+      <Modal
+        open={mcpInfoOpen}
+        onCancel={() => setMcpInfoOpen(false)}
+        footer={null}
+        width={480}
+        title="Canvas MCP 已就绪"
+      >
+        <div className="mc-home-mcp-modal">
+          <p>
+            你可以通过 Canvas MCP 让 AI Agent 读取项目画布、同步角色/场景参考引用并查询运行记录。
+            所有生成仍须明确指令触发，默认不会自动运行。
+          </p>
+          <AppLink
+            className="mc-home-primary-link"
+            to={appPaths.settings()}
+            onClick={(event) => {
+              setMcpInfoOpen(false);
+              onNavigate?.(appPaths.settings(), event);
+            }}
+          >
+            前往设置查看接入信息
+            <ArrowRight size={15} aria-hidden="true" />
+          </AppLink>
+        </div>
+      </Modal>
+    </div>
   );
 }
