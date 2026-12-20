@@ -1,4 +1,5 @@
 import {
+  extractMidjourneyPromptParameters,
   isMidjourneyModel,
   type CanvasDocument,
   type MidjourneyParameters,
@@ -38,7 +39,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { useMemo, useRef, useState, type MouseEvent } from 'react';
+import { useMemo, useRef, useState, type ClipboardEvent, type MouseEvent } from 'react';
 
 import { useImeDraft } from '../ime';
 import { AccountMenu, useAccountActions } from '../navigation/AccountMenu';
@@ -251,6 +252,9 @@ export function HomePage({
     originalPrompt: string;
     rewrittenPrompt: string;
     modelAlias?: string;
+    prevAspectRatio: string;
+    prevMjParams: MidjourneyParameters;
+    syncedMjParams: boolean;
   } | null>(null);
   const [selectedStyle, setSelectedStyle] = useState<string | null>(null);
   const [activeAspectRatio, setActiveAspectRatio] = useState<string>('16:9');
@@ -459,6 +463,66 @@ export function HomePage({
     }
   };
 
+  const extractAndApplyMidjourneyParams = (rawText: string) => {
+    if (!isMjImageModel) {
+      return {
+        text: rawText,
+        synced: false,
+        prevAspectRatio: activeAspectRatio,
+        prevMjParams: mjParams,
+      };
+    }
+    const extracted = extractMidjourneyPromptParameters(rawText);
+    if (!extracted.hasBindings) {
+      return {
+        text: rawText,
+        synced: false,
+        prevAspectRatio: activeAspectRatio,
+        prevMjParams: mjParams,
+      };
+    }
+    const prevAspectRatio = activeAspectRatio;
+    const prevMjParams = mjParams;
+    if (extracted.aspectRatio !== undefined) {
+      setActiveAspectRatio(extracted.aspectRatio);
+    }
+    const nextMj: MidjourneyParameters = { ...mjParams, ...extracted.midjourney };
+    if (extracted.mode !== undefined) {
+      delete nextMj.raw;
+      delete nextMj.resolution;
+      delete nextMj.draft;
+      if (extracted.mode === 'raw') nextMj.raw = true;
+      else if (extracted.mode === 'hd') nextMj.resolution = 'hd';
+      else if (extracted.mode === 'draft') nextMj.draft = true;
+    }
+    setMjParams(nextMj);
+    return {
+      text: extracted.cleanedPrompt,
+      synced: true,
+      prevAspectRatio,
+      prevMjParams,
+    };
+  };
+
+  const handleComposerPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!isMjImageModel) return;
+    const pasted = event.clipboardData?.getData('text/plain') ?? '';
+    if (!pasted) return;
+    const extracted = extractMidjourneyPromptParameters(pasted);
+    if (!extracted.hasBindings) return;
+    event.preventDefault();
+    const target = event.currentTarget;
+    const start = target.selectionStart ?? composerText.length;
+    const end = target.selectionEnd ?? composerText.length;
+    const nextText = `${composerText.slice(0, start)}${extracted.cleanedPrompt}${composerText.slice(end)}`;
+    extractAndApplyMidjourneyParams(pasted);
+    setComposerText(nextText);
+    window.setTimeout(() => {
+      const cursor = start + extracted.cleanedPrompt.length;
+      target.setSelectionRange?.(cursor, cursor);
+    }, 0);
+  };
+
   const handleOptimizePrompt = async () => {
     if (!selectedTemplate || !imageStudio?.optimizePromptWithSkill) return;
     const original = composerText;
@@ -477,12 +541,16 @@ export function HomePage({
       mediaType: activeModelKind,
     });
     if (!result.ok) return;
-    setComposerText(result.prompt);
+    const applied = extractAndApplyMidjourneyParams(result.prompt);
+    setComposerText(applied.text);
     setOptimizedMeta({
       templateId: selectedTemplate.id,
       originalPrompt: original,
-      rewrittenPrompt: result.prompt,
+      rewrittenPrompt: applied.text,
       modelAlias: result.modelAlias,
+      prevAspectRatio: applied.prevAspectRatio,
+      prevMjParams: applied.prevMjParams,
+      syncedMjParams: applied.synced,
     });
     window.setTimeout(() => composerInputRef.current?.focus(), 0);
   };
@@ -490,6 +558,10 @@ export function HomePage({
   const handleUndoOptimize = () => {
     if (!optimizedMeta) return;
     setComposerText(optimizedMeta.originalPrompt);
+    if (optimizedMeta.syncedMjParams) {
+      setActiveAspectRatio(optimizedMeta.prevAspectRatio);
+      setMjParams(optimizedMeta.prevMjParams);
+    }
     setOptimizedMeta(null);
     imageStudio?.clearOptimizeError?.();
     window.setTimeout(() => composerInputRef.current?.focus(), 0);
@@ -1054,7 +1126,9 @@ export function HomePage({
                         <span>
                           已由「{selectedTemplate.title}」
                           {optimizedMeta.modelAlias ? `（${optimizedMeta.modelAlias}）` : ''}
-                          生成新提示词，可直接修改后生成
+                          {optimizedMeta.syncedMjParams
+                            ? '生成新提示词并自动填入 MJ 参数，可直接修改后生成'
+                            : '生成新提示词，可直接修改后生成'}
                         </span>
                         <button
                           type="button"
@@ -1081,6 +1155,7 @@ export function HomePage({
                           : '点「技能」挑一个创作流，或直接输入你的画面与分镜想法…'
                     }
                     {...composerBinding}
+                    onPaste={handleComposerPaste}
                   />
 
                   <div className="mc-home-composer-bar">
@@ -1241,28 +1316,47 @@ export function HomePage({
                       </div>
 
                       {selectedTemplate && imageStudio?.optimizePromptWithSkill && (
-                        <Tooltip
-                          title={
-                            imageStudio.selectedTextModel
-                              ? `使用文本模型 ${imageStudio.selectedTextModel.id} 按当前 Skill 改写输入框提示词`
-                              : '使用默认文本模型按当前 Skill 改写输入框提示词'
-                          }
-                        >
-                          <button
-                            type="button"
-                            className={`mc-home-tool-btn mc-home-optimize-btn${imageStudio.optimizingPrompt ? ' is-loading' : ''}`}
-                            aria-label="优化提示词"
-                            disabled={imageStudio.optimizingPrompt}
-                            onClick={() => void handleOptimizePrompt()}
+                        <div className="mc-home-optimize-group">
+                          {imageStudio.setSelectedTextModelKey && (
+                            <HomeComposerModelPopover
+                              mediaKind="text"
+                              compact
+                              triggerAriaLabel="选择推理模型"
+                              models={imageStudio.textModels ?? []}
+                              selectedModel={imageStudio.selectedTextModel ?? null}
+                              selectedModelKey={imageStudio.selectedTextModelKey}
+                              loading={imageStudio.modelsLoading}
+                              error={imageStudio.modelsError}
+                              signedIn={Boolean(account?.user)}
+                              onSelectModel={(key) => imageStudio.setSelectedTextModelKey?.(key)}
+                              onRefresh={imageStudio.refreshModels}
+                              onRequestLogin={() => account?.onRequestLogin()}
+                              onNavigate={onNavigate}
+                            />
+                          )}
+                          <Tooltip
+                            title={
+                              imageStudio.selectedTextModel
+                                ? `使用推理模型 ${imageStudio.selectedTextModel.id} 按当前 Skill 改写提示词`
+                                : '使用默认推理模型按当前 Skill 改写提示词'
+                            }
                           >
-                            {imageStudio.optimizingPrompt ? (
-                              <Loader2 size={13} className="mc-home-spin" aria-hidden="true" />
-                            ) : (
-                              <Wand2 size={13} aria-hidden="true" />
-                            )}
-                            <span>{imageStudio.optimizingPrompt ? '优化中…' : '优化提示词'}</span>
-                          </button>
-                        </Tooltip>
+                            <button
+                              type="button"
+                              className={`mc-home-tool-btn mc-home-optimize-btn${imageStudio.optimizingPrompt ? ' is-loading' : ''}`}
+                              aria-label="优化提示词"
+                              disabled={imageStudio.optimizingPrompt}
+                              onClick={() => void handleOptimizePrompt()}
+                            >
+                              {imageStudio.optimizingPrompt ? (
+                                <Loader2 size={13} className="mc-home-spin" aria-hidden="true" />
+                              ) : (
+                                <Wand2 size={13} aria-hidden="true" />
+                              )}
+                              <span>{imageStudio.optimizingPrompt ? '优化中…' : '优化提示词'}</span>
+                            </button>
+                          </Tooltip>
+                        </div>
                       )}
 
                       <div className="mc-home-tool-pill-group">

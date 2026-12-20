@@ -1,5 +1,6 @@
 import { Popover } from 'antd';
 import {
+  Bot,
   Check,
   ChevronDown,
   Film,
@@ -16,20 +17,22 @@ import type { ModelEntry } from '../workspace/contracts';
 import { modelSelectionKey } from './use-home-image-studio';
 
 export type HomeComposerModelPopoverProps = {
-  mediaKind: 'image' | 'video';
+  mediaKind: 'text' | 'image' | 'video';
   models: readonly ModelEntry[];
   selectedModel: ModelEntry | null;
   selectedModelKey?: string;
   loading: boolean;
   error: string | null;
   signedIn: boolean;
+  compact?: boolean;
+  triggerAriaLabel?: string;
   onSelectModel: (key: string) => void;
   onRefresh: () => void;
   onRequestLogin?: () => void;
   onNavigate?: (href: string, event: MouseEvent<HTMLAnchorElement>) => void;
 };
 
-/** 首页创作台自定义模型选择器：按图片/视频自动切换，统一 Popover 视觉并支持搜索、分组快筛与刷新。 */
+/** 首页创作台自定义模型选择器：按图片/视频/推理文本自动切换，统一 Popover 视觉并支持搜索、分组快筛与刷新。 */
 export function HomeComposerModelPopover({
   mediaKind,
   models,
@@ -38,6 +41,8 @@ export function HomeComposerModelPopover({
   loading,
   error,
   signedIn,
+  compact = false,
+  triggerAriaLabel,
   onSelectModel,
   onRefresh,
   onRequestLogin,
@@ -53,7 +58,8 @@ export function HomeComposerModelPopover({
   }, [mediaKind]);
 
   const isVideo = mediaKind === 'video';
-  const kindTitle = isVideo ? '视频模型' : '图片模型';
+  const isText = mediaKind === 'text';
+  const kindTitle = isVideo ? '视频模型' : isText ? '推理模型' : '图片模型';
 
   const groups = useMemo(() => {
     const seen = new Set<string>();
@@ -86,9 +92,11 @@ export function HomeComposerModelPopover({
       ? '加载模型…'
       : error
         ? '模型加载失败'
-        : signedIn
-          ? `无可用${kindTitle}`
-          : '登录后选模型';
+        : isText
+          ? '默认推理模型'
+          : signedIn
+            ? `无可用${kindTitle}`
+            : '登录后选模型';
 
   const triggerTitle = selectedModel?.group
     ? `${selectedModel.name} · ${selectedModel.group}`
@@ -108,12 +116,14 @@ export function HomeComposerModelPopover({
         <div
           className="mc-home-model-popover"
           role="region"
-          aria-label={isVideo ? '视频模型列表' : '图片模型列表'}
+          aria-label={isVideo ? '视频模型列表' : isText ? '推理模型列表' : '图片模型列表'}
         >
           <div className="mc-home-model-popover-head">
             <span className="mc-home-model-popover-title">
               {isVideo ? (
                 <Film size={14} className="mc-home-model-kind-icon is-video" aria-hidden="true" />
+              ) : isText ? (
+                <Bot size={14} className="mc-home-model-kind-icon is-text" aria-hidden="true" />
               ) : (
                 <ImageIcon
                   size={14}
@@ -261,8 +271,10 @@ export function HomeComposerModelPopover({
     >
       <button
         type="button"
-        className={`mc-home-model-trigger${open ? ' is-open' : ''}${isVideo ? ' is-video' : ' is-image'}`}
-        aria-label={isVideo ? '选择视频模型' : '选择图片模型'}
+        className={`mc-home-model-trigger${compact ? ' is-compact' : ''}${open ? ' is-open' : ''}${isVideo ? ' is-video' : isText ? ' is-text' : ' is-image'}`}
+        aria-label={
+          triggerAriaLabel ?? (isVideo ? '选择视频模型' : isText ? '选择推理模型' : '选择图片模型')
+        }
         aria-expanded={open}
         title={triggerTitle}
       >
@@ -274,6 +286,8 @@ export function HomeComposerModelPopover({
           />
         ) : isVideo ? (
           <Film size={13} className="mc-home-model-trigger-icon is-video" aria-hidden="true" />
+        ) : isText ? (
+          <Bot size={13} className="mc-home-model-trigger-icon is-text" aria-hidden="true" />
         ) : (
           <ImageIcon size={13} className="mc-home-model-trigger-icon is-image" aria-hidden="true" />
         )}

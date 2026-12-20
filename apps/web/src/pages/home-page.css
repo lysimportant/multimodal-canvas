@@ -4149,6 +4149,41 @@
   white-space: nowrap;
 }
 
+.mc-home-optimize-group {
+  align-items: center;
+  border: 1px solid color-mix(in srgb, var(--mc-accent) 38%, var(--mc-border));
+  border-radius: 9px;
+  display: inline-flex;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--mc-accent) 8%, var(--mc-surface));
+}
+
+.mc-home-optimize-group .mc-home-model-trigger.is-compact {
+  border: 0;
+  border-right: 1px solid color-mix(in srgb, var(--mc-accent) 28%, var(--mc-border));
+  border-radius: 0;
+  background: transparent;
+  padding: 6px 8px;
+  max-width: 146px;
+  min-width: 0;
+  height: auto;
+  font-size: 12px;
+}
+
+.mc-home-optimize-group .mc-home-model-trigger.is-compact .mc-home-model-trigger-name {
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mc-home-optimize-group .mc-home-optimize-btn {
+  border: 0;
+  border-radius: 0;
+  padding: 6px 10px;
+  font-size: 12.5px;
+}
+
 .mc-home-optimize-btn {
   border: 1px solid color-mix(in srgb, var(--mc-accent) 42%, var(--mc-border));
   background: color-mix(in srgb, var(--mc-accent) 12%, var(--mc-surface));

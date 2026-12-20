@@ -901,16 +901,19 @@ describe('HomePage', () => {
     expect(onDeleteProject).toHaveBeenCalledWith({ id: 'proj-1', name: '测试画布一' });
   });
 
-  it('optimizes the homepage prompt with the selected Flagship MJ Skill via LLM and supports undo without double-wrapping', async () => {
+  it('optimizes the homepage prompt with the selected Flagship MJ Skill via LLM, lets user pick reasoning model, auto-fills MJ params, and restores on undo', async () => {
     const user = userEvent.setup();
     const generateImage = vi.fn<HomeImageStudioController['generateImage']>(async () => true);
     const rewrittenMalePrompt =
       'Stylized 3D Chinese anime game CG illustration, donghua character art, waist-up portrait of a handsome young Chinese campus man --ar 3:4 --s 550 --w 0 --c 10 --q 1 --no photorealistic, cosplay, beard, stubble, freckles, moles, tan, bronze, caucasian, pixar';
+    const expectedCleanedPrompt =
+      'Stylized 3D Chinese anime game CG illustration, donghua character art, waist-up portrait of a handsome young Chinese campus man --no photorealistic, cosplay, beard, stubble, freckles, moles, tan, bronze, caucasian, pixar';
     const optimizePromptWithSkill = vi.fn(async () => ({
       ok: true as const,
       prompt: rewrittenMalePrompt,
       modelAlias: 'gpt-5-mini',
     }));
+    const setSelectedTextModelKey = vi.fn();
     const mjModel = {
       id: 'midjourney-v8.2',
       name: 'Midjourney V8.2',
@@ -920,13 +923,37 @@ describe('HomePage', () => {
       available: true,
       availability: 'available' as const,
     };
+    const textModels = [
+      {
+        id: 'gpt-5-mini',
+        name: 'GPT-5 Mini',
+        mediaTypes: ['text' as const],
+        group: 'default',
+        credentialId: 'cred-txt-1',
+        available: true,
+        availability: 'available' as const,
+      },
+      {
+        id: 'claude-sonnet-4.5',
+        name: 'Claude Sonnet 4.5',
+        mediaTypes: ['text' as const],
+        group: 'claude',
+        credentialId: 'cred-txt-2',
+        available: true,
+        availability: 'available' as const,
+      },
+    ];
     const imageStudio: HomeImageStudioController = {
       models: [mjModel],
+      textModels,
       modelsLoading: false,
       modelsError: null,
       selectedModelKey: 'cred-mj-1\u0000midjourney-v8.2',
       selectedModel: mjModel,
       setSelectedModelKey: vi.fn(),
+      selectedTextModelKey: 'cred-txt-1\u0000gpt-5-mini',
+      selectedTextModel: textModels[0]!,
+      setSelectedTextModelKey,
       refreshModels: vi.fn(),
       tempFiles: [],
       uploadTempFiles: vi.fn(async () => undefined),
@@ -946,12 +973,25 @@ describe('HomePage', () => {
       removeJob: vi.fn(),
     };
 
-    render(<HomePage imageStudio={imageStudio} />);
+    render(
+      <AccountProvider value={makeAccountActions()}>
+        <HomePage imageStudio={imageStudio} />
+      </AccountProvider>,
+    );
 
     // 选中「旗舰版 MJ 提示词（国漫白玉 CG）」
     await user.click(screen.getByRole('button', { name: '技能' }));
     const skillPopover = await screen.findByRole('region', { name: '选择技能' });
     await user.click(within(skillPopover).getByRole('button', { name: /旗舰版 MJ 提示词/ }));
+
+    // 可切换用于改写的推理模型
+    await user.click(screen.getByRole('button', { name: '选择推理模型' }));
+    const textModelList = await screen.findByRole('region', { name: '推理模型列表' });
+    await user.click(within(textModelList).getByRole('button', { name: /Claude Sonnet 4\.5/ }));
+    expect(setSelectedTextModelKey).toHaveBeenCalledWith('cred-txt-2\u0000claude-sonnet-4.5');
+
+    const mjTrigger = screen.getByRole('button', { name: '调整 Midjourney 参数' });
+    expect(mjTrigger).toHaveTextContent('MJ · 16:9 · S100 · W0 · C0');
 
     const input = screen.getByRole('textbox', { name: '创作想法或提示词' });
     await user.type(input, '校园男子');
@@ -964,16 +1004,23 @@ describe('HomePage', () => {
       guidance: undefined,
       mediaType: 'image',
     });
-    expect(input).toHaveValue(rewrittenMalePrompt);
+    // 正文保留 --no，--ar/--s/--w/--c/--q 自动拆入 MJ 参数面板
+    expect(input).toHaveValue(expectedCleanedPrompt);
+    expect(mjTrigger).toHaveTextContent('MJ · 3:4 · S550 · W0 · C10');
     expect(screen.getByRole('button', { name: '撤销优化' })).toBeVisible();
 
-    // 直接生成图片时应发送改写后的完整英文提示词，不再重复叠加静态模板
+    // 直接生成图片时发送清理后的正文和自动填入的参数
     await user.click(screen.getByRole('button', { name: '生成图片' }));
     expect(generateImage).toHaveBeenCalledTimes(1);
-    expect(generateImage.mock.calls[0]![0].prompt).toBe(rewrittenMalePrompt);
+    expect(generateImage.mock.calls[0]![0]).toMatchObject({
+      prompt: expectedCleanedPrompt,
+      aspectRatio: '3:4',
+      midjourney: { stylize: 550, weird: 0, chaos: 10, quality: 1 },
+    });
 
-    // 撤销优化可恢复用户输入
+    // 撤销优化可同时恢复用户输入与原 MJ 参数
     await user.click(screen.getByRole('button', { name: '撤销优化' }));
     expect(input).toHaveValue('校园男子');
+    expect(mjTrigger).toHaveTextContent('MJ · 16:9 · S100 · W0 · C0');
   });
 });

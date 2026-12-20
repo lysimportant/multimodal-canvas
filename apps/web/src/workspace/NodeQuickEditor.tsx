@@ -1040,8 +1040,48 @@ export function NodeQuickEditor({
     applyMode: 'direct',
     onSkillChange: (id) => onPromptSkillChange?.(id),
     onApply: (document) => {
-      if (onPromptDocumentChange) onPromptDocumentChange(document);
-      else onPromptChange?.(renderPromptDocument(document));
+      let nextDocument = document;
+      if (showMidjourney && onParametersChange) {
+        let hasAnyBindings = false;
+        let aspectRatio: string | undefined;
+        let mode: 'raw' | 'hd' | 'draft' | 'standard' | undefined;
+        const mjOverrides: Record<string, unknown> = {};
+        const cleanedBlocks = document.blocks.map((block) => {
+          if (block.type !== 'text') return block;
+          const extracted = extractMidjourneyPromptParameters(block.text);
+          if (!extracted.hasBindings) return block;
+          hasAnyBindings = true;
+          if (extracted.aspectRatio !== undefined) aspectRatio = extracted.aspectRatio;
+          Object.assign(mjOverrides, extracted.midjourney);
+          if (extracted.mode !== undefined) mode = extracted.mode;
+          return { ...block, text: extracted.cleanedPrompt };
+        });
+        if (hasAnyBindings) {
+          const next: Record<string, unknown> = { ...parameters };
+          if (aspectRatio !== undefined) applyImageAspectRatio(next, aspectRatio);
+          const existingMj =
+            next.midjourney &&
+            typeof next.midjourney === 'object' &&
+            !Array.isArray(next.midjourney)
+              ? { ...(next.midjourney as Record<string, unknown>) }
+              : {};
+          Object.assign(existingMj, mjOverrides);
+          if (mode !== undefined) {
+            delete existingMj.raw;
+            delete existingMj.resolution;
+            delete existingMj.draft;
+            if (mode === 'raw') existingMj.raw = true;
+            else if (mode === 'hd') existingMj.resolution = 'hd';
+            else if (mode === 'draft') existingMj.draft = true;
+          }
+          if (Object.keys(existingMj).length > 0) next.midjourney = existingMj;
+          else delete next.midjourney;
+          onParametersChange(canonicalImageParameters(next));
+          nextDocument = { ...document, blocks: cleanedBlocks };
+        }
+      }
+      if (onPromptDocumentChange) onPromptDocumentChange(nextDocument);
+      else onPromptChange?.(renderPromptDocument(nextDocument));
     },
     onUndo: (document) => {
       if (onPromptDocumentChange) onPromptDocumentChange(document);
