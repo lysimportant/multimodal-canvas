@@ -233,6 +233,25 @@ describe('useProjectAssets 分页与已知索引', () => {
 });
 
 describe('useProjectAssets 作用域和权限', () => {
+  it('明确删除的 ID 只对当前项目生效，迟到的分页、搜索与快照不能复活该资源', async () => {
+    const hook = renderHook(useProjectAssets, { initialProps: options });
+    const old = hook.result.current;
+    act(() => old.markDeletedAssets(['deleted', 'deleted']));
+    await respond(0, [asset('deleted'), asset('kept')]);
+    act(() => {
+      old.seedAssets([asset('deleted')]);
+      old.upsertAssets([asset('deleted')]);
+    });
+    expect(hook.result.current.deletedAssetIds).toEqual(new Set(['deleted']));
+    expect(hook.result.current.knownAssets).toEqual([asset('kept')]);
+    expect(hook.result.current.pageAssets).toEqual([asset('kept')]);
+    hook.rerender({ ...options, projectId: 'project-b' });
+    act(() => old.markDeletedAssets(['kept']));
+    await respond(1, [asset('kept')]);
+    expect(hook.result.current.deletedAssetIds.size).toBe(0);
+    expect(hook.result.current.knownAssets).toEqual([asset('kept')]);
+  });
+
   it('跨项目清空索引和页码；切回同一项目也不接收旧作用域的业务回调', async () => {
     const hook = renderHook(useProjectAssets, { initialProps: options });
     await respond(0, [asset('a')], 80);

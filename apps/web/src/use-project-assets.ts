@@ -56,6 +56,7 @@ function mergeAssets(current: Asset[], incoming: readonly Asset[]): Asset[] {
 
 /** 空数组引用固定，避免未加载时使画布依赖随父组件重渲染而变化。 */
 const EMPTY_ASSETS: Asset[] = [];
+const EMPTY_DELETED_IDS: ReadonlySet<string> = new Set();
 
 /**
  * 查询项目资源页，并维护独立的已知资源索引；翻页、搜索和归档筛选不清空索引。
@@ -88,6 +89,7 @@ export function useProjectAssets({
   const [revision, setRevision] = useState(0);
   const requestKey = JSON.stringify([filterKey, page, revision]);
   const [known, setKnown] = useState({ scope, assets: EMPTY_ASSETS });
+  const [deleted, setDeleted] = useState({ identity, ids: EMPTY_DELETED_IDS });
   const [result, setResult] = useState<AssetPageState | null>(null);
   const scopeRef = useRef<typeof identity | null>(identity);
   const requestKeyRef = useRef(requestKey);
@@ -215,13 +217,14 @@ export function useProjectAssets({
           setSelection({ key: filterKey, page: lastPage });
           return;
         }
+        const available = parsed.data.filter((asset) => !identity.removedIds.has(asset.id));
         setKnown((current) => ({
           scope,
-          assets: mergeAssets(current.scope === scope ? current.assets : EMPTY_ASSETS, parsed.data),
+          assets: mergeAssets(current.scope === scope ? current.assets : EMPTY_ASSETS, available),
         }));
         setResult({
           key: requestKey,
-          assets: pageAssets,
+          assets: pageAssets.filter((asset) => !identity.removedIds.has(asset.id)),
           total,
           loading: false,
           error: null,
@@ -309,32 +312,53 @@ export function useProjectAssets({
         !incoming.length
       )
         return;
-      for (const asset of incoming) identity.removedIds.delete(asset.id);
+      const available = incoming.filter((asset) => !identity.removedIds.has(asset.id));
+      if (!available.length) return;
       setKnown((current) => ({
         scope,
-        assets: mergeAssets(current.scope === scope ? current.assets : EMPTY_ASSETS, incoming),
+        assets: mergeAssets(current.scope === scope ? current.assets : EMPTY_ASSETS, available),
       }));
       reload();
     },
     [enabled, scope, identity, generation, reload],
   );
 
-  /** 永久删除成功后移除索引项并重查分页；归档使用 upsertAssets 保留历史引用。 */
-  const removeAsset = useCallback(
-    (assetId: string) => {
+  /** 仅记录服务端明确确认的删除。分页缺项、归档和批量接口的 missing 均不能删节点。 */
+  const markDeletedAssets = useCallback(
+    (ids?: readonly string[]) => {
       if (!enabled || scopeRef.current !== identity || generation !== getAuthSessionGeneration())
         return;
-      identity.removedIds.add(assetId);
-      setKnown((current) => ({
-        scope,
-        assets:
-          current.scope === scope
-            ? current.assets.filter((asset) => asset.id !== assetId)
-            : EMPTY_ASSETS,
-      }));
+      if (!Array.isArray(ids) || !ids.length || !ids.every((id) => typeof id === 'string' && id))
+        return;
+      if (ids.every((id) => identity.removedIds.has(id))) return;
+      identity.removedIds = new Set([...identity.removedIds, ...ids]);
+      setDeleted({ identity, ids: identity.removedIds });
+      setKnown((current) => {
+        if (current.scope !== scope) return current;
+        const assets = current.assets.filter((asset) => !identity.removedIds.has(asset.id));
+        return assets.length === current.assets.length ? current : { scope, assets };
+      });
+    },
+    [enabled, scope, identity, generation],
+  );
+
+  /** 删除接口回执后更新索引并重查分页；无法确认删除时只移出当前索引。 */
+  const removeAsset = useCallback(
+    (assetId: string, confirmed = true) => {
+      if (!enabled || scopeRef.current !== identity || generation !== getAuthSessionGeneration())
+        return;
+      if (confirmed) markDeletedAssets([assetId]);
+      else
+        setKnown((current) => ({
+          scope,
+          assets:
+            current.scope === scope
+              ? current.assets.filter((asset) => asset.id !== assetId)
+              : EMPTY_ASSETS,
+        }));
       reload();
     },
-    [enabled, scope, identity, generation, reload],
+    [enabled, scope, identity, generation, markDeletedAssets, reload],
   );
 
   const current = enabled && result?.key === requestKey ? result : null;
@@ -374,6 +398,8 @@ export function useProjectAssets({
   return {
     pageAssets: current?.assets ?? EMPTY_ASSETS,
     knownAssets: enabled && known.scope === scope ? known.assets : EMPTY_ASSETS,
+    deletedAssetIds: deleted.identity === identity ? deleted.ids : EMPTY_DELETED_IDS,
+    markDeletedAssets,
     pagination,
     seedAssets,
     upsertAssets,

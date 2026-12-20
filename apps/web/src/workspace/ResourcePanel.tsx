@@ -445,7 +445,7 @@ export const ResourcePanel = memo(function ResourcePanel({
             modal.confirm({
               title: '永久删除所选资源',
               afterClose: () => setConfirmationOpen(false),
-              content: `将永久删除所选 ${targets.length} 项资源，删除后无法找回。确定继续吗？`,
+              content: `将永久删除所选 ${targets.length} 项资源，删除后无法找回。以这些资源为当前内容的画布节点及其连线也会移除。确定继续吗？`,
               okText: `永久删除 ${targets.length} 项`,
               cancelText: '取消',
               okButtonProps: { danger: true },
@@ -597,7 +597,7 @@ export const ResourcePanel = memo(function ResourcePanel({
                       modal.confirm({
                         title: '永久删除资源',
                         afterClose: () => setConfirmationOpen(false),
-                        content: `资源“${asset.name}”将被永久删除，删除后无法找回。确定继续吗？`,
+                        content: `资源“${asset.name}”将被永久删除，删除后无法找回。以该资源为当前内容的画布节点及其连线也会移除。确定继续吗？`,
                         okText: '永久删除',
                         cancelText: '取消',
                         okButtonProps: { danger: true },

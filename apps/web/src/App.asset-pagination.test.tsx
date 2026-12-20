@@ -2,7 +2,7 @@ import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { Asset, CanvasDocument } from '@multimodal-canvas/domain';
 import type { ComponentProps } from 'react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ResourcePanel } from './workspace/ResourcePanel';
 import type { WorkflowCanvasProps } from './workspace/WorkflowCanvas';
@@ -113,6 +113,8 @@ let requests: ApiRequest[];
 let unexpectedRequests: string[];
 let catalog: Asset[];
 let canvas: CanvasDocument;
+let deletedAssetIdsOnLoad: string[] | undefined;
+let deletedAssetIdsOnNextSave: string[] | undefined;
 
 /** 资源默认有明确版本，供跨页后画布来源和提及解析继续使用。 */
 function makeAsset(index: number, status: Asset['status'] = 'ready'): Asset {
@@ -206,7 +208,8 @@ function installApi() {
         if (path === '/v1/prompt-skills') return Response.json({ skills: [] });
         if (path === '/v1/projects') return Response.json({ projects: [project] });
         if (path === `/v1/projects/${project.id}`) return Response.json({ project });
-        if (path === `/v1/projects/${project.id}/canvas`) return Response.json({ canvas });
+        if (path === `/v1/projects/${project.id}/canvas`)
+          return Response.json({ canvas, deletedAssetIds: deletedAssetIdsOnLoad });
         if (path === `/v1/projects/${project.id}/runs`) return Response.json({ runs: [] });
         if (path === '/v1/assets') {
           const page = Number(url.searchParams.get('page'));
@@ -253,6 +256,14 @@ function installApi() {
         }
       }
       if (path === `/v1/projects/${project.id}/canvas` && method === 'PATCH') {
+        if (deletedAssetIdsOnNextSave) {
+          const deletedAssetIds = deletedAssetIdsOnNextSave;
+          deletedAssetIdsOnNextSave = undefined;
+          return Response.json(
+            { error: 'canvas references a missing or unauthorized asset', deletedAssetIds },
+            { status: 400 },
+          );
+        }
         canvas = { ...body, revision: canvas.revision + 1 } as CanvasDocument;
         return Response.json({ canvas });
       }
@@ -314,13 +325,26 @@ async function expectPage(page: number, total: number) {
   );
 }
 /** 挂载真实 App，并等待画布、种子索引和首次资源查询一起就绪。 */
-async function renderApp(total: number) {
+async function renderApp(total: number, expectedIds = canvas.nodes.map((node) => node.id)) {
   render(<App />);
   await screen.findByRole('region', { name: '分页测试画布' });
-  await waitFor(() =>
-    expect(view.canvas?.nodes.map((node) => node.id)).toEqual(canvas.nodes.map((node) => node.id)),
-  );
+  await waitFor(() => expect(view.canvas?.nodes.map((node) => node.id)).toEqual(expectedIds));
   await expectPage(1, total);
+  expectSingleCanvasLoad();
+}
+/** 删除必须同时更新当前视图和真正发出的画布 PATCH，不以资源分页刷新代替保存。 */
+async function expectSavedNodes(ids: string[]) {
+  await waitFor(() => {
+    expect(view.canvas?.nodes.map((node) => node.id)).toEqual(ids);
+    const saved = requests
+      .filter(
+        ({ method, url }) =>
+          method === 'PATCH' && url.pathname === `/v1/projects/${project.id}/canvas`,
+      )
+      .at(-1)?.body;
+    expect(saved).toMatchObject({ nodes: ids.map((id) => ({ id })) });
+    expect(canvas.nodes.map((node) => node.id)).toEqual(ids);
+  });
   expectSingleCanvasLoad();
 }
 /** 通过真实编辑回调提交选中、标题、位置和提示词，后续查询必须保留这些变更。 */
@@ -351,6 +375,11 @@ function expectEditsPreserved() {
   expectSingleCanvasLoad();
 }
 
+beforeAll(async () => {
+  // 先加载工作区模块，避免首次编译占用画布就绪断言的等待时间。
+  await Promise.all([import('./AppRouteShell'), import('./CanvasApplication')]);
+});
+
 beforeEach(() => {
   window.history.replaceState(null, '', `/projects/${project.id}`);
   localStorage.clear();
@@ -365,6 +394,8 @@ beforeEach(() => {
   unexpectedRequests = [];
   catalog = [];
   canvas = initialCanvas();
+  deletedAssetIdsOnLoad = undefined;
+  deletedAssetIdsOnNextSave = undefined;
   installApi();
 });
 afterEach(() => {
@@ -516,7 +547,7 @@ describe('App 资源分页集成', () => {
     expectEditsPreserved();
   });
 
-  it('永久删除归档尾页资源接受 204 并退页，仅移除该索引项而不重载画布或重新 seed 已删除项', async () => {
+  it('归档尾页永久删除返回 204 后退页并保存移除来源的画布，不重载或重新 seed 已删除项', async () => {
     catalog = Array.from({ length: 51 }, (_, i) => makeAsset(i + 1, 'archived'));
     canvas.nodes[1].data.assetId = 'archived-51';
     canvas.nodes[1].data.contentUrl = '/v1/assets/archived-51/content';
@@ -545,16 +576,52 @@ describe('App 资源分页集成', () => {
     ]);
     expect(view.canvas!.assets!.some((asset) => asset.id === 'archived-51')).toBe(false);
     expect(view.canvas!.assets!.some((asset) => asset.id === 'archived-1')).toBe(true);
-    expect(view.canvas!.nodes.find((node) => node.id === 'restored-source')?.data.assetId).toBe(
-      'archived-51',
-    );
+    await expectSavedNodes(['editor', 'restored-result']);
+    expect(canvas.nodes[0].data.prompt).toBe('分页期间保留的提示词');
     expectEditsPreserved();
   });
 
-  it('可用资源通过批量接口直接永久删除，并刷新当前页与已知资源索引', async () => {
+  it('批量永久删除刷新分页及索引，保存时仅移除绑定的来源、手动输出、关联边及组成员', async () => {
     catalog = Array.from({ length: 3 }, (_, i) => makeAsset(i + 1));
+    const [, source, output] = canvas.nodes;
+    source.data = { ...source.data, assetId: 'ready-1', contentUrl: catalog[0].contentUrl };
+    output.data = {
+      ...output.data,
+      assetId: 'ready-2',
+      contentUrl: '/v1/assets/ready-2/versions/2/content',
+    };
+    canvas.nodes.push(
+      { ...source, id: 'duplicate-source', position: { x: 700, y: 100 } },
+      {
+        ...source,
+        id: 'kept-source',
+        position: { x: 900, y: 100 },
+        data: { ...source.data, assetId: 'ready-3', contentUrl: catalog[2].contentUrl },
+      },
+    );
+    const inputs = canvas.nodes.slice(1).map((node) => node.id);
+    canvas.edges = inputs.map((sourceNodeId, order) => ({
+      id: `edge-${sourceNodeId}`,
+      sourceNodeId,
+      sourceHandle: 'output:text',
+      targetNodeId: 'editor',
+      targetHandle: 'input:content',
+      order,
+    }));
+    canvas.groups = [
+      {
+        id: 'inputs',
+        name: '合成输入组',
+        position: { x: 250, y: 50 },
+        width: 1100,
+        height: 300,
+        nodeIds: inputs,
+      },
+    ];
     await renderApp(3);
     editCanvas();
+    expect(view.canvas!.edges).toHaveLength(4);
+    expect(view.canvas!.groups?.[0].nodeIds).toEqual(inputs);
     const beforeDelete = assetReads().length;
     fireEvent.click(screen.getByRole('button', { name: '批量永久删除本页前两项' }));
     await expectPage(1, 1);
@@ -570,6 +637,77 @@ describe('App 资源分页集成', () => {
     expect(view.canvas!.assets!.some((entry) => entry.id === 'ready-1')).toBe(false);
     expect(view.canvas!.assets!.some((entry) => entry.id === 'ready-2')).toBe(false);
     expect(view.canvas!.assets!.some((entry) => entry.id === 'ready-3')).toBe(true);
+    await expectSavedNodes(['editor', 'kept-source']);
+    expect(view.canvas!.edges).toMatchObject([{ source: 'kept-source', target: 'editor' }]);
+    expect(canvas.edges).toMatchObject([
+      { sourceNodeId: 'kept-source', targetNodeId: 'editor', order: 0 },
+    ]);
+    const expectedGroups = [{ id: 'inputs', nodeIds: ['kept-source'] }];
+    expect(view.canvas!.groups).toMatchObject(expectedGroups);
+    expect(canvas.groups).toMatchObject(expectedGroups);
+    expect(canvas.nodes[0]).toMatchObject({
+      position: { x: 720, y: 360 },
+      data: { label: '分页期间保留的标题', prompt: '分页期间保留的提示词' },
+    });
+    expectEditsPreserved();
+  });
+
+  it('批量返回 missingAssetIds 时仅移除确认已删除的资源节点', async () => {
+    catalog = [makeAsset(1), makeAsset(2)];
+    canvas.nodes[1].data.assetId = 'ready-1';
+    canvas.nodes[1].data.contentUrl = catalog[0].contentUrl;
+    canvas.nodes[2].data.assetId = 'ready-2';
+    canvas.nodes[2].data.contentUrl = '/v1/assets/ready-2/versions/2/content';
+    await renderApp(2);
+    // 前端已读取两项，提交时第二项已不在用户可访问的资源列表中。
+    catalog = [catalog[0]];
+    fireEvent.click(screen.getByRole('button', { name: '批量永久删除本页前两项' }));
+    await expectPage(1, 0);
+    expect(requests.find(({ url }) => url.pathname === '/v1/assets/batch-delete')?.body).toEqual({
+      assetIds: ['ready-1', 'ready-2'],
+    });
+    await expectSavedNodes(['editor', 'restored-result']);
+    expect(canvas.nodes[1].data).toMatchObject({ manualOutput: true, assetId: 'ready-2' });
+  });
+
+  it('加载旧画布时按服务端确认删除的 ID 自动移除来源并保存，保留未在资源页出现的输出', async () => {
+    deletedAssetIdsOnLoad = ['seed-source'];
+    const remaining = ['editor', 'restored-result'];
+    await renderApp(0, remaining);
+    await expectSavedNodes(remaining);
+    expect(canvas.revision).toBe(2);
+    expect(canvas.nodes[0].data.prompt).toBe('原始提示词');
+    expect(canvas.nodes[1].data.assetId).toBe('seed-result');
+  });
+
+  it('其他页面删除来源后，首次保存收到 400 时按确认列表清理并以原修订自动保存当前编辑', async () => {
+    await renderApp(0);
+    deletedAssetIdsOnNextSave = ['seed-source'];
+    editCanvas();
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    await expectSavedNodes(['editor', 'restored-result']);
+
+    const writes = requests
+      .filter(
+        ({ method, url }) =>
+          method === 'PATCH' && url.pathname === `/v1/projects/${project.id}/canvas`,
+      )
+      .map(({ body }) => body);
+    const editor = {
+      id: 'editor',
+      position: { x: 720, y: 360 },
+      data: { label: '分页期间保留的标题', prompt: '分页期间保留的提示词' },
+    };
+    const output = { id: 'restored-result', data: { manualOutput: true, assetId: 'seed-result' } };
+    expect(writes).toHaveLength(2);
+    expect(writes).toMatchObject([
+      {
+        revision: 1,
+        nodes: [editor, { id: 'restored-source', data: { assetId: 'seed-source' } }, output],
+      },
+      { revision: 1, nodes: [editor, output] },
+    ]);
+    expect(canvas.revision).toBe(2);
     expectEditsPreserved();
   });
 

@@ -136,6 +136,21 @@ describe('版本绑定的内存衍生图读取', () => {
 });
 
 describe('PrismaAssetStore', () => {
+  it('只把确实不存在的数据库 ID 判为已删除，不受权限、归档、大小写和外部 ID 影响', async () => {
+    const kept = 'abcdef00-0000-4000-8000-000000000001';
+    const deleted = 'abcdef00-0000-4000-8000-000000000002';
+    const findMany = vi.fn(async () => [{ id: kept }]);
+    const store = new PrismaAssetStore({ asset: { findMany } } as never);
+    expect(await store.missingStoredAssetIds(['external-placeholder'])).toEqual([]);
+    expect(await store.missingStoredAssetIds([kept.toUpperCase(), deleted, 'legacy'])).toEqual([
+      deleted,
+    ]);
+    expect(findMany).toHaveBeenCalledExactlyOnceWith({
+      where: { id: { in: [kept.toUpperCase(), deleted] } },
+      select: { id: true },
+    });
+  });
+
   it('signs a scoped version preview without buffering either video or trusting metadata paths', async () => {
     const key = 'assets/fixture/v1-' + 'a'.repeat(64);
     const preview = {
@@ -144,13 +159,11 @@ describe('PrismaAssetStore', () => {
       sha256: 'b'.repeat(64),
       contentKey: 'other/asset',
     };
-    const findFirst = vi
-      .fn()
-      .mockResolvedValue({
-        contentKey: key,
-        sizeBytes: 100n,
-        metadata: { generated: true, derivatives: { preview } },
-      });
+    const findFirst = vi.fn().mockResolvedValue({
+      contentKey: key,
+      sizeBytes: 100n,
+      metadata: { generated: true, derivatives: { preview } },
+    });
     const blobStore = Object.assign(new MemoryBlobStore(), {
       createPresignedGetUrl: vi.fn().mockResolvedValue('signed'),
     });
@@ -622,6 +635,7 @@ describe('PrismaAssetStore', () => {
 
     expect(prisma.asset.findFirst).toHaveBeenLastCalledWith({
       where: { id: 'missing', projectId: null, ownerId: 'owner-1' },
+      include: { owner: { select: { role: true } } },
     });
   });
 });

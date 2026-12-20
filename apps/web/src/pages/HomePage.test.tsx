@@ -202,14 +202,16 @@ describe('HomePage', () => {
       </AccountProvider>,
     );
 
-    await user.click(
-      within(screen.getByRole('navigation', { name: '工作台导航' })).getByRole('button', {
-        name: /制图工作台/,
-      }),
-    );
+    const railNav = screen.getByRole('navigation', { name: '工作台导航' });
+    expect(within(railNav).getByText('推荐使用 MJ - Midjourney 模型~')).toBeVisible();
+    await user.click(within(railNav).getByRole('button', { name: /制图工作台/ }));
     expect(screen.getByRole('heading', { level: 1, name: '制图工作台' })).toBeVisible();
-    expect(screen.getByText('推荐使用 MJ - Midjourney 模型~')).toBeVisible();
-    await user.click(screen.getByRole('button', { name: '关闭推荐提示' }));
+    expect(
+      within(screen.getByRole('region', { name: '制图创作台' })).queryByText(
+        '推荐使用 MJ - Midjourney 模型~',
+      ),
+    ).not.toBeInTheDocument();
+    await user.click(within(railNav).getByRole('button', { name: '关闭推荐提示' }));
     expect(screen.queryByText('推荐使用 MJ - Midjourney 模型~')).not.toBeInTheDocument();
     expect(window.localStorage.getItem('multimodal-canvas:home-mj-tip-dismissed')).toBe('1');
     expect(screen.getByRole('button', { name: 'MJ 单图直出' })).toBeVisible();

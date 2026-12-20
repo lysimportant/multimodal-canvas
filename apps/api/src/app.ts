@@ -50,6 +50,7 @@ import {
   createRunSnapshot,
   getRunSnapshotIncludedNodeIds,
   isRunAssetSource,
+  latestRunsByTargetNode,
   MemoryRunService,
   RunServiceError,
   submissionContentFingerprint,
@@ -1421,6 +1422,29 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       options.assetOrphanPruneEnabled ?? process.env.ASSET_ORPHAN_PRUNE_ENABLED === 'true',
   });
   const assetStore: AssetStore = withAssetOwnershipPolicy(sourceAssetStore, projectStore);
+
+  // 只核对已授权项目中持久化的绑定。不能根据客户端提交的 ID、分页缺项或权限错误推断删除。
+  async function deletionInfo(ids: Set<string>) {
+    if (!ids.size || !sourceAssetStore.missingStoredAssetIds) return {};
+    const deletedAssetIds = await sourceAssetStore.missingStoredAssetIds([...ids]);
+    return deletedAssetIds.length ? { deletedAssetIds } : {};
+  }
+
+  function canvasDeletionInfo(canvas: CanvasDocument) {
+    const ids = new Set<string>();
+    for (const node of canvas.nodes) {
+      if (node.data.assetId) ids.add(node.data.assetId);
+      if (isRunAssetSource(node)) continue;
+      for (const block of node.data.promptDocument?.blocks ?? []) {
+        if (block.type === 'mention' && !block.placeholder && !block.placeholderReason)
+          ids.add(block.assetId);
+      }
+      for (const ref of node.data.resourceRefs ?? []) {
+        if (ref.attached) ids.add(ref.assetId);
+      }
+    }
+    return deletionInfo(ids);
+  }
   const providerName =
     options.runService instanceof MemoryRunService
       ? options.runService.getProviderName()
@@ -2510,7 +2534,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         projectScope(requestPrincipals, request),
       );
       if (!canvas) return reply.code(404).send({ error: 'project not found' });
-      return { canvas };
+      return { canvas, ...(await canvasDeletionInfo(canvas)) };
     },
   );
 
@@ -2852,7 +2876,19 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           projectId,
           query.data,
         );
-        return { ...page, runs: page.runs.map(toPublicRunRecord) };
+        // 网页恢复当前结果时只核对每个节点的最新成功输出，不依据历史结果删除节点。
+        const outputs = new Set<string>();
+        if (page.hasMore === undefined) {
+          for (const run of latestRunsByTargetNode(page.runs, projectId).values()) {
+            if (run.status === 'succeeded' && run.result?.asset)
+              outputs.add(run.result.asset.assetId);
+          }
+        }
+        return {
+          ...page,
+          runs: page.runs.map(toPublicRunRecord),
+          ...(await deletionInfo(outputs)),
+        };
       } catch (error) {
         if (error instanceof InvalidProjectRunCursorError)
           return reply.code(400).send({ code: 'invalid_run_cursor', error: error.message });
@@ -3068,15 +3104,24 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         if (error instanceof ProjectStoreError && error.code === 'not_found') {
           return reply.code(404).send({ error: error.message });
         }
-        if (error instanceof ProjectStoreError && error.code === 'invalid_asset') {
-          return reply.code(400).send({ error: error.message });
-        }
-        if (error instanceof ResourceMentionFreezeError) {
+        if (
+          (error instanceof ProjectStoreError && error.code === 'invalid_asset') ||
+          error instanceof ResourceMentionFreezeError
+        ) {
+          const saved = await projectStore.getCanvas(
+            request.params.projectId,
+            projectScope(requestPrincipals, request),
+          );
+          const info =
+            saved?.revision === result.data.revision ? await canvasDeletionInfo(saved) : {};
+          if (error instanceof ProjectStoreError)
+            return reply.code(400).send({ error: error.message, ...info });
           return reply.code(400).send({
             error: error.message,
             code: 'RESOURCE_MENTION_FREEZE_FAILED',
             requestId: request.id,
             issues: error.diagnostics,
+            ...info,
           });
         }
         throw error;

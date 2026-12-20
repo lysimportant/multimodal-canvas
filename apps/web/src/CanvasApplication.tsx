@@ -156,6 +156,7 @@ import {
   createSelectedNodesPromptDocument,
 } from './workspace/connected-prompt-assets';
 import { ensureReferenceAssetVersions } from './workspace/reference-asset-versions';
+import { pruneDeletedAssets } from './workspace/deleted-assets';
 import { projectGenerationBatches } from './workspace/generation-batch-view';
 import {
   addNodeResourceReference,
@@ -302,6 +303,7 @@ import '@xyflow/react/dist/style.css';
 const CANVAS_DRAFT_KEY_PREFIX = 'multimodal-canvas:canvas';
 
 type CanvasApiDocument = CanvasDocument;
+type CanvasResponse = { canvas?: CanvasApiDocument; deletedAssetIds?: string[] };
 /** 只写入本机草稿，记录上一页可能已提交但尚未确认的画布内容。 */
 type LocalCanvasDraft = CanvasDocument & { pendingWrites?: readonly CanvasDocument[] };
 
@@ -855,6 +857,8 @@ export function WorkspaceApp({
     seedAssets,
     upsertAssets,
     removeAsset,
+    markDeletedAssets,
+    deletedAssetIds,
     reload: loadAssets,
   } = useProjectAssets({
     projectId: initialProject.id,
@@ -1124,6 +1128,7 @@ export function WorkspaceApp({
   const [dropTargetGroupId, setDropTargetGroupId] = useState<string | null>(null);
   /** 本轮会话已开始回填、但运行记录尚未写入的节点；状态未知时保留。 */
   const pendingRunUpdateRef = useRef(new Set<string>());
+  const [restoredRunsProjectId, setRestoredRunsProjectId] = useState<string | null>(null);
   /** 生成提示词 Dialog 的当前节点与读取状态。 */
   const [promptDialog, setPromptDialog] = useState<
     | {
@@ -1289,6 +1294,56 @@ export function WorkspaceApp({
     },
     [setEdges, setNodes],
   );
+
+  // 结果来自运行记录，等待恢复完成才能区分当前输出和旧绑定。撤销或粘贴也不能复活已删素材。
+  useEffect(() => {
+    if (
+      !isCanvasReady ||
+      !projectId ||
+      restoredRunsProjectId !== projectId ||
+      !deletedAssetIds.size
+    )
+      return;
+    if (awaitingRemoteCanvasRef.current || nodes.some((node) => node.dragging || node.resizing))
+      return;
+    let result;
+    try {
+      result = pruneDeletedAssets({ nodes, edges, groups }, deletedAssetIds, busyNodeIds);
+    } catch {
+      // 例如提及转文字会超过正文长度限制。不能截断文字或部分应用删除。
+      setNotice({
+        kind: 'error',
+        message: '解除已删资源的引用会使提示词无效，请先检查提示词。画布内容已保留。',
+      });
+      return;
+    }
+    if (!result) return;
+    const { removed, snapshot } = result;
+    applyHistorySnapshot(snapshot);
+    for (const id of removed) nodeHistoricalAssetIdsRef.current.delete(id);
+    setSelectedNodeId((id) => (id && removed.has(id) ? null : id));
+    if (promptDialogRef.current && removed.has(promptDialogRef.current.nodeId)) {
+      promptRequestRef.current += 1;
+      setPromptDialog(undefined);
+    }
+    setNotice({
+      kind: 'success',
+      message: removed.size
+        ? `资源已删除，已移除 ${removed.size} 个关联节点及对应连线`
+        : '已解除已删除资源的引用，提示词文字已保留',
+    });
+  }, [
+    applyHistorySnapshot,
+    busyNodeIds,
+    deletedAssetIds,
+    edges,
+    groups,
+    isCanvasReady,
+    nodes,
+    projectId,
+    restoredRunsProjectId,
+    setNotice,
+  ]);
 
   /** 一次整理所有节点的位置与组框；保留连线、内容和节点尺寸，只记录一步撤销。 */
   const arrangeCanvas = useCallback(() => {
@@ -2149,26 +2204,32 @@ export function WorkspaceApp({
         };
         if (!response.ok || !Array.isArray(result.deletedAssetIds))
           throw new Error(result.error ?? '资源批量永久删除失败');
-        for (const assetId of result.deletedAssetIds) {
-          removeAsset(assetId);
+        const requested = new Set(chunk);
+        const confirmed = result.deletedAssetIds.filter((id) => requested.has(id));
+        if (confirmed.length) {
+          markDeletedAssets(confirmed);
+          loadAssets();
+        }
+        for (const assetId of confirmed) {
           evictImageThumbnailAsset(assetId);
           deletedIds.push(assetId);
         }
         for (const missingId of result.missingAssetIds ?? []) {
-          removeAsset(missingId);
+          if (!requested.has(missingId)) continue;
+          removeAsset(missingId, false);
           evictImageThumbnailAsset(missingId);
         }
       }
       return deletedIds;
     },
-    [removeAsset],
+    [loadAssets, markDeletedAssets, removeAsset],
   );
   const deleteAsset = useCallback(
     async (asset: Asset) => {
       const response = await apiFetch(`${API_BASE_URL}/v1/assets/${asset.id}`, {
         method: 'DELETE',
       });
-      if (!response.ok) throw new Error('资源永久删除失败');
+      if (response.status !== 204) throw new Error('资源永久删除失败');
       removeAsset(asset.id);
       evictImageThumbnailAsset(asset.id);
     },
@@ -2442,7 +2503,7 @@ export function WorkspaceApp({
             expectedAuthGeneration: authGeneration,
           },
         );
-        const result = (await response.json()) as { canvas?: CanvasApiDocument };
+        const result = (await response.json()) as CanvasResponse;
         if (!response.ok || !result.canvas) throw new Error('外部画布更新读取失败');
         if (
           !lifecycle.active ||
@@ -2451,6 +2512,7 @@ export function WorkspaceApp({
           getAuthSessionGeneration() !== authGeneration
         )
           return;
+        markDeletedAssets(result.deletedAssetIds);
         const remote = result.canvas;
         if (
           remote.revision <= canvasRevisionRef.current ||
@@ -2513,6 +2575,7 @@ export function WorkspaceApp({
       applyRemoteCanvas,
       currentCanvasSnapshot,
       isCanvasReady,
+      markDeletedAssets,
       presentCanvasConflict,
       projectId,
       queueLatestCanvas,
@@ -2523,6 +2586,7 @@ export function WorkspaceApp({
     async (requestedProjectId?: string, project?: ProjectSummary) => {
       setHydratedViewportMemoryKey(undefined);
       setIsCanvasReady(false);
+      setRestoredRunsProjectId(null);
       setIsProjectLoading(true);
       clearTimeout(latestCanvasRetryRef.current);
       remoteCanvasLoadRef.current = null;
@@ -2564,8 +2628,10 @@ export function WorkspaceApp({
           cache: 'no-store',
         });
         if (!response.ok) throw new Error('画布加载失败');
-        const result = (await response.json()) as { canvas: CanvasApiDocument };
+        const result = (await response.json()) as CanvasResponse;
+        if (!result.canvas) throw new Error('画布加载失败');
         if (!isCurrent()) return;
+        markDeletedAssets(result.deletedAssetIds);
         const draftKey = canvasDraftKey(currentProjectId, authUser?.id);
         expectedCanvasRevisionRef.current = result.canvas.revision;
         let localDraft: LocalCanvasDraft | undefined;
@@ -2719,6 +2785,7 @@ export function WorkspaceApp({
     [
       authUser?.id,
       initialProject.id,
+      markDeletedAssets,
       presentCanvasConflict,
       queueLatestCanvas,
       seedAssets,
@@ -2771,8 +2838,7 @@ export function WorkspaceApp({
         headers: { 'content-type': 'application/json' },
         body,
       });
-      const result = (await response.json().catch(() => ({}))) as {
-        canvas?: CanvasApiDocument;
+      const result = (await response.json().catch(() => ({}))) as CanvasResponse & {
         error?: string;
         revision?: number;
       };
@@ -2782,6 +2848,7 @@ export function WorkspaceApp({
         getAuthSessionGeneration() !== authGeneration
       )
         return;
+      if (response.status === 400) markDeletedAssets(result.deletedAssetIds);
       if (response.status === 409) {
         pendingCanvasWritesRef.current = previousWrites;
         awaitingRemoteCanvasRef.current = true;
@@ -2797,9 +2864,7 @@ export function WorkspaceApp({
             { cache: 'no-store' },
             { expectedAuthGeneration: authGeneration },
           );
-          const latestResult = (await latestResponse.json().catch(() => ({}))) as {
-            canvas?: CanvasApiDocument;
-          };
+          const latestResult = (await latestResponse.json().catch(() => ({}))) as CanvasResponse;
           if (
             !lifecycle.active ||
             projectIdRef.current !== projectId ||
@@ -2807,6 +2872,7 @@ export function WorkspaceApp({
           )
             return;
           if (!latestResponse.ok || !latestResult.canvas) throw new Error('远端画布读取失败');
+          markDeletedAssets(latestResult.deletedAssetIds);
           if (
             latestResult.canvas.revision <
             Math.max(
@@ -2866,6 +2932,7 @@ export function WorkspaceApp({
     acknowledgeCanvasSave,
     projectId,
     currentCanvasSnapshot,
+    markDeletedAssets,
     presentCanvasConflict,
     queueLatestCanvas,
   ]);
@@ -2907,9 +2974,10 @@ export function WorkspaceApp({
           },
           { expectedAuthGeneration: authGeneration },
         );
-        const result = (await response.json()) as { canvas?: CanvasApiDocument };
+        const result = (await response.json()) as CanvasResponse;
         if (!response.ok || !result.canvas) throw new Error('远端画布读取失败，仍保留本地草稿');
         if (!isCurrent()) return;
+        markDeletedAssets(result.deletedAssetIds);
         if (isEditing()) {
           setSaveState('等待编辑结束后同步最新画布');
           queueLatestCanvas();
@@ -2965,6 +3033,7 @@ export function WorkspaceApp({
     applyRemoteCanvas,
     authUser?.id,
     currentCanvasSnapshot,
+    markDeletedAssets,
     serializeCanvasDraft,
     projectId,
     queueLatestCanvas,
@@ -3807,8 +3876,14 @@ export function WorkspaceApp({
     [uploadFiles],
   );
 
-  /** 转交当前资源的永久删除操作，保留原有异步处理语义。 */
-  const handleDeleteAsset = useCallback((asset: Asset) => void deleteAsset(asset), [deleteAsset]);
+  const handleDeleteAsset = useCallback(
+    (asset: Asset) => {
+      void deleteAsset(asset).catch(() => {
+        setNotice({ kind: 'error', message: '资源永久删除失败，已保留画布节点' });
+      });
+    },
+    [deleteAsset, setNotice],
+  );
 
   /** 批量永久删除保留 Promise，让确认框仅在服务端确认成功后关闭。 */
   const handleDeleteAssets = useCallback(
@@ -5715,12 +5790,14 @@ export function WorkspaceApp({
       .then(async (response) => {
         const result = (await response.json().catch(() => ({}))) as {
           runs?: RunRecord[];
+          deletedAssetIds?: string[];
           error?: string;
         };
         if (!response.ok || !Array.isArray(result.runs)) {
           throw new Error(result.error ?? '运行记录加载失败');
         }
         if (!active) return;
+        markDeletedAssets(result.deletedAssetIds);
         for (const run of [...result.runs].sort((left, right) =>
           left.createdAt.localeCompare(right.createdAt),
         )) {
@@ -5729,6 +5806,7 @@ export function WorkspaceApp({
         }
         // 已拿到快照：尚未出现在记录里的节点不再是“待查询”，而是确实没有运行记录。
         pendingRunUpdateRef.current.clear();
+        setRestoredRunsProjectId(projectId);
         setRunRecords((current) => ({ ...current }));
       })
       .catch((error: unknown) => {
@@ -5742,7 +5820,7 @@ export function WorkspaceApp({
     return () => {
       active = false;
     };
-  }, [isCanvasReady, projectId, updateNodeRunState]);
+  }, [isCanvasReady, projectId, updateNodeRunState, markDeletedAssets]);
 
   const pollRun = useCallback(
     async (runId: string, nodeId: string, operation: NodeRunOperation) => {

@@ -14,13 +14,15 @@
   height: 100vh;
   border-right: 1px solid var(--mc-border);
   background: var(--mc-surface-soft);
-  overflow-y: auto;
+  overflow: visible;
+  z-index: 25;
 }
 
 .mc-home-rail-inner {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
+  height: 100%;
   min-height: 100%;
   padding: 14px 10px 12px;
   gap: 16px;
@@ -28,8 +30,14 @@
 
 .mc-home-rail-top {
   display: flex;
+  flex: 1;
   flex-direction: column;
   gap: 14px;
+  min-height: 0;
+}
+
+.mc-home-rail-item-anchor {
+  position: relative;
 }
 
 .mc-home-brand {
@@ -123,8 +131,10 @@
 
 .mc-home-rail-section {
   display: flex;
+  flex: 1;
   flex-direction: column;
   gap: 6px;
+  min-height: 0;
   padding-top: 12px;
   border-top: 1px solid var(--mc-border);
 }
@@ -152,8 +162,11 @@
 
 .mc-home-recent-list {
   display: flex;
+  flex: 1;
   flex-direction: column;
   gap: 2px;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .mc-home-recent-label {
@@ -3517,26 +3530,32 @@
   transform: translateX(3px);
 }
 
-/* 中间「继续 / 进入自由画布」加强鎏光背景 + 极光流动按钮 */
+/* 中间「继续 / 进入自由画布」克制微光按钮 */
 .mc-home-continue-pill {
-  animation: mc-home-flow-gradient 6s ease infinite;
+  animation: mc-home-flow-gradient 10s ease infinite;
   background:
     linear-gradient(
         125deg,
-        color-mix(in srgb, var(--mc-surface) 82%, #fbbf24 18%),
-        color-mix(in srgb, var(--mc-surface) 82%, #38bdf8 18%),
-        color-mix(in srgb, var(--mc-surface) 84%, #a78bfa 16%),
-        color-mix(in srgb, var(--mc-surface) 82%, #fbbf24 18%)
+        color-mix(in srgb, var(--mc-surface) 94%, #fbbf24 6%),
+        color-mix(in srgb, var(--mc-surface) 94%, #38bdf8 6%),
+        color-mix(in srgb, var(--mc-surface) 95%, #a78bfa 5%),
+        color-mix(in srgb, var(--mc-surface) 94%, #fbbf24 6%)
       )
       padding-box,
-    linear-gradient(120deg, #fbbf24, #38bdf8, #a78bfa, #34d399, #fbbf24) border-box;
+    linear-gradient(
+        120deg,
+        rgb(251 191 36 / 35%),
+        rgb(56 189 248 / 30%),
+        rgb(167 139 250 / 30%),
+        rgb(52 211 153 / 24%),
+        rgb(251 191 36 / 35%)
+      )
+      border-box;
   background-size:
     240% 240%,
     240% 240%;
   border: 1px solid transparent;
-  box-shadow:
-    0 8px 24px -10px rgb(245 158 11 / 48%),
-    0 0 22px -10px rgb(56 189 248 / 50%);
+  box-shadow: 0 3px 12px -6px rgb(56 189 248 / 18%);
   cursor: pointer;
   font-family: inherit;
   overflow: hidden;
@@ -3552,25 +3571,33 @@
   background:
     linear-gradient(
         125deg,
-        rgb(245 158 11 / 24%),
-        rgb(56 189 248 / 22%),
-        rgb(139 92 246 / 26%),
-        rgb(251 191 36 / 22%)
+        rgb(24 27 36 / 94%),
+        rgb(22 28 40 / 94%),
+        rgb(27 25 39 / 94%),
+        rgb(24 27 36 / 94%)
       )
       padding-box,
-    linear-gradient(120deg, #fbbf24, #38bdf8, #a78bfa, #34d399, #fbbf24) border-box;
+    linear-gradient(
+        120deg,
+        rgb(251 191 36 / 32%),
+        rgb(56 189 248 / 28%),
+        rgb(167 139 250 / 26%),
+        rgb(52 211 153 / 22%),
+        rgb(251 191 36 / 32%)
+      )
+      border-box;
   background-size:
     240% 240%,
     240% 240%;
   box-shadow:
-    0 8px 28px -10px rgb(251 191 36 / 45%),
-    0 0 26px -10px rgb(99 102 241 / 58%);
-  color: #fefce8;
+    0 4px 14px -8px rgb(56 189 248 / 22%),
+    0 0 12px -8px rgb(167 139 250 / 20%);
+  color: #e2e8f0;
 }
 
 .mc-home-continue-pill::after {
-  animation: mc-home-sheen 4.4s ease-in-out infinite 0.9s;
-  background: linear-gradient(90deg, transparent, rgb(255 247 214 / 30%), transparent);
+  animation: mc-home-sheen 8s ease-in-out infinite 1.2s;
+  background: linear-gradient(90deg, transparent, rgb(255 255 255 / 10%), transparent);
   content: '';
   inset: 0;
   pointer-events: none;
@@ -3580,8 +3607,8 @@
 
 .mc-home-continue-pill:hover {
   box-shadow:
-    0 12px 30px -10px rgb(251 191 36 / 58%),
-    0 0 30px -8px rgb(56 189 248 / 65%);
+    0 6px 18px -8px rgb(56 189 248 / 30%),
+    0 0 16px -8px rgb(167 139 250 / 24%);
   transform: translateY(-1px);
 }
 
@@ -3953,93 +3980,106 @@
   .mc-home-continue-pill,
   .mc-home-continue-pill::after,
   .mc-home-mj-tip-bubble,
-  .mc-home-mj-tip-bubble::after,
   .mc-home-results-dock-dot.is-active {
     animation: none;
   }
 }
 
-/* 制图工作台「推荐使用 MJ - Midjourney 模型~」常驻流光气泡 */
+/* 左侧栏「制图工作台」旁的「推荐使用 MJ - Midjourney 模型~」常驻微光气泡 */
 .mc-home-mj-tip-bubble {
   align-items: center;
-  align-self: flex-start;
-  animation: mc-home-flow-gradient 5.5s ease infinite;
+  animation: mc-home-flow-gradient 7.5s ease infinite;
   background:
     linear-gradient(
         125deg,
-        color-mix(in srgb, var(--mc-surface) 84%, #fbbf24 16%),
-        color-mix(in srgb, var(--mc-surface) 84%, #38bdf8 16%),
-        color-mix(in srgb, var(--mc-surface) 84%, #a78bfa 16%)
+        color-mix(in srgb, var(--mc-surface) 92%, #fbbf24 8%),
+        color-mix(in srgb, var(--mc-surface) 92%, #38bdf8 8%),
+        color-mix(in srgb, var(--mc-surface) 93%, #a78bfa 7%)
       )
       padding-box,
-    linear-gradient(120deg, #fbbf24, #38bdf8, #a78bfa, #34d399, #fbbf24) border-box;
+    linear-gradient(
+        120deg,
+        rgb(251 191 36 / 58%),
+        rgb(56 189 248 / 50%),
+        rgb(167 139 250 / 50%),
+        rgb(52 211 153 / 42%),
+        rgb(251 191 36 / 58%)
+      )
+      border-box;
   background-size:
     240% 240%,
     240% 240%;
   border: 1px solid transparent;
   border-radius: 999px;
   box-shadow:
-    0 8px 22px -12px rgb(245 158 11 / 48%),
-    0 0 20px -10px rgb(56 189 248 / 45%);
+    0 8px 20px -10px rgb(245 158 11 / 32%),
+    0 0 16px -10px rgb(56 189 248 / 34%);
   color: var(--mc-text-strong);
   display: inline-flex;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
-  gap: 8px;
-  margin-bottom: -6px;
+  gap: 7px;
+  margin-bottom: 0;
   overflow: visible;
-  padding: 7px 11px 7px 13px;
+  padding: 6px 10px 6px 11px;
   position: relative;
+  white-space: nowrap;
+}
+
+.mc-home-mj-tip-bubble.is-rail {
+  left: calc(100% + 12px);
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 30;
 }
 
 :is([data-theme='dark'], [data-theme='midnight']) .mc-home-mj-tip-bubble {
   background:
     linear-gradient(
         125deg,
-        rgb(245 158 11 / 22%),
-        rgb(56 189 248 / 20%),
-        rgb(139 92 246 / 24%),
-        rgb(251 191 36 / 20%)
+        rgb(29 27 28 / 96%),
+        rgb(21 29 41 / 96%),
+        rgb(28 24 41 / 96%),
+        rgb(29 27 28 / 96%)
       )
       padding-box,
-    linear-gradient(120deg, #fbbf24, #38bdf8, #a78bfa, #34d399, #fbbf24) border-box;
+    linear-gradient(
+        120deg,
+        rgb(251 191 36 / 52%),
+        rgb(56 189 248 / 48%),
+        rgb(167 139 250 / 48%),
+        rgb(52 211 153 / 40%),
+        rgb(251 191 36 / 52%)
+      )
+      border-box;
   background-size:
     240% 240%,
     240% 240%;
   box-shadow:
-    0 8px 24px -10px rgb(251 191 36 / 45%),
-    0 0 24px -10px rgb(56 189 248 / 50%);
+    0 10px 24px -10px rgb(0 0 0 / 55%),
+    0 0 16px -10px rgb(56 189 248 / 36%);
   color: #fef3c7;
 }
 
 .mc-home-mj-tip-bubble::before {
-  background: color-mix(in srgb, var(--mc-surface) 82%, #38bdf8 18%);
-  border-bottom: 1px solid rgb(56 189 248 / 55%);
-  border-right: 1px solid rgb(167 139 250 / 55%);
-  bottom: -5px;
+  background: color-mix(in srgb, var(--mc-surface) 92%, #fbbf24 8%);
+  border-bottom: 1px solid rgb(251 191 36 / 52%);
+  border-left: 1px solid rgb(56 189 248 / 46%);
+  bottom: auto;
   content: '';
   height: 9px;
-  left: 24px;
+  left: -5px;
   position: absolute;
-  transform: rotate(45deg);
+  top: 50%;
+  transform: translateY(-50%) rotate(45deg);
   width: 9px;
 }
 
 :is([data-theme='dark'], [data-theme='midnight']) .mc-home-mj-tip-bubble::before {
-  background: #1b2230;
-  border-bottom-color: rgb(56 189 248 / 65%);
-  border-right-color: rgb(251 191 36 / 55%);
-}
-
-.mc-home-mj-tip-bubble::after {
-  animation: mc-home-sheen 4.4s ease-in-out infinite;
-  background: linear-gradient(90deg, transparent, rgb(255 247 214 / 30%), transparent);
-  border-radius: inherit;
-  content: '';
-  inset: 0;
-  pointer-events: none;
-  position: absolute;
-  width: 44%;
+  background: #1d1b1c;
+  border-bottom-color: rgb(251 191 36 / 50%);
+  border-left-color: rgb(56 189 248 / 46%);
 }
 
 .mc-home-mj-tip-icon {

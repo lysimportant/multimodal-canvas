@@ -88,26 +88,6 @@ const IMAGE_MODE_META: Record<
   },
 };
 
-const MJ_TIP_DISMISSED_KEY = 'multimodal-canvas:home-mj-tip-dismissed';
-
-function readMjTipDismissed(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    return window.localStorage.getItem(MJ_TIP_DISMISSED_KEY) === '1';
-  } catch {
-    return false;
-  }
-}
-
-function writeMjTipDismissed(): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(MJ_TIP_DISMISSED_KEY, '1');
-  } catch {
-    // 隐私模式或存储禁用不影响提示气泡展示。
-  }
-}
-
 export type HomeImageStudioViewProps = {
   galleryState: HomeGalleryState;
   imageStudio?: HomeImageStudioController;
@@ -139,7 +119,6 @@ export function HomeImageStudioView({
   const [assetPopoverOpen, setAssetPopoverOpen] = useState(false);
   const [aspectPopoverOpen, setAspectPopoverOpen] = useState(false);
   const [resolutionPopoverOpen, setResolutionPopoverOpen] = useState(false);
-  const [mjTipDismissed, setMjTipDismissed] = useState<boolean>(readMjTipDismissed);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const { bind: promptBinding } = useImeDraft<HTMLTextAreaElement>({
     value: prompt,
@@ -241,24 +220,6 @@ export function HomeImageStudioView({
         </div>
 
         <p className="mc-home-studio-mode-hint">{activeMeta.description}</p>
-
-        {!mjTipDismissed && (
-          <div className="mc-home-mj-tip-bubble" role="status">
-            <Sparkles size={14} className="mc-home-mj-tip-icon" aria-hidden="true" />
-            <span>推荐使用 MJ - Midjourney 模型~</span>
-            <button
-              type="button"
-              className="mc-home-mj-tip-close"
-              aria-label="关闭推荐提示"
-              onClick={() => {
-                setMjTipDismissed(true);
-                writeMjTipDismissed();
-              }}
-            >
-              <X size={13} aria-hidden="true" />
-            </button>
-          </div>
-        )}
 
         <div className="mc-home-composer" role="region" aria-label="制图创作台">
           <input

@@ -1,6 +1,12 @@
 import { accountOpenApiPaths } from './account-openapi';
 import { promptSkillOpenApiPaths } from './prompt-skill-openapi';
 
+const deletedAssetIdsSchema = {
+  type: 'array',
+  items: { type: 'string' },
+  description: '已保存画布或当前结果中确认已删除的资源 ID。归档及权限不足不代表删除。',
+} as const;
+
 const errorSchema = {
   type: 'object',
   required: ['error'],
@@ -1114,7 +1120,10 @@ export const openApiDocument = {
         tags: ['projects'],
         parameters: [{ $ref: '#/components/parameters/ProjectId' }],
         responses: {
-          '200': response('Canvas document', envelope('canvas', canvasSchema)),
+          '200': response('Canvas document', {
+            ...envelope('canvas', canvasSchema),
+            properties: { canvas: canvasSchema, deletedAssetIds: deletedAssetIdsSchema },
+          }),
           '404': response('Not found', errorSchema),
         },
       },
@@ -1133,7 +1142,10 @@ export const openApiDocument = {
         },
         responses: {
           '200': response('Canvas saved', envelope('canvas', canvasSchema)),
-          '400': response('Invalid canvas', errorSchema),
+          '400': response('Invalid canvas', {
+            ...errorSchema,
+            properties: { ...errorSchema.properties, deletedAssetIds: deletedAssetIdsSchema },
+          }),
           '404': response('Project not found', errorSchema),
           '409': response('Revision conflict or incompatible canvas groups', errorSchema),
         },
@@ -1294,6 +1306,7 @@ export const openApiDocument = {
             required: ['runs'],
             properties: {
               runs: { type: 'array', items: runSchema },
+              deletedAssetIds: deletedAssetIdsSchema,
               hasMore: { type: 'boolean' },
               nextCursor: { type: ['string', 'null'] },
             },

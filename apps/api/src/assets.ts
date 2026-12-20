@@ -540,6 +540,8 @@ export type StoredAssetDerivative = {
 };
 
 export interface AssetStore {
+  /** 仅用于已授权画布和历史结果。单查元数据行是否消失，归档、过期或无权访问不等于删除。 */
+  missingStoredAssetIds?(ids: readonly string[]): Promise<string[]>;
   /**
    * 清除已过期的非管理员生成资源（管理员资源、无主历史资源与上传资源不清除）。
    * @returns 实际删除的资产数与失败重试数。
@@ -647,6 +649,8 @@ export interface AssetStore {
 /** Volatile asset store used when DATABASE_URL is not configured. */
 export class MemoryAssetStore implements AssetStore {
   private readonly assets = new Map<string, StoredAsset>();
+  // 内存仓库重启后不能从空索引推断持久化画布上的素材被删除。
+  private readonly deletedIds = new Set<string>();
   private readonly projects = new Map<string, string | undefined>();
   private readonly owners = new Map<string, string | undefined>();
   /** 内存资源管理索引的真实创建/更新时间，测试与数据库行为保持一致。 */
@@ -662,6 +666,10 @@ export class MemoryAssetStore implements AssetStore {
 
   constructor(options: { isAdminOwner?: (ownerId: string) => boolean | Promise<boolean> } = {}) {
     this.isAdminOwnerChecker = options.isAdminOwner;
+  }
+
+  async missingStoredAssetIds(ids: readonly string[]): Promise<string[]> {
+    return ids.filter((id) => this.deletedIds.has(id));
   }
 
   /** 允许 buildApp 挂载 authStore 角色查询，不破坏无参构造调用。 */
@@ -714,6 +722,7 @@ export class MemoryAssetStore implements AssetStore {
     for (const id of candidateIds) {
       if (!(await this.isExpiredMemoryAsset(id, now))) continue;
       this.assets.delete(id);
+      this.deletedIds.add(id);
       this.projects.delete(id);
       this.owners.delete(id);
       this.assetTimes.delete(id);
@@ -951,6 +960,7 @@ export class MemoryAssetStore implements AssetStore {
   async delete(id: string, scope: AssetScope = {}): Promise<boolean> {
     if (!this.assets.has(id) || !this.matchesScope(id, scope)) return false;
     this.assets.delete(id);
+    this.deletedIds.add(id);
     this.projects.delete(id);
     this.owners.delete(id);
     this.assetTimes.delete(id);
@@ -1193,6 +1203,20 @@ export class PrismaAssetStore implements AssetStore {
   private readonly ownerId?: string;
   private readonly keyPrefix: string;
   private readonly contentUrl: (assetId: string) => string;
+
+  async missingStoredAssetIds(ids: readonly string[]): Promise<string[]> {
+    // 导入的旧画布也可能含非数据库 ID，不能把它们传给 UUID 列。
+    const candidates = ids.filter((id) =>
+      /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id),
+    );
+    if (!candidates.length) return [];
+    const rows = await this.prisma.asset.findMany({
+      where: { id: { in: candidates } },
+      select: { id: true },
+    });
+    const existing = new Set(rows.map((row) => row.id.toLowerCase()));
+    return candidates.filter((id) => !existing.has(id.toLowerCase()));
+  }
 
   constructor(
     private readonly prisma: PrismaClient,

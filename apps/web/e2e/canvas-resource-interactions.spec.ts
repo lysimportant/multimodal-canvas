@@ -196,10 +196,11 @@ async function installFixture(
   const requests: { method: string; path: string; body?: unknown }[] = [];
   const uploads: Upload[] = [];
   let canvas = initialCanvas(scenario);
+  let resultDeleted = false;
   const assets = () => [
     audioAsset,
     ...images,
-    successAsset,
+    ...(resultDeleted ? [] : [successAsset]),
     ...uploads.flatMap((u) => u.asset ?? []),
   ];
   const user = {
@@ -305,6 +306,11 @@ async function installFixture(
           available: true,
         })),
       });
+    }
+    if (scenario === 'share' && method === 'POST' && path === '/v1/assets/batch-delete') {
+      expect(body).toEqual({ assetIds: [successAsset.id] });
+      resultDeleted = true;
+      return json(route, { deletedAssetIds: [successAsset.id], missingAssetIds: [] });
     }
     if (method === 'GET' && path === '/v1/assets') {
       const type = url.searchParams.get('mediaType');
@@ -484,6 +490,50 @@ async function dragNode(
   const after = (await node.boundingBox())!;
   expect(after.width).toBeCloseTo(before.width, 2);
   expect(after.height).toBeCloseTo(before.height, 2);
+}
+
+for (const viewport of [
+  { width: 1440, height: 900 },
+  { width: 390, height: 844 },
+]) {
+  test(`${viewport.width} 永久删除资源同步移除当前结果节点并保存`, async ({ page, baseURL }) => {
+    await page.setViewportSize(viewport);
+    const fixture = await installFixture(page, baseURL, 'share');
+    await page.addInitScript(() =>
+      localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done'),
+    );
+    await page.goto(`/projects/${project.id}`);
+    const success = page.locator(`.react-flow__node[data-id="${successNodeId}"]`);
+    await expect(success).toBeAttached();
+    if (viewport.width < 600) await page.getByRole('button', { name: '打开全部资源' }).click();
+    else await page.locator('.resource-panel').hover();
+    await page.getByRole('checkbox', { name: `选择 ${successAsset.name}` }).check();
+    const open = page.getByRole('button', { name: /永久删除所选（1）/ });
+    await open.click();
+    const confirm = page.getByRole('dialog', { name: '永久删除所选资源' });
+    await expect(confirm).toContainText('画布节点及其连线也会移除');
+    await page.keyboard.press('Escape');
+    await expect(confirm).toBeHidden();
+    await expect(success).toBeAttached();
+    await open.click();
+    const submit = confirm.getByRole('button', { name: '永久删除 1 项' });
+    await expect(submit).toBeInViewport();
+    expect(
+      await confirm.evaluate((element) => element.scrollWidth - element.clientWidth),
+    ).toBeLessThanOrEqual(1);
+    await submit.click();
+    await expect(success).toHaveCount(0);
+    await expect.poll(() => fixture.canvas().nodes.map((node) => node.id)).toEqual([nodeId]);
+    expect(fixture.canvas().nodes[0].data.promptDocument?.blocks).toEqual([
+      { type: 'text', text: promptText },
+    ]);
+    expect(
+      fixture.requests
+        .filter(({ method, path }) => method === 'POST' && !path.endsWith('/access-url'))
+        .map(({ path }) => path),
+    ).toEqual(['/v1/assets/batch-delete']);
+    expect(fixture.errors).toEqual([]);
+  });
 }
 
 for (const viewport of [

@@ -338,6 +338,7 @@ describe('ResourcePanel search input', () => {
     await user.click(screen.getByRole('button', { name: '永久删除 中文参考素材' }));
     confirmation = await screen.findByRole('dialog', { name: '永久删除资源' });
     expect(confirmation).toHaveTextContent('删除后无法找回');
+    expect(confirmation).toHaveTextContent('以该资源为当前内容的画布节点及其连线也会移除');
     expect(remove).not.toHaveBeenCalled();
     await user.click(within(confirmation).getByRole('button', { name: /^取\s*消$/ }));
     await waitFor(() => expect(confirmation).not.toBeInTheDocument());
@@ -973,7 +974,9 @@ describe('ResourcePanel 服务端分页', () => {
       expect(screen.getByRole('checkbox', { name: `选择 ${asset.name}` })).toBeChecked();
     await user.click(screen.getByRole('button', { name: /永久删除所选（3）/ }));
     const dialog = await screen.findByRole('dialog', { name: '永久删除所选资源' });
-    expect(dialog).toHaveTextContent('将永久删除所选 3 项资源，删除后无法找回。确定继续吗？');
+    expect(dialog).toHaveTextContent(
+      '将永久删除所选 3 项资源，删除后无法找回。以这些资源为当前内容的画布节点及其连线也会移除。确定继续吗？',
+    );
     await user.click(within(dialog).getByRole('button', { name: '永久删除 3 项' }));
     await waitFor(() => expect(onDeleteAssets).toHaveBeenCalledExactlyOnceWith(assets));
     await waitFor(() => expect(selectAll).not.toBeChecked());

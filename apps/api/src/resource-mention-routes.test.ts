@@ -6,8 +6,8 @@ import type { CanvasDocument, MediaType, RunRecord } from '@multimodal-canvas/do
 
 import { buildApp } from './fixtures/test-app';
 import { MemoryAssetStore } from './assets';
-import { MemoryProjectStore } from './projects';
-import { MemoryRunService, type RunExecutorRequest } from './runs';
+import { MemoryProjectStore, ProjectStoreError } from './projects';
+import { createRunSnapshot, MemoryRunService, type RunExecutorRequest } from './runs';
 
 /** HTTP 仅公开冻结提及投影；完整节点从内存运行记录或执行器入参读取。 */
 type SubmittedRun = Pick<RunRecord, 'id' | 'targetNodeId' | 'modelAlias'> & {
@@ -78,6 +78,185 @@ async function waitForRun(
 }
 
 describe('资源提及 HTTP 边界', () => {
+  it('运行记录只标注节点当前已删除的结果，不把历史成功结果当成当前输出', async () => {
+    const assetStore = new MemoryAssetStore();
+    const projectStore = new MemoryProjectStore();
+    const project = await projectStore.create({ name: '结果恢复' });
+    const runService = new MemoryRunService();
+    const app = buildApp({ logger: false, projectStore, assetStore, runService });
+    apps.push(app);
+    const asset = await assetStore.create({
+      projectId: project.id,
+      name: 'result.txt',
+      mediaType: 'text',
+      mimeType: 'text/plain',
+      content: Buffer.from('result'),
+    });
+    const canvas: CanvasDocument = {
+      revision: 1,
+      edges: [],
+      nodes: [
+        {
+          id: 'target',
+          type: 'text',
+          position: { x: 0, y: 0 },
+          data: { label: '目标', mediaType: 'text', mode: 'generate' },
+        },
+      ],
+    };
+    const run: RunRecord = {
+      id: 'run-first',
+      projectId: project.id,
+      targetNodeId: 'target',
+      status: 'succeeded',
+      progress: 100,
+      attempt: 1,
+      provider: 'mock',
+      modelAlias: 'mock-text',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:01.000Z',
+      snapshot: createRunSnapshot(project.id, canvas, 'target'),
+      result: {
+        provider: 'mock',
+        summary: '结果',
+        targetNodeId: 'target',
+        mediaType: 'text',
+        inputCount: 0,
+        asset: {
+          assetId: asset.id,
+          version: 1,
+          mimeType: asset.mimeType,
+          sizeBytes: asset.sizeBytes,
+          contentUrl: asset.contentUrl,
+        },
+      },
+    };
+    const list = vi.spyOn(runService, 'listByProject').mockResolvedValue([run]);
+    const url = `/v1/projects/${project.id}/runs`;
+    expect((await app.inject({ method: 'GET', url })).json().deletedAssetIds).toBeUndefined();
+    await assetStore.delete(asset.id);
+    expect((await app.inject({ method: 'GET', url })).json().deletedAssetIds).toEqual([asset.id]);
+    list.mockResolvedValue([
+      run,
+      {
+        ...run,
+        id: 'later',
+        status: 'failed',
+        result: undefined,
+        createdAt: '2026-01-02T00:00:00.000Z',
+      },
+    ]);
+    expect((await app.inject({ method: 'GET', url })).json().deletedAssetIds).toBeUndefined();
+  });
+
+  it('仅返回已保存画布中确认删除的资源，不因读取而改画布，仍拒绝新坏引用', async () => {
+    const assetStore = new MemoryAssetStore();
+    const projectStore = new MemoryProjectStore();
+    const project = await projectStore.create({ name: '资源生命周期' });
+    const app = buildApp({ logger: false, projectStore, assetStore });
+    apps.push(app);
+    const create = (name: string) =>
+      assetStore.create({
+        projectId: project.id,
+        name,
+        mediaType: 'text',
+        mimeType: 'text/plain',
+        content: Buffer.from(name),
+      });
+    const source = await create('source.txt');
+    const attached = await create('attached.txt');
+    const kept = await create('kept.txt');
+    const url = `/v1/projects/${project.id}/canvas`;
+    const stored = await storeCanvas(projectStore, project.id, {
+      revision: 0,
+      nodes: [
+        ...[source, kept].map((asset) => ({
+          id: asset.name,
+          type: 'text' as const,
+          position: { x: 0, y: 0 },
+          data: {
+            mode: 'source' as const,
+            mediaType: 'text' as const,
+            label: asset.name,
+            assetId: asset.id,
+            contentUrl: asset.contentUrl,
+          },
+        })),
+        {
+          id: 'target',
+          type: 'text',
+          position: { x: 200, y: 20 },
+          data: {
+            mode: 'generate',
+            mediaType: 'text',
+            label: '目标',
+            promptDocument: {
+              version: 1,
+              blocks: [
+                {
+                  type: 'mention',
+                  mentionId: 'reference',
+                  assetId: source.id,
+                  label: '原文',
+                  mediaType: 'text',
+                },
+              ],
+            },
+            resourceRefs: [
+              {
+                id: 'second',
+                name: '附件',
+                mediaType: 'text',
+                assetId: attached.id,
+                attached: true,
+              },
+            ],
+          },
+        },
+      ],
+      edges: [],
+    });
+    await assetStore.setArchived(kept.id, true);
+    expect((await app.inject({ method: 'GET', url })).json()).toEqual({ canvas: stored });
+    const deletion = await app.inject({
+      method: 'POST',
+      url: '/v1/assets/batch-delete',
+      payload: { assetIds: [source.id, attached.id] },
+    });
+    expect(deletion.statusCode).toBe(200);
+    const ids = [source.id, attached.id];
+    expect((await app.inject({ method: 'GET', url })).json()).toEqual({
+      canvas: stored,
+      deletedAssetIds: ids,
+    });
+    const failed = await app.inject({ method: 'PATCH', url, payload: stored });
+    expect(failed.statusCode).toBe(400);
+    expect(failed.json()).toMatchObject({
+      code: 'RESOURCE_MENTION_FREEZE_FAILED',
+      deletedAssetIds: ids,
+    });
+    // 模拟 PostgreSQL 对已删除外键的拒绝。错误响应只关联已保存的 ID，不绕过校验。
+    const message = 'canvas references a missing or unauthorized asset';
+    vi.spyOn(projectStore, 'updateCanvas').mockRejectedValueOnce(
+      new ProjectStoreError('invalid_asset', message),
+    );
+    const staleSource = await app.inject({
+      method: 'PATCH',
+      url,
+      payload: { ...stored, nodes: stored.nodes.slice(0, 2) },
+    });
+    expect(staleSource.statusCode).toBe(400);
+    expect(staleSource.json()).toEqual({ error: message, deletedAssetIds: ids });
+    expect(await projectStore.getCanvas(project.id)).toEqual(stored);
+    const cleaned = { ...stored, nodes: [stored.nodes[1]] };
+    const saved = await app.inject({ method: 'PATCH', url, payload: cleaned });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json().canvas.revision).toBe(2);
+    const bad = await app.inject({ method: 'PATCH', url, payload: { ...stored, revision: 2 } });
+    expect(bad.statusCode).toBe(400);
+    expect(bad.json().deletedAssetIds).toBeUndefined();
+  });
+
   it('在保存和运行时聚合全部冻结错误，并且不会调用 Provider', async () => {
     vi.stubEnv('RESOURCE_MENTION_MAX_BYTES', '3');
     const assetStore = new MemoryAssetStore();

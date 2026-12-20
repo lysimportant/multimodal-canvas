@@ -82,6 +82,25 @@ import './home-page.css';
 export const homeFaqItems = HOME_FAQ_ITEMS;
 
 const FAVORITE_TEMPLATES_STORAGE_KEY = 'multimodal-canvas:home-favorite-templates';
+const MJ_TIP_DISMISSED_KEY = 'multimodal-canvas:home-mj-tip-dismissed';
+
+function readMjTipDismissed(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(MJ_TIP_DISMISSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeMjTipDismissed(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(MJ_TIP_DISMISSED_KEY, '1');
+  } catch {
+    // 隐私模式或存储禁用不影响提示气泡展示。
+  }
+}
 
 const THEME_OPTIONS: Array<{ value: CanvasTheme; label: string }> = [
   { value: 'eye-care', label: '护眼' },
@@ -308,6 +327,7 @@ export function HomePage({
   const [activeView, setActiveView] = useState<HomeView>('studio');
   const [topMode, setTopMode] = useState<HomeTopMode>('general');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [mjTipDismissed, setMjTipDismissed] = useState<boolean>(readMjTipDismissed);
 
   // 居中创作台状态
   const [composerText, setComposerText] = useState('');
@@ -751,16 +771,36 @@ export function HomePage({
             <span>LoveTV 工作台</span>
           </button>
 
-          <button
-            type="button"
-            className={`mc-home-rail-item is-featured${activeView === 'imageStudio' ? ' is-active' : ''}`}
-            aria-current={activeView === 'imageStudio' ? 'page' : undefined}
-            onClick={() => selectView('imageStudio')}
-          >
-            <ImagePlus size={16} aria-hidden="true" />
-            <span>制图工作台</span>
-            <em className="mc-home-rail-badge">新</em>
-          </button>
+          <div className="mc-home-rail-item-anchor">
+            <button
+              type="button"
+              className={`mc-home-rail-item is-featured${activeView === 'imageStudio' ? ' is-active' : ''}`}
+              aria-current={activeView === 'imageStudio' ? 'page' : undefined}
+              onClick={() => selectView('imageStudio')}
+            >
+              <ImagePlus size={16} aria-hidden="true" />
+              <span>制图工作台</span>
+              <em className="mc-home-rail-badge">新</em>
+            </button>
+
+            {!inDrawer && !mjTipDismissed && (
+              <div className="mc-home-mj-tip-bubble is-rail" role="status">
+                <Sparkles size={13} className="mc-home-mj-tip-icon" aria-hidden="true" />
+                <span>推荐使用 MJ - Midjourney 模型~</span>
+                <button
+                  type="button"
+                  className="mc-home-mj-tip-close"
+                  aria-label="关闭推荐提示"
+                  onClick={() => {
+                    setMjTipDismissed(true);
+                    writeMjTipDismissed();
+                  }}
+                >
+                  <X size={12} aria-hidden="true" />
+                </button>
+              </div>
+            )}
+          </div>
 
           <button
             type="button"

@@ -120,6 +120,7 @@ let fetchMock: ReturnType<typeof vi.fn<typeof fetch>>;
 let unexpectedRequests: string[];
 /** 来源运行只从合成只读快照恢复，不通过节点编辑注入，便于检查打开时零保存。 */
 let archivedRuns: RunRecord[];
+let deletedOutputs: string[];
 /** 仅提交投影用例允许一次合成 400，不创建运行或访问真实 Provider。 */
 let allowRejectedSubmission: boolean;
 /** 仅为本文件会实际展示的冻结图片版本提供缩略图，其他资源请求继续失败。 */
@@ -285,7 +286,15 @@ function installApi() {
     if (path === '/v1/auth/me' && method === 'GET') return Response.json(session);
     if (path === '/v1/account/newapi' && method === 'GET')
       return Response.json({ error: '合成账号未绑定 New API' }, { status: 404 });
-    if (path === '/v1/models') return Response.json({ models: [] });
+    // 提供合成目录，避免新建节点因缺少模型触发与引用测试无关的账号同步。
+    if (path === '/v1/models')
+      return Response.json({
+        models: ['text', 'image', 'audio', 'video'].map((type) => ({
+          id: 'synthetic-' + type,
+          name: type,
+          mediaTypes: [type],
+        })),
+      });
     if (path === '/v1/settings/ai') return Response.json({ settings: { defaultModels: {} } });
     if (path.endsWith('/models/defaults')) return Response.json({ defaults: {} });
     if (path === '/v1/prompt-skills') return Response.json({ skills: [] });
@@ -306,10 +315,18 @@ function installApi() {
       canvas = { ...JSON.parse(String(init?.body)), revision: canvas.revision + 1 };
       return Response.json({ canvas });
     }
-    if (path.endsWith('/runs') && method === 'GET') return Response.json({ runs: archivedRuns });
+    if (path.endsWith('/runs') && method === 'GET')
+      return Response.json({ runs: archivedRuns, deletedAssetIds: deletedOutputs });
     if (/^\/v1\/nodes\/[^/]+\/runs$/.test(path) && method === 'POST' && allowRejectedSubmission) {
       return Response.json({ error: '合成拒绝，不创建任务' }, { status: 400 });
     }
+    // 旧素材可在运行历史回填前触发预览。缩略图 404 本身不能作为删节点的依据。
+    if (
+      method === 'GET' &&
+      deletedOutputs.includes(mansui.assetId) &&
+      path === `/v1/assets/${mansui.assetId}/versions/1/derivatives/thumbnail`
+    )
+      return Response.json({ error: 'asset not found' }, { status: 404 });
     if (method === 'GET' && thumbnailPaths.has(path)) {
       return new Response(new Uint8Array([137, 80, 78, 71]), {
         headers: { 'content-type': 'image/png' },
@@ -338,6 +355,7 @@ beforeEach(() => {
   catalogImage = image;
   unexpectedRequests = [];
   archivedRuns = [];
+  deletedOutputs = [];
   allowRejectedSubmission = false;
   view.canvas = null;
   installApi();
@@ -349,6 +367,28 @@ afterEach(() => {
   vi.unstubAllGlobals();
   useWorkspacePreferences.setState(workspacePreferenceDefaults);
   expect(unexpectedRequests).toEqual([]);
+});
+
+it('恢复运行后移除当前结果被删除的节点，保留已换新结果的节点、下游正文与其余连线', async () => {
+  restoreLegacyCanvas();
+  deletedOutputs = [mansui.assetId];
+  canvas.nodes[0].data.assetId = mansui.assetId;
+  canvas.nodes[0].data.contentUrl = `/v1/assets/${mansui.assetId}/versions/1/content`;
+  render(<App />);
+  await screen.findByRole('textbox', { name: '提示词' });
+  await waitFor(() =>
+    expect(canvas.nodes.map((node) => node.id)).toEqual(['image-node-six', 'video-target']),
+  );
+  expect(view.canvas?.nodes[0].data.resultAsset?.assetId).toBe(image.id);
+  expect(canvas.nodes[0].data.assetId).toBeUndefined();
+  expect(canvas.edges).toMatchObject([
+    { sourceNodeId: 'image-node-six', targetNodeId: 'video-target' },
+  ]);
+  expect(canvas.nodes[1].data.promptDocument?.blocks).toEqual([
+    { type: 'text', text: '良站在窗前，良转身' },
+  ]);
+  expect(JSON.stringify(canvas)).not.toContain(mansui.assetId);
+  expect(canvas.revision).toBe(2);
 });
 
 /** 目录文件名与节点标题不同；节点回显固定 v2 而目录最新版为 v9。 */
