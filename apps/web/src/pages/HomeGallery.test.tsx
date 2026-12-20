@@ -92,11 +92,13 @@ afterEach(() => {
 });
 
 describe('HomeGallery', () => {
-  it('只选择就绪且带生成运行来源的图片和视频', () => {
+  it('只选择就绪且带生成运行来源的图片和视频，保留原顺序且不截断为 8 项', () => {
+    const many = Array.from({ length: 10 }, (_, index) => asset('generated-' + index));
     const selected = selectHomeGalleryAssets(
       [
-        asset('generated-image'),
+        ...many,
         asset('generated-video', { mediaType: 'video', mimeType: 'video/mp4' }),
+        asset('generated-0'),
         asset('uploaded', { metadata: { source: 'upload' } }),
         asset('legacy-source-only', { metadata: { source: 'run', runId: 'legacy-run' } }),
         asset('missing-run', { metadata: { generated: true } }),
@@ -108,10 +110,10 @@ describe('HomeGallery', () => {
       () => 0.999,
     );
 
-    expect(selected.map(({ id }) => id)).toEqual(['generated-image', 'generated-video']);
+    expect(selected.map(({ id }) => id)).toEqual([...many.map(({ id }) => id), 'generated-video']);
   });
 
-  it('只读 hover 和 focus 不重复读取列表或触发生成', async () => {
+  it('直接展示全部用户生成结果，hover 和 focus 不重复读取列表或切换槽位', async () => {
     const user = userEvent.setup();
     login('account-a');
     render(<GalleryHarness />);
@@ -125,14 +127,18 @@ describe('HomeGallery', () => {
       Array.from({ length: 8 }, (_, index) => asset('generated-' + index)),
     );
 
-    const [tile] = await screen.findAllByRole('img', {
-      name: /聚焦显示另一项生成结果/,
+    const tiles = await screen.findAllByRole('img', {
+      name: /生成预览：generated-/,
     });
-    expect(tile).toBeDefined();
-    tile.focus();
-    await user.hover(tile);
+    expect(tiles).toHaveLength(8);
+    expect(screen.getByText('共 8 项 · 仅当前账户可见')).toBeVisible();
+    expect(screen.queryByText(/悬停或聚焦切换/)).not.toBeInTheDocument();
 
-    expect(tile).toHaveFocus();
+    const firstTile = tiles[0]!;
+    firstTile.focus();
+    await user.hover(firstTile);
+
+    expect(firstTile).toHaveFocus();
     expect(requests).toHaveLength(1);
     expect(vi.mocked(apiFetch)).toHaveBeenCalledTimes(1);
   });

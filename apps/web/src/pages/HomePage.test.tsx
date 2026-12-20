@@ -719,6 +719,13 @@ describe('HomePage', () => {
     expect(within(dock).getByRole('button', { name: /查看历史记录 Older Model 1/ })).toBeVisible();
     expect(within(dock).getByRole('button', { name: /查看历史记录 Older Model 2/ })).toBeVisible();
 
+    // 点击折叠的扑克牌可将其翻到最前面，点击「返回最新」回到最新卡片
+    await user.click(within(dock).getByRole('button', { name: /查看历史记录 Older Model 1/ }));
+    expect(within(dock).getByText('Older Model 1')).toBeVisible();
+    expect(within(dock).getByRole('button', { name: '返回最新生成结果' })).toBeVisible();
+    await user.click(within(dock).getByRole('button', { name: '返回最新生成结果' }));
+    expect(within(dock).getByText('Latest Model')).toBeVisible();
+
     await user.click(within(dock).getByRole('button', { name: '查看全部生成结果' }));
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByText('全部生成结果（3）')).toBeInTheDocument();
@@ -1022,5 +1029,124 @@ describe('HomePage', () => {
     await user.click(screen.getByRole('button', { name: '撤销优化' }));
     expect(input).toHaveValue('校园男子');
     expect(mjTrigger).toHaveTextContent('MJ · 16:9 · S100 · W0 · C0');
+  });
+
+  it('automatically switches to 我的作品 and shows all generated assets when a job succeeds', async () => {
+    persistAuthSession({
+      user: { id: 'user-1', role: 'user', createdAt: '2026-12-01T00:00:00.000Z' },
+    });
+    const existingAssets = Array.from({ length: 5 }, (_, index) => ({
+      id: `existing-${index}`,
+      name: `历史作品-${index}`,
+      mediaType: 'image' as const,
+      mimeType: 'image/png',
+      sizeBytes: 100,
+      status: 'ready' as const,
+      contentUrl: `/v1/assets/existing-${index}/content`,
+      tags: [],
+      metadata: { generated: true, runId: `run-existing-${index}` },
+    }));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          assets: existingAssets,
+          total: existingAssets.length,
+          page: 1,
+          pageSize: 48,
+        }),
+      ),
+    );
+
+    const model = {
+      id: 'midjourney-v8.2',
+      name: 'Midjourney V8.2',
+      mediaTypes: ['image' as const],
+      group: 'MJ',
+      credentialId: 'cred-mj-1',
+      available: true,
+      availability: 'available' as const,
+    };
+    const baseStudio: HomeImageStudioController = {
+      models: [model],
+      modelsLoading: false,
+      modelsError: null,
+      selectedModelKey: 'cred-mj-1\u0000midjourney-v8.2',
+      selectedModel: model,
+      setSelectedModelKey: vi.fn(),
+      refreshModels: vi.fn(),
+      tempFiles: [],
+      uploadTempFiles: vi.fn(async () => undefined),
+      attachExistingAsset: vi.fn(),
+      removeTempFile: vi.fn(),
+      clearTempFiles: vi.fn(),
+      jobs: [
+        {
+          runId: 'run-new-1',
+          projectId: 'proj-wb-1',
+          nodeId: 'home_img_new',
+          modelName: 'Midjourney V8.2',
+          modelAlias: 'midjourney-v8.2',
+          prompt: '校园男子',
+          status: 'running',
+          progress: 65,
+          createdAt: '2026-12-20T02:00:00.000Z',
+        },
+      ],
+      submitting: false,
+      submitError: null,
+      clearSubmitError: vi.fn(),
+      generateImage: vi.fn(async () => true),
+      cancelJob: vi.fn(async () => undefined),
+      removeJob: vi.fn(),
+    };
+
+    const { rerender } = render(
+      <AccountProvider value={makeAccountActions()}>
+        <HomePage imageStudio={baseStudio} />
+      </AccountProvider>,
+    );
+
+    // 初始仍在「技能」tab
+    expect(screen.getByRole('tab', { name: '技能' })).toHaveAttribute('aria-selected', 'true');
+    expect(await screen.findByRole('tab', { name: '我的作品 (5)' })).toBeVisible();
+
+    const newAsset = {
+      id: 'fresh-asset-1',
+      name: '新生成校园男子',
+      mediaType: 'image' as const,
+      mimeType: 'image/png',
+      sizeBytes: 120,
+      status: 'ready' as const,
+      contentUrl: '/v1/assets/fresh-asset-1/content',
+      tags: [],
+      metadata: { generated: true, runId: 'run-new-1' },
+    };
+
+    rerender(
+      <AccountProvider value={makeAccountActions()}>
+        <HomePage
+          imageStudio={{
+            ...baseStudio,
+            jobs: [
+              {
+                ...baseStudio.jobs[0]!,
+                status: 'succeeded',
+                progress: 100,
+                resultAsset: newAsset,
+              },
+            ],
+          }}
+        />
+      </AccountProvider>,
+    );
+
+    const worksTab = await screen.findByRole('tab', { name: '我的作品 (6)' });
+    expect(worksTab).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByText('共 6 项 · 仅当前账户可见')).toBeVisible();
+    expect(screen.getByRole('img', { name: '生成预览：新生成校园男子' })).toBeVisible();
+    for (const item of existingAssets) {
+      expect(screen.getByRole('img', { name: `生成预览：${item.name}` })).toBeVisible();
+    }
   });
 });

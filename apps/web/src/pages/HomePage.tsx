@@ -39,7 +39,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { useMemo, useRef, useState, type ClipboardEvent, type MouseEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type MouseEvent } from 'react';
 
 import { useImeDraft } from '../ime';
 import { AccountMenu, useAccountActions } from '../navigation/AccountMenu';
@@ -51,7 +51,7 @@ import { HomeComposerAssetPopover } from './HomeComposerAssetPopover';
 import { HomeComposerMidjourneyPopover } from './HomeComposerMidjourneyPopover';
 import { HomeComposerModelPopover } from './HomeComposerModelPopover';
 import { HomeDramaStudioView } from './HomeDramaStudioView';
-import { HomeGallery, useHomeGeneratedGallery } from './HomeGallery';
+import { HomeGallery, useHomeGeneratedGallery, type HomeGalleryState } from './HomeGallery';
 import { HomeGenerationResults } from './HomeGenerationResults';
 import { HomeImageStudioView } from './HomeImageStudioView';
 import {
@@ -240,6 +240,40 @@ export function HomePage({
   const theme = useWorkspacePreferences((state) => state.canvasTheme);
   const setTheme = useWorkspacePreferences((state) => state.setCanvasTheme);
 
+  const effectiveGalleryState = useMemo<HomeGalleryState>(() => {
+    const isSignedIn = Boolean(account?.user) || galleryState.status !== 'anonymous';
+    if (!isSignedIn) return galleryState;
+
+    const existingIds = new Set(galleryState.assets.map((asset) => asset.id));
+    const freshAssets: HomeGalleryState['assets'] = [];
+    const seenFreshIds = new Set<string>();
+    const allJobs = [...(imageStudio?.jobs ?? []), ...(imageStudio?.videoJobs ?? [])];
+
+    for (const job of allJobs) {
+      if (job.status !== 'succeeded' || !job.resultAsset) continue;
+      const asset = job.resultAsset;
+      if (existingIds.has(asset.id) || seenFreshIds.has(asset.id)) continue;
+      seenFreshIds.add(asset.id);
+      freshAssets.push(asset);
+    }
+
+    if (freshAssets.length === 0) return galleryState;
+    return {
+      status: 'ready',
+      assets: [...freshAssets, ...galleryState.assets],
+    };
+  }, [account?.user, galleryState, imageStudio?.jobs, imageStudio?.videoJobs]);
+
+  const seenSucceededRunIdsRef = useRef<Set<string> | null>(null);
+  if (seenSucceededRunIdsRef.current === null) {
+    const initial = new Set<string>();
+    for (const job of [...(imageStudio?.jobs ?? []), ...(imageStudio?.videoJobs ?? [])]) {
+      if (job.status === 'succeeded') initial.add(job.runId);
+    }
+    seenSucceededRunIdsRef.current = initial;
+  }
+  const prevGalleryRefreshKeyRef = useRef(galleryRefreshKey);
+
   const [activeView, setActiveView] = useState<HomeView>('studio');
   const [topMode, setTopMode] = useState<HomeTopMode>('general');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -288,6 +322,24 @@ export function HomePage({
   // 轻量信息弹窗
   const [faqOpen, setFaqOpen] = useState(false);
   const [mcpInfoOpen, setMcpInfoOpen] = useState(false);
+
+  useEffect(() => {
+    let shouldSwitch = false;
+    const seen = seenSucceededRunIdsRef.current!;
+    for (const job of [...(imageStudio?.jobs ?? []), ...(imageStudio?.videoJobs ?? [])]) {
+      if (job.status === 'succeeded' && !seen.has(job.runId)) {
+        seen.add(job.runId);
+        shouldSwitch = true;
+      }
+    }
+    if (galleryRefreshKey > prevGalleryRefreshKeyRef.current) {
+      prevGalleryRefreshKeyRef.current = galleryRefreshKey;
+      shouldSwitch = true;
+    }
+    if (shouldSwitch) {
+      setTemplateScope('works');
+    }
+  }, [galleryRefreshKey, imageStudio?.jobs, imageStudio?.videoJobs]);
 
   const selectedTemplate = useMemo(
     () => HOME_PUBLIC_TEMPLATES.find((item) => item.id === selectedTemplateId) ?? null,
@@ -962,7 +1014,7 @@ export function HomePage({
 
           {activeView === 'imageStudio' ? (
             <HomeImageStudioView
-              galleryState={galleryState}
+              galleryState={effectiveGalleryState}
               imageStudio={imageStudio}
               userId={account?.user?.id}
               galleryRefreshKey={galleryRefreshKey}
@@ -987,10 +1039,10 @@ export function HomePage({
                 <div>
                   <p className="mc-home-eyebrow">ASSETS</p>
                   <h1 id="mc-home-assets-title">
-                    {galleryState.status === 'anonymous' ? '灵感画廊' : '我的资产'}
+                    {effectiveGalleryState.status === 'anonymous' ? '灵感画廊' : '我的资产'}
                   </h1>
                   <p className="mc-home-view-lead">
-                    {galleryState.status === 'anonymous'
+                    {effectiveGalleryState.status === 'anonymous'
                       ? '登录后显示当前账户的图片与视频固定版本缩略图。'
                       : '展示当前账户近期生成结果，可在项目画布中直接复用。'}
                   </p>
@@ -1004,7 +1056,7 @@ export function HomePage({
                   <ArrowRight size={15} aria-hidden="true" />
                 </AppLink>
               </div>
-              <HomeGallery state={galleryState} />
+              <HomeGallery state={effectiveGalleryState} />
             </section>
           ) : (
             <>
@@ -1650,13 +1702,16 @@ export function HomePage({
                     className={templateScope === 'works' ? 'is-active' : undefined}
                     onClick={() => setTemplateScope('works')}
                   >
-                    我的作品
+                    {effectiveGalleryState.status !== 'anonymous' &&
+                    effectiveGalleryState.assets.length > 0
+                      ? `我的作品 (${effectiveGalleryState.assets.length})`
+                      : '我的作品'}
                   </button>
                 </div>
 
                 {templateScope === 'works' ? (
                   <div className="mc-home-inline-works">
-                    <HomeGallery state={galleryState} />
+                    <HomeGallery state={effectiveGalleryState} />
                   </div>
                 ) : (
                   <>

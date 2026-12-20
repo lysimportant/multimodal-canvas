@@ -1,6 +1,7 @@
 import { assetSchema, type Asset } from '@multimodal-canvas/domain';
+import { Modal } from 'antd';
 import { FileImage, Film, ImageOff, LockKeyhole } from 'lucide-react';
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 
 import {
   apiFetch,
@@ -18,12 +19,10 @@ import { useImageThumbnail } from '../workspace/use-image-thumbnail';
 import { homeScenes } from './home-scenes';
 import { HomeDemoImage } from './HomeDemoImage';
 
-/** 首页只读取一页近期资源，避免为了装饰画廊遍历当前用户的完整资源库。 */
+/** 首页只读取一页近期资源，避免为了展示作品列表遍历当前用户的完整资源库。 */
 const HOME_GALLERY_PAGE_SIZE = 48;
-/** PC 首页保留四个固定尺寸预览格；空位继续显示占位，不改变页面几何。 */
-const HOME_GALLERY_SLOT_COUNT = 4;
-/** 每个格子最多准备一张备用预览，悬停或键盘聚焦时切换，不再次请求列表。 */
-const HOME_GALLERY_ASSET_LIMIT = HOME_GALLERY_SLOT_COUNT * 2;
+/** 空态、加载态与错误态保留四个固定尺寸占位格，避免页面几何跳动。 */
+const HOME_GALLERY_PLACEHOLDER_COUNT = 4;
 
 /** 首页登录画廊的数据状态；匿名访客只显示公开演示和占位。 */
 export type HomeGalleryState = {
@@ -31,17 +30,19 @@ export type HomeGalleryState = {
   assets: Asset[];
 };
 
-type ResolvedHomeGalleryState = HomeGalleryState & { identity: string };
+type ResolvedHomeGalleryState = HomeGalleryState & {
+  identity: string;
+  sessionIdentity: string;
+};
 
-/** 返回认证代次、不可变用户 ID 与外部刷新序号，换号或退出时让旧画廊在同一帧失效。 */
+/** 返回认证代次与不可变用户 ID，换号或退出时让旧画廊在同一帧失效。 */
+function homeGalleryUserSessionIdentity(): string {
+  return String(getAuthSessionGeneration()) + ':' + (readAuthSession()?.user.id ?? '');
+}
+
+/** 返回含刷新序号的完整请求标识。 */
 function homeGallerySessionIdentity(refreshKey: number): string {
-  return (
-    String(getAuthSessionGeneration()) +
-    ':' +
-    (readAuthSession()?.user.id ?? '') +
-    ':' +
-    String(refreshKey)
-  );
+  return homeGalleryUserSessionIdentity() + ':' + String(refreshKey);
 }
 
 /** 适配 useSyncExternalStore 的无参数通知签名，不向 React 暴露会话对象。 */
@@ -50,39 +51,41 @@ function subscribeHomeGallerySession(onStoreChange: () => void): () => void {
 }
 
 /**
- * 从当前账户的一页资源中随机选出可用于首页的生成图片和视频。
+ * 从当前账户的一页资源中选出全部可用于首页「我的作品」展示的生成图片和视频。
+ * 保持接口返回的最新优先顺序，不去重之外丢弃或随机打乱。
  * @param assets 当前会话已获授权的资源列表。
- * @param random 随机数来源；测试可传入确定性实现。
- * @returns 最多八个不重复、状态可用且带生成运行来源的媒体资源。
+ * @param _random 保留兼容签名，不再随机打乱顺序。
+ * @returns 不重复、状态可用且带生成运行来源的媒体资源列表。
  */
-export function selectHomeGalleryAssets(
-  assets: readonly Asset[],
-  random: () => number = Math.random,
-): Asset[] {
-  const generated = assets.filter(
-    (asset) =>
+export function selectHomeGalleryAssets(assets: readonly Asset[], _random?: () => number): Asset[] {
+  const seen = new Set<string>();
+  const generated: Asset[] = [];
+  for (const asset of assets) {
+    if (seen.has(asset.id)) continue;
+    if (
       asset.status === 'ready' &&
       (asset.mediaType === 'image' || asset.mediaType === 'video') &&
       asset.metadata?.generated === true &&
       typeof asset.metadata?.runId === 'string' &&
-      asset.metadata.runId.length > 0,
-  );
-  for (let index = generated.length - 1; index > 0; index -= 1) {
-    const target = Math.floor(random() * (index + 1));
-    [generated[index], generated[target]] = [generated[target]!, generated[index]!];
+      asset.metadata.runId.length > 0
+    ) {
+      seen.add(asset.id);
+      generated.push(asset);
+    }
   }
-  return generated.slice(0, HOME_GALLERY_ASSET_LIMIT);
+  return generated;
 }
 
 /**
  * 读取当前登录用户可见的一页生成媒体，不创建项目、运行或公开分享。
- * 页面卸载、退出和换号会中断请求；身份代次不一致的迟到结果不会进入状态。
+ * 同一用户因 refreshKey 刷新时保留当前已展示作品避免闪烁；
+ * 页面卸载、退出和换号会中断请求，身份代次不一致的迟到结果不会进入状态。
  */
 export function useHomeGeneratedGallery(refreshKey = 0): HomeGalleryState {
   const sessionIdentity = useSyncExternalStore(
     subscribeHomeGallerySession,
-    () => String(getAuthSessionGeneration()) + ':' + (readAuthSession()?.user.id ?? ''),
-    () => String(getAuthSessionGeneration()) + ':' + (readAuthSession()?.user.id ?? ''),
+    homeGalleryUserSessionIdentity,
+    homeGalleryUserSessionIdentity,
   );
   const identity = homeGallerySessionIdentity(refreshKey);
   const userId = readAuthSession()?.user.id;
@@ -116,6 +119,7 @@ export function useHomeGeneratedGallery(refreshKey = 0): HomeGalleryState {
           return;
         setResolved({
           identity,
+          sessionIdentity,
           status: assets.length > 0 ? 'ready' : 'empty',
           assets,
         });
@@ -127,15 +131,18 @@ export function useHomeGeneratedGallery(refreshKey = 0): HomeGalleryState {
           readAuthSession()?.user.id !== userId
         )
           return;
-        setResolved({ identity, status: 'error', assets: [] });
+        setResolved({ identity, sessionIdentity, status: 'error', assets: [] });
       });
 
     return () => controller.abort();
   }, [identity, sessionIdentity, userId]);
 
   if (!userId) return { status: 'anonymous', assets: [] };
-  if (resolved?.identity !== identity) return { status: 'loading', assets: [] };
-  return resolved;
+  if (resolved?.identity === identity) return resolved;
+  if (resolved?.sessionIdentity === sessionIdentity && resolved.status === 'ready') {
+    return { status: 'ready', assets: resolved.assets };
+  }
+  return { status: 'loading', assets: [] };
 }
 
 /** 图片复用现有缩略图合同，视频复用同一鉴权缓存读取固定海报。 */
@@ -144,23 +151,36 @@ function getHomeGalleryPreviewSource(asset: Asset | null): ImageThumbnailSource 
   return getImageThumbnailSource(asset) ?? getVideoPosterSource(asset);
 }
 
+/** 作品大图预览弹窗内容，复用鉴权缩略图缓存。 */
+function HomeGalleryLightboxImage({ asset }: { asset: Asset }) {
+  const version = asset.latestVersion ?? 1;
+  const contentUrl = `${API_BASE_URL}/v1/assets/${encodeURIComponent(asset.id)}/versions/${version}/content`;
+  const preview = useImageThumbnail(
+    {
+      url: contentUrl,
+      immutable: true,
+    },
+    0,
+  );
+
+  if (preview.url && !preview.error) {
+    return <img src={preview.url} alt={asset.name} className="mc-home-lightbox-img" />;
+  }
+  return (
+    <div className="mc-home-lightbox-fallback">
+      {preview.error ? '原图加载失败，请稍后重试' : '正在加载原图…'}
+    </div>
+  );
+}
+
 /** 单层媒体预览；失败和缺失都保持固定尺寸占位，不回退加载原文件。 */
-function HomeGalleryPreview({
-  asset,
-  alternate = false,
-}: {
-  asset: Asset | null;
-  alternate?: boolean;
-}) {
+function HomeGalleryPreview({ asset }: { asset: Asset | null }) {
   const source = getHomeGalleryPreviewSource(asset);
   const preview = useImageThumbnail(source, 0);
   const [imageFailed, setImageFailed] = useState<string>();
   const failed =
     !asset || !source || !preview.url || !!preview.error || imageFailed === preview.url;
-  const className =
-    'mc-home-gallery-preview' +
-    (alternate ? ' is-alternate' : '') +
-    (failed ? ' is-placeholder' : '');
+  const className = 'mc-home-gallery-preview' + (failed ? ' is-placeholder' : '');
 
   return (
     <span className={className} aria-hidden="true">
@@ -180,51 +200,60 @@ function HomeGalleryPreview({
   );
 }
 
-/** 一个预览格在 hover/focus 时显示备用资源，整个生命周期不重新获取资源列表。 */
+/** 单个生成作品格，直接展示自身预览；图片支持点击放大查看，不重新请求列表。 */
 function HomeGalleryTile({
-  primary,
-  alternate,
+  asset,
+  onOpen,
 }: {
-  primary: Asset | null;
-  alternate: Asset | null;
+  asset: Asset | null;
+  onOpen?: (asset: Asset) => void;
 }) {
-  const hasAlternate = Boolean(primary && alternate && primary.id !== alternate.id);
-  const label = primary
-    ? hasAlternate
-      ? '生成预览：' + primary.name + '；聚焦显示另一项生成结果'
-      : '生成预览：' + primary.name
-    : '生成预览占位';
+  if (!asset) {
+    return (
+      <div className="mc-home-gallery-tile" role="img" aria-label="生成预览占位">
+        <HomeGalleryPreview asset={null} />
+      </div>
+    );
+  }
+  const canPreview = asset.mediaType === 'image' && Boolean(onOpen);
+  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (!canPreview) return;
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      onOpen?.(asset);
+    }
+  };
   return (
     <div
-      className={'mc-home-gallery-tile' + (hasAlternate ? ' has-alternate' : '')}
+      className={'mc-home-gallery-tile' + (canPreview ? ' is-clickable' : '')}
       role="img"
-      aria-label={label}
-      tabIndex={hasAlternate ? 0 : undefined}
+      aria-label={'生成预览：' + asset.name}
+      tabIndex={canPreview ? 0 : undefined}
+      onClick={canPreview ? () => onOpen?.(asset) : undefined}
+      onKeyDown={canPreview ? handleKeyDown : undefined}
     >
-      <HomeGalleryPreview asset={primary} />
-      {hasAlternate && <HomeGalleryPreview asset={alternate} alternate />}
+      <HomeGalleryPreview asset={asset} />
+      <span className="mc-home-gallery-caption" aria-hidden="true">
+        {asset.name}
+      </span>
     </div>
   );
 }
 
-/** 登录用户显示本人可见的生成缩略图；匿名和失败状态只展示公开演示或占位。 */
+/** 登录用户直接展示本人全部可见生成缩略图；匿名和空/失败状态展示公开演示或四个占位。 */
 export function HomeGallery({ state }: { state: HomeGalleryState }) {
-  const primary = state.assets.slice(0, HOME_GALLERY_SLOT_COUNT);
-  const alternates = state.assets.slice(HOME_GALLERY_SLOT_COUNT);
-  const slots = Array.from({ length: HOME_GALLERY_SLOT_COUNT }, (_, index) => ({
-    primary: primary[index] ?? null,
-    alternate:
-      alternates[index] ??
-      (primary.length > 1 ? (primary[(index + 1) % primary.length] ?? null) : null),
-  }));
+  const [lightboxAsset, setLightboxAsset] = useState<Asset | null>(null);
   const anonymous = state.status === 'anonymous';
-  const statusCopy = {
-    anonymous: '登录后可显示你自己的生成缩略图',
-    loading: '正在读取当前账户的生成缩略图',
-    ready: '仅限当前账户可见 · 悬停或聚焦切换',
-    empty: '当前账户还没有可展示的图片或视频结果',
-    error: '生成缩略图暂时不可用，已保留固定占位',
-  }[state.status];
+  const hasAssets = !anonymous && state.assets.length > 0;
+  const statusCopy = hasAssets
+    ? `共 ${state.assets.length} 项 · 仅当前账户可见`
+    : {
+        anonymous: '登录后可显示你自己的生成缩略图',
+        loading: '正在读取当前账户的生成缩略图',
+        ready: '仅当前账户可见',
+        empty: '当前账户还没有可展示的图片或视频结果',
+        error: '生成缩略图暂时不可用，已保留固定占位',
+      }[state.status];
 
   return (
     <div className="mc-home-gallery" aria-label="LoveTV 生成作品预览">
@@ -262,12 +291,28 @@ export function HomeGallery({ state }: { state: HomeGalleryState }) {
               <span>自然观察</span>
             </div>
           </>
+        ) : hasAssets ? (
+          state.assets.map((asset) => (
+            <HomeGalleryTile key={asset.id} asset={asset} onOpen={setLightboxAsset} />
+          ))
         ) : (
-          slots.map((slot, index) => (
-            <HomeGalleryTile key={(slot.primary?.id ?? 'placeholder') + '-' + index} {...slot} />
+          Array.from({ length: HOME_GALLERY_PLACEHOLDER_COUNT }, (_, index) => (
+            <HomeGalleryTile key={`placeholder-${index}`} asset={null} />
           ))
         )}
       </div>
+
+      <Modal
+        open={Boolean(lightboxAsset)}
+        onCancel={() => setLightboxAsset(null)}
+        footer={null}
+        width={880}
+        centered
+        title={lightboxAsset?.name ?? '图片预览'}
+        destroyOnHidden
+      >
+        {lightboxAsset && <HomeGalleryLightboxImage asset={lightboxAsset} />}
+      </Modal>
     </div>
   );
 }

@@ -1,7 +1,7 @@
 import type { Asset } from '@multimodal-canvas/domain';
 import { Modal } from 'antd';
 import { Download, ImagePlus, Loader2, X } from 'lucide-react';
-import { useState, type MouseEvent } from 'react';
+import { useEffect, useState, type MouseEvent } from 'react';
 
 import { apiFetch } from '../auth-client';
 import { API_BASE_URL } from '../workspace/contracts';
@@ -96,6 +96,12 @@ export function HomeGenerationResults({
   const [lightboxAsset, setLightboxAsset] = useState<Asset | null>(null);
   const [allModalOpen, setAllModalOpen] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const latestRunId = jobs[0]?.runId ?? null;
+
+  useEffect(() => {
+    setSelectedRunId(null);
+  }, [latestRunId]);
 
   if (jobs.length === 0) return null;
 
@@ -124,10 +130,14 @@ export function HomeGenerationResults({
     }
   };
 
-  const renderJobCard = (job: HomeGenerationJob) => {
+  const renderJobCard = (job: HomeGenerationJob, compact = false) => {
     const active = isJobActive(job.status);
     return (
-      <article key={job.runId} className="mc-home-result-card" role="listitem">
+      <article
+        key={job.runId}
+        className={`mc-home-result-card${compact ? ' is-compact' : ''}`}
+        role="listitem"
+      >
         <div className="mc-home-result-head">
           <div className="mc-home-result-meta">
             <span className={`mc-home-result-status is-${job.status}`}>
@@ -210,8 +220,13 @@ export function HomeGenerationResults({
   };
 
   if (layout === 'sideStack') {
-    const topJob = jobs[0]!;
-    const peekJobs = jobs.slice(1, 3);
+    const matchedIndex = selectedRunId ? jobs.findIndex((job) => job.runId === selectedRunId) : -1;
+    const activeIndex = matchedIndex >= 0 ? matchedIndex : 0;
+    const topJob = jobs[activeIndex] ?? jobs[0]!;
+    const peekJobs = jobs
+      .map((job, idx) => ({ job, idx }))
+      .filter(({ idx }) => idx !== activeIndex)
+      .slice(0, 3);
     return (
       <aside className="mc-home-results-dock" role="region" aria-label="本次生成结果">
         <div className="mc-home-results-dock-head">
@@ -223,30 +238,46 @@ export function HomeGenerationResults({
             <strong>生成记录</strong>
             <span className="mc-home-results-dock-count">{jobs.length}</span>
           </div>
-          <button
-            type="button"
-            className="mc-home-results-all-btn"
-            aria-label="查看全部生成结果"
-            onClick={() => setAllModalOpen(true)}
-          >
-            查看全部
-          </button>
+          <div className="mc-home-results-dock-actions">
+            {activeIndex !== 0 && (
+              <button
+                type="button"
+                className="mc-home-results-all-btn is-latest"
+                aria-label="返回最新生成结果"
+                onClick={() => setSelectedRunId(null)}
+              >
+                返回最新
+              </button>
+            )}
+            <button
+              type="button"
+              className="mc-home-results-all-btn"
+              aria-label="查看全部生成结果"
+              onClick={() => setAllModalOpen(true)}
+            >
+              查看全部
+            </button>
+          </div>
         </div>
 
         <div className={`mc-home-result-stack has-depth-${peekJobs.length}`}>
           {peekJobs
             .slice()
             .reverse()
-            .map((job, idx) => {
-              const depth = peekJobs.length - idx;
+            .map(({ job, idx }, reversePos) => {
+              const depth = peekJobs.length - reversePos;
               return (
                 <button
                   key={job.runId}
                   type="button"
-                  className={`mc-home-result-stack-peek is-depth-${depth}`}
+                  className={`mc-home-result-stack-peek is-depth-${depth} is-${job.status}`}
                   aria-label={`查看历史记录 ${job.modelName}`}
-                  onClick={() => setAllModalOpen(true)}
+                  onClick={() => setSelectedRunId(job.runId)}
                 >
+                  <span className="mc-home-result-peek-corner" aria-hidden="true">
+                    <span className={`mc-home-result-peek-dot is-${job.status}`} />
+                    <span>#{idx + 1}</span>
+                  </span>
                   <span className="mc-home-result-peek-label">
                     {STATUS_LABELS[job.status]} · {job.modelName}
                   </span>
@@ -254,7 +285,7 @@ export function HomeGenerationResults({
               );
             })}
           <div className="mc-home-result-stack-top" role="list">
-            {renderJobCard(topJob)}
+            {renderJobCard(topJob, true)}
           </div>
         </div>
 
@@ -268,7 +299,7 @@ export function HomeGenerationResults({
           destroyOnHidden
         >
           <div className="mc-home-results-grid is-modal" role="list" aria-label="全部生成记录列表">
-            {jobs.map(renderJobCard)}
+            {jobs.map((job) => renderJobCard(job, false))}
           </div>
         </Modal>
 
@@ -291,7 +322,7 @@ export function HomeGenerationResults({
   return (
     <section className="mc-home-results-section" aria-label="本次生成结果">
       <div className="mc-home-results-grid" role="list">
-        {jobs.map(renderJobCard)}
+        {jobs.map((job) => renderJobCard(job, false))}
       </div>
 
       <Modal
