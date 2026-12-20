@@ -39,7 +39,15 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type MouseEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type MouseEvent,
+} from 'react';
 
 import { useImeDraft } from '../ime';
 import { AccountMenu, useAccountActions } from '../navigation/AccountMenu';
@@ -239,12 +247,27 @@ export function HomePage({
   const galleryState = useHomeGeneratedGallery(galleryRefreshKey);
   const theme = useWorkspacePreferences((state) => state.canvasTheme);
   const setTheme = useWorkspacePreferences((state) => state.setCanvasTheme);
+  const [deletedAssetIds, setDeletedAssetIds] = useState<string[]>([]);
+
+  useEffect(() => {
+    setDeletedAssetIds([]);
+  }, [account?.user?.id]);
+
+  const handleAssetsDeleted = useCallback((ids: string[]) => {
+    if (ids.length === 0) return;
+    setDeletedAssetIds((prev) => Array.from(new Set([...prev, ...ids])));
+  }, []);
 
   const effectiveGalleryState = useMemo<HomeGalleryState>(() => {
     const isSignedIn = Boolean(account?.user) || galleryState.status !== 'anonymous';
     if (!isSignedIn) return galleryState;
 
-    const existingIds = new Set(galleryState.assets.map((asset) => asset.id));
+    const deletedSet = new Set(deletedAssetIds);
+    const baseAssets =
+      deletedSet.size > 0
+        ? galleryState.assets.filter((asset) => !deletedSet.has(asset.id))
+        : galleryState.assets;
+    const existingIds = new Set(baseAssets.map((asset) => asset.id));
     const freshAssets: HomeGalleryState['assets'] = [];
     const seenFreshIds = new Set<string>();
     const allJobs = [...(imageStudio?.jobs ?? []), ...(imageStudio?.videoJobs ?? [])];
@@ -252,17 +275,25 @@ export function HomePage({
     for (const job of allJobs) {
       if (job.status !== 'succeeded' || !job.resultAsset) continue;
       const asset = job.resultAsset;
-      if (existingIds.has(asset.id) || seenFreshIds.has(asset.id)) continue;
+      if (deletedSet.has(asset.id) || existingIds.has(asset.id) || seenFreshIds.has(asset.id)) {
+        continue;
+      }
       seenFreshIds.add(asset.id);
       freshAssets.push(asset);
     }
 
-    if (freshAssets.length === 0) return galleryState;
+    if (freshAssets.length === 0 && deletedSet.size === 0) return galleryState;
+    const mergedAssets = [...freshAssets, ...baseAssets];
     return {
-      status: 'ready',
-      assets: [...freshAssets, ...galleryState.assets],
+      status:
+        mergedAssets.length > 0
+          ? 'ready'
+          : galleryState.status === 'ready'
+            ? 'empty'
+            : galleryState.status,
+      assets: mergedAssets,
     };
-  }, [account?.user, galleryState, imageStudio?.jobs, imageStudio?.videoJobs]);
+  }, [account?.user, deletedAssetIds, galleryState, imageStudio?.jobs, imageStudio?.videoJobs]);
 
   const seenSucceededRunIdsRef = useRef<Set<string> | null>(null);
   if (seenSucceededRunIdsRef.current === null) {
@@ -1056,7 +1087,7 @@ export function HomePage({
                   <ArrowRight size={15} aria-hidden="true" />
                 </AppLink>
               </div>
-              <HomeGallery state={effectiveGalleryState} />
+              <HomeGallery state={effectiveGalleryState} onAssetsDeleted={handleAssetsDeleted} />
             </section>
           ) : (
             <>
@@ -1711,7 +1742,10 @@ export function HomePage({
 
                 {templateScope === 'works' ? (
                   <div className="mc-home-inline-works">
-                    <HomeGallery state={effectiveGalleryState} />
+                    <HomeGallery
+                      state={effectiveGalleryState}
+                      onAssetsDeleted={handleAssetsDeleted}
+                    />
                   </div>
                 ) : (
                   <>
