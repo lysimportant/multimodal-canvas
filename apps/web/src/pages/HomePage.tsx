@@ -34,6 +34,8 @@ import {
   Sparkles,
   Star,
   Trash2,
+  Undo2,
+  Wand2,
   X,
 } from 'lucide-react';
 import { useMemo, useRef, useState, type MouseEvent } from 'react';
@@ -244,6 +246,12 @@ export function HomePage({
   // 居中创作台状态
   const [composerText, setComposerText] = useState('');
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
+  const [optimizedMeta, setOptimizedMeta] = useState<{
+    templateId: string;
+    originalPrompt: string;
+    rewrittenPrompt: string;
+    modelAlias?: string;
+  } | null>(null);
   const [selectedStyle, setSelectedStyle] = useState<string | null>(null);
   const [activeAspectRatio, setActiveAspectRatio] = useState<string>('16:9');
   const [activeResolution, setActiveResolution] = useState<string | undefined>(undefined);
@@ -416,6 +424,8 @@ export function HomePage({
 
   const handleUseTemplate = (template: HomePublicTemplate) => {
     setSelectedTemplateId(template.id);
+    setOptimizedMeta(null);
+    imageStudio?.clearOptimizeError?.();
     setDetailTemplate(null);
     setSkillPopoverOpen(false);
     setActiveView('studio');
@@ -427,6 +437,8 @@ export function HomePage({
 
   const handleFillTemplate = (template: HomePublicTemplate) => {
     setSelectedTemplateId(template.id);
+    setOptimizedMeta(null);
+    imageStudio?.clearOptimizeError?.();
     if (!composerText.trim()) {
       setComposerText(template.promptPattern);
     }
@@ -445,6 +457,42 @@ export function HomePage({
     } catch {
       // 剪贴板受限时不抛出未捕获异常。
     }
+  };
+
+  const handleOptimizePrompt = async () => {
+    if (!selectedTemplate || !imageStudio?.optimizePromptWithSkill) return;
+    const original = composerText;
+    const skillId = selectedTemplate.promptSkillId ?? 'image-quality';
+    const guidance =
+      skillId === 'midjourney-flagship-prompt'
+        ? undefined
+        : selectedTemplate.skillDirective
+            .replace(/\{\{input\}\}/g, '')
+            .trim()
+            .slice(0, 600);
+    const result = await imageStudio.optimizePromptWithSkill({
+      prompt: original,
+      skillId,
+      guidance,
+      mediaType: activeModelKind,
+    });
+    if (!result.ok) return;
+    setComposerText(result.prompt);
+    setOptimizedMeta({
+      templateId: selectedTemplate.id,
+      originalPrompt: original,
+      rewrittenPrompt: result.prompt,
+      modelAlias: result.modelAlias,
+    });
+    window.setTimeout(() => composerInputRef.current?.focus(), 0);
+  };
+
+  const handleUndoOptimize = () => {
+    if (!optimizedMeta) return;
+    setComposerText(optimizedMeta.originalPrompt);
+    setOptimizedMeta(null);
+    imageStudio?.clearOptimizeError?.();
+    window.setTimeout(() => composerInputRef.current?.focus(), 0);
   };
 
   const selectView = (view: HomeView) => {
@@ -1000,6 +1048,24 @@ export function HomePage({
                         </button>
                       </span>
                     ))}
+                    {optimizedMeta && selectedTemplate?.id === optimizedMeta.templateId && (
+                      <div className="mc-home-optimized-bar" role="status">
+                        <Wand2 size={12} aria-hidden="true" />
+                        <span>
+                          已由「{selectedTemplate.title}」
+                          {optimizedMeta.modelAlias ? `（${optimizedMeta.modelAlias}）` : ''}
+                          生成新提示词，可直接修改后生成
+                        </span>
+                        <button
+                          type="button"
+                          className="mc-home-undo-btn"
+                          onClick={handleUndoOptimize}
+                        >
+                          <Undo2 size={12} aria-hidden="true" />
+                          <span>撤销优化</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   <textarea
@@ -1101,6 +1167,8 @@ export function HomePage({
                                   className="mc-home-skill-picker-clear"
                                   onClick={() => {
                                     setSelectedTemplateId(null);
+                                    setOptimizedMeta(null);
+                                    imageStudio?.clearOptimizeError?.();
                                     setSkillPopoverOpen(false);
                                   }}
                                 >
@@ -1161,12 +1229,41 @@ export function HomePage({
                             type="button"
                             className="mc-home-inline-clear"
                             aria-label="移除已选技能"
-                            onClick={() => setSelectedTemplateId(null)}
+                            onClick={() => {
+                              setSelectedTemplateId(null);
+                              setOptimizedMeta(null);
+                              imageStudio?.clearOptimizeError?.();
+                            }}
                           >
                             <X size={12} aria-hidden="true" />
                           </button>
                         )}
                       </div>
+
+                      {selectedTemplate && imageStudio?.optimizePromptWithSkill && (
+                        <Tooltip
+                          title={
+                            imageStudio.selectedTextModel
+                              ? `使用文本模型 ${imageStudio.selectedTextModel.id} 按当前 Skill 改写输入框提示词`
+                              : '使用默认文本模型按当前 Skill 改写输入框提示词'
+                          }
+                        >
+                          <button
+                            type="button"
+                            className={`mc-home-tool-btn mc-home-optimize-btn${imageStudio.optimizingPrompt ? ' is-loading' : ''}`}
+                            aria-label="优化提示词"
+                            disabled={imageStudio.optimizingPrompt}
+                            onClick={() => void handleOptimizePrompt()}
+                          >
+                            {imageStudio.optimizingPrompt ? (
+                              <Loader2 size={13} className="mc-home-spin" aria-hidden="true" />
+                            ) : (
+                              <Wand2 size={13} aria-hidden="true" />
+                            )}
+                            <span>{imageStudio.optimizingPrompt ? '优化中…' : '优化提示词'}</span>
+                          </button>
+                        </Tooltip>
+                      )}
 
                       <div className="mc-home-tool-pill-group">
                         <Dropdown menu={{ items: quickStyleItems }} trigger={['click']}>
@@ -1363,10 +1460,14 @@ export function HomePage({
                           aria-label="生成图片"
                           disabled={imageStudio.submitting}
                           onClick={() => {
-                            const combinedPrompt = composeSkillPrompt(
-                              selectedTemplate,
-                              composerText,
+                            const hasOptimizedForCurrentSkill = Boolean(
+                              optimizedMeta &&
+                              selectedTemplate &&
+                              optimizedMeta.templateId === selectedTemplate.id,
                             );
+                            const combinedPrompt = hasOptimizedForCurrentSkill
+                              ? composerText.trim()
+                              : composeSkillPrompt(selectedTemplate, composerText);
                             void imageStudio.generateImage({
                               prompt: combinedPrompt,
                               styleLabel: selectedStyle,
@@ -1398,6 +1499,17 @@ export function HomePage({
                     )}
                   </div>
                 </div>
+
+                {imageStudio?.optimizeError && (
+                  <Alert
+                    className="mc-home-alert"
+                    type="warning"
+                    showIcon
+                    closable
+                    title={imageStudio.optimizeError}
+                    onClose={() => imageStudio.clearOptimizeError?.()}
+                  />
+                )}
 
                 {imageStudio?.submitError && (
                   <Alert

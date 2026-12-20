@@ -48,6 +48,8 @@ export type HomePublicTemplate = {
   usageGuide: string;
   inputPlaceholder: string;
   skillDirective: string;
+  /** 关联 domain PROMPT_SKILLS 的稳定 ID，用于首页调用真实文本大模型改写提示词。 */
+  promptSkillId?: string;
   kind: HomeTemplateKind;
   category: HomeTemplateCategory;
   sourceLabel: string;
@@ -502,6 +504,7 @@ export const HOME_PUBLIC_TEMPLATES: readonly HomePublicTemplate[] = [
     inputPlaceholder: '输入一句话画面想法，例如：雨夜霓虹街角打伞回眸的少女，电影宽银幕光影…',
     skillDirective:
       'Midjourney 电影级单图摄影与视觉表达：{{input}}。强化主体视觉焦点与前中远景纵深层次，电影级冷暖侧逆光与细腻空气体积感，真实胶片颗粒与精致材质肌理，构图高级克制，纯净画面无文字无水印。',
+    promptSkillId: 'image-quality',
     kind: 'image',
     category: '影视镜头',
     sourceLabel: 'LoveTV 官方',
@@ -531,13 +534,14 @@ export const HOME_PUBLIC_TEMPLATES: readonly HomePublicTemplate[] = [
     slug: '/mj-flagship-donghua',
     title: '旗舰版 MJ 提示词（国漫白玉 CG）',
     description:
-      'V7.3 官方合规 3D 国漫唯美 CG 旗舰配方：通体德化白玉瓷肌、双脸型底座、高调冷白泛光与单概念 --no，直接用于 MJ 出图。',
+      'V7.3 官方合规 3D 国漫唯美 CG 旗舰配方：通体德化白玉瓷肌、双脸型/男主底座、高调冷白泛光与单概念 --no，支持先调文本模型改写再出图。',
     usageGuide:
-      '选中 Midjourney 模型后，输入角色/穿搭/氛围描述即可直接套用旗舰版 3D 国漫唯美 CG 英文结构出图，或一键克隆至画布精调。',
+      '选中 Midjourney 模型并输入关键词（如：校园男子）后，点击「优化提示词」由文本模型按 V7.3 规则改写为对应性别的完整英文提示词，确认后再生成。',
     inputPlaceholder:
-      '输入角色与穿搭，例如：黑茶色长发少女，奶白露肩毛衣与淡紫雪纺短裙，柔润鹅蛋脸…',
+      '输入角色、性别与穿搭（如：校园男子 / 黑茶色长发少女，奶白露肩毛衣），再点「优化提示词」…',
     skillDirective:
-      'Stylized 3D Chinese anime game CG illustration, donghua character art, {{input}}, translucent snow-white Dehua porcelain and white-jade skin uniformly ultra-fair across face, slender neck, shoulders, delicate hands, and legs, faint peach-blossom blush, soft rounded East Asian heroine features, clear dark-tea brown eyes, soft coral petal lips, bright high-key dreamy white glow, soft pearlescent bloom, dreamy pastel mist bokeh --no photorealistic, cosplay, pores, freckles, moles, tan, bronze, caucasian, pixar, doll',
+      'Stylized 3D Chinese anime game CG illustration, donghua character art, {{input}}, translucent snow-white Dehua porcelain and white-jade skin, bright high-key dreamy white glow, soft pearlescent bloom, dreamy pastel mist bokeh --no photorealistic, cosplay, pores, freckles, moles, tan, bronze, caucasian, pixar, doll',
+    promptSkillId: 'midjourney-flagship-prompt',
     kind: 'image',
     category: '动漫二次元',
     sourceLabel: 'LoveTV 旗舰',
@@ -577,6 +581,7 @@ export const HOME_PUBLIC_TEMPLATES: readonly HomePublicTemplate[] = [
     inputPlaceholder: '描述角色外观与服饰，例如：黑发清冷剑客，月白暗纹交领长袍，束发玉簪…',
     skillDirective:
       '16:9 纯白背景（#FFFFFF）三块独立协调取景的人物参考页，角色设定：{{input}}。左栏为唯一正面平视居中头顶至胸口肖像（头顶留白），中栏为沿衣料肩线水平裁切的正面穿着栏（肩线上方纯白留白与右栏头部等高，无头颈发丝），右栏为带完整头部的正后方全身。正背同身高同尺度同站姿，肩线、腰线与足底逐条水平对齐，双手自然下垂不持物，浅色衣物保留清晰细轮廓线，无分隔线、无外框、无标签文字。',
+    promptSkillId: 'character-views',
     kind: 'image',
     category: '视觉资产',
     sourceLabel: 'LoveTV 官方',
@@ -645,6 +650,7 @@ export const HOME_PUBLIC_TEMPLATES: readonly HomePublicTemplate[] = [
     inputPlaceholder: '描述室内外空间与光向，例如：现代极简客厅，左侧落地窗午后暖阳，浅灰布艺沙发…',
     skillDirective:
       '16:9 平视单视角纯净无人物空场图：{{input}}。严格保证门、窗、台阶、栏杆与家具建筑几何透视合理无粘连伪影，明确空间相对步距与统一自然光向，画面中无任何人物、无拼图分割线、无水印与无关文字。',
+    promptSkillId: 'scene',
     kind: 'image',
     category: '视觉资产',
     sourceLabel: 'LoveTV 官方',

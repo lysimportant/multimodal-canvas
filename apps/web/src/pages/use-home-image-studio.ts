@@ -1,10 +1,13 @@
 import {
+  getPromptSkill,
   isMidjourneyModel,
   normalizeImageOutputParameters,
+  renderPromptDocument,
   type Asset,
   type CanvasDocument,
   type MediaType,
   type MidjourneyParameters,
+  type PromptDocument,
   type RunRecord,
 } from '@multimodal-canvas/domain';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -17,6 +20,11 @@ import {
   verifyUnauthorized,
 } from '../auth-client';
 import { submitGenerationRequest } from '../generation-client';
+import {
+  fetchPromptOptimization,
+  submitPromptOptimization,
+  type PromptOptimizationRequest,
+} from '../prompt-skills';
 import { useCustomGroupsModelQuery, usePlatformModelCatalogQuery } from '../query/models';
 import { useCustomApiGroupsStore } from '../state/workspace-preferences';
 import {
@@ -33,7 +41,10 @@ import { API_BASE_URL, type ModelEntry } from '../workspace/contracts';
 
 const SELECTED_MODEL_STORAGE_PREFIX = 'multimodal-canvas:home-image-model:';
 const SELECTED_VIDEO_MODEL_STORAGE_PREFIX = 'multimodal-canvas:home-video-model:';
+const SELECTED_TEXT_MODEL_STORAGE_PREFIX = 'multimodal-canvas:home-text-model:';
 const RUN_POLL_INTERVAL_MS = 2000;
+const OPTIMIZE_POLL_INTERVAL_MS = 1200;
+const OPTIMIZE_MAX_POLLS = 90;
 
 const DISABLED_CUSTOM_API_GROUPS = {
   text: { baseUrl: '', apiKey: '', enabled: false },
@@ -88,9 +99,20 @@ export type HomeGenerateVideoInput = {
   referenceMode?: 'omni' | 'firstFrame';
 };
 
+export type HomeOptimizePromptInput = {
+  prompt: string;
+  skillId: string;
+  guidance?: string;
+  mediaType?: 'image' | 'video';
+};
+
+export type HomeOptimizePromptResult =
+  { ok: true; prompt: string; modelAlias?: string } | { ok: false; error: string };
+
 export type HomeImageStudioController = {
   models: ModelEntry[];
   videoModels?: ModelEntry[];
+  textModels?: ModelEntry[];
   modelsLoading: boolean;
   modelsError: string | null;
   selectedModelKey: string | undefined;
@@ -99,6 +121,9 @@ export type HomeImageStudioController = {
   selectedVideoModelKey?: string;
   selectedVideoModel?: ModelEntry | null;
   setSelectedVideoModelKey?: (key: string) => void;
+  selectedTextModelKey?: string;
+  selectedTextModel?: ModelEntry | null;
+  setSelectedTextModelKey?: (key: string) => void;
   refreshModels: () => void;
   tempFiles: HomeTempFile[];
   uploadTempFiles: (files: FileList | File[]) => Promise<void>;
@@ -110,6 +135,10 @@ export type HomeImageStudioController = {
   submitting: boolean;
   submitError: string | null;
   clearSubmitError: () => void;
+  optimizingPrompt?: boolean;
+  optimizeError?: string | null;
+  clearOptimizeError?: () => void;
+  optimizePromptWithSkill?: (input: HomeOptimizePromptInput) => Promise<HomeOptimizePromptResult>;
   generateImage: (input: HomeGenerateImageInput) => Promise<boolean>;
   generateVideo?: (input: HomeGenerateVideoInput) => Promise<boolean>;
   cancelJob: (runId: string) => Promise<void>;
@@ -124,7 +153,7 @@ export function modelSelectionKey(model: Pick<ModelEntry, 'id' | 'credentialId'>
 /** 按媒体类型筛选可用模型，按推荐置顶 → 分组 → 名称排序（与画布选模规则一致）。 */
 export function sortModelsByMediaType(
   models: readonly ModelEntry[],
-  mediaType: 'image' | 'video',
+  mediaType: 'text' | 'image' | 'video',
 ): ModelEntry[] {
   return models
     .filter((model) => model.mediaTypes.includes(mediaType) && model.availability !== 'unavailable')
@@ -370,6 +399,10 @@ export function useHomeImageStudio({
     () => sortModelsByMediaType(allCatalogModels, 'video'),
     [allCatalogModels],
   );
+  const textModels = useMemo(
+    () => sortModelsByMediaType(allCatalogModels, 'text'),
+    [allCatalogModels],
+  );
 
   const modelsLoading = Boolean(
     userId && (platformQuery.isLoading || customQueries.some((query) => query.isLoading)),
@@ -445,6 +478,36 @@ export function useHomeImageStudio({
     [videoModelStorageKey],
   );
 
+  const textModelStorageKey = userId ? `${SELECTED_TEXT_MODEL_STORAGE_PREFIX}${userId}` : undefined;
+  const [selectedTextKeyState, setSelectedTextKeyState] = useState<string | undefined>(() =>
+    textModelStorageKey ? (readLocalStorage(textModelStorageKey) ?? undefined) : undefined,
+  );
+
+  useEffect(() => {
+    setSelectedTextKeyState(
+      textModelStorageKey ? (readLocalStorage(textModelStorageKey) ?? undefined) : undefined,
+    );
+  }, [textModelStorageKey]);
+
+  const selectedTextModel = useMemo(() => {
+    if (textModels.length === 0) return null;
+    if (selectedTextKeyState) {
+      const matched = textModels.find((item) => modelSelectionKey(item) === selectedTextKeyState);
+      if (matched) return matched;
+    }
+    return textModels[0] ?? null;
+  }, [selectedTextKeyState, textModels]);
+
+  const selectedTextModelKey = selectedTextModel ? modelSelectionKey(selectedTextModel) : undefined;
+
+  const setSelectedTextModelKey = useCallback(
+    (key: string) => {
+      setSelectedTextKeyState(key);
+      if (textModelStorageKey) writeLocalStorage(textModelStorageKey, key);
+    },
+    [textModelStorageKey],
+  );
+
   const refreshModels = useCallback(() => {
     if (!userId) return;
     void platformQuery.refetch();
@@ -456,6 +519,7 @@ export function useHomeImageStudio({
   const seqRef = useRef(0);
   const mountedRef = useRef(true);
   const uploadAbortRef = useRef<Map<string, AbortController>>(new Map());
+  const optimizeAbortRef = useRef<AbortController | null>(null);
   const previewUrlsRef = useRef<Set<string>>(new Set());
   const pollTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const callbacksRef = useRef({ onRequestLogin, onRefreshCredits, onGenerationSucceeded });
@@ -465,6 +529,8 @@ export function useHomeImageStudio({
   const [allJobs, setAllJobs] = useState<HomeGenerationJob[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [optimizingPrompt, setOptimizingPrompt] = useState(false);
+  const [optimizeError, setOptimizeError] = useState<string | null>(null);
 
   const jobs = useMemo(() => allJobs.filter((job) => job.mediaType !== 'video'), [allJobs]);
   const videoJobs = useMemo(() => allJobs.filter((job) => job.mediaType === 'video'), [allJobs]);
@@ -487,6 +553,8 @@ export function useHomeImageStudio({
       mountedRef.current = false;
       for (const controller of aborts.values()) controller.abort();
       aborts.clear();
+      optimizeAbortRef.current?.abort();
+      optimizeAbortRef.current = null;
       for (const url of previews) URL.revokeObjectURL(url);
       previews.clear();
       for (const timer of timers.values()) clearTimeout(timer);
@@ -501,6 +569,8 @@ export function useHomeImageStudio({
     prevUserIdRef.current = userId;
     for (const controller of uploadAbortRef.current.values()) controller.abort();
     uploadAbortRef.current.clear();
+    optimizeAbortRef.current?.abort();
+    optimizeAbortRef.current = null;
     for (const url of previewUrlsRef.current) URL.revokeObjectURL(url);
     previewUrlsRef.current.clear();
     for (const timer of pollTimersRef.current.values()) clearTimeout(timer);
@@ -508,6 +578,8 @@ export function useHomeImageStudio({
     setTempFiles([]);
     setAllJobs([]);
     setSubmitError(null);
+    setOptimizingPrompt(false);
+    setOptimizeError(null);
   }, [userId]);
 
   const uploadTempFiles = useCallback(async (files: FileList | File[]) => {
@@ -1169,6 +1241,129 @@ export function useHomeImageStudio({
     [resolveWorkbenchProject, schedulePoll, selectedVideoModel, submitting, tempFiles],
   );
 
+  const optimizePromptWithSkill = useCallback(
+    async ({
+      prompt,
+      skillId,
+      guidance,
+      mediaType = 'image',
+    }: HomeOptimizePromptInput): Promise<HomeOptimizePromptResult> => {
+      const session = readAuthSession();
+      if (!session) {
+        callbacksRef.current.onRequestLogin?.();
+        return { ok: false, error: '请先登录后再使用 Skill 优化提示词' };
+      }
+      const trimmed = prompt.trim();
+      if (!trimmed) {
+        const message = '请先输入画面想法或角色关键词（如：校园男子），再点击优化提示词';
+        setOptimizeError(message);
+        return { ok: false, error: message };
+      }
+      const skill = getPromptSkill(skillId);
+      if (!skill || skill.kind === 'text') {
+        const message = '当前 Skill 暂不支持提示词优化';
+        setOptimizeError(message);
+        return { ok: false, error: message };
+      }
+
+      optimizeAbortRef.current?.abort();
+      const controller = new AbortController();
+      optimizeAbortRef.current = controller;
+      const authGeneration = getAuthSessionGeneration();
+      setOptimizingPrompt(true);
+      setOptimizeError(null);
+
+      try {
+        const { projectId } = await resolveWorkbenchProject(session.user.id, authGeneration);
+        controller.signal.throwIfAborted();
+        const promptDocument: PromptDocument = {
+          version: 1,
+          blocks: [{ type: 'text', text: trimmed }],
+        };
+        const request: PromptOptimizationRequest = {
+          projectId,
+          nodeId: 'home-composer',
+          skillId: skill.id,
+          skillVersion: skill.version,
+          ...(guidance?.trim() ? { guidance: guidance.trim().slice(0, 4_000) } : {}),
+          mediaType,
+          promptDocument,
+          idempotencyKey: makeUniqueId('home_opt', seqRef),
+          ...(selectedTextModel
+            ? {
+                modelAlias: selectedTextModel.id,
+                ...(selectedTextModel.credentialId
+                  ? { credentialId: selectedTextModel.credentialId }
+                  : {}),
+              }
+            : {}),
+        };
+
+        let result = await submitPromptOptimization(request, API_BASE_URL, {
+          signal: controller.signal,
+        });
+        const resolvedModel = {
+          modelAlias: result.modelAlias,
+          credentialId: request.credentialId,
+        };
+
+        for (let attempt = 0; attempt < OPTIMIZE_MAX_POLLS; attempt += 1) {
+          if (result.status !== 'queued' && result.status !== 'running') break;
+          await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(resolve, OPTIMIZE_POLL_INTERVAL_MS);
+            const onAbort = () => {
+              clearTimeout(timer);
+              reject(controller.signal.reason);
+            };
+            controller.signal.addEventListener('abort', onAbort, { once: true });
+          });
+          if (!mountedRef.current || controller.signal.aborted) {
+            return { ok: false, error: '已取消优化' };
+          }
+          if (getAuthSessionGeneration() !== authGeneration) {
+            return { ok: false, error: '登录状态已变更，请重试' };
+          }
+          result = await fetchPromptOptimization(
+            { request, runId: result.runId, model: resolvedModel },
+            API_BASE_URL,
+            { signal: controller.signal },
+          );
+        }
+
+        if (result.status === 'succeeded' && result.promptDocument) {
+          const rewritten = renderPromptDocument(result.promptDocument).trim();
+          if (!rewritten) {
+            const message = '文本模型返回了空提示词，请重试';
+            setOptimizeError(message);
+            return { ok: false, error: message };
+          }
+          return { ok: true, prompt: rewritten, modelAlias: result.modelAlias };
+        }
+
+        const message =
+          result.status === 'queued' || result.status === 'running'
+            ? '提示词优化超时，请稍后重试或切换文本模型'
+            : result.error?.trim() || '提示词优化失败，请检查文本模型配置';
+        setOptimizeError(message);
+        return { ok: false, error: message };
+      } catch (error) {
+        if (controller.signal.aborted) {
+          return { ok: false, error: '已取消优化' };
+        }
+        const message =
+          error instanceof Error ? error.message : '提示词优化失败，请检查文本模型配置';
+        if (mountedRef.current) setOptimizeError(message);
+        return { ok: false, error: message };
+      } finally {
+        if (optimizeAbortRef.current === controller) {
+          optimizeAbortRef.current = null;
+        }
+        if (mountedRef.current) setOptimizingPrompt(false);
+      }
+    },
+    [resolveWorkbenchProject, selectedTextModel],
+  );
+
   const cancelJob = useCallback(async (runId: string) => {
     const authGeneration = getAuthSessionGeneration();
     try {
@@ -1212,6 +1407,7 @@ export function useHomeImageStudio({
   return {
     models,
     videoModels,
+    textModels,
     modelsLoading,
     modelsError,
     selectedModelKey,
@@ -1220,6 +1416,9 @@ export function useHomeImageStudio({
     selectedVideoModelKey,
     selectedVideoModel,
     setSelectedVideoModelKey,
+    selectedTextModelKey,
+    selectedTextModel,
+    setSelectedTextModelKey,
     refreshModels,
     tempFiles,
     uploadTempFiles,
@@ -1231,6 +1430,10 @@ export function useHomeImageStudio({
     submitting,
     submitError,
     clearSubmitError: () => setSubmitError(null),
+    optimizingPrompt,
+    optimizeError,
+    clearOptimizeError: () => setOptimizeError(null),
+    optimizePromptWithSkill,
     generateImage,
     generateVideo,
     cancelJob,

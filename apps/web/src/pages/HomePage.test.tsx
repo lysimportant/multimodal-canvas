@@ -900,4 +900,80 @@ describe('HomePage', () => {
     expect(onDeleteProject).toHaveBeenCalledTimes(1);
     expect(onDeleteProject).toHaveBeenCalledWith({ id: 'proj-1', name: '测试画布一' });
   });
+
+  it('optimizes the homepage prompt with the selected Flagship MJ Skill via LLM and supports undo without double-wrapping', async () => {
+    const user = userEvent.setup();
+    const generateImage = vi.fn<HomeImageStudioController['generateImage']>(async () => true);
+    const rewrittenMalePrompt =
+      'Stylized 3D Chinese anime game CG illustration, donghua character art, waist-up portrait of a handsome young Chinese campus man --ar 3:4 --s 550 --w 0 --c 10 --q 1 --no photorealistic, cosplay, beard, stubble, freckles, moles, tan, bronze, caucasian, pixar';
+    const optimizePromptWithSkill = vi.fn(async () => ({
+      ok: true as const,
+      prompt: rewrittenMalePrompt,
+      modelAlias: 'gpt-5-mini',
+    }));
+    const mjModel = {
+      id: 'midjourney-v8.2',
+      name: 'Midjourney V8.2',
+      mediaTypes: ['image' as const],
+      group: 'MJ',
+      credentialId: 'cred-mj-1',
+      available: true,
+      availability: 'available' as const,
+    };
+    const imageStudio: HomeImageStudioController = {
+      models: [mjModel],
+      modelsLoading: false,
+      modelsError: null,
+      selectedModelKey: 'cred-mj-1\u0000midjourney-v8.2',
+      selectedModel: mjModel,
+      setSelectedModelKey: vi.fn(),
+      refreshModels: vi.fn(),
+      tempFiles: [],
+      uploadTempFiles: vi.fn(async () => undefined),
+      attachExistingAsset: vi.fn(),
+      removeTempFile: vi.fn(),
+      clearTempFiles: vi.fn(),
+      jobs: [],
+      submitting: false,
+      submitError: null,
+      clearSubmitError: vi.fn(),
+      optimizingPrompt: false,
+      optimizeError: null,
+      clearOptimizeError: vi.fn(),
+      optimizePromptWithSkill,
+      generateImage,
+      cancelJob: vi.fn(async () => undefined),
+      removeJob: vi.fn(),
+    };
+
+    render(<HomePage imageStudio={imageStudio} />);
+
+    // 选中「旗舰版 MJ 提示词（国漫白玉 CG）」
+    await user.click(screen.getByRole('button', { name: '技能' }));
+    const skillPopover = await screen.findByRole('region', { name: '选择技能' });
+    await user.click(within(skillPopover).getByRole('button', { name: /旗舰版 MJ 提示词/ }));
+
+    const input = screen.getByRole('textbox', { name: '创作想法或提示词' });
+    await user.type(input, '校园男子');
+    await user.click(screen.getByRole('button', { name: '优化提示词' }));
+
+    expect(optimizePromptWithSkill).toHaveBeenCalledTimes(1);
+    expect(optimizePromptWithSkill).toHaveBeenCalledWith({
+      prompt: '校园男子',
+      skillId: 'midjourney-flagship-prompt',
+      guidance: undefined,
+      mediaType: 'image',
+    });
+    expect(input).toHaveValue(rewrittenMalePrompt);
+    expect(screen.getByRole('button', { name: '撤销优化' })).toBeVisible();
+
+    // 直接生成图片时应发送改写后的完整英文提示词，不再重复叠加静态模板
+    await user.click(screen.getByRole('button', { name: '生成图片' }));
+    expect(generateImage).toHaveBeenCalledTimes(1);
+    expect(generateImage.mock.calls[0]![0].prompt).toBe(rewrittenMalePrompt);
+
+    // 撤销优化可恢复用户输入
+    await user.click(screen.getByRole('button', { name: '撤销优化' }));
+    expect(input).toHaveValue('校园男子');
+  });
 });
