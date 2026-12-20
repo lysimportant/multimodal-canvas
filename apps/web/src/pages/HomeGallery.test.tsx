@@ -407,7 +407,7 @@ describe('HomeGallery', () => {
     tile3.getBoundingClientRect = () => makeRect(420, 20, 180, 140);
 
     const dispatchPointer = (
-      target: EventTarget,
+      target: Element | Node | Document | Window,
       type: 'pointerdown' | 'pointermove' | 'pointerup',
       init: { button?: number; pointerId: number; clientX: number; clientY: number },
     ) => {
