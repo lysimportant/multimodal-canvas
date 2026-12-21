@@ -1,11 +1,47 @@
-/* 仅播放器带边框，节点外壳保持透明，保留拖动留白、端口和悬浮工具栏。 */
-.react-flow__node .flow-asset-node[data-media-type='audio']:is(:hover, .is-selected),
+/* 仅播放器带边框，节点外壳保持透明，保留拖动留白、端口和悬浮工具栏。
+   提高选择器优先级以覆盖 asset-node.css 暗色/午夜主题的选中边框与光圈。 */
+.react-flow__node .flow-asset-node[data-media-type='audio'],
+.react-flow__node
+  .flow-asset-node[data-media-type='audio']:is(
+    :hover,
+    :focus-within,
+    .is-selected,
+    .is-selected:hover
+  ),
+:is([data-theme='dark'], [data-theme='midnight'])
+  .react-flow__node
+  .flow-asset-node[data-media-type='audio'],
+:is([data-theme='dark'], [data-theme='midnight'])
+  .react-flow__node
+  .flow-asset-node[data-media-type='audio']:is(
+    :hover,
+    :focus-within,
+    .is-selected,
+    .is-selected:hover
+  ),
 .flow-asset-node[data-media-type='audio']:is([data-render-detail], .is-selected),
 .flow-asset-node[data-media-type='audio'] > :is(.flow-node-preview, .flow-node-placeholder),
 .flow-asset-node[data-media-type='audio'] :is(.artifact-preview-state, .artifact-preview-loading) {
   background: transparent;
   border: 0;
   box-shadow: none;
+  outline: none;
+}
+
+.react-flow__node-audio:has(> .flow-asset-node[data-media-type='audio'] .audio-waveform) {
+  height: auto !important;
+}
+
+.flow-asset-node[data-media-type='audio']:has(.audio-waveform) {
+  height: auto;
+  min-height: 0;
+}
+
+.flow-asset-node[data-media-type='audio']:has(.audio-waveform) > .flow-node-preview {
+  contain: none;
+  flex: 0 0 auto;
+  height: auto;
+  overflow: visible;
 }
 
 .flow-asset-node[data-media-type='audio'].is-selected
@@ -14,36 +50,37 @@
 }
 
 .flow-asset-node[data-media-type='audio'] .artifact-preview-audio-shell {
-  padding: 0 12px;
   box-sizing: border-box;
+  height: auto;
+  padding: 0;
 }
 
 .audio-waveform {
   align-items: center;
   background: color-mix(in srgb, var(--mc-surface) 94%, transparent);
   border: 1px solid color-mix(in srgb, var(--mc-accent) 38%, var(--mc-border));
-  border-radius: 20px;
+  border-radius: 14px;
   box-sizing: border-box;
   display: flex;
-  gap: 13px;
-  height: min(76%, 132px);
-  min-height: 84px;
-  padding: 14px 16px;
+  gap: 10px;
+  height: 72px;
+  min-height: 64px;
+  padding: 10px 14px;
   width: 100%;
 }
 
 .flow-asset-node.is-selected .audio-waveform {
   border-color: var(--mc-accent-strong);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--mc-accent) 18%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--mc-accent) 18%, transparent);
 }
 
 .flow-asset-node[data-media-type='audio'] > .flow-node-placeholder:not(.is-error) {
   background: var(--mc-surface);
   border: 1px solid var(--mc-border-strong);
-  border-radius: 20px;
-  margin: auto 12px;
-  flex: 0 1 112px;
-  width: calc(100% - 24px);
+  border-radius: 14px;
+  flex: 0 1 84px;
+  margin: auto 0;
+  width: 100%;
 }
 
 .audio-waveform-play {
@@ -54,8 +91,8 @@
   color: var(--mc-surface);
   cursor: pointer;
   display: inline-flex;
-  flex: 0 0 38px;
-  height: 38px;
+  flex: 0 0 34px;
+  height: 34px;
   justify-content: center;
   padding: 0;
 }
@@ -73,8 +110,8 @@
 
 .audio-waveform-body {
   flex: 1;
-  height: calc(100% - 20px);
-  margin-bottom: 18px;
+  height: calc(100% - 14px);
+  margin-bottom: 14px;
   position: relative;
   color: var(--mc-accent-strong);
 }
@@ -127,11 +164,11 @@
 .audio-waveform-time {
   color: var(--mc-text-muted);
   display: flex;
-  font-size: 11px;
+  font-size: 10px;
   font-variant-numeric: tabular-nums;
   justify-content: space-between;
   left: 0;
   position: absolute;
   right: 0;
-  top: calc(100% + 4px);
+  top: calc(100% + 2px);
 }

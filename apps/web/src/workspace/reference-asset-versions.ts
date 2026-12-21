@@ -65,3 +65,37 @@ export async function ensureReferenceAssetVersions(
   for (const asset of resolved) merged.set(asset.id, asset);
   return { assets: [...merged.values()], resolved };
 }
+
+/**
+ * 容错并发补齐页外手动上传来源节点缺失的最新版本。
+ * 单条读取失败或版本列表为空时静默跳过，不中断其余节点，也不猜测普通生成结果的版本。
+ */
+export async function hydrateMissingReferenceAssetVersions(
+  sources: readonly AssetFlowNode[],
+  assets: readonly Asset[],
+  options: ResolveReferenceAssetsOptions = {},
+): Promise<Asset[]> {
+  const missing = missingReferenceAssetVersions(sources, assets);
+  if (missing.length === 0) return [];
+  const apiBaseUrl = options.apiBaseUrl ?? API_BASE_URL;
+  const fetcher = options.fetcher ?? apiFetch;
+  const results = await Promise.allSettled(
+    missing.map(async (target) => {
+      const node = sources.find((source) => source.id === target.sourceNodeId);
+      const catalog = assets.find((asset) => asset.id === target.assetId);
+      const base = catalog ?? (node ? canvasAssetSeeds([node])[0] : undefined);
+      if (!base) return null;
+      const versions = await fetchAssetVersions(target.assetId, apiBaseUrl, fetcher);
+      const latest = versions.at(-1);
+      if (!latest) return null;
+      return { ...base, latestVersion: latest.version };
+    }),
+  );
+  const resolved: Asset[] = [];
+  for (const entry of results) {
+    if (entry.status === 'fulfilled' && entry.value) {
+      resolved.push(entry.value);
+    }
+  }
+  return resolved;
+}

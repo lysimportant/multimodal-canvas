@@ -2,9 +2,11 @@ import {
   portRoleSchema,
   videoPromptReferenceIdentity,
   type Asset,
+  type NodeResourceRef,
   type PortRole,
 } from '@multimodal-canvas/domain';
 import type { AssetFlowNode, FlowEdge } from '../canvas-utils';
+import { createConnectedResourceReferenceId } from './connected-prompt-assets';
 import { nodeEchoAssetVersion } from './node-echo-text';
 
 /** 已连接但目前无法解析为明确素材版本的来源，不能冒充有效引用。 */
@@ -19,6 +21,7 @@ export function summarizeConnectedVideoInputs(
   nodes: readonly AssetFlowNode[],
   edges: readonly Pick<FlowEdge, 'source' | 'target' | 'targetHandle'>[],
   assets: readonly Asset[] = [],
+  targetResourceRefs: readonly NodeResourceRef[] = [],
 ): { roles: PortRole[]; counts: Map<PortRole, number>; pending: PendingVideoInput[] } {
   const sources = new Map(nodes.map((node) => [node.id, node]));
   const catalog = new Map(assets.map((asset) => [asset.id, asset]));
@@ -55,10 +58,29 @@ export function summarizeConnectedVideoInputs(
       continue;
     }
     const isManualUpload = source?.data.mode === 'source' || Boolean(source?.data.manualOutput);
-    const assetVersion = source
+    let assetVersion = source
       ? (nodeEchoAssetVersion(source) ??
         (isManualUpload && !result ? asset?.latestVersion : undefined))
       : undefined;
+    if (assetVersion === undefined && source && assetId && targetResourceRefs.length > 0) {
+      const sourceReferenceId = createConnectedResourceReferenceId(source.id, assetId);
+      const boundRefs = targetResourceRefs.filter(
+        (ref) =>
+          ref.assetId === assetId && ref.id.replace(/^(?:ordered:)+/u, '') === sourceReferenceId,
+      );
+      if (boundRefs.length > 0) {
+        const versions = new Set(boundRefs.map((ref) => ref.assetVersion));
+        if (versions.size === 1) assetVersion = boundRefs[0]!.assetVersion;
+      } else if (isManualUpload) {
+        const legacyRefs = targetResourceRefs.filter(
+          (ref) =>
+            ref.assetId === assetId &&
+            !ref.id.replace(/^(?:ordered:)+/u, '').startsWith('connected:source:'),
+        );
+        const versions = new Set(legacyRefs.map((ref) => ref.assetVersion));
+        if (versions.size === 1) assetVersion = legacyRefs[0]!.assetVersion;
+      }
+    }
     const reason = !source
       ? '来源节点不存在'
       : !assetId

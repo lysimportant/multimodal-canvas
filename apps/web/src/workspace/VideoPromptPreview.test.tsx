@@ -17,6 +17,7 @@ function PreviewEditor({
   videoReferenceContext,
   onDocumentChange,
   onApplyAutoMatchReferences,
+  onResolveCanvasAssetVersions,
   connectedAssets,
   canvasAssets,
   models = [],
@@ -28,6 +29,7 @@ function PreviewEditor({
   videoReferenceContext?: VideoPromptReferenceContext;
   onDocumentChange?: (document: PromptDocument) => void;
   onApplyAutoMatchReferences?: NodeQuickEditorProps['onApplyAutoMatchReferences'];
+  onResolveCanvasAssetVersions?: NodeQuickEditorProps['onResolveCanvasAssetVersions'];
   connectedAssets?: ConnectedPromptAsset[];
   canvasAssets?: ConnectedPromptAsset[];
   ariaLabel?: string;
@@ -57,6 +59,7 @@ function PreviewEditor({
       busy={false}
       onPromptDocumentChange={onDocumentChange}
       onApplyAutoMatchReferences={onApplyAutoMatchReferences}
+      onResolveCanvasAssetVersions={onResolveCanvasAssetVersions}
       onModelChange={vi.fn()}
       onInferenceStrengthChange={vi.fn()}
       onRun={vi.fn()}
@@ -353,5 +356,55 @@ describe('视频自动匹配资源引用入口', () => {
     expect(screen.getByRole('status')).toHaveTextContent(
       '已自动匹配并添加 2 处资源引用（并关联 2 个画布节点）',
     );
+  });
+
+  it('页外画布来源缺少版本时按需补齐后自动完成引用插入与节点关联', async () => {
+    const user = userEvent.setup();
+    const onDocumentChange = vi.fn();
+    const onApplyAutoMatchReferences = vi.fn();
+    const onResolveCanvasAssetVersions = vi.fn(async () => [
+      {
+        id: 'hall-asset',
+        name: 'hall.png',
+        mediaType: 'image' as const,
+        mimeType: 'image/png',
+        sizeBytes: 128,
+        status: 'ready' as const,
+        tags: [],
+        contentUrl: '/v1/assets/hall-asset/content',
+        latestVersion: 2,
+      },
+    ]);
+    render(
+      <PreviewEditor
+        nodeId="video"
+        value=""
+        promptDocument={{
+          version: 1,
+          blocks: [{ type: 'text', text: '镜头切到玄关。' }],
+        }}
+        canvasAssets={[
+          {
+            id: 'hall-asset',
+            sourceNodeId: 'node-hall',
+            name: 'hall.png',
+            referenceName: '玄关',
+            mediaType: 'image',
+            status: 'ready',
+          },
+        ]}
+        videoReferenceContext={{ modelAlias: 'wan3.0-video', videoMode: 'omni_reference' }}
+        onDocumentChange={onDocumentChange}
+        onApplyAutoMatchReferences={onApplyAutoMatchReferences}
+        onResolveCanvasAssetVersions={onResolveCanvasAssetVersions}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: '自动匹配资源引用' }));
+    await screen.findByText('已自动匹配并添加 1 处资源引用（并关联 1 个画布节点）');
+    expect(onResolveCanvasAssetVersions).toHaveBeenCalledWith(['node-hall']);
+    expect(onApplyAutoMatchReferences).toHaveBeenCalledTimes(1);
+    expect(onApplyAutoMatchReferences.mock.calls[0]?.[1]).toEqual(['node-hall']);
+    expect(onDocumentChange).not.toHaveBeenCalled();
   });
 });

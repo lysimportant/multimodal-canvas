@@ -3602,9 +3602,18 @@ function VideoInputSummary({ nodeId, videoMode }: { nodeId: string; videoMode?: 
     (previous, next) =>
       previous.length === next.length && previous.every((node, index) => node === next[index]),
   );
-  const { roles, counts, pending } = summarizeConnectedVideoInputs(nodeId, sources, edges, [
-    ...knownAssets.values(),
-  ]);
+  const targetResourceRefs = useStore(
+    (state) =>
+      (state.nodes.find((node) => node.id === nodeId) as AssetFlowNode | undefined)?.data
+        .resourceRefs,
+  );
+  const { roles, counts, pending } = summarizeConnectedVideoInputs(
+    nodeId,
+    sources,
+    edges,
+    [...knownAssets.values()],
+    targetResourceRefs,
+  );
   const resolvedMode = displayVideoMode({ videoMode }, roles);
   const chips = [...counts.entries()].map(([role, count]) => ({
     role,

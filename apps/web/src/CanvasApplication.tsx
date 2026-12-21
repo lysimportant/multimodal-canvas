@@ -154,8 +154,12 @@ import {
   collectConnectedPromptAssets,
   createConnectedResourceReferenceId,
   createSelectedNodesPromptDocument,
+  missingReferenceAssetVersions,
 } from './workspace/connected-prompt-assets';
-import { ensureReferenceAssetVersions } from './workspace/reference-asset-versions';
+import {
+  ensureReferenceAssetVersions,
+  hydrateMissingReferenceAssetVersions,
+} from './workspace/reference-asset-versions';
 import { pruneDeletedAssets } from './workspace/deleted-assets';
 import { projectGenerationBatches } from './workspace/generation-batch-view';
 import {
@@ -1344,6 +1348,36 @@ export function WorkspaceApp({
     restoredRunsProjectId,
     setNotice,
   ]);
+
+  const hydrationScope = `${authUser?.id ?? ''}:${projectId ?? ''}`;
+  const hydrationScopeRef = useRef(hydrationScope);
+  const hydratedSourceAssetIdsRef = useRef<Set<string>>(new Set());
+  if (hydrationScopeRef.current !== hydrationScope) {
+    hydrationScopeRef.current = hydrationScope;
+    hydratedSourceAssetIdsRef.current = new Set();
+  }
+
+  /** 后台容错补齐画布页外手动上传来源节点的版本，消除角标误报「待补齐」与自动匹配跳过。 */
+  useEffect(() => {
+    if (!isCanvasReady || !authUser || import.meta.env.MODE === 'test') return;
+    const missing = missingReferenceAssetVersions(nodes, assets).filter(
+      (target) =>
+        !hydratedSourceAssetIdsRef.current.has(target.assetId) &&
+        !deletedAssetIds.has(target.assetId),
+    );
+    if (missing.length === 0) return;
+    const targetNodeIds = new Set(missing.map((target) => target.sourceNodeId));
+    for (const target of missing) {
+      hydratedSourceAssetIdsRef.current.add(target.assetId);
+    }
+    const targetNodes = nodes.filter((node) => targetNodeIds.has(node.id));
+    const runScope = hydrationScopeRef.current;
+    void hydrateMissingReferenceAssetVersions(targetNodes, assets).then((resolved) => {
+      if (hydrationScopeRef.current === runScope && resolved.length > 0) {
+        upsertAssets(resolved);
+      }
+    });
+  }, [assets, authUser, deletedAssetIds, isCanvasReady, nodes, upsertAssets]);
 
   /** 一次整理所有节点的位置与组框；保留连线、内容和节点尺寸，只记录一步撤销。 */
   const arrangeCanvas = useCallback(() => {
@@ -4704,7 +4738,7 @@ export function WorkspaceApp({
           const linked = addNodeResourceReference(
             nextNodes,
             nextEdges,
-            assets,
+            assetsRef.current,
             targetNodeId,
             sourceId,
           );
@@ -4719,7 +4753,7 @@ export function WorkspaceApp({
         targetNodeId,
         nextNodes,
         nextEdges,
-        assets,
+        assetsRef.current,
       );
       nextNodes = nextNodes.map((node) =>
         node.id === targetNodeId
@@ -4743,7 +4777,25 @@ export function WorkspaceApp({
       setEdges(nextEdges);
       canvasDirtyRef.current = true;
     },
-    [assets, effectiveSelectedNodeId, rememberHistory, setEdges, setNodes],
+    [effectiveSelectedNodeId, rememberHistory, setEdges, setNodes],
+  );
+
+  /** 按需读取并补齐页外手动上传画布来源节点的最新版本，供自动匹配重跑与建边使用。 */
+  const handleResolveCanvasAssetVersions = useCallback(
+    async (sourceNodeIds: readonly string[]): Promise<readonly Asset[]> => {
+      const targetIds = new Set(sourceNodeIds);
+      const sourceNodes = nodesRef.current.filter((node) => targetIds.has(node.id));
+      const baseAssets = assetsRef.current;
+      const resolved = await hydrateMissingReferenceAssetVersions(sourceNodes, baseAssets);
+      if (resolved.length === 0) return baseAssets;
+      const merged = new Map(baseAssets.map((asset) => [asset.id, asset]));
+      for (const asset of resolved) merged.set(asset.id, asset);
+      const nextAssets = [...merged.values()];
+      assetsRef.current = nextAssets;
+      upsertAssets(resolved);
+      return nextAssets;
+    },
+    [upsertAssets],
   );
 
   /**
@@ -8019,6 +8071,7 @@ export function WorkspaceApp({
             onRecoverNode={recoverNodeRun}
             onPromptDocumentChange={updateSelectedPromptDocument}
             onApplyAutoMatchReferences={handleApplyAutoMatchReferences}
+            onResolveCanvasAssetVersions={handleResolveCanvasAssetVersions}
             onConnectedResourceRename={renameConnectedResource}
             onAddNodeReference={handleAddNodeReference}
             onResourceReorder={handleResourceReorder}

@@ -3,7 +3,10 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Asset } from '@multimodal-canvas/domain';
 import type { AssetFlowNode } from '../canvas-utils';
 import { createSelectedNodesPromptDocument } from './connected-prompt-assets';
-import { ensureReferenceAssetVersions } from './reference-asset-versions';
+import {
+  ensureReferenceAssetVersions,
+  hydrateMissingReferenceAssetVersions,
+} from './reference-asset-versions';
 
 /** 画布上传来源：内容地址不带版本，索引里通常没有它的最新版。 */
 const source = {
@@ -125,5 +128,43 @@ describe('ensureReferenceAssetVersions', () => {
     const result = await ensureReferenceAssetVersions([generated], [seed], { fetcher });
     expect(fetcher).not.toHaveBeenCalled();
     expect(result).toEqual({ assets: [seed], resolved: [] });
+  });
+});
+
+describe('hydrateMissingReferenceAssetVersions', () => {
+  it('并发补齐缺失版本且单条失败不中断其余条目，不请求已有版本节点', async () => {
+    const okNode: AssetFlowNode = {
+      ...source,
+      id: 'ok-node',
+      data: { ...source.data, label: '玄关', assetId: 'asset-ok' },
+    };
+    const failNode: AssetFlowNode = {
+      ...source,
+      id: 'fail-node',
+      data: { ...source.data, label: '餐桌', assetId: 'asset-fail' },
+    };
+    const readyNode: AssetFlowNode = {
+      ...source,
+      id: 'ready-node',
+      data: { ...source.data, label: '已有版本', assetId: 'asset-ready' },
+    };
+    const readyAsset: Asset = { ...seed, id: 'asset-ready', latestVersion: 4 };
+    const fetcher = vi.fn<typeof fetch>(async (url) => {
+      if (String(url).includes('asset-fail')) {
+        return Response.json({ error: 'network error' }, { status: 500 });
+      }
+      return Response.json({
+        versions: [versionSummary(1), { ...versionSummary(3), assetId: 'asset-ok' }],
+      });
+    });
+
+    const resolved = await hydrateMissingReferenceAssetVersions(
+      [okNode, failNode, readyNode],
+      [readyAsset],
+      { apiBaseUrl: 'http://api.test', fetcher },
+    );
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(resolved).toHaveLength(1);
+    expect(resolved[0]).toMatchObject({ id: 'asset-ok', latestVersion: 3 });
   });
 });

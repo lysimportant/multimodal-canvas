@@ -188,4 +188,65 @@ describe('summarizeConnectedVideoInputs', () => {
       },
     ]);
   });
+
+  it('目标节点已冻结 resourceRefs 版本时页外上传来源不再误报待补齐，多版本歧义仍报未知', () => {
+    const manualOffPage: AssetFlowNode = {
+      ...source('hall-node', 'hall-asset', 1),
+      data: {
+        label: '玄关',
+        mediaType: 'image',
+        mode: 'source',
+        assetId: 'hall-asset',
+        contentUrl: '/v1/assets/hall-asset/content',
+      },
+    };
+    const ambiguousManual: AssetFlowNode = {
+      ...source('amb-node', 'amb-asset', 1),
+      data: {
+        label: '歧义图',
+        mediaType: 'image',
+        mode: 'source',
+        assetId: 'amb-asset',
+        contentUrl: '/v1/assets/amb-asset/content',
+      },
+    };
+    const summary = summarizeConnectedVideoInputs(
+      'video',
+      [manualOffPage, ambiguousManual],
+      [edge(manualOffPage), edge(ambiguousManual)],
+      [],
+      [
+        {
+          id: 'ordered:connected:source:hall-node:hall-asset',
+          assetId: 'hall-asset',
+          assetVersion: 2,
+          mediaType: 'image',
+          name: '玄关',
+        },
+        {
+          id: 'connected:source:amb-node:amb-asset',
+          assetId: 'amb-asset',
+          assetVersion: 1,
+          mediaType: 'image',
+          name: '歧义图',
+        },
+        {
+          id: 'ordered:connected:source:amb-node:amb-asset',
+          assetId: 'amb-asset',
+          assetVersion: 2,
+          mediaType: 'image',
+          name: '歧义图',
+        },
+      ],
+    );
+    expect([...summary.counts]).toEqual([['referenceImage', 1]]);
+    expect(summary.pending).toEqual([
+      {
+        nodeId: 'amb-node',
+        label: '歧义图',
+        role: 'referenceImage',
+        reason: '素材版本未知',
+      },
+    ]);
+  });
 });

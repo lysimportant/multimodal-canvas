@@ -17,6 +17,7 @@ export type AutoMatchVideoPromptResult = {
   document: PromptDocument;
   insertedCount: number;
   matchedCanvasSourceNodeIds: string[];
+  unavailableCanvasSourceNodeIds: string[];
   skippedAmbiguousNames: string[];
   skippedUnavailableNames: string[];
 };
@@ -98,6 +99,7 @@ function collectMatchableResources(input: {
   matchable: MatchableResource[];
   skippedAmbiguousNames: string[];
   skippedUnavailableNames: string[];
+  unavailableCanvasSourceNodeIds: string[];
 } {
   const {
     document,
@@ -205,6 +207,8 @@ function collectMatchableResources(input: {
   const matchable: MatchableResource[] = [];
   const skippedAmbiguousNames: string[] = [];
   const skippedUnavailableNames: string[] = [];
+  const unavailableCanvasSourceNodeIds: string[] = [];
+  const unavailableCanvasSourceNodeIdSet = new Set<string>();
   const reservedNames = new Set<string>();
 
   for (const [name, list] of byName.entries()) {
@@ -274,6 +278,24 @@ function collectMatchableResources(input: {
     if (item.unavailable || item.assetVersion === undefined) {
       if (textMentionsNameOutsideQuotes(document.blocks, blockStartOffsets, intervals, name)) {
         skippedUnavailableNames.push(name);
+        const catalog = assets.find((asset) => asset.id === item.assetId);
+        const sourceCanvasAsset = canvasAssets.find(
+          (asset) => asset.sourceNodeId === item.sourceNodeId && asset.id === item.assetId,
+        );
+        const isArchived =
+          catalog?.archivedAt ||
+          catalog?.status === 'archived' ||
+          sourceCanvasAsset?.status === 'archived';
+        if (
+          item.assetVersion === undefined &&
+          !sourceCanvasAsset?.versionUnavailable &&
+          !isArchived &&
+          item.sourceNodeId &&
+          !unavailableCanvasSourceNodeIdSet.has(item.sourceNodeId)
+        ) {
+          unavailableCanvasSourceNodeIdSet.add(item.sourceNodeId);
+          unavailableCanvasSourceNodeIds.push(item.sourceNodeId);
+        }
       }
       continue;
     }
@@ -302,7 +324,12 @@ function collectMatchableResources(input: {
   }
 
   matchable.sort((left, right) => right.name.length - left.name.length);
-  return { matchable, skippedAmbiguousNames, skippedUnavailableNames };
+  return {
+    matchable,
+    skippedAmbiguousNames,
+    skippedUnavailableNames,
+    unavailableCanvasSourceNodeIds,
+  };
 }
 
 function collectDialogueQuoteIntervals(blocks: readonly PromptBlock[]): {
@@ -394,7 +421,12 @@ export function autoMatchVideoPromptReferences(input: {
     resourceRefs = [],
   } = input;
   const { blockStartOffsets, intervals } = collectDialogueQuoteIntervals(document.blocks);
-  const { matchable, skippedAmbiguousNames, skippedUnavailableNames } = collectMatchableResources({
+  const {
+    matchable,
+    skippedAmbiguousNames,
+    skippedUnavailableNames,
+    unavailableCanvasSourceNodeIds,
+  } = collectMatchableResources({
     document,
     assets,
     connectedAssets,
@@ -409,6 +441,7 @@ export function autoMatchVideoPromptReferences(input: {
       document,
       insertedCount: 0,
       matchedCanvasSourceNodeIds: [],
+      unavailableCanvasSourceNodeIds,
       skippedAmbiguousNames,
       skippedUnavailableNames,
     };
@@ -531,6 +564,7 @@ export function autoMatchVideoPromptReferences(input: {
       document,
       insertedCount: 0,
       matchedCanvasSourceNodeIds: [],
+      unavailableCanvasSourceNodeIds,
       skippedAmbiguousNames,
       skippedUnavailableNames,
     };
@@ -541,6 +575,7 @@ export function autoMatchVideoPromptReferences(input: {
     document: nextDocument,
     insertedCount,
     matchedCanvasSourceNodeIds,
+    unavailableCanvasSourceNodeIds,
     skippedAmbiguousNames,
     skippedUnavailableNames,
   };

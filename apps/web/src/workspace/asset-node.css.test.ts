@@ -278,3 +278,39 @@ describe('artifact preview expand button CSS contract', () => {
     expect(pillRule).toContain('align-items: center;');
   });
 });
+
+describe('node edge handle hit area and audio compact frameless contracts', () => {
+  it('可连接左右端口沿边缘全高拉伸并向节点外侧扩展热区', () => {
+    const handleRule = normalizedCss
+      .slice(
+        normalizedCss.indexOf(".flow-asset-node .flow-node-handle:not([aria-disabled='true']) {"),
+      )
+      .split('}')[0];
+    expect(handleRule).toContain('height: calc(100% - 16px);');
+    expect(handleRule).toContain('min-height: 36px;');
+    expect(handleRule).toContain('width: 12px;');
+    expect(normalizedCss).toContain(
+      ".flow-asset-node .flow-node-handle--left:not([aria-disabled='true'])::before { inset: -4px 0 -4px -22px; }",
+    );
+    expect(normalizedCss).toContain(
+      ".flow-asset-node .flow-node-handle--right:not([aria-disabled='true'])::before { inset: -4px -22px -4px 0; }",
+    );
+  });
+
+  it('音频节点在暗色与午夜主题选中时也移除外层边框与阴影，并压低播放器高度', () => {
+    const audioCss = readFileSync(
+      resolve(process.cwd(), 'src/workspace/audio-waveform.css'),
+      'utf8',
+    ).replace(/\s+/g, ' ');
+    expect(audioCss).toContain(
+      ":is([data-theme='dark'], [data-theme='midnight']) .react-flow__node .flow-asset-node[data-media-type='audio']",
+    );
+    expect(audioCss).toContain(
+      'background: transparent; border: 0; box-shadow: none; outline: none;',
+    );
+    expect(audioCss).toContain(
+      ".react-flow__node-audio:has(> .flow-asset-node[data-media-type='audio'] .audio-waveform) { height: auto !important; }",
+    );
+    expect(audioCss).toMatch(/\.audio-waveform \{[^}]*height: 72px;/);
+  });
+});

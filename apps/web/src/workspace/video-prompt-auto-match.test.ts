@@ -533,6 +533,7 @@ describe('autoMatchVideoPromptReferences', () => {
     expect(mentioned.matchedCanvasSourceNodeIds).toEqual(['n4']);
     expect(mentioned.skippedAmbiguousNames).toEqual(['图片生成节点 1']);
     expect(mentioned.skippedUnavailableNames).toEqual(['待生成空节点']);
+    expect(mentioned.unavailableCanvasSourceNodeIds).toEqual(['n3']);
   });
 
   it('已连线来源节点改名后，即使正文已有旧名称提及也按最新节点标题匹配', () => {

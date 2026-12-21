@@ -309,4 +309,39 @@ describe('资源引用的完整项目检索', () => {
     expect(options[1]).toHaveAccessibleName(/画布已有图/);
     expect(options[2]).toHaveAccessibleName(/未浏览过的项目参考图/);
   });
+
+  it('输入 @ 前存在名称时补发远程检索并置顶首页未加载的匹配项', async () => {
+    const user = userEvent.setup();
+    const sunianan: Asset = {
+      ...remoteAsset,
+      id: 'remote-sunianan',
+      name: '苏念安',
+      latestVersion: 4,
+      contentUrl: '/v1/assets/remote-sunianan/versions/4/content',
+    };
+    const search = vi.fn<ProjectResourceSearch>(async ({ query }) => {
+      if (query === '苏念') return pageResult([sunianan]);
+      return pageResult([{ ...remoteAsset, id: 'first', name: '首页资源' }]);
+    });
+    render(
+      <ResourceMentionEditor
+        nodeId="remote-preceding"
+        ariaLabel="提示词"
+        connectedAssets={[{ id: 'node-chenxi', name: '晨曦', mediaType: 'image', assetVersion: 1 }]}
+        onSearchProjectResources={search}
+      />,
+    );
+    await user.type(screen.getByRole('textbox', { name: '提示词' }), '苏念@');
+    expect(screen.getByRole('searchbox', { name: '搜索资源' })).toHaveValue('');
+    await screen.findByRole('option', { name: /苏念安.*v4/ });
+    expect(screen.getByText('优先匹配')).toBeInTheDocument();
+    expect(search).toHaveBeenCalledWith(
+      expect.objectContaining({ query: '苏念', mediaType: 'all', page: 1 }),
+    );
+    const options = screen.getAllByRole('option');
+    expect(options[0]).toHaveAccessibleName(/苏念安.*v4/);
+    expect(options[1]).toHaveAccessibleName(/晨曦.*v1/);
+    await waitFor(() => expect(screen.getByRole('option', { name: /首页资源/ })).toBeEnabled());
+    expect(screen.getAllByRole('option')[0]).toHaveAccessibleName(/苏念安.*v4/);
+  });
 });

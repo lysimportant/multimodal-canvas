@@ -382,6 +382,8 @@ export type WorkflowCanvasProps = {
     sourceNodeIds: readonly string[],
     nodeId: string,
   ) => void;
+  /** 自动匹配遇到页外缺版本的画布来源节点时，按需读取并补齐其最新版本。 */
+  onResolveCanvasAssetVersions?: (sourceNodeIds: readonly string[]) => Promise<readonly Asset[]>;
   /** 仅保存目标节点的连线资源别名，不修改源资源名称或提示词。 */
   onConnectedResourceRename?: (
     assetId: string,
@@ -572,6 +574,7 @@ function WorkflowCanvasSession({
   onPromptChange,
   onPromptDocumentChange,
   onApplyAutoMatchReferences,
+  onResolveCanvasAssetVersions,
   onConnectedResourceRename,
   onAddNodeReference,
   onSearchProjectResources,
@@ -2172,6 +2175,7 @@ function WorkflowCanvasSession({
                 onApplyAutoMatchReferences(document, sourceNodeIds, editorNode.id)
             : undefined
         }
+        onResolveCanvasAssetVersions={onResolveCanvasAssetVersions}
         onUploadResource={onUploadResource}
         onVideoRecreationChange={
           onVideoRecreationChange
@@ -2316,6 +2320,7 @@ function WorkflowCanvasSession({
     onPromptChange,
     onPromptDocumentChange,
     onApplyAutoMatchReferences,
+    onResolveCanvasAssetVersions,
     onUploadResource,
     onVideoRecreationChange,
     onPromptSkillChange,
@@ -2594,6 +2599,7 @@ function WorkflowCanvasSession({
                                                       connectionLineStyle={
                                                         FLOW_CONNECTION_LINE_STYLE
                                                       }
+                                                      connectionRadius={44}
                                                       defaultEdgeOptions={FLOW_DEFAULT_EDGE_OPTIONS}
                                                       proOptions={FLOW_PRO_OPTIONS}
                                                     >

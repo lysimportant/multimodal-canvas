@@ -218,6 +218,10 @@
   user-select: none;
 }
 
+.resource-mention-group-label.is-priority {
+  color: var(--mc-accent, #18794e);
+}
+
 .resource-mention-group-label.has-divider {
   border-top: 1px solid var(--mc-border, #d5dfdb);
   margin-top: 4px;

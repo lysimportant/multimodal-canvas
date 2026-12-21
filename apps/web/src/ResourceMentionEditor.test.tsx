@@ -2702,4 +2702,93 @@ describe('ResourceMentionEditor', () => {
       view.container.querySelector('.resource-mention-media-icon.is-image'),
     ).toBeInTheDocument();
   });
+
+  it('输入 @ 时优先匹配紧贴前文的名称并置顶，搜索框保持为空且支持 Enter 直接插入', async () => {
+    const user = userEvent.setup();
+    const onDocumentChange = vi.fn();
+    render(
+      <ResourceMentionEditor
+        nodeId="preceding-match"
+        ariaLabel="提示词"
+        connectedAssets={[{ id: 'node-chenxi', name: '晨曦', mediaType: 'image', assetVersion: 1 }]}
+        canvasAssets={[
+          {
+            id: 'canvas-sunianan',
+            name: 'sunianan.png',
+            referenceName: '苏念安',
+            mediaType: 'image',
+            assetVersion: 2,
+          },
+        ]}
+        assets={[imageAsset]}
+        onDocumentChange={onDocumentChange}
+      />,
+    );
+    const editor = screen.getByRole('textbox', { name: '提示词' });
+    await user.type(editor, '苏念@');
+    const search = screen.getByRole('searchbox', { name: '搜索资源' });
+    expect(search).toHaveValue('');
+    expect(screen.getByText('优先匹配')).toBeInTheDocument();
+    const options = screen.getAllByRole('option');
+    expect(options[0]).toHaveAccessibleName(/苏念安.*v2/);
+    expect(options[0]).toHaveAttribute('aria-selected', 'true');
+    expect(options[1]).toHaveAccessibleName(/晨曦.*v1/);
+    expect(options[2]).toHaveAccessibleName(/产品图.*v3/);
+    // 确保苏念安未在“画布资源”中重复出现
+    expect(screen.getAllByRole('option', { name: /苏念安/ })).toHaveLength(1);
+
+    // 显式输入搜索词时切回常规关键词过滤
+    await user.type(search, '产品');
+    expect(screen.queryByText('优先匹配')).not.toBeInTheDocument();
+    expect(screen.getAllByRole('option')).toHaveLength(1);
+    expect(screen.getByRole('option', { name: /产品图/ })).toBeInTheDocument();
+
+    // 清空搜索词后恢复“优先匹配”并直接回车选中苏念安
+    await user.clear(search);
+    await waitFor(() => expect(screen.getAllByRole('option')[0]).toHaveAccessibleName(/苏念安/));
+    await user.keyboard('{Enter}');
+    expectEditorValue(currentPromptEditor(), `苏念${INLINE_REFERENCE}`);
+    expect(onDocumentChange.mock.lastCall?.[0].blocks).toEqual([
+      { type: 'text', text: '苏念' },
+      expect.objectContaining({
+        type: 'mention',
+        assetId: 'canvas-sunianan',
+        assetVersion: 2,
+        entityName: '苏念安',
+        inline: true,
+      }),
+    ]);
+  });
+
+  it('连续中文无空格与带空格前文均可优先匹配，换行后独立 @ 不受上一行影响', async () => {
+    const user = userEvent.setup();
+    render(
+      <ResourceMentionEditor
+        nodeId="preceding-variants"
+        ariaLabel="提示词"
+        connectedAssets={[{ id: 'node-chenxi', name: '晨曦', mediaType: 'image', assetVersion: 1 }]}
+        assets={[
+          {
+            ...imageAsset,
+            id: 'proj-sunianan',
+            name: '苏念安',
+            latestVersion: 5,
+          },
+        ]}
+      />,
+    );
+    const editor = screen.getByRole('textbox', { name: '提示词' });
+
+    await user.type(editor, '镜头推近苏念@');
+    expect(screen.getAllByRole('option')[0]).toHaveAccessibleName(/苏念安.*v5/);
+
+    await user.clear(currentPromptEditor());
+    await user.type(currentPromptEditor(), '苏念 @');
+    expect(screen.getAllByRole('option')[0]).toHaveAccessibleName(/苏念安.*v5/);
+
+    await user.clear(currentPromptEditor());
+    await user.type(currentPromptEditor(), '第一行苏念\n@');
+    expect(screen.queryByText('优先匹配')).not.toBeInTheDocument();
+    expect(screen.getAllByRole('option')[0]).toHaveAccessibleName(/晨曦.*v1/);
+  });
 });

@@ -84,6 +84,7 @@ import { AssetPreview } from './AssetPreview';
 import { collectVideoPromptReferences } from './video-prompt-reference-labels';
 import { autoMatchVideoPromptReferences } from './video-prompt-auto-match';
 import type { ConnectedPromptAsset } from './connected-prompt-assets';
+import { resultAssetContentUrl } from './node-echo-text';
 import { canForkNewNode, canRunSameNode, nodeHasPrompt } from './fork-generate-node';
 import { type NodeRunControlStore, useNodeRunControl } from './node-run-control';
 import {
@@ -160,6 +161,8 @@ export type NodeQuickEditorProps = {
   onPromptDocumentChange?: (document: PromptDocument) => void;
   /** 自动匹配命中画布其他节点时，原子关联来源节点连线并保存更新后的文档。 */
   onApplyAutoMatchReferences?: (document: PromptDocument, sourceNodeIds: readonly string[]) => void;
+  /** 自动匹配遇到页外缺版本的画布来源节点时，按需读取并补齐其最新版本。 */
+  onResolveCanvasAssetVersions?: (sourceNodeIds: readonly string[]) => Promise<readonly Asset[]>;
   /** 提示词资源条点击上传后，把本地文件收成项目资源。 */
   onUploadResource?: (file: File) => Promise<Asset>;
   /** 将上传素材加入节点资料条；保留提示词正文，不触发生成。 */
@@ -362,6 +365,7 @@ export function NodeQuickEditor({
   onPromptChange,
   onPromptDocumentChange,
   onApplyAutoMatchReferences,
+  onResolveCanvasAssetVersions,
   onUploadResource,
   onResourceAttach,
   onVideoRecreationChange,
@@ -447,8 +451,10 @@ export function NodeQuickEditor({
     },
     [node.id],
   );
-  const handleAutoMatchReferences = useCallback(() => {
+  const autoMatchingRef = useRef(false);
+  const handleAutoMatchReferences = useCallback(async () => {
     if (
+      autoMatchingRef.current ||
       node.data.mediaType !== 'video' ||
       busy ||
       node.data.enabled === false ||
@@ -462,14 +468,44 @@ export function NodeQuickEditor({
             version: 1 as const,
             blocks: [{ type: 'text' as const, text: node.data.prompt ?? '' }],
           });
+    autoMatchingRef.current = true;
     try {
-      const result = autoMatchVideoPromptReferences({
+      let effectiveAssets = assets;
+      let effectiveCanvasAssets = canvasAssets;
+      let result = autoMatchVideoPromptReferences({
         document: currentDocument,
-        assets,
+        assets: effectiveAssets,
         connectedAssets,
-        canvasAssets,
+        canvasAssets: effectiveCanvasAssets,
         resourceRefs: node.data.resourceRefs,
       });
+      if (result.unavailableCanvasSourceNodeIds.length > 0 && onResolveCanvasAssetVersions) {
+        const refreshed = await onResolveCanvasAssetVersions(result.unavailableCanvasSourceNodeIds);
+        const byId = new Map(refreshed.map((asset) => [asset.id, asset]));
+        let hydratedAny = false;
+        const nextCanvasAssets = effectiveCanvasAssets.map((item) => {
+          if (item.assetVersion !== undefined) return item;
+          const version = byId.get(item.id)?.latestVersion;
+          if (version === undefined) return item;
+          hydratedAny = true;
+          return {
+            ...item,
+            assetVersion: version,
+            contentUrl: resultAssetContentUrl(item.id, version),
+          };
+        });
+        if (hydratedAny) {
+          effectiveAssets = refreshed;
+          effectiveCanvasAssets = nextCanvasAssets;
+          result = autoMatchVideoPromptReferences({
+            document: currentDocument,
+            assets: effectiveAssets,
+            connectedAssets,
+            canvasAssets: effectiveCanvasAssets,
+            resourceRefs: node.data.resourceRefs,
+          });
+        }
+      }
       const skipNotes: string[] = [];
       if (result.skippedAmbiguousNames.length > 0) {
         skipNotes.push(`重名已跳过：${result.skippedAmbiguousNames.join('、')}`);
@@ -509,6 +545,8 @@ export function NodeQuickEditor({
             ? error.message
             : '自动匹配资源引用失败，请检查提示词长度或引用数量。',
       });
+    } finally {
+      autoMatchingRef.current = false;
     }
   }, [
     assets,
@@ -523,6 +561,7 @@ export function NodeQuickEditor({
     node.id,
     onApplyAutoMatchReferences,
     onPromptDocumentChange,
+    onResolveCanvasAssetVersions,
     promptDraft,
   ]);
   /** 复刻右栏与放大窗口共用节点的结构化提示词和保存回调。 */
@@ -1631,7 +1670,7 @@ export function NodeQuickEditor({
               <Button
                 type="button"
                 className="video-prompt-auto-match-trigger"
-                onClick={handleAutoMatchReferences}
+                onClick={() => void handleAutoMatchReferences()}
                 disabled={busy || !enabled || !onPromptDocumentChange}
                 aria-label="自动匹配资源引用"
               >

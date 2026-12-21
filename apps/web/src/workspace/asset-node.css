@@ -84,6 +84,30 @@
   z-index: 10;
 }
 
+/* 可连接端口沿左右边缘全高拉伸并向外侧扩展热区，锚点仍严格位于边缘垂直中点，
+   且内侧仅伸入 6px，避免遮挡节点内按钮。 */
+.flow-asset-node .flow-node-handle:not([aria-disabled='true']) {
+  border: 0;
+  border-radius: 12px;
+  cursor: crosshair;
+  height: calc(100% - 16px);
+  min-height: 36px;
+  width: 12px;
+}
+
+.flow-asset-node .flow-node-handle:not([aria-disabled='true'])::before {
+  content: '';
+  position: absolute;
+}
+
+.flow-asset-node .flow-node-handle--left:not([aria-disabled='true'])::before {
+  inset: -4px 0 -4px -22px;
+}
+
+.flow-asset-node .flow-node-handle--right:not([aria-disabled='true'])::before {
+  inset: -4px -22px -4px 0;
+}
+
 .react-flow__node .flow-asset-node.is-selected,
 .react-flow__node .flow-asset-node.is-selected:hover {
   border-color: var(--mc-accent-strong);
