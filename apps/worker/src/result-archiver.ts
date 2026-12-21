@@ -29,6 +29,11 @@ import {
   type VideoPreviewInput,
 } from './video-preview.js';
 import { sanitizeExceptionForObservability } from '@multimodal-canvas/observability';
+import {
+  parseTrustedNewApiInternalOrigin,
+  rewriteTrustedNewApiUrl,
+  type TrustedNewApiInternalOrigin,
+} from './internal-newapi-url.js';
 import type { ResultAssetArchiver } from './index';
 import type { ResultAssetArchiveInput, ProviderOutput } from './result-output';
 
@@ -325,6 +330,7 @@ export class WorkerS3BlobStore implements ResultBlobStore {
   /** 单次 S3 请求（含 SDK 重试）的毫秒上限；大视频上传需要独立于 Provider 请求的预算。 */
   private readonly timeoutMs: number;
   private readonly deleteTimeoutMs: number;
+  private readonly mirrorUpload: boolean;
 
   constructor(
     private readonly bucket: string,
@@ -340,6 +346,7 @@ export class WorkerS3BlobStore implements ResultBlobStore {
     } = {},
   ) {
     if (!bucket.trim()) throw new Error('S3 bucket is required');
+    this.mirrorUpload = Boolean(options.mirrorUpload);
     this.timeoutMs = positiveLimit(options.timeoutMs ?? DEFAULT_S3_TIMEOUT_MS, 'S3 timeout');
     this.deleteTimeoutMs = positiveLimit(
       options.deleteTimeoutMs ?? options.timeoutMs ?? DEFAULT_S3_DELETE_TIMEOUT_MS,
@@ -405,22 +412,30 @@ export class WorkerS3BlobStore implements ResultBlobStore {
     contentType?: string,
   ): Promise<void> {
     const signal = AbortSignal.timeout(this.timeoutMs);
-    try {
-      await this.client.send(
-        new PutObjectCommand({
-          Bucket: this.bucket,
-          Key: key,
-          Body: createReadStream(filePath),
-          ContentLength: sizeBytes,
-          ...(contentType ? { ContentType: contentType } : {}),
-        }),
-        { abortSignal: signal },
-      );
-    } catch (error) {
-      if (signal.aborted) throw storageTimeoutError('上传', this.timeoutMs);
-      if (error instanceof Error && error.name === 'AbortError') throw storageAbortError('上传');
-      if (isStorageTransportError(error)) throw storageTransportError('上传', error);
-      throw error;
+    const maxAttempts = this.mirrorUpload ? 2 : 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        await this.client.send(
+          new PutObjectCommand({
+            Bucket: this.bucket,
+            Key: key,
+            // 每次尝试新建独立 ReadStream，避免重试时复用已消耗的流触发 SDK 非可重试流报错。
+            Body: createReadStream(filePath),
+            ContentLength: sizeBytes,
+            ...(contentType ? { ContentType: contentType } : {}),
+          }),
+          { abortSignal: signal },
+        );
+        return;
+      } catch (error) {
+        if (signal.aborted) throw storageTimeoutError('上传', this.timeoutMs);
+        if (error instanceof Error && error.name === 'AbortError') throw storageAbortError('上传');
+        if (isStorageTransportError(error)) {
+          if (attempt + 1 < maxAttempts) continue;
+          throw storageTransportError('上传', error);
+        }
+        throw error;
+      }
     }
   }
 }
@@ -529,6 +544,10 @@ export type PrismaResultAssetArchiverOptions = {
   finalFrameExtractor?: FinalFrameExtractor;
   /** 末帧提取使用的 FFmpeg 可执行文件。 */
   ffmpegBinary?: string;
+  /** 受信任的同机/内网 New API origin 映射，仅改写严格匹配的对外地址。 */
+  trustedInternalOrigins?: TrustedNewApiInternalOrigin;
+  /** 视频预览转码与香港副本写入改为后台异步执行，主视频与封面落主存储后立刻返回已完成。 */
+  backgroundVideoPostProcess?: boolean;
 };
 
 /**
@@ -559,6 +578,10 @@ export class PrismaResultAssetArchiver {
   private readonly keyPrefix: string;
   private readonly contentUrl: (assetId: string) => string;
   private readonly fetchImpl: typeof fetch;
+  private readonly trustedInternalFetchImpl: typeof fetch;
+  private readonly trustedInternalOrigins?: TrustedNewApiInternalOrigin;
+  private readonly backgroundVideoPostProcess: boolean;
+  private readonly backgroundTasks = new Set<Promise<void>>();
   private readonly maxBytes?: number;
   private readonly fetchTimeoutMs: number;
   private readonly allowHttp: boolean;
@@ -592,6 +615,9 @@ export class PrismaResultAssetArchiver {
     this.strictDns = options.strictDns ?? process.env.NODE_ENV === 'production';
     this.lookupHost =
       options.lookupHost ?? ((hostname, lookupOptions) => dnsLookup(hostname, lookupOptions));
+    this.trustedInternalOrigins = options.trustedInternalOrigins;
+    this.backgroundVideoPostProcess = Boolean(options.backgroundVideoPostProcess);
+    this.trustedInternalFetchImpl = options.fetchImpl ?? fetch;
     this.fetchImpl =
       options.fetchImpl ??
       (this.strictDns
@@ -608,6 +634,13 @@ export class PrismaResultAssetArchiver {
     this.videoPreviewGenerator = options.videoPreviewGenerator;
     this.finalFrameExtractor = options.finalFrameExtractor;
     this.ffmpegBinary = options.ffmpegBinary;
+  }
+
+  /** 等待所有正在进行的后台视频预览/副本任务完成（供优雅停机与测试使用）。 */
+  async waitForBackgroundTasks(): Promise<void> {
+    while (this.backgroundTasks.size > 0) {
+      await Promise.allSettled([...this.backgroundTasks]);
+    }
   }
 
   async archive(input: ResultArchiveRequest): Promise<ArchiveResult> {
@@ -640,14 +673,22 @@ export class PrismaResultAssetArchiver {
             archiveInput.contentHeaders,
             input.signal,
           );
+    let tempDirectoryRetained = false;
     try {
-      return await this.archiveResolved(input, archiveInput, {
-        content: archiveInput.content ?? buffered?.content,
-        mimeType: buffered?.mimeType ?? downloaded?.mimeType,
-        downloaded,
-      });
+      return await this.archiveResolved(
+        input,
+        archiveInput,
+        {
+          content: archiveInput.content ?? buffered?.content,
+          mimeType: buffered?.mimeType ?? downloaded?.mimeType,
+          downloaded,
+        },
+        () => {
+          tempDirectoryRetained = true;
+        },
+      );
     } finally {
-      if (downloaded) {
+      if (downloaded && !tempDirectoryRetained) {
         await rm(downloaded.directory, { recursive: true, force: true }).catch(() => undefined);
       }
     }
@@ -658,6 +699,7 @@ export class PrismaResultAssetArchiver {
     input: ResultArchiveRequest,
     initialArchiveInput: ResultAssetArchiveInput,
     source: ResolvedResultSource,
+    retainDownloadedDirectory?: () => void,
   ): Promise<ArchiveResult> {
     let archiveInput = initialArchiveInput;
     const content = source.content;
@@ -741,64 +783,89 @@ export class PrismaResultAssetArchiver {
         await this.videoMirror?.delete(contentKey).catch(() => undefined);
       for (const key of storedKeys) await this.blobStore.delete(key).catch(() => undefined);
     };
+    const hasPreviewWork = Boolean(
+      videoPreviewProbe && this.videoPreviewGenerator && archiveInput.mediaType === 'video',
+    );
+    const hasMirrorWork = Boolean(this.videoMirror && archiveInput.mediaType === 'video');
+    const shouldDeferVideoPostProcess =
+      this.backgroundVideoPostProcess &&
+      archiveInput.mediaType === 'video' &&
+      (hasPreviewWork || hasMirrorWork);
     try {
-      await this.putArchiveContent(
-        contentKey,
-        { content, filePath },
-        sizeBytes,
-        enrichedArchiveInput.mimeType,
-      );
-      throwIfCancelled(input.signal);
+      // 主文件上传与封面/缩略图生成并行执行，缩短视频完成到可用的等待时间。
+      const writeTasks: Array<Promise<unknown>> = [
+        this.putArchiveContent(
+          contentKey,
+          { content, filePath },
+          sizeBytes,
+          enrichedArchiveInput.mimeType,
+        ),
+      ];
       if (this.derivativeGenerator && archiveInput.mediaType !== 'text') {
-        const derivatives = await this.storeDerivatives(
-          {
-            ...(content ? { content } : {}),
-            ...(filePath ? { filePath } : {}),
-            mimeType: archiveInput.mimeType,
-            mediaType: archiveInput.mediaType,
-          },
-          contentKey,
-          assetId,
-          storedKeys,
+        writeTasks.push(
+          this.storeDerivatives(
+            {
+              ...(content ? { content } : {}),
+              ...(filePath ? { filePath } : {}),
+              mimeType: archiveInput.mimeType,
+              mediaType: archiveInput.mediaType,
+            },
+            contentKey,
+            assetId,
+            storedKeys,
+          ),
         );
-        Object.assign(metadata, derivatives);
       }
-      if (videoPreviewProbe && this.videoPreviewGenerator && archiveInput.mediaType === 'video') {
-        const preview = await this.storeVideoPreview(
-          {
-            ...(content ? { content } : {}),
-            ...(filePath ? { filePath } : {}),
-            mimeType: enrichedArchiveInput.mimeType,
-            sizeBytes,
-            probe: videoPreviewProbe,
-          },
-          contentKey,
-          storedKeys,
-        );
-        if (preview) {
-          metadata.derivatives = {
-            ...(isJsonObject(metadata.derivatives) ? metadata.derivatives : {}),
-            preview,
-          };
-        }
+      const writeResults = await Promise.allSettled(writeTasks);
+      const putResult = writeResults[0]!;
+      if (putResult.status === 'rejected') throw putResult.reason;
+      if (writeResults.length > 1) {
+        const derivativeResult = writeResults[1]!;
+        if (derivativeResult.status === 'rejected') throw derivativeResult.reason;
+        Object.assign(metadata, derivativeResult.value as Record<string, unknown>);
       }
       throwIfCancelled(input.signal);
-      // 只用归档已有的临时文件或内存，不从上游或 R2 再次下载。副本不可用不重试生成。
-      if (this.videoMirror && archiveInput.mediaType === 'video') {
-        try {
-          if (filePath && this.videoMirror.putFile) {
-            await this.videoMirror.putFile(
-              contentKey,
-              filePath,
+      if (!shouldDeferVideoPostProcess) {
+        if (hasPreviewWork && videoPreviewProbe && this.videoPreviewGenerator) {
+          const preview = await this.storeVideoPreview(
+            {
+              ...(content ? { content } : {}),
+              ...(filePath ? { filePath } : {}),
+              mimeType: enrichedArchiveInput.mimeType,
               sizeBytes,
-              enrichedArchiveInput.mimeType,
+              probe: videoPreviewProbe,
+            },
+            contentKey,
+            storedKeys,
+          );
+          if (preview) {
+            metadata.derivatives = {
+              ...(isJsonObject(metadata.derivatives) ? metadata.derivatives : {}),
+              preview,
+            };
+          }
+        }
+        throwIfCancelled(input.signal);
+        // 只用归档已有的临时文件或内存，不从上游或 R2 再次下载。副本不可用不重试生成。
+        if (hasMirrorWork && this.videoMirror) {
+          try {
+            if (filePath && this.videoMirror.putFile) {
+              await this.videoMirror.putFile(
+                contentKey,
+                filePath,
+                sizeBytes,
+                enrichedArchiveInput.mimeType,
+              );
+            } else if (content) {
+              await this.videoMirror.put(contentKey, content, enrichedArchiveInput.mimeType);
+            } else throw new Error('视频副本需要流式上传支持');
+            metadata.videoMirror = 'hk-v1';
+          } catch (error) {
+            const detail = sanitizeArchiveDetail(
+              sanitizeExceptionForObservability(error).message ?? 'unknown',
             );
-          } else if (content) {
-            await this.videoMirror.put(contentKey, content, enrichedArchiveInput.mimeType);
-          } else throw new Error('视频副本需要流式上传支持');
-          metadata.videoMirror = 'hk-v1';
-        } catch {
-          console.warn('[archive] 香港视频副本写入失败，保留主存储播放路径');
+            console.warn(`[archive] 香港视频副本写入失败，保留主存储播放路径: ${detail}`);
+          }
         }
       }
       throwIfCancelled(input.signal);
@@ -900,7 +967,7 @@ export class PrismaResultAssetArchiver {
       throw error;
     }
 
-    return await this.withFinalFrame(
+    const finalArchived = await this.withFinalFrame(
       input,
       {
         assetId,
@@ -915,6 +982,166 @@ export class PrismaResultAssetArchiver {
       enrichedArchiveInput.mimeType,
       contentKey,
     );
+    if (shouldDeferVideoPostProcess) {
+      if (source.downloaded?.directory) retainDownloadedDirectory?.();
+      this.scheduleBackgroundVideoPostProcess({
+        assetId,
+        contentKey,
+        content,
+        filePath,
+        tempDirectory: source.downloaded?.directory,
+        mimeType: enrichedArchiveInput.mimeType,
+        sizeBytes,
+        videoPreviewProbe,
+        hasPreviewWork,
+        hasMirrorWork,
+      });
+    }
+    return finalArchived;
+  }
+
+  /**
+   * 后台并行补齐视频预览转码与香港副本，完成后合并写回 asset 与 assetVersion metadata。
+   * 接管 downloaded 临时目录并在 finally 中确保清理，不阻塞主视频完成状态。
+   */
+  private scheduleBackgroundVideoPostProcess(task: {
+    assetId: string;
+    contentKey: string;
+    content?: Buffer;
+    filePath?: string;
+    tempDirectory?: string;
+    mimeType: string;
+    sizeBytes: number;
+    videoPreviewProbe?: TrustedVideoPreviewProbe;
+    hasPreviewWork: boolean;
+    hasMirrorWork: boolean;
+  }): void {
+    const run = async (): Promise<void> => {
+      const previewStoredKeys: string[] = [];
+      let preview: { mimeType: string; sizeBytes: number; sha256: string } | undefined;
+      let mirrorWritten = false;
+      try {
+        const jobs: Array<Promise<void>> = [];
+        if (task.hasPreviewWork && task.videoPreviewProbe && this.videoPreviewGenerator) {
+          jobs.push(
+            this.storeVideoPreview(
+              {
+                ...(task.content ? { content: task.content } : {}),
+                ...(task.filePath ? { filePath: task.filePath } : {}),
+                mimeType: task.mimeType,
+                sizeBytes: task.sizeBytes,
+                probe: task.videoPreviewProbe,
+              },
+              task.contentKey,
+              previewStoredKeys,
+            ).then((generated) => {
+              preview = generated;
+            }),
+          );
+        }
+        if (task.hasMirrorWork && this.videoMirror) {
+          const mirror = this.videoMirror;
+          jobs.push(
+            (async () => {
+              try {
+                if (task.filePath && mirror.putFile) {
+                  await mirror.putFile(
+                    task.contentKey,
+                    task.filePath,
+                    task.sizeBytes,
+                    task.mimeType,
+                  );
+                } else if (task.content) {
+                  await mirror.put(task.contentKey, task.content, task.mimeType);
+                } else {
+                  throw new Error('视频副本需要流式上传支持');
+                }
+                mirrorWritten = true;
+              } catch (error) {
+                const detail = sanitizeArchiveDetail(
+                  sanitizeExceptionForObservability(error).message ?? 'unknown',
+                );
+                console.warn(`[archive] 香港视频副本后台写入失败，保留主存储播放路径: ${detail}`);
+              }
+            })(),
+          );
+        }
+        await Promise.allSettled(jobs);
+        if (!preview && !mirrorWritten) return;
+
+        let shouldCleanup = false;
+        try {
+          await this.prisma.$transaction(async (transaction) => {
+            const assetDelegate = transaction.asset as unknown as {
+              findUnique?: (args: {
+                where: { id: string };
+                select: { metadata: true; archivedAt: true };
+              }) => Promise<{ metadata: unknown; archivedAt: Date | null } | null>;
+              update?: (args: {
+                where: { id: string };
+                data: { metadata: Prisma.InputJsonValue };
+              }) => Promise<unknown>;
+            };
+            const versionDelegate = transaction.assetVersion as unknown as {
+              updateMany?: (args: {
+                where: { assetId: string; version: number };
+                data: { metadata: Prisma.InputJsonValue };
+              }) => Promise<unknown>;
+            };
+            const current = await assetDelegate.findUnique?.({
+              where: { id: task.assetId },
+              select: { metadata: true, archivedAt: true },
+            });
+            if (!current || current.archivedAt) {
+              shouldCleanup = true;
+              return;
+            }
+            const merged: Record<string, unknown> = isJsonObject(current.metadata)
+              ? { ...current.metadata }
+              : {};
+            if (preview) {
+              merged.derivatives = {
+                ...(isJsonObject(merged.derivatives) ? merged.derivatives : {}),
+                preview,
+              };
+            }
+            if (mirrorWritten) {
+              merged.videoMirror = 'hk-v1';
+            }
+            await assetDelegate.update?.({
+              where: { id: task.assetId },
+              data: { metadata: merged as Prisma.InputJsonValue },
+            });
+            await versionDelegate.updateMany?.({
+              where: { assetId: task.assetId, version: 1 },
+              data: { metadata: merged as Prisma.InputJsonValue },
+            });
+          });
+        } catch (error) {
+          shouldCleanup = true;
+          const detail = sanitizeArchiveDetail(
+            sanitizeExceptionForObservability(error).message ?? 'unknown',
+          );
+          console.warn(`[archive] 后台视频元数据写回失败: ${detail}`);
+        }
+        if (shouldCleanup) {
+          for (const key of previewStoredKeys) {
+            await this.blobStore.delete(key).catch(() => undefined);
+          }
+          if (mirrorWritten) {
+            await this.videoMirror?.delete(task.contentKey).catch(() => undefined);
+          }
+        }
+      } finally {
+        if (task.tempDirectory) {
+          await rm(task.tempDirectory, { recursive: true, force: true }).catch(() => undefined);
+        }
+      }
+    };
+    const promise = run().finally(() => {
+      this.backgroundTasks.delete(promise);
+    });
+    this.backgroundTasks.add(promise);
   }
 
   private assertWithinLimit(sizeBytes: number): void {
@@ -1068,10 +1295,14 @@ export class PrismaResultAssetArchiver {
   ): Promise<{ content: Buffer; mimeType?: string } | undefined> {
     if (!url) return undefined;
     throwIfCancelled(cancellationSignal);
+    const rewritten = rewriteTrustedNewApiUrl(url, this.trustedInternalOrigins);
+    const trustedInternal = rewritten.trustedInternal;
+    const effectiveUrl = rewritten.url;
     const requiresHttpsCandidate =
+      !trustedInternal &&
       !this.allowHttp &&
       (mediaType === 'image' || mediaType === 'video') &&
-      /^http:\/\//i.test(url);
+      /^http:\/\//i.test(effectiveUrl);
     const controller = new AbortController();
     const cancelDownload = () => controller.abort(cancellationSignal?.reason);
     cancellationSignal?.addEventListener('abort', cancelDownload, { once: true });
@@ -1079,20 +1310,27 @@ export class PrismaResultAssetArchiver {
     let response: Response | undefined;
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
-      const parsed = validateRemoteUrl(
-        requiresHttpsCandidate ? createHttpsMediaCandidate(url, mediaType) : url,
-        this.allowHttp,
-      );
-      await waitForDownloadStage(
-        assertPublicResolvedHost(parsed.hostname, this.strictDns, this.lookupHost),
-        controller.signal,
-      );
+      const parsed = trustedInternal
+        ? new URL(effectiveUrl)
+        : validateRemoteUrl(
+            requiresHttpsCandidate
+              ? createHttpsMediaCandidate(effectiveUrl, mediaType)
+              : effectiveUrl,
+            this.allowHttp,
+          );
+      if (!trustedInternal) {
+        await waitForDownloadStage(
+          assertPublicResolvedHost(parsed.hostname, this.strictDns, this.lookupHost),
+          controller.signal,
+        );
+      }
       watchdog.touch();
       throwIfCancelled(cancellationSignal);
+      const activeFetch = trustedInternal ? this.trustedInternalFetchImpl : this.fetchImpl;
       response = await waitForDownloadStage(
         Promise.resolve()
           .then(() =>
-            this.fetchImpl(parsed.toString(), {
+            activeFetch(parsed.toString(), {
               signal: controller.signal,
               redirect: 'error',
               ...(headers ? { headers } : {}),
@@ -1209,10 +1447,14 @@ export class PrismaResultAssetArchiver {
   ): Promise<DownloadedResultFile | undefined> {
     if (!url) return undefined;
     throwIfCancelled(cancellationSignal);
+    const rewritten = rewriteTrustedNewApiUrl(url, this.trustedInternalOrigins);
+    const trustedInternal = rewritten.trustedInternal;
+    const effectiveUrl = rewritten.url;
     const requiresHttpsCandidate =
+      !trustedInternal &&
       !this.allowHttp &&
       (mediaType === 'image' || mediaType === 'video') &&
-      /^http:\/\//i.test(url);
+      /^http:\/\//i.test(effectiveUrl);
     const controller = new AbortController();
     const cancelDownload = () => controller.abort(cancellationSignal?.reason);
     cancellationSignal?.addEventListener('abort', cancelDownload, { once: true });
@@ -1221,20 +1463,27 @@ export class PrismaResultAssetArchiver {
     let directory: string | undefined;
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
-      const parsed = validateRemoteUrl(
-        requiresHttpsCandidate ? createHttpsMediaCandidate(url, mediaType) : url,
-        this.allowHttp,
-      );
-      await waitForDownloadStage(
-        assertPublicResolvedHost(parsed.hostname, this.strictDns, this.lookupHost),
-        controller.signal,
-      );
+      const parsed = trustedInternal
+        ? new URL(effectiveUrl)
+        : validateRemoteUrl(
+            requiresHttpsCandidate
+              ? createHttpsMediaCandidate(effectiveUrl, mediaType)
+              : effectiveUrl,
+            this.allowHttp,
+          );
+      if (!trustedInternal) {
+        await waitForDownloadStage(
+          assertPublicResolvedHost(parsed.hostname, this.strictDns, this.lookupHost),
+          controller.signal,
+        );
+      }
       watchdog.touch();
       throwIfCancelled(cancellationSignal);
+      const activeFetch = trustedInternal ? this.trustedInternalFetchImpl : this.fetchImpl;
       response = await waitForDownloadStage(
         Promise.resolve()
           .then(() =>
-            this.fetchImpl(parsed.toString(), {
+            activeFetch(parsed.toString(), {
               signal: controller.signal,
               redirect: 'error',
               ...(headers ? { headers } : {}),
@@ -1659,13 +1908,22 @@ export function createWorkerVideoMirror(env: NodeJS.ProcessEnv): WorkerS3BlobSto
     !env.S3_BUCKET
   )
     throw new Error('香港视频副本缺少私有桶或写入凭据，或未配置主存储');
+  const rawTimeout = env.OSS_VIDEO_TIMEOUT_MS?.trim();
+  const timeoutMs = positiveLimit(
+    rawTimeout ? Number(rawTimeout) : 120_000,
+    'OSS video mirror timeout',
+  );
+  const endpoint =
+    env.OSS_VIDEO_INTERNAL_ENDPOINT === 'true'
+      ? 'https://s3.oss-cn-hongkong-internal.aliyuncs.com'
+      : 'https://s3.oss-cn-hongkong.aliyuncs.com';
   return new WorkerS3BlobStore(bucket, {
     region: 'cn-hongkong',
-    endpoint: 'https://s3.oss-cn-hongkong.aliyuncs.com',
+    endpoint,
     forcePathStyle: false,
     accessKeyId,
     secretAccessKey,
-    timeoutMs: 15000,
+    timeoutMs,
     mirrorUpload: true,
   });
 }
@@ -1692,6 +1950,8 @@ export function createResultAssetArchiverFromEnvironment(): {
   const archiver = new PrismaResultAssetArchiver(prisma, {
     blobStore,
     videoMirror: createWorkerVideoMirror(process.env),
+    trustedInternalOrigins: parseTrustedNewApiInternalOrigin(process.env),
+    backgroundVideoPostProcess: process.env.RESULT_ASSET_BACKGROUND_VIDEO_POST_PROCESS !== 'false',
     ...(s3KeyPrefix ? { keyPrefix: s3KeyPrefix } : {}),
     // 归档下载的空闲超时独立于 Provider 请求超时：大体积视频可能传输很久，
     // 但只要仍有进展就不应被总时长截断；连续这么久的完全停滞才判定失败。
@@ -1723,7 +1983,20 @@ export function createResultAssetArchiverFromEnvironment(): {
   });
   return {
     resultArchiver: (input) => archiver.archive(input),
-    close: () => prisma.$disconnect(),
+    close: async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          archiver.waitForBackgroundTasks(),
+          new Promise<void>((resolveWait) => {
+            timer = setTimeout(resolveWait, 15_000);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+        await prisma.$disconnect();
+      }
+    },
   };
 }
 

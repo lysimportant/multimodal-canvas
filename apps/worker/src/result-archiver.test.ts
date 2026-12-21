@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
+import { access, readFile } from 'node:fs/promises';
 import { describe, expect, it, vi } from 'vitest';
 import type { PrismaClient } from '@prisma/client';
 import type { ProviderJob, RunResult, RunSnapshot } from '@multimodal-canvas/domain';
@@ -1526,6 +1527,224 @@ describe('PrismaResultAssetArchiver', () => {
     expect(archived?.metadata?.videoMirror).toBeUndefined();
     expect(put).toHaveBeenCalledOnce();
     expect(blob.puts).toHaveLength(1);
+  });
+
+  it('后台异步补齐视频预览与香港副本时立即返回主结果，保留临时文件直到写回后清理', async () => {
+    const blob = createBlobStore();
+    const videoBytes = Buffer.from('synthetic-streamed-video');
+    let releasePreview!: () => void;
+    let releaseMirror!: () => void;
+    let previewReadBytes = 0;
+    let mirrorReadBytes = 0;
+    let capturedTempPath = '';
+    const previewGate = new Promise<void>((resolve) => {
+      releasePreview = resolve;
+    });
+    const mirrorGate = new Promise<void>((resolve) => {
+      releaseMirror = resolve;
+    });
+    const videoMirror: ResultBlobStore = {
+      ...createBlobStore(),
+      putFile: vi.fn(async (_key, filePath) => {
+        capturedTempPath = filePath;
+        await mirrorGate;
+        mirrorReadBytes = (await readFile(filePath)).byteLength;
+      }),
+    };
+    const videoPreviewGenerator = {
+      generate: vi.fn(async (input: { filePath?: string }) => {
+        if (input.filePath) capturedTempPath = input.filePath;
+        await previewGate;
+        previewReadBytes = input.filePath ? (await readFile(input.filePath)).byteLength : 0;
+        return { mimeType: 'video/mp4' as const, content: Buffer.from('preview-mp4') };
+      }),
+    };
+    const posterBytes = Buffer.from('poster-jpeg');
+    const derivativeGenerator = {
+      generate: vi.fn(async () => [
+        { kind: 'poster' as const, mimeType: 'image/jpeg' as const, content: posterBytes },
+      ]),
+    };
+    let storedAssetMetadata: Record<string, unknown> = {};
+    let storedVersionMetadata: Record<string, unknown> = {};
+    let assetId = '';
+    const prisma = {
+      async $transaction(callback: (tx: unknown) => Promise<unknown>) {
+        return callback({
+          asset: {
+            create: async ({ data }: { data: Record<string, unknown> }) => {
+              assetId = String(data.id);
+              storedAssetMetadata = structuredClone(data.metadata as Record<string, unknown>);
+            },
+            findUnique: async () => ({
+              metadata: structuredClone(storedAssetMetadata),
+              archivedAt: null,
+            }),
+            update: async ({ data }: { data: Record<string, unknown> }) => {
+              storedAssetMetadata = structuredClone(data.metadata as Record<string, unknown>);
+            },
+          },
+          assetVersion: {
+            create: async ({ data }: { data: Record<string, unknown> }) => {
+              storedVersionMetadata = structuredClone(data.metadata as Record<string, unknown>);
+            },
+            updateMany: async ({ data }: { data: Record<string, unknown> }) => {
+              storedVersionMetadata = structuredClone(data.metadata as Record<string, unknown>);
+              return { count: 1 };
+            },
+          },
+        });
+      },
+      asset: {
+        findUnique: async () => null,
+      },
+    } as unknown as PrismaClient;
+
+    const archiver = new PrismaResultAssetArchiver(prisma, {
+      blobStore: blob,
+      videoMirror,
+      derivativeGenerator,
+      videoPreviewGenerator,
+      backgroundVideoPostProcess: true,
+      allowHttp: false,
+      strictDns: true,
+      trustedInternalOrigins: {
+        publicOrigin: 'https://api.lolicon.beer',
+        internalOrigin: 'http://new-api:3000',
+      },
+      fetchImpl: vi.fn(async (input) => {
+        expect(String(input)).toBe('http://new-api:3000/v1/videos/task_1/content');
+        return new Response(videoBytes, {
+          status: 200,
+          headers: {
+            'content-type': 'video/mp4',
+            'content-length': String(videoBytes.byteLength),
+          },
+        });
+      }),
+      metadataExtractor: {
+        extract: vi.fn(async () => ({})),
+        extractWithVideoPreviewProbe: vi.fn(async () => ({
+          metadata: { durationSeconds: 20 },
+          videoProbe: { durationSeconds: 20, width: 1280, height: 720, audioStreamCount: 1 },
+        })),
+      },
+    });
+    const videoSnapshot: RunSnapshot = {
+      ...snapshot,
+      targetNodeId: 'node_video_async',
+      nodes: [
+        {
+          id: 'node_video_async',
+          type: 'video',
+          position: { x: 0, y: 0 },
+          data: { label: 'Video', mediaType: 'video', mode: 'generate' },
+        },
+      ],
+    };
+
+    const archived = await archiver.archive({
+      runId: 'video-async-post',
+      userId,
+      snapshot: videoSnapshot,
+      providerJob,
+      result: { ...result, targetNodeId: 'node_video_async', mediaType: 'video' },
+      archiveInput: {
+        mediaType: 'video',
+        mimeType: 'video/mp4',
+        contentUrl: 'https://api.lolicon.beer/v1/videos/task_1/content',
+      },
+    });
+
+    // 主结果立刻返回，此时尚未等待慢速预览转码或香港副本完成
+    expect(archived?.assetId).toBe(assetId);
+    expect(archived?.metadata).toHaveProperty('derivatives.poster');
+    expect(archived?.metadata).not.toHaveProperty('derivatives.preview');
+    expect(archived?.metadata).not.toHaveProperty('videoMirror');
+    expect(storedAssetMetadata).toHaveProperty('generated', true);
+    expect(storedAssetMetadata).toHaveProperty('expiresAt');
+
+    // 放行后台任务并等待完成
+    releasePreview();
+    releaseMirror();
+    await archiver.waitForBackgroundTasks();
+
+    expect(previewReadBytes).toBe(videoBytes.byteLength);
+    expect(mirrorReadBytes).toBe(videoBytes.byteLength);
+    expect(storedAssetMetadata).toHaveProperty('videoMirror', 'hk-v1');
+    expect(storedAssetMetadata).toHaveProperty('derivatives.poster');
+    expect(storedAssetMetadata).toHaveProperty('derivatives.preview.mimeType', 'video/mp4');
+    expect(storedAssetMetadata).toHaveProperty('expiresAt');
+    expect(storedVersionMetadata).toEqual(storedAssetMetadata);
+    // 临时目录在后台任务结束后已清理
+    expect(capturedTempPath).toBeTruthy();
+    await expect(access(capturedTempPath)).rejects.toThrow();
+  });
+
+  it('createWorkerVideoMirror 支持香港内网 endpoint 和自定义超时', () => {
+    const mirror = createWorkerVideoMirror({
+      OSS_VIDEO_ENABLED: 'true',
+      OSS_VIDEO_BUCKET: 'canvas-media-hk-test',
+      OSS_VIDEO_WRITE_KEY: 'ak-test',
+      OSS_VIDEO_WRITE_SECRET: 'sk-test',
+      OSS_VIDEO_INTERNAL_ENDPOINT: 'true',
+      OSS_VIDEO_TIMEOUT_MS: '60000',
+      S3_BUCKET: 'primary-bucket',
+    });
+    expect(mirror).toBeDefined();
+    expect(() =>
+      createWorkerVideoMirror({
+        OSS_VIDEO_ENABLED: 'true',
+        OSS_VIDEO_BUCKET: 'canvas-media-hk-test',
+        OSS_VIDEO_WRITE_KEY: 'ak-test',
+        OSS_VIDEO_WRITE_SECRET: 'sk-test',
+        OSS_VIDEO_TIMEOUT_MS: '0',
+        S3_BUCKET: 'primary-bucket',
+      }),
+    ).toThrow('OSS video mirror timeout');
+  });
+
+  it('trustedInternalOrigins 开启时仍严格拦截未匹配的私网地址', async () => {
+    const blob = createBlobStore();
+    const fetchImpl = vi.fn<typeof fetch>();
+    const archiver = new PrismaResultAssetArchiver(
+      fakePrisma(async () => undefined),
+      {
+        blobStore: blob,
+        fetchImpl,
+        allowHttp: false,
+        strictDns: true,
+        trustedInternalOrigins: {
+          publicOrigin: 'https://api.lolicon.beer',
+          internalOrigin: 'http://new-api:3000',
+        },
+      },
+    );
+    await expect(
+      archiver.archive({
+        runId: 'run_unmatched_private',
+        snapshot: {
+          ...snapshot,
+          targetNodeId: 'node_video_priv',
+          nodes: [
+            {
+              id: 'node_video_priv',
+              type: 'video',
+              position: { x: 0, y: 0 },
+              data: { label: 'Video', mediaType: 'video', mode: 'generate' },
+            },
+          ],
+        },
+        result: { ...result, targetNodeId: 'node_video_priv', mediaType: 'video' },
+        providerJob,
+        archiveInput: {
+          mediaType: 'video',
+          mimeType: 'video/mp4',
+          contentUrl: 'https://127.0.0.1/secret.mp4',
+        },
+      }),
+    ).rejects.toThrow('private host');
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it('removes the blob if the database transaction fails', async () => {

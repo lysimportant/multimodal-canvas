@@ -75,6 +75,7 @@ import {
   describeArchiveFailureStage,
   ResultUrlUnavailableError,
 } from './result-archiver';
+import { createInternalNewApiFetch, parseTrustedNewApiInternalOrigin } from './internal-newapi-url';
 import { mergeNodeTimings } from './node-timings';
 import {
   createAssetReferenceResolverFromEnvironment,
@@ -3928,7 +3929,13 @@ function createNewApiProviders(
     process.env.NEW_API_TIMEOUT_MS?.trim() || configuredTimeoutMs || 900_000,
   );
   const responseMaxBytes = Number(process.env.NEW_API_MAX_RESPONSE_BYTES ?? 50 * 1024 * 1024);
-  const fetchImpl = cancellationSignal ? abortableFetch(cancellationSignal) : undefined;
+  const internalOrigin = parseTrustedNewApiInternalOrigin(process.env);
+  const baseFetch = createInternalNewApiFetch(fetch, internalOrigin);
+  const fetchImpl = cancellationSignal
+    ? abortableFetch(cancellationSignal, baseFetch)
+    : internalOrigin
+      ? baseFetch
+      : undefined;
   const standard = new NewApiProvider({
     baseUrl,
     apiKey,
@@ -3949,12 +3956,16 @@ function createNewApiProviders(
     maxContentBytes: Number(process.env.NEW_API_VIDEO_MAX_CONTENT_BYTES ?? 50 * 1024 * 1024),
     videoContentDelivery: 'url',
     awaitSubmissionOnCancel: true,
+    ...(internalOrigin ? { fetchImpl: baseFetch } : {}),
     requireHttps: process.env.NODE_ENV === 'production',
   });
   return { standard, video };
 }
 
-function abortableFetch(cancellationSignal: AbortSignal): typeof fetch {
+function abortableFetch(
+  cancellationSignal: AbortSignal,
+  baseFetch: typeof fetch = fetch,
+): typeof fetch {
   return async (input, init = {}) => {
     if (cancellationSignal.aborted) return workerCancellationResponse();
     const controller = new AbortController();
@@ -3972,7 +3983,7 @@ function abortableFetch(cancellationSignal: AbortSignal): typeof fetch {
       listeners.push({ signal, listener });
     }
     try {
-      return await fetch(input, { ...init, signal: controller.signal });
+      return await baseFetch(input, { ...init, signal: controller.signal });
     } catch (error) {
       if (cancellationSignal.aborted) return workerCancellationResponse();
       throw error;

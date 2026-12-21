@@ -116,7 +116,7 @@ export class WorkerFfmpegVideoPreviewGenerator implements VideoPreviewGenerator 
           '-bufsize',
           '2200k',
           '-threads',
-          '1',
+          '2',
           ...(input.probe.audioStreamCount > 0 ? ['-c:a', 'aac', '-b:a', '128k'] : ['-an']),
           '-movflags',
           '+faststart',
