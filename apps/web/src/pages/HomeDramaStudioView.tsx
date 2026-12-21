@@ -30,7 +30,7 @@ import type {
   HomeTempFile,
 } from './use-home-image-studio';
 
-const VIDEO_RESOLUTIONS = ['480p', '720p', '1080p'] as const;
+const VIDEO_RESOLUTIONS = ['480p', '720p', '1080p', '2K', '4K'] as const;
 const VIDEO_DURATION_PRESETS = [5, 10, 15, 30, 45] as const;
 
 const STATUS_LABELS: Record<HomeGenerationJob['status'], string> = {

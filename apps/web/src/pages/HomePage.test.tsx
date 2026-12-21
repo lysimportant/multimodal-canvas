@@ -783,7 +783,9 @@ describe('HomePage', () => {
     );
 
     const railNav = screen.getByRole('navigation', { name: '工作台导航' });
-    const railButtons = within(railNav).getAllByRole('button');
+    const railButtons = within(railNav)
+      .getAllByRole('button')
+      .filter((btn) => btn.getAttribute('aria-label') !== '关闭推荐提示');
     const imageStudioIndex = railButtons.findIndex((btn) =>
       btn.textContent?.includes('制图工作台'),
     );
@@ -805,11 +807,10 @@ describe('HomePage', () => {
         name: '9:16',
       }),
     );
-    await user.click(
-      within(screen.getByRole('group', { name: '视频清晰度' })).getByRole('button', {
-        name: '1080p',
-      }),
-    );
+    const resolutionGroup = screen.getByRole('group', { name: '视频清晰度' });
+    expect(within(resolutionGroup).getByRole('button', { name: '2K' })).toBeVisible();
+    expect(within(resolutionGroup).getByRole('button', { name: '4K' })).toBeVisible();
+    await user.click(within(resolutionGroup).getByRole('button', { name: '1080p' }));
     await user.click(
       within(screen.getByRole('group', { name: '镜头时长档位' })).getByRole('button', {
         name: '45s',
