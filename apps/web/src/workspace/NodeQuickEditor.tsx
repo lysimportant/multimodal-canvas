@@ -158,6 +158,8 @@ export type NodeQuickEditorProps = {
   onPromptChange?: (value: string) => void;
   /** 保存节点的结构化提示词文档。 */
   onPromptDocumentChange?: (document: PromptDocument) => void;
+  /** 自动匹配命中画布其他节点时，原子关联来源节点连线并保存更新后的文档。 */
+  onApplyAutoMatchReferences?: (document: PromptDocument, sourceNodeIds: readonly string[]) => void;
   /** 提示词资源条点击上传后，把本地文件收成项目资源。 */
   onUploadResource?: (file: File) => Promise<Asset>;
   /** 将上传素材加入节点资料条；保留提示词正文，不触发生成。 */
@@ -359,6 +361,7 @@ export function NodeQuickEditor({
   runControlStore,
   onPromptChange,
   onPromptDocumentChange,
+  onApplyAutoMatchReferences,
   onUploadResource,
   onResourceAttach,
   onVideoRecreationChange,
@@ -464,6 +467,7 @@ export function NodeQuickEditor({
         document: currentDocument,
         assets,
         connectedAssets,
+        canvasAssets,
         resourceRefs: node.data.resourceRefs,
       });
       const skipNotes: string[] = [];
@@ -476,10 +480,18 @@ export function NodeQuickEditor({
       const skipSuffix = skipNotes.length > 0 ? `（${skipNotes.join('；')}）` : '';
       if (result.insertedCount > 0) {
         setPromptDraft({ nodeId: node.id, document: result.document });
-        onPromptDocumentChange(result.document);
+        if (result.matchedCanvasSourceNodeIds.length > 0 && onApplyAutoMatchReferences) {
+          onApplyAutoMatchReferences(result.document, result.matchedCanvasSourceNodeIds);
+        } else {
+          onPromptDocumentChange(result.document);
+        }
+        const linkedNote =
+          result.matchedCanvasSourceNodeIds.length > 0
+            ? `（并关联 ${result.matchedCanvasSourceNodeIds.length} 个画布节点）`
+            : '';
         setAutoMatchNotice({
           nodeId: node.id,
-          text: `已自动匹配并添加 ${result.insertedCount} 处资源引用${skipSuffix}`,
+          text: `已自动匹配并添加 ${result.insertedCount} 处资源引用${linkedNote}${skipSuffix}`,
           document: result.document,
         });
       } else {
@@ -501,6 +513,7 @@ export function NodeQuickEditor({
   }, [
     assets,
     busy,
+    canvasAssets,
     connectedAssets,
     node.data.enabled,
     node.data.mediaType,
@@ -508,6 +521,7 @@ export function NodeQuickEditor({
     node.data.promptDocument,
     node.data.resourceRefs,
     node.id,
+    onApplyAutoMatchReferences,
     onPromptDocumentChange,
     promptDraft,
   ]);
@@ -1610,7 +1624,10 @@ export function NodeQuickEditor({
       <div className="node-quick-editor-run-group">
         {node.data.mediaType === 'video' && (
           <>
-            <Tooltip title="按资源栏名称自动在提示词对应名称前添加引用" placement="top">
+            <Tooltip
+              title="按当前节点与画布节点名称自动匹配提示词，插入引用并关联对应画布节点"
+              placement="top"
+            >
               <Button
                 type="button"
                 className="video-prompt-auto-match-trigger"

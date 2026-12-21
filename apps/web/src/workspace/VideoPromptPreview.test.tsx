@@ -16,7 +16,9 @@ function PreviewEditor({
   promptDocument,
   videoReferenceContext,
   onDocumentChange,
+  onApplyAutoMatchReferences,
   connectedAssets,
+  canvasAssets,
   models = [],
   credentialId,
 }: {
@@ -25,7 +27,9 @@ function PreviewEditor({
   promptDocument?: PromptDocument;
   videoReferenceContext?: VideoPromptReferenceContext;
   onDocumentChange?: (document: PromptDocument) => void;
+  onApplyAutoMatchReferences?: NodeQuickEditorProps['onApplyAutoMatchReferences'];
   connectedAssets?: ConnectedPromptAsset[];
+  canvasAssets?: ConnectedPromptAsset[];
   ariaLabel?: string;
   models?: NodeQuickEditorProps['models'];
   credentialId?: string;
@@ -49,8 +53,10 @@ function PreviewEditor({
       }}
       models={models}
       connectedAssets={connectedAssets}
+      canvasAssets={canvasAssets}
       busy={false}
       onPromptDocumentChange={onDocumentChange}
+      onApplyAutoMatchReferences={onApplyAutoMatchReferences}
       onModelChange={vi.fn()}
       onInferenceStrengthChange={vi.fn()}
       onRun={vi.fn()}
@@ -300,5 +306,52 @@ describe('视频自动匹配资源引用入口', () => {
     await user.click(screen.getByRole('button', { name: '自动匹配资源引用' }));
     expect(onDocumentChange).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('status')).toHaveTextContent('未找到需要补充匹配的提示词名称');
+  });
+
+  it('命中未连线画布节点时调用原子关联回调并提示关联数量', async () => {
+    const user = userEvent.setup();
+    const onDocumentChange = vi.fn();
+    const onApplyAutoMatchReferences = vi.fn();
+    render(
+      <PreviewEditor
+        nodeId="video"
+        value=""
+        promptDocument={{
+          version: 1,
+          blocks: [{ type: 'text', text: '主角走进玄关，再看向餐桌。' }],
+        }}
+        canvasAssets={[
+          {
+            id: 'hall-asset',
+            sourceNodeId: 'node-hall',
+            name: 'hall.png',
+            referenceName: '玄关',
+            mediaType: 'image',
+            assetVersion: 2,
+            status: 'ready',
+          },
+          {
+            id: 'table-asset',
+            sourceNodeId: 'node-table',
+            name: 'table.png',
+            referenceName: '餐桌',
+            mediaType: 'image',
+            assetVersion: 1,
+            status: 'ready',
+          },
+        ]}
+        videoReferenceContext={{ modelAlias: 'wan3.0-video', videoMode: 'omni_reference' }}
+        onDocumentChange={onDocumentChange}
+        onApplyAutoMatchReferences={onApplyAutoMatchReferences}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: '自动匹配资源引用' }));
+    expect(onDocumentChange).not.toHaveBeenCalled();
+    expect(onApplyAutoMatchReferences).toHaveBeenCalledTimes(1);
+    expect(onApplyAutoMatchReferences.mock.calls[0]?.[1]).toEqual(['node-hall', 'node-table']);
+    expect(screen.getByRole('status')).toHaveTextContent(
+      '已自动匹配并添加 2 处资源引用（并关联 2 个画布节点）',
+    );
   });
 });

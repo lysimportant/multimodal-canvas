@@ -4651,6 +4651,101 @@ export function WorkspaceApp({
     ],
   );
 
+  /** 自动匹配命中画布其他节点时，单次撤销内先切换全能参考模式、关联来源连线，再保存文档。 */
+  const handleApplyAutoMatchReferences = useCallback(
+    (document: PromptDocument, sourceNodeIds: readonly string[], nodeId?: string) => {
+      const targetNodeId = nodeId ?? effectiveSelectedNodeId;
+      if (!targetNodeId) return;
+      const current = nodesRef.current.find((node) => node.id === targetNodeId);
+      if (!current) return;
+      rememberHistory();
+      let nextNodes = nodesRef.current;
+      let nextEdges = edgesRef.current;
+      const promoteOmni =
+        current.data.mediaType === 'video' &&
+        current.data.mode !== 'source' &&
+        !['omni_reference', 'video_edit', 'video_extend'].includes(current.data.videoMode ?? '');
+      if (promoteOmni) {
+        const promotedData: AssetFlowNode['data'] = {
+          ...current.data,
+          videoMode: 'omni_reference',
+        };
+        nextNodes = nextNodes.map((node) =>
+          node.id === targetNodeId ? { ...node, data: promotedData } : node,
+        );
+        nextEdges = nextEdges.filter((edge) => {
+          if (edge.target !== targetNodeId) return true;
+          const source = nextNodes.find((node) => node.id === edge.source);
+          const target = nextNodes.find((node) => node.id === targetNodeId);
+          if (!source || !target || !edge.sourceHandle || !edge.targetHandle) return false;
+          return isPortConnectionAllowed(
+            {
+              id: source.id,
+              type: source.data.mediaType,
+              position: source.position,
+              data: source.data,
+            },
+            edge.sourceHandle,
+            {
+              id: target.id,
+              type: target.data.mediaType,
+              position: target.position,
+              data: promotedData,
+            },
+            edge.targetHandle,
+          );
+        });
+      }
+      for (const sourceId of new Set(sourceNodeIds)) {
+        if (nextEdges.some((edge) => edge.source === sourceId && edge.target === targetNodeId)) {
+          continue;
+        }
+        try {
+          const linked = addNodeResourceReference(
+            nextNodes,
+            nextEdges,
+            assets,
+            targetNodeId,
+            sourceId,
+          );
+          nextNodes = linked.nodes;
+          nextEdges = linked.edges;
+        } catch {
+          // 单个来源无法连线（如循环或类型不兼容）时不阻断其余连线与正文引用保存。
+        }
+      }
+      const prompt = renderPromptDocument(document);
+      const nextConnected = collectConnectedPromptAssets(
+        targetNodeId,
+        nextNodes,
+        nextEdges,
+        assets,
+      );
+      nextNodes = nextNodes.map((node) =>
+        node.id === targetNodeId
+          ? {
+              ...node,
+              data: {
+                ...node.data,
+                prompt: prompt || undefined,
+                promptDocument: document,
+                resourceRefs: retainNodeResourceReferences(node.data, document, nextConnected),
+                ...(promoteOmni ? { videoMode: 'omni_reference' as const } : {}),
+                ...(node.data.mode !== 'source' ? { stale: true } : {}),
+              },
+            }
+          : node,
+      );
+      nextNodes = markDownstreamNodesStale(nextNodes, nextEdges, [targetNodeId]);
+      nodesRef.current = nextNodes;
+      edgesRef.current = nextEdges;
+      setNodes(nextNodes);
+      setEdges(nextEdges);
+      canvasDirtyRef.current = true;
+    },
+    [assets, effectiveSelectedNodeId, rememberHistory, setEdges, setNodes],
+  );
+
   /**
    * 同步连线别名与正文中的结构化引用，不追加文字或修改视频模式、连线和原资源。
    * 别名、引用和冻结版本共用一次撤销；不重建其它提及或覆盖同资源的自定义别名。
@@ -7923,6 +8018,7 @@ export function WorkspaceApp({
             onRetryNode={retryNodeFromCanvas}
             onRecoverNode={recoverNodeRun}
             onPromptDocumentChange={updateSelectedPromptDocument}
+            onApplyAutoMatchReferences={handleApplyAutoMatchReferences}
             onConnectedResourceRename={renameConnectedResource}
             onAddNodeReference={handleAddNodeReference}
             onResourceReorder={handleResourceReorder}

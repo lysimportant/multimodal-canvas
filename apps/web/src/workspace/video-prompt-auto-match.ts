@@ -16,6 +16,7 @@ import { promptResourceRowName, type ConnectedPromptAsset } from './connected-pr
 export type AutoMatchVideoPromptResult = {
   document: PromptDocument;
   insertedCount: number;
+  matchedCanvasSourceNodeIds: string[];
   skippedAmbiguousNames: string[];
   skippedUnavailableNames: string[];
 };
@@ -27,6 +28,8 @@ type CollectedResourceEntry = {
   mediaType: MediaType;
   name: string;
   unavailable: boolean;
+  sourceNodeId?: string;
+  fromCanvas?: boolean;
 };
 
 type MatchableResource = {
@@ -34,6 +37,8 @@ type MatchableResource = {
   assetVersion: number;
   mediaType: MediaType;
   name: string;
+  sourceNodeId?: string;
+  fromCanvas?: boolean;
 };
 
 type QuoteInterval = {
@@ -45,17 +50,64 @@ function resourceIdentity(assetId: string, assetVersion?: number): string {
   return JSON.stringify([assetId, assetVersion]);
 }
 
+function safeStemAlias(name: string): string | null {
+  const stem = defaultResourceDisplayName(name).trim();
+  if (!stem || stem === name) return null;
+  if (/^\d+$/u.test(stem)) return null;
+  if (stem.length < 2 && /^[\x00-\x7f]+$/.test(stem)) return null;
+  return stem;
+}
+
+function textMentionsNameOutsideQuotes(
+  blocks: readonly PromptBlock[],
+  blockStartOffsets: readonly number[],
+  intervals: readonly QuoteInterval[],
+  name: string,
+): boolean {
+  for (let blockIndex = 0; blockIndex < blocks.length; blockIndex += 1) {
+    const block = blocks[blockIndex]!;
+    if (block.type !== 'text') continue;
+    const text = block.text;
+    const blockStartOffset = blockStartOffsets[blockIndex] ?? 0;
+    let from = 0;
+    while (from < text.length) {
+      const pos = text.indexOf(name, from);
+      if (pos < 0) break;
+      const end = pos + name.length;
+      if (
+        canPromoteResourceNameAt(text, pos, end, name) &&
+        !overlapsQuoteInterval(intervals, blockStartOffset + pos, blockStartOffset + end)
+      ) {
+        return true;
+      }
+      from = pos + 1;
+    }
+  }
+  return false;
+}
+
 function collectMatchableResources(input: {
   document: PromptDocument;
   assets: readonly Asset[];
   connectedAssets: readonly ConnectedPromptAsset[];
+  canvasAssets: readonly ConnectedPromptAsset[];
   resourceRefs: readonly NodeResourceRef[];
+  blockStartOffsets: readonly number[];
+  intervals: readonly QuoteInterval[];
 }): {
   matchable: MatchableResource[];
   skippedAmbiguousNames: string[];
   skippedUnavailableNames: string[];
 } {
-  const { document, assets, connectedAssets, resourceRefs } = input;
+  const {
+    document,
+    assets,
+    connectedAssets,
+    canvasAssets,
+    resourceRefs,
+    blockStartOffsets,
+    intervals,
+  } = input;
   const entries = new Map<string, CollectedResourceEntry>();
 
   const upsertEntry = (entry: CollectedResourceEntry) => {
@@ -103,7 +155,7 @@ function collectMatchableResources(input: {
       assetId: block.assetId,
       assetVersion: block.assetVersion,
       mediaType: block.mediaType,
-      name: connected?.referenceName ?? mentionDisplayName(block),
+      name: connected?.referenceName ?? connected?.sourceDisplayName ?? mentionDisplayName(block),
       unavailable: Boolean(
         block.placeholder ||
         block.placeholderReason ||
@@ -153,8 +205,10 @@ function collectMatchableResources(input: {
   const matchable: MatchableResource[] = [];
   const skippedAmbiguousNames: string[] = [];
   const skippedUnavailableNames: string[] = [];
+  const reservedNames = new Set<string>();
 
   for (const [name, list] of byName.entries()) {
+    reservedNames.add(name);
     if (list.length > 1) {
       skippedAmbiguousNames.push(name);
       continue;
@@ -170,6 +224,81 @@ function collectMatchableResources(input: {
       mediaType: item.mediaType,
       name,
     });
+  }
+
+  // 第二优先级：画布其他可用节点，仅按节点标题匹配，不覆盖或污染当前节点资源。
+  const canvasEntries = new Map<string, CollectedResourceEntry>();
+  for (const canvasAsset of canvasAssets) {
+    if (canvasAsset.mediaType === 'text') continue;
+    const key = resourceIdentity(canvasAsset.id, canvasAsset.assetVersion);
+    if (entries.has(key) || canvasEntries.has(key)) continue;
+    const catalog = assets.find((asset) => asset.id === canvasAsset.id);
+    const trimmedName = (
+      canvasAsset.referenceName ?? defaultResourceDisplayName(canvasAsset.name)
+    ).trim();
+    if (!trimmedName || reservedNames.has(trimmedName)) continue;
+    canvasEntries.set(key, {
+      key,
+      assetId: canvasAsset.id,
+      assetVersion: canvasAsset.assetVersion,
+      mediaType: canvasAsset.mediaType,
+      name: trimmedName,
+      sourceNodeId: canvasAsset.sourceNodeId,
+      fromCanvas: true,
+      unavailable: Boolean(
+        canvasAsset.versionUnavailable ||
+        canvasAsset.assetVersion === undefined ||
+        catalog?.archivedAt ||
+        catalog?.status === 'archived' ||
+        canvasAsset.status === 'archived',
+      ),
+    });
+  }
+
+  const canvasByName = new Map<string, CollectedResourceEntry[]>();
+  for (const entry of canvasEntries.values()) {
+    const list = canvasByName.get(entry.name);
+    if (list) list.push(entry);
+    else canvasByName.set(entry.name, [entry]);
+  }
+
+  for (const [name, list] of canvasByName.entries()) {
+    reservedNames.add(name);
+    if (list.length > 1) {
+      if (textMentionsNameOutsideQuotes(document.blocks, blockStartOffsets, intervals, name)) {
+        skippedAmbiguousNames.push(name);
+      }
+      continue;
+    }
+    const item = list[0]!;
+    if (item.unavailable || item.assetVersion === undefined) {
+      if (textMentionsNameOutsideQuotes(document.blocks, blockStartOffsets, intervals, name)) {
+        skippedUnavailableNames.push(name);
+      }
+      continue;
+    }
+    matchable.push({
+      assetId: item.assetId,
+      assetVersion: item.assetVersion,
+      mediaType: item.mediaType,
+      name,
+      ...(item.sourceNodeId ? { sourceNodeId: item.sourceNodeId } : {}),
+      fromCanvas: true,
+    });
+  }
+
+  // 次级去扩展名别名：仅当主名带常见媒体扩展名且去后缀名安全唯一、未被占用时注册。
+  const stemCandidates = new Map<string, MatchableResource[]>();
+  for (const candidate of matchable) {
+    const stem = safeStemAlias(candidate.name);
+    if (!stem || reservedNames.has(stem)) continue;
+    const list = stemCandidates.get(stem);
+    if (list) list.push(candidate);
+    else stemCandidates.set(stem, [candidate]);
+  }
+  for (const [stem, list] of stemCandidates.entries()) {
+    if (list.length !== 1) continue;
+    matchable.push({ ...list[0]!, name: stem });
   }
 
   matchable.sort((left, right) => right.name.length - left.name.length);
@@ -247,26 +376,39 @@ function findNextMention(blocks: readonly PromptBlock[], blockIndex: number): Pr
 }
 
 /**
- * 按节点资源栏中的非文本媒体名称，自动在视频提示词正文（对白引号之外）对应名称前插入内联资源引用。
+ * 按当前节点资源栏及画布其他可用节点的名称，自动在视频提示词正文（对白引号之外）
+ * 对应名称前插入内联资源引用；当前节点资源优先，并返回本次命中的画布来源节点 ID。
  */
 export function autoMatchVideoPromptReferences(input: {
   document: PromptDocument;
   assets?: readonly Asset[];
   connectedAssets?: readonly ConnectedPromptAsset[];
+  canvasAssets?: readonly ConnectedPromptAsset[];
   resourceRefs?: readonly NodeResourceRef[];
 }): AutoMatchVideoPromptResult {
-  const { document, assets = [], connectedAssets = [], resourceRefs = [] } = input;
+  const {
+    document,
+    assets = [],
+    connectedAssets = [],
+    canvasAssets = [],
+    resourceRefs = [],
+  } = input;
+  const { blockStartOffsets, intervals } = collectDialogueQuoteIntervals(document.blocks);
   const { matchable, skippedAmbiguousNames, skippedUnavailableNames } = collectMatchableResources({
     document,
     assets,
     connectedAssets,
+    canvasAssets,
     resourceRefs,
+    blockStartOffsets,
+    intervals,
   });
 
   if (matchable.length === 0) {
     return {
       document,
       insertedCount: 0,
+      matchedCanvasSourceNodeIds: [],
       skippedAmbiguousNames,
       skippedUnavailableNames,
     };
@@ -277,8 +419,9 @@ export function autoMatchVideoPromptReferences(input: {
     if (block.type === 'mention') usedMentionIds.add(block.mentionId);
   }
 
-  const { blockStartOffsets, intervals } = collectDialogueQuoteIntervals(document.blocks);
   const nextBlocks: PromptBlock[] = [];
+  const matchedCanvasSourceNodeIds: string[] = [];
+  const matchedCanvasSourceNodeIdSet = new Set<string>();
   let insertedCount = 0;
   let prevMention: PromptMention | null = null;
 
@@ -356,6 +499,15 @@ export function autoMatchVideoPromptReferences(input: {
         label: matched.name,
       });
 
+      if (
+        matched.fromCanvas &&
+        matched.sourceNodeId &&
+        !matchedCanvasSourceNodeIdSet.has(matched.sourceNodeId)
+      ) {
+        matchedCanvasSourceNodeIdSet.add(matched.sourceNodeId);
+        matchedCanvasSourceNodeIds.push(matched.sourceNodeId);
+      }
+
       insertedCount += 1;
       cursor = pos;
       pendingSpace = true;
@@ -378,6 +530,7 @@ export function autoMatchVideoPromptReferences(input: {
     return {
       document,
       insertedCount: 0,
+      matchedCanvasSourceNodeIds: [],
       skippedAmbiguousNames,
       skippedUnavailableNames,
     };
@@ -387,6 +540,7 @@ export function autoMatchVideoPromptReferences(input: {
   return {
     document: nextDocument,
     insertedCount,
+    matchedCanvasSourceNodeIds,
     skippedAmbiguousNames,
     skippedUnavailableNames,
   };

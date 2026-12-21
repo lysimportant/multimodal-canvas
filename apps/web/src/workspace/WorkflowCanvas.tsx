@@ -376,6 +376,12 @@ export type WorkflowCanvasProps = {
   onRecoverNode?: (nodeId: string) => void | Promise<void>;
   onPromptChange?: (value: string, nodeId?: string) => void;
   onPromptDocumentChange?: (document: PromptDocument, nodeId?: string) => void;
+  /** 自动匹配命中画布节点后，原子关联来源节点连线并保存更新后的文档。 */
+  onApplyAutoMatchReferences?: (
+    document: PromptDocument,
+    sourceNodeIds: readonly string[],
+    nodeId: string,
+  ) => void;
   /** 仅保存目标节点的连线资源别名，不修改源资源名称或提示词。 */
   onConnectedResourceRename?: (
     assetId: string,
@@ -565,6 +571,7 @@ function WorkflowCanvasSession({
   onRecoverNode,
   onPromptChange,
   onPromptDocumentChange,
+  onApplyAutoMatchReferences,
   onConnectedResourceRename,
   onAddNodeReference,
   onSearchProjectResources,
@@ -2159,6 +2166,12 @@ function WorkflowCanvasSession({
             ? (document) => onPromptDocumentChange(document, editorNode.id)
             : undefined
         }
+        onApplyAutoMatchReferences={
+          onApplyAutoMatchReferences
+            ? (document, sourceNodeIds) =>
+                onApplyAutoMatchReferences(document, sourceNodeIds, editorNode.id)
+            : undefined
+        }
         onUploadResource={onUploadResource}
         onVideoRecreationChange={
           onVideoRecreationChange
@@ -2302,6 +2315,7 @@ function WorkflowCanvasSession({
     referenceMessageApi,
     onPromptChange,
     onPromptDocumentChange,
+    onApplyAutoMatchReferences,
     onUploadResource,
     onVideoRecreationChange,
     onPromptSkillChange,
