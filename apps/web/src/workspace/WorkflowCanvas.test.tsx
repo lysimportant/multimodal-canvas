@@ -4094,6 +4094,52 @@ describe('当前节点连续添加参考资源', () => {
       expect(screen.queryByRole('button', { name: '退出模式' })).not.toBeInTheDocument(),
     );
   });
+
+  it('异步添加期间同来源去重，连续点击第二个素材进入队列并自动补添加', async () => {
+    const secondSource: AssetFlowNode = {
+      ...sourceNode,
+      id: 'node_source_b',
+      position: { x: 0, y: 240 },
+      data: { ...sourceNode.data, label: '第二素材', assetId: 'asset_b' },
+    };
+    const resolvers = new Map<string, () => void>();
+    const onAddNodeReference = vi.fn(
+      (sourceId: string) =>
+        new Promise<void>((resolve) => {
+          resolvers.set(sourceId, resolve);
+        }),
+    );
+    render(
+      <WorkflowCanvas
+        {...createProps({
+          nodes: [generateNode, sourceNode, secondSource],
+          selectedNode: generateNode,
+          onAddNodeReference,
+        })}
+      />,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: '添加参考资料' }));
+    fireEvent.click(screen.getByTestId(`canvas-node-${sourceNode.id}`));
+    expect(screen.getByRole('status')).toHaveTextContent('正在添加参考资料…');
+    // 重复点击正在添加的同一来源不会重复入队或调用。
+    fireEvent.click(screen.getByTestId(`canvas-node-${sourceNode.id}`));
+    // 连续点击第二个来源应排队，待第一个完成后自动执行。
+    fireEvent.click(screen.getByTestId(`canvas-node-${secondSource.id}`));
+    fireEvent.click(screen.getByTestId(`canvas-node-${secondSource.id}`));
+    expect(onAddNodeReference).toHaveBeenCalledTimes(1);
+    expect(onAddNodeReference).toHaveBeenLastCalledWith(sourceNode.id, generateNode.id);
+
+    await act(async () => {
+      resolvers.get(sourceNode.id)?.();
+    });
+    await waitFor(() => expect(onAddNodeReference).toHaveBeenCalledTimes(2));
+    expect(onAddNodeReference).toHaveBeenLastCalledWith(secondSource.id, generateNode.id);
+
+    await act(async () => {
+      resolvers.get(secondSource.id)?.();
+    });
+    expect(await screen.findByText('已添加参考资料')).toBeVisible();
+  });
 });
 
 describe('WorkflowCanvas 新增节点自动聚焦', () => {

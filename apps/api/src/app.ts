@@ -3153,11 +3153,13 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       const project = await projectStore.get(projectId, projectScope(requestPrincipals, request));
       if (!project) return reply.code(404).send({ error: 'project not found' });
       const scope: AssetScope = { projectId };
-      const projectAsset = await assetStore.get(request.params.assetId, scope);
+      const projectAsset = await getAssetMetadataOnly(assetStore, request.params.assetId, scope);
       const effectiveScope: AssetScope = projectAsset
         ? scope
         : { ...assetScope(requestPrincipals, request), projectId: null };
-      const asset = projectAsset ?? (await assetStore.get(request.params.assetId, effectiveScope));
+      const asset =
+        projectAsset ??
+        (await getAssetMetadataOnly(assetStore, request.params.assetId, effectiveScope));
       if (
         !asset ||
         !(await assetStore.listVersions(asset.id, effectiveScope)).some(
@@ -3209,11 +3211,13 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       if (!project) return reply.code(404).send({ error: 'project not found' });
       if (project.archivedAt) return reply.code(400).send({ error: '已归档项目不能反推提示词' });
       const scope: AssetScope = { projectId: body.projectId };
-      const projectAsset = await assetStore.get(request.params.assetId, scope);
+      const projectAsset = await getAssetMetadataOnly(assetStore, request.params.assetId, scope);
       const effectiveScope: AssetScope = projectAsset
         ? scope
         : { ...assetScope(requestPrincipals, request), projectId: null };
-      const asset = projectAsset ?? (await assetStore.get(request.params.assetId, effectiveScope));
+      const asset =
+        projectAsset ??
+        (await getAssetMetadataOnly(assetStore, request.params.assetId, effectiveScope));
       if (
         !asset ||
         !(await assetStore.listVersions(asset.id, effectiveScope)).some(
@@ -3908,9 +3912,14 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           projectId: null,
           ...(principal?.userId ? { ownerId: principal.userId } : {}),
         };
-        const projectSource = await assetStore.get(config.source.assetId, sourceProjectScope);
+        const projectSource = await getAssetMetadataOnly(
+          assetStore,
+          config.source.assetId,
+          sourceProjectScope,
+        );
         const sourceAsset =
-          projectSource ?? (await assetStore.get(config.source.assetId, sourceGlobalScope));
+          projectSource ??
+          (await getAssetMetadataOnly(assetStore, config.source.assetId, sourceGlobalScope));
         const sourceScope = projectSource ? sourceProjectScope : sourceGlobalScope;
         if (
           !sourceAsset ||
@@ -4658,7 +4667,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         : false;
     if (!active) return undefined;
     const scope = { ownerId: payload.ownerId };
-    const asset = await assetStore.get(payload.assetId, scope);
+    const asset = await getAssetMetadataOnly(assetStore, payload.assetId, scope);
     if (!asset || asset.status !== 'ready') return undefined;
     const version = (await assetStore.listVersions(asset.id, scope)).find(
       (candidate) => candidate.version === payload.version,
@@ -4995,7 +5004,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     '/v1/assets/:assetId/versions',
     async (request, reply) => {
       const scope = assetScope(requestPrincipals, request);
-      const asset = await assetStore.get(request.params.assetId, scope);
+      const asset = await getAssetMetadataOnly(assetStore, request.params.assetId, scope);
       if (!asset) return reply.code(404).send({ error: 'asset not found' });
       const versions = await assetStore.listVersions(request.params.assetId, scope);
       return {
@@ -5015,7 +5024,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         return reply.code(400).send({ error: 'invalid asset version' });
       }
       const scope = assetScope(requestPrincipals, request);
-      const asset = await assetStore.get(request.params.assetId, scope);
+      const asset = await getAssetMetadataOnly(assetStore, request.params.assetId, scope);
       const assetVersion = asset
         ? (await assetStore.listVersions(asset.id, scope)).find(
             (entry) => entry.version === version,
@@ -5074,7 +5083,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         return reply.code(400).send({ error: 'invalid request prompt summary' });
       }
       const scope = assetScope(requestPrincipals, request);
-      const asset = await assetStore.get(request.params.assetId, scope);
+      const asset = await getAssetMetadataOnly(assetStore, request.params.assetId, scope);
       if (
         !asset ||
         !(await assetStore.listVersions(asset.id, scope)).some((entry) => entry.version === version)
@@ -5428,6 +5437,18 @@ async function sendAssetContent(
       .send(payload);
   }
   return reply.header('content-length', String(sizeBytes)).send(payload);
+}
+
+/** 读取公开资产元数据而不下载对象存储正文；旧适配器回退到 get。 */
+async function getAssetMetadataOnly(
+  assetStore: AssetStore,
+  assetId: string,
+  scope: AssetScope,
+): Promise<Asset | undefined> {
+  if (assetStore.getMetadata) {
+    return assetStore.getMetadata(assetId, scope);
+  }
+  return assetStore.get(assetId, scope);
 }
 
 /**

@@ -353,4 +353,60 @@ describe('项目与个人资源的前置权限分页', () => {
     ).toBeUndefined();
     expect(await raw.getDerivative(asset.id, 'thumbnail')).toMatchObject({ sizeBytes: 11 });
   });
+
+  it('GET /v1/assets/:assetId/versions 只读取元数据而不调用 assetStore.get 下载原图', async () => {
+    vi.stubEnv('NODE_ENV', 'test');
+    vi.stubEnv('API_JWT_SECRET', 'synthetic-versions-metadata-secret');
+    vi.stubEnv('API_AUTH_TOKEN', '');
+    vi.stubEnv('API_AUTH_RATE_LIMIT_PER_MINUTE', '1000');
+    const raw = new MemoryAssetStore();
+    const projects = new MemoryProjectStore();
+    const mail = new TestAuthContext();
+    const getSpy = vi.spyOn(raw, 'get');
+    const getMetadata = vi.fn(async (id: string, scope?: Parameters<typeof raw.get>[1]) => {
+      const found = await raw.get(id, scope);
+      if (!found) return undefined;
+      const { content: _content, ...metadata } = found;
+      return metadata;
+    });
+    const store = Object.assign(raw, { getMetadata });
+    const app = buildApp({
+      logger: false,
+      assetStore: store,
+      projectStore: projects,
+      ...mail.appOptions,
+    });
+    try {
+      const a = (
+        await issueTestSession(app, mail, {
+          email: 'meta-a@example.test',
+          password: 'correct-password',
+        })
+      ).json();
+      const project = await projects.create({ name: '版本元数据项目' }, { ownerId: a.user.id });
+      const asset = await raw.create({
+        projectId: project.id,
+        name: '大图素材',
+        mediaType: 'image',
+        mimeType: 'image/png',
+        content: Buffer.from('synthetic-large-image-bytes'),
+      });
+      getMetadata.mockImplementationOnce(async () => {
+        const { content: _content, ...metadata } = asset;
+        return metadata;
+      });
+      getSpy.mockClear();
+      const response = await app.inject({
+        method: 'GET',
+        url: `/v1/assets/${asset.id}/versions`,
+        headers: { authorization: `Bearer ${a.accessToken}` },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().versions).toHaveLength(1);
+      expect(getMetadata).toHaveBeenCalledTimes(1);
+      expect(getSpy).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
 });

@@ -730,13 +730,28 @@ function WorkflowCanvasSession({
   const [referenceMessageApi, referenceMessageHolder] = message.useMessage({ maxCount: 1 });
   const referenceTargetRef = useRef<string | null>(null);
   referenceTargetRef.current = referenceTargetId;
+  const referenceAddSessionRef = useRef(0);
+  /** 异步补齐来源版本期间按点击顺序排队，同来源去重，避免连续点击第二个素材被静默丢弃。 */
+  const referenceAddInFlightSourceRef = useRef<string | null>(null);
+  const referenceAddQueueRef = useRef<Array<{ sourceId: string; targetId: string }>>([]);
   /** 结束模式并移除待选择提示；不改变当前节点、已添加引用或画布位置。 */
   const exitReferencePick = useCallback(() => {
+    referenceAddSessionRef.current += 1;
+    referenceAddInFlightSourceRef.current = null;
+    referenceAddQueueRef.current = [];
     setReferenceTargetId(null);
     setReferencePickMessage(null);
     referenceMessageApi.destroy();
   }, [referenceMessageApi]);
-  useEffect(() => () => referenceMessageApi.destroy(), [referenceMessageApi]);
+  useEffect(
+    () => () => {
+      referenceAddSessionRef.current += 1;
+      referenceAddInFlightSourceRef.current = null;
+      referenceAddQueueRef.current = [];
+      referenceMessageApi.destroy();
+    },
+    [referenceMessageApi],
+  );
   useEffect(() => {
     if (
       referenceTargetId &&
@@ -756,8 +771,6 @@ function WorkflowCanvasSession({
     window.addEventListener('keydown', cancel);
     return () => window.removeEventListener('keydown', cancel);
   }, [referenceTargetId, exitReferencePick]);
-  /** 异步补齐来源版本期间只允许一次添加，避免连续点击重复写入。 */
-  const referenceAddPendingRef = useRef(false);
   /** 在节点内控件之前消费资源点击，避免预览、删除或选择改变目标。 */
   const handleReferenceClick = useCallback(
     (event: ReactMouseEvent<HTMLElement>) => {
@@ -767,7 +780,6 @@ function WorkflowCanvasSession({
       if (!sourceId) return;
       event.preventDefault();
       event.stopPropagation();
-      if (referenceAddPendingRef.current) return;
       const succeed = () => {
         setReferencePickMessage(null);
         void referenceMessageApi.success({
@@ -779,27 +791,55 @@ function WorkflowCanvasSession({
         setReferencePickMessage(errorMessage);
         void referenceMessageApi.error({ content: errorMessage });
       };
-      try {
-        const adding = onAddNodeReference(sourceId, referenceTargetId);
-        // 同步回调保持原有即时结果；返回 thenable 时等补齐版本后再提示。
-        if (adding && typeof (adding as PromiseLike<void>).then === 'function') {
-          referenceAddPendingRef.current = true;
-          void (adding as Promise<void>).then(
-            () => {
-              referenceAddPendingRef.current = false;
-              succeed();
-            },
-            (error: unknown) => {
-              referenceAddPendingRef.current = false;
-              fail(error);
-            },
-          );
+      const runAdd = (currentSourceId: string, targetId: string, session: number) => {
+        const drainNext = () => {
+          if (referenceAddSessionRef.current !== session) return;
+          referenceAddInFlightSourceRef.current = null;
+          const next = referenceAddQueueRef.current.shift();
+          if (next && next.targetId === referenceTargetRef.current) {
+            runAdd(next.sourceId, next.targetId, session);
+          }
+        };
+        try {
+          const adding = onAddNodeReference(currentSourceId, targetId);
+          // 同步回调保持原有即时结果；返回 thenable 时等补齐版本后再提示并消费队列下一项。
+          if (adding && typeof (adding as PromiseLike<void>).then === 'function') {
+            referenceAddInFlightSourceRef.current = currentSourceId;
+            setReferencePickMessage('正在添加参考资料…');
+            void (adding as Promise<void>).then(
+              () => {
+                if (referenceAddSessionRef.current !== session) return;
+                succeed();
+                drainNext();
+              },
+              (error: unknown) => {
+                if (referenceAddSessionRef.current !== session) return;
+                fail(error);
+                drainNext();
+              },
+            );
+            return;
+          }
+          succeed();
+          drainNext();
+        } catch (error) {
+          fail(error);
+          drainNext();
+        }
+      };
+      if (referenceAddInFlightSourceRef.current !== null) {
+        if (
+          referenceAddInFlightSourceRef.current === sourceId ||
+          referenceAddQueueRef.current.some(
+            (item) => item.sourceId === sourceId && item.targetId === referenceTargetId,
+          )
+        ) {
           return;
         }
-        succeed();
-      } catch (error) {
-        fail(error);
+        referenceAddQueueRef.current.push({ sourceId, targetId: referenceTargetId });
+        return;
       }
+      runAdd(sourceId, referenceTargetId, referenceAddSessionRef.current);
     },
     [onAddNodeReference, referenceTargetId, referenceMessageApi],
   );

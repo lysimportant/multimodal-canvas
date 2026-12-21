@@ -915,15 +915,21 @@
 
 .node-quick-editor-duration-slider-wrap {
   position: relative;
-  padding-bottom: 22px;
+  padding-top: 8px;
+  padding-bottom: 26px;
 }
 
 .node-quick-editor-duration-range .ant-slider {
-  margin: 10px 8px 6px;
+  margin: 0 8px;
 }
 
 .node-quick-editor-duration-range .ant-slider .ant-slider-handle {
   z-index: 4;
+}
+
+.node-quick-editor-duration-range .ant-slider .ant-slider-handle::after {
+  background-color: var(--mc-accent);
+  box-shadow: 0 0 0 2px #ffffff;
 }
 
 .node-quick-editor-duration-marks {
@@ -934,12 +940,12 @@
 
 .node-quick-editor-duration-mark {
   position: absolute;
-  top: 9px;
+  top: 7px;
   z-index: 2;
   display: inline-flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   min-width: 24px;
   padding: 0 4px;
   border: 0;
