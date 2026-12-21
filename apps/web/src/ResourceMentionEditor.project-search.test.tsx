@@ -131,7 +131,7 @@ describe('资源引用的完整项目检索', () => {
       />,
     );
     await user.type(screen.getByRole('textbox'), '@');
-    expect(screen.getByRole('tab', { name: '项目资源' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.queryByRole('tab')).not.toBeInTheDocument();
     await screen.findByRole('option', { name: /首页资源/ });
     expect(search).toHaveBeenLastCalledWith(
       expect.objectContaining({ page: 1, query: '', mediaType: 'all' }),
@@ -162,7 +162,6 @@ describe('资源引用的完整项目检索', () => {
     const search = vi.fn<ProjectResourceSearch>(async () => pageResult(results));
     render(<ResourceMentionEditor nodeId="target" onSearchProjectResources={search} />);
     await user.type(screen.getByRole('textbox'), '@');
-    await user.click(screen.getByRole('tab', { name: '项目资源' }));
     await waitFor(() => expect(screen.getAllByRole('option')).toHaveLength(10));
     expect(screen.getByRole('note')).toHaveTextContent('默认最多显示 10 项');
     expect(screen.queryByRole('navigation', { name: '项目资源分页' })).not.toBeInTheDocument();
@@ -178,22 +177,32 @@ describe('资源引用的完整项目检索', () => {
 
   it('十项预览也适用于本地完整目录，但不截断节点已引用资源或关键词结果', async () => {
     const user = userEvent.setup();
-    const resources = Array.from({ length: 12 }, (_, index) => ({
+    const nodeResources = Array.from({ length: 12 }, (_, index) => ({
       ...remoteAsset,
       id: 'local-' + index,
       name: '节点素材 ' + index,
       assetVersion: 7,
     }));
+    const extraProjectResources = Array.from({ length: 12 }, (_, index) => ({
+      ...remoteAsset,
+      id: 'proj-' + index,
+      name: '项目扩展 ' + index,
+    }));
     render(
-      <ResourceMentionEditor nodeId="target" assets={resources} connectedAssets={resources} />,
+      <ResourceMentionEditor
+        nodeId="target"
+        assets={[...nodeResources, ...extraProjectResources]}
+        connectedAssets={nodeResources}
+      />,
     );
     await user.type(screen.getByRole('textbox'), '@');
+    // 节点 12 项全部保留 + 项目去重后空查询预览 10 项
+    expect(screen.getAllByRole('option')).toHaveLength(22);
+    expect(screen.getByRole('note')).toHaveTextContent('默认最多显示 10 项');
+    await user.type(screen.getByRole('searchbox', { name: '搜索资源' }), '项目扩展');
     expect(screen.getAllByRole('option')).toHaveLength(12);
-    await user.click(screen.getByRole('tab', { name: '项目资源' }));
-    expect(screen.getAllByRole('option')).toHaveLength(10);
+    await user.clear(screen.getByRole('searchbox', { name: '搜索资源' }));
     await user.type(screen.getByRole('searchbox', { name: '搜索资源' }), '节点素材');
-    expect(screen.getAllByRole('option')).toHaveLength(12);
-    await user.click(screen.getByRole('tab', { name: '节点资源' }));
     expect(screen.getAllByRole('option')).toHaveLength(12);
   });
 
@@ -209,7 +218,6 @@ describe('资源引用的完整项目检索', () => {
     );
     render(<ResourceMentionEditor nodeId="target" onSearchProjectResources={search} />);
     await user.type(screen.getByRole('textbox'), '@');
-    await user.click(screen.getByRole('tab', { name: '项目资源' }));
     await waitFor(() => expect(pending).toHaveLength(1));
     fireEvent.change(screen.getByRole('searchbox', { name: '搜索资源' }), {
       target: { value: '项目外页' },
@@ -227,7 +235,7 @@ describe('资源引用的完整项目检索', () => {
       ),
     );
     expect(screen.queryByRole('option', { name: /过期响应/ })).not.toBeInTheDocument();
-    await user.click(screen.getByRole('tab', { name: '节点资源' }));
+    await user.keyboard('{Escape}');
     expect(pending[2].signal.aborted).toBe(true);
   });
 
@@ -245,11 +253,60 @@ describe('资源引用的完整项目检索', () => {
       />,
     );
     await user.type(screen.getByRole('textbox'), '@');
-    await user.click(screen.getByRole('tab', { name: '项目资源' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('项目资源读取失败');
     expect(screen.queryByRole('option')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '重试搜索' }));
     await screen.findByRole('option', { name: /未浏览过的项目参考图/ });
     expect(search).toHaveBeenCalledTimes(2);
+  });
+
+  it('远程搜索加载中与失败时不遮挡节点和画布资源，且失败不回退本地缓存', async () => {
+    const user = userEvent.setup();
+    let rejectFirst!: (reason?: unknown) => void;
+    const search = vi
+      .fn<ProjectResourceSearch>()
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockResolvedValue(pageResult([remoteAsset]));
+    render(
+      <ResourceMentionEditor
+        nodeId="target"
+        connectedAssets={[
+          { id: 'bound', name: '已绑定节点图', mediaType: 'image', assetVersion: 2 },
+        ]}
+        canvasAssets={[
+          {
+            id: 'canvas-only',
+            name: 'canvas.png',
+            referenceName: '画布已有图',
+            mediaType: 'image',
+            assetVersion: 3,
+          },
+        ]}
+        assets={[{ ...remoteAsset, id: 'stale-cache', name: '缓存不完整' }]}
+        onSearchProjectResources={search}
+      />,
+    );
+    await user.type(screen.getByRole('textbox'), '@');
+    expect(screen.getByRole('option', { name: /已绑定节点图/ })).toBeEnabled();
+    expect(screen.getByRole('option', { name: /画布已有图/ })).toBeEnabled();
+    expect(screen.getByRole('status')).toHaveTextContent('正在搜索项目资源…');
+    expect(screen.queryByRole('option', { name: /缓存不完整/ })).not.toBeInTheDocument();
+    await waitFor(() => expect(search).toHaveBeenCalledTimes(1));
+    rejectFirst(new Error('网络不可用'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('网络不可用');
+    expect(screen.getByRole('option', { name: /已绑定节点图/ })).toBeEnabled();
+    expect(screen.getByRole('option', { name: /画布已有图/ })).toBeEnabled();
+    expect(screen.queryByRole('option', { name: /缓存不完整/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '重试搜索' }));
+    await screen.findByRole('option', { name: /未浏览过的项目参考图/ });
+    const options = screen.getAllByRole('option');
+    expect(options[0]).toHaveAccessibleName(/已绑定节点图/);
+    expect(options[1]).toHaveAccessibleName(/画布已有图/);
+    expect(options[2]).toHaveAccessibleName(/未浏览过的项目参考图/);
   });
 });

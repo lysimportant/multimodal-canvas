@@ -182,6 +182,8 @@ export type NodeQuickEditorProps = {
   ) => void;
   /** 当前项目可访问资源，用于提示词中的 `@` 搜索。 */
   assets?: readonly Asset[];
+  /** 当前画布上其他可用节点的资源，在 `@` 搜索框中仅次于当前节点资源优先展示。 */
+  canvasAssets?: readonly ConnectedPromptAsset[];
   onModelChange: (value: ModelSelection) => void;
   onInferenceStrengthChange: (value: InferenceStrength) => void;
   onRun: () => void;
@@ -368,6 +370,7 @@ export function NodeQuickEditor({
   onResourceReorder,
   onResourceRemove,
   assets = [],
+  canvasAssets = [],
   onModelChange,
   onInferenceStrengthChange,
   onRun,
@@ -974,6 +977,7 @@ export function NodeQuickEditor({
         value={node.data.prompt ?? ''}
         promptDocument={node.data.promptDocument}
         assets={assets}
+        canvasAssets={canvasAssets}
         onSearchProjectResources={onSearchProjectResources}
         connectedAssets={connectedAssets}
         imageReferenceContext={

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { Asset } from '@multimodal-canvas/domain';
 import type { AssetFlowNode, FlowEdge } from '../canvas-utils';
 import {
+  collectCanvasPromptAssets,
   collectConnectedPromptAssets,
   createSelectedNodesPromptDocument,
 } from './connected-prompt-assets';
@@ -509,5 +510,149 @@ describe('createSelectedNodesPromptDocument', () => {
       assetId: 'asset_uploaded_manual',
       assetVersion: 2,
     });
+  });
+});
+
+describe('collectCanvasPromptAssets', () => {
+  it('排除当前节点、停用节点、归档资源和未知版本生成节点，并按资产和版本去重保留不同版本', () => {
+    const activeV2: AssetFlowNode = {
+      id: 'node_v2',
+      type: 'image',
+      position: { x: 0, y: 0 },
+      data: {
+        label: '角色 v2',
+        mediaType: 'image',
+        mode: 'generate',
+        resultAsset: {
+          assetId: 'asset_char',
+          version: 2,
+          contentUrl: '/v1/assets/asset_char/versions/2/content',
+          mimeType: 'image/png',
+        },
+      },
+    };
+    const duplicateV2: AssetFlowNode = {
+      ...activeV2,
+      id: 'node_v2_dup',
+      data: { ...activeV2.data, label: '角色 v2 副本' },
+    };
+    const activeV1: AssetFlowNode = {
+      ...activeV2,
+      id: 'node_v1',
+      data: {
+        ...activeV2.data,
+        label: '角色 v1',
+        resultAsset: {
+          assetId: 'asset_char',
+          version: 1,
+          contentUrl: '/v1/assets/asset_char/versions/1/content',
+          mimeType: 'image/png',
+        },
+      },
+    };
+    const disabledNode: AssetFlowNode = {
+      ...activeV2,
+      id: 'node_disabled',
+      data: {
+        ...activeV2.data,
+        label: '已停用',
+        enabled: false,
+        resultAsset: { assetId: 'asset_disabled', version: 1 },
+      },
+    };
+    const archivedNode: AssetFlowNode = {
+      ...activeV2,
+      id: 'node_archived',
+      data: {
+        ...activeV2.data,
+        label: '已归档',
+        resultAsset: { assetId: 'asset_archived', version: 1 },
+      },
+    };
+    const unknownGenNode: AssetFlowNode = {
+      ...activeV2,
+      id: 'node_unknown_gen',
+      data: {
+        ...activeV2.data,
+        label: '未知版本生成节点',
+        resultAsset: { assetId: 'asset_unknown' },
+      },
+    };
+    const selfNode: AssetFlowNode = {
+      ...activeV2,
+      id: 'node_self',
+      data: {
+        ...activeV2.data,
+        label: '当前节点',
+        resultAsset: { assetId: 'asset_self', version: 1 },
+      },
+    };
+    const sourceNode: AssetFlowNode = {
+      id: 'node_source',
+      type: 'image',
+      position: { x: 100, y: 0 },
+      data: {
+        label: '上传场景图',
+        mediaType: 'image',
+        mode: 'source',
+        assetId: 'asset_source',
+      },
+    };
+    const catalog: Asset[] = [
+      {
+        id: 'asset_archived',
+        name: '归档图',
+        mediaType: 'image',
+        mimeType: 'image/png',
+        sizeBytes: 10,
+        status: 'archived',
+        tags: [],
+        contentUrl: '/v1/assets/asset_archived/versions/1/content',
+        latestVersion: 1,
+      },
+      {
+        id: 'asset_source',
+        name: 'scene.png',
+        mediaType: 'image',
+        mimeType: 'image/png',
+        sizeBytes: 2048,
+        status: 'ready',
+        tags: ['场景'],
+        contentUrl: '/v1/assets/asset_source/content',
+        latestVersion: 3,
+      },
+      {
+        id: 'asset_unknown',
+        name: 'unknown.png',
+        mediaType: 'image',
+        mimeType: 'image/png',
+        sizeBytes: 10,
+        status: 'ready',
+        tags: [],
+        contentUrl: '/v1/assets/asset_unknown/content',
+        latestVersion: 9,
+      },
+    ];
+
+    const result = collectCanvasPromptAssets(
+      selfNode.id,
+      [
+        selfNode,
+        activeV2,
+        duplicateV2,
+        activeV1,
+        disabledNode,
+        archivedNode,
+        unknownGenNode,
+        sourceNode,
+      ],
+      catalog,
+    );
+    expect(result.map((item) => [item.id, item.assetVersion, item.referenceName])).toEqual([
+      ['asset_char', 2, '角色 v2'],
+      ['asset_char', 1, '角色 v1'],
+      ['asset_source', 3, '上传场景图'],
+    ]);
+    expect(result[2].contentUrl).toBe('/v1/assets/asset_source/versions/3/content');
   });
 });

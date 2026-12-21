@@ -127,7 +127,7 @@ describe('ResourceMentionEditor', () => {
     vi.unstubAllEnvs();
   });
 
-  it('默认仅搜索正文和连线资源，按版本去重且插入冻结版本而不是目录最新版', async () => {
+  it('合并展示节点、画布与项目资源且节点优先，按版本去重并插入冻结版本', async () => {
     const user = userEvent.setup();
     const onDocumentChange = vi.fn();
     render(
@@ -135,6 +135,16 @@ describe('ResourceMentionEditor', () => {
         nodeId="frozen-scope"
         ariaLabel="提示词"
         assets={[{ ...imageAsset, latestVersion: 9 }, audioAsset, textAsset]}
+        canvasAssets={[
+          {
+            id: 'canvas-scene',
+            name: 'canvas-scene.png',
+            referenceName: '画布场景',
+            mediaType: 'image',
+            assetVersion: 5,
+          },
+          { ...imageAsset, assetVersion: 1, referenceName: '画布重复图' },
+        ]}
         promptDocument={{
           version: 1,
           blocks: [
@@ -192,22 +202,37 @@ describe('ResourceMentionEditor', () => {
       />,
     );
     await user.type(screen.getByRole('textbox', { name: '提示词' }), ' @');
-    expect(screen.getByRole('tab', { name: '节点资源' })).toHaveAttribute('aria-selected', 'true');
-    expect(screen.getAllByRole('option')).toHaveLength(3);
-    expect(screen.getByRole('option', { name: /封面参考.*v1/ })).toBeEnabled();
-    expect(screen.getByRole('option', { name: /新版图.*v3/ })).toBeInTheDocument();
-    expect(screen.getByRole('option', { name: /背景图.*v6/ })).toBeEnabled();
-    expect(screen.queryByRole('option', { name: /资料文档/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('tablist')).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab')).not.toBeInTheDocument();
+    const options = screen.getAllByRole('option');
+    // 节点资源 3 项（封面参考 v1、新版图 v3、背景图 v6）→ 画布资源 1 项（已去重 v1）→ 项目资源 3 项（产品图 v9、声音样本、资料文档）
+    expect(options).toHaveLength(7);
+    expect(options[0]).toHaveAccessibleName(/封面参考.*v1/);
+    expect(options[1]).toHaveAccessibleName(/新版图.*v3/);
+    expect(options[2]).toHaveAccessibleName(/背景图.*v6/);
+    expect(options[3]).toHaveAccessibleName(/画布场景.*v5/);
+    expect(options[4]).toHaveAccessibleName(/产品图.*v9/);
+    expect(options[5]).toHaveAccessibleName(/声音样本/);
+    expect(options[6]).toHaveAccessibleName(/资料文档/);
+    expect(screen.queryByRole('option', { name: /画布重复图/ })).not.toBeInTheDocument();
+    expect(screen.getByText('节点资源')).toBeInTheDocument();
+    expect(screen.getByText('画布资源')).toBeInTheDocument();
+    expect(screen.getByText('项目资源')).toBeInTheDocument();
     const search = screen.getByRole('searchbox', { name: '搜索资源' });
     for (const query of ['侧面别名', '目标主角', '封面参考']) {
       fireEvent.change(search, { target: { value: query } });
       expect(screen.getAllByRole('option')).toHaveLength(1);
       expect(screen.getByRole('option', { name: /封面参考.*v1/ })).toBeInTheDocument();
     }
+    fireEvent.change(search, { target: { value: '画布场景' } });
+    expect(screen.getAllByRole('option')).toHaveLength(1);
+    expect(screen.getByRole('option', { name: /画布场景.*v5/ })).toBeInTheDocument();
     fireEvent.change(search, { target: { value: '产品' } });
-    expect(screen.getAllByRole('option')).toHaveLength(2);
+    // 同资产 v1（节点）、v3（节点）、v9（项目）各自保留，不合并不同版本
+    expect(screen.getAllByRole('option')).toHaveLength(3);
     fireEvent.change(search, { target: { value: '参考' } });
-    expect(screen.getAllByRole('option')).toHaveLength(2);
+    // 同资产 v1（节点）、v3（节点）、v9（项目）均包含标签“参考”，按节点→项目顺序全部保留
+    expect(screen.getAllByRole('option')).toHaveLength(3);
     await user.click(screen.getByRole('option', { name: /封面参考.*v1/ }));
     expect(onDocumentChange.mock.lastCall?.[0].blocks).toEqual(
       expect.arrayContaining([
@@ -245,37 +270,57 @@ describe('ResourceMentionEditor', () => {
     });
   });
 
-  it('节点空态默认项目资源，类型与范围联动且再次打开恢复项目默认', async () => {
+  it('合并搜索无范围 Tab，键盘可跨组移动且再次打开恢复全部筛选', async () => {
     const user = userEvent.setup();
+    const onDocumentChange = vi.fn();
     render(
       <ResourceMentionEditor
-        nodeId="scope-tabs"
+        nodeId="merged-picker"
         ariaLabel="提示词"
+        connectedAssets={[
+          { id: 'node-img', name: '节点图片', mediaType: 'image', assetVersion: 2 },
+        ]}
+        canvasAssets={[
+          {
+            id: 'canvas-img',
+            name: 'canvas.png',
+            referenceName: '画布图片',
+            mediaType: 'image',
+            assetVersion: 4,
+          },
+        ]}
         assets={[imageAsset, audioAsset]}
+        onDocumentChange={onDocumentChange}
       />,
     );
     const editor = screen.getByRole('textbox', { name: '提示词' });
     await user.type(editor, '@');
     // jsdom 不总是为末尾空查询派发 select；显式通知编辑器恢复光标触发器。
     fireEvent.select(editor);
-    await waitFor(() => expect(screen.getByRole('tab', { name: '项目资源' })).toBeInTheDocument());
-    expect(screen.getByRole('tab', { name: '项目资源' })).toHaveAttribute('aria-selected', 'true');
-    expect(screen.getAllByRole('option')).toHaveLength(2);
-    const controls = screen.getByRole('group', { name: '节点类型' }).parentElement;
-    expect(controls).toContainElement(screen.getByRole('tablist', { name: '资源范围' }));
+    await waitFor(() => expect(screen.getByRole('listbox', { name: '选择资源' })).toBeVisible());
+    expect(screen.queryByRole('tablist')).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab')).not.toBeInTheDocument();
+    expect(screen.getAllByRole('option')).toHaveLength(4);
+    const search = screen.getByRole('searchbox', { name: '搜索资源' });
+    search.focus();
+    await user.keyboard('{ArrowDown}{ArrowDown}{Enter}');
+    expect(onDocumentChange.mock.lastCall?.[0].blocks[0]).toMatchObject({
+      type: 'mention',
+      assetId: imageAsset.id,
+      assetVersion: 3,
+    });
+    await user.clear(currentPromptEditor());
+    await user.type(currentPromptEditor(), '@');
     await user.click(screen.getByRole('button', { name: '音频' }));
     expect(screen.getAllByRole('option')).toHaveLength(1);
     expect(screen.getByRole('option', { name: /声音样本/ })).toBeInTheDocument();
     await user.type(screen.getByRole('searchbox', { name: '搜索资源' }), '角色');
     expect(screen.getAllByRole('option')).toHaveLength(1);
-    fireEvent.keyDown(screen.getByRole('tab', { name: '项目资源' }), { key: 'ArrowLeft' });
-    expect(screen.getByRole('tab', { name: '节点资源' })).toHaveFocus();
-    expect(screen.queryByRole('option')).not.toBeInTheDocument();
     await user.keyboard('{Escape}');
-    await user.clear(editor);
-    await user.type(editor, '@');
-    expect(screen.getByRole('tab', { name: '项目资源' })).toHaveAttribute('aria-selected', 'true');
+    await user.clear(currentPromptEditor());
+    await user.type(currentPromptEditor(), '@');
     expect(screen.getByRole('button', { name: '全部' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getAllByRole('option')).toHaveLength(4);
   });
 
   it('上传与添加参考资料入口前置，受控高亮并在缺少回调时隐藏', async () => {
@@ -779,7 +824,7 @@ describe('ResourceMentionEditor', () => {
 
     await user.type(editor, '生成 @产');
     expect(screen.getByRole('listbox', { name: '选择资源' })).toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: '项目资源' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.queryByRole('tab')).not.toBeInTheDocument();
     const search = screen.getByRole('searchbox', { name: '搜索资源' });
     search.focus();
     expect(screen.getByRole('option', { name: /产品图/ })).toBeInTheDocument();
@@ -816,7 +861,6 @@ describe('ResourceMentionEditor', () => {
     );
 
     await user.type(screen.getByRole('textbox', { name: '提示词' }), '@');
-    await user.click(screen.getByRole('tab', { name: '项目资源' }));
     await user.click(screen.getByRole('option', { name: /产品图.*v7/ }));
 
     expect(onDocumentChange.mock.lastCall?.[0].blocks[0]).toMatchObject({
@@ -1761,7 +1805,6 @@ describe('ResourceMentionEditor', () => {
     const editor = screen.getByRole('textbox') as HTMLTextAreaElement;
     editor.focus();
     await user.keyboard('@');
-    await user.click(screen.getByRole('tab', { name: '项目资源' }));
     const option = screen.getByRole('option', { name: /产品图/ });
     option.focus();
     expect(document.activeElement).toBe(option);
@@ -1825,7 +1868,6 @@ describe('ResourceMentionEditor', () => {
     );
     const editor = screen.getByRole('textbox', { name: '提示词' });
     await user.type(editor, '@');
-    await user.click(screen.getByRole('tab', { name: '项目资源' }));
     await user.click(screen.getByRole('option', { name: /产品图/ }));
     const insertedDocument = onDocumentChange.mock.lastCall?.[0] as PromptDocument;
     const insertedMention = insertedDocument.blocks[0];
@@ -1898,7 +1940,6 @@ describe('ResourceMentionEditor', () => {
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '预览并命名 旧资源' }));
     await user.click(screen.getByRole('button', { name: '更换资源' }));
-    await user.click(screen.getByRole('tab', { name: '项目资源' }));
     await user.click(screen.getByRole('option', { name: /产品图/ }));
 
     const mention = onDocumentChange.mock.lastCall?.[0].blocks.find(
@@ -1993,14 +2034,12 @@ describe('ResourceMentionEditor', () => {
     const editor = screen.getByRole('textbox', { name: '提示词' });
 
     await user.type(editor, '@采访');
-    await user.click(screen.getByRole('tab', { name: '项目资源' }));
     expectEditorValue(editor, '@采访');
     expect(screen.getByRole('option', { name: /资料文档/ })).toBeInTheDocument();
     expect(screen.queryByRole('option', { name: /产品图/ })).not.toBeInTheDocument();
     await user.keyboard('{Escape}');
     await user.clear(editor);
     await user.type(editor, '@广告');
-    await user.click(screen.getByRole('tab', { name: '项目资源' }));
     expectEditorValue(editor, '@广告');
     expect(screen.getByRole('option', { name: /产品视频/ })).toBeInTheDocument();
   });
@@ -2018,7 +2057,6 @@ describe('ResourceMentionEditor', () => {
     const editorRoot = editor.closest('.resource-mention-editor');
 
     await user.type(editor, '@');
-    await user.click(screen.getByRole('tab', { name: '项目资源' }));
 
     const listbox = screen.getByRole('listbox', { name: '选择资源' });
     const searchbox = screen.getByRole('searchbox', { name: '搜索资源' });
@@ -2103,7 +2141,6 @@ describe('ResourceMentionEditor', () => {
     const editor = screen.getByRole('textbox', { name: '提示词' });
 
     await user.type(editor, '生成 @');
-    await user.click(screen.getByRole('tab', { name: '项目资源' }));
     const searchbox = screen.getByRole('searchbox', { name: '搜索资源' });
     await user.type(searchbox, '产品');
     expectEditorValue(editor, '生成 @');
@@ -2137,7 +2174,6 @@ describe('ResourceMentionEditor', () => {
     await user.type(editor, '@');
     const searchbox = screen.getByRole('searchbox', { name: '搜索资源' });
 
-    await user.click(screen.getByRole('tab', { name: '项目资源' }));
     fireEvent.compositionStart(searchbox);
     fireEvent.change(searchbox, { target: { value: '产品' } });
     expect(screen.getByRole('option', { name: /产品图/ })).toBeInTheDocument();
@@ -2242,7 +2278,6 @@ describe('ResourceMentionEditor', () => {
       'data-offset',
       '4',
     );
-    await user.click(screen.getByRole('tab', { name: '项目资源' }));
     await user.click(screen.getByRole('button', { name: '图片' }));
     await user.type(screen.getByRole('searchbox', { name: '搜索资源' }), '产品');
     await user.click(screen.getByRole('option', { name: /产品图/ }));
@@ -2296,7 +2331,6 @@ describe('ResourceMentionEditor', () => {
         const current = currentPromptEditor();
         setEditorSelection(current, name.length + 4);
         await user.keyboard('@');
-        await user.click(screen.getByRole('tab', { name: '项目资源' }));
         await user.click(screen.getByRole('option', { name: new RegExp(asset.name) }));
         expectEditorValue(
           currentPromptEditor(),
@@ -2531,7 +2565,6 @@ describe('ResourceMentionEditor', () => {
     expect(listbox.closest('[aria-hidden="true"]')).toBeNull();
     expect(editor.closest('.resource-mention-composer')).not.toContainElement(listbox);
     expectEditorValue(editor, '第一行\n第二行 @');
-    await user.click(screen.getByRole('tab', { name: '项目资源' }));
     await user.click(screen.getByRole('option', { name: /产品图/ }));
     expectEditorValue(currentPromptEditor(), `第一行\n第二行 ${INLINE_REFERENCE}`);
   });

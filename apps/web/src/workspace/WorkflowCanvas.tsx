@@ -68,7 +68,7 @@ import { AUTO_FOCUS_MAX_ZOOM, CANVAS_MAX_ZOOM, getCanvasClickFocus } from './can
 import { isCanvasShortcutTarget } from '../keyboard-utils';
 import { readCanvasViewport, writeCanvasViewport } from './canvas-viewport-memory';
 import { emptyNodeRunRecords, NodeRunStoreProvider } from './node-run-context';
-import { collectConnectedPromptAssets } from './connected-prompt-assets';
+import { collectCanvasPromptAssets, collectConnectedPromptAssets } from './connected-prompt-assets';
 import { isActiveRunStatus } from './empty-node-rules';
 import { resolveImageEditSourcePreview } from './image-edit-source-preview';
 import {
@@ -2140,6 +2140,7 @@ function WorkflowCanvasSession({
         busy={editorBusy}
         runControlStore={nodeRunControlStore}
         assets={assets}
+        canvasAssets={collectCanvasPromptAssets(editorNode.id, editorNodes, assets)}
         onSearchProjectResources={onSearchProjectResources}
         connectedAssets={collectConnectedPromptAssets(editorNode.id, editorNodes, edges, assets)}
         onConnectedResourceRename={

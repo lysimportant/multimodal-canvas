@@ -203,6 +203,65 @@ export function collectConnectedPromptAssets(
 }
 
 /**
+ * 收集画布上其他可用节点的资源，用于 `@` 搜索框在节点资源之后优先展示。
+ * 生成节点缺少冻结版本时不借用目录最新版，避免误引用未确认版本。
+ * @param excludeNodeId 当前正在编辑的目标节点 ID。
+ * @param nodes 当前画布节点。
+ * @param assets 当前已加载项目资源目录。
+ * @returns 按画布节点顺序、以资产 ID + 冻结版本去重后的可用节点资源。
+ */
+export function collectCanvasPromptAssets(
+  excludeNodeId: string,
+  nodes: readonly AssetFlowNode[],
+  assets: readonly Asset[] = [],
+): ConnectedPromptAsset[] {
+  const items: ConnectedPromptAsset[] = [];
+  const seen = new Set<string>();
+  for (const node of nodes) {
+    if (node.id === excludeNodeId || node.data.enabled === false) continue;
+    const result = node.data.manualOutput ? undefined : node.data.resultAsset;
+    const assetId = result?.assetId ?? node.data.assetId;
+    if (!assetId) continue;
+    const catalog = assets.find((asset) => asset.id === assetId);
+    if (catalog?.status === 'archived' || catalog?.archivedAt) continue;
+    const isManualUpload = node.data.mode === 'source' || Boolean(node.data.manualOutput);
+    const assetVersion =
+      nodeEchoAssetVersion(node) ??
+      (isManualUpload && !result ? catalog?.latestVersion : undefined);
+    if (assetVersion === undefined && !isManualUpload) continue;
+    const identity = JSON.stringify([assetId, assetVersion]);
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    const label = node.data.label.trim();
+    const contentUrl =
+      assetVersion !== undefined
+        ? resultAssetContentUrl(assetId, assetVersion)
+        : (catalog?.contentUrl ??
+          result?.contentUrl ??
+          node.data.contentUrl ??
+          resultAssetContentUrl(assetId));
+    items.push({
+      id: assetId,
+      sourceNodeId: node.id,
+      name: catalog?.name ?? node.data.label,
+      ...(label ? { referenceName: label } : {}),
+      ...(assetVersion !== undefined ? { assetVersion } : {}),
+      mediaType: node.data.mediaType,
+      contentUrl,
+      mimeType: catalog?.mimeType ?? result?.mimeType ?? node.data.mimeType ?? '',
+      status: catalog?.status ?? 'ready',
+      ...(catalog?.sizeBytes !== undefined
+        ? { sizeBytes: catalog.sizeBytes }
+        : result?.sizeBytes !== undefined
+          ? { sizeBytes: result.sizeBytes }
+          : {}),
+      tags: catalog?.tags ?? [],
+    });
+  }
+  return items;
+}
+
+/**
  * 将可见选区转换为已有资源提及，不复制提示词、读取正文或创建素材。
  * @param sources 调用方按当前批次投影筛选出的选中节点，顺序沿用画布。
  * @param assets 当前已加载资源目录；只为上传来源补齐已知版本。

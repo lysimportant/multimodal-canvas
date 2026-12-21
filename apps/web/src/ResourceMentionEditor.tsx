@@ -97,6 +97,8 @@ export type ResourceMentionEditorProps = {
 
   /** 画布连到当前节点的资源，进入上方资源条。 */
   connectedAssets?: readonly ConnectedPromptAsset[];
+  /** 当前画布上其他可用节点的资源，在 `@` 搜索框中仅次于节点资源优先展示。 */
+  canvasAssets?: readonly ConnectedPromptAsset[];
   /** 连续添加参考资料模式的受控状态；只改变入口外观，不在编辑器内添加连线。 */
   referencePickActive?: boolean;
   /** 切换画布资源选择模式；未提供时隐藏入口，避免无效操作。 */
@@ -190,6 +192,7 @@ export function ResourceMentionEditor({
   assets = [],
   onSearchProjectResources,
   connectedAssets = [],
+  canvasAssets = [],
   referencePickActive = false,
   referenceLabels,
   imageReferenceContext,
@@ -245,9 +248,6 @@ export function ResourceMentionEditor({
   const [activeIndex, setActiveIndex] = useState(0);
   const [searchQuery, setSearchQuery] = useState<string | null>(null);
   const [mediaFilter, setMediaFilter] = useState<(typeof RESOURCE_FILTERS)[number]>('all');
-  const [resourceScope, setResourceScope] = useState<'node' | 'project'>(() =>
-    initialRanges.length === 0 && connectedAssets.length === 0 ? 'project' : 'node',
-  );
   const [projectPage, setProjectPage] = useState({ key: '', page: 1 });
   const [projectRevision, setProjectRevision] = useState(0);
   const [projectResult, setProjectResult] = useState<{
@@ -487,68 +487,104 @@ export function ResourceMentionEditor({
       ),
     [ranges, retainedMentions, assets, connectedAssets, resourceRefs],
   );
-  const defaultResourceScope = nodeSearchEntries.length === 0 ? 'project' : 'node';
+  const canvasSearchEntries = useMemo(
+    () => collectCanvasSearchEntries(canvasAssets, assets),
+    [canvasAssets, assets],
+  );
   const pickerQuery = searchQuery ?? trigger?.query ?? '';
   const query = pickerQuery.trim().toLocaleLowerCase();
   // 项目范围空搜索只预览前十项；实际查询不截断服务端匹配结果。
-  const projectPreview =
-    resourceScope === 'project' && query.length === 0 && pendingDropAssetId === null;
+  const projectPreview = query.length === 0 && pendingDropAssetId === null;
   const projectFilterKey = JSON.stringify([nodeId, pickerQuery.trim(), mediaFilter]);
   const projectPageNumber = projectPage.key === projectFilterKey ? projectPage.page : 1;
   const projectRequestKey = JSON.stringify([projectFilterKey, projectPageNumber, projectRevision]);
-  const remoteProject = Boolean(
-    onSearchProjectResources && resourceScope === 'project' && pendingDropAssetId === null,
-  );
+  const remoteProject = Boolean(onSearchProjectResources && pendingDropAssetId === null);
   const currentProjectResult =
     projectResult?.key === projectRequestKey && projectResult.source === onSearchProjectResources
       ? projectResult
       : null;
-  const searchEntries = useMemo(() => {
+  const searchSections = useMemo(() => {
     if (pendingDropAssetId !== null) {
       const asset = activeAssets.find((candidate) => candidate.id === pendingDropAssetId);
-      if (!asset) return [];
-      return [projectSearchEntry(asset)];
+      return {
+        nodeEntries: [] as SearchEntry[],
+        canvasEntries: [] as SearchEntry[],
+        projectEntries: asset ? [projectSearchEntry(asset)] : ([] as SearchEntry[]),
+        projectTotalBeforeSlice: asset ? 1 : 0,
+      };
     }
-    if (!trigger && replaceMentionId === null) return [];
-    const source =
-      resourceScope === 'node'
-        ? nodeSearchEntries
-        : (remoteProject ? (currentProjectResult?.result?.assets ?? []) : activeAssets).map(
-            (asset) => {
-              const entry = projectSearchEntry(asset);
-              const reference = nodeSearchEntries.find((candidate) => candidate.key === entry.key);
-              return reference ? { ...entry, aliases: reference.aliases } : entry;
-            },
-          );
-    const filtered = source.filter(
-      (entry) =>
-        (mediaFilter === 'all' || entry.asset.mediaType === mediaFilter) &&
-        ((remoteProject && resourceScope === 'project') ||
-          assetMatchesQuery(entry.asset, query) ||
-          entry.aliases.some((alias) => alias.toLocaleLowerCase().includes(query))),
+    if (!trigger && replaceMentionId === null) {
+      return {
+        nodeEntries: [] as SearchEntry[],
+        canvasEntries: [] as SearchEntry[],
+        projectEntries: [] as SearchEntry[],
+        projectTotalBeforeSlice: 0,
+      };
+    }
+    const matchesFilter = (entry: SearchEntry, useClientQuery: boolean) =>
+      (mediaFilter === 'all' || entry.asset.mediaType === mediaFilter) &&
+      (!useClientQuery ||
+        assetMatchesQuery(entry.asset, query) ||
+        entry.aliases.some((alias) => alias.toLocaleLowerCase().includes(query)));
+
+    const nodeEntries =
+      projectPageNumber === 1
+        ? sortEntriesByMediaType(nodeSearchEntries.filter((entry) => matchesFilter(entry, true)))
+        : [];
+    const usedKeys = new Set(nodeEntries.map((entry) => entry.key));
+
+    const canvasEntries =
+      projectPageNumber === 1
+        ? sortEntriesByMediaType(
+            canvasSearchEntries.filter(
+              (entry) => !usedKeys.has(entry.key) && matchesFilter(entry, true),
+            ),
+          )
+        : [];
+    for (const entry of canvasEntries) usedKeys.add(entry.key);
+
+    const projectSource = (
+      remoteProject ? (currentProjectResult?.result?.assets ?? []) : activeAssets
+    ).map((asset) => {
+      const entry = projectSearchEntry(asset);
+      const reference =
+        nodeSearchEntries.find((candidate) => candidate.key === entry.key) ??
+        canvasSearchEntries.find((candidate) => candidate.key === entry.key);
+      return reference ? { ...entry, aliases: reference.aliases } : entry;
+    });
+    const projectFiltered = sortEntriesByMediaType(
+      projectSource.filter(
+        (entry) => !usedKeys.has(entry.key) && matchesFilter(entry, !remoteProject),
+      ),
     );
-    const entries: SearchEntry[] = [];
-    for (const mediaType of ['image', 'video', 'audio', 'text'] as const) {
-      for (const entry of filtered) {
-        if (entry.asset.mediaType === mediaType) {
-          entries.push(entry);
-        }
-      }
-    }
-    return projectPreview ? entries.slice(0, 10) : entries;
+    return {
+      nodeEntries,
+      canvasEntries,
+      projectEntries: projectPreview ? projectFiltered.slice(0, 10) : projectFiltered,
+      projectTotalBeforeSlice: projectFiltered.length,
+    };
   }, [
-    projectPreview,
     activeAssets,
-    nodeSearchEntries,
-    resourceScope,
-    remoteProject,
+    canvasSearchEntries,
     currentProjectResult,
+    mediaFilter,
+    nodeSearchEntries,
     pendingDropAssetId,
+    projectPageNumber,
+    projectPreview,
     query,
+    remoteProject,
     replaceMentionId,
     trigger,
-    mediaFilter,
   ]);
+  const searchEntries = useMemo(
+    () => [
+      ...searchSections.nodeEntries,
+      ...searchSections.canvasEntries,
+      ...searchSections.projectEntries,
+    ],
+    [searchSections],
+  );
 
   const pickerOpen =
     !disabled && Boolean(trigger || replaceMentionId !== null || pendingDropAssetId !== null);
@@ -635,27 +671,19 @@ export function ResourceMentionEditor({
     setActiveIndex(0);
     setSearchQuery(null);
     setMediaFilter('all');
-    setResourceScope(defaultResourceScope);
     setProjectPage({ key: '', page: 1 });
-  }, [defaultResourceScope]);
+  }, []);
 
   useEffect(() => {
     setSearchQuery(null);
     setMediaFilter('all');
-    setResourceScope(defaultResourceScope);
+    setProjectPage({ key: '', page: 1 });
     setActiveIndex(0);
-  }, [
-    defaultResourceScope,
-    pickerOpen,
-    nodeId,
-    trigger?.start,
-    replaceMentionId,
-    pendingDropAssetId,
-  ]);
+  }, [pickerOpen, nodeId, trigger?.start, replaceMentionId, pendingDropAssetId]);
 
   useEffect(() => {
     setActiveIndex(0);
-  }, [query, mediaFilter, resourceScope]);
+  }, [query, mediaFilter, projectPageNumber]);
 
   // 弹层中的按钮、预览控件或其他可聚焦元素可能抢走键盘焦点；用捕获阶段
   // 监听保证 Escape 在这些焦点状态下仍然执行取消，而不会创建提及。
@@ -689,7 +717,7 @@ export function ResourceMentionEditor({
   useEffect(() => {
     const option = pickerRef.current?.querySelector<HTMLElement>('[aria-selected="true"]');
     option?.scrollIntoView?.({ block: 'nearest' });
-  }, [activeIndex, query, mediaFilter, resourceScope]);
+  }, [activeIndex, query, mediaFilter, projectPageNumber]);
 
   const selectMention = useCallback(
     (entry: SearchEntry) => {
@@ -1413,6 +1441,51 @@ export function ResourceMentionEditor({
     [commitState],
   );
 
+  const hasLeadingEntries =
+    searchSections.nodeEntries.length > 0 || searchSections.canvasEntries.length > 0;
+  const projectLoading = remoteProject && !currentProjectResult;
+  const projectError = remoteProject ? currentProjectResult?.error : undefined;
+  const showProjectHeader =
+    searchSections.projectEntries.length > 0 ||
+    ((projectLoading || Boolean(projectError)) && hasLeadingEntries);
+  const showProjectPreviewNote =
+    projectPreview &&
+    (!remoteProject || Boolean(currentProjectResult?.result)) &&
+    (searchSections.projectTotalBeforeSlice > 10 ||
+      (remoteProject && (currentProjectResult?.result?.total ?? 0) > 10));
+
+  const renderSearchOption = (entry: SearchEntry, index: number) => (
+    <UiButton
+      type="button"
+      role="option"
+      id={`${pickerId}-option-${index}`}
+      aria-selected={index === activeIndex}
+      className={`resource-mention-option ${index === activeIndex ? 'is-active' : ''}`}
+      key={entry.key}
+      disabled={Boolean(entry.unavailableReason)}
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={() => selectMention(entry)}
+    >
+      {entry.unavailableReason ? (
+        <MentionMediaIcon mediaType={entry.asset.mediaType} />
+      ) : (
+        <MentionPreview asset={entry.asset} mediaType={entry.asset.mediaType} thumbnail />
+      )}
+      <span className="resource-mention-option-copy">
+        <strong>{entry.name}</strong>
+        <small>
+          {mediaLabels[entry.asset.mediaType]} ·{' '}
+          {entry.asset.sizeBytes === undefined ? '大小未知' : formatBytes(entry.asset.sizeBytes)} ·{' '}
+          {formatVersionHint(entry.assetVersion)}
+          {entry.unavailableReason && ` · ${entry.unavailableReason}`}
+        </small>
+      </span>
+    </UiButton>
+  );
+
+  const canvasStartIndex = searchSections.nodeEntries.length;
+  const projectStartIndex = canvasStartIndex + searchSections.canvasEntries.length;
+
   const pickerContent = (
     <div
       ref={pickerRef}
@@ -1458,51 +1531,8 @@ export function ResourceMentionEditor({
             </UiButton>
           ))}
         </div>
-        <div
-          className="resource-mention-scope-tabs"
-          role="tablist"
-          aria-label="资源范围"
-          onKeyDown={(event) => {
-            if (pendingDropAssetId !== null || isImeKeyboardEvent(event)) return;
-            if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-            event.preventDefault();
-            event.stopPropagation();
-            const next =
-              event.key === 'Home'
-                ? 'node'
-                : event.key === 'End'
-                  ? 'project'
-                  : resourceScope === 'node'
-                    ? 'project'
-                    : 'node';
-            setResourceScope(next);
-            event.currentTarget.querySelector<HTMLButtonElement>(`[data-scope="${next}"]`)?.focus();
-          }}
-        >
-          {(['node', 'project'] as const).map((scope) => (
-            <UiButton
-              key={scope}
-              type="button"
-              role="tab"
-              id={`${pickerId}-${scope}`}
-              data-scope={scope}
-              aria-selected={resourceScope === scope}
-              aria-controls={`${pickerId}-panel`}
-              tabIndex={resourceScope === scope ? 0 : -1}
-              disabled={pendingDropAssetId !== null}
-              onClick={() => setResourceScope(scope)}
-            >
-              {scope === 'node' ? '节点资源' : '项目资源'}
-            </UiButton>
-          ))}
-        </div>
       </div>
-      <div
-        className="resource-mention-picker-body"
-        id={`${pickerId}-panel`}
-        role="tabpanel"
-        aria-labelledby={`${pickerId}-${resourceScope}`}
-      >
+      <div className="resource-mention-picker-body">
         <div
           className="resource-mention-results"
           id={pickerId}
@@ -1515,67 +1545,83 @@ export function ResourceMentionEditor({
                 : '选择资源'
           }
         >
-          {remoteProject && !currentProjectResult ? (
-            <div className="resource-mention-empty" role="status">
-              正在搜索项目资源…
-            </div>
-          ) : remoteProject && currentProjectResult?.error ? (
-            <div className="resource-mention-empty" role="alert">
-              <Typography.Text type="danger">{currentProjectResult.error}</Typography.Text>
-              <UiButton type="button" onClick={() => setProjectRevision((value) => value + 1)}>
-                重试搜索
-              </UiButton>
-            </div>
-          ) : searchEntries.length === 0 ? (
-            <div className="resource-mention-empty">
-              <p>
-                {resourceScope === 'node' && pendingDropAssetId === null
-                  ? nodeSearchEntries.length === 0
-                    ? '当前节点尚未引用资源'
-                    : '没有匹配的节点资源'
-                  : '没有可引用的资源'}
-              </p>
-              {resourceScope === 'node' && pendingDropAssetId === null && (
-                <UiButton type="button" onClick={() => setResourceScope('project')}>
-                  切换到项目资源
-                </UiButton>
-              )}
-            </div>
+          {pendingDropAssetId !== null ? (
+            searchEntries.length === 0 ? (
+              <div className="resource-mention-empty">
+                <p>没有可引用的资源</p>
+              </div>
+            ) : (
+              searchEntries.map((entry, index) => renderSearchOption(entry, index))
+            )
           ) : (
-            searchEntries.map((entry, index) => (
-              <UiButton
-                type="button"
-                role="option"
-                id={`${pickerId}-option-${index}`}
-                aria-selected={index === activeIndex}
-                className={`resource-mention-option ${index === activeIndex ? 'is-active' : ''}`}
-                key={entry.key}
-                disabled={Boolean(entry.unavailableReason)}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => selectMention(entry)}
-              >
-                {entry.unavailableReason ? (
-                  <MentionMediaIcon mediaType={entry.asset.mediaType} />
-                ) : (
-                  <MentionPreview asset={entry.asset} mediaType={entry.asset.mediaType} thumbnail />
-                )}
-                <span className="resource-mention-option-copy">
-                  <strong>{entry.name}</strong>
-                  <small>
-                    {mediaLabels[entry.asset.mediaType]} ·{' '}
-                    {entry.asset.sizeBytes === undefined
-                      ? '大小未知'
-                      : formatBytes(entry.asset.sizeBytes)}{' '}
-                    · {formatVersionHint(entry.assetVersion)}
-                    {entry.unavailableReason && ` · ${entry.unavailableReason}`}
-                  </small>
-                </span>
-              </UiButton>
-            ))
+            <>
+              {searchSections.nodeEntries.length > 0 && (
+                <>
+                  <div className="resource-mention-group-label" role="presentation">
+                    节点资源
+                  </div>
+                  {searchSections.nodeEntries.map((entry, index) =>
+                    renderSearchOption(entry, index),
+                  )}
+                </>
+              )}
+              {searchSections.canvasEntries.length > 0 && (
+                <>
+                  <div
+                    className={`resource-mention-group-label${searchSections.nodeEntries.length > 0 ? ' has-divider' : ''}`}
+                    role="presentation"
+                  >
+                    画布资源
+                  </div>
+                  {searchSections.canvasEntries.map((entry, index) =>
+                    renderSearchOption(entry, canvasStartIndex + index),
+                  )}
+                </>
+              )}
+              {showProjectHeader && (
+                <div
+                  className={`resource-mention-group-label${hasLeadingEntries ? ' has-divider' : ''}`}
+                  role="presentation"
+                >
+                  项目资源
+                </div>
+              )}
+              {projectLoading ? (
+                <div
+                  className={
+                    hasLeadingEntries ? 'resource-mention-section-status' : 'resource-mention-empty'
+                  }
+                  role="status"
+                >
+                  正在搜索项目资源…
+                </div>
+              ) : projectError ? (
+                <div
+                  className={
+                    hasLeadingEntries ? 'resource-mention-section-status' : 'resource-mention-empty'
+                  }
+                  role="alert"
+                >
+                  <Typography.Text type="danger">{projectError}</Typography.Text>
+                  <UiButton type="button" onClick={() => setProjectRevision((value) => value + 1)}>
+                    重试搜索
+                  </UiButton>
+                </div>
+              ) : (
+                searchSections.projectEntries.map((entry, index) =>
+                  renderSearchOption(entry, projectStartIndex + index),
+                )
+              )}
+              {searchEntries.length === 0 && !projectLoading && !projectError && (
+                <div className="resource-mention-empty">
+                  <p>没有可引用的资源</p>
+                </div>
+              )}
+            </>
           )}
         </div>
       </div>
-      {projectPreview && (!remoteProject || currentProjectResult?.result) && (
+      {showProjectPreviewNote && (
         <div className="resource-mention-project-pagination" role="note">
           默认最多显示 10 项，输入关键词搜索整个项目
         </div>
@@ -2324,6 +2370,50 @@ function documentSignature(document: PromptDocument | undefined, fallbackText: s
 /** 按资源身份和冻结版本生成键；未冻结与已冻结版本保持不同。 */
 function resourceIdentity(assetId: string, assetVersion?: number): string {
   return JSON.stringify([assetId, assetVersion]);
+}
+
+/** 按图片、视频、音频、文本的统一顺序排列搜索条目，保持组内相对顺序。 */
+function sortEntriesByMediaType(filtered: readonly SearchEntry[]): SearchEntry[] {
+  const entries: SearchEntry[] = [];
+  for (const mediaType of ['image', 'video', 'audio', 'text'] as const) {
+    for (const entry of filtered) {
+      if (entry.asset.mediaType === mediaType) entries.push(entry);
+    }
+  }
+  return entries;
+}
+
+/** 构造画布节点资源的搜索条目，保留节点名与目录标签别名。 */
+function collectCanvasSearchEntries(
+  canvasAssets: readonly ConnectedPromptAsset[],
+  assets: readonly Asset[],
+): SearchEntry[] {
+  const entries = new Map<string, SearchEntry>();
+  for (const item of canvasAssets) {
+    const key = resourceIdentity(item.id, item.assetVersion);
+    if (entries.has(key)) continue;
+    const catalog = assets.find((asset) => asset.id === item.id);
+    if (item.status === 'archived' || catalog?.status === 'archived' || catalog?.archivedAt) {
+      continue;
+    }
+    const name = item.referenceName ?? defaultResourceDisplayName(item.name);
+    entries.set(key, {
+      key,
+      asset: {
+        ...catalog,
+        ...item,
+        tags: [...new Set([...(catalog?.tags ?? []), ...(item.tags ?? [])])],
+        ...(item.assetVersion !== undefined
+          ? { contentUrl: resultAssetContentUrl(item.id, item.assetVersion) }
+          : {}),
+      },
+      assetVersion: item.assetVersion,
+      name,
+      aliases: [...new Set([name, item.name])],
+      ...(item.versionUnavailable ? { unavailableReason: '版本不可用' } : {}),
+    });
+  }
+  return [...entries.values()];
 }
 
 /** 项目目录结果在确认时插入目录提供的版本，不依赖节点的旧引用版本。 */

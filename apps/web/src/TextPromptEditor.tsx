@@ -28,6 +28,8 @@ type TextPromptEditorProps = {
   promptDocument?: PromptDocument;
   /** 当前项目资源，用于 `@` 搜索和提及卡片。 */
   assets?: readonly Asset[];
+  /** 当前画布上其他可用节点的资源，在 `@` 搜索框中仅次于当前节点资源优先展示。 */
+  canvasAssets?: readonly ConnectedPromptAsset[];
   connectedAssets?: readonly ConnectedPromptAsset[];
   imageReferenceContext?: ResourceMentionEditorProps['imageReferenceContext'];
   videoReferenceContext?: VideoPromptReferenceContext;
@@ -78,6 +80,7 @@ export function TextPromptEditor({
   onChange,
   promptDocument,
   assets,
+  canvasAssets,
   connectedAssets,
   imageReferenceContext,
   videoReferenceContext,
@@ -145,6 +148,7 @@ export function TextPromptEditor({
         value={value}
         promptDocument={projection.document}
         assets={assets}
+        canvasAssets={canvasAssets}
         onSearchProjectResources={onSearchProjectResources}
         connectedAssets={connectedAssets}
         referenceLabels={referenceLabels}
