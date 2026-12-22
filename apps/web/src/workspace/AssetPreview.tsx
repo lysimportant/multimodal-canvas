@@ -100,7 +100,7 @@ type PlaybackTransition = { source: string; currentTime: number; wasPlaying: boo
 
 /** 已授权地址的共享结果；只保存短期签名，不读取或缓存资源内容。 */
 type AssetPlayback = 'preview' | 'original';
-type AssetAccessUrl = { url: string; playback: AssetPlayback };
+type AssetAccessUrl = { url: string; playback: AssetPlayback; expiresAt?: number };
 /** 共享签名请求及其当前消费者；无消费者的未完成请求会被取消。 */
 type AssetAccessUrlEntry = {
   promise: Promise<AssetAccessUrl>;
@@ -245,6 +245,7 @@ function acquireAssetAccessUrl(
         return {
           url: resolveUploadUrl(result.url, API_BASE_URL),
           playback: (result.playback === 'preview' ? 'preview' : 'original') as AssetPlayback,
+          ...(Number.isFinite(serverExpiresAt) ? { expiresAt: serverExpiresAt } : {}),
         };
       })
       .catch((error: unknown) => {
@@ -317,6 +318,7 @@ function useAuthenticatedAssetUrl(
   loading: boolean;
   error?: string;
   recover: (mediaErrorCode?: number) => boolean;
+  refreshIfExpired: () => boolean;
 } {
   const generation = useSyncExternalStore(
     subscribeAuthSession,
@@ -329,13 +331,14 @@ function useAuthenticatedAssetUrl(
   const baseIdentity = `${generation}:${asset.id}:${fallback}:${reloadKey}`;
   const resourceIdentity = `${baseIdentity}:${playback}`;
   const [proxyIdentity, setProxyIdentity] = useState<string>();
+  const [refreshNonce, setRefreshNonce] = useState(0);
   const recovery = useRef<string | undefined>(undefined);
   const proxy = proxyIdentity === resourceIdentity;
   const request = useMemo(
     () => assetAccessUrlRequest(asset, proxy, playback),
     [asset.contentUrl, asset.id, generation, playback, proxy],
   );
-  const identity = `${generation}:${request.key}:${fallback}:${reloadKey}`;
+  const identity = `${generation}:${request.key}:${fallback}:${reloadKey}:${refreshNonce}`;
   const [resolved, setResolved] = useState<
     AssetAccessUrl & { identity: string; baseIdentity: string; error?: string }
   >();
@@ -393,21 +396,36 @@ function useAuthenticatedAssetUrl(
     identity,
     playback,
     protectedAsset,
+    refreshNonce,
     reloadKey,
     request,
     scopeKey,
   ]);
 
-  /** 同一次展示只恢复一次；用户明确重试或更换资源后才重新获得恢复机会。 */
+  const current = resolved?.identity === identity ? resolved : undefined;
+  const isExpired = Boolean(
+    protectedAsset &&
+    current?.expiresAt &&
+    current.expiresAt - Date.now() <= ASSET_ACCESS_URL_EXPIRY_SKEW_MS,
+  );
+
+  /** 若签名已过期或临近过期，废弃旧授权并重新签发；未过期时不做任何网络请求。 */
+  const refreshIfExpired = (): boolean => {
+    if (!isExpired) return false;
+    invalidateAssetAccessUrl(request.key);
+    setRefreshNonce((value) => value + 1);
+    return true;
+  };
+
+  /** 签名已过期时允许反复续签；未过期错误仍沿用单次代理回退策略。 */
   const recover = (mediaErrorCode?: number): boolean => {
-    if (
-      !protectedAsset ||
-      resolved?.identity !== identity ||
-      !resolved.url ||
-      mediaErrorCode === 1 ||
-      mediaErrorCode === 3 ||
-      recovery.current === resourceIdentity
-    )
+    if (!protectedAsset || mediaErrorCode === 1 || mediaErrorCode === 3) return false;
+    if (isExpired) {
+      invalidateAssetAccessUrl(request.key);
+      setRefreshNonce((value) => value + 1);
+      return true;
+    }
+    if (resolved?.identity !== identity || !resolved.url || recovery.current === resourceIdentity)
       return false;
     recovery.current = resourceIdentity;
     const proxyKey = assetAccessUrlRequest(asset, true, playback).key;
@@ -416,7 +434,6 @@ function useAuthenticatedAssetUrl(
     setProxyIdentity(resourceIdentity);
     return true;
   };
-  const current = resolved?.identity === identity ? resolved : undefined;
   const previous =
     keepPreviousOnPlaybackSwitch &&
     lastGood?.baseIdentity === baseIdentity &&
@@ -441,7 +458,7 @@ function useAuthenticatedAssetUrl(
         : previous
           ? { ...previous, loading: true }
           : { url: '', playback: 'original' as const, loading: true };
-  return { ...access, recover };
+  return { ...access, recover, refreshIfExpired };
 }
 
 /** 根据资源类型显示真实内容，加载失败时提供重试入口。 */
@@ -666,6 +683,7 @@ function NaturalMediaViewer({
   resetKey,
   onMediaError,
   onRetry,
+  onRefreshExpiredSource,
   sharedVideo,
   playback,
   canSwitchPlayback,
@@ -678,6 +696,7 @@ function NaturalMediaViewer({
   resetKey: string;
   onMediaError?: (mediaErrorCode?: number) => boolean;
   onRetry?: () => void;
+  onRefreshExpiredSource?: () => boolean;
   sharedVideo?: HTMLVideoElement;
   playback: VideoPlaybackMode;
   canSwitchPlayback: boolean;
@@ -740,6 +759,7 @@ function NaturalMediaViewer({
         autoPlay
         onError={onMediaError}
         onRetry={onRetry}
+        onRefreshExpiredSource={onRefreshExpiredSource}
         sharedVideo={sharedVideo}
         preserveSourceChanges
         playback={playback}
@@ -978,6 +998,7 @@ export type AssetViewerDialogProps = {
   onPlaybackChange?: (playback: VideoPlaybackMode) => void;
   onSharedVideoRetry?: () => void;
   onSharedVideoError?: (mediaErrorCode?: number) => boolean;
+  onSharedVideoRefreshExpired?: () => boolean;
   sharedVideoError?: string;
 };
 
@@ -1128,6 +1149,7 @@ export function AssetViewerDialog({
   onPlaybackChange,
   onSharedVideoRetry,
   onSharedVideoError,
+  onSharedVideoRefreshExpired,
   sharedVideoError,
   onNaturalSize,
 }: AssetViewerDialogProps) {
@@ -1506,6 +1528,9 @@ export function AssetViewerDialog({
               name={asset.name}
               onMediaError={borrowedVideo ? onSharedVideoError : access.recover}
               onRetry={borrowedVideo ? onSharedVideoRetry : retry}
+              onRefreshExpiredSource={
+                borrowedVideo ? onSharedVideoRefreshExpired : access.refreshIfExpired
+              }
               sharedVideo={borrowedVideo}
               playback={actualPlayback}
               canSwitchPlayback={canSwitchPlayback}
@@ -1991,6 +2016,7 @@ function MediaArtifactPreview({
           }}
           onSharedVideoRetry={retryVideo}
           onSharedVideoError={stream.recover}
+          onSharedVideoRefreshExpired={stream.refreshIfExpired}
           sharedVideoError={streamError}
           src={isThumbnail ? undefined : streamUrl}
           sharedVideo={kind === 'video' ? (videoRef.current ?? undefined) : undefined}

@@ -1152,4 +1152,139 @@ describe('HomePage', () => {
       expect(screen.getByRole('img', { name: `生成预览：${item.name}` })).toBeVisible();
     }
   });
+
+  it('displays live pricing on the short drama studio generate video button', async () => {
+    const user = userEvent.setup();
+    const videoModel = {
+      id: 'seedance-2.6-bulk',
+      name: 'Seedance 2.6 冲量版',
+      mediaTypes: ['video' as const],
+      group: '视频分组',
+      credentialId: 'cred-video-1',
+      available: true,
+      availability: 'available' as const,
+      pricingSummary: {
+        billingMode: '任务按秒计费',
+        headline: '15 – 25 积分 / 秒',
+        compact: '15–25积分/秒',
+        tiers: [
+          { label: '720p 单价', price: '15 积分 / 秒' },
+          { label: '1080p 单价', price: '25 积分 / 秒' },
+        ],
+      },
+    };
+    const imageStudio: HomeImageStudioController = {
+      models: [],
+      videoModels: [videoModel],
+      modelsLoading: false,
+      modelsError: null,
+      selectedModelKey: undefined,
+      selectedModel: null,
+      setSelectedModelKey: vi.fn(),
+      selectedVideoModelKey: 'cred-video-1\u0000seedance-2.6-bulk',
+      selectedVideoModel: videoModel,
+      setSelectedVideoModelKey: vi.fn(),
+      refreshModels: vi.fn(),
+      tempFiles: [],
+      uploadTempFiles: vi.fn(async () => undefined),
+      attachExistingAsset: vi.fn(),
+      removeTempFile: vi.fn(),
+      clearTempFiles: vi.fn(),
+      jobs: [],
+      videoJobs: [],
+      submitting: false,
+      submitError: null,
+      clearSubmitError: vi.fn(),
+      generateImage: vi.fn(async () => true),
+      generateVideo: vi.fn(async () => true),
+      cancelJob: vi.fn(async () => undefined),
+      removeJob: vi.fn(),
+    };
+
+    render(
+      <AccountProvider value={makeAccountActions()}>
+        <HomePage imageStudio={imageStudio} />
+      </AccountProvider>,
+    );
+
+    const railNav = screen.getByRole('navigation', { name: '工作台导航' });
+    await user.click(within(railNav).getByRole('button', { name: /短漫剧工作台/ }));
+
+    expect(screen.getByTestId('drama-submit-price')).toHaveTextContent('约 225 积分');
+
+    await user.click(
+      within(screen.getByRole('group', { name: '视频清晰度' })).getByRole('button', {
+        name: '1080p',
+      }),
+    );
+    await user.click(
+      within(screen.getByRole('group', { name: '镜头时长档位' })).getByRole('button', {
+        name: '30s',
+      }),
+    );
+    expect(screen.getByTestId('drama-submit-price')).toHaveTextContent('约 750 积分');
+  });
+
+  it('displays live pricing on the image studio direct generate button', async () => {
+    const user = userEvent.setup();
+    const imageModel = {
+      id: 'gpt-image-2',
+      name: 'GPT Image 2',
+      mediaTypes: ['image' as const],
+      group: '图片分组',
+      credentialId: 'cred-img-1',
+      available: true,
+      availability: 'available' as const,
+      pricingSummary: {
+        billingMode: '按张计费',
+        headline: '10 – 40 积分 / 张',
+        compact: '10–40积分/张',
+        tiers: [
+          { label: '1K 一口价', price: '10 积分 / 张' },
+          { label: '2K 一口价', price: '20 积分 / 张' },
+          { label: '4K 一口价', price: '40 积分 / 张' },
+        ],
+      },
+    };
+    const imageStudio: HomeImageStudioController = {
+      models: [imageModel],
+      modelsLoading: false,
+      modelsError: null,
+      selectedModelKey: 'cred-img-1\u0000gpt-image-2',
+      selectedModel: imageModel,
+      setSelectedModelKey: vi.fn(),
+      refreshModels: vi.fn(),
+      tempFiles: [],
+      uploadTempFiles: vi.fn(async () => undefined),
+      attachExistingAsset: vi.fn(),
+      removeTempFile: vi.fn(),
+      clearTempFiles: vi.fn(),
+      jobs: [],
+      submitting: false,
+      submitError: null,
+      clearSubmitError: vi.fn(),
+      generateImage: vi.fn(async () => true),
+      cancelJob: vi.fn(async () => undefined),
+      removeJob: vi.fn(),
+    };
+
+    render(
+      <AccountProvider value={makeAccountActions()}>
+        <HomePage imageStudio={imageStudio} />
+      </AccountProvider>,
+    );
+
+    const railNav = screen.getByRole('navigation', { name: '工作台导航' });
+    await user.click(within(railNav).getByRole('button', { name: /制图工作台/ }));
+
+    expect(screen.getByTestId('image-studio-submit-price')).toHaveTextContent('10–40积分/张');
+
+    await user.click(screen.getByRole('button', { name: '文生图' }));
+    await user.click(screen.getByRole('button', { name: /选择清晰度/ }));
+    const resGroup = await screen.findByRole('group', { name: '清晰度' });
+    await user.click(within(resGroup).getByRole('button', { name: /2K/ }));
+
+    expect(screen.getByTestId('image-studio-submit-price')).toHaveTextContent('20 积分');
+    expect(screen.getByRole('button', { name: '直接生成图片' })).toBeVisible();
+  });
 });

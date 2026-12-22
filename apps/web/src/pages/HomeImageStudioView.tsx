@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   ArrowUp,
   Check,
+  Coins,
   FileText,
   ImagePlus,
   Images,
@@ -24,6 +25,7 @@ import { HomeComposerMidjourneyPopover } from './HomeComposerMidjourneyPopover';
 import { HomeComposerModelPopover } from './HomeComposerModelPopover';
 import { HomeGallery, type HomeGalleryState } from './HomeGallery';
 import { HomeGenerationResults } from './HomeGenerationResults';
+import { resolveImageStudioButtonPrice } from './drama-video-pricing';
 import {
   HOME_ASPECT_RATIOS,
   HOME_RATIO_META,
@@ -135,6 +137,13 @@ export function HomeImageStudioView({
     }
     return ids;
   }, [imageStudio?.tempFiles]);
+  const submitPrice = useMemo(
+    () =>
+      resolveImageStudioButtonPrice(imageStudio?.selectedModel?.pricingSummary, {
+        resolution: isMjModelSelected ? undefined : resolution,
+      }),
+    [imageStudio?.selectedModel?.pricingSummary, isMjModelSelected, resolution],
+  );
 
   const handleDirectGenerate = () => {
     if (!imageStudio) {
@@ -510,16 +519,30 @@ export function HomeImageStudioView({
               )}
             </div>
 
-            <Tooltip title="使用所选模型直接生成图片（不跳转画布）">
+            <Tooltip
+              title={
+                submitPrice
+                  ? `使用所选模型直接生成图片 · ${submitPrice.detail}`
+                  : '使用所选模型直接生成图片（不跳转画布）'
+              }
+            >
               <button
                 type="button"
-                className="mc-home-send-btn"
+                className={`mc-home-send-btn${submitPrice ? ' has-price' : ''}`}
                 aria-label="直接生成图片"
                 disabled={imageStudio?.submitting}
                 onClick={handleDirectGenerate}
               >
                 {imageStudio?.submitting ? (
                   <Loader2 size={16} className="mc-home-spin" aria-hidden="true" />
+                ) : submitPrice ? (
+                  <>
+                    <span className="mc-home-send-price" data-testid="image-studio-submit-price">
+                      <Coins size={13} aria-hidden="true" />
+                      <span>{submitPrice.label}</span>
+                    </span>
+                    <ArrowUp size={15} aria-hidden="true" />
+                  </>
                 ) : (
                   <ArrowUp size={16} aria-hidden="true" />
                 )}

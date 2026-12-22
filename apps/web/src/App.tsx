@@ -1,15 +1,4 @@
-import {
-  Component,
-  lazy,
-  Suspense,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ErrorInfo,
-  type ReactNode,
-} from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, App as AntdApp, ConfigProvider } from 'antd';
 import { useQueryClient } from '@tanstack/react-query';
 import { X } from 'lucide-react';
@@ -50,45 +39,11 @@ import { AppRouteShell } from './AppRouteShell';
 
 type LoginRequestOptions = { createProject?: boolean };
 
+import { RouteLoadBoundary, RouteLoading } from './startup/RouteFallback';
+
 const HomeApplication = lazy(() =>
   import('./HomeApplication').then((module) => ({ default: module.HomeApplication })),
 );
-
-function RouteLoading() {
-  return (
-    <main className="route-loading" role="status" aria-live="polite">
-      正在打开页面…
-    </main>
-  );
-}
-
-class RouteLoadBoundary extends Component<{ children: ReactNode }, { hasError: boolean }> {
-  state = { hasError: false };
-
-  static getDerivedStateFromError(): { hasError: boolean } {
-    return { hasError: true };
-  }
-
-  componentDidCatch(_error: Error, _info: ErrorInfo) {
-    // Chunk-load errors are recoverable through a full reload or by navigating to another route.
-  }
-
-  render() {
-    if (this.state.hasError) {
-      return (
-        <main className="route-load-error" role="alert">
-          <h1>页面暂时无法打开</h1>
-          <p>页面代码加载失败，请重试或返回首页。</p>
-          <button type="button" onClick={() => window.location.reload()}>
-            重新加载
-          </button>{' '}
-          <a href="/">返回首页</a>
-        </main>
-      );
-    }
-    return this.props.children;
-  }
-}
 
 /** 公共会话、登录恢复、额度同步与运行日志只维护一份；路由页仅作为子内容切换。 */
 function AppContent() {

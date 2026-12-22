@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   AtSign,
   Clapperboard,
+  Coins,
   Download,
   ExternalLink,
   Film,
@@ -23,6 +24,7 @@ import { AppLink, appPaths } from '../routing';
 import { API_BASE_URL } from '../workspace/contracts';
 import { HomeComposerAssetPopover } from './HomeComposerAssetPopover';
 import { HomeComposerModelPopover } from './HomeComposerModelPopover';
+import { resolveDramaVideoButtonPrice } from './drama-video-pricing';
 import { HOME_ASPECT_RATIOS, HOME_RATIO_META } from './home-templates';
 import type {
   HomeGenerationJob,
@@ -169,6 +171,19 @@ export function HomeDramaStudioView({
     }
     return ids;
   }, [imageStudio?.tempFiles]);
+  const hasReferenceVideo = useMemo(
+    () => (imageStudio?.tempFiles ?? []).some((file) => file.mediaType === 'video'),
+    [imageStudio?.tempFiles],
+  );
+  const submitPrice = useMemo(
+    () =>
+      resolveDramaVideoButtonPrice(imageStudio?.selectedVideoModel?.pricingSummary, {
+        resolution,
+        duration,
+        hasReferenceVideo,
+      }),
+    [duration, hasReferenceVideo, imageStudio?.selectedVideoModel?.pricingSummary, resolution],
+  );
 
   const handleSubmit = () => {
     if (!imageStudio?.generateVideo) {
@@ -534,6 +549,7 @@ export function HomeDramaStudioView({
             type="button"
             className="mc-drama-submit-btn"
             disabled={imageStudio?.submitting}
+            title={submitPrice?.detail}
             onClick={handleSubmit}
           >
             {imageStudio?.submitting ? (
@@ -542,7 +558,15 @@ export function HomeDramaStudioView({
                 <span>正在提交生成…</span>
               </>
             ) : (
-              <span>生成视频</span>
+              <>
+                <span>生成视频</span>
+                {submitPrice && (
+                  <span className="mc-drama-submit-price" data-testid="drama-submit-price">
+                    <Coins size={13} aria-hidden="true" />
+                    <span>{submitPrice.label}</span>
+                  </span>
+                )}
+              </>
             )}
           </button>
         </aside>

@@ -37,6 +37,8 @@ export type MediaPreviewPlayerProps = {
   onError?: (mediaErrorCode?: number) => boolean | void;
   /** 私有资源重试先重新申请签名；未传入时只重建当前媒体元素。 */
   onRetry?: () => void;
+  /** 重播/播放前若签名已过期或临近过期，触发重新签发并返回 true；组件随后自动续播。 */
+  onRefreshExpiredSource?: () => boolean;
   /** 解码尺寸交给 Dialog 的适配算法，不改变节点外框。 */
   onLoadedMetadata?: (event: SyntheticEvent<HTMLVideoElement | HTMLAudioElement>) => void;
   /** Dialog 将媒体放入可缩放舞台，播放工具栏仍在舞台外，避免被缩放或裁切。 */
@@ -86,14 +88,17 @@ function MediaPlayerSession({
   className = '',
   onError,
   onRetry,
+  onRefreshExpiredSource,
   onLoadedMetadata,
   renderMedia,
 }: MediaPreviewPlayerProps) {
   const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement>(null);
   const [manualSourceSwitch, setManualSourceSwitch] = useState(false);
   const sourceTransitionRef = useRef<VideoPlaybackTransition | undefined>(undefined);
+  const pendingReplayRef = useRef(false);
   const onLoadedMetadataRef = useRef(onLoadedMetadata);
   const onErrorRef = useRef(onError);
+  const onRefreshExpiredSourceRef = useRef(onRefreshExpiredSource);
   const srcRef = useRef(src);
   const requestId = useRef(0);
   const [attempt, setAttempt] = useState(0);
@@ -108,6 +113,7 @@ function MediaPlayerSession({
   const rateRef = useRef(rate);
   onLoadedMetadataRef.current = onLoadedMetadata;
   onErrorRef.current = onError;
+  onRefreshExpiredSourceRef.current = onRefreshExpiredSource;
   srcRef.current = src;
   rateRef.current = rate;
   const label = kind === 'video' ? '视频' : '音频';
@@ -162,32 +168,70 @@ function MediaPlayerSession({
     setError(undefined);
   }, [src]);
 
-  /** 播放成功由媒体事件确认；策略或解码器拒绝时显示原因，不伪装成播放中。 */
-  const togglePlayback = async () => {
-    const media = mediaRef.current;
-    if (!media || !src || failed) return;
-    const identity = ++requestId.current;
-    setError(undefined);
-    if (!media.paused && !media.ended) {
-      media.pause();
-      return;
-    }
-    if (media.ended) media.currentTime = 0;
+  const attemptPlay = async (
+    media: HTMLVideoElement | HTMLAudioElement,
+    identity: number,
+    atEnd: boolean,
+    duration?: number,
+  ) => {
     try {
       await media.play();
+      const stillStuckAtEnd =
+        atEnd &&
+        requestId.current === identity &&
+        mediaRef.current === media &&
+        !media.error &&
+        media.paused &&
+        (media.ended || (duration !== undefined && media.currentTime >= duration - 0.05));
+      if (stillStuckAtEnd && typeof media.load === 'function') {
+        setWaiting(true);
+        media.load();
+        await media.play();
+      }
     } catch (reason) {
-      if (
-        requestId.current !== identity ||
-        mediaRef.current !== media ||
-        media.error ||
-        (reason instanceof DOMException && reason.name === 'AbortError')
-      )
-        return;
+      if (requestId.current !== identity || mediaRef.current !== media || media.error) return;
+      if (reason instanceof DOMException && reason.name === 'AbortError' && !atEnd) return;
       setWaiting(false);
       setError(
         `${label}播放失败：${reason instanceof Error ? reason.message : '浏览器未能开始播放'}。请重试。`,
       );
     }
+  };
+
+  /** 播放成功由媒体事件确认；HTTP 200 无 Range 时回退 load 重播，签名过期则自动续签。 */
+  const togglePlayback = async () => {
+    const media = mediaRef.current;
+    if (!media || !src || failed) return;
+    const identity = ++requestId.current;
+    setError(undefined);
+    const duration =
+      Number.isFinite(media.duration) && media.duration > 0 ? media.duration : undefined;
+    const atEnd = media.ended || (duration !== undefined && media.currentTime >= duration - 0.05);
+    if (!media.paused && !atEnd) {
+      media.pause();
+      return;
+    }
+    if (onRefreshExpiredSourceRef.current?.()) {
+      pendingReplayRef.current = true;
+      setWaiting(true);
+      return;
+    }
+    if (atEnd) {
+      const beforeTime = media.currentTime;
+      try {
+        media.currentTime = 0;
+      } catch {
+        // Seek may fail on non-range 200 streams; reload below to restart cleanly.
+      }
+      const seekIgnored = beforeTime > 0.1 && media.currentTime > 0.1 && !media.seeking;
+      if (seekIgnored && typeof media.load === 'function') {
+        media.load();
+      }
+      if (seekIgnored || media.seeking || media.readyState < 3) {
+        setWaiting(true);
+      }
+    }
+    await attemptPlay(media, identity, atEnd, duration);
   };
 
   const handleMediaError = (media: HTMLMediaElement) => {
@@ -211,6 +255,16 @@ function MediaPlayerSession({
       setReady(true);
       event.currentTarget.playbackRate = rate;
       restoreSourcePosition(event.currentTarget);
+      if (pendingReplayRef.current) {
+        pendingReplayRef.current = false;
+        const identity = ++requestId.current;
+        try {
+          event.currentTarget.currentTime = 0;
+        } catch {
+          // Ignore seek errors on freshly loaded sources.
+        }
+        void attemptPlay(event.currentTarget, identity, false);
+      }
       onLoadedMetadata?.(event);
     },
     onPlay: () => {
@@ -259,6 +313,16 @@ function MediaPlayerSession({
       if (event?.type === 'loadedmetadata') {
         video.playbackRate = rateRef.current;
         restoreSourcePosition(video);
+        if (pendingReplayRef.current) {
+          pendingReplayRef.current = false;
+          const identity = ++requestId.current;
+          try {
+            video.currentTime = 0;
+          } catch {
+            // Ignore seek errors on freshly loaded sources.
+          }
+          void attemptPlay(video, identity, false);
+        }
         onLoadedMetadataRef.current?.(event as unknown as SyntheticEvent<HTMLVideoElement>);
       }
       setReady(video.readyState >= 1);
@@ -294,15 +358,19 @@ function MediaPlayerSession({
   }, [sharedVideo]);
   useLayoutEffect(() => {
     const video = sharedVideo;
-    if (
-      !video ||
-      !src ||
-      !autoPlay ||
-      !video.paused ||
-      document.hidden ||
-      sourceTransitionRef.current
-    )
+    if (!video || !src || document.hidden || sourceTransitionRef.current) return;
+    if (pendingReplayRef.current && video.readyState >= 1) {
+      pendingReplayRef.current = false;
+      const identity = ++requestId.current;
+      try {
+        video.currentTime = 0;
+      } catch {
+        // Ignore seek errors on freshly refreshed sources.
+      }
+      void attemptPlay(video, identity, false);
       return;
+    }
+    if (!autoPlay || !video.paused || pendingReplayRef.current) return;
     const identity = ++requestId.current;
     void video.play()?.catch((reason: unknown) => {
       if (
@@ -347,7 +415,10 @@ function MediaPlayerSession({
           type="button"
           className="media-preview-player-overlay"
           aria-label={ended ? '重播视频' : '播放视频'}
-          onClick={() => void togglePlayback()}
+          onClick={(event) => {
+            event.stopPropagation();
+            void togglePlayback();
+          }}
         >
           {ended ? (
             <RotateCcw size={28} aria-hidden="true" />

@@ -38,6 +38,7 @@
   border: 1px solid rgb(255 255 255 / 65%);
   border-radius: 50%;
   color: #fff;
+  cursor: pointer;
   display: flex;
   height: 60px;
   justify-content: center;
@@ -47,6 +48,7 @@
   top: 50%;
   transform: translate(-50%, -50%);
   width: 60px;
+  z-index: 2;
 }
 .media-preview-player-tools {
   align-items: center;

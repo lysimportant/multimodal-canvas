@@ -115,4 +115,90 @@ describe('共用媒体预览播放器', () => {
     expect((next as HTMLMediaElement).playbackRate).toBe(2);
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
+
+  it('HTTP 200 无法回跳开头时重播会调用 load() 再重新播放', async () => {
+    const loadSpy = vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {});
+    render(<MediaPreviewPlayer kind="video" src="/synthetic-200-video" name="视频" />);
+    const media = screen.getByLabelText('视频') as HTMLMediaElement;
+    let time = 30;
+    Object.defineProperties(media, {
+      duration: { configurable: true, value: 30 },
+      ended: { configurable: true, value: true },
+      seeking: { configurable: true, value: false },
+      currentTime: {
+        configurable: true,
+        get: () => time,
+        set: () => {
+          // 模拟服务端仅返回 HTTP 200 无 Range 时浏览器忽略回跳
+          time = 30;
+        },
+      },
+    });
+    fireEvent.loadedMetadata(media);
+    fireEvent.ended(media);
+    await act(async () => fireEvent.click(screen.getAllByRole('button', { name: '重播视频' })[0]!));
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1);
+  });
+
+  it('play() 成功返回但仍停在片尾暂停态时自动 load() 后再播一次', async () => {
+    const loadSpy = vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {});
+    vi.mocked(HTMLMediaElement.prototype.play)
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(async function (this: HTMLMediaElement) {
+        Object.defineProperty(this, 'paused', { configurable: true, value: false });
+        this.dispatchEvent(new Event('play'));
+      });
+    render(<MediaPreviewPlayer kind="video" src="/synthetic-stuck-eof" name="视频" />);
+    const media = screen.getByLabelText('视频') as HTMLMediaElement;
+    Object.defineProperties(media, {
+      duration: { configurable: true, value: 30 },
+      ended: { configurable: true, value: true },
+      paused: { configurable: true, value: true },
+      currentTime: { configurable: true, writable: true, value: 30 },
+    });
+    fireEvent.loadedMetadata(media);
+    fireEvent.ended(media);
+    await act(async () => fireEvent.click(screen.getAllByRole('button', { name: '重播视频' })[0]!));
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(2);
+  });
+
+  it('重播时若签名已过期，触发续签并在新源就绪后自动播放', async () => {
+    const onRefreshExpiredSource = vi.fn(() => true);
+    const view = render(
+      <MediaPreviewPlayer
+        kind="video"
+        src="/expired-url"
+        name="视频"
+        preserveSourceChanges
+        onRefreshExpiredSource={onRefreshExpiredSource}
+      />,
+    );
+    const media = screen.getByLabelText('视频') as HTMLMediaElement;
+    Object.defineProperties(media, {
+      duration: { configurable: true, value: 30 },
+      ended: { configurable: true, value: true },
+      currentTime: { configurable: true, writable: true, value: 30 },
+    });
+    fireEvent.loadedMetadata(media);
+    fireEvent.ended(media);
+    await act(async () => fireEvent.click(screen.getAllByRole('button', { name: '重播视频' })[0]!));
+    expect(onRefreshExpiredSource).toHaveBeenCalledTimes(1);
+    expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
+
+    view.rerender(
+      <MediaPreviewPlayer
+        kind="video"
+        src="/fresh-url"
+        name="视频"
+        preserveSourceChanges
+        onRefreshExpiredSource={onRefreshExpiredSource}
+      />,
+    );
+    fireEvent.loadedMetadata(media);
+    await act(async () => {});
+    expect(media.currentTime).toBe(0);
+    expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1);
+  });
 });

@@ -644,6 +644,23 @@
   cursor: not-allowed;
 }
 
+.mc-home-send-btn.has-price {
+  width: auto;
+  min-width: 38px;
+  padding: 0 12px 0 13px;
+  gap: 6px;
+}
+
+.mc-home-send-price {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .mc-home-safe-note {
   margin: 0;
   color: var(--mc-text-faint);
@@ -4625,6 +4642,24 @@
 .mc-drama-submit-btn:disabled {
   cursor: not-allowed;
   opacity: 0.55;
+}
+
+.mc-drama-submit-price {
+  align-items: center;
+  background: rgb(255 255 255 / 16%);
+  border-radius: 999px;
+  display: inline-flex;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  gap: 4px;
+  line-height: 1.2;
+  padding: 2px 9px;
+}
+
+:is([data-theme='dark'], [data-theme='midnight']) .mc-drama-submit-price {
+  background: rgb(9 10 13 / 12%);
+  color: #0f172a;
 }
 
 .mc-drama-stage {
