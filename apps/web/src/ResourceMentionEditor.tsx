@@ -931,15 +931,17 @@ export function ResourceMentionEditor({
           return range;
         });
         caretRef.current = replacing.start + nextToken.length;
+        const expectedText = nextText;
+        const expectedCaret = caretRef.current;
         commitState(nextText, nextRanges);
         setReplaceMentionId(null);
         setPendingDropAssetId(null);
         setTrigger(null);
         requestAnimationFrame(() => {
           const control = textareaRef.current;
-          if (!control) return;
+          if (!control || control.isComposing() || control.value !== expectedText) return;
           control.focus();
-          control.setSelectionRange(caretRef.current, caretRef.current);
+          control.setSelectionRange(expectedCaret, expectedCaret);
         });
         return;
       }
@@ -983,15 +985,17 @@ export function ResourceMentionEditor({
         .sort((left, right) => left.start - right.start)
         .map((range) => ({ ...range }));
       caretRef.current = nextStart + token.length;
+      const expectedText = nextText;
+      const expectedCaret = caretRef.current;
       commitState(nextText, nextRanges);
       setTrigger(null);
       setPendingDropAssetId(null);
       setActiveIndex(0);
       requestAnimationFrame(() => {
         const control = textareaRef.current;
-        if (!control) return;
+        if (!control || control.isComposing() || control.value !== expectedText) return;
         control.focus();
-        control.setSelectionRange(caretRef.current, caretRef.current);
+        control.setSelectionRange(expectedCaret, expectedCaret);
       });
     },
     [commitState, replaceMentionId, trigger, nodeSearchEntries, connectedAssets, disabled],

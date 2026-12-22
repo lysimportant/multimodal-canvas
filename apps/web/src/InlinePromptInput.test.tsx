@@ -166,4 +166,100 @@ describe('InlinePromptInput', () => {
       [{ id: 'asset-1', start: 1 }],
     );
   });
+
+  it('引用原子后插入零宽占位并将折叠光标落入文本节点，避免中文输入法首字母直出', () => {
+    const onChange = vi.fn();
+    render(
+      <InlinePromptInput
+        value={INLINE_REFERENCE}
+        atoms={[atom('asset-1', 0)]}
+        onChange={onChange}
+        onSelect={vi.fn()}
+        onKeyDown={vi.fn()}
+        onKeyUp={vi.fn()}
+        ariaLabel="提示词"
+      />,
+    );
+    const rich = screen.getByRole('textbox', { name: '提示词' });
+    const guard = rich.lastChild;
+    expect(guard?.nodeType).toBe(Node.TEXT_NODE);
+    expect(guard?.textContent).toBe('\u200B');
+    expect(readInlinePrompt(rich)).toBe(INLINE_REFERENCE);
+
+    selectInlinePrompt(rich, 1);
+    const selection = document.getSelection()!;
+    expect(selection.isCollapsed).toBe(true);
+    expect(selection.anchorNode).toBe(guard);
+    expect(selection.anchorOffset).toBe(1);
+
+    fireEvent.compositionStart(rich);
+    guard!.textContent = '\u200Bda';
+    fireEvent.input(rich);
+    expect(onChange).not.toHaveBeenCalled();
+
+    guard!.textContent = '\u200B打';
+    selectInlinePrompt(rich, 2);
+    fireEvent.compositionEnd(rich);
+    expect(readInlinePrompt(rich)).toBe(`${INLINE_REFERENCE}打`);
+    expect(onChange).toHaveBeenCalledExactlyOnceWith(`${INLINE_REFERENCE}打`, 2, 2, [
+      { id: 'asset-1', start: 0 },
+    ]);
+  });
+
+  it('原子后零宽占位支持一次 Backspace 删除原子及一次 ArrowLeft 移到原子前', () => {
+    const onChange = vi.fn();
+    render(
+      <InlinePromptInput
+        value={INLINE_REFERENCE}
+        atoms={[atom('asset-1', 0)]}
+        onChange={onChange}
+        onSelect={vi.fn()}
+        onKeyDown={vi.fn()}
+        onKeyUp={vi.fn()}
+        ariaLabel="提示词"
+      />,
+    );
+    const rich = screen.getByRole('textbox', { name: '提示词' });
+    selectInlinePrompt(rich, 1);
+
+    fireEvent.keyDown(rich, { key: 'ArrowLeft' });
+    let selection = document.getSelection()!;
+    expect(selection.isCollapsed).toBe(true);
+    expect(selection.anchorNode).toBe(rich);
+    expect(selection.anchorOffset).toBe(0);
+
+    selectInlinePrompt(rich, 1);
+    fireEvent.keyDown(rich, { key: 'Backspace' });
+    expect(onChange).toHaveBeenCalledExactlyOnceWith('', 0, 0, []);
+  });
+
+  it('复制与粘贴会剥离内部零宽占位字符', () => {
+    const onChange = vi.fn();
+    render(
+      <InlinePromptInput
+        value={INLINE_REFERENCE}
+        atoms={[atom('asset-1', 0)]}
+        onChange={onChange}
+        onSelect={vi.fn()}
+        onKeyDown={vi.fn()}
+        onKeyUp={vi.fn()}
+        ariaLabel="提示词"
+      />,
+    );
+    const rich = screen.getByRole('textbox', { name: '提示词' });
+    selectInlinePrompt(rich, 1);
+
+    const setData = vi.fn();
+    fireEvent.copy(rich, { clipboardData: { setData } });
+    expect(setData).toHaveBeenCalledWith('text/plain', '');
+
+    fireEvent.paste(rich, {
+      clipboardData: {
+        getData: (type: string) => (type === 'text/plain' ? '\u200B你好\u200B' : ''),
+      },
+    });
+    expect(onChange).toHaveBeenLastCalledWith(`${INLINE_REFERENCE}你好`, 3, 3, [
+      { id: 'asset-1', start: 0 },
+    ]);
+  });
 });

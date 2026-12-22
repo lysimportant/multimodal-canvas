@@ -14,6 +14,94 @@ import { useImeDraft } from './ime';
 /** 编辑模型中的单个引用位置；只用于编辑器内部，不写入提示词正文。 */
 export const INLINE_REFERENCE = '\uFFFC';
 
+/** 紧跟不可编辑引用原子后的零宽空格占位，仅用于防止 Chromium/Windows 中文输入法吞掉首字母。 */
+const INLINE_IME_GUARD = '\u200B';
+
+function stripImeGuard(text: string): string {
+  return text.replaceAll(INLINE_IME_GUARD, '');
+}
+
+function visibleTextLength(text: string): number {
+  return stripImeGuard(text).length;
+}
+
+function rawOffsetForVisibleOffset(
+  raw: string,
+  visibleOffset: number,
+  preferAfterGuard: boolean,
+): number {
+  let seen = 0;
+  let index = 0;
+  while (index < raw.length && seen < visibleOffset) {
+    if (raw[index] !== INLINE_IME_GUARD) seen += 1;
+    index += 1;
+  }
+  if (preferAfterGuard) {
+    while (index < raw.length && raw[index] === INLINE_IME_GUARD) index += 1;
+  }
+  return index;
+}
+
+function isOnlyImeGuardPrefix(node: Node, offset: number): boolean {
+  if (node.nodeType !== Node.TEXT_NODE || !node.previousSibling || !isAtom(node.previousSibling)) {
+    return false;
+  }
+  if (offset <= 0) return false;
+  const prefix = (node.textContent ?? '').slice(0, offset);
+  return prefix.includes(INLINE_IME_GUARD) && stripImeGuard(prefix).length === 0;
+}
+
+/** 折叠光标落在引用原子边界或零宽占位之前时，将其规范化到可输入文本节点内部。 */
+function normalizeCollapsedCaretAfterAtom(element: HTMLElement): void {
+  const selection = element.ownerDocument.getSelection();
+  if (!selection?.isCollapsed || !selection.anchorNode || !element.contains(selection.anchorNode)) {
+    return;
+  }
+  const { anchorNode, anchorOffset } = selection;
+  const place = (node: Node, offset: number) => {
+    const range = element.ownerDocument.createRange();
+    range.setStart(node, offset);
+    range.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  };
+  if (anchorNode === element && anchorOffset > 0) {
+    const previous = element.childNodes[anchorOffset - 1];
+    if (!previous || !isAtom(previous)) return;
+    const next = element.childNodes[anchorOffset];
+    if (next?.nodeType === Node.TEXT_NODE) {
+      const raw = next.textContent ?? '';
+      if (raw.startsWith(INLINE_IME_GUARD)) {
+        place(next, rawOffsetForVisibleOffset(raw, 0, true));
+      } else if (raw.length === 0) {
+        next.textContent = INLINE_IME_GUARD;
+        place(next, 1);
+      } else {
+        place(next, 0);
+      }
+      return;
+    }
+    const guard = element.ownerDocument.createTextNode(INLINE_IME_GUARD);
+    element.insertBefore(guard, next ?? null);
+    place(guard, 1);
+    return;
+  }
+  if (
+    anchorNode.nodeType === Node.TEXT_NODE &&
+    anchorOffset === 0 &&
+    anchorNode.previousSibling &&
+    isAtom(anchorNode.previousSibling)
+  ) {
+    const raw = anchorNode.textContent ?? '';
+    if (raw.startsWith(INLINE_IME_GUARD)) {
+      place(anchorNode, rawOffsetForVisibleOffset(raw, 0, true));
+    } else if (raw.length === 0) {
+      anchorNode.textContent = INLINE_IME_GUARD;
+      place(anchorNode, 1);
+    }
+  }
+}
+
 /** 富文本输入的光标接口，位置按普通文字 UTF-16 和每个引用一个字符计算。 */
 export type InlinePromptInputHandle = {
   readonly element: HTMLDivElement | HTMLTextAreaElement | null;
@@ -72,7 +160,7 @@ export function readInlinePrompt(element: Node): string {
   if (element instanceof HTMLTextAreaElement) return element.value;
   if (element instanceof HTMLElement && element.hasAttribute('data-inline-tail')) return '';
   if (isAtom(element)) return INLINE_REFERENCE;
-  if (element.nodeType === Node.TEXT_NODE) return element.textContent ?? '';
+  if (element.nodeType === Node.TEXT_NODE) return stripImeGuard(element.textContent ?? '');
   if (element instanceof HTMLBRElement) return '\n';
   return Array.from(element.childNodes)
     .map((node, index, nodes) => {
@@ -92,7 +180,9 @@ function offsetAt(root: Node, target: Node, offset: number): number {
     if (node === target) {
       total +=
         node.nodeType === Node.TEXT_NODE
-          ? Math.min(offset, node.textContent?.length ?? 0)
+          ? stripImeGuard(
+              (node.textContent ?? '').slice(0, Math.min(offset, node.textContent?.length ?? 0)),
+            ).length
           : Array.from(node.childNodes)
               .slice(0, offset)
               .reduce((sum, child) => sum + readInlinePrompt(child).length, 0);
@@ -125,36 +215,59 @@ function readSelection(element: HTMLElement, fallback: [number, number]): [numbe
 }
 
 /** 将单字符原子位置映射到原生 DOM 边界，供选区和光标测量共用。 */
-function locateInlinePosition(element: HTMLElement, position: number): [Node, number] {
+function locateInlinePosition(
+  element: HTMLElement,
+  position: number,
+  preferTextAfterAtom = false,
+): [Node, number] {
   let remaining = Math.max(0, position);
   let result: [Node, number] | undefined;
   const visit = (node: Node) => {
     if (result) return;
     if (node instanceof HTMLElement && node.hasAttribute('data-inline-tail')) return;
     if (isAtom(node) || node instanceof HTMLBRElement) {
+      if (isAtom(node) && remaining === 1 && preferTextAfterAtom) {
+        const next = node.nextSibling;
+        if (next?.nodeType === Node.TEXT_NODE) {
+          const raw = next.textContent ?? '';
+          if (raw.startsWith(INLINE_IME_GUARD)) {
+            result = [next, rawOffsetForVisibleOffset(raw, 0, true)];
+            return;
+          }
+          if (raw.length > 0) {
+            result = [next, 0];
+            return;
+          }
+        }
+      }
       const parent = node.parentNode!;
       const index = Array.from(parent.childNodes).indexOf(node as ChildNode);
       if (remaining <= 1) result = [parent, index + remaining];
       else remaining -= 1;
     } else if (node.nodeType === Node.TEXT_NODE) {
-      const length = node.textContent?.length ?? 0;
-      if (remaining <= length) result = [node, remaining];
-      else remaining -= length;
+      const raw = node.textContent ?? '';
+      const length = visibleTextLength(raw);
+      if (remaining <= length) {
+        result = [node, rawOffsetForVisibleOffset(raw, remaining, preferTextAfterAtom)];
+      } else {
+        remaining -= length;
+      }
     } else Array.from(node.childNodes).forEach(visit);
   };
   Array.from(element.childNodes).forEach(visit);
   return result ?? [element, element.childNodes.length];
 }
 
-/** 设置原生选区；原子按一个位置计数，不把光标放进缩略图。 */
+/** 设置原生选区；原子按一个位置计数，折叠光标落在原子后的文本节点内以保护中文输入法。 */
 export function selectInlinePrompt(element: HTMLElement, start: number, end = start): void {
   if (element instanceof HTMLTextAreaElement) {
     element.setSelectionRange(start, end);
     return;
   }
+  const collapsed = start === end;
   const range = element.ownerDocument.createRange();
-  const [startNode, startOffset] = locateInlinePosition(element, start);
-  const [endNode, endOffset] = locateInlinePosition(element, end);
+  const [startNode, startOffset] = locateInlinePosition(element, start, collapsed);
+  const [endNode, endOffset] = locateInlinePosition(element, end, collapsed);
   range.setStart(startNode, startOffset);
   range.setEnd(endNode, endOffset);
   const selection = element.ownerDocument.getSelection();
@@ -222,7 +335,7 @@ function measureCaret(element: HTMLElement, position: number): DOMRect {
     return result;
   }
   const range = document.createRange();
-  const [node, offset] = locateInlinePosition(element, position);
+  const [node, offset] = locateInlinePosition(element, position, true);
   range.setStart(node, offset);
   range.collapse(true);
   const caret = range.getBoundingClientRect?.();
@@ -351,7 +464,8 @@ export const InlinePromptInput = forwardRef<InlinePromptInputHandle, InlinePromp
       focus: (options) => elementRef.current?.focus(options),
       setSelectionRange: (start, end) => {
         selectionRef.current = [start, end];
-        if (elementRef.current) selectInlinePrompt(elementRef.current, start, end);
+        if (elementRef.current && !composingRef.current)
+          selectInlinePrompt(elementRef.current, start, end);
       },
       getBoundingClientRect: () => elementRef.current!.getBoundingClientRect(),
       getCaretRect: (position) => measureCaret(elementRef.current!, position),
@@ -377,12 +491,23 @@ export const InlinePromptInput = forwardRef<InlinePromptInputHandle, InlinePromp
       ) {
         const fragment = document.createDocumentFragment();
         let from = 0;
-        for (const { atom, holder } of holders) {
-          fragment.append(document.createTextNode(value.slice(from, atom.start)));
+        holders.forEach(({ atom, holder }, index) => {
+          const before = value.slice(from, atom.start);
+          const needsGuard = index > 0 && (before.length === 0 || before.startsWith('\n'));
+          if (needsGuard) {
+            fragment.append(document.createTextNode(`${INLINE_IME_GUARD}${before}`));
+          } else if (before.length > 0) {
+            fragment.append(document.createTextNode(before));
+          }
           fragment.append(holder);
           from = atom.start + 1;
+        });
+        const tailText = value.slice(from);
+        if (holders.length > 0 && (tailText.length === 0 || tailText.startsWith('\n'))) {
+          fragment.append(document.createTextNode(`${INLINE_IME_GUARD}${tailText}`));
+        } else if (tailText.length > 0) {
+          fragment.append(document.createTextNode(tailText));
         }
-        fragment.append(document.createTextNode(value.slice(from)));
         // 尾部换行需要一个空行占位，否则 Chromium 会把后续输入折回换行之前。
         if (value.endsWith('\n')) {
           const tail = document.createElement('br');
@@ -428,6 +553,21 @@ export const InlinePromptInput = forwardRef<InlinePromptInputHandle, InlinePromp
           start: atom.start >= end ? atom.start + text.length - (end - start) : atom.start,
         }));
       onChange(next, ...selectionRef.current, references);
+    };
+    const removeRange = (start: number, end: number) => {
+      const element = elementRef.current;
+      if (!element || start >= end) return;
+      const current = readInlinePrompt(element);
+      const next = current.slice(0, start) + current.slice(end);
+      selectionRef.current = [start, start];
+      pendingSelectionRef.current = selectionRef.current;
+      const references = atoms
+        .filter((atom) => atom.start < start || atom.start >= end)
+        .map((atom) => ({
+          id: atom.id,
+          start: atom.start >= end ? atom.start - (end - start) : atom.start,
+        }));
+      onChange(next, start, start, references);
     };
     // 普通提示词使用组件库文本域；首次插入引用后保持富文本输入，避免删光时切换焦点。
     if (!richRef.current)
@@ -543,10 +683,14 @@ export const InlinePromptInput = forwardRef<InlinePromptInputHandle, InlinePromp
             }
           }}
           onSelect={() => {
+            if (!composingRef.current && !disabled && elementRef.current)
+              normalizeCollapsedCaretAfterAtom(elementRef.current);
             selection();
             if (!composingRef.current) onSelect();
           }}
           onMouseUp={() => {
+            if (!composingRef.current && !disabled && elementRef.current)
+              normalizeCollapsedCaretAfterAtom(elementRef.current);
             selection();
             if (!composingRef.current) onSelect(true);
           }}
@@ -556,12 +700,45 @@ export const InlinePromptInput = forwardRef<InlinePromptInputHandle, InlinePromp
             if (
               !event.defaultPrevented &&
               !disabled &&
-              event.key === 'Enter' &&
               !event.nativeEvent.isComposing &&
               !composingRef.current
             ) {
-              event.preventDefault();
-              insertText('\n');
+              const element = elementRef.current;
+              const nativeSelection = element?.ownerDocument.getSelection();
+              if (
+                element &&
+                nativeSelection?.isCollapsed &&
+                nativeSelection.anchorNode &&
+                isOnlyImeGuardPrefix(nativeSelection.anchorNode, nativeSelection.anchorOffset)
+              ) {
+                const pos = offsetAt(
+                  element,
+                  nativeSelection.anchorNode,
+                  nativeSelection.anchorOffset,
+                );
+                if (event.key === 'Backspace' && pos > 0) {
+                  event.preventDefault();
+                  removeRange(pos - 1, pos);
+                  return;
+                }
+                if (
+                  event.key === 'ArrowLeft' &&
+                  !event.shiftKey &&
+                  !event.altKey &&
+                  !event.ctrlKey &&
+                  !event.metaKey &&
+                  pos > 0
+                ) {
+                  event.preventDefault();
+                  selectionRef.current = [pos - 1, pos - 1];
+                  selectInlinePrompt(element, pos - 1, pos - 1);
+                  return;
+                }
+              }
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                insertText('\n');
+              }
             }
           }}
           onPaste={(event) => {
@@ -570,7 +747,8 @@ export const InlinePromptInput = forwardRef<InlinePromptInputHandle, InlinePromp
             if (!disabled) {
               const raw = event.clipboardData
                 .getData('text/plain')
-                .replaceAll(INLINE_REFERENCE, '');
+                .replaceAll(INLINE_REFERENCE, '')
+                .replaceAll(INLINE_IME_GUARD, '');
               let next = raw;
               if (onTransformPastedText && elementRef.current) {
                 const [start, end] = selection();
