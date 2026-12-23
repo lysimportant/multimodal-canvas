@@ -1,7 +1,6 @@
-import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
+import { expect, test, type Page, type Route } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import {
-  PROMPT_OPTIMIZATION_NODE_ID,
   PROMPT_SKILLS,
   SKILL_AUTHORING_SKILL_ID,
   canvasDocumentSchema,
@@ -126,6 +125,7 @@ async function installFixture(
     if (message.type() === 'error') errors.push(message.text());
   });
   await page.addInitScript((user) => {
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
     localStorage.setItem(
       'multimodal-canvas:auth-session',
       JSON.stringify({
@@ -170,6 +170,8 @@ async function installFixture(
       writes.push({ method, path, body: request.postDataJSON() });
     if (method === 'GET' && path === '/v1/auth/me')
       return json(route, { user, expiresAt: new Date(Date.now() + 3_600_000).toISOString() });
+    if (method === 'GET' && path === '/v1/account/newapi')
+      return json(route, { account: { status: 'unlinked', groups: [], links: {} } });
     if (method === 'GET' && path === '/v1/settings/ai')
       return json(route, { settings: { defaultModels: {} } });
     if (method === 'GET' && path === `/v1/projects/${project.id}/events`)
@@ -337,10 +339,13 @@ async function installFixture(
   };
 }
 
-/** 通过实际节点进入提示词编辑器。 */
-/** 返回 Ant Design Select 的可见容器，用于断言已选标签或占位文案。 */
-function selectContainer(select: Locator) {
-  return select.locator('xpath=ancestor::div[contains(@class, "ant-select")][1]');
+async function openSkillWorkbench(page: Page) {
+  await page.getByRole('button', { name: '账户菜单', exact: true }).hover();
+  const menu = page.getByRole('menu', { name: '账户操作', exact: true });
+  await menu.getByRole('menuitem', { name: '技能工作台', exact: true }).click();
+  const workbench = page.getByRole('dialog', { name: 'Skill 工作台', exact: true });
+  await expect(workbench).toBeVisible();
+  return workbench;
 }
 
 async function editor(page: Page) {
@@ -351,110 +356,17 @@ async function editor(page: Page) {
 }
 
 for (const mediaType of ['text', 'image', 'audio', 'video'] as const) {
-  test(`${mediaType} 节点共用分类 Skill 并显示用途提示`, async ({ page }) => {
+  test(`${mediaType} 节点快捷编辑器不显示 Skill 配置`, async ({ page }) => {
     const fixture = await installFixture(page, mediaType);
     await page.goto(`/projects/${project.id}`);
     const panel = await editor(page);
-    const trigger = panel.getByRole('button', { name: 'Skill 配置', exact: true });
-    const settings = page.getByRole('group', { name: 'Skill 配置', exact: true });
-    const select = page
-      .getByRole('group', { name: 'Skill 配置', exact: true })
-      .getByRole('combobox', { name: '提示词 Skill', exact: true });
-    await expect(trigger).toHaveText('Skill');
-    await expect(trigger).toHaveAttribute('aria-expanded', 'false');
-    await expect(settings).toBeHidden();
-    await expect(select).toBeHidden();
-    await expect(
-      page
-        .getByRole('group', { name: 'Skill 配置', exact: true })
-        .getByRole('combobox', { name: '优化模型', exact: true }),
-    ).toBeHidden();
-    await expect(
-      page
-        .getByRole('group', { name: 'Skill 配置', exact: true })
-        .getByRole('button', { name: '技能工作台', exact: true }),
-    ).toBeHidden();
-    await expect(
-      page
-        .getByRole('group', { name: 'Skill 配置', exact: true })
-        .getByRole('button', { name: '优化提示词', exact: true }),
-    ).toBeHidden();
-    await trigger.hover();
-    await expect(settings).toBeVisible();
-    await select.click();
-    await expect(page.getByRole('option', { name: '生成人物', exact: true })).toBeVisible();
-    await expect(page.getByRole('option', { name: '生成场景', exact: true })).toBeVisible();
-    const novel = page.getByRole('option', { name: '小说正文创作', exact: true });
-    await novel.getByText('小说正文创作', { exact: true }).hover();
-    await expect(settings).toBeVisible();
-    await expect(
-      page.getByRole('tooltip').filter({
-        hasText: PROMPT_SKILLS.find((skill) => skill.id === 'novel-draft')!.description,
-      }),
-    ).toBeVisible();
-    await novel.getByText('小说正文创作', { exact: true }).click();
-    await expect(selectContainer(select)).toContainText('小说正文创作');
-    expect(fixture.submissions).toHaveLength(0);
+    await expect(panel.getByRole('textbox', { name: '提示词', exact: true })).toBeEditable();
+    await expect(panel.getByRole('button', { name: /^Skill/ })).toHaveCount(0);
+    await expect(page.getByRole('group', { name: 'Skill 配置', exact: true })).toHaveCount(0);
+    expect(fixture.submissions).toEqual([]);
     expect(fixture.errors).toEqual([]);
   });
 }
-
-test('PC Skill 配置悬停展开、离开收起，点击固定后可用 Escape 或外点关闭', async ({
-  page,
-}, testInfo) => {
-  const fixture = await installFixture(page);
-  await page.goto(`/projects/${project.id}`);
-  const panel = await editor(page);
-  const trigger = panel.getByRole('button', { name: 'Skill 配置', exact: true });
-  const settings = page.getByRole('group', { name: 'Skill 配置', exact: true });
-  for (const viewport of [
-    { width: 1366, height: 768 },
-    { width: 1440, height: 900 },
-    { width: 1920, height: 1080 },
-  ]) {
-    await page.setViewportSize(viewport);
-    await expect(settings).toBeHidden();
-    if (viewport.width === 1920) {
-      await expect.poll(async () => (await panel.boundingBox())?.width).toBe(660);
-    }
-    await page.screenshot({ path: testInfo.outputPath(`skill-collapsed-${viewport.width}.png`) });
-    await trigger.hover();
-    await settings.hover();
-    await expect(settings).toBeInViewport({ ratio: 1 });
-    await expect(
-      settings.getByRole('combobox', { name: '提示词 Skill', exact: true }),
-    ).toBeVisible();
-    await expect(settings.getByRole('combobox', { name: '优化模型', exact: true })).toBeVisible();
-    await expect(settings.getByRole('button', { name: '技能工作台', exact: true })).toBeVisible();
-    await expect(settings.getByRole('button', { name: '优化提示词', exact: true })).toBeVisible();
-    await page.screenshot({ path: testInfo.outputPath(`skill-hover-${viewport.width}.png`) });
-    await page.mouse.move(0, 0);
-    await expect(settings).toBeHidden();
-  }
-  await trigger.click();
-  await page.mouse.move(0, 0);
-  await expect(trigger).toHaveAttribute('aria-expanded', 'true');
-  await settings.getByRole('combobox', { name: '提示词 Skill', exact: true }).click();
-  const menu = page.getByRole('listbox');
-  await menu.getByRole('option', { name: '生成人物', exact: true }).hover();
-  await expect(settings).toBeVisible();
-  await page.keyboard.press('Escape');
-  await expect(menu).toBeHidden();
-  await expect(settings).toBeVisible();
-  await page.keyboard.press('Escape');
-  await expect(settings).toBeHidden();
-  await expect(trigger).toBeFocused();
-  await trigger.click();
-  const bounds = await panel.boundingBox();
-  if (!bounds) throw new Error('未找到编辑器边界');
-  await page.mouse.click(bounds.x + bounds.width - 6, bounds.y + bounds.height - 6);
-  await expect(settings).toBeHidden();
-  await trigger.click();
-  await page.mouse.click(0, 0);
-  await expect(settings).toBeHidden();
-  expect(fixture.submissions).toHaveLength(0);
-  expect(fixture.errors).toEqual([]);
-});
 
 test('完整编辑器不嵌套 Skill 配置，保持提示词编辑可用', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -470,247 +382,10 @@ test('完整编辑器不嵌套 Skill 配置，保持提示词编辑可用', asyn
   await prompt.focus();
   await expect(prompt).toBeFocused();
   await prompt.fill('完整编辑器内可继续编辑');
-  await expect(prompt).toHaveValue('完整编辑器内可继续编辑');
+  await expect(prompt).toContainText('完整编辑器内可继续编辑');
   expect(fixture.submissions).toHaveLength(0);
   expect(fixture.errors).toEqual([]);
 });
-
-for (const skill of [
-  { id: 'character', name: '生成人物' },
-  { id: 'xianxia-dress-character', name: '仙妖同款裙装' },
-  { id: 'soft-anime-atmosphere', name: '柔光日系氛围插画' },
-  { id: 'extract-assets-3d', name: '三维动画资产提取' },
-  { id: 'storyboard-15s', name: '十五秒分镜编排' },
-  { id: 'video-breakdown', name: '视频逐镜拆解' },
-]) {
-  test(`${skill.name} 显式优化为独立文字任务、冻结指令与引用不变、直写可撤销和保存重载`, async ({
-    page,
-  }, testInfo) => {
-    await page.setViewportSize({ width: 1440, height: 900 });
-    const fixture = await installFixture(page);
-    const definition = structuredClone(fixture.skills().find((entry) => entry.id === skill.id)!);
-    await page.goto('/projects/' + project.id);
-    const panel = await editor(page);
-    await panel.getByRole('button', { name: 'Skill 配置', exact: true }).click();
-    const settings = page.getByRole('group', { name: 'Skill 配置', exact: true });
-    const select = settings.getByRole('combobox', { name: '提示词 Skill', exact: true });
-    await select.click();
-    await page.getByRole('option', { name: '生成场景', exact: true }).click();
-    await expect.poll(() => fixture.canvas().nodes[0]!.data.promptSkillId).toBe('scene');
-    expect(fixture.submissions).toEqual([]);
-    expect(fixture.optimizationRuns).toEqual([]);
-    await select.click();
-    await page.getByRole('option', { name: skill.name, exact: true }).click();
-    await expect.poll(() => fixture.canvas().nodes[0]!.data.promptSkillId).toBe(skill.id);
-    expect(fixture.canvas().nodes[0]!.data.promptDocument).toEqual(original);
-    expect(fixture.submissions).toEqual([]);
-    expect(fixture.optimizationRuns).toEqual([]);
-    expect(fixture.writes.filter((write) => write.method === 'POST')).toEqual([]);
-    const optimize = settings.getByRole('button', { name: '优化提示词', exact: true });
-    await optimize.click();
-    const prompt = panel.getByRole('textbox', { name: '提示词', exact: true });
-    await expect(prompt).toContainText('优化后：');
-    await expect(page.getByRole('group', { name: '优化预览', exact: true })).toHaveCount(0);
-    expect(fixture.submissions).toHaveLength(1);
-    expect(fixture.submissions[0]).toMatchObject({
-      nodeId: 'skill-node',
-      mediaType: 'image',
-      skillId: skill.id,
-      skillVersion: definition.version,
-      promptDocument: original,
-    });
-    expect(fixture.optimizationRuns).toHaveLength(1);
-    const run = fixture.optimizationRuns[0]!;
-    expect(run).toMatchObject({
-      runId: 'optimization-1',
-      modelAlias: 'mock-text',
-      skill: definition,
-    });
-    expect(run.canvas.nodes).toHaveLength(1);
-    expect(run.canvas.edges).toEqual([]);
-    expect(run.canvas.nodes[0]).toMatchObject({
-      id: PROMPT_OPTIMIZATION_NODE_ID,
-      type: 'text',
-      data: {
-        mediaType: 'text',
-        mode: 'generate',
-        promptDocument: {
-          version: 1,
-          blocks: [{ type: 'text', text: expect.stringContaining(definition.instruction) }],
-        },
-      },
-    });
-    const input = run.canvas.nodes[0]!.data.promptDocument!.blocks[0]!;
-    if (input.type !== 'text') throw new Error('独立优化任务必须使用文字输入');
-    expect(JSON.parse(input.text.split('\n').at(-1)!)).toEqual({
-      prompt: '以庭院为背景，保持角色 [[SKILL_REF_1]] 的服饰。',
-      references: [{ token: '[[SKILL_REF_1]]', label: '人物参考', mediaType: 'image' }],
-    });
-    await expect
-      .poll(() => fixture.canvas().nodes[0]!.data.promptDocument?.blocks[0])
-      .toEqual({
-        type: 'text',
-        text: '优化后：以庭院为背景，保持角色 ',
-      });
-    expect(
-      fixture
-        .canvas()
-        .nodes[0]!.data.promptDocument!.blocks.filter((block) => block.type === 'mention'),
-    ).toEqual(original.blocks.filter((block) => block.type === 'mention'));
-    await page.screenshot({ path: testInfo.outputPath('skill-direct-desktop.png') });
-    await settings.getByRole('button', { name: '撤销提示词', exact: true }).click();
-    await expect(prompt).not.toContainText('优化后：');
-    await expect.poll(() => fixture.canvas().nodes[0]!.data.promptDocument).toEqual(original);
-    expect(fixture.submissions).toHaveLength(1);
-    await optimize.click();
-    await expect(prompt).toContainText('优化后：');
-    await expect
-      .poll(() => fixture.canvas().nodes[0]!.data.promptDocument?.blocks[0])
-      .toEqual({
-        type: 'text',
-        text: '优化后：以庭院为背景，保持角色 ',
-      });
-    expect(fixture.submissions).toHaveLength(2);
-    expect(fixture.submissions[1]!.idempotencyKey).not.toBe(fixture.submissions[0]!.idempotencyKey);
-    await page.reload();
-    const restored = await editor(page);
-    await restored.getByRole('button', { name: 'Skill 配置', exact: true }).click();
-    await expect(
-      selectContainer(
-        page
-          .getByRole('group', { name: 'Skill 配置', exact: true })
-          .getByRole('combobox', { name: '提示词 Skill', exact: true }),
-      ),
-    ).toContainText(skill.name);
-    await expect(restored.getByRole('textbox', { name: '提示词', exact: true })).toContainText(
-      '优化后：',
-    );
-    expect(fixture.submissions).toHaveLength(2);
-    expect(fixture.optimizationRuns).toHaveLength(2);
-    expect(fixture.optimizationRuns.map((entry) => entry.skill)).toEqual([definition, definition]);
-    expect(
-      fixture
-        .canvas()
-        .nodes[0]!.data.promptDocument!.blocks.filter((block) => block.type === 'mention'),
-    ).toEqual(original.blocks.filter((block) => block.type === 'mention'));
-    expect(
-      fixture.writes.filter((write) => write.method === 'POST').map((write) => write.path),
-    ).toEqual([
-      `/v1/projects/${project.id}/prompt-optimizations`,
-      `/v1/projects/${project.id}/prompt-optimizations`,
-    ]);
-    expect(fixture.errors).toEqual([]);
-  });
-}
-
-/** 分别覆盖显式深色横幅约束与新增奶油窗光分支；输出为合成文字，不代表模型扩写质量。 */
-const softAnimeSparseCases = [
-  {
-    name: '黑发人类雨夜横幅反向约束',
-    brief: '黑发成年人类女性，雨夜书店窗边，深色外套，横构图半身',
-    mockPrompt:
-      '黑发成年人类女性站在雨夜书店窗边，保留人类耳部，不添加兽耳或尾巴；身穿深色外套，横幅半身构图，脸部清晰且为视觉焦点。窗框与书架建立前中后景，窗外保持蓝灰雨夜、雨痕与湿地反光，店内局部暖灯只勾勒脸侧和黑发边缘，不把深色服装漂白，也不把夜景改成高曝光日景。细浅线稿、柔和分层上色与克制纸感，无文字或水印。',
-    screenshot: 'soft-anime-rainy-human-mock-desktop.png',
-  },
-  {
-    name: '奶油窗边客厅沙发坐姿',
-    brief: '成年女性，奶油窗边客厅，沙发自然坐姿，浅桃收褶连衣裙，罗纹开衫',
-    mockPrompt:
-      '成年女性自然坐在奶油色窗边客厅的象牙色沙发上，身穿浅桃色收褶连衣裙和象牙色罗纹开衫，领口、腰线、裙摆收褶与袖口织纹清晰。9:16 竖幅环境构图，脸部位于上三分之一并保持视觉焦点；骨盆由坐垫承托，双手自然接触裙摆，膝踝连接与前后透视可信。纱帘过滤的侧逆窗光形成柔和边缘光、暖灰接触阴影和保留中间调的奶油浅桃配色，不把人物与沙发并成泛白色块。细暖灰线条、柔和二维体积和克制纸感，无文字或水印。',
-    screenshot: 'soft-anime-cream-window-mock-desktop.png',
-  },
-] as const;
-
-/** 稀疏输入只验证本地 Mock 的提交、冻结与直写合同，不把预设扩写作为真实模型效果证据。 */
-for (const example of softAnimeSparseCases) {
-  test(
-    '柔光日系氛围插画 ' + example.name + ' 保留原文，仅显式优化文字任务（Mock）',
-    async ({ page }, testInfo) => {
-      await page.setViewportSize({ width: 1440, height: 900 });
-      const fixture = await installFixture(page);
-      const skill = structuredClone(
-        fixture.skills().find((entry) => entry.id === 'soft-anime-atmosphere')!,
-      );
-      expect(skill).toMatchObject({ version: '1.1.0', id: 'soft-anime-atmosphere' });
-      const brief = example.brief;
-      const source: PromptDocument = { version: 1, blocks: [{ type: 'text', text: brief }] };
-      fixture.canvas().nodes[0]!.data.promptDocument = source;
-      const mockPrompt = example.mockPrompt;
-      const optimized: PromptDocument = {
-        version: 1,
-        blocks: [{ type: 'text', text: mockPrompt }],
-      };
-      testInfo.annotations.push({
-        type: 'evidence',
-        description: '仅本地 Mock 合同与交互；未调用真实模型或生图，不作为模型画风验证。',
-      });
-      await page.route('**/prompt-optimizations/optimization-1', (route) =>
-        json(route, {
-          optimization: {
-            runId: 'optimization-1',
-            nodeId: 'skill-node',
-            skillId: skill.id,
-            skillVersion: skill.version,
-            status: 'succeeded',
-            modelAlias: 'mock-text',
-            simulated: true,
-            promptDocument: optimized,
-          },
-        }),
-      );
-      await page.goto(`/projects/${project.id}`);
-      const panel = await editor(page);
-      const prompt = panel.getByRole('textbox', { name: '提示词', exact: true });
-      await expect(prompt).toContainText(brief);
-      await panel.getByRole('button', { name: 'Skill 配置', exact: true }).click();
-      const settings = page.getByRole('group', { name: 'Skill 配置', exact: true });
-      await settings.getByRole('combobox', { name: '提示词 Skill', exact: true }).click();
-      await page.getByRole('option', { name: skill.name, exact: true }).click();
-      await expect.poll(() => fixture.canvas().nodes[0]!.data.promptSkillId).toBe(skill.id);
-      expect(fixture.submissions).toEqual([]);
-      expect(fixture.optimizationRuns).toEqual([]);
-      expect(fixture.writes.filter((write) => write.method === 'POST')).toEqual([]);
-      await settings.getByRole('button', { name: '优化提示词', exact: true }).click();
-      await expect(prompt).toHaveText(mockPrompt);
-      await expect(page.getByRole('group', { name: '优化预览', exact: true })).toHaveCount(0);
-      expect(fixture.submissions).toHaveLength(1);
-      expect(fixture.submissions[0]).toMatchObject({
-        nodeId: 'skill-node',
-        mediaType: 'image',
-        skillId: skill.id,
-        skillVersion: '1.1.0',
-        promptDocument: source,
-      });
-      expect(fixture.optimizationRuns).toHaveLength(1);
-      const run = fixture.optimizationRuns[0]!;
-      expect(run.skill).toEqual(skill);
-      expect(run.modelAlias).toBe('mock-text');
-      expect(run.canvas.nodes).toHaveLength(1);
-      expect(run.canvas.edges).toEqual([]);
-      expect(run.canvas.nodes[0]).toMatchObject({
-        id: PROMPT_OPTIMIZATION_NODE_ID,
-        type: 'text',
-        data: {
-          mediaType: 'text',
-          mode: 'generate',
-          promptDocument: {
-            version: 1,
-            blocks: [{ type: 'text', text: expect.stringContaining(skill.instruction) }],
-          },
-        },
-      });
-      const input = run.canvas.nodes[0]!.data.promptDocument!.blocks[0]!;
-      if (input.type !== 'text') throw new Error('独立优化任务必须使用文字输入');
-      expect(JSON.parse(input.text.split('\n').at(-1)!)).toEqual({ prompt: brief, references: [] });
-      await expect.poll(() => fixture.canvas().nodes[0]!.data.promptDocument).toEqual(optimized);
-      await page.screenshot({ path: testInfo.outputPath(example.screenshot) });
-      expect(
-        fixture.writes.filter((write) => write.method === 'POST').map((write) => write.path),
-      ).toEqual([`/v1/projects/${project.id}/prompt-optimizations`]);
-      expect(fixture.errors).toEqual([]);
-    },
-  );
-}
 
 test('工作台升级要求变化后旧预览不可覆盖，丢弃不改画布或指令', async ({ page }) => {
   const fixture = await installFixture(page);
@@ -718,10 +393,7 @@ test('工作台升级要求变化后旧预览不可覆盖，丢弃不改画布�
   const beforeSkills = structuredClone(fixture.skills());
   fixture.hold(true);
   await page.goto('/projects/' + project.id);
-  const panel = await editor(page);
-  await panel.getByRole('button', { name: 'Skill 配置', exact: true }).click();
-  await page.getByRole('button', { name: '技能工作台', exact: true }).click();
-  const workbench = page.getByRole('dialog', { name: 'Skill 工作台', exact: true });
+  const workbench = await openSkillWorkbench(page);
   const assistant = workbench.getByRole('complementary', { name: 'AI 升级 Skill', exact: true });
   const requirements = assistant.getByRole('textbox', { name: 'Skill 升级要求', exact: true });
   await requirements.fill('Clarify the reusable instruction without performing the task.');
@@ -745,291 +417,28 @@ test('工作台升级要求变化后旧预览不可覆盖，丢弃不改画布�
   expect(fixture.errors).toEqual([]);
 });
 
-test('目录加载期间保留已存选择，不能误清空，完成后仍可保存重载', async ({ page }) => {
-  const fixture = await installFixture(page);
-  fixture.canvas().nodes[0]!.data.promptSkillId = 'character';
-  let release!: () => void;
-  const loaded = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  await page.route('**/v1/prompt-skills', async (route) => {
-    await loaded;
-    return route.fallback();
-  });
-  try {
-    await page.goto(`/projects/${project.id}`);
-    const panel = await editor(page);
-    await panel.getByRole('button', { name: 'Skill 配置', exact: true }).click();
-    const select = page
-      .getByRole('group', { name: 'Skill 配置', exact: true })
-      .getByRole('combobox', { name: '提示词 Skill', exact: true });
-    await expect(select).toBeDisabled();
-    await expect(selectContainer(select)).toContainText('Skill 目录加载中');
-    await expect(
-      page.getByRole('group', { name: 'Skill 配置', exact: true }).getByRole('alert'),
-    ).toHaveCount(0);
-    await expect(
-      page
-        .getByRole('group', { name: 'Skill 配置', exact: true })
-        .getByRole('button', { name: '优化提示词', exact: true }),
-    ).toBeDisabled();
-    await expect(panel.getByRole('button', { name: '生成', exact: true })).toBeEnabled();
-    expect(fixture.canvas().nodes[0]!.data.promptSkillId).toBe('character');
-    release();
-    await expect(select).toBeEnabled();
-    await expect(selectContainer(select)).toContainText('生成人物');
-    await panel.getByRole('textbox', { name: '提示词', exact: true }).press('Control+End');
-    await page.keyboard.insertText('保留原选择');
-    await expect.poll(() => fixture.canvas().revision).toBeGreaterThan(1);
-    expect(fixture.canvas().nodes[0]!.data.promptSkillId).toBe('character');
-    await page.reload();
-    const restored = await editor(page);
-    await restored.getByRole('button', { name: 'Skill 配置', exact: true }).click();
-    await expect(
-      selectContainer(
-        page
-          .getByRole('group', { name: 'Skill 配置', exact: true })
-          .getByRole('combobox', { name: '提示词 Skill', exact: true }),
-      ),
-    ).toContainText('生成人物');
-    expect(fixture.submissions).toHaveLength(0);
-    expect(fixture.errors).toEqual([]);
-  } finally {
-    release();
-  }
-});
-
-test('优化直写后 Ctrl+S 到达全局保存且不触发浏览器另存', async ({ page }) => {
+test('已有节点的 Skill 绑定随提示词保存和刷新保留', async ({ page }) => {
   const fixture = await installFixture(page);
   fixture.canvas().nodes[0]!.data.promptSkillId = 'character';
   await page.goto(`/projects/${project.id}`);
   const panel = await editor(page);
-  await panel.getByRole('button', { name: 'Skill 配置', exact: true }).click();
-  await page
-    .getByRole('group', { name: 'Skill 配置', exact: true })
-    .getByRole('button', { name: '优化提示词', exact: true })
-    .click();
-  const prompt = panel.getByRole('textbox', { name: '提示词', exact: true });
-  await expect(prompt).toContainText('优化后：');
+  await expect(panel.getByRole('button', { name: '生成', exact: true })).toBeEnabled();
   await panel.getByRole('textbox', { name: '提示词', exact: true }).press('Control+End');
-  await page.keyboard.insertText('保存新要求');
-  await page.evaluate(() => {
-    document.addEventListener(
-      'keydown',
-      (event) => {
-        if (event.ctrlKey && event.key === 's')
-          setTimeout(() => {
-            document.body.dataset.savePrevented = String(event.defaultPrevented);
-          }, 0);
-      },
-      true,
-    );
-  });
-  await prompt.press('Control+s');
-  await expect(page.locator('body')).toHaveAttribute('data-save-prevented', 'true');
-  await expect.poll(() => JSON.stringify(fixture.canvas())).toContain('保存新要求');
-  expect(fixture.submissions).toHaveLength(1);
-  expect(fixture.errors).toEqual([]);
-});
-
-test('长用途说明不挤没选项，鼠标和键盘都可继续选择', async ({ page }, testInfo) => {
-  await page.setViewportSize({ width: 1366, height: 768 });
-  const fixture = await installFixture(page);
-  fixture.skills().unshift({
-    id: 'custom-long-description',
-    name: '长说明技能',
-    category: '自定义',
-    description: '用途说明'.repeat(500),
-    instruction: 'Refine the prompt.',
-    version: '1.0.0',
-    enabled: true,
-  });
-  await page.goto(`/projects/${project.id}`);
-  const panel = await editor(page);
-  await panel.getByRole('button', { name: 'Skill 配置', exact: true }).click();
-  const select = page
-    .getByRole('group', { name: 'Skill 配置', exact: true })
-    .getByRole('combobox', { name: '提示词 Skill', exact: true });
-  await select.click();
-  const option = page.getByRole('option', { name: '长说明技能', exact: true });
-  await option.getByText('长说明技能', { exact: true }).hover();
-  const hoverTip = page.getByRole('tooltip').filter({ hasText: '用途说明' });
-  await expect(hoverTip).toBeVisible();
-  const menu = page.getByRole('listbox');
-  await expect(menu).toBeVisible();
-  const tip = page.getByRole('tooltip').filter({ hasText: '用途说明' }).last();
-  const tipBody = tip;
-  const geometry = await tipBody.evaluate((element) => ({
-    bottom: element.getBoundingClientRect().bottom,
-    clientHeight: element.clientHeight,
-    overflowY: getComputedStyle(element).overflowY,
-    scrollHeight: element.scrollHeight,
-    viewportHeight: window.innerHeight,
-  }));
-  expect(geometry.bottom).toBeLessThanOrEqual(geometry.viewportHeight);
-  expect(geometry.scrollHeight).toBeGreaterThan(geometry.clientHeight);
-  expect(geometry.overflowY).toMatch(/auto|scroll/);
-  await tip.hover();
-  await page.mouse.wheel(0, 500);
-  await expect.poll(() => tipBody.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
-  await page.screenshot({ path: testInfo.outputPath('skill-long-description.png') });
-  await option.click();
-  await expect(selectContainer(select)).toContainText('长说明技能');
-  await select.press('Enter');
-  await expect(menu).toBeVisible();
-  await select.press('ArrowUp');
-  await select.press('Enter');
-  await expect(selectContainer(select)).toContainText('不使用 Skill');
-  await expect(selectContainer(select)).not.toContainText('长说明技能');
-  expect(fixture.errors).toEqual([]);
-});
-
-test('PC 小视口多引用优化直写不遮挡生成控件并可撤销', async ({ page }, testInfo) => {
-  const fixture = await installFixture(page);
-  const node = fixture.canvas().nodes[0]!;
-  const mention = original.blocks[1]!;
-  if (mention.type !== 'mention') throw new Error('缺少引用夹具');
-  node.data.promptSkillId = 'character';
-  node.data.promptDocument = {
-    version: 1,
-    blocks: [
-      { type: 'text', text: '第一段\n'.repeat(10) },
-      mention,
-      { type: 'text', text: '第二段\n'.repeat(10) },
-      { ...mention, mentionId: 'second-ref' },
-      { type: 'text', text: '第三段\n'.repeat(10) },
-    ],
-  };
-  await page.setViewportSize({ width: 1366, height: 768 });
-  await page.goto(`/projects/${project.id}`);
-  const panel = await editor(page);
-  await panel.getByRole('button', { name: 'Skill 配置', exact: true }).click();
-  await page
-    .getByRole('group', { name: 'Skill 配置', exact: true })
-    .getByRole('button', { name: '优化提示词', exact: true })
-    .click();
-  const prompt = panel.getByRole('textbox', { name: '提示词', exact: true });
-  await expect(prompt).toContainText('优化后：');
-  await expect(page.getByRole('group', { name: '优化预览', exact: true })).toHaveCount(0);
-  for (const viewport of [
-    { width: 1366, height: 768 },
-    { width: 1440, height: 900 },
-    { width: 1920, height: 1080 },
-  ]) {
-    await page.setViewportSize(viewport);
-    await expect(panel).toBeInViewport({ ratio: 0.99 });
-    await expect
-      .poll(() =>
-        panel.evaluate((element) => {
-          const editor = element.getBoundingClientRect();
-          const node = document
-            .querySelector('.react-flow__node[data-id="skill-node"]')!
-            .getBoundingClientRect();
-          return (
-            editor.right <= node.left ||
-            editor.left >= node.right ||
-            editor.bottom <= node.top ||
-            editor.top >= node.bottom
-          );
-        }),
-      )
-      .toBe(true);
-    await panel.getByRole('button', { name: '生成', exact: true }).scrollIntoViewIfNeeded();
-    await expect(
-      panel.locator('.node-quick-editor-controls').filter({
-        has: page.getByRole('button', { name: '生成', exact: true }),
-      }),
-    ).toBeInViewport({ ratio: 0.99 });
-    const modelSelect = panel.getByRole('combobox', { name: /^模型：/ });
-    await modelSelect.scrollIntoViewIfNeeded();
-    await expect(modelSelect).toBeInViewport({ ratio: 0.99 });
-    expect((await modelSelect.boundingBox())!.width).toBeGreaterThanOrEqual(100);
-    await modelSelect.click();
-    await expect(page.getByRole('listbox', { name: '模型选项', exact: true })).toBeVisible();
-    await modelSelect.press('Escape');
-    const configuration = page.getByRole('group', { name: 'Skill 配置', exact: true });
-    if (!(await configuration.isVisible())) {
-      await panel.getByRole('button', { name: 'Skill 配置', exact: true }).click();
-    }
-    await expect(configuration).toBeVisible();
-    const undo = configuration.getByRole('button', { name: '撤销提示词', exact: true });
-    await expect(undo).toBeVisible();
-    await page.screenshot({
-      path: testInfo.outputPath(`skill-long-direct-${viewport.width}.png`),
-    });
-  }
-  await panel.getByRole('button', { name: 'Skill 配置', exact: true }).hover();
-  await page.getByRole('group', { name: 'Skill 配置', exact: true }).hover();
-  await page
-    .getByRole('group', { name: 'Skill 配置', exact: true })
-    .getByRole('button', { name: '撤销提示词', exact: true })
-    .click();
-  await expect(prompt).not.toContainText('优化后：');
-  await page.setViewportSize({ width: 1366, height: 768 });
-  await panel.getByRole('button', { name: '打开完整编辑器' }).click();
-  const expanded = page.getByRole('dialog', { name: '创作节点 · 编辑设置' });
-  await expect(expanded.getByRole('textbox', { name: '提示词', exact: true })).not.toContainText(
-    '优化后：',
+  await page.keyboard.insertText('保留原选择');
+  await page.keyboard.press('Control+s');
+  await expect.poll(() => fixture.canvas().revision).toBeGreaterThan(1);
+  expect(fixture.canvas().nodes[0]!.data.promptSkillId).toBe('character');
+  await page.reload();
+  const restored = await editor(page);
+  await expect(restored.getByRole('textbox', { name: '提示词', exact: true })).toContainText(
+    '保留原选择',
   );
-  await expanded.getByRole('button', { name: '关闭编辑器', exact: true }).click();
-  expect(fixture.submissions).toHaveLength(1);
+  await page.keyboard.press('Control+s');
+  expect(fixture.canvas().nodes[0]!.data.promptSkillId).toBe('character');
+  expect(fixture.submissions).toEqual([]);
   expect(fixture.errors).toEqual([]);
 });
 
-test('已确认的资源-only成功结果允许手动重新优化且保留原文', async ({ page }) => {
-  const fixture = await installFixture(page);
-  fixture.canvas().nodes[0]!.data.promptSkillId = 'character';
-  await page.route('**/prompt-optimizations/optimization-1', (route) =>
-    json(route, {
-      optimization: {
-        runId: 'optimization-1',
-        nodeId: 'skill-node',
-        skillId: 'character',
-        skillVersion: PROMPT_SKILLS.find((skill) => skill.id === 'character')!.version,
-        status: 'succeeded',
-        modelAlias: 'mock-text',
-        promptDocument: {
-          version: 1,
-          blocks: original.blocks.filter((block) => block.type === 'mention'),
-        },
-      },
-    }),
-  );
-  await page.goto(`/projects/${project.id}`);
-  const panel = await editor(page);
-  await panel.getByRole('button', { name: 'Skill 配置', exact: true }).click();
-  await page
-    .getByRole('group', { name: 'Skill 配置', exact: true })
-    .getByRole('button', { name: '优化提示词', exact: true })
-    .click();
-  await expect(
-    page.getByRole('group', { name: 'Skill 配置', exact: true }).getByRole('alert'),
-  ).toContainText('缺少提示词文字');
-  await expect(
-    page
-      .getByRole('group', { name: 'Skill 配置', exact: true })
-      .getByRole('button', { name: '优化提示词', exact: true }),
-  ).toBeEnabled();
-  expect(fixture.submissions).toHaveLength(1);
-  expect(fixture.canvas().nodes[0]!.data.promptDocument).toEqual(original);
-  await page
-    .getByRole('group', { name: 'Skill 配置', exact: true })
-    .getByRole('button', { name: '优化提示词', exact: true })
-    .click();
-  await expect(panel.getByRole('textbox', { name: '提示词', exact: true })).toContainText(
-    '优化后：',
-  );
-  await expect(
-    page
-      .getByRole('group', { name: 'Skill 配置', exact: true })
-      .getByRole('button', { name: '撤销提示词', exact: true }),
-  ).toBeVisible();
-  expect(fixture.submissions).toHaveLength(2);
-  expect(fixture.submissions[0]!.idempotencyKey).not.toBe(fixture.submissions[1]!.idempotencyKey);
-  expect(fixture.errors).toEqual([]);
-});
-
-/** 比较普通、悬停与键盘焦点状态的真实几何，防止 Ant 边框恢复后多出滚动条。 */
 test('工作台列表 hover 不增高、不横向溢出或新增内部滚动条', async ({ page }, testInfo) => {
   const fixture = await installFixture(page);
   const longName = 'SkillLongName'.repeat(9);
@@ -1045,10 +454,7 @@ test('工作台列表 hover 不增高、不横向溢出或新增内部滚动条'
     enabled: true,
   });
   await page.goto(`/projects/${project.id}`);
-  const panel = await editor(page);
-  await panel.getByRole('button', { name: 'Skill 配置', exact: true }).click();
-  await page.getByRole('button', { name: '技能工作台', exact: true }).click();
-  const workbench = page.getByRole('dialog', { name: 'Skill 工作台', exact: true });
+  const workbench = await openSkillWorkbench(page);
   const list = workbench.getByRole('list', { name: 'Skill 列表' });
   const items = list.locator('.skill-library-item');
   for (const viewport of [
@@ -1143,10 +549,7 @@ test('工作台中文说明与执行原文切换，复制及导入内容保持�
   fixture.skills().push(imported);
   const originals = structuredClone(fixture.skills());
   await page.goto(`/projects/${project.id}`);
-  const panel = await editor(page);
-  await panel.getByRole('button', { name: 'Skill 配置', exact: true }).click();
-  await page.getByRole('button', { name: '技能工作台', exact: true }).click();
-  const workbench = page.getByRole('dialog', { name: 'Skill 工作台', exact: true });
+  const workbench = await openSkillWorkbench(page);
   const chinese = workbench.getByRole('region', { name: '指令中文说明' });
   const original = workbench.getByRole('textbox', { name: '指令', exact: true });
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -1204,16 +607,10 @@ test('工作台中文说明与执行原文切换，复制及导入内容保持�
   expect(fixture.errors).toEqual([]);
 });
 
-test('工作台增改查复制启停删除，所有节点同步目录', async ({ page }, testInfo) => {
+test('工作台增改查复制启停删除，重新打开可搜索保存的目录', async ({ page }, testInfo) => {
   const fixture = await installFixture(page);
   await page.goto(`/projects/${project.id}`);
-  const panel = await editor(page);
-  await panel.getByRole('button', { name: 'Skill 配置', exact: true }).click();
-  await page
-    .getByRole('group', { name: 'Skill 配置', exact: true })
-    .getByRole('button', { name: '技能工作台', exact: true })
-    .click();
-  const workbench = page.getByRole('dialog', { name: 'Skill 工作台', exact: true });
+  let workbench = await openSkillWorkbench(page);
   await expect(workbench.getByRole('region', { name: '指令中文说明' })).toBeVisible();
   await workbench.getByRole('button', { name: '执行原文', exact: true }).click();
   await expect(workbench.getByRole('textbox', { name: '指令', exact: true })).toHaveAttribute(
@@ -1263,19 +660,11 @@ test('工作台增改查复制启停删除，所有节点同步目录', async ({
     workbench.getByRole('button', { name: '悬疑节奏修订（副本）', exact: true }),
   ).toHaveCount(0);
   await workbench.getByRole('button', { name: '关闭 Skill 工作台' }).click();
-  await panel.getByRole('button', { name: 'Skill 配置', exact: true }).click();
-  await page
-    .getByRole('group', { name: 'Skill 配置', exact: true })
-    .getByRole('combobox', { name: '提示词 Skill', exact: true })
-    .click();
-  await page.getByRole('option', { name: '悬疑节奏修订', exact: true }).click();
-  await expect(
-    selectContainer(
-      page
-        .getByRole('group', { name: 'Skill 配置', exact: true })
-        .getByRole('combobox', { name: '提示词 Skill', exact: true }),
-    ),
-  ).toContainText('悬疑节奏修订');
+  await expect(workbench).toBeHidden();
+  workbench = await openSkillWorkbench(page);
+  await workbench.getByRole('searchbox', { name: '搜索 Skill' }).fill('悬疑节奏修订');
+  await expect(workbench.getByRole('button', { name: '悬疑节奏修订', exact: true })).toBeVisible();
+  await expect(workbench.getByRole('button', { name: '原创故事构思', exact: true })).toHaveCount(0);
   expect(fixture.errors).toEqual([]);
 });
 
@@ -1304,10 +693,7 @@ for (const sourceKind of ['custom', 'builtin'] as const) {
     const beforeCanvas = structuredClone(fixture.canvas());
     const beforeCount = fixture.skills().length;
     await page.goto(`/projects/${project.id}`);
-    const panel = await editor(page);
-    await panel.getByRole('button', { name: 'Skill 配置', exact: true }).click();
-    await page.getByRole('button', { name: '技能工作台', exact: true }).click();
-    const workbench = page.getByRole('dialog', { name: 'Skill 工作台', exact: true });
+    const workbench = await openSkillWorkbench(page);
     await workbench.getByRole('button', { name: source.name, exact: true }).click();
     if (builtin) await workbench.getByRole('button', { name: '执行原文', exact: true }).click();
     const instruction = workbench.getByRole('textbox', { name: '指令', exact: true });
@@ -1342,6 +728,12 @@ for (const sourceKind of ['custom', 'builtin'] as const) {
       idempotencyKey: expect.any(String),
       modelAlias: authoringModel.id,
       credentialId: authoringModel.credentialId,
+    });
+    expect(fixture.optimizationRuns).toHaveLength(1);
+    expect(fixture.optimizationRuns[0]).toMatchObject({
+      modelAlias: authoringModel.id,
+      skill: fixture.skills().find((skill) => skill.id === SKILL_AUTHORING_SKILL_ID),
+      canvas: { nodes: [expect.objectContaining({ type: 'text' })] },
     });
     const promptDocument = submitted.promptDocument as PromptDocument;
     const block = promptDocument.blocks[0]!;
@@ -1475,10 +867,7 @@ test('工作台 AI 升级：失败终态保留原草稿且不自动重发 POST',
   };
   fixture.skills().push(source);
   await page.goto(`/projects/${project.id}`);
-  const panel = await editor(page);
-  await panel.getByRole('button', { name: 'Skill 配置', exact: true }).click();
-  await page.getByRole('button', { name: '技能工作台', exact: true }).click();
-  const workbench = page.getByRole('dialog', { name: 'Skill 工作台', exact: true });
+  const workbench = await openSkillWorkbench(page);
   await workbench.getByRole('button', { name: source.name, exact: true }).click();
   const instruction = workbench.getByRole('textbox', { name: '指令', exact: true });
   await expect(instruction).toHaveValue(source.instruction);
@@ -1489,6 +878,7 @@ test('工作台 AI 升级：失败终态保留原草稿且不自动重发 POST',
   await assistant.getByRole('button', { name: '生成升级预览', exact: true }).click();
   const alert = assistant.getByRole('alert');
   await expect(alert).toHaveText(failure);
+  await alert.scrollIntoViewIfNeeded();
   const alertGeometry = await alert.evaluate((element) => {
     const style = getComputedStyle(element);
     const scrollport = element.closest('.skill-authoring-assistant');
@@ -1576,10 +966,7 @@ test('应用内 Skill 目录保留三十四项及原有顺序并提供匹配版�
     category: '人物与场景',
   });
   await page.goto('/projects/' + project.id);
-  const panel = await editor(page);
-  await panel.getByRole('button', { name: 'Skill 配置', exact: true }).click();
-  await page.getByRole('button', { name: '技能工作台', exact: true }).click();
-  const workbench = page.getByRole('dialog', { name: 'Skill 工作台', exact: true });
+  const workbench = await openSkillWorkbench(page);
   for (const skill of fixture.skills()) {
     await workbench.getByRole('button', { name: skill.name, exact: true }).click();
     const chinese = workbench.getByRole('region', { name: '指令中文说明' });

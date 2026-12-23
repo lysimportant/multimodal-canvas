@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from './fixtures/test-app';
 import { TestAuthContext } from './fixtures/auth-session';
 import { signHs256Jwt } from './auth';
+import { NewApiAccountService } from './newapi-account-service';
 
 beforeEach(() => {
   vi.stubEnv('NODE_ENV', 'test');
@@ -11,6 +12,62 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs());
 
 describe('New API 身份建立后的会话路由', () => {
+  it('建立登录事务时默认返回画布入口，并保留明确的站内目标', async () => {
+    const context = new TestAuthContext();
+    const returnPaths: string[] = [];
+    const webUrl = 'https://canvas.example.test';
+    const service = new NewApiAccountService({
+      prisma: {
+        newApiLoginTransaction: {
+          create: async ({ data }: { data: { returnPath: string } }) => {
+            returnPaths.push(data.returnPath);
+          },
+        },
+      },
+      client: {
+        options: { redirectUri: `${webUrl}/v1/auth/newapi/callback` },
+        authorizeUrl: () => 'https://newapi.example.test/authorize',
+      },
+      keyring: { encrypt: () => 'synthetic-encrypted-verifier' },
+      auth: context.auth,
+      webUrl,
+    } as unknown as ConstructorParameters<typeof NewApiAccountService>[0]);
+    const app = buildApp({ logger: false, newApiAccount: service, ...context.appOptions });
+    try {
+      const targets = [
+        undefined,
+        '/',
+        '/studio?code=synthetic',
+        '/workspace',
+        '/workspace?create=1',
+        '/projects/project-1',
+        '/settings?project=project-1',
+        '/admin/users',
+        'https://other.example.test',
+        '/auth/login',
+      ];
+      for (const next of targets) {
+        const search = next === undefined ? '' : `?${new URLSearchParams({ next })}`;
+        const response = await app.inject({ method: 'GET', url: `/v1/auth/newapi/start${search}` });
+        expect(response.statusCode).toBe(302);
+      }
+      expect(returnPaths).toEqual([
+        '/',
+        '/',
+        '/studio',
+        '/workspace',
+        '/workspace?create=1',
+        '/projects/project-1',
+        '/settings?project=project-1',
+        '/admin/users',
+        '/',
+        '/',
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
   it.each(['test', 'production'])(
     '%s 环境拒绝无持久会话的旧 JWT，用户适配器不能绕过',
     async (environment) => {

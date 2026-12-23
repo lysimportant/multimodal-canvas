@@ -43,10 +43,10 @@ type NavigationItem = {
 /** 保留公共入口顺序，管理员设置入口在渲染时按账户权限过滤。 */
 const navigationItems: NavigationItem[] = [
   {
-    id: 'home',
-    label: '主页',
-    description: '了解产品与生成能力',
-    href: appPaths.home,
+    id: 'studio',
+    label: '控制台',
+    description: 'LoveTV 工作台、制图与短漫剧直出',
+    href: appPaths.studio,
     icon: Home,
   },
   {
@@ -218,9 +218,9 @@ export function AppNavigation({
           </Button>
           <AppLink
             className="mc-navigation-brand"
-            to={appPaths.withProject(appPaths.home, returnProjectId)}
+            to={appPaths.home}
             aria-label="LoveTV 主页"
-            onClick={handleNavigation(appPaths.withProject(appPaths.home, returnProjectId))}
+            onClick={handleNavigation(appPaths.home)}
           >
             <img
               className="mc-navigation-brand-mark"

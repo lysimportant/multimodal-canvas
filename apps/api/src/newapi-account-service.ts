@@ -1651,15 +1651,15 @@ function digest(value: string): string {
 /** 登录仅返回已知业务路径；丢弃外站、认证页循环和任意敏感查询参数。 */
 function loginReturnPath(value: string | undefined, webUrl: string): string {
   if (!value || !value.startsWith('/') || value.startsWith('//') || /[\\\u0000-\u001f]/.test(value))
-    return '/workspace';
+    return '/';
   const target = new URL(value, webUrl);
   if (
     target.origin !== new URL(webUrl).origin ||
-    !/^\/(?:workspace|settings|resources|runs|contact|projects\/[A-Za-z0-9_-]+|admin(?:\/(?:resources|runs|audit|system|users\/[A-Za-z0-9_-]+\/resources))?)$/.test(
+    !/^\/(?:studio|workspace|settings|resources|runs|logs|contact|projects\/[A-Za-z0-9_-]+|admin(?:\/(?:resources|runs|audit|system|users(?:\/[A-Za-z0-9_-]+(?:\/resources)?)?))?)?$/.test(
       target.pathname,
     )
   )
-    return '/workspace';
+    return '/';
   const query = new URLSearchParams();
   if (target.pathname === '/workspace' && target.searchParams.get('create') === '1')
     query.set('create', '1');

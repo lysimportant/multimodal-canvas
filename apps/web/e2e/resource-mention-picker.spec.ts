@@ -3,7 +3,6 @@ import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import {
   canvasDocumentSchema,
-  PROMPT_SKILLS,
   type Asset,
   type CanvasDocument,
   type PromptDocument,
@@ -292,6 +291,7 @@ async function installFixture(
     if (message.type() === 'error') errors.push(message.text());
   });
   await page.addInitScript(() => {
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
     const audit: ReferenceCameraAudit = { requests: [], tracks: [] };
     Object.assign(window, { __referenceCameraAudit: audit });
     // 不保留原始 getUserMedia，任何相机请求都只能得到本页绘制的合成画面。
@@ -381,6 +381,8 @@ async function installFixture(
       return route.abort('blockedbyclient');
     }
     apiRequests.push({ method, path });
+    if (method === 'GET' && path === '/v1/account/newapi')
+      return json(route, { account: { status: 'unlinked', groups: [], links: {} } });
     if (method === 'POST' && path === '/v1/assets/uploads/init') {
       const metadata = request.postDataJSON() as ReferenceUpload['metadata'];
       if (
@@ -1734,7 +1736,7 @@ test('资源预览由库模态承载，关闭后焦点回到原资源', async ({
 test('设置、Skill 和生成说明模态保留业务布局及嵌套关闭语义', async ({ page, baseURL }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const fixture = await installFixture(page, baseURL);
-  await page.route('**/v1/account/newapi', (route) =>
+  await page.route(/\/v1\/account\/newapi(?:\/sync)?$/, (route) =>
     json(route, {
       account: {
         issuer: 'https://provider.example.test',
@@ -1770,7 +1772,8 @@ test('设置、Skill 和生成说明模态保留业务布局及嵌套关闭语�
   await settings.getByRole('button', { name: '关闭设置', exact: true }).click();
   await expect(settings).toHaveCount(0);
 
-  await page.getByRole('button', { name: '技能工作台', exact: true }).first().click();
+  await accountTrigger.hover();
+  await accountMenu.getByRole('menuitem', { name: '技能工作台', exact: true }).click();
   const skills = page.getByRole('dialog', { name: 'Skill 工作台', exact: true });
   await expect(skills).toHaveCSS('display', 'inline-flex');
   await expect(skills).toHaveCSS('width', '1408px');
@@ -1792,7 +1795,8 @@ test('设置、Skill 和生成说明模态保留业务布局及嵌套关闭语�
   await expect(skills).toHaveCount(0);
 
   const { node } = await openQuickEditor(page);
-  await node.getByRole('button', { name: '查看生成提示词：资源引用节点', exact: true }).click();
+  await node.getByRole('button', { name: '查看节点信息', exact: true }).click();
+  await page.getByRole('button', { name: '查看生成提示词：资源引用节点', exact: true }).click();
   const prompt = page.getByRole('dialog', { name: '生成提示词', exact: true });
   await expect(prompt).toHaveCSS('display', 'inline-flex');
   await expect(prompt).toHaveCSS('width', '800px');
@@ -1869,8 +1873,18 @@ test('组件库菜单和外观标签独占键盘，不删除节点或穿透撤�
   expect(fixture.errors).toEqual([]);
 });
 
-test('节点输入区数量样式统一，Skill 同行悬浮且不撑大节点', async ({ page, baseURL }, testInfo) => {
-  const fixture = await installFixture(page, baseURL);
+test('快捷和完整编辑器保留生成动作，缩放和编辑提示词不改变节点尺寸', async ({
+  page,
+  baseURL,
+}, testInfo) => {
+  const canvas = initialCanvas();
+  const data = canvas.nodes[0]!.data;
+  data.generationCount = 3;
+  for (const block of data.promptDocument!.blocks) {
+    if (block.type === 'mention') block.inline = true;
+  }
+  const originalDocument = structuredClone(data.promptDocument!);
+  const fixture = await installFixture(page, baseURL, canvas);
   let generationRequests = 0;
   page.on('request', (request) => {
     if (
@@ -1881,231 +1895,64 @@ test('节点输入区数量样式统一，Skill 同行悬浮且不撑大节点',
   });
   await page.goto('/projects/' + project.id);
   const { node, editor } = await openQuickEditor(page);
-  const originalBounds = await node.boundingBox();
+  const originalBounds = (await node.boundingBox())!;
   for (const viewport of [
     { width: 1440, height: 900 },
     { width: 1024, height: 768 },
   ]) {
     await page.setViewportSize(viewport);
-    const count = editor.getByRole('combobox', { name: '生成数量：1份' });
-    const skill = editor.getByRole('button', { name: 'Skill 配置', exact: true });
-    await expect(count).toBeVisible();
-    // 节点下方空间有限时，只滚动已有编辑区，不改变节点外框。
-    await skill.scrollIntoViewIfNeeded();
-    await expect(skill).toBeInViewport();
-    const skillBounds = (await skill.boundingBox())!;
-    const visibleEditor = (await editor.boundingBox())!;
-    // 缩放后的原生滚动边界可能舍入不足一个屏幕像素，不能误判为按钮被遮挡。
-    expect(skillBounds.x).toBeGreaterThanOrEqual(Math.max(0, visibleEditor.x) - 1);
-    expect(skillBounds.y).toBeGreaterThanOrEqual(Math.max(0, visibleEditor.y) - 1);
-    expect(skillBounds.x + skillBounds.width).toBeLessThanOrEqual(
-      Math.min(viewport.width, visibleEditor.x + visibleEditor.width) + 1,
+    await expect(editor.getByRole('combobox', { name: /^模型：/ })).toBeVisible();
+    await expect(editor.getByRole('combobox', { name: /^生成数量/ })).toHaveCount(0);
+    await expect(editor.getByRole('button', { name: /^Skill/ })).toHaveCount(0);
+    const run = editor.getByRole('button', { name: '生成', exact: true });
+    await run.scrollIntoViewIfNeeded();
+    await expect(run).toBeInViewport({ ratio: 1 });
+    const runBounds = (await run.boundingBox())!;
+    const editorBounds = (await editor.boundingBox())!;
+    expect(runBounds.x).toBeGreaterThanOrEqual(editorBounds.x - 1);
+    expect(runBounds.x + runBounds.width).toBeLessThanOrEqual(
+      Math.min(viewport.width, editorBounds.x + editorBounds.width) + 1,
     );
-    expect(skillBounds.y + skillBounds.height).toBeLessThanOrEqual(
-      Math.min(viewport.height, visibleEditor.y + visibleEditor.height) + 1,
-    );
-    const layout = await editor.evaluate((element) => {
-      const model = element.querySelector('.node-quick-editor-select-group .ant-select')!;
-      const quantity = element.querySelector('.node-quick-editor-generation-count .ant-select')!;
-      const controls = element.querySelector(
-        '.node-quick-editor-controls:not(.node-quick-editor-topbar)',
-      )!;
-      const trigger = element.querySelector('.prompt-skill-trigger')!;
-      const shape = (target: Element) => {
-        const style = getComputedStyle(target);
-        return {
-          height: target.getBoundingClientRect().height,
-          radius: style.borderRadius,
-          background: style.backgroundColor,
-          fontSize: style.fontSize,
-        };
-      };
-      return {
-        model: shape(model),
-        quantity: shape(quantity),
-        skillWidth: trigger.getBoundingClientRect().width,
-        skillTop: trigger.getBoundingClientRect().top,
-        modelTop: model.getBoundingClientRect().top,
-        quantityTop: quantity.getBoundingClientRect().top,
-        inControls: controls.contains(trigger),
-        overflow: element.scrollWidth > element.clientWidth,
-      };
-    });
-    expect(layout.quantity).toEqual(layout.model);
-    expect(layout.skillWidth).toBeLessThan(100);
-    expect(layout.inControls).toBe(true);
-    expect(layout.skillTop).toBeCloseTo(layout.quantityTop, 0);
-    expect(layout.overflow).toBe(false);
+    expect(
+      await editor.evaluate((element) => element.scrollWidth - element.clientWidth),
+    ).toBeLessThanOrEqual(1);
     await page.screenshot({
       path: testInfo.outputPath(`node-controls-${viewport.width}.png`),
       animations: 'disabled',
     });
-    const editorBounds = await editor.boundingBox();
-    await skill.hover();
-    const configuration = page.getByRole('group', { name: 'Skill 配置', exact: true });
-    await expect(configuration).toBeInViewport({ ratio: 1 });
-    await expect(editor.getByRole('group', { name: 'Skill 配置', exact: true })).toHaveCount(0);
-    expect((await editor.boundingBox())!.height).toBeCloseTo(editorBounds!.height, 0);
-    await page.screenshot({
-      path: testInfo.outputPath(`node-controls-hover-${viewport.width}.png`),
-      animations: 'disabled',
-    });
-    await expect(
-      configuration.getByRole('combobox', { name: '提示词 Skill', exact: true }),
-    ).toBeVisible();
-    await page.keyboard.press('Escape');
-    await expect(configuration).toBeHidden();
   }
-  await editor.getByRole('combobox', { name: '生成数量：1份' }).click();
-  const options = page.getByRole('listbox', { name: '生成数量选项' });
-  await expect(options.getByRole('option')).toHaveCount(20);
-  await options.getByRole('option', { name: '3份', exact: true }).click();
-  await expect(editor.getByRole('combobox', { name: '生成数量：3份' })).toBeVisible();
-  await page.keyboard.press('Control+s');
-  await expect
-    .poll(
-      () =>
-        fixture.canvas().nodes.find((entry) => entry.id === 'resource-mention-node')?.data
-          .generationCount,
-    )
-    .toBe(3);
-  await page.reload();
-  await openQuickEditor(page);
-  await expect(editor.getByRole('combobox', { name: '生成数量：3份' })).toBeVisible();
-  await editor.getByRole('button', { name: '打开完整编辑器' }).click();
-  const dialog = page.getByRole('dialog');
-  await expect(dialog.getByRole('combobox', { name: '生成数量：3份' })).toBeVisible();
-  await expect(dialog.getByRole('button', { name: 'Skill 配置', exact: true })).toBeVisible();
-  await expect(page.getByRole('group', { name: 'Skill 配置', exact: true })).toHaveCount(0);
-  await expect(dialog).toBeVisible();
-  await page.screenshot({
-    path: testInfo.outputPath('node-controls-dialog.png'),
-    animations: 'disabled',
-  });
-  await dialog.getByRole('button', { name: '关闭编辑器' }).click();
-  const finalBounds = await node.boundingBox();
-  expect(finalBounds!.width).toBeCloseTo(originalBounds!.width, 0);
-  expect(finalBounds!.height).toBeCloseTo(originalBounds!.height, 0);
-  expect(generationRequests).toBe(0);
-  expect(fixture.errors).toEqual([]);
-});
 
-test('Skill 优化预览在悬浮卡片和完整编辑器中可编辑，关闭后保留结果且不撑开输入区', async ({
-  page,
-  baseURL,
-}, testInfo) => {
-  await page.setViewportSize({ width: 1440, height: 900 });
-  const fixture = await installFixture(page, baseURL);
-  const source = structuredClone(fixture.canvas().nodes[0]!.data.promptDocument!);
-  const skill = PROMPT_SKILLS[0]!;
-  let submissions = 0;
-  await page.route('**/v1/prompt-skills', (route) => json(route, { skills: [skill] }));
-  await page.route('**/v1/**/prompt-optimizations', async (route) => {
-    const body = route.request().postDataJSON();
-    submissions++;
-    expect(body.promptDocument).toEqual(source);
-    return json(route, {
-      optimization: {
-        runId: 'synthetic-bottom-skill',
-        nodeId: body.nodeId,
-        skillId: skill.id,
-        skillVersion: skill.version,
-        status: 'succeeded',
-        modelAlias: 'mock-text',
-        promptDocument: {
-          ...source,
-          blocks: source.blocks.map((block: PromptDocument['blocks'][number]) =>
-            block.type === 'text' ? { ...block, text: '优化后：' + block.text } : block,
-          ),
-        },
-      },
-    });
-  });
-  await page.goto('/projects/' + project.id);
-  const { node, editor } = await openQuickEditor(page);
-  const nodeBounds = await node.boundingBox();
-  const editorBounds = await editor.boundingBox();
-  const trigger = editor.getByRole('button', { name: 'Skill 配置', exact: true });
-  await trigger.hover();
-  const configuration = page.getByRole('group', { name: 'Skill 配置', exact: true });
-  await configuration.getByRole('combobox', { name: '提示词 Skill', exact: true }).click();
-  await page.getByRole('option', { name: skill.name, exact: true }).click();
-  await configuration.getByRole('button', { name: '优化提示词', exact: true }).click();
-  const preview = configuration.getByRole('group', { name: '优化预览', exact: true });
-  await expect(preview).toBeVisible();
-  await preview.getByRole('textbox', { name: '优化文字 1', exact: true }).click();
-  await page.keyboard.press('Tab');
-  await expect(preview.getByRole('textbox', { name: '优化文字 3', exact: true })).toBeFocused();
-  await page.keyboard.press('Tab');
-  await expect(preview.getByRole('textbox', { name: '优化文字 5', exact: true })).toBeFocused();
-  await page.keyboard.press('Tab');
-  await expect(preview.getByRole('button', { name: '丢弃', exact: true })).toBeFocused();
-  await page.keyboard.press('Tab');
-  await expect(preview.getByRole('button', { name: '应用', exact: true })).toBeFocused();
-  await expect(configuration).toBeVisible();
-  await expect(editor.locator('.prompt-skill-preview')).toHaveCount(0);
-  expect((await editor.boundingBox())!.height).toBeCloseTo(editorBounds!.height, 0);
-  expect((await node.boundingBox())!.height).toBeCloseTo(nodeBounds!.height, 0);
-  await configuration.getByRole('button', { name: '应用', exact: true }).scrollIntoViewIfNeeded();
-  await page.screenshot({
-    path: testInfo.outputPath('inline-skill-preview.png'),
-    animations: 'disabled',
-  });
-  await expect
-    .poll(() => readPromptText(editor.getByRole('textbox', { name: '提示词', exact: true })))
-    .not.toMatch(/优化后/);
-  await page.keyboard.press('Escape');
-  await expect(configuration).toBeHidden();
-  await expect(trigger).toHaveAttribute('aria-description', '优化预览待应用');
-  await trigger.hover();
-  await expect(configuration.getByRole('group', { name: '优化预览', exact: true })).toBeVisible();
-  await configuration.getByRole('textbox', { name: '优化文字 1', exact: true }).click();
-  await trigger.click();
-  await expect(configuration).toBeHidden();
-  await trigger.click();
-  await expect(configuration.getByRole('group', { name: '优化预览', exact: true })).toBeVisible();
-  await page.keyboard.press('Escape');
-  await expect(configuration).toBeHidden();
   await editor.getByRole('button', { name: '打开完整编辑器' }).click();
-  const dialog = page.getByRole('dialog');
+  const dialog = page.getByRole('dialog', { name: '资源引用节点 · 编辑设置', exact: true });
   await expect(dialog).toBeVisible();
-  await expect(page.getByRole('group', { name: 'Skill 配置', exact: true })).toHaveCount(0);
-  const dialogPreview = dialog.getByRole('group', { name: '优化预览', exact: true });
-  await expect(dialogPreview).toBeVisible();
-  const dialogHeight = await dialog.evaluate((element) => element.clientHeight);
-  const dialogPreviewText = dialogPreview.getByRole('textbox', {
-    name: '优化文字 1',
-    exact: true,
-  });
-  await expect(dialogPreviewText).toBeEditable();
-  await dialogPreviewText.fill('优化后：完整编辑器 ');
-  await expect(dialogPreview).toHaveCount(1);
-  await expect(dialog.locator('.node-quick-editor-dialog-body .prompt-skill-preview')).toHaveCount(
-    1,
-  );
-  expect(await dialog.evaluate((element) => element.clientHeight)).toBe(dialogHeight);
-  await dialogPreview.getByRole('button', { name: '应用', exact: true }).scrollIntoViewIfNeeded();
-  await page.screenshot({
-    path: testInfo.outputPath('dialog-skill-preview.png'),
-    animations: 'disabled',
-  });
-  await dialogPreview.getByRole('button', { name: '应用', exact: true }).click();
-  await expect
-    .poll(() => readPromptText(dialog.getByRole('textbox', { name: '提示词', exact: true })))
-    .toMatch(/完整编辑器/);
-  await expect(dialogPreview).toHaveCount(0);
-  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole('combobox', { name: /^生成数量/ })).toHaveCount(0);
+  await expect(dialog.getByRole('button', { name: /^Skill/ })).toHaveCount(0);
+  await expect(dialog.getByRole('button', { name: '生成', exact: true })).toBeInViewport();
+  const prompt = dialog.getByRole('textbox', { name: '提示词', exact: true });
+  await prompt.press('Control+End');
+  await page.keyboard.insertText('，继续编辑');
+  await expect.poll(() => readPromptText(prompt)).toContain('继续编辑');
   await dialog.getByRole('button', { name: '关闭编辑器' }).click();
+  const finalBounds = (await node.boundingBox())!;
+  expect(finalBounds.width).toBeCloseTo(originalBounds.width, 0);
+  expect(finalBounds.height).toBeCloseTo(originalBounds.height, 0);
+
   await page.keyboard.press('Control+s');
   await expect
-    .poll(() => fixture.canvas().nodes[0]!.data.promptDocument?.blocks[0])
-    .toEqual({ type: 'text', text: '优化后：完整编辑器 ' });
+    .poll(() => fixture.canvas().nodes[0]!.data.promptDocument?.blocks.at(-1))
+    .toEqual({ type: 'text', text: ' 收尾，继续编辑' });
+  expect(fixture.canvas().nodes[0]!.data.generationCount).toBe(3);
   expect(
     fixture
       .canvas()
       .nodes[0]!.data.promptDocument?.blocks.filter((block) => block.type === 'mention'),
-  ).toEqual(source.blocks.filter((block) => block.type === 'mention'));
-  expect(submissions).toBe(1);
+  ).toEqual(originalDocument.blocks.filter((block) => block.type === 'mention'));
+  await page.reload();
+  const { editor: restored } = await openQuickEditor(page);
+  await expect
+    .poll(() => readPromptText(restored.getByRole('textbox', { name: '提示词', exact: true })))
+    .toContain('继续编辑');
+  expect(generationRequests).toBe(0);
   expect(fixture.errors).toEqual([]);
 });
 

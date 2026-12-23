@@ -758,6 +758,7 @@ async function findClearCanvasConfirmation() {
 }
 
 async function renderCanvas() {
+  await import('./CanvasApplication');
   const user = userEvent.setup();
   // userEvent installs its own Clipboard stub; replace it with the test spy
   // while keeping the text value across separate canvas instances.
@@ -766,6 +767,27 @@ async function renderCanvas() {
   await screen.findByRole('button', { name: '新建文字生成节点' });
   await waitFor(() => expect(screen.getByRole('application')).toBeInTheDocument());
   return { user };
+}
+
+function seedBatchNode(mediaType: 'text' | 'image', generationCount: number, prompt?: string) {
+  const label = mediaType === 'text' ? '文字生成节点' : '图片生成节点';
+  canvas.nodes = [
+    {
+      id: 'batch-root',
+      type: mediaType,
+      position: { x: 500, y: 180 },
+      data: {
+        label,
+        mediaType,
+        mode: 'generate',
+        modelAlias: mediaType === 'text' ? 'text-model' : 'image-edit-model',
+        credentialId: modelCredentialId,
+        generationCount,
+        prompt,
+      },
+    },
+  ];
+  return label;
 }
 
 /** 桌面节点操作收纳在右侧复合按钮内，按实际悬停路径访问。 */
@@ -1046,12 +1068,12 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     expect(canvas.nodes[0]!.data.credentialId).toBe(modelCredentialId);
   });
 
-  it('在根路径显示主页且不会自动创建项目', async () => {
+  it('已登录访问根路径直接打开现有画布', async () => {
+    await import('./CanvasApplication');
     window.history.replaceState(null, '', '/');
-    render(createElement(App));
+    await renderCanvas();
 
-    expect(await screen.findByRole('heading', { name: 'LoveTV' })).toBeVisible();
-    expect(screen.getByRole('link', { name: /进入工作台/ })).toHaveAttribute('href', '/workspace');
+    expect(window.location.pathname).toBe(`/projects/${project.id}`);
     expect(
       fetchMock.mock.calls.some(
         ([input, init]) => String(input).includes('/v1/projects') && init?.method === 'POST',
@@ -1536,27 +1558,21 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
       }
       return originalFetch(input, init);
     });
+    const label = seedBatchNode('image', 2);
     const { user } = await renderCanvas();
     await addReferenceAsset(user);
-    await user.click(screen.getByRole('button', { name: '新建图片生成节点' }));
     const source = findNodeByLabel('reference.png')!;
-    const root = findNodeByLabel('图片生成节点')!;
+    const root = findNodeByLabel(label)!;
     const sourceId = source.getAttribute('data-id')!;
     const rootId = root.getAttribute('data-id')!;
     await user.click(handleFor(source, 'output:image'));
-    await user.click(handleFor(root, 'input:content'));
+    await user.click(handleFor(root, 'visual:left'));
     await user.click(root);
     const editor = screen.getByLabelText('图片生成节点生成设置');
     await user.click(within(editor).getByRole('combobox', { name: /^模型：/ }));
     await user.click(screen.getByRole('option', { name: /gpt-image-2\.5-sunburst/ }));
     await user.type(within(editor).getByRole('textbox', { name: '提示词' }), 'Use @ref');
     await user.click(screen.getByRole('option', { name: /reference.png/ }));
-    await user.click(within(editor).getByRole('combobox', { name: /^生成数量：/ }));
-    await user.click(
-      within(await screen.findByRole('listbox', { name: '生成数量选项' })).getByRole('option', {
-        name: '2份',
-      }),
-    );
     expect(nodeRunRequestCounts.size).toBe(0);
     await user.click(within(editor).getByRole('button', { name: '生成' }));
     await screen.findByText('已完成 2 份生成');
@@ -1705,18 +1721,12 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
   });
 
   it('数量为 3 时分别运行并保存卡牌归属，展开状态可以持久化', async () => {
+    const label = seedBatchNode('text', 3, 'Create three independent drafts.');
     const { user } = await renderCanvas();
-    await user.click(screen.getByRole('button', { name: '新建文字生成节点' }));
-    const editor = await fillSelectedPrompt(user, 'Create three independent drafts.');
-    const quantity = within(editor).getByRole('combobox', { name: /^生成数量：/ });
-    expect(quantity).toHaveAccessibleName('生成数量：1份');
-    await user.click(quantity);
-    await user.click(
-      within(await screen.findByRole('listbox', { name: '生成数量选项' })).getByRole('option', {
-        name: '3份',
-      }),
-    );
-    expect(quantity).toHaveAccessibleName('生成数量：3份');
+    await user.click(findNodeByLabel(label)!);
+    const editor = await screen.findByRole('region', { name: `${label}生成设置` });
+    expect(within(editor).queryByRole('combobox', { name: /^生成数量/ })).not.toBeInTheDocument();
+    expect(within(editor).queryByRole('button', { name: /^Skill/ })).not.toBeInTheDocument();
     await user.click(within(editor).getByRole('button', { name: '生成' }));
     await screen.findByText('已完成 3 份生成');
     expect(flowNodes()).toHaveLength(3);
@@ -1743,15 +1753,10 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
   it.each(['断网', 'HTTP 400'] as const)(
     '批量提交%s后停止后续 POST，保留已提交结果且不自动重试',
     async (failure) => {
+      const label = seedBatchNode('text', 3, 'Create independent drafts.');
       const { user } = await renderCanvas();
-      await user.click(screen.getByRole('button', { name: '新建文字生成节点' }));
-      const editor = await fillSelectedPrompt(user, 'Create independent drafts.');
-      await user.click(within(editor).getByRole('combobox', { name: /^生成数量：/ }));
-      await user.click(
-        within(await screen.findByRole('listbox', { name: '生成数量选项' })).getByRole('option', {
-          name: '3份',
-        }),
-      );
+      await user.click(findNodeByLabel(label)!);
+      const editor = await screen.findByRole('region', { name: `${label}生成设置` });
       const originalFetch = fetchMock.getMockImplementation()!;
       let attempts = 0;
       fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1774,15 +1779,10 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
   );
 
   it('批量首份请求等待期间禁止撤销新增节点，完成后仍可撤销批量创建', async () => {
+    const label = seedBatchNode('text', 3, 'Create independent drafts.');
     const { user } = await renderCanvas();
-    await user.click(screen.getByRole('button', { name: '新建文字生成节点' }));
-    const editor = await fillSelectedPrompt(user, 'Create independent drafts.');
-    await user.click(within(editor).getByRole('combobox', { name: /^生成数量：/ }));
-    await user.click(
-      within(await screen.findByRole('listbox', { name: '生成数量选项' })).getByRole('option', {
-        name: '3份',
-      }),
-    );
+    await user.click(findNodeByLabel(label)!);
+    const editor = await screen.findByRole('region', { name: `${label}生成设置` });
     const originalFetch = fetchMock.getMockImplementation()!;
     let releaseFirst!: () => void;
     const firstRequest = new Promise<void>((resolve) => {
@@ -1815,15 +1815,10 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
   });
 
   it('批量首份请求等待期间禁止删除首节点，完成后可正常删除', async () => {
+    const label = seedBatchNode('text', 3, 'Create independent drafts.');
     const { user } = await renderCanvas();
-    await user.click(screen.getByRole('button', { name: '新建文字生成节点' }));
-    const editor = await fillSelectedPrompt(user, 'Create independent drafts.');
-    await user.click(within(editor).getByRole('combobox', { name: /^生成数量：/ }));
-    await user.click(
-      within(await screen.findByRole('listbox', { name: '生成数量选项' })).getByRole('option', {
-        name: '3份',
-      }),
-    );
+    await user.click(findNodeByLabel(label)!);
+    const editor = await screen.findByRole('region', { name: `${label}生成设置` });
     const originalFetch = fetchMock.getMockImplementation()!;
     let releaseFirst!: () => void;
     const firstResponse = new Promise<void>((resolve) => {

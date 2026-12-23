@@ -93,7 +93,8 @@ async function installFixture(
           mode: 'generate',
           modelAlias: model.id,
           credentialId: model.credentialId,
-          parameters: { aspectRatio: '1:1' },
+          generationCount: 2,
+          parameters: { aspectRatio: '1:1', size: '1024x1024' },
         },
       },
     ],
@@ -125,6 +126,7 @@ async function installFixture(
     createdAt: project.createdAt,
   };
   await page.addInitScript((user) => {
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
     localStorage.setItem('multimodal-canvas:auth-session', JSON.stringify({ user }));
   }, user);
   await page.clock.install();
@@ -145,6 +147,8 @@ async function installFixture(
     }
     if (method === 'GET' && path === '/v1/auth/me')
       return json(route, { user, expiresAt: '2099-01-01T00:00:00.000Z' });
+    if (method === 'GET' && path === '/v1/account/newapi')
+      return json(route, { account: { status: 'unlinked', groups: [], links: {} } });
     if (method === 'GET' && path === '/v1/projects') return json(route, { projects: [project] });
     if (method === 'GET' && path === `/v1/projects/${project.id}`) return json(route, { project });
     if (path === `/v1/projects/${project.id}/canvas`) {
@@ -250,7 +254,7 @@ async function installFixture(
 test.use({ viewport: { width: 1920, height: 1080 }, serviceWorkers: 'block' });
 
 for (const outcome of ['成功', 'HTTP 400', '断网'] as const) {
-  test(`目录仅声明文字提及的图片模型选择两份：${outcome}，不自动重发`, async ({
+  test(`目录仅声明文字提及的图片模型运行两份：${outcome}，不自动重发`, async ({
     page,
     baseURL,
   }, testInfo) => {
@@ -264,15 +268,18 @@ for (const outcome of ['成功', 'HTTP 400', '断网'] as const) {
       `模型：${model.id} · default`,
     );
     const prompt = editor.getByRole('textbox', { name: '提示词', exact: true });
-    await prompt.fill('Use @reference');
+    await prompt.pressSequentially('Use @reference');
     await page.getByRole('option', { name: /reference.jpg/ }).click();
-    await editor.getByRole('combobox', { name: '生成数量：1份' }).click();
-    await page
-      .getByRole('listbox', { name: '生成数量选项' })
-      .getByRole('option', { name: '2份', exact: true })
-      .click();
-    await expect(editor.getByRole('combobox', { name: '生成数量：2份' })).toBeVisible();
-    const expectedPrompt = ((await prompt.textContent()) ?? '').trim();
+    const expectedPrompt = await prompt.evaluate((element) =>
+      Array.from(element.childNodes)
+        .filter(
+          (node) => !(node instanceof HTMLElement && node.hasAttribute('data-inline-reference')),
+        )
+        .map((node) => node.textContent)
+        .join('')
+        .replaceAll('\u200B', '')
+        .trim(),
+    );
     expect(expectedPrompt).toBe('Use');
     expect(fixture.submissions).toEqual([]);
     await editor.getByRole('button', { name: '生成', exact: true }).click();

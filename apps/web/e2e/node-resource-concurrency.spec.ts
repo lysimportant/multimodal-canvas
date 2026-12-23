@@ -156,6 +156,7 @@ async function installFixture(page: Page, baseURL: string | undefined) {
     if (message.type() === 'error') errors.push(`console: ${message.text()}`);
   });
   await page.addInitScript(() => {
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
     localStorage.setItem(
       'multimodal-canvas:auth-session',
       JSON.stringify({
@@ -255,7 +256,10 @@ async function installFixture(page: Page, baseURL: string | undefined) {
           },
         ],
       });
-    if (method === 'GET' && path === '/v1/account/newapi')
+    if (
+      (method === 'GET' && path === '/v1/account/newapi') ||
+      (method === 'POST' && path === '/v1/account/newapi/sync')
+    )
       return json(route, {
         account: {
           issuer: 'https://newapi.example.test',
@@ -266,7 +270,7 @@ async function installFixture(page: Page, baseURL: string | undefined) {
             {
               group: 'alpha',
               credentialId: 'synthetic-node-resource-credential',
-              status: 'ready',
+              status: 'active',
               modelCount: 1,
             },
           ],
@@ -347,6 +351,9 @@ async function installFixture(page: Page, baseURL: string | undefined) {
     runReads,
     assets,
     canvas: () => structuredClone(canvas),
+    setSourceWidth(width: number) {
+      canvas.nodes.find((node) => node.id === 'source-image')!.width = width;
+    },
     canvasReads: () => canvasReads,
     runListReads: () => runListReads,
     /** 释放 A 的响应，不改变服务端运行状态，也不触发第二次 POST。 */
@@ -951,39 +958,23 @@ test('输入长文不撑大节点，只有拖拽手柄后节点与输入面板�
   await screenshot(page, testInfo, 'editor-after-node-resize');
 });
 
-test('最小宽度节点的Skill、数量、生成和新节点按钮仍可同排使用', async ({
-  page,
-  scenario,
-}, testInfo) => {
+test('最小宽度节点的生成和新节点按钮仍可同排使用', async ({ page, scenario }, testInfo) => {
+  scenario.setSourceWidth(180);
   await openProject(page);
   const node = page.locator('.react-flow__node[data-id="source-image"]');
   await node.click({ position: { x: 100, y: 60 } });
   const editor = page.getByRole('region', { name: '源参考图片生成设置', exact: true });
   await expect(editor).toBeVisible();
-  const grip = await node.locator('.react-flow__resize-control.bottom.right').boundingBox();
-  if (!grip) throw new Error('来源节点的缩放手柄不可见');
-  const x = grip.x + grip.width / 2;
-  const y = grip.y + grip.height / 2;
-  await page.mouse.move(x, y);
-  await page.mouse.down();
-  await page.mouse.move(x - 150, y, { steps: 12 });
-  await page.mouse.up();
-  await expect
-    .poll(async () =>
-      Number(await node.evaluate((element) => getComputedStyle(element).width.replace('px', ''))),
-    )
-    .toBeCloseTo(180, 0);
-  const skill = editor.getByRole('button', { name: 'Skill 配置', exact: true });
+  await expect(node).toHaveCSS('width', '180px');
   const run = editor.getByRole('button', { name: '生成', exact: true });
   const fork = editor.getByRole('button', { name: '新节点', exact: true });
-  for (const button of [skill, run, fork]) {
+  for (const button of [run, fork]) {
     await expect(button).toBeVisible();
     const bounds = await button.boundingBox();
     const panel = await editor.boundingBox();
     expect(bounds!.x).toBeGreaterThanOrEqual(panel!.x);
     expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(panel!.x + panel!.width + 1);
   }
-  expect(Math.abs((await skill.boundingBox())!.y - (await run.boundingBox())!.y)).toBeLessThan(1);
   expect(Math.abs((await fork.boundingBox())!.y - (await run.boundingBox())!.y)).toBeLessThan(1);
   expect(
     await editor.evaluate((element) => element.scrollWidth - element.clientWidth),

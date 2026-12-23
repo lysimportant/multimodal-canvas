@@ -1,6 +1,7 @@
 /** 应用可识别的页面；管理页仍需服务端角色与资源权限校验。 */
 export type AppRoute = (
   | { id: 'home'; pathname: '/' }
+  | { id: 'studio'; pathname: '/studio' }
   | { id: 'workspace'; pathname: '/workspace'; createProject?: boolean }
   | { id: 'contact'; pathname: '/contact' }
   | { id: 'share'; pathname: '/share' }
@@ -12,11 +13,12 @@ export type AppRoute = (
   | { id: 'not-found'; pathname: string }
 ) & { /** 离开画布时的返回来源，独立于页面筛选条件。 */ returnProjectId?: string };
 
-export type AppNavigationSection = 'home' | 'workspace' | 'settings';
+export type AppNavigationSection = 'home' | 'studio' | 'workspace' | 'settings';
 
 /** 稳定页面入口，路径参数统一编码。 */
 export const appPaths = {
   home: '/',
+  studio: '/studio',
   workspace: '/workspace',
   contact: '/contact',
   admin: '/admin',
@@ -47,7 +49,12 @@ export const appPaths = {
       return href;
     }
     if (url.origin !== base || !['http:', 'https:'].includes(url.protocol)) return href;
-    if (/^\/projects\/[^/]+\/?$/.test(url.pathname)) return href;
+    if (
+      url.pathname === '/' ||
+      url.pathname === '/studio' ||
+      /^\/projects\/[^/]+\/?$/.test(url.pathname)
+    )
+      return href;
     url.searchParams.set('returnProjectId', projectId);
     if (url.pathname === '/settings') url.searchParams.set('project', projectId);
     return `${url.pathname}${url.search}${url.hash}`;
@@ -107,6 +114,7 @@ export function parseAppRoute(input: string | Pick<Location, 'pathname' | 'searc
 function parseRoutePath(input: Pick<Location, 'pathname' | 'search'>): AppRoute {
   const { pathname, search } = readLocation(input);
   if (pathname === '/') return { id: 'home', pathname: '/' };
+  if (pathname === appPaths.studio) return { id: 'studio', pathname };
   if (pathname === '/workspace')
     return {
       id: 'workspace',
@@ -158,6 +166,7 @@ function parseRoutePath(input: Pick<Location, 'pathname' | 'search'>): AppRoute 
 export function getNavigationSection(route: AppRoute): AppNavigationSection | null {
   if (route.id === 'project') return 'workspace';
   if (
+    route.id === 'home' ||
     route.id === 'contact' ||
     route.id === 'share' ||
     route.id === 'logs' ||

@@ -31,6 +31,7 @@ describe('AppNavigation', () => {
 
     expect(screen.queryByRole('navigation', { name: '主导航' })).not.toBeInTheDocument();
     const brand = screen.getByRole('link', { name: 'LoveTV 主页' });
+    expect(brand).toHaveAttribute('href', '/');
     expect(brand).toHaveTextContent('LoveTV');
     expect(brand.querySelector('img')).toHaveAttribute('src', '/brand/lovetv-mascot.webp');
     expect(brand.querySelector('img')).toHaveAttribute('width', '30');
@@ -38,6 +39,8 @@ describe('AppNavigation', () => {
 
     await user.click(screen.getByRole('button', { name: '打开主菜单' }));
     const drawerNavigation = screen.getByRole('navigation', { name: '菜单导航' });
+    expect(drawerNavigation.querySelector('a')).toHaveAttribute('href', '/studio');
+    expect(drawerNavigation.querySelector('a')).toHaveTextContent('控制台');
     expect(drawerNavigation.querySelector('a[aria-current="page"]')).toHaveTextContent('工作台');
     expect(drawerNavigation.querySelector('a[href^="/settings"]')).toHaveAttribute(
       'href',
@@ -72,7 +75,7 @@ describe('AppNavigation', () => {
 
     await user.click(trigger);
     const dialog = screen.getByRole('dialog', { name: 'LoveTV' });
-    await waitFor(() => expect(screen.getByRole('link', { name: /工作台/ })).toHaveFocus());
+    await waitFor(() => expect(screen.getByRole('link', { name: /^工作台 / })).toHaveFocus());
     expect(window.getComputedStyle(document.body).overflowY).toBe('hidden');
 
     // 模拟抽屉外的页面入口，焦点循环由 Drawer 自身实现。
@@ -112,8 +115,8 @@ describe('AppNavigation', () => {
     await user.click(screen.getByRole('button', { name: '打开主菜单' }));
     await user.click(screen.getByRole('navigation', { name: '菜单导航' }).querySelector('a')!);
 
-    expect(onNavigate).toHaveBeenCalledWith('/', expect.anything());
-    expect(window.location.pathname).toBe('/');
+    expect(onNavigate).toHaveBeenCalledWith('/studio', expect.anything());
+    expect(window.location.pathname).toBe('/studio');
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
@@ -153,6 +156,7 @@ describe('AppNavigation', () => {
   });
 
   it('opens all existing themes on hover and supports keyboard selection', async () => {
+    useWorkspacePreferences.getState().setCanvasTheme('eye-care');
     // jsdom 没有布局；仅为本测试提供可见尺寸，让库自己的焦点循环生效。
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
       new DOMRect(0, 0, 100, 32),

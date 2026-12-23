@@ -1,7 +1,7 @@
 import '@testing-library/jest-dom/vitest';
 
 import { canvasDocumentSchema } from '@multimodal-canvas/domain';
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -34,7 +34,7 @@ function makeAccountActions(overrides: Partial<AccountActions> = {}): AccountAct
 
 describe('HomePage', () => {
   beforeEach(() => {
-    window.history.replaceState(null, '', '/');
+    window.history.replaceState(null, '', '/studio');
     window.localStorage.clear();
     window.scrollTo = vi.fn();
     clearAuthSession();
@@ -63,10 +63,9 @@ describe('HomePage', () => {
     );
 
     expect(screen.getByRole('heading', { level: 1, name: 'LoveTV' })).toBeVisible();
-    expect(screen.getByRole('link', { name: 'LoveTV 主页' }).querySelector('img')).toHaveAttribute(
-      'src',
-      '/brand/lovetv-mascot.webp',
-    );
+    const brand = screen.getByRole('link', { name: 'LoveTV 主页' });
+    expect(brand).toHaveAttribute('href', '/studio');
+    expect(brand.querySelector('img')).toHaveAttribute('src', '/brand/lovetv-mascot.webp');
     expect(screen.getByRole('button', { name: /制图工作台/ })).toBeVisible();
     expect(screen.getByRole('link', { name: '我的项目' })).toHaveAttribute('href', '/workspace');
     expect(screen.getByRole('link', { name: '继续「雨夜短片」' })).toHaveAttribute(
@@ -270,7 +269,7 @@ describe('HomePage', () => {
 
     fireEvent.click(screen.getByRole('link', { name: '我的项目' }));
     expect(onNavigate).toHaveBeenCalledWith('/workspace', expect.anything());
-    expect(window.location.pathname).toBe('/');
+    expect(window.location.pathname).toBe('/studio');
   });
 
   it('supports direct model image generation, temp reference file upload, and inline results when imageStudio is provided', async () => {
@@ -1225,7 +1224,7 @@ describe('HomePage', () => {
     expect(screen.getByTestId('drama-submit-price')).toHaveTextContent('约 750 积分');
   });
 
-  it('displays live pricing on the image studio direct generate button', async () => {
+  it('shows current model pricing in both image workbenches and falls back for MJ and unpriced models', async () => {
     const user = userEvent.setup();
     const imageModel = {
       id: 'gpt-image-2',
@@ -1268,11 +1267,49 @@ describe('HomePage', () => {
       removeJob: vi.fn(),
     };
 
-    render(
-      <AccountProvider value={makeAccountActions()}>
-        <HomePage imageStudio={imageStudio} />
-      </AccountProvider>,
+    const account = makeAccountActions();
+    const renderWorkbench = (studio: HomeImageStudioController) => (
+      <AccountProvider value={account}>
+        <HomePage imageStudio={studio} />
+      </AccountProvider>
     );
+    const { rerender } = render(renderWorkbench(imageStudio));
+
+    const studioPrice = 'home-studio-submit-price';
+    const generate = screen.getByRole('button', { name: '生成图片' });
+    expect(generate).toHaveClass('has-price');
+    expect(within(generate).getByTestId(studioPrice)).toHaveTextContent('10–40积分/张');
+
+    await user.hover(screen.getByRole('button', { name: /选择清晰度/ }));
+    const resolution = await screen.findByRole('group', { name: '清晰度' });
+    await user.click(within(resolution).getByRole('button', { name: /4K/ }));
+    expect(screen.getByTestId(studioPrice)).toHaveTextContent('40 积分');
+    await user.hover(generate);
+    await waitFor(() =>
+      expect(
+        screen.getByText(/使用所选模型直接生成图片 · .*4K 一口价 40 积分 \/ 张/),
+      ).toBeVisible(),
+    );
+
+    const mjModel = {
+      ...imageModel,
+      id: 'midjourney-v8',
+      name: 'Midjourney',
+      pricingSummary: { ...imageModel.pricingSummary, headline: '35 积分 / 张' },
+    };
+    rerender(renderWorkbench({ ...imageStudio, models: [mjModel], selectedModel: mjModel }));
+    expect(screen.queryByRole('button', { name: /选择清晰度/ })).not.toBeInTheDocument();
+    expect(screen.getByTestId(studioPrice)).toHaveTextContent('35 积分');
+
+    const unpricedModel = { ...imageModel, pricingSummary: undefined };
+    rerender(
+      renderWorkbench({ ...imageStudio, models: [unpricedModel], selectedModel: unpricedModel }),
+    );
+    expect(generate).toBeEnabled();
+    expect(generate).not.toHaveClass('has-price');
+    expect(within(generate).queryByTestId(studioPrice)).not.toBeInTheDocument();
+
+    rerender(renderWorkbench(imageStudio));
 
     const railNav = screen.getByRole('navigation', { name: '工作台导航' });
     await user.click(within(railNav).getByRole('button', { name: /制图工作台/ }));

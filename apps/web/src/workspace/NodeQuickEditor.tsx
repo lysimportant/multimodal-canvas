@@ -25,7 +25,6 @@ import {
   useRef,
   useState,
   type CSSProperties,
-  type ReactNode,
 } from 'react';
 
 import type {
@@ -92,7 +91,6 @@ import {
   type ImageEditSourcePreview,
 } from './image-edit-source-preview';
 import { useWorkspacePreferences } from '../state/workspace-preferences';
-import { PromptSkillPanel, type PromptSkillPanelProps } from './PromptSkillPanel';
 import { isImeKeyboardEvent } from '../ime';
 import './node-quick-editor.css';
 import './node-quick-editor-layout.css';
@@ -354,11 +352,6 @@ const GPT_56_TEXT_MODEL_ALIAS_PATTERN = /^gpt-5\.6(?:$|[-_.])/;
 export function NodeQuickEditor({
   node,
   projectId,
-  promptSkills,
-  onOpenSkillWorkbench,
-  skillLibraryError,
-  skillLibraryLoading,
-  onPromptSkillChange,
   models,
   busy,
   runControlStore,
@@ -388,7 +381,6 @@ export function NodeQuickEditor({
   connectedAssets = [],
   onConnectedResourceRename,
   onParametersChange,
-  onGenerationCountChange,
   onCompletionActionChange,
   onCompletionTargetNodeIdChange,
   emptyImageNodes = [],
@@ -777,21 +769,16 @@ export function NodeQuickEditor({
   }
   const storedDuration = parameters.duration ?? parameters.seconds ?? parameters.durationSeconds;
   const storedAspectRatio = parameters.aspectRatio ?? parameters.aspect_ratio ?? parameters.ratio;
-  /** 数量选择即时显示；切换节点同步已存值，非法历史值仍阻止运行。 */
-  const [generationCountDraft, setGenerationCountDraft] = useState(
-    String(node.data.generationCount ?? DEFAULT_GENERATION_COUNT),
-  );
   /** 历史空值和秒数原样回显；滑块或显式清除才写回，不在渲染时补默认值。 */
   const [durationDraft, setDurationDraft] = useState(
     storedDuration === undefined ? '' : String(storedDuration),
   );
   useEffect(() => {
-    setGenerationCountDraft(String(node.data.generationCount ?? DEFAULT_GENERATION_COUNT));
-  }, [node.id, node.data.generationCount]);
-  useEffect(() => {
     setDurationDraft(storedDuration === undefined ? '' : String(storedDuration));
   }, [node.id, storedDuration]);
-  const generationCountIssue = isValidGenerationCount(Number(generationCountDraft))
+  const generationCountIssue = isValidGenerationCount(
+    node.data.generationCount ?? DEFAULT_GENERATION_COUNT,
+  )
     ? undefined
     : `生成数量必须为 1 至 ${GENERATION_COUNT_MAX} 的整数`;
   const durationValue = Number(durationDraft);
@@ -1015,7 +1002,6 @@ export function NodeQuickEditor({
       onChange={onInferenceStrengthChange}
       className="node-quick-editor-select-group"
       placement={topPopupPlacement}
-      allowCustomValue
       showOptionValue
     />
   );
@@ -1077,75 +1063,6 @@ export function NodeQuickEditor({
       {!mediaSettingsOpen && <MidjourneyPersonalizationNotice notice={mjPersonalization} />}
     </div>
   );
-
-  /** 与提示词编辑器共用结构化文档，采用时走现有历史和保存回调。 */
-  const skillPanelProps: PromptSkillPanelProps = {
-    nodeId: node.id,
-    projectId,
-    mediaType: node.data.mediaType,
-    promptDocument: node.data.promptDocument ?? {
-      version: 1,
-      blocks: [{ type: 'text', text: node.data.prompt ?? '' }],
-    },
-    skillId: node.data.promptSkillId,
-    skills: promptSkills,
-    skillsLoading: skillLibraryLoading,
-    skillsError: skillLibraryError,
-    onOpenWorkbench: onOpenSkillWorkbench,
-    models,
-    disabled: busy || !onPromptSkillChange || Boolean(skillLibraryError),
-    applyMode: 'direct',
-    onSkillChange: (id) => onPromptSkillChange?.(id),
-    onApply: (document) => {
-      let nextDocument = document;
-      if (showMidjourney && onParametersChange) {
-        let hasAnyBindings = false;
-        let aspectRatio: string | undefined;
-        let mode: 'raw' | 'hd' | 'draft' | 'standard' | undefined;
-        const mjOverrides: Record<string, unknown> = {};
-        const cleanedBlocks = document.blocks.map((block) => {
-          if (block.type !== 'text') return block;
-          const extracted = extractMidjourneyPromptParameters(block.text);
-          if (!extracted.hasBindings) return block;
-          hasAnyBindings = true;
-          if (extracted.aspectRatio !== undefined) aspectRatio = extracted.aspectRatio;
-          Object.assign(mjOverrides, extracted.midjourney);
-          if (extracted.mode !== undefined) mode = extracted.mode;
-          return { ...block, text: extracted.cleanedPrompt };
-        });
-        if (hasAnyBindings) {
-          const next: Record<string, unknown> = { ...parameters };
-          if (aspectRatio !== undefined) applyImageAspectRatio(next, aspectRatio);
-          const existingMj =
-            next.midjourney &&
-            typeof next.midjourney === 'object' &&
-            !Array.isArray(next.midjourney)
-              ? { ...(next.midjourney as Record<string, unknown>) }
-              : {};
-          Object.assign(existingMj, mjOverrides);
-          if (mode !== undefined) {
-            delete existingMj.raw;
-            delete existingMj.resolution;
-            delete existingMj.draft;
-            if (mode === 'raw') existingMj.raw = true;
-            else if (mode === 'hd') existingMj.resolution = 'hd';
-            else if (mode === 'draft') existingMj.draft = true;
-          }
-          if (Object.keys(existingMj).length > 0) next.midjourney = existingMj;
-          else delete next.midjourney;
-          onParametersChange(canonicalImageParameters(next));
-          nextDocument = { ...document, blocks: cleanedBlocks };
-        }
-      }
-      if (onPromptDocumentChange) onPromptDocumentChange(nextDocument);
-      else onPromptChange?.(renderPromptDocument(nextDocument));
-    },
-    onUndo: (document) => {
-      if (onPromptDocumentChange) onPromptDocumentChange(document);
-      else onPromptChange?.(renderPromptDocument(document));
-    },
-  };
-  const skillPanel = <PromptSkillPanel {...skillPanelProps} />;
 
   /** 来源图只读展示：点击缩略图预览，点击名称定位到来源节点。 */
   const sourcePreviewAsset = imageEditSource
@@ -1275,8 +1192,7 @@ export function NodeQuickEditor({
             onChange={(value) => updateImageParameter('size', value)}
           />
           {mediaOptions.hasNativeImageQuality && (
-            <CustomizableParameterGroup
-              key={`${node.id}:${currentModel}`}
+            <ParameterButtonGroup
               label="生成质量"
               value={imageOutputParameters?.quality ?? readNativeImageQuality(parameters) ?? ''}
               options={[{ value: '', label: '未设置' }, ...mediaOptions.quality]}
@@ -1303,8 +1219,7 @@ export function NodeQuickEditor({
             role="group"
             aria-label="媒体参数"
           >
-            <CustomizableParameterGroup
-              key={`${node.id}:${currentModel}`}
+            <ParameterButtonGroup
               label="视频清晰度"
               value={mediaOptions.videoResolutionValue}
               options={mediaOptions.resolution}
@@ -1358,8 +1273,7 @@ export function NodeQuickEditor({
               }
             />
           </label>
-          <CustomizableParameterGroup
-            key={`${node.id}:${currentModel}`}
+          <ParameterButtonGroup
             label="音频格式"
             value={normalizeCurrentOptionValue(parameters.response_format)}
             options={getAudioFormatOptions(parameters.response_format, selectedModel)}
@@ -1672,10 +1586,10 @@ export function NodeQuickEditor({
                 className="video-prompt-auto-match-trigger"
                 onClick={() => void handleAutoMatchReferences()}
                 disabled={busy || !enabled || !onPromptDocumentChange}
-                aria-label="自动匹配资源引用"
+                aria-label="自动引用"
               >
                 <Link2 size={14} aria-hidden="true" />
-                <span>自动匹配资源引用</span>
+                <span>自动引用</span>
               </Button>
             </Tooltip>
             <VideoPromptPreview
@@ -1700,22 +1614,6 @@ export function NodeQuickEditor({
             />
           </>
         )}
-        {skillPanel}
-        <NodeParameterSelect
-          label="生成数量"
-          className="node-quick-editor-generation-count"
-          value={generationCountDraft}
-          options={Array.from({ length: GENERATION_COUNT_MAX }, (_, index) => ({
-            value: String(index + 1),
-            label: `${index + 1}份`,
-          }))}
-          disabled={busy || !onGenerationCountChange}
-          onChange={(value) => {
-            if (value === generationCountDraft) return;
-            setGenerationCountDraft(value);
-            onGenerationCountChange?.(Number(value));
-          }}
-        />
         {canStop ? (
           <Tooltip
             title={
@@ -1925,14 +1823,7 @@ export function NodeQuickEditor({
           }}
           onEscapeKeyDown={(event) => {
             // 子浮层先处理 Escape，不能同时关闭完整编辑器。
-            if (
-              isImeKeyboardEvent(event) ||
-              mediaSettingsOpen ||
-              document.querySelector(
-                '.node-quick-editor-dialog .prompt-skill-trigger[aria-expanded="true"]',
-              )
-            )
-              event.preventDefault();
+            if (isImeKeyboardEvent(event) || mediaSettingsOpen) event.preventDefault();
           }}
           onPointerDown={(event) => event.stopPropagation()}
         >
@@ -2669,7 +2560,6 @@ export function NodeParameterSelect({
   disabled,
   placement = 'topLeft',
   optionLayout = 'list',
-  allowCustomValue = false,
   showOptionValue = false,
   searchable = false,
   groupFilterable = false,
@@ -2685,7 +2575,6 @@ export function NodeParameterSelect({
   disabled?: boolean;
   placement?: SelectProps<string>['placement'];
   optionLayout?: 'list' | 'grid' | 'two-column';
-  allowCustomValue?: boolean;
   /** 推理档位等枚举同时展示原始请求值，保留已有可访问名称。 */
   showOptionValue?: boolean;
   /** 下拉面板顶部显示搜索框，方便长模型列表快速过滤。 */
@@ -2698,7 +2587,6 @@ export function NodeParameterSelect({
   onOpenChange?: (open: boolean) => void;
 }) {
   const selectId = useId();
-  const [customValue, setCustomValue] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedGroup, setSelectedGroup] = useState('');
   const [selectOpen, setSelectOpen] = useState(false);
@@ -2796,7 +2684,7 @@ export function NodeParameterSelect({
         aria-label={label + '：' + selectionLabel}
         value={selected?.value}
         placeholder={placeholder}
-        disabled={disabled || (!allowCustomValue && !options.some((option) => !option.disabled))}
+        disabled={disabled || !options.some((option) => !option.disabled)}
         options={grouped}
         onSelect={selectOption}
         onOpenChange={(nextOpen) => {
@@ -2989,27 +2877,6 @@ export function NodeParameterSelect({
                 )}
               </aside>
             )}
-            {allowCustomValue && (
-              <div className="node-parameter-custom-value">
-                <Input
-                  aria-label={'自定义' + label}
-                  value={customValue}
-                  placeholder="输入上游参数值"
-                  onChange={(event) => setCustomValue(event.currentTarget.value)}
-                  onKeyDown={(event) => event.stopPropagation()}
-                />
-                <Button
-                  type="button"
-                  disabled={!customValue.trim()}
-                  onClick={() => {
-                    onChange(customValue.trim());
-                    setCustomValue('');
-                  }}
-                >
-                  采用参数
-                </Button>
-              </div>
-            )}
           </div>
         )}
         optionRender={(option) => (
@@ -3062,84 +2929,39 @@ function ParameterButtonGroup<T extends string>({
   options,
   onChange,
   disabled,
-  inlineChildren = false,
-  children,
 }: {
   label: string;
   value: T;
   options: readonly { value: T; label: string; description?: string; disabled?: boolean }[];
   disabled?: boolean;
-  inlineChildren?: boolean;
-  children?: ReactNode;
   onChange: (value: T) => void;
 }) {
-  const buttons = (
-    <div className="node-parameter-choice-buttons">
-      {options.map((option) => (
-        <button
-          key={option.value}
-          type="button"
-          aria-label={option.label}
-          aria-pressed={option.value === value}
-          disabled={disabled || option.disabled}
-          onClick={() => onChange(option.value)}
-        >
-          {option.label}
-          {option.description && <small>{option.description}</small>}
-        </button>
-      ))}
-    </div>
-  );
   return (
     <div className="node-parameter-choices" role="group" aria-label={label}>
       <strong>{label}</strong>
       {!options.some((option) => option.value === value) && (
         <span>{value ? '其他' : '未设置'}</span>
       )}
-      {inlineChildren && children ? (
-        <div className="node-parameter-choices-body is-inline-custom">
-          {buttons}
-          {children}
-        </div>
-      ) : (
-        <>
-          {buttons}
-          {children}
-        </>
-      )}
+      <div className="node-parameter-choice-buttons">
+        {options.map((option) => (
+          <button
+            key={option.value}
+            type="button"
+            aria-label={option.label}
+            aria-pressed={option.value === value}
+            disabled={disabled || option.disabled}
+            onClick={() => onChange(option.value)}
+          >
+            {option.label}
+            {option.description && <small>{option.description}</small>}
+          </button>
+        ))}
+      </div>
     </div>
   );
 }
 
-/** 目录选项和手动输入共用同一个保存回调及禁用条件。 */
-function CustomizableParameterGroup({
-  label,
-  value,
-  options,
-  disabled,
-  onChange,
-}: {
-  label: string;
-  value: string;
-  options: MediaOption[];
-  disabled?: boolean;
-  onChange: (value: string) => void;
-}) {
-  return (
-    <ParameterButtonGroup
-      label={label}
-      value={value}
-      options={options}
-      disabled={disabled}
-      inlineChildren
-      onChange={onChange}
-    >
-      <CustomParameterValue label={label} disabled={disabled} onChange={onChange} />
-    </ParameterButtonGroup>
-  );
-}
-
-/** 比例直接在生成参数内修改。自定义草稿仅在明确采用时写入。 */
+/** 比例直接在生成参数内点选。 */
 function AspectRatioButtons({
   label,
   value,
@@ -3159,69 +2981,23 @@ function AspectRatioButtons({
   return (
     <div className="node-parameter-ratios">
       <strong>{midjourney ? '比例' : label}</strong>
-      <div
-        className={
-          midjourney ? 'node-parameter-ratios-body' : 'node-parameter-ratios-body is-inline-custom'
-        }
-      >
-        <div className="node-parameter-ratio-buttons" role="group" aria-label={label}>
-          {options.map((option) => (
-            <button
-              key={option.value}
-              type="button"
-              aria-label={option.label}
-              aria-pressed={selected === option.value}
-              autoFocus={midjourney && selected === option.value}
-              disabled={disabled || option.disabled}
-              title={option.description}
-              onClick={() => onChange(option.value)}
-            >
-              <AspectRatioPreview ratio={option.previewAspectRatio} />
-              {option.label}
-            </button>
-          ))}
-        </div>
-        {!midjourney && <CustomParameterValue label={label} onChange={onChange} />}
+      <div className="node-parameter-ratio-buttons" role="group" aria-label={label}>
+        {options.map((option) => (
+          <button
+            key={option.value}
+            type="button"
+            aria-label={option.label}
+            aria-pressed={selected === option.value}
+            autoFocus={midjourney && selected === option.value}
+            disabled={disabled || option.disabled}
+            title={option.description}
+            onClick={() => onChange(option.value)}
+          >
+            <AspectRatioPreview ratio={option.previewAspectRatio} />
+            {option.label}
+          </button>
+        ))}
       </div>
-    </div>
-  );
-}
-
-function CustomParameterValue({
-  label,
-  disabled,
-  onChange,
-}: {
-  label: string;
-  disabled?: boolean;
-  onChange: (value: string) => void;
-}) {
-  const [customValue, setCustomValue] = useState('');
-  const applyCustomValue = () => {
-    if (disabled || !customValue.trim()) return;
-    onChange(customValue.trim());
-    setCustomValue('');
-  };
-  return (
-    <div className="node-parameter-custom-value">
-      <Input
-        aria-label={`自定义${label}`}
-        disabled={disabled}
-        placeholder="输入上游参数值"
-        value={customValue}
-        onChange={(event) => setCustomValue(event.currentTarget.value)}
-        onKeyDown={(event) => {
-          if (event.key === 'Escape') return;
-          event.stopPropagation();
-          if (event.key === 'Enter' && !isImeKeyboardEvent(event)) {
-            event.preventDefault();
-            applyCustomValue();
-          }
-        }}
-      />
-      <Button type="button" disabled={disabled || !customValue.trim()} onClick={applyCustomValue}>
-        采用参数
-      </Button>
     </div>
   );
 }
@@ -3371,7 +3147,7 @@ function getVideoResolutionOptions(
       choices.get(value) ?? { value, label: value.endsWith('k') ? value.toUpperCase() : value },
   );
   const options = mergeOptions(common, [...choices.values()]);
-  // 旧档位仅保留原值回显和手动输入，2160p 不转换为 4K。
+  // 旧档位保留原值，2160p 不转换为 4K。
   return hiddenVideoResolutionPattern.test(current)
     ? options
     : ensureCurrentOption(options, resolveVideoResolutionValue(current, options), 'resolution');

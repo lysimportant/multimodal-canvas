@@ -1,5 +1,5 @@
 .video-prompt-preview-trigger.video-prompt-preview-trigger,
-.video-prompt-auto-match-trigger.video-prompt-auto-match-trigger {
+.node-quick-editor-run-group .video-prompt-auto-match-trigger.ant-btn {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -8,6 +8,30 @@
   padding: 4px 8px;
   color: var(--mc-text-muted);
   font-size: 11px;
+}
+
+.node-quick-editor-run-group .video-prompt-auto-match-trigger.ant-btn {
+  background: color-mix(in srgb, var(--mc-accent) 22%, var(--mc-surface));
+  border-color: var(--mc-accent);
+  color: var(--mc-accent-strong);
+  font-weight: 600;
+}
+
+.node-quick-editor-run-group .video-prompt-auto-match-trigger.ant-btn:enabled:hover {
+  background: color-mix(in srgb, var(--mc-accent) 32%, var(--mc-surface));
+  border-color: var(--mc-accent-strong);
+  color: var(--mc-accent-strong);
+}
+
+.node-quick-editor-run-group .video-prompt-auto-match-trigger.ant-btn:focus-visible {
+  outline: 2px solid var(--mc-accent-strong);
+  outline-offset: 2px;
+}
+
+.node-quick-editor-run-group .video-prompt-auto-match-trigger.ant-btn:disabled {
+  background: var(--mc-surface-muted);
+  border-color: var(--mc-border);
+  color: var(--mc-text-muted);
 }
 
 .ant-modal-root .ant-modal.video-prompt-preview-dialog.ui-dialog {
@@ -20,14 +44,12 @@
 }
 
 @container (max-width: 440px) {
-  .node-quick-editor-run-group .video-prompt-preview-trigger,
-  .node-quick-editor-run-group .video-prompt-auto-match-trigger {
+  .node-quick-editor-run-group .video-prompt-preview-trigger {
     width: 32px;
     padding: 0;
   }
 
-  .node-quick-editor-run-group .video-prompt-preview-trigger > span,
-  .node-quick-editor-run-group .video-prompt-auto-match-trigger > span {
+  .node-quick-editor-run-group .video-prompt-preview-trigger > span {
     display: none;
   }
 }

@@ -555,7 +555,7 @@ describe('NodeQuickEditor', () => {
 
   it.each([
     { label: '图片', node: imageNode, settings: ['模型', '媒体参数'] },
-    { label: '视频', node: videoNode, settings: ['模型', '媒体参数'] },
+    { label: '视频', node: videoNode, settings: ['模型', '生成模式', '媒体参数'] },
     { label: '音频', node: audioNode, settings: ['模型', '媒体参数'] },
     {
       label: '文字',
@@ -567,9 +567,7 @@ describe('NodeQuickEditor', () => {
       settings: ['模型', '推理强度'],
     },
   ])('$label设置位于输入框顶部左侧，放大在右侧，生成操作留在底部', ({ node, settings }) => {
-    const view = renderRaw(
-      <NodeQuickEditor {...makeProps({ node, onGenerationCountChange: vi.fn() })} />,
-    );
+    const view = renderRaw(<NodeQuickEditor {...makeProps({ node })} />);
     const editor = view.container.querySelector('.node-quick-editor')!;
     const topbar = editor.querySelector('.node-quick-editor-topbar')!;
     const settingsGroup = topbar.querySelector('.node-quick-editor-settings')!;
@@ -586,9 +584,7 @@ describe('NodeQuickEditor', () => {
     expect(topbar.lastElementChild).toBe(expand);
     expect(topbar.compareDocumentPosition(prompt) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
     expect(prompt.compareDocumentPosition(runGroup) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
-    expect(runGroup).toContainElement(screen.getByRole('combobox', { name: '生成数量：1份' }));
     expect(runGroup).toContainElement(screen.getByRole('button', { name: '生成' }));
-    expect(runGroup.querySelector('.prompt-skill-trigger')).not.toBeNull();
     expect(runGroup).not.toContainElement(expand);
     expect(screen.getAllByRole('combobox', { name: /^模型：/ })).toHaveLength(1);
   });
@@ -1087,285 +1083,37 @@ describe('NodeQuickEditor', () => {
     );
   });
 
-  it('目录加载禁用快捷与完整编辑器的 Skill，原媒体生成仍可用', async () => {
-    const user = userEvent.setup();
-    const inputs = makeProps({
-      projectId: 'project-a',
-      node: { ...imageNode, data: { ...imageNode.data, promptSkillId: 'character' } },
-      promptSkills: [],
-      skillLibraryLoading: true,
-      onPromptSkillChange: vi.fn(),
-    });
-    renderRaw(<NodeQuickEditor {...inputs} />);
-    const trigger = screen.getByRole('button', { name: 'Skill 配置' });
-    expect(screen.queryByRole('combobox', { name: '提示词 Skill' })).not.toBeInTheDocument();
-    expect(trigger).toHaveAttribute('aria-description', 'Skill 目录加载中');
-    await user.click(trigger);
-    expect(screen.getByRole('combobox', { name: '提示词 Skill' })).toBeDisabled();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '优化提示词' })).toBeDisabled();
-    const run = screen.getByRole('button', { name: '生成' });
-    expect(run).toBeEnabled();
-    await user.click(run);
-    expect(inputs.onRun).toHaveBeenCalledOnce();
-
-    await user.click(screen.getByRole('button', { name: '打开完整编辑器' }));
-    const dialog = screen.getByRole('dialog');
-    const expandedTrigger = within(dialog).getByRole('button', { name: 'Skill 配置' });
-    expect(expandedTrigger).toHaveAttribute('aria-description', 'Skill 目录加载中');
-    await user.click(expandedTrigger);
-    expect(within(dialog).getByRole('combobox', { name: '提示词 Skill' })).toBeDisabled();
-    expect(within(dialog).getByRole('button', { name: '优化提示词' })).toBeDisabled();
-    expect(within(dialog).queryByRole('group', { name: '优化预览' })).not.toBeInTheDocument();
-    expect(within(dialog).getByRole('button', { name: '生成' })).toBeEnabled();
-    expect(inputs.onPromptSkillChange).not.toHaveBeenCalled();
-  });
-
   it.each(['快捷', '完整'] as const)(
-    '%s编辑器目录错误显示在 Skill 配置中，不影响原媒体生成',
+    '%s编辑器底部不再提供 Skill 和生成数量，已有节点仍可生成',
     async (presentation) => {
       const user = userEvent.setup();
-      const fetcher = vi.fn();
-      vi.stubGlobal('fetch', fetcher);
-      const inputs = makeProps({
+      const props = makeProps({
         projectId: 'project-a',
         node: { ...imageNode, data: { ...imageNode.data, promptSkillId: 'character' } },
-        skillLibraryError: '技能目录读取失败',
+        promptSkills: PROMPT_SKILLS,
         onPromptSkillChange: vi.fn(),
         onOpenSkillWorkbench: vi.fn(),
+        onGenerationCountChange: vi.fn(),
       });
-      const view = renderRaw(<NodeQuickEditor {...inputs} />);
+      renderRaw(<NodeQuickEditor {...props} />);
       if (presentation === '完整') {
         await user.click(screen.getByRole('button', { name: '打开完整编辑器' }));
       }
 
-      const trigger = screen.getByRole('button', { name: 'Skill 配置' });
-      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-      expect(screen.queryByText('技能目录读取失败')).not.toBeInTheDocument();
-      expect(trigger).toHaveAttribute('aria-description', '技能目录读取失败');
-      expect(trigger).toHaveAttribute('title', '技能目录读取失败');
-      await user.hover(trigger);
-      const settings = await screen.findByRole('group', { name: 'Skill 配置' });
-      await waitFor(() => expect(settings).toBeVisible());
-      expect(settings.closest('.ant-dropdown')?.parentElement).toBe(
-        presentation === '完整' ? screen.getByRole('dialog') : document.body,
-      );
-      expect(within(settings).getByRole('alert')).toHaveTextContent('技能目录读取失败');
-      expect(screen.getAllByRole('alert')).toEqual([within(settings).getByRole('alert')]);
-      expect(within(settings).getByRole('combobox', { name: '提示词 Skill' })).toBeDisabled();
-      expect(within(settings).getByRole('button', { name: '优化提示词' })).toBeDisabled();
-      await user.click(within(settings).getByRole('button', { name: '技能工作台' }));
-      expect(inputs.onOpenSkillWorkbench).toHaveBeenCalledOnce();
       const run = screen.getByRole('button', { name: '生成' });
+      const toolbar = within(run.closest<HTMLElement>('.node-quick-editor-run-group')!);
+      expect(toolbar.queryByRole('button', { name: 'Skill 配置' })).not.toBeInTheDocument();
+      expect(toolbar.queryByRole('combobox', { name: /^生成数量/ })).not.toBeInTheDocument();
+      expect(toolbar.queryByText('1份')).not.toBeInTheDocument();
+
       expect(run).toBeEnabled();
       await user.click(run);
-      expect(inputs.onRun).toHaveBeenCalledOnce();
-      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-      expect(screen.queryByRole('group', { name: 'Skill 配置' })).not.toBeInTheDocument();
-      view.rerender(<NodeQuickEditor {...inputs} skillLibraryError={undefined} />);
-      await user.hover(trigger);
-      const recovered = await screen.findByRole('group', { name: 'Skill 配置' });
-      await waitFor(() => expect(recovered).toBeVisible());
-      expect(within(recovered).queryByRole('alert')).not.toBeInTheDocument();
-      expect(within(recovered).getByRole('button', { name: '优化提示词' })).toBeEnabled();
-      expect(inputs.onPromptSkillChange).not.toHaveBeenCalled();
-      expect(fetcher).not.toHaveBeenCalled();
+      expect(props.onRun).toHaveBeenCalledOnce();
+      expect(props.onPromptSkillChange).not.toHaveBeenCalled();
+      expect(props.onOpenSkillWorkbench).not.toHaveBeenCalled();
+      expect(props.onGenerationCountChange).not.toHaveBeenCalled();
     },
   );
-
-  it('快捷与完整编辑器均提供 Skill 配置，选择和逐层 Escape 不触发请求', async () => {
-    const user = userEvent.setup();
-    const fetcher = vi.fn();
-    vi.stubGlobal('fetch', fetcher);
-    const inputs = makeProps({
-      projectId: 'project-a',
-      onPromptSkillChange: vi.fn(),
-      onOpenSkillWorkbench: vi.fn(),
-    });
-    renderRaw(<NodeQuickEditor {...inputs} />);
-    expect(screen.getByRole('button', { name: 'Skill 配置' })).toHaveTextContent(/^Skill$/);
-    expect(screen.queryByRole('combobox', { name: '提示词 Skill' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('combobox', { name: '优化模型' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '技能工作台' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '优化提示词' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('group', { name: '优化预览' })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Skill 配置' })).toHaveAttribute(
-      'aria-description',
-      '悬停配置 Skill',
-    );
-    await user.hover(screen.getByRole('button', { name: 'Skill 配置' }));
-    const settings = await screen.findByRole('group', { name: 'Skill 配置' });
-    expect(settings.closest('.ant-dropdown')?.parentElement).toBe(document.body);
-    await waitFor(() =>
-      expect(within(settings).getByRole('combobox', { name: '提示词 Skill' })).toBeVisible(),
-    );
-    await waitFor(() =>
-      expect(within(settings).getByRole('combobox', { name: '优化模型' })).toBeVisible(),
-    );
-    await user.click(within(settings).getByRole('button', { name: '技能工作台' }));
-    expect(inputs.onOpenSkillWorkbench).toHaveBeenCalledOnce();
-    expect(screen.getByRole('button', { name: '生成' })).toBeEnabled();
-
-    await user.click(screen.getByRole('button', { name: '打开完整编辑器' }));
-    const dialog = screen.getByRole('dialog');
-    const expandedTrigger = within(dialog).getByRole('button', { name: 'Skill 配置' });
-    expect(screen.getAllByRole('button', { name: 'Skill 配置' })).toEqual([expandedTrigger]);
-    await user.click(expandedTrigger);
-    const expandedSettings = await within(dialog).findByRole('group', { name: 'Skill 配置' });
-    await waitFor(() => expect(expandedSettings).toBeVisible());
-    expect(expandedSettings.closest('.ant-dropdown')?.parentElement).toBe(dialog);
-    expect(within(expandedSettings).getByRole('combobox', { name: '优化模型' })).toBeVisible();
-    const skillSelect = within(expandedSettings).getByRole('combobox', { name: '提示词 Skill' });
-    await user.click(skillSelect);
-    const list = within(dialog).getByRole('listbox');
-    const skill = PROMPT_SKILLS[0]!;
-    await user.click(within(list).getByRole('option', { name: skill.name }));
-    expect(inputs.onPromptSkillChange).toHaveBeenCalledExactlyOnceWith(skill.id);
-    await user.click(skillSelect);
-    fireEvent.keyDown(skillSelect, { key: 'Escape', keyCode: 27, which: 27 });
-    await waitFor(() => expect(within(dialog).queryByRole('listbox')).not.toBeInTheDocument());
-    expect(expandedTrigger).toHaveAttribute('aria-expanded', 'true');
-    expect(dialog).toBeVisible();
-    fireEvent.keyDown(skillSelect, { key: 'Escape', keyCode: 27, which: 27 });
-    expect(expandedTrigger).toHaveAttribute('aria-expanded', 'false');
-    expect(dialog).toBeVisible();
-    expect(within(dialog).getByRole('textbox', { name: '提示词' })).toHaveValue('白色背景');
-    expect(within(dialog).getByRole('button', { name: '生成' })).toBeEnabled();
-    expect(fetcher).not.toHaveBeenCalled();
-  });
-
-  it.each(['快捷', '完整'] as const)(
-    '%s编辑器优化后直接回填提示词，悬浮卡片可撤销且不触发媒体生成',
-    async (presentation) => {
-      const user = userEvent.setup();
-      const inputs = makeProps({
-        projectId: 'project-a',
-        node: { ...imageNode, data: { ...imageNode.data, promptSkillId: 'character' } },
-        onPromptSkillChange: vi.fn(),
-        onPromptDocumentChange: vi.fn(),
-      });
-      const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
-        Response.json({
-          optimization: {
-            runId: 'run-editor-skill',
-            nodeId: imageNode.id,
-            skillId: 'character',
-            skillVersion: PROMPT_SKILLS.find((skill) => skill.id === 'character')!.version,
-            status: 'succeeded',
-            modelAlias: 'text-model',
-            promptDocument: { version: 1, blocks: [{ type: 'text', text: '优化后的白色背景' }] },
-          },
-        }),
-      );
-      vi.stubGlobal('fetch', fetcher);
-      const view = renderRaw(<NodeQuickEditor {...inputs} />);
-      if (presentation === '完整')
-        await user.click(screen.getByRole('button', { name: '打开完整编辑器' }));
-
-      await user.hover(screen.getByRole('button', { name: 'Skill 配置' }));
-      const quick = await screen.findByRole('group', { name: 'Skill 配置' });
-      await waitFor(() => expect(quick).toBeVisible());
-      await user.click(within(quick).getByRole('button', { name: '优化提示词' }));
-      const optimizedDocument: PromptDocument = {
-        version: 1,
-        blocks: [{ type: 'text', text: '优化后的白色背景' }],
-      };
-      await waitFor(() => expect(inputs.onPromptDocumentChange).toHaveBeenCalledOnce());
-      expect(inputs.onPromptDocumentChange).toHaveBeenCalledExactlyOnceWith(optimizedDocument);
-      expect(inputs.onRun).not.toHaveBeenCalled();
-      expect(inputs.onPromptChange).not.toHaveBeenCalled();
-      expect(fetcher).toHaveBeenCalledOnce();
-      expect(fetcher.mock.calls[0]![1]?.method).toBe('POST');
-      expect(sessionStorage.length).toBe(0);
-      expect(screen.queryByRole('group', { name: '优化预览' })).not.toBeInTheDocument();
-
-      const updatedNode = {
-        ...inputs.node,
-        data: {
-          ...inputs.node.data,
-          prompt: '优化后的白色背景',
-          promptDocument: optimizedDocument,
-        },
-      } as AssetFlowNode;
-      view.rerender(<NodeQuickEditor {...inputs} node={updatedNode} />);
-      expect(screen.getByRole('textbox', { name: '提示词' })).toHaveValue('优化后的白色背景');
-      const updatedQuick = await screen.findByRole('group', { name: 'Skill 配置' });
-      await user.click(within(updatedQuick).getByRole('button', { name: '撤销提示词' }));
-      expect(inputs.onPromptDocumentChange).toHaveBeenCalledTimes(2);
-      expect(inputs.onPromptDocumentChange).toHaveBeenLastCalledWith({
-        version: 1,
-        blocks: [{ type: 'text', text: '白色背景' }],
-      });
-      expect(inputs.onRun).not.toHaveBeenCalled();
-      view.unmount();
-    },
-  );
-
-  it('排队中的 Skill 切换到完整编辑器只恢复原任务，完成后回填一次', async () => {
-    const user = userEvent.setup();
-    const inputs = makeProps({
-      projectId: 'project-a',
-      node: { ...imageNode, data: { ...imageNode.data, promptSkillId: 'character' } },
-      onPromptSkillChange: vi.fn(),
-      onPromptDocumentChange: vi.fn(),
-    });
-    const optimization = {
-      runId: 'run-expanded-skill',
-      nodeId: imageNode.id,
-      skillId: 'character',
-      skillVersion: PROMPT_SKILLS.find((skill) => skill.id === 'character')!.version,
-      modelAlias: 'text-model',
-    };
-    let finishQuery: (response: Response) => void = () => {
-      throw new Error('尚未恢复优化任务查询');
-    };
-    const fetcher = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(Response.json({ optimization: { ...optimization, status: 'queued' } }))
-      .mockImplementationOnce(
-        () =>
-          new Promise((resolve) => {
-            finishQuery = resolve;
-          }),
-      );
-    vi.stubGlobal('fetch', fetcher);
-    renderRaw(<NodeQuickEditor {...inputs} />);
-    await user.click(screen.getByRole('button', { name: 'Skill 配置' }));
-    await user.click(screen.getByRole('button', { name: '优化提示词' }));
-    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('等待优化'));
-    await user.click(screen.getByRole('button', { name: '打开完整编辑器' }));
-    const dialog = screen.getByRole('dialog');
-    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
-    expect(fetcher.mock.calls[0]![1]?.method).toBe('POST');
-    expect(fetcher.mock.calls[1]![0]).toBe(
-      'http://localhost:3000/v1/projects/project-a/prompt-optimizations/run-expanded-skill',
-    );
-    expect(fetcher.mock.calls[1]![1]?.method).toBeUndefined();
-    await user.click(within(dialog).getByRole('button', { name: 'Skill 配置' }));
-    expect(within(dialog).getByRole('status')).toHaveTextContent('等待优化');
-    const optimizedDocument: PromptDocument = {
-      version: 1,
-      blocks: [{ type: 'text', text: '恢复后优化的白色背景' }],
-    };
-    await act(async () => {
-      finishQuery(
-        Response.json({
-          optimization: {
-            ...optimization,
-            status: 'succeeded',
-            promptDocument: optimizedDocument,
-          },
-        }),
-      );
-    });
-    await waitFor(() =>
-      expect(inputs.onPromptDocumentChange).toHaveBeenCalledExactlyOnceWith(optimizedDocument),
-    );
-    expect(fetcher).toHaveBeenCalledTimes(2);
-    expect(inputs.onRun).not.toHaveBeenCalled();
-    expect(sessionStorage.length).toBe(0);
-    expect(dialog.querySelectorAll('.prompt-skill-panel')).toHaveLength(1);
-  });
 
   it('复刻 Dialog 只列视频生成模型，保留新视频型号且不触发生成', async () => {
     const user = userEvent.setup();
@@ -1373,13 +1121,11 @@ describe('NodeQuickEditor', () => {
     vi.stubGlobal('fetch', fetcher);
     const inputs = makeProps({
       projectId: 'project-a',
-      promptSkills: PROMPT_SKILLS,
       node: {
         ...videoNode,
         data: {
           ...videoNode.data,
           modelAlias: 'video-model',
-          promptSkillId: 'character',
           videoRecreation: {
             version: 1,
             source: { assetId: 'source-video', assetVersion: 1, name: '参考视频' },
@@ -1393,12 +1139,11 @@ describe('NodeQuickEditor', () => {
         { id: 'text-model', name: '分析文字模型', mediaTypes: ['text'] },
         { id: 'image-model', name: '图片生成模型', mediaTypes: ['image'] },
       ],
-      onPromptSkillChange: vi.fn(),
     });
     renderRaw(<NodeQuickEditor {...inputs} recreationDialogOpen />);
     const dialog = screen.getByRole('dialog', { name: '短视频复刻' });
-    const skillTrigger = within(dialog).getByRole('button', { name: 'Skill 配置' });
-    expect(skillTrigger).toBeInTheDocument();
+    expect(within(dialog).queryByRole('button', { name: 'Skill 配置' })).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole('combobox', { name: /^生成数量/ })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '生成' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '生成' })).toHaveAttribute(
       'title',
@@ -1406,12 +1151,6 @@ describe('NodeQuickEditor', () => {
     );
     expect(within(dialog).getByRole('button', { name: '整理为中文分镜' })).toBeDisabled();
     expect(within(dialog).getByRole('status')).toHaveTextContent('请先分析整条参考视频');
-    await user.click(skillTrigger);
-    const skillSettings = await within(dialog).findByRole('group', { name: 'Skill 配置' });
-    const skillSelect = within(skillSettings).getByRole('combobox', { name: '提示词 Skill' });
-    await user.click(skillSelect);
-    await user.click(within(dialog).getByRole('option', { name: PROMPT_SKILLS[0]!.name }));
-    expect(inputs.onPromptSkillChange).toHaveBeenCalledExactlyOnceWith(PROMPT_SKILLS[0]!.id);
     const group = screen.getByText('视频生成模型').parentElement as HTMLElement;
     await user.click(within(group).getByRole('combobox'));
     expect(selectPopup(group).queryByRole('option', { name: /分析文字模型/ })).toBeNull();
@@ -1421,7 +1160,6 @@ describe('NodeQuickEditor', () => {
       modelAlias: 'future-model',
       credentialId: testCredentialId,
     });
-    expect(inputs.onPromptSkillChange).toHaveBeenCalledExactlyOnceWith(PROMPT_SKILLS[0]!.id);
     expect(inputs.onRun).not.toHaveBeenCalled();
     expect(fetcher).not.toHaveBeenCalled();
   });
@@ -1801,76 +1539,20 @@ describe('NodeQuickEditor', () => {
     expect(inputs.onRun).not.toHaveBeenCalled();
   });
 
-  it.each(['text', 'image', 'audio', 'video'] as const)(
-    '%s 节点数量复用参数选择器，历史节点仍默认一份',
-    async (mediaType) => {
-      const user = userEvent.setup();
-      useWorkspacePreferences.getState().setDefaultGenerationCount(3);
-      const onGenerationCountChange = vi.fn();
-      const onParametersChange = vi.fn();
-      renderRaw(
-        <NodeQuickEditor
-          {...makeProps({
-            node: { ...imageNode, type: mediaType, data: { ...imageNode.data, mediaType } },
-            onGenerationCountChange,
-            onParametersChange,
-          })}
-        />,
-      );
-      const count = screen.getByRole('combobox', { name: '生成数量：1份' });
-      expect(count.closest('.node-parameter-select')).toHaveClass(
-        'node-quick-editor-generation-count',
-      );
-      expect(screen.queryByRole('spinbutton', { name: '生成数量' })).not.toBeInTheDocument();
-      await user.click(count);
-      const options = screen.getByRole('listbox', { name: '生成数量选项' });
-      expect(within(options).getAllByRole('option')).toHaveLength(20);
-      expect(within(options).getByRole('option', { name: '20份' })).toBeInTheDocument();
-      await user.click(within(options).getByRole('option', { name: '2份' }));
-      expect(onGenerationCountChange).toHaveBeenCalledExactlyOnceWith(2);
-      expect(screen.getByRole('combobox', { name: '生成数量：2份' })).toBeInTheDocument();
-      expect(onParametersChange).not.toHaveBeenCalled();
-    },
-  );
-
-  it.each(['快捷', '完整'] as const)(
-    '%s编辑器重选当前生成数量不回调，改值后也按当前草稿去重',
-    async (presentation) => {
-      const user = userEvent.setup();
-      const onGenerationCountChange = vi.fn();
-      renderRaw(
-        <NodeQuickEditor
-          {...makeProps({
-            node: { ...imageNode, data: { ...imageNode.data, generationCount: 3 } },
-            onGenerationCountChange,
-          })}
-        />,
-      );
-      if (presentation === '完整') {
-        await user.click(screen.getByRole('button', { name: '打开完整编辑器' }));
-      }
-      await user.click(screen.getByRole('combobox', { name: '生成数量：3份' }));
-      await user.click(screen.getByRole('option', { name: '3份', selected: true }));
-      expect(onGenerationCountChange).not.toHaveBeenCalled();
-      expect(screen.getByRole('combobox', { name: '生成数量：3份' })).toHaveAttribute(
-        'aria-expanded',
-        'false',
-      );
-      await user.click(screen.getByRole('combobox', { name: '生成数量：3份' }));
-      await user.click(screen.getByRole('option', { name: '2份' }));
-      expect(onGenerationCountChange).toHaveBeenCalledExactlyOnceWith(2);
-      await user.click(screen.getByRole('combobox', { name: '生成数量：2份' }));
-      await user.click(screen.getByRole('option', { name: '2份', selected: true }));
-      expect(onGenerationCountChange).toHaveBeenCalledExactlyOnceWith(2);
-      expect(screen.getByRole('combobox', { name: '生成数量：2份' })).toHaveAttribute(
-        'aria-expanded',
-        'false',
-      );
-    },
-  );
-
-  it('非法历史数量不会自动改写，选择有效数量后恢复运行', async () => {
+  it('已有合法生成份数的节点可以直接运行', async () => {
     const user = userEvent.setup();
+    const props = makeProps({
+      node: { ...imageNode, data: { ...imageNode.data, generationCount: 3 } },
+      onGenerationCountChange: vi.fn(),
+    });
+    renderRaw(<NodeQuickEditor {...props} />);
+
+    await user.click(screen.getByRole('button', { name: '生成' }));
+    expect(props.onRun).toHaveBeenCalledOnce();
+    expect(props.onGenerationCountChange).not.toHaveBeenCalled();
+  });
+
+  it('非法历史数量继续阻止运行，读取有效的已保存数量后恢复', () => {
     const onGenerationCountChange = vi.fn();
     const props = makeProps({ onGenerationCountChange });
     const view = renderRaw(<NodeQuickEditor {...props} />);
@@ -1884,57 +1566,41 @@ describe('NodeQuickEditor', () => {
       expect(screen.getByRole('button', { name: '生成' })).toBeDisabled();
       expect(screen.getByText('生成数量必须为 1 至 20 的整数')).toHaveAttribute('role', 'status');
     }
-    expect(onGenerationCountChange).not.toHaveBeenCalled();
-    await user.click(screen.getByRole('combobox', { name: '生成数量：未设置' }));
-    await user.click(screen.getByRole('option', { name: '3份' }));
-    expect(onGenerationCountChange).toHaveBeenCalledExactlyOnceWith(3);
+
+    view.rerender(
+      <NodeQuickEditor
+        {...props}
+        node={{ ...imageNode, data: { ...imageNode.data, generationCount: 3 } }}
+      />,
+    );
+    expect(screen.queryByText('生成数量必须为 1 至 20 的整数')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '生成' })).toBeEnabled();
+    expect(onGenerationCountChange).not.toHaveBeenCalled();
   });
 
   it.each(['快捷', '完整'] as const)(
-    '%s编辑器忙碌时禁用数量、Skill 优化和生成，保留 Skill 工作台入口',
+    '%s视频编辑器忙碌时禁用自动引用和生成',
     async (presentation) => {
       const user = userEvent.setup();
-      const inputs = makeProps({
+      const props = makeProps({
+        node: videoNode,
         busy: true,
-        onGenerationCountChange: vi.fn(),
-        onPromptSkillChange: vi.fn(),
-        onOpenSkillWorkbench: vi.fn(),
+        onPromptDocumentChange: vi.fn(),
       });
-      renderRaw(<NodeQuickEditor {...inputs} />);
+      renderRaw(<NodeQuickEditor {...props} />);
       if (presentation === '完整') {
         await user.click(screen.getByRole('button', { name: '打开完整编辑器' }));
       }
 
-      const trigger = screen.getByRole('button', { name: 'Skill 配置' });
-      const skill = trigger.closest('.prompt-skill-panel')!;
-      const controls = trigger.closest('.node-quick-editor-controls')!;
-      const runGroup = trigger.closest('.node-quick-editor-run-group')!;
-      const count = screen.getByRole('combobox', { name: '生成数量：1份' });
       const run = screen.getByRole('button', { name: '生成中' });
-      expect(controls).not.toBeNull();
-      expect(runGroup).not.toBeNull();
-      expect(runGroup.parentElement).toBe(controls);
-      expect(runGroup.firstElementChild).toBe(skill);
-      expect(skill.nextElementSibling).toBe(count.closest('.node-parameter-select'));
-      expect(count.closest('.node-parameter-select')!.nextElementSibling).toBe(run);
-      expect(
-        screen.getByRole('combobox', { name: /^模型：/ }).closest('.node-quick-editor-controls'),
-      ).toHaveClass('node-quick-editor-topbar');
-      expect(screen.getAllByRole('button', { name: 'Skill 配置' })).toEqual([trigger]);
-      expect(skill).toHaveTextContent(/^Skill$/);
-      expect(count).toBeDisabled();
+      const toolbar = within(run.closest<HTMLElement>('.node-quick-editor-run-group')!);
+      const autoMatch = toolbar.getByRole('button', { name: '自动引用' });
+      expect(autoMatch).toBeDisabled();
       expect(run).toBeDisabled();
-      expect(trigger).toBeEnabled();
-      expect(screen.queryByRole('group', { name: 'Skill 配置' })).not.toBeInTheDocument();
-      await user.hover(trigger);
-      const settings = await screen.findByRole('group', { name: 'Skill 配置' });
-      await waitFor(() => expect(settings).toBeVisible());
-      expect(within(settings).getByRole('combobox', { name: '提示词 Skill' })).toBeDisabled();
-      expect(within(settings).getByRole('button', { name: '优化提示词' })).toBeDisabled();
-      await user.click(within(settings).getByRole('button', { name: '技能工作台' }));
-      expect(inputs.onOpenSkillWorkbench).toHaveBeenCalledOnce();
-      expect(inputs.onRun).not.toHaveBeenCalled();
+      await user.click(autoMatch);
+      await user.click(run);
+      expect(props.onPromptDocumentChange).not.toHaveBeenCalled();
+      expect(props.onRun).not.toHaveBeenCalled();
     },
   );
 
@@ -2223,9 +1889,7 @@ describe('NodeQuickEditor', () => {
 
   it('放大编辑 Dialog 内顶栏与参数页浮层向下展开且弹窗外框不裁切浮层', async () => {
     const user = userEvent.setup();
-    renderRaw(
-      <NodeQuickEditor {...makeProps({ node: videoNode, onGenerationCountChange: vi.fn() })} />,
-    );
+    renderRaw(<NodeQuickEditor {...makeProps({ node: videoNode, onVideoModeChange: vi.fn() })} />);
 
     // 快捷浮条保持向上展开
     await user.click(screen.getByRole('button', { name: '媒体参数' }));
@@ -2253,14 +1917,10 @@ describe('NodeQuickEditor', () => {
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
     await user.click(within(panel).getByRole('button', { name: '收起媒体参数' }));
 
-    expect(within(dialog).getByRole('status', { name: '全能参考' })).toBeInTheDocument();
-    expect(within(dialog).queryByRole('combobox', { name: /生成模式/ })).not.toBeInTheDocument();
-
-    // 底部操作栏的生成数量保持向上展开
-    await user.click(within(dialog).getByRole('combobox', { name: '生成数量：1份' }));
+    await user.click(within(dialog).getByRole('combobox', { name: '生成模式：全能参考' }));
     expect(
-      screen.getByRole('listbox', { name: '生成数量选项' }).closest('.ant-select-dropdown'),
-    ).toHaveClass('ant-select-dropdown-placement-topLeft');
+      screen.getByRole('listbox', { name: '生成模式选项' }).closest('.ant-select-dropdown'),
+    ).toHaveClass('ant-select-dropdown-placement-bottomLeft');
   });
 
   it('放大编辑与复刻 Dialog 外框保持 overflow: visible，滚动留在内部正文区域', () => {
@@ -2714,9 +2374,7 @@ describe('NodeQuickEditor', () => {
       renderRaw(<NodeQuickEditor {...makeProps({ node: videoNode, onParametersChange })} />);
       const trigger = screen.getByRole('button', { name: '媒体参数' });
       await user.click(trigger);
-      const input = parameterChoices('视频清晰度').getByRole('textbox', {
-        name: '自定义视频清晰度',
-      });
+      const input = durationControls().getByRole('spinbutton', { name: '自定义时长（秒）' });
       act(() => input.focus());
       fireEvent.keyDown(input, { key: 'Enter', keyCode: 13, which: 13, ...composition });
       fireEvent.keyDown(input, { key: 'Escape', keyCode: 27, which: 27, ...composition });
@@ -3263,6 +2921,35 @@ describe('NodeQuickEditor', () => {
       expect(onInferenceStrengthChange.mock.lastCall?.[0]).toBe('high');
     },
   );
+
+  it('文本推理强度保留已保存的选项，不提供自定义参数录入', async () => {
+    const user = userEvent.setup();
+    const onInferenceStrengthChange = vi.fn();
+    const props = makeProps({
+      node: {
+        ...imageNode,
+        type: 'text',
+        data: {
+          ...imageNode.data,
+          mediaType: 'text',
+          modelAlias: 'text-model',
+          inferenceStrength: 'custom-effort',
+        },
+      },
+      onInferenceStrengthChange,
+    });
+    renderRaw(<NodeQuickEditor {...props} />);
+
+    await user.click(screen.getByRole('combobox', { name: '推理强度：custom-effort' }));
+    const listbox = await screen.findByRole('listbox', { name: '推理强度选项' });
+    expect(screen.queryByPlaceholderText('输入上游参数值')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '采用参数' })).not.toBeInTheDocument();
+    expect(onInferenceStrengthChange).not.toHaveBeenCalled();
+    await user.click(
+      within(listbox).getByRole('option', { name: /^custom-effort/, selected: true }),
+    );
+    expect(onInferenceStrengthChange).toHaveBeenCalledExactlyOnceWith('custom-effort');
+  });
 
   it('模型目录为空时仍为 GPT-5.6 文字节点提供完整推理强度', async () => {
     const user = userEvent.setup();
@@ -4281,7 +3968,7 @@ describe('NodeQuickEditor', () => {
       { size: 'auto', resolution: '8k', aspectRatio: 'auto', custom: true },
     ],
   ] as const)(
-    '明确选择自动图片比例替换已有像素并保持回显 %j',
+    '选择目录声明的自动图片比例替换已有像素并保持回显 %j',
     async (initialParameters, expected) => {
       const user = userEvent.setup();
       const onParametersChange = vi.fn();
@@ -4289,15 +3976,17 @@ describe('NodeQuickEditor', () => {
         <StatefulImageEditor
           initialParameters={{ ...initialParameters }}
           onParametersChange={onParametersChange}
+          models={[
+            {
+              id: 'image-model',
+              name: '图片模型',
+              mediaTypes: ['image'],
+              capabilities: { aspectRatios: ['auto'] },
+            },
+          ]}
         />,
       );
-      const customRatio = screen.getByRole('textbox', { name: '自定义图片比例' });
-      await user.type(customRatio, 'auto');
-      await user.click(
-        within(customRatio.closest('.node-parameter-custom-value')!).getByRole('button', {
-          name: '采用参数',
-        }),
-      );
+      await user.click(ratioButtons().getByRole('button', { name: 'auto' }));
       expect(onParametersChange).toHaveBeenCalledExactlyOnceWith(expected);
       expect(
         ratioButtons().getByRole('button', { name: 'auto', pressed: true }),
@@ -4459,20 +4148,20 @@ describe('NodeQuickEditor', () => {
     }
   });
 
-  it('完整编辑器动画结束不抢走已操作的数量输入焦点', async () => {
+  it('完整编辑器动画结束不抢走已聚焦的生成按钮焦点', async () => {
     vi.useFakeTimers();
     try {
-      renderRaw(<NodeQuickEditor {...makeProps({ onGenerationCountChange: vi.fn() })} />);
+      renderRaw(<NodeQuickEditor {...makeProps()} />);
       fireEvent.click(screen.getByRole('button', { name: '打开完整编辑器' }));
       const dialog = screen.getByRole('dialog');
-      const count = within(dialog).getByRole('combobox', { name: '生成数量：1份' });
-      expect(count).toBeEnabled();
-      act(() => count.focus());
-      expect(count).toHaveFocus();
+      const run = within(dialog).getByRole('button', { name: '生成' });
+      expect(run).toBeEnabled();
+      act(() => run.focus());
+      expect(run).toHaveFocus();
       await act(async () => {
         await vi.advanceTimersByTimeAsync(500);
       });
-      expect(count).toHaveFocus();
+      expect(run).toHaveFocus();
       expect(within(dialog).getByRole('textbox', { name: '提示词' })).toHaveValue('白色背景');
     } finally {
       cleanup();
@@ -5521,26 +5210,51 @@ describe('用户选择由上游判断模型能力', () => {
     expect(props.onModelChange).not.toHaveBeenCalled();
   });
 
-  it('明确输入目录未声明的清晰度，保留其它自定义参数', async () => {
-    const props = makeProps({
+  it.each([
+    {
+      media: '图片',
+      node: {
+        ...imageNode,
+        data: {
+          ...imageNode.data,
+          parameters: { aspectRatio: 'panorama', quality: 'legacy-quality', seed: 0 },
+        },
+      },
+      group: '生成质量',
+      option: 'LEGACY-QUALITY',
+    },
+    {
+      media: '视频',
       node: {
         ...videoNode,
-        data: { ...videoNode.data, parameters: { custom: true, duration: 8.5 } },
+        data: {
+          ...videoNode.data,
+          parameters: { custom: true, duration: 8.5, resolution: 'future-8k' },
+        },
       },
-      onParametersChange: vi.fn(),
-    });
-    render(<NodeQuickEditor {...props} />);
+      group: '视频清晰度',
+      option: 'future-8k',
+    },
+    {
+      media: '音频',
+      node: makeAudioNode({ voice: 'custom-voice', response_format: 'ogg', speed: 4.001 }),
+      group: '音频格式',
+      option: 'ogg',
+    },
+  ])('$media生成参数保留已保存的选项，不提供自定义参数录入', async ({ node, group, option }) => {
     const user = userEvent.setup();
-    const choices = parameterChoices('视频清晰度');
-    expectVideoResolution('未设置');
-    await user.type(choices.getByRole('textbox', { name: '自定义视频清晰度' }), 'future-8k');
-    expect(props.onParametersChange).not.toHaveBeenCalled();
-    await user.click(choices.getByRole('button', { name: '采用参数' }));
-    expect(props.onParametersChange).toHaveBeenLastCalledWith({
-      custom: true,
-      duration: 8.5,
-      resolution: 'future-8k',
-    });
+    const onParametersChange = vi.fn();
+    const props = makeProps({ node, onParametersChange });
+    renderRaw(<NodeQuickEditor {...props} />);
+
+    await user.click(screen.getByRole('button', { name: '媒体参数' }));
+    const panel = within(screen.getByRole('region', { name: '生成参数' }));
+    expect(panel.queryByPlaceholderText('输入上游参数值')).not.toBeInTheDocument();
+    expect(panel.queryByRole('button', { name: '采用参数' })).not.toBeInTheDocument();
+    expect(onParametersChange).not.toHaveBeenCalled();
+
+    await user.click(parameterChoices(group).getByRole('button', { name: option, pressed: true }));
+    expect(onParametersChange).toHaveBeenCalledExactlyOnceWith(node.data.parameters);
     expect(props.onRun).not.toHaveBeenCalled();
   });
 
@@ -5611,20 +5325,17 @@ describe('用户选择由上游判断模型能力', () => {
     expectParameterPanelWithoutDropdowns(screen.getByRole('region', { name: '生成参数' }));
   });
 
-  it('视频生成参数默认折叠完成后与素材编号语法，并将比例和清晰度自定义输入合并为行内容器', async () => {
+  it('视频生成参数展示比例和清晰度，默认折叠完成后与素材编号语法', async () => {
     const user = userEvent.setup();
     renderRaw(<NodeQuickEditor {...makeProps({ node: videoNode })} />);
     await user.click(screen.getByRole('button', { name: '媒体参数' }));
     const panel = screen.getByRole('region', { name: '生成参数' });
 
     const ratioGroup = within(panel).getByRole('group', { name: '视频比例' });
-    expect(ratioGroup.parentElement).toHaveClass('node-parameter-ratios-body', 'is-inline-custom');
     expect(within(ratioGroup).getAllByRole('button')).toHaveLength(9);
 
     const resolutionGroup = within(panel).getByRole('group', { name: '视频清晰度' });
-    expect(
-      resolutionGroup.querySelector('.node-parameter-choices-body.is-inline-custom'),
-    ).not.toBeNull();
+    expect(within(resolutionGroup).getByRole('button', { name: '720p' })).toBeEnabled();
 
     const moreToggle = within(panel).getByRole('button', { name: /更多设置/, expanded: false });
     expect(moreToggle).toHaveTextContent('不提取末帧 · 自动');

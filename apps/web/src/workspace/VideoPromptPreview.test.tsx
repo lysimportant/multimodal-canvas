@@ -240,8 +240,9 @@ describe('视频真实提示词入口', () => {
   });
 });
 
-describe('视频自动匹配资源引用入口', () => {
-  it('仅视频节点显示在查看真实提示词左侧，非视频节点不显示', () => {
+describe('视频自动引用入口', () => {
+  it('仅在视频节点显示自动引用，并提示匹配提示词与关联画布节点的用途', async () => {
+    const user = userEvent.setup();
     const { rerender } = render(
       <PreviewEditor
         nodeId="video"
@@ -250,16 +251,21 @@ describe('视频自动匹配资源引用入口', () => {
         onDocumentChange={vi.fn()}
       />,
     );
-    const autoMatch = screen.getByRole('button', { name: '自动匹配资源引用' });
+    const autoMatch = screen.getByRole('button', { name: '自动引用' });
     const preview = screen.getByRole('button', { name: '查看真实提示词' });
+    expect(autoMatch).toHaveTextContent(/^自动引用$/);
     expect(autoMatch.closest('.node-quick-editor-run-group')).not.toBeNull();
     expect(autoMatch.nextElementSibling).toBe(preview);
+    await user.hover(autoMatch);
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(
+      '按当前节点与画布节点名称自动匹配提示词，插入引用并关联对应画布节点',
+    );
 
     rerender(<PreviewEditor nodeId="image" value="图片提示词" onDocumentChange={vi.fn()} />);
-    expect(screen.queryByRole('button', { name: '自动匹配资源引用' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '自动引用' })).not.toBeInTheDocument();
   });
 
-  it('点击自动匹配资源引用后为图片、视频和音频插入引用，跳过台词引号且支持真实提示词预览与幂等', async () => {
+  it('点击自动引用后为图片、视频和音频插入引用，跳过台词引号且支持真实提示词预览与幂等', async () => {
     const user = userEvent.setup();
     const onDocumentChange = vi.fn();
     const connectedAssets: ConnectedPromptAsset[] = [
@@ -295,7 +301,7 @@ describe('视频自动匹配资源引用入口', () => {
 
     render(<ControlledVideoEditor />);
 
-    await user.click(screen.getByRole('button', { name: '自动匹配资源引用' }));
+    await user.click(screen.getByRole('button', { name: '自动引用' }));
     expect(onDocumentChange).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('status')).toHaveTextContent('已自动匹配并添加 3 处资源引用');
 
@@ -306,12 +312,12 @@ describe('视频自动匹配资源引用入口', () => {
     );
     await user.click(within(dialog).getByRole('button', { name: '关闭真实提示词' }));
 
-    await user.click(screen.getByRole('button', { name: '自动匹配资源引用' }));
+    await user.click(screen.getByRole('button', { name: '自动引用' }));
     expect(onDocumentChange).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('status')).toHaveTextContent('未找到需要补充匹配的提示词名称');
   });
 
-  it('命中未连线画布节点时调用原子关联回调并提示关联数量', async () => {
+  it('点击自动引用时同时提交固定版本引用和匹配到的画布节点', async () => {
     const user = userEvent.setup();
     const onDocumentChange = vi.fn();
     const onApplyAutoMatchReferences = vi.fn();
@@ -349,10 +355,17 @@ describe('视频自动匹配资源引用入口', () => {
       />,
     );
 
-    await user.click(screen.getByRole('button', { name: '自动匹配资源引用' }));
+    await user.click(screen.getByRole('button', { name: '自动引用' }));
     expect(onDocumentChange).not.toHaveBeenCalled();
-    expect(onApplyAutoMatchReferences).toHaveBeenCalledTimes(1);
-    expect(onApplyAutoMatchReferences.mock.calls[0]?.[1]).toEqual(['node-hall', 'node-table']);
+    expect(onApplyAutoMatchReferences).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        blocks: expect.arrayContaining([
+          expect.objectContaining({ type: 'mention', assetId: 'hall-asset', assetVersion: 2 }),
+          expect.objectContaining({ type: 'mention', assetId: 'table-asset', assetVersion: 1 }),
+        ]),
+      }),
+      ['node-hall', 'node-table'],
+    );
     expect(screen.getByRole('status')).toHaveTextContent(
       '已自动匹配并添加 2 处资源引用（并关联 2 个画布节点）',
     );
@@ -400,7 +413,7 @@ describe('视频自动匹配资源引用入口', () => {
       />,
     );
 
-    await user.click(screen.getByRole('button', { name: '自动匹配资源引用' }));
+    await user.click(screen.getByRole('button', { name: '自动引用' }));
     await screen.findByText('已自动匹配并添加 1 处资源引用（并关联 1 个画布节点）');
     expect(onResolveCanvasAssetVersions).toHaveBeenCalledWith(['node-hall']);
     expect(onApplyAutoMatchReferences).toHaveBeenCalledTimes(1);

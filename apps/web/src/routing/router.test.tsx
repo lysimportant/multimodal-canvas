@@ -32,9 +32,12 @@ describe('application route contracts', () => {
       'https://example.test/resource',
     );
     expect(appPaths.withProject('/projects/target', 'origin')).toBe('/projects/target');
+    expect(appPaths.withProject(appPaths.home, 'origin')).toBe('/');
+    expect(appPaths.withProject(appPaths.studio, 'origin')).toBe('/studio');
   });
   it('parses every supported route and settings project context', () => {
     expect(parseAppRoute('/')).toEqual({ id: 'home', pathname: '/' });
+    expect(parseAppRoute('/studio/')).toEqual({ id: 'studio', pathname: '/studio' });
     expect(parseAppRoute('/workspace/')).toEqual({ id: 'workspace', pathname: '/workspace' });
     expect(parseAppRoute('/contact/')).toEqual({ id: 'contact', pathname: '/contact' });
     expect(parseAppRoute('/logs')).toEqual({ id: 'logs', pathname: '/logs' });
@@ -63,6 +66,9 @@ describe('application route contracts', () => {
     expect(appPaths.project('project / 1')).toBe('/projects/project%20%2F%201');
     expect(appPaths.settings('project 1')).toBe('/settings?project=project+1');
     expect(appPaths.contact).toBe('/contact');
+    expect(appPaths.studio).toBe('/studio');
+    expect(getNavigationSection(parseAppRoute('/studio'))).toBe('studio');
+    expect(getNavigationSection(parseAppRoute('/'))).toBeNull();
     expect(getNavigationSection(parseAppRoute('/projects/project-1'))).toBe('workspace');
     expect(getNavigationSection(parseAppRoute('/contact'))).toBeNull();
     expect(getNavigationSection(parseAppRoute('/not-found'))).toBeNull();
@@ -90,6 +96,12 @@ describe('application route contracts', () => {
       '/workspace?create=1',
     );
     expect(buildAuthPagePath()).toBe('/auth/login');
+    expect(buildAuthPagePath('/')).toBe('/auth/login');
+    expect(readAuthReturnPath('')).toBe('/');
+    for (const target of ['/studio', '/workspace', '/projects/example', '/settings', '/admin']) {
+      const explicitLogin = buildAuthPagePath(target);
+      expect(readAuthReturnPath(new URL(explicitLogin, 'http://localhost').search)).toBe(target);
+    }
     for (const target of [
       'https://example.com',
       '//example.com',
@@ -100,12 +112,10 @@ describe('application route contracts', () => {
       '/auth/forgot-password',
       '/auth/verify?purpose=register',
     ]) {
-      expect(readAuthReturnPath(`?${new URLSearchParams({ next: target })}`)).toBe('/workspace');
+      expect(readAuthReturnPath(`?${new URLSearchParams({ next: target })}`)).toBe('/');
     }
     const emailVerification = '/auth/verify?purpose=email&email=new%40example.test';
-    expect(readAuthReturnPath(`?${new URLSearchParams({ next: emailVerification })}`)).toBe(
-      '/workspace',
-    );
+    expect(readAuthReturnPath(`?${new URLSearchParams({ next: emailVerification })}`)).toBe('/');
     expect(readAuthReturnPath('?next=%2Fprojects%2Fexample')).toBe('/projects/example');
     expect(
       readAuthReturnPath(

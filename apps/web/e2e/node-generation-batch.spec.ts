@@ -25,7 +25,7 @@ async function json(route: Route, value: unknown, status = 200) {
 }
 
 /** 构造待生成节点；图片包含一条上游输入，视频保持文字生视频模式。 */
-function makeCanvas(mediaType: 'image' | 'video'): CanvasDocument {
+function makeCanvas(mediaType: 'image' | 'video', generationCount?: number): CanvasDocument {
   return canvasDocumentSchema.parse({
     revision: 1,
     nodes: [
@@ -62,6 +62,7 @@ function makeCanvas(mediaType: 'image' | 'video'): CanvasDocument {
           prompt: 'Show a desk beside a bright window.',
           modelAlias: `mock-${mediaType}`,
           credentialId: 'batch-credential',
+          generationCount,
           ...(mediaType === 'video' ? { videoMode: 'text_to_video' as const } : {}),
         },
       },
@@ -121,6 +122,7 @@ async function installFixture(
     if (message.type() === 'error') errors.push(message.text());
   });
   await page.addInitScript(() => {
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
     localStorage.setItem(
       'multimodal-canvas:auth-session',
       JSON.stringify({
@@ -261,7 +263,10 @@ async function installFixture(
         body: asset?.mediaType === 'video' ? video : poster,
       });
     }
-    if (path === '/v1/account/newapi')
+    if (
+      (request.method() === 'GET' && path === '/v1/account/newapi') ||
+      (request.method() === 'POST' && path === '/v1/account/newapi/sync')
+    )
       return json(route, {
         account: {
           issuer: 'https://newapi.example.test',
@@ -272,7 +277,7 @@ async function installFixture(
             {
               group: 'alpha',
               credentialId: 'batch-credential',
-              status: 'ready',
+              status: 'active',
               modelCount: 2,
             },
           ],
@@ -318,18 +323,12 @@ for (const count of [1, 2, 3]) {
     page,
   }, testInfo) => {
     await page.setViewportSize({ width: 1920, height: 1080 });
-    const fixture = await installFixture(page);
+    const fixture = await installFixture(page, 'image', makeCanvas('image', count));
     const root = page.locator('.react-flow__node[data-id="generation-root"]');
     await root.click();
     const editor = page.getByRole('region', { name: '待生成节点生成设置' });
-    const quantity = editor.getByRole('combobox', { name: /^生成数量：/ });
-    await expect(quantity).toHaveAccessibleName('生成数量：1份');
-    await quantity.click();
-    await page
-      .getByRole('listbox', { name: '生成数量选项' })
-      .getByRole('option', { name: `${count}份`, exact: true })
-      .click();
-    await expect(quantity).toHaveAccessibleName(`生成数量：${count}份`);
+    await expect(editor).toBeVisible();
+    await expect(editor.getByRole('combobox', { name: /^生成数量/ })).toHaveCount(0);
     expect(fixture.submissions).toHaveLength(0);
     await editor.getByRole('button', { name: '生成', exact: true }).click();
     await expect(
@@ -783,14 +782,11 @@ test('设置默认数量仅作用于新建节点，已有节点仍为一份', as
   await page.screenshot({ path: testInfo.outputPath('default-generation-count.png') });
   await page.keyboard.press('Escape');
   await page.locator('.react-flow__node[data-id="generation-root"]').click();
-  await expect(page.getByRole('combobox', { name: /^生成数量：/ })).toHaveAccessibleName(
-    '生成数量：1份',
-  );
+  const existingEditor = page.getByRole('region', { name: '待生成节点生成设置' });
+  await expect(existingEditor).toBeVisible();
+  await expect(existingEditor.getByRole('combobox', { name: /^生成数量/ })).toHaveCount(0);
   await page.locator('.react-flow__pane').click({ position: { x: 12, y: 12 } });
   await page.getByRole('button', { name: '新建图片生成节点' }).click();
-  await expect(page.getByRole('combobox', { name: /^生成数量：/ })).toHaveAccessibleName(
-    '生成数量：3份',
-  );
   await save(page);
   const created = fixture
     .canvas()
@@ -800,10 +796,17 @@ test('设置默认数量仅作用于新建节点，已有节点仍为一份', as
     fixture.canvas().nodes.find((node) => node.id === 'generation-root')!.data.generationCount,
   ).toBeUndefined();
   await page.reload();
+  await expect(page.locator(`.react-flow__node[data-id="${created.id}"]`)).toBeVisible();
   await page.getByRole('button', { name: '新建图片生成节点' }).click();
-  await expect(page.getByRole('combobox', { name: /^生成数量：/ })).toHaveAccessibleName(
-    '生成数量：3份',
-  );
+  await save(page);
+  await expect
+    .poll(() =>
+      fixture
+        .canvas()
+        .nodes.filter((node) => !['generation-root', 'input-image'].includes(node.id))
+        .map((node) => node.data.generationCount),
+    )
+    .toEqual([3, 3]);
   expect(fixture.submissions).toHaveLength(0);
   expect(fixture.errors).toEqual([]);
 });

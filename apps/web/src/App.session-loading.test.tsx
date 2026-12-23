@@ -250,15 +250,18 @@ describe('App 会话恢复反馈', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
-  it('公开工作台确认未登录后不强制跳转，也不读取私有项目', async () => {
-    window.history.replaceState(null, '', '/workspace');
+  it.each([
+    ['/', '使用 New API 登录'],
+    ['/workspace', '项目工作台'],
+  ])('%s 确认未登录后原地显示页面且不读取私有项目', async (path, heading) => {
+    window.history.replaceState(null, '', path);
     const response = deferredResponse();
     const fetcher = installApi(() => response.promise);
     render(<App />);
     await act(async () => response.resolve(Response.json({}, { status: 401 })));
     expect(screen.queryByText('正在恢复登录状态')).not.toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: '项目工作台' })).toBeInTheDocument();
-    expect(window.location.pathname).toBe('/workspace');
+    expect(screen.getByRole('heading', { name: heading })).toBeInTheDocument();
+    expect(window.location.pathname).toBe(path);
     expect(fetcher.mock.calls.every(([input]) => requestPath(input).startsWith('/v1/auth/'))).toBe(
       true,
     );

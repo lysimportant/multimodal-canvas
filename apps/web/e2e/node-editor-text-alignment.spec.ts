@@ -58,6 +58,9 @@ async function openLongPrompt(
   const node = canvas.nodes.find((item) => item.id === connectedIds.target)!;
   node.data.prompt = prompt;
   node.data.promptDocument = promptDocument;
+  await page.addInitScript(() => {
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
+  });
   await page.route(
     '**/v1/projects/' + connectedIds.project + '/canvas',
     async (route) => {
@@ -87,14 +90,15 @@ async function openLongPrompt(
   const target = page.locator('.react-flow__node[data-id="' + connectedIds.target + '"]');
   await expect(target).toBeVisible({ timeout: 30_000 });
   const viewport = page.locator('.react-flow__viewport');
+  const initialZoom = 0.9;
   await expect
     .poll(() =>
       viewport.evaluate((element) => new DOMMatrix(getComputedStyle(element).transform).a),
     )
-    .toBeCloseTo(1.1, 3);
+    .toBeCloseTo(initialZoom, 3);
   const box = (await target.boundingBox())!;
   await page.locator('.react-flow__pane').dispatchEvent('wheel', {
-    deltaY: -Math.log2(zoom / 1.1) / 0.002,
+    deltaY: -Math.log2(zoom / initialZoom) / 0.002,
     deltaMode: 0,
     clientX: box.x + box.width / 2,
     clientY: box.y + box.height / 2,
@@ -214,7 +218,7 @@ async function expectAligned(input: Locator) {
   expect(geometry.highlightCount).toBe(0);
   expect(geometry.inputOverflowWidth).toBeLessThanOrEqual(1);
   expect(geometry.height).toBe(
-    geometry.dialog ? Math.min(geometry.viewportHeight * 0.6, geometry.viewportHeight - 280) : 300,
+    geometry.dialog ? Math.min(geometry.viewportHeight * 0.6, geometry.viewportHeight - 280) : 250,
   );
   expect(geometry.inputScrollHeight).toBeGreaterThan(geometry.inputHeight * 2);
   return geometry;
@@ -228,31 +232,26 @@ async function expectRightAligned(editor: Locator) {
       '.node-quick-editor-controls:not(.node-quick-editor-topbar)',
     )!;
     const group = controls.querySelector('.node-quick-editor-run-group')!;
-    const skill = group.querySelector('.prompt-skill-trigger')?.getBoundingClientRect();
-    const count = group
-      .querySelector('.node-quick-editor-generation-count')!
-      .getBoundingClientRect();
-    const run = group.querySelector('[aria-label="生成"]')!.getBoundingClientRect();
+    const buttons = Array.from(group.querySelectorAll('button'), (button) =>
+      button.getBoundingClientRect(),
+    );
+    const gaps = buttons.slice(1).map((button, index) => button.left - buttons[index]!.right);
+    const centers = buttons.map((button) => button.top + button.height / 2);
     return {
       rightDifference: Math.abs(
         controls.getBoundingClientRect().right - group.getBoundingClientRect().right,
       ),
-      countGap: run.left - count.right,
-      skillGap: skill ? count.left - skill.right : null,
-      skillRow: skill ? Math.abs(skill.top - run.top) : null,
-      dialog: element.classList.contains('node-quick-editor-dialog'),
+      gaps,
+      rowDifference: Math.max(...centers) - Math.min(...centers),
       topDisplay: getComputedStyle(element.querySelector('.node-quick-editor-topbar')!).display,
     };
   });
   expect(geometry.rightDifference).toBeLessThan(1);
-  expect(geometry.countGap).toBeGreaterThanOrEqual(-1);
-  // Dialog 原本没有 Skill 触发器，不在本任务中改变其组件结构。
-  if (geometry.dialog) expect(geometry.skillGap).toBeNull();
-  else {
-    expect(geometry.skillGap).not.toBeNull();
-    expect(geometry.skillGap!).toBeGreaterThanOrEqual(-1);
-    expect(geometry.skillRow!).toBeLessThan(1);
-  }
+  await expect(editor.getByRole('button', { name: '自动引用', exact: true })).toBeVisible();
+  await expect(editor.getByRole('button', { name: '查看真实提示词', exact: true })).toBeVisible();
+  await expect(editor.getByRole('button', { name: '生成', exact: true })).toBeVisible();
+  for (const gap of geometry.gaps) expect(gap).toBeGreaterThanOrEqual(-1);
+  expect(geometry.rowDifference).toBeLessThan(1);
   expect(geometry.topDisplay).toBe('grid');
 }
 
@@ -269,7 +268,7 @@ async function scrollToBottom(page: Page, input: Locator) {
     .toBeLessThanOrEqual(1);
 }
 
-for (const zoom of [0.75, 1, 1.5, 2]) {
+for (const zoom of [0.6, 0.75, 1, 1.2]) {
   test(
     '画布 ' + zoom + ' 倍长中文引用连续拖选、滚到底及行尾点击对齐',
     async ({ page, scenario, baseURL }) => {
@@ -330,7 +329,7 @@ test('完整 Dialog 使用相同单滚动层与底部右对齐，末尾空行可
   scenario,
   baseURL,
 }) => {
-  const { editor, input } = await openLongPrompt(page, scenario, 1.5, true, baseURL);
+  const { editor, input } = await openLongPrompt(page, scenario, 1.2, true, baseURL);
   await expectAligned(input);
   await expectRightAligned(editor);
   const end = editablePrompt.indexOf('方。');

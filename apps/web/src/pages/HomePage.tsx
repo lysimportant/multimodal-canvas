@@ -12,6 +12,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Coins,
   Compass,
   Copy,
   ExternalLink,
@@ -62,6 +63,7 @@ import { HomeDramaStudioView } from './HomeDramaStudioView';
 import { HomeGallery, useHomeGeneratedGallery, type HomeGalleryState } from './HomeGallery';
 import { HomeGenerationResults } from './HomeGenerationResults';
 import { HomeImageStudioView } from './HomeImageStudioView';
+import { resolveImageStudioButtonPrice } from './drama-video-pricing';
 import {
   buildComposerCanvasDocument,
   buildTemplateCanvasDocument,
@@ -407,6 +409,9 @@ export function HomePage({
   const isMjImageModel =
     activeModelKind === 'image' && isMidjourneyModel(imageStudio?.selectedModel?.id);
   const directGenerateMode = Boolean(imageStudio && activeModelKind === 'image');
+  const submitPrice = resolveImageStudioButtonPrice(imageStudio?.selectedModel?.pricingSummary, {
+    resolution: isMjImageModel ? undefined : activeResolution,
+  });
   const activeModels =
     activeModelKind === 'video' ? (imageStudio?.videoModels ?? []) : (imageStudio?.models ?? []);
   const activeSelectedModel =
@@ -725,10 +730,10 @@ export function HomePage({
       <div className="mc-home-rail-top">
         <AppLink
           className="mc-home-brand"
-          to={appPaths.home}
+          to={appPaths.studio}
           aria-label="LoveTV 主页"
           onClick={(event) => {
-            onNavigate?.(appPaths.home, event);
+            onNavigate?.(appPaths.studio, event);
             if (!event.defaultPrevented) {
               setActiveView('studio');
               setMobileMenuOpen(false);
@@ -1670,10 +1675,16 @@ export function HomePage({
                     </div>
 
                     {directGenerateMode && imageStudio ? (
-                      <Tooltip title="使用所选模型直接生成图片">
+                      <Tooltip
+                        title={
+                          submitPrice
+                            ? `使用所选模型直接生成图片 · ${submitPrice.detail}`
+                            : '使用所选模型直接生成图片'
+                        }
+                      >
                         <button
                           type="button"
-                          className="mc-home-send-btn"
+                          className={`mc-home-send-btn${submitPrice ? ' has-price' : ''}`}
                           aria-label="生成图片"
                           disabled={imageStudio.submitting}
                           onClick={() => {
@@ -1696,6 +1707,17 @@ export function HomePage({
                         >
                           {imageStudio.submitting ? (
                             <Loader2 size={16} className="mc-home-spin" aria-hidden="true" />
+                          ) : submitPrice ? (
+                            <>
+                              <span
+                                className="mc-home-send-price"
+                                data-testid="home-studio-submit-price"
+                              >
+                                <Coins size={13} aria-hidden="true" />
+                                <span>{submitPrice.label}</span>
+                              </span>
+                              <ArrowUp size={15} aria-hidden="true" />
+                            </>
                           ) : (
                             <ArrowUp size={16} aria-hidden="true" />
                           )}

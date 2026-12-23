@@ -16,13 +16,13 @@ import { appPaths, useAppNavigate } from './routing';
 import { clearRememberedProject, readLastProjectId, rememberProject } from './state/last-project';
 import { API_BASE_URL } from './workspace/contracts';
 
-/** 首页创建画布请求参数；只创建项目与初始文档，绝不自动触发模型生成。 */
+/** 控制台创建画布请求参数，包含项目名称和可选的初始文档。 */
 export type HomeCreateCanvasRequest = {
   name: string;
   initialCanvas?: CanvasDocument;
 };
 
-/** 首页容器：提供最近项目与安全创建入口，不引入重型画布模块以保持首屏代码分割。 */
+/** 控制台容器，提供最近项目、创作工作台和画布创建入口。 */
 export function HomeApplication() {
   const accountActions = useAccountActions();
   const navigate = useAppNavigate();

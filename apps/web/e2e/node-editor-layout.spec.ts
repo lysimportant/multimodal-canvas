@@ -81,6 +81,7 @@ async function installFixture(page: Page, baseURL: string | undefined) {
     if (message.type() === 'error') errors.push(message.text());
   });
   await page.addInitScript((sessionUser) => {
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
     localStorage.setItem('multimodal-canvas:auth-session', JSON.stringify({ user: sessionUser }));
     for (const name of ['getUserMedia', 'getDisplayMedia'] as const) {
       Object.defineProperty(navigator.mediaDevices, name, {
@@ -126,6 +127,8 @@ async function installFixture(page: Page, baseURL: string | undefined) {
     if (method === 'GET' && path === '/v1/auth/me') {
       return json(route, { user, expiresAt: new Date(Date.now() + 3_600_000).toISOString() });
     }
+    if (method === 'GET' && path === '/v1/account/newapi')
+      return json(route, { account: { status: 'unlinked', groups: [], links: {} } });
     if (method === 'GET' && path === '/v1/projects') return json(route, { projects: [project] });
     if (method === 'GET' && path === `/v1/projects/${project.id}`) return json(route, { project });
     if (method === 'GET' && path === `/v1/projects/${project.id}/events`) {
@@ -301,15 +304,10 @@ async function expectEditorBounds(page: Page, editor: Locator) {
     });
   });
   expect(modelHitTargets).toEqual([true, true]);
-  for (const name of ['Skill 配置', '生成数量', '生成']) {
-    const button =
-      name === '生成数量'
-        ? editor.getByRole('combobox', { name })
-        : editor.getByRole('button', { name, exact: true });
-    await expect(button).toBeVisible();
-    const box = (await button.boundingBox())!;
-    expect(box.y + box.height).toBeLessThanOrEqual(bounds.y + bounds.height + 1);
-  }
+  const run = editor.getByRole('button', { name: '生成', exact: true });
+  await expect(run).toBeVisible();
+  const box = (await run.boundingBox())!;
+  expect(box.y + box.height).toBeLessThanOrEqual(bounds.y + bounds.height + 1);
 }
 
 /** 先适配节点，再以节点中心为滚轮锚点设置真实倍率，不注入 React Flow store。 */
@@ -507,7 +505,7 @@ for (const viewport of [
     await expectIsolation(fixture);
   });
 
-  test(`${viewport.width}x${viewport.height} 完整 Dialog 底部 Skill 可悬浮、选择且位于前层`, async ({
+  test(`${viewport.width}x${viewport.height} 完整 Dialog 的模型选项在前层且生成按钮可见`, async ({
     page,
     baseURL,
   }) => {
@@ -518,40 +516,24 @@ for (const viewport of [
     await editor.getByRole('button', { name: '打开完整编辑器', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: '布局验收节点 · 编辑设置', exact: true });
     await expect(dialog).toBeVisible();
-    const trigger = dialog.getByRole('button', { name: 'Skill 配置', exact: true });
-    await expect(trigger).toBeVisible();
-    const triggerBox = (await trigger.boundingBox())!;
-    expect(triggerBox.y + triggerBox.height).toBeLessThanOrEqual(viewport.height);
-    await trigger.hover();
-    await expect(trigger).toHaveAttribute('aria-expanded', 'true');
-    const popup = dialog.locator('.prompt-skill-settings-overlay');
-    await expect(popup).toBeVisible();
-    const model = popup.getByRole('combobox', { name: '优化模型', exact: true });
-    await expect(model).toBeVisible();
-    const modelBox = (await model.boundingBox())!;
-    expect(
-      await page.evaluate(
-        ({ x, y }) =>
-          Boolean(document.elementFromPoint(x, y)?.closest('.prompt-skill-settings-overlay')),
-        { x: modelBox.x + modelBox.width / 2, y: modelBox.y + modelBox.height / 2 },
-      ),
-    ).toBe(true);
-    await popup.getByRole('combobox', { name: '提示词 Skill', exact: true }).click();
-    await page.getByRole('option', { name: '原创故事构思', exact: true }).click();
-    await expect.poll(() => fixture.canvas().nodes[0]!.data.promptSkillId).toBe('novel-premise');
-    await expect(popup.getByRole('button', { name: '优化提示词', exact: true })).toBeEnabled();
+    await expect(dialog.getByRole('button', { name: /^Skill/ })).toHaveCount(0);
+    const run = dialog.getByRole('button', { name: '生成', exact: true });
+    await expect(run).toBeInViewport({ ratio: 1 });
+    await expect(run).toBeEnabled();
+    const model = dialog.getByRole('combobox', { name: /^模型：/ });
+    await model.click();
+    const option = page.getByRole('option', { name: /mock-image/ });
+    await expect(option).toBeVisible();
+    await option.click();
+    await expect(model).toHaveAccessibleName(/mock-image/);
     await page.screenshot({
-      path: test.info().outputPath('dialog-skill-visible.png'),
+      path: test.info().outputPath('dialog-generation-controls.png'),
       animations: 'disabled',
     });
+    await model.click();
+    await expect(option).toBeVisible();
     await page.keyboard.press('Escape');
-    await expect(popup).toBeHidden();
-    await expect(dialog).toBeVisible();
-    await trigger.click();
-    await expect(popup).toBeVisible();
-    await expect(popup.getByRole('button', { name: '优化提示词', exact: true })).toBeEnabled();
-    await page.keyboard.press('Escape');
-    await expect(popup).toBeHidden();
+    await expect(option).toBeHidden();
     await expect(dialog).toBeVisible();
     await expectIsolation(fixture);
   });

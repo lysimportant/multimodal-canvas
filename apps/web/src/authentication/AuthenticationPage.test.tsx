@@ -56,6 +56,14 @@ describe('New API 认证页', () => {
     expect(screen.getByRole('button', { name: '正在前往 New API' })).toBeDisabled();
   });
 
+  it('根路径直接登录并默认返回画布入口', () => {
+    window.history.replaceState(null, '', '/');
+    renderPage();
+    expect(screen.queryByRole('button', { name: '返回上一级' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '使用 New API 登录' }));
+    expect(startNewApiLogin).toHaveBeenCalledWith(expect.any(String), '/');
+  });
+
   it('拒绝外站 next，授权失败只显示固定错误且不回显查询内容', () => {
     window.history.replaceState(
       null,
@@ -64,7 +72,7 @@ describe('New API 认证页', () => {
     );
     renderPage();
     fireEvent.click(screen.getByRole('button', { name: '使用 New API 登录' }));
-    expect(startNewApiLogin).toHaveBeenCalledWith(expect.any(String), '/workspace');
+    expect(startNewApiLogin).toHaveBeenCalledWith(expect.any(String), '/');
     expect(screen.getByRole('alert')).toHaveTextContent('登录未完成');
     expect(screen.queryByText('secret-detail')).not.toBeInTheDocument();
   });
@@ -72,7 +80,7 @@ describe('New API 认证页', () => {
   it('已有 Cookie 会话直接进入续接页，用户没有邮箱也可继续', () => {
     window.history.replaceState(null, '', '/auth/login?next=%2Fsettings');
     render(<AuthenticationPage authUser={user} />);
-    fireEvent.click(screen.getByRole('button', { name: '继续进入工作台' }));
+    fireEvent.click(screen.getByRole('button', { name: '继续进入画布' }));
     expect(window.location.pathname).toBe('/settings');
     expect(startNewApiLogin).not.toHaveBeenCalled();
   });

@@ -1,10 +1,16 @@
 import { clearRememberedProject, readLastProjectId, rememberProject } from './state/last-project';
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
+import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { UserCircle } from 'lucide-react';
 import { Button as UiButton } from '@multimodal-canvas/ui';
 
-import { apiFetch, readAuthSession, type AuthUser } from './auth-client';
+import {
+  apiFetch,
+  getAuthSessionGeneration,
+  readAuthSession,
+  readStoredAuthSession,
+  type AuthUser,
+} from './auth-client';
 import { useAppNotice } from './use-app-notice';
 import { API_BASE_URL } from './workspace/contracts';
 import {
@@ -15,14 +21,7 @@ import {
   useProjectsQuery,
   type ProjectSummary,
 } from './query/projects';
-import {
-  AppLink,
-  appPaths,
-  buildAuthPagePath,
-  useAppNavigate,
-  useAppRoute,
-  type AppRoute,
-} from './routing';
+import { AppLink, appPaths, parseAppRoute, useAppNavigate, type AppRoute } from './routing';
 import {
   ContactPage,
   NotFoundPage,
@@ -34,6 +33,7 @@ import {
 } from './pages';
 import { AuthenticationPage } from './authentication/AuthenticationPage';
 import { SettingsPanel } from './workspace/SettingsPanel';
+import { RouteLoading } from './startup/RouteFallback';
 import { SessionLoading } from './startup/SessionLoading';
 import { getCustomApiVisibleForUsers } from './state/workspace-preferences';
 
@@ -50,17 +50,118 @@ const ManagementPage = lazy(() =>
 /** 登录页可恢复的业务意图，只打开新建表单，不自动提交项目或生成请求。 */
 type LoginRequestOptions = { createProject?: boolean };
 
-/** 渲染独立认证页面、公开页面和受保护项目；创建意图通过受控 URL 接续。 */
-function RoutedApplication({
-  authUser,
-  onRequestLogin,
-  onLoggedOut,
-}: {
+type RouteShellProps = {
+  route: AppRoute;
   authUser: AuthUser | null;
   onRequestLogin: (options?: LoginRequestOptions) => void;
   onLoggedOut: () => void;
-}) {
-  const route = useAppRoute();
+};
+
+function cacheCreatedProject(queryClient: QueryClient, project: ProjectSummary) {
+  queryClient.setQueryData<ProjectSummary[]>(projectQueryKeys.list(false), (current = []) => [
+    project,
+    ...current.filter((item) => item.id !== project.id),
+  ]);
+  queryClient.setQueryData(projectQueryKeys.detail(project.id), project);
+}
+
+// 同一会话在首页重挂载时沿用进行中的 POST，避免创建两张空白画布。
+const pendingDefaultProjects = new WeakMap<
+  QueryClient,
+  { generation: number; promise: Promise<ProjectSummary> }
+>();
+
+function createDefaultProject(queryClient: QueryClient, generation: number) {
+  const pending = pendingDefaultProjects.get(queryClient);
+  if (pending?.generation === generation) return pending.promise;
+
+  const promise = apiFetch(
+    `${API_BASE_URL}/v1/projects`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: '未命名画布' }),
+    },
+    { expectedAuthGeneration: generation },
+  )
+    .then(async (response) => {
+      if (!response.ok) throw new Error('默认画布创建失败');
+      const { project } = (await response.json()) as { project?: ProjectSummary };
+      if (!project?.id) throw new Error('默认画布创建失败');
+      if (getAuthSessionGeneration() === generation) cacheCreatedProject(queryClient, project);
+      return project;
+    })
+    .finally(() => {
+      if (pendingDefaultProjects.get(queryClient)?.promise === promise)
+        pendingDefaultProjects.delete(queryClient);
+    });
+  pendingDefaultProjects.set(queryClient, { generation, promise });
+  return promise;
+}
+
+function DefaultCanvasEntry({ userId }: { userId: string }) {
+  const navigate = useAppNavigate();
+  const queryClient = useQueryClient();
+  const { data: projects, isFetching, isError, refetch } = useProjectsQuery(false, true);
+  const [createFailed, setCreateFailed] = useState(false);
+
+  useEffect(() => {
+    if (isFetching || isError || !projects || createFailed) return;
+    const generation = getAuthSessionGeneration();
+    if (readStoredAuthSession()?.user.id !== userId) return;
+    let active = true;
+    const openProject = ({ id }: ProjectSummary) => {
+      if (
+        !active ||
+        getAuthSessionGeneration() !== generation ||
+        parseAppRoute(window.location).id !== 'home'
+      )
+        return;
+      rememberProject(id);
+      navigate(appPaths.project(id), { replace: true, transition: false });
+    };
+
+    const available = projects.filter((project) => !project.archivedAt);
+    const lastProjectId = readLastProjectId();
+    const target = available.find((project) => project.id === lastProjectId) ?? available[0];
+    if (target) {
+      openProject(target);
+    } else {
+      void createDefaultProject(queryClient, generation).then(openProject, () => {
+        if (active && getAuthSessionGeneration() === generation) setCreateFailed(true);
+      });
+    }
+
+    return () => {
+      active = false;
+    };
+  }, [createFailed, isError, isFetching, navigate, projects, queryClient, userId]);
+
+  if (isFetching || (!isError && !createFailed)) return <RouteLoading />;
+
+  return (
+    <main className="mc-project-route-state">
+      <h1 role="alert">{isError ? '项目列表加载失败' : '默认画布创建失败'}</h1>
+      <p>你可以重试，或前往工作台管理项目。</p>
+      <div>
+        <UiButton
+          type="button"
+          className="button button-primary"
+          onClick={() => {
+            void refetch();
+            setCreateFailed(false);
+          }}
+        >
+          重试
+        </UiButton>
+        <AppLink to={appPaths.workspace}>前往工作台</AppLink>
+      </div>
+    </main>
+  );
+}
+
+/** 渲染独立认证页面、公开页面和受保护项目；创建意图通过受控 URL 接续。 */
+function RoutedApplication({ route, authUser, onRequestLogin, onLoggedOut }: RouteShellProps) {
   const navigate = useAppNavigate();
   const queryClient = useQueryClient();
   const isAuthenticated = Boolean(authUser);
@@ -144,11 +245,7 @@ function RoutedApplication({
       };
       if (readAuthSession()?.user.id !== requestingUserId) return;
       if (!response.ok || !result.project) throw new Error(result.error ?? '项目创建失败');
-      queryClient.setQueryData<ProjectSummary[]>(projectQueryKeys.list(false), (current = []) => [
-        result.project!,
-        ...current.filter((project) => project.id !== result.project!.id),
-      ]);
-      queryClient.setQueryData(projectQueryKeys.detail(result.project.id), result.project);
+      cacheCreatedProject(queryClient, result.project);
       rememberProject(result.project.id);
       setShowProjectCreate(false);
       navigate(appPaths.project(result.project.id));
@@ -198,9 +295,7 @@ function RoutedApplication({
   );
 
   let content;
-  if (route.id === 'authentication') {
-    content = <AuthenticationPage authUser={authUser} />;
-  } else if (route.id === 'management') {
+  if (route.id === 'management') {
     content = (
       <Suspense fallback={<SessionLoading />}>
         <ManagementPage
@@ -233,13 +328,22 @@ function RoutedApplication({
     content = <ContactPage />;
   } else if (route.id === 'logs') {
     content = <OperationLogPage route={route} user={authUser} />;
-  } else if (!isAuthenticated && (route.id === 'project' || route.id === 'settings')) {
+  } else if (
+    !isAuthenticated &&
+    (route.id === 'project' || route.id === 'settings' || route.id === 'studio')
+  ) {
     content = (
       <PageFrame route={route}>
         <section className="mc-project-route-state">
           <UserCircle size={30} aria-hidden="true" />
           <h1>请先登录</h1>
-          <p>{route.id === 'project' ? '登录后访问此项目。' : '登录后访问连接与模型设置。'}</p>
+          <p>
+            {route.id === 'studio'
+              ? '登录后访问控制台。'
+              : route.id === 'project'
+                ? '登录后访问此项目。'
+                : '登录后访问连接与模型设置。'}
+          </p>
           <div>
             <UiButton
               type="button"
@@ -335,10 +439,15 @@ function RoutedApplication({
   );
 }
 
-export function AppRouteShell(props: {
-  authUser: AuthUser | null;
-  onRequestLogin: (options?: LoginRequestOptions) => void;
-  onLoggedOut: () => void;
-}) {
+export function AppRouteShell(props: RouteShellProps) {
+  const { route, authUser } = props;
+  if (route.id === 'authentication') return <AuthenticationPage authUser={authUser} />;
+  if (route.id === 'home') {
+    return authUser ? (
+      <DefaultCanvasEntry key={authUser.id} userId={authUser.id} />
+    ) : (
+      <AuthenticationPage authUser={null} />
+    );
+  }
   return <RoutedApplication {...props} />;
 }

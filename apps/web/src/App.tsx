@@ -33,13 +33,12 @@ import {
   type StoredAuthSession,
 } from './auth-client';
 import { recordOperationLog } from './operation-log';
+import { RouteLoadBoundary, RouteLoading } from './startup/RouteFallback';
 import { SessionLoading } from './startup/SessionLoading';
 import { useWorkspacePreferences } from './state/workspace-preferences';
 import { AppRouteShell } from './AppRouteShell';
 
 type LoginRequestOptions = { createProject?: boolean };
-
-import { RouteLoadBoundary, RouteLoading } from './startup/RouteFallback';
 
 const HomeApplication = lazy(() =>
   import('./HomeApplication').then((module) => ({ default: module.HomeApplication })),
@@ -52,6 +51,7 @@ function AppContent() {
   const route = useAppRoute();
   const authReturnPath = readAuthReturnPath();
   const isPrivateRoute =
+    route.id === 'studio' ||
     route.id === 'project' ||
     route.id === 'settings' ||
     route.id === 'logs' ||
@@ -181,12 +181,12 @@ function AppContent() {
   }, [isPrivateRoute, navigate, queryClient]);
 
   useEffect(() => {
-    if (!authSession || route.id !== 'authentication') return;
+    if (authLoading || !authSession || route.id !== 'authentication') return;
     navigate(authReturnPath, {
       replace: true,
       transition: false,
     });
-  }, [authReturnPath, authSession, navigate, route]);
+  }, [authLoading, authReturnPath, authSession, navigate, route]);
 
   const handleRequestLogin = useCallback(
     (options?: LoginRequestOptions) => {
@@ -196,8 +196,8 @@ function AppContent() {
       }
       const next = options?.createProject
         ? `${appPaths.workspace}?create=1`
-        : route.id === 'home' || route.id === 'workspace' || route.id === 'contact'
-          ? appPaths.workspace
+        : route.id === 'home' || route.id === 'contact'
+          ? appPaths.home
           : `${window.location.pathname}${window.location.search}`;
       navigate(buildAuthPagePath(next));
     },
@@ -270,7 +270,11 @@ function AppContent() {
     onLoggedOut: handleLogout,
   };
   const routedContent =
-    route.id === 'home' ? <HomeApplication /> : <AppRouteShell {...routeProps} />;
+    route.id === 'studio' && routeProps.authUser ? (
+      <HomeApplication key={routeProps.authUser.id} />
+    ) : (
+      <AppRouteShell route={route} {...routeProps} />
+    );
 
   return (
     <AccountProvider value={accountActions}>

@@ -268,22 +268,7 @@
   min-width: 0;
 }
 
-/* Skill 与数量、生成保持同行，浮卡内容不参与工具栏布局。 */
-.node-quick-editor-run-group > .prompt-skill-panel {
-  flex: 0 0 auto;
-}
-
-.node-quick-editor-controls .prompt-skill-trigger {
-  height: 36px;
-  font-size: 11px;
-}
-
-.node-quick-editor-generation-count {
-  flex: 0 0 82px;
-  width: 82px;
-}
-
-/* 数量和模型共用库选择器，与同栏按钮保持一致的高度、圆角和主题色。 */
+/* 顶栏选择器与同栏按钮保持一致的高度、圆角和主题色。 */
 .node-quick-editor-controls .node-parameter-select .ant-select {
   height: 36px;
   border-radius: 999px;
@@ -689,71 +674,10 @@
   gap: 6px;
 }
 
-.node-parameter-ratios-body.is-inline-custom {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: stretch;
-  gap: 6px;
-  margin-top: 6px;
-}
-
-.node-parameter-ratios-body.is-inline-custom > .node-parameter-ratio-buttons {
-  display: contents;
-}
-
-.node-parameter-ratios-body.is-inline-custom > .node-parameter-ratio-buttons > button {
-  flex: 0 0 calc((100% - 36px) / 7);
-  min-width: 0;
-  min-height: 52px;
-  padding: 5px 3px;
-}
-
-.node-parameter-ratios-body.is-inline-custom > .node-parameter-custom-value {
-  flex: 1 1 200px;
-  width: auto;
-  min-width: 0;
-  align-items: center;
-  margin-top: 0;
-}
-
-.node-parameter-choices-body.is-inline-custom {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin-top: 8px;
-}
-
-.node-parameter-choices-body.is-inline-custom > .node-parameter-choice-buttons {
-  display: contents;
-  max-height: none;
-  overflow: visible;
-  margin-top: 0;
-}
-
-.node-parameter-choices-body.is-inline-custom > .node-parameter-choice-buttons > button {
-  flex: 0 0 auto;
-  min-width: 56px;
-  min-height: 36px;
-  padding: 6px 12px;
-}
-
-.node-parameter-choices-body.is-inline-custom > .node-parameter-custom-value {
-  flex: 1 1 210px;
-  width: auto;
-  min-width: 0;
-  align-items: center;
-  margin-top: 0;
-}
-
 @media (max-width: 440px) {
   .node-parameter-ratio-buttons {
     display: grid;
     grid-template-columns: repeat(5, minmax(0, 1fr));
-  }
-
-  .node-parameter-ratios-body.is-inline-custom > .node-parameter-ratio-buttons > button {
-    flex: 1 0 56px;
   }
 }
 
@@ -851,15 +775,6 @@
   color: var(--mc-text-muted);
   font-size: 12px;
   font-weight: 400;
-}
-
-.node-parameter-choices .node-parameter-custom-value {
-  margin-top: 6px;
-}
-
-:is(.node-parameter-ratios, .node-parameter-choices) .node-parameter-custom-value {
-  width: 100%;
-  padding: 0;
 }
 
 .node-quick-editor-aspect-icon {
@@ -1138,44 +1053,6 @@
   max-height: 150px;
   overflow: auto;
   transform: none;
-}
-
-.node-parameter-custom-value {
-  display: flex;
-  gap: 8px;
-  width: 280px;
-  padding: 8px;
-}
-
-.node-parameter-custom-value .ant-input {
-  min-width: 0;
-}
-
-.node-quick-editor-parameter-popover .node-parameter-custom-value .ant-input {
-  color: var(--mc-text-strong);
-  font-size: 13px;
-  min-height: 36px;
-}
-
-.node-quick-editor-parameter-popover .node-parameter-custom-value .ant-input::placeholder {
-  color: var(--mc-text-muted);
-}
-
-.node-quick-editor-parameter-popover .node-parameter-custom-value .ant-btn {
-  font-size: 13px;
-  font-weight: 500;
-  min-height: 36px;
-  padding-inline: 14px;
-}
-
-:is([data-theme='dark'], [data-theme='midnight'])
-  .node-quick-editor-parameter-popover
-  .node-parameter-custom-value
-  .ant-btn:disabled {
-  background: var(--mc-surface-muted);
-  border-color: var(--mc-border-strong);
-  color: var(--mc-text-muted);
-  opacity: 0.78;
 }
 
 .node-parameter-search {

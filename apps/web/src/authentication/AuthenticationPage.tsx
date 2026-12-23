@@ -1,7 +1,7 @@
 import { Alert } from 'antd';
 import { Button } from '@multimodal-canvas/ui';
 import { ArrowLeft, ArrowRight, LoaderCircle, ShieldCheck } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 
 import type { AuthUser } from '../auth-client';
 import { startNewApiLogin } from '../auth-client';
@@ -18,13 +18,14 @@ export type AuthenticationPageProps = {
 /** 渲染唯一的 New API 登录入口并保留安全的站内返回目标。 */
 export function AuthenticationPage({ authUser }: AuthenticationPageProps) {
   const [leaving, setLeaving] = useState(false);
-  const next = useMemo(() => readAuthReturnPath(window.location.search), []);
+  const atHome = window.location.pathname === appPaths.home;
+  const next = readAuthReturnPath();
   const failure = new URLSearchParams(window.location.search).get('error');
 
   return (
     <div className={`auth-entry-page${leaving ? ' is-leaving' : ''}`}>
       <header className="auth-entry-header">
-        <AppLink to="/" className="auth-entry-brand" aria-label="LoveTV 主页">
+        <AppLink to={appPaths.home} className="auth-entry-brand" aria-label="LoveTV 主页">
           <img
             className="auth-entry-brand-mark"
             src="/brand/lovetv-mascot.webp"
@@ -38,18 +39,20 @@ export function AuthenticationPage({ authUser }: AuthenticationPageProps) {
       </header>
       <main className="auth-entry-main">
         <section className="auth-entry-content" aria-labelledby="auth-entry-title">
-          <Button
-            type="button"
-            className="auth-entry-back"
-            aria-label="返回上一级"
-            title="返回上一级"
-            onClick={() => {
-              if (window.history.length > 1) window.history.back();
-              else navigateApp(appPaths.workspace);
-            }}
-          >
-            <ArrowLeft size={18} aria-hidden="true" />
-          </Button>
+          {!atHome && (
+            <Button
+              type="button"
+              className="auth-entry-back"
+              aria-label="返回上一级"
+              title="返回上一级"
+              onClick={() => {
+                if (window.history.length > 1) window.history.back();
+                else navigateApp(appPaths.home);
+              }}
+            >
+              <ArrowLeft size={18} aria-hidden="true" />
+            </Button>
+          )}
           <header className="auth-entry-heading">
             <span className="auth-entry-emblem">
               <ShieldCheck size={24} aria-hidden="true" />
@@ -77,7 +80,7 @@ export function AuthenticationPage({ authUser }: AuthenticationPageProps) {
               onClick={() => navigateApp(next, { replace: true, transition: false })}
             >
               <ArrowRight size={17} />
-              继续进入工作台
+              继续进入画布
             </Button>
           ) : (
             <Button
