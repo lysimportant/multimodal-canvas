@@ -18,6 +18,10 @@ describe('会话恢复等待页', () => {
     expect(screen.getByRole('status')).toHaveAttribute('aria-live', 'polite');
     expect(screen.getByRole('status')).toHaveAttribute('aria-atomic', 'true');
     expect(screen.getByText('正在校验会话，请稍候。')).toBeVisible();
+    expect(screen.getByRole('img', { name: 'LoveTV 大肥鱼' })).toHaveAttribute(
+      'src',
+      '/brand/lovetv-mascot.webp',
+    );
     expect(container.querySelector('.ant-spin-spinning')).toBeInTheDocument();
     expect(container.querySelector('.ant-spin')).toHaveAttribute('aria-hidden', 'true');
     expect(screen.queryByRole('button')).not.toBeInTheDocument();

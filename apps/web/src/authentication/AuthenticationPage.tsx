@@ -28,7 +28,7 @@ export function AuthenticationPage({ authUser }: AuthenticationPageProps) {
         <AppLink to={appPaths.home} className="auth-entry-brand" aria-label="LoveTV 主页">
           <img
             className="auth-entry-brand-mark"
-            src="/brand/lovetv-mascot.webp"
+            src="/brand/lovetv-icon-48.png"
             alt=""
             width={34}
             height={34}

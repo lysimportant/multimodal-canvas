@@ -81,11 +81,14 @@ async function openLongPrompt(
     },
   );
   // 现有品牌图仅从本地 Web 读取，其余网络白名单仍由隔离夹具控制。
-  await page.route(/\/brand\/(?:lovetv-mascot\.webp|lovetv-icon-192\.png)$/, async (route) => {
-    const url = new URL(route.request().url());
-    if (url.origin !== webOrigin) return route.fallback();
-    await route.continue();
-  });
+  await page.route(
+    /\/brand\/(?:lovetv-mascot\.webp|lovetv-icon-(?:32|48|192)\.png)$/,
+    async (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin !== webOrigin) return route.fallback();
+      await route.continue();
+    },
+  );
   await page.goto('/projects/' + connectedIds.project);
   const target = page.locator('.react-flow__node[data-id="' + connectedIds.target + '"]');
   await expect(target).toBeVisible({ timeout: 30_000 });

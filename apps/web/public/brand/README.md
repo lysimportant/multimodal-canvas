@@ -1,9 +1,9 @@
-# LoveTV 品牌图片
+# LoveTV 品牌资源
 
-来源：用户于 2026-10-05 在本任务提供的鲸鱼娘 PNG，授权用于本项目网站图标与品牌展示。原附件名称 `codex-clipboard-ae1f5911-0545-4e97-be68-9c581524824a.png`。没有从外部站点下载角色素材，不主张此记录证明第三方版权或商标权属。
+星鲸（Starwhale）创作于 2026-12-24，是 LoveTV 与 ManSuiAI 共用的品牌图标。[查看公开品牌资源](starwhale.html)
 
-- `lovetv-mascot.webp`：原图等比例压缩，1024×1024。
-- `lovetv-icon-*.png`、`apple-touch-icon.png`、`favicon.ico`：面部区域裁剪与缩放，保留原色。
+- `lovetv-icon-*.png`、`apple-touch-icon.png`、`favicon.ico`：各尺寸的星鲸网站和应用图标。
+- `lovetv-mascot.webp`：大肥鱼（鲸鱼娘）吉祥物图，1024×1024，用于会话加载页。
 - `lovetv-social.jpg`：1200×630 分享卡，使用同一角色和 LoveTV 品牌文字。
 
-处理工具为本地既有 Pillow，仅用于构建静态图片，不是应用运行依赖。
+大肥鱼原图来自用户于 2026-10-05 提供并授权用于本项目品牌展示的 PNG，原附件为 `codex-clipboard-ae1f5911-0545-4e97-be68-9c581524824a.png`。本记录用于说明素材来源。

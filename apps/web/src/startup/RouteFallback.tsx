@@ -67,7 +67,7 @@ type RouteLoadBoundaryState = {
   hasError: boolean;
   isChunkError: boolean;
   autoReloading: boolean;
-  mascotFailed: boolean;
+  brandIconFailed: boolean;
 };
 
 /** 路由级异常兜底：统一品牌视觉，并在发版导致分包失效时执行一次受控自动刷新。 */
@@ -76,7 +76,7 @@ export class RouteLoadBoundary extends Component<RouteLoadBoundaryProps, RouteLo
     hasError: false,
     isChunkError: false,
     autoReloading: false,
-    mascotFailed: false,
+    brandIconFailed: false,
   };
 
   static getDerivedStateFromError(error: Error): Partial<RouteLoadBoundaryState> {
@@ -104,20 +104,20 @@ export class RouteLoadBoundary extends Component<RouteLoadBoundaryProps, RouteLo
 
   render() {
     if (!this.state.hasError) return this.props.children;
-    const { isChunkError, autoReloading, mascotFailed } = this.state;
+    const { isChunkError, autoReloading, brandIconFailed } = this.state;
 
     return (
       <main className="route-load-error" role="alert">
         <section className="route-load-card" aria-labelledby="route-load-error-title">
           <div className="route-load-brand-badge">
-            {mascotFailed ? (
+            {brandIconFailed ? (
               <AlertTriangle size={34} className="route-load-fallback-icon" aria-hidden="true" />
             ) : (
               <img
-                src="/brand/lovetv-mascot.webp"
+                src="/brand/lovetv-icon-192.png"
                 alt=""
-                className="route-load-mascot"
-                onError={() => this.setState({ mascotFailed: true })}
+                className="route-load-brand-icon"
+                onError={() => this.setState({ brandIconFailed: true })}
               />
             )}
             <span className="route-load-status-dot" aria-hidden="true">

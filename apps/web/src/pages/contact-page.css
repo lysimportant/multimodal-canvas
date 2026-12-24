@@ -31,6 +31,10 @@
   max-width: 720px;
 }
 
+.mc-contact-heading > span a {
+  text-decoration: underline;
+}
+
 .mc-contact-layout {
   align-items: start;
   display: grid;

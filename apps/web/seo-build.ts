@@ -5,15 +5,29 @@ import {
   SITE_ORIGIN,
   SITE_NAME,
   SITE_IMAGE_ALT,
+  STARWHALE_ASSETS_HREF,
+  STARWHALE_CREATED_ON,
+  STARWHALE_ICON_ALT,
   sitePageMetadata,
   siteStructuredData,
 } from './src/seo/site-content';
 
 /** 公开页面的静态入口，不将私有路由列入 sitemap。 */
-const publicRoutes = [
+const publicRoutes: ReadonlyArray<{
+  path: string;
+  changefreq: string;
+  priority: string;
+  lastmod?: string;
+}> = [
   { path: '/', changefreq: 'weekly', priority: '1.0' },
   { path: '/contact', changefreq: 'monthly', priority: '0.8' },
-] as const;
+  {
+    path: STARWHALE_ASSETS_HREF,
+    changefreq: 'yearly',
+    priority: '0.5',
+    lastmod: STARWHALE_CREATED_ON,
+  },
+];
 
 export type SiteVerificationConfig = {
   googleSiteVerification?: string;
@@ -42,8 +56,8 @@ function resolveSiteVerification(options?: SiteVerificationConfig): SiteVerifica
 export function renderSitemapXml(lastMod = new Date().toISOString().slice(0, 10)): string {
   const urls = publicRoutes
     .map(
-      ({ path, changefreq, priority }) =>
-        `  <url>\n    <loc>${SITE_ORIGIN}${path}</loc>\n    <lastmod>${escapeHtml(lastMod)}</lastmod>\n    <changefreq>${changefreq}</changefreq>\n    <priority>${priority}</priority>\n  </url>`,
+      ({ path, changefreq, priority, lastmod }) =>
+        `  <url>\n    <loc>${SITE_ORIGIN}${path}</loc>\n    <lastmod>${escapeHtml(lastmod ?? lastMod)}</lastmod>\n    <changefreq>${changefreq}</changefreq>\n    <priority>${priority}</priority>\n  </url>`,
     )
     .join('\n');
   return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>\n`;
@@ -115,7 +129,7 @@ export function renderSiteHead(pathname: string, verification?: SiteVerification
 export function renderStaticIntroduction(pathname: string): string {
   if (pathname === '/share')
     return `<section class="lovetv-static-intro" aria-label="LoveTV 共享资源">
-    <img src="/brand/lovetv-icon-192.png" width="64" height="64" alt="LoveTV 大肥鱼（鲸鱼娘）品牌图标" />
+    <img src="/brand/lovetv-icon-192.png" width="64" height="64" alt="${STARWHALE_ICON_ALT}" />
     <h1>共享资源 · LoveTV</h1>
     <p>${escapeHtml(sitePageMetadata(pathname).description)}</p>
     <p>打开后可查看链接对应的共享内容；链接预览不会公开具体资源。</p>
@@ -126,13 +140,18 @@ export function renderStaticIntroduction(pathname: string): string {
     ? ''
     : `\n    <dl aria-label="LoveTV 常见问题">${HOME_FAQ_ITEMS.map((item) => `<dt>${escapeHtml(item.question)}</dt><dd>${escapeHtml(item.answer)}</dd>`).join('')}</dl>`;
   return `<section class="lovetv-static-intro" aria-label="${contact ? '关于 LoveTV' : 'LoveTV 产品介绍'}">
-    <img src="/brand/lovetv-icon-192.png" width="64" height="64" alt="LoveTV 大肥鱼（鲸鱼娘）品牌图标" />
+    <img src="/brand/lovetv-icon-192.png" width="64" height="64" alt="${STARWHALE_ICON_ALT}" />
     <h1>${contact ? '关于 LoveTV：连接 ManSuiAI 等 API 的多模态漫剧创作画布' : 'LoveTV：AI 生成图片、AI 生成视频与漫剧分镜画布'}</h1>
     <p>${escapeHtml(sitePageMetadata(pathname).description)}</p>
     <p>在同一张画布上组织文字、图片、音频与视频节点，把参考资料、提示词和模型连接成可追踪的创作流程。保留每次生成的素材版本、参数与结果，支持整条短视频分析和人物资源替换。</p>
     <p>模型可用能力与费用由实际 API 服务和账号授权决定，生成由用户主动发起。</p>
     <nav aria-label="LoveTV 公开入口"><a href="/">首页</a> · <a href="/contact">了解 LoveTV 与使用支持</a> · <a href="/workspace">进入工作台</a> · <a href="https://api.lolicon.beer" rel="noopener">ManSuiAI AI 模型聚合与 API 中转平台</a></nav>${faqHtml}
-    ${contact ? '<p>产品咨询与问题反馈：<a href="mailto:lysimportant@Outlook.com">lysimportant@Outlook.com</a></p>' : ''}
+    ${
+      contact
+        ? `<p>星鲸（Starwhale）是 LoveTV 与 ManSuiAI 共用的品牌图标，创作于 <time datetime="${STARWHALE_CREATED_ON}">${STARWHALE_CREATED_ON}</time>。<a href="${STARWHALE_ASSETS_HREF}">查看星鲸品牌资源</a></p>
+    <p>产品咨询与问题反馈：<a href="mailto:lysimportant@Outlook.com">lysimportant@Outlook.com</a></p>`
+        : ''
+    }
   </section>`;
 }
 

@@ -224,7 +224,7 @@ export function AppNavigation({
           >
             <img
               className="mc-navigation-brand-mark"
-              src="/brand/lovetv-mascot.webp"
+              src="/brand/lovetv-icon-32.png"
               alt=""
               width={30}
               height={30}
@@ -297,7 +297,7 @@ export function AppNavigation({
           <div className="mc-navigation-drawer-brand">
             <img
               className="mc-navigation-drawer-mark"
-              src="/brand/lovetv-mascot.webp"
+              src="/brand/lovetv-icon-48.png"
               alt=""
               width={40}
               height={40}

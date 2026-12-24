@@ -39,6 +39,9 @@ describe('HTML 启动占位', () => {
   it('无需主脚本或外部样式即可展示有名称的加载状态', () => {
     startShell();
     expect(startup().querySelector('[role="status"]')?.textContent).toContain('正在加载工作区');
+    expect(startup().querySelector('.app-startup-brand img')?.getAttribute('src')).toBe(
+      '/brand/lovetv-icon-192.png',
+    );
     expect(parsed.querySelector('link[rel="stylesheet"]')).toBeNull();
     expect(document.getElementById('app-startup-retry')?.hasAttribute('hidden')).toBe(true);
     expect(startup().querySelector('[aria-valuenow]')).toBeNull();

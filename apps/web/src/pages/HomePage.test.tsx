@@ -65,7 +65,7 @@ describe('HomePage', () => {
     expect(screen.getByRole('heading', { level: 1, name: 'LoveTV' })).toBeVisible();
     const brand = screen.getByRole('link', { name: 'LoveTV 主页' });
     expect(brand).toHaveAttribute('href', '/studio');
-    expect(brand.querySelector('img')).toHaveAttribute('src', '/brand/lovetv-mascot.webp');
+    expect(brand.querySelector('img')).toHaveAttribute('src', '/brand/lovetv-icon-32.png');
     expect(screen.getByRole('button', { name: /制图工作台/ })).toBeVisible();
     expect(screen.getByRole('link', { name: '我的项目' })).toHaveAttribute('href', '/workspace');
     expect(screen.getByRole('link', { name: '继续「雨夜短片」' })).toHaveAttribute(

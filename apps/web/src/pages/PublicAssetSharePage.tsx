@@ -4,6 +4,7 @@ import { Download, LoaderCircle, LockKeyhole, RefreshCw } from 'lucide-react';
 import { z } from 'zod';
 
 import { Button, Input } from '@multimodal-canvas/ui';
+import { STARWHALE_ICON_ALT } from '../seo/site-content';
 import { API_BASE_URL, mediaLabels } from '../workspace/contracts';
 import { ImagePreviewStage } from '../workspace/ImagePreviewStage';
 import { MediaPreviewPlayer } from '../workspace/MediaPreviewPlayer';
@@ -231,12 +232,7 @@ function PublicAssetShareContent({ token }: { token: string }) {
     >
       <header className="public-asset-share-topbar">
         <span className="public-asset-share-brand">
-          <img
-            src="/brand/lovetv-icon-192.png"
-            alt="LoveTV 大肥鱼（鲸鱼娘）"
-            width={48}
-            height={48}
-          />
+          <img src="/brand/lovetv-icon-192.png" alt={STARWHALE_ICON_ALT} width={48} height={48} />
           <span>
             LoveTV · <span>共享资源</span>
           </span>

@@ -83,6 +83,11 @@ describe('route page states', () => {
     render(<ContactPage />);
 
     expect(screen.getByText(/LoveTV 是连接 API 模型的 AI 图片、AI 视频多模态画布/)).toBeVisible();
+    expect(screen.getByText('2026-12-24')).toHaveAttribute('datetime', '2026-12-24');
+    expect(screen.getByRole('link', { name: '查看星鲸品牌资源' })).toHaveAttribute(
+      'href',
+      '/brand/starwhale.html',
+    );
     expect(screen.getByText('提示词 Skill 与参考资料')).toBeVisible();
     expect(screen.getByText('短视频复刻与素材版本')).toBeVisible();
     expect(screen.getByRole('link', { name: /lysimportant@Outlook.com/ })).toHaveAttribute(

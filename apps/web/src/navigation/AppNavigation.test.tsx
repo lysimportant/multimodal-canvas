@@ -33,7 +33,7 @@ describe('AppNavigation', () => {
     const brand = screen.getByRole('link', { name: 'LoveTV 主页' });
     expect(brand).toHaveAttribute('href', '/');
     expect(brand).toHaveTextContent('LoveTV');
-    expect(brand.querySelector('img')).toHaveAttribute('src', '/brand/lovetv-mascot.webp');
+    expect(brand.querySelector('img')).toHaveAttribute('src', '/brand/lovetv-icon-32.png');
     expect(brand.querySelector('img')).toHaveAttribute('width', '30');
     expect(brand.querySelector('img')).toHaveAttribute('height', '30');
 

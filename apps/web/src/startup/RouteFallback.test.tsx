@@ -38,7 +38,9 @@ describe('RouteFallback', () => {
       </RouteLoadBoundary>,
     );
 
-    expect(screen.getByRole('alert')).toBeVisible();
+    const alert = screen.getByRole('alert');
+    expect(alert).toBeVisible();
+    expect(alert.querySelector('img')).toHaveAttribute('src', '/brand/lovetv-icon-192.png');
     expect(screen.getByRole('heading', { name: '页面暂时无法打开' })).toBeVisible();
     expect(screen.getByRole('link', { name: '返回首页' })).toHaveAttribute('href', '/');
     expect(onReload).not.toHaveBeenCalled();

@@ -138,6 +138,7 @@ async function installPrivateFixture(
     })),
   };
   await page.addInitScript(() => {
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
     localStorage.setItem(
       'multimodal-canvas:auth-session',
       JSON.stringify({
@@ -204,6 +205,8 @@ async function installPrivateFixture(
         },
       });
     }
+    if (method === 'GET' && path === '/v1/account/newapi')
+      return privateJson({ account: { status: 'unlinked', groups: [], links: {} } });
     if (path === '/v1/projects') return privateJson({ projects: [project] });
     if (path === '/v1/projects/' + project.id) return privateJson({ project });
     if (path === '/v1/projects/' + project.id + '/canvas') return privateJson({ canvas: document });
@@ -238,8 +241,9 @@ async function installPrivateFixture(
     if (path === '/v1/assets/' + privateAsset.id + '/access-url' && method === 'POST')
       return privateJson({ url: privateAsset.contentUrl });
     if (
-      path === '/v1/assets/' + privateAsset.id + '/versions/1/derivatives/thumbnail' &&
-      method === 'GET'
+      method === 'GET' &&
+      (path === '/v1/assets/' + privateAsset.id + '/versions/1/derivatives/thumbnail' ||
+        path === '/v1/assets/' + privateAsset.id + '/derivatives/poster')
     )
       return route.fulfill({
         status: 200,
@@ -364,42 +368,56 @@ for (const viewport of [
   { width: 1440, height: 900 },
   { width: 390, height: 844 },
 ]) {
-  test(`资源销毁时间 ${viewport.width}px 可用键盘和触屏打开且无溢出`, async ({
-    page,
-  }, testInfo) => {
-    await page.setViewportSize(viewport);
-    const errors = captureErrors(page);
-    await installPrivateFixture(page, [], 'image', undefined, {
-      generatedAt: '2099-10-23T00:00:00Z',
-      expiresAt: '2099-10-26T00:00:00Z',
-      retentionHours: 72,
+  const mobile = viewport.width < 901;
+  test.describe(`资源过期时间 ${viewport.width}px`, () => {
+    test.use({ viewport, isMobile: mobile, hasTouch: mobile });
+
+    test(`${mobile ? '触屏' : '键盘'}可打开和关闭弹层，弹层无溢出`, async ({ page }, testInfo) => {
+      const errors = captureErrors(page);
+      await installPrivateFixture(page, [], 'image', undefined, {
+        generatedAt: '2099-10-23T00:00:00Z',
+        expiresAt: '2099-10-26T00:00:00Z',
+        retentionHours: 72,
+      });
+      await page.goto('/projects/' + project.id);
+      const node = page.locator('.react-flow__node[data-id="share-image-node"]');
+      await expect(node).toBeVisible({ timeout: 25_000 });
+      const trigger = node.getByRole('button', { name: /^资源过期时间：/ });
+      if (mobile) await trigger.tap();
+      else {
+        await trigger.focus();
+        await expect(trigger).toBeFocused();
+      }
+
+      const popover = page.getByRole('tooltip').filter({ hasText: '资源过期时间' });
+      await expect(popover).toBeVisible();
+      await expect(popover.getByText(/非管理员生成资源将在 72 小时后自动清除/)).toBeVisible();
+      const expiration = popover
+        .getByText('自动清除', { exact: true })
+        .locator('..')
+        .locator('time');
+      await expect(expiration).toHaveAttribute('datetime', '2099-10-26T00:00:00.000Z');
+      await expect
+        .poll(async () => {
+          const box = await popover.boundingBox();
+          return Boolean(
+            box &&
+            box.x >= 0 &&
+            box.y >= 0 &&
+            box.x + box.width <= viewport.width &&
+            box.y + box.height <= viewport.height,
+          );
+        })
+        .toBe(true);
+      await page.screenshot({
+        path: testInfo.outputPath(`retention-${viewport.width}.png`),
+        animations: 'disabled',
+      });
+      if (mobile) await page.locator('.react-flow__pane').tap({ position: { x: 80, y: 150 } });
+      else await page.keyboard.press('Escape');
+      await expect(popover).toBeHidden();
+      expect(errors).toEqual([]);
     });
-    await page.goto('/projects/' + project.id);
-    const node = page.locator('.react-flow__node[data-id="share-image-node"]');
-    await expect(node).toBeVisible({ timeout: 25_000 });
-    if (viewport.width < 901)
-      await node.getByRole('button', { name: '节点操作：秋日观察图' }).click();
-    else await node.hover();
-    const trigger = page.getByRole('button', { name: '查看销毁时间：秋日观察图' });
-    if (viewport.width < 901) await trigger.click();
-    else await trigger.focus();
-    const dialog = page.getByRole('group', { name: '资源销毁时间', exact: true });
-    await expect(dialog).toBeVisible();
-    await expect(dialog.getByText(/生成资源仅保留 72 小时/)).toBeVisible();
-    await expect(dialog.locator('time')).toHaveAttribute('datetime', '2099-10-26T00:00:00.000Z');
-    await expect
-      .poll(async () => {
-        const box = await dialog.boundingBox();
-        return Boolean(box && box.x >= 0 && box.x + box.width <= viewport.width);
-      })
-      .toBe(true);
-    await page.screenshot({
-      path: testInfo.outputPath(`retention-${viewport.width}.png`),
-      animations: 'disabled',
-    });
-    await page.keyboard.press('Escape');
-    await expect(dialog).toBeHidden();
-    expect(errors).toEqual([]);
   });
 }
 
@@ -504,9 +522,11 @@ test('Dialog 自定义分享密码，匿名解锁后查看图片，刷新重新�
   });
   await anonymous.goto(expectedUrl);
   await expect(anonymous.getByRole('heading', { name: '此分享已设置查看密码' })).toBeVisible();
-  const mascot = anonymous.getByRole('img', { name: 'LoveTV 大肥鱼（鲸鱼娘）' });
-  await expect(mascot).toHaveAttribute('src', '/brand/lovetv-icon-192.png');
-  await expect.poll(() => mascot.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(192);
+  const brandIcon = anonymous.getByRole('img', { name: 'LoveTV 星鲸品牌图标' });
+  await expect(brandIcon).toHaveAttribute('src', '/brand/lovetv-icon-192.png');
+  await expect
+    .poll(() => brandIcon.evaluate((img: HTMLImageElement) => img.naturalWidth))
+    .toBe(192);
   expect(contentCount).toBe(0);
   await expect(anonymous.getByRole('link', { name: '打开原文件' })).toHaveCount(0);
   await expect(anonymous).toHaveTitle('共享资源 · LoveTV');
@@ -674,10 +694,10 @@ test('1440x900 从私有预览创建并复制固定版本，匿名上下文打�
     .poll(() => image.evaluate((element: HTMLImageElement) => element.naturalWidth))
     .toBeGreaterThan(0);
   await expect(image).toHaveAttribute('src', /\/v1\/asset-shares\/content\?token=/);
-  const mascot = anonymous.getByRole('img', { name: 'LoveTV 大肥鱼（鲸鱼娘）' });
-  await expect(mascot).toBeVisible();
+  const brandIcon = anonymous.getByRole('img', { name: 'LoveTV 星鲸品牌图标' });
+  await expect(brandIcon).toBeVisible();
   await expect
-    .poll(() => mascot.evaluate((element: HTMLImageElement) => element.naturalWidth))
+    .poll(() => brandIcon.evaluate((element: HTMLImageElement) => element.naturalWidth))
     .toBeGreaterThan(0);
   const ratio = anonymous.getByLabel('图片缩放比例');
   const initialRatio = await ratio.textContent();
@@ -709,7 +729,7 @@ test('1440x900 从私有预览创建并复制固定版本，匿名上下文打�
     animations: 'disabled',
   });
   await anonymous.keyboard.press('Escape');
-  await expect(mascot).toBeVisible();
+  await expect(brandIcon).toBeVisible();
   await expect(anonymous.getByRole('button', { name: '铺满窗口', exact: true })).toBeInViewport();
   expectPublicOnly(publicRequests, unexpected);
   expect(publicErrors).toEqual([]);

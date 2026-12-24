@@ -232,7 +232,7 @@ describe('公开资源分享预览', () => {
     expect(screen.getByText('共享资源', { exact: true }).parentElement).toHaveTextContent(
       'LoveTV · 共享资源',
     );
-    expect(screen.getByRole('img', { name: 'LoveTV 大肥鱼（鲸鱼娘）' })).toHaveAttribute(
+    expect(screen.getByRole('img', { name: 'LoveTV 星鲸品牌图标' })).toHaveAttribute(
       'src',
       '/brand/lovetv-icon-192.png',
     );
@@ -356,7 +356,7 @@ describe('公开资源分享预览', () => {
     });
     expect(screen.queryByAltText('分享的作品')).not.toBeInTheDocument();
     expect(screen.getByRole('main')).not.toHaveClass('is-image-expanded');
-    expect(screen.getByAltText('LoveTV 大肥鱼（鲸鱼娘）')).toBeVisible();
+    expect(screen.getByAltText('LoveTV 星鲸品牌图标')).toBeVisible();
     expect(screen.getByRole('alert')).toHaveTextContent('分享链接已失效');
   });
 

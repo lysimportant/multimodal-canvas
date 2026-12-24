@@ -35,7 +35,7 @@ describe('New API 认证页', () => {
     renderPage();
     const brand = screen.getByRole('link', { name: 'LoveTV 主页' });
     expect(brand).toHaveTextContent('LoveTV');
-    expect(brand.querySelector('img')).toHaveAttribute('src', '/brand/lovetv-mascot.webp');
+    expect(brand.querySelector('img')).toHaveAttribute('src', '/brand/lovetv-icon-48.png');
     expect(brand.querySelector('img')).toHaveAttribute('width', '34');
     expect(brand.querySelector('img')).toHaveAttribute('height', '34');
     expect(screen.getByRole('heading', { name: '使用 New API 登录' })).toBeVisible();

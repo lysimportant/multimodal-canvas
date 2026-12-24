@@ -63,10 +63,18 @@ describe('LoveTV 搜索元数据', () => {
     expect(document.querySelector<HTMLLinkElement>('link[rel="canonical"]')?.href).toBe(
       `${SITE_ORIGIN}/contact`,
     );
+    expect(document.querySelector<HTMLMetaElement>('meta[name="description"]')?.content).toContain(
+      '品牌图标星鲸与吉祥物大肥鱼（鲸鱼娘）',
+    );
     expect(document.head.innerHTML).not.toContain('private-project');
-    expect(
-      JSON.parse(document.getElementById('lovetv-structured-data')!.textContent!)[0]['@type'],
-    ).toBe('ContactPage');
+    const [contactPage] = JSON.parse(
+      document.getElementById('lovetv-structured-data')!.textContent!,
+    );
+    expect(contactPage['@type']).toBe('ContactPage');
+    expect(contactPage.image).toMatchObject({
+      url: `${SITE_ORIGIN}/brand/lovetv-icon-512.png`,
+      name: 'LoveTV 星鲸品牌图标',
+    });
   });
 
   it.each([

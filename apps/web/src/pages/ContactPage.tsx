@@ -2,6 +2,7 @@ import { ArrowRight, AudioLines, FileImage, Film, Mail, Network } from 'lucide-r
 import type { MouseEvent } from 'react';
 
 import { AppLink, appPaths, type AppRoute } from '../routing';
+import { STARWHALE_ASSETS_HREF, STARWHALE_CREATED_ON } from '../seo/site-content';
 import { PUBLIC_API_CATALOG_URL } from '../workspace/contracts';
 import { PageFrame } from './PageFrame';
 
@@ -44,7 +45,12 @@ export function ContactPage({ onNavigate }: ContactPageProps) {
           <h1>联系我们</h1>
           <span>
             LoveTV 是连接 API 模型的 AI 图片、AI 视频多模态画布，面向需要组织创作流程的个人与团队。
-            大肥鱼（鲸鱼娘）是 LoveTV 的品牌形象，用于网站图标与分享图片。
+          </span>
+          <span>
+            星鲸（Starwhale）是 LoveTV 与 ManSuiAI 共用的品牌图标，创作于{' '}
+            <time dateTime={STARWHALE_CREATED_ON}>{STARWHALE_CREATED_ON}</time>。大肥鱼（鲸鱼娘）是
+            LoveTV 的吉祥物，用于分享图片和会话加载页。{' '}
+            <a href={STARWHALE_ASSETS_HREF}>查看星鲸品牌资源</a>
           </span>
         </header>
 

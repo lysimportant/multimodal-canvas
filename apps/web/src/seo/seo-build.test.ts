@@ -40,6 +40,9 @@ describe('LoveTV 公开静态 SEO', () => {
       ).toBe('https://love.lolicon.beer/brand/lovetv-social.jpg');
       expect(document.querySelectorAll('h1')).toHaveLength(1);
       expect(document.querySelector('h1')?.textContent).toContain('LoveTV');
+      expect(document.querySelector('.lovetv-static-intro img')?.getAttribute('alt')).toBe(
+        'LoveTV 星鲸品牌图标',
+      );
       expect(document.querySelector('.lovetv-static-intro')?.textContent).toContain('AI');
       expect(document.querySelector('.lovetv-static-intro')?.textContent).toContain('版本');
       expect(
@@ -50,6 +53,17 @@ describe('LoveTV 公开静态 SEO', () => {
       if (path === '/') {
         expect(document.querySelector('.lovetv-static-intro dl')?.textContent).toContain(
           'LoveTV 会自动调用 API 或开始生成吗？',
+        );
+      } else {
+        expect(
+          document.querySelector<HTMLMetaElement>('meta[name="description"]')?.content,
+        ).toContain('品牌图标星鲸与吉祥物大肥鱼（鲸鱼娘）');
+        expect(
+          document.querySelector('.lovetv-static-intro a[href="/brand/starwhale.html"]')
+            ?.textContent,
+        ).toBe('查看星鲸品牌资源');
+        expect(document.querySelector('.lovetv-static-intro time')?.getAttribute('datetime')).toBe(
+          '2026-12-24',
         );
       }
       expect(document.querySelectorAll('script[type="application/ld+json"]')).toHaveLength(1);
@@ -154,7 +168,7 @@ describe('LoveTV 公开静态 SEO', () => {
     );
   });
 
-  it('生成介绍页、sitemap 和 robots，但不列入工作台、账号或项目', () => {
+  it('生成介绍页、sitemap 和 robots，列出星鲸资源与公开页面', () => {
     const plugin = loveTvSeo();
     const emitted: Array<{ fileName: string; source: string }> = [];
     const hook = plugin.generateBundle;
@@ -180,14 +194,17 @@ describe('LoveTV 公开静态 SEO', () => {
     expect([...xml.querySelectorAll('loc')].map((element) => element.textContent)).toEqual([
       'https://love.lolicon.beer/',
       'https://love.lolicon.beer/contact',
+      'https://love.lolicon.beer/brand/starwhale.html',
     ]);
     expect([...xml.querySelectorAll('lastmod')].map((element) => element.textContent)).toEqual([
       expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
       expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+      '2026-12-24',
     ]);
     expect([...xml.querySelectorAll('priority')].map((element) => element.textContent)).toEqual([
       '1.0',
       '0.8',
+      '0.5',
     ]);
     expect(renderSitemapXml('2026-12-09')).toContain('<lastmod>2026-12-09</lastmod>');
     expect(sitemap).not.toMatch(/workspace|projects|auth|share|token|returnProjectId/);

@@ -741,7 +741,7 @@ export function HomePage({
           }}
         >
           <img
-            src="/brand/lovetv-mascot.webp"
+            src="/brand/lovetv-icon-32.png"
             alt=""
             width={28}
             height={28}
@@ -1140,7 +1140,7 @@ export function HomePage({
                 <div className="mc-home-hero-head">
                   <div className="mc-home-title-row">
                     <img
-                      src="/brand/lovetv-mascot.webp"
+                      src="/brand/lovetv-icon-48.png"
                       alt=""
                       width={34}
                       height={34}
