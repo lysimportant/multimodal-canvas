@@ -1,3 +1,4 @@
+import type { Asset } from '@multimodal-canvas/domain';
 import {
   apiFetch,
   getAuthSessionGeneration,
@@ -5,6 +6,7 @@ import {
   subscribeAuthSession,
 } from '../auth-client';
 import { API_BASE_URL } from './contracts';
+import { fetchNodeAssetDownload } from './node-asset-download';
 
 /** 原视频的冻结资源版本；不接受外部 URL 或隐式最新版。 */
 export type VideoRecreationPreviewSource = { assetId: string; assetVersion: number };
@@ -329,6 +331,70 @@ function waitForVideo(
       finish(error);
     }
   });
+}
+
+/** 用独立解码器定位视频结束处，以原始分辨率导出 PNG。 */
+export async function captureVideoLastFrame(asset: Asset, signal: AbortSignal): Promise<Blob> {
+  if (asset.mediaType !== 'video') throw new Error('只能裁剪视频尾帧');
+  signal.throwIfAborted();
+  const reading = AbortSignal.any([signal, AbortSignal.timeout(VIDEO_READ_TIMEOUT_MS)]);
+  const { blob } = await withAbort(
+    fetchNodeAssetDownload(asset, reading, MAX_CACHED_VIDEO_BYTES),
+    reading,
+  );
+  signal.throwIfAborted();
+
+  const video = document.createElement('video');
+  const canvas = document.createElement('canvas');
+  const url = URL.createObjectURL(blob);
+  try {
+    video.preload = 'auto';
+    await waitForVideo(
+      video,
+      ['loadedmetadata', 'loadeddata'],
+      () => video.readyState >= 1 && video.videoWidth > 0 && video.videoHeight > 0,
+      signal,
+      '原视频加载超时，请重试',
+      () => {
+        video.src = url;
+        video.load();
+      },
+    );
+    const end = video.duration;
+    if (!Number.isFinite(end) || end <= 0) throw new Error('无法读取视频时长');
+    await waitForVideo(
+      video,
+      ['seeked', 'loadeddata', 'canplay'],
+      () => !video.seeking && video.readyState >= 2 && Math.abs(video.currentTime - end) < 0.001,
+      signal,
+      '视频尾帧定位超时，请重试',
+      () => {
+        video.currentTime = end;
+      },
+    );
+    signal.throwIfAborted();
+
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('浏览器不支持画面截图，请更换浏览器后重试');
+    context.drawImage(video, 0, 0);
+    return await withAbort(
+      new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob((png) => {
+          if (png?.size) resolve(png);
+          else reject(new Error('视频尾帧编码失败，请重试'));
+        }, 'image/png');
+      }),
+      AbortSignal.any([signal, AbortSignal.timeout(FRAME_TIMEOUT_MS)]),
+    );
+  } finally {
+    video.removeAttribute('src');
+    video.load();
+    URL.revokeObjectURL(url);
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
 /** 将已解码画面按归一化区域绘制为小图；只在编码成功后创建图片 URL。 */

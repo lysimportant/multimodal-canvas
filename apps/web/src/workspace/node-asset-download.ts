@@ -79,7 +79,7 @@ export async function fetchNodeAssetDownload(
   const blob =
     maxBytes === undefined
       ? await response.blob()
-      : await readLimitedDownload(response, maxBytes, signal);
+      : await readLimitedDownload(response, maxBytes, asset.mediaType, signal);
   if (blob.size === 0) throw new Error('下载内容为空，请重试');
   const extension =
     mediaExtensions[blob.type.split(';')[0].toLowerCase()] ??
@@ -98,26 +98,34 @@ export async function fetchNodeAssetDownload(
   };
 }
 
-/** 压缩入口限制下载内存；普通原文件下载保持原行为。 */
-async function readLimitedDownload(response: Response, maxBytes: number, signal?: AbortSignal) {
+/** 限制需要在浏览器中处理的素材下载大小。 */
+async function readLimitedDownload(
+  response: Response,
+  maxBytes: number,
+  mediaType: Asset['mediaType'],
+  signal?: AbortSignal,
+) {
   const reader = response.body?.getReader();
   if (!reader) throw new Error('无法读取文件内容');
   const parts: Uint8Array<ArrayBuffer>[] = [];
   let size = 0;
+  const sizeError =
+    mediaType === 'video'
+      ? '视频过大，当前支持裁剪不超过 128 MB 的文件'
+      : '图片过大，当前支持不超过 32 MB 的文件';
   const cancel = () => {
     void reader.cancel().catch(() => {});
   };
   signal?.addEventListener('abort', cancel, { once: true });
   try {
-    if (Number(response.headers.get('content-length')) > maxBytes)
-      throw new Error('图片过大，当前支持不超过 32 MB 的文件');
+    if (Number(response.headers.get('content-length')) > maxBytes) throw new Error(sizeError);
     while (true) {
       signal?.throwIfAborted();
       const { done, value } = await reader.read();
       signal?.throwIfAborted();
       if (done) break;
       size += value.byteLength;
-      if (size > maxBytes) throw new Error('图片过大，当前支持不超过 32 MB 的文件');
+      if (size > maxBytes) throw new Error(sizeError);
       parts.push(new Uint8Array(value));
     }
     return new Blob(parts, { type: response.headers.get('content-type') ?? '' });

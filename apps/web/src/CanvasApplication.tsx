@@ -237,14 +237,16 @@ const ManagementPage = lazy(() =>
 import { projectQueryKeys, type ProjectSummary } from './query/projects';
 import { appPaths, shouldInterceptAppLink, type AppRoute } from './routing';
 import {
-  NodeSplitImageContext,
+  NodeMediaDerivationContext,
   resolveNodeMidjourneyActions,
   resolveNodeSplitImage,
+  resolveNodePreviewAsset,
   runStatusLabel,
   sortMidjourneyActionItems,
   type NodeMidjourneyActionInput,
 } from './workspace/AssetNode';
 import { splitImageGrid } from './workspace/split-image-grid';
+import { captureVideoLastFrame } from './workspace/video-recreation-frames';
 import { ResourcePanel } from './workspace/ResourcePanel';
 import { canvasAssetSeeds, useProjectAssets } from './use-project-assets';
 import { SettingsPanel } from './workspace/SettingsPanel';
@@ -1088,7 +1090,7 @@ export function WorkspaceApp({
   const pendingNodeUploadsRef = useRef(new Map<string, { file: File; asset: Asset }>());
   /** 当前画布生命周期的轮询令牌，离开画布时终止后台等待。 */
   const runPollingLifecycleRef = useRef<RunPollingLifecycle>({ active: true });
-  const imageGridSplitsRef = useRef(new Map<string, AbortController>());
+  const mediaDerivationsRef = useRef(new Map<string, AbortController>());
   const initializedRef = useRef(false);
   const nodesRef = useRef<AssetFlowNode[]>([]);
   const edgesRef = useRef<FlowEdge[]>([]);
@@ -1213,8 +1215,8 @@ export function WorkspaceApp({
       lifecycle.active = false;
       clearTimeout(latestCanvasRetryRef.current);
       if (runPollingLifecycleRef.current === lifecycle) {
-        for (const split of imageGridSplitsRef.current.values()) split.abort();
-        imageGridSplitsRef.current.clear();
+        for (const split of mediaDerivationsRef.current.values()) split.abort();
+        mediaDerivationsRef.current.clear();
         nodeRunControlStore.clearAll();
         nodeRunOperationByNodeRef.current.clear();
         nodeRunLocksRef.current.clear();
@@ -3599,9 +3601,9 @@ export function WorkspaceApp({
   /** 手动拆分当前 Midjourney 固定版本；全部上传并复核来源后再一次性写入四节点。 */
   const handleSplitImage = useCallback(
     async (sourceNodeId: string, sourceAsset: Asset, requestSignal: AbortSignal) => {
-      if (imageGridSplitsRef.current.has(sourceNodeId)) throw new Error('正在拆图，请稍候');
+      if (mediaDerivationsRef.current.has(sourceNodeId)) throw new Error('正在拆图，请稍候');
       const controller = new AbortController();
-      imageGridSplitsRef.current.set(sourceNodeId, controller);
+      mediaDerivationsRef.current.set(sourceNodeId, controller);
       const signal = AbortSignal.any([requestSignal, controller.signal]);
       const operationProjectId = projectIdRef.current;
       const lifecycle = runPollingLifecycleRef.current;
@@ -3733,11 +3735,83 @@ export function WorkspaceApp({
         }
         setNotice({ kind: 'success', message: '已从当前原图拆分并添加四张图片' });
       } finally {
-        if (imageGridSplitsRef.current.get(sourceNodeId) === controller)
-          imageGridSplitsRef.current.delete(sourceNodeId);
+        if (mediaDerivationsRef.current.get(sourceNodeId) === controller)
+          mediaDerivationsRef.current.delete(sourceNodeId);
       }
     },
     [authUser?.id, createNodeForAsset, initialProject.id, rememberHistory, setNodes, upsertAssets],
+  );
+
+  /** 按当前视频内容创建独立图片资产，来源变化时停止写入画布。 */
+  const handleCropLastFrame = useCallback(
+    async (sourceNodeId: string, sourceAsset: Asset, requestSignal: AbortSignal) => {
+      if (mediaDerivationsRef.current.has(sourceNodeId)) throw new Error('正在裁剪尾帧，请稍候');
+      const controller = new AbortController();
+      mediaDerivationsRef.current.set(sourceNodeId, controller);
+      const signal = AbortSignal.any([requestSignal, controller.signal]);
+      const operationProjectId = projectIdRef.current;
+      const lifecycle = runPollingLifecycleRef.current;
+      const authGeneration = getAuthSessionGeneration();
+      const requireCurrentSource = () => {
+        signal.throwIfAborted();
+        const source = nodesRef.current.find((node) => node.id === sourceNodeId);
+        const current = source && resolveNodePreviewAsset(source.data);
+        if (
+          !operationProjectId ||
+          projectIdRef.current !== operationProjectId ||
+          !lifecycle.active ||
+          lifecycle !== runPollingLifecycleRef.current ||
+          getAuthSessionGeneration() !== authGeneration ||
+          !source ||
+          current?.mediaType !== 'video' ||
+          current.id !== sourceAsset.id ||
+          current.latestVersion !== sourceAsset.latestVersion ||
+          current.contentUrl !== sourceAsset.contentUrl ||
+          assetsRef.current.some((asset) => asset.id === current.id && asset.status === 'archived')
+        ) {
+          throw new Error('原视频或项目已变化，请重新裁剪尾帧');
+        }
+        return source;
+      };
+
+      try {
+        requireCurrentSource();
+        const png = await captureVideoLastFrame(sourceAsset, signal);
+        const label = requireCurrentSource().data.label + '末帧';
+        const file = new File([png], label + '.png', { type: 'image/png' });
+        const asset = await uploadAsset(file, () => undefined, signal);
+        const source = requireCurrentSource();
+        const dimensions = getNewNodeDimensions('image');
+        const position = placeCanvasNodeCard({
+          ...dimensions,
+          existing: nodesRef.current,
+          position: {
+            x: source.position.x + (source.width ?? dimensions.width) + CANVAS_NODE_CARD_GAP,
+            y: source.position.y,
+          },
+          gap: CANVAS_NODE_CARD_GAP,
+          verticalGap: CANVAS_NODE_VERTICAL_GAP,
+        });
+        const node = createNodeForAsset(asset, position);
+        node.data = {
+          ...node.data,
+          label: createUniqueNodeLabel(
+            label,
+            nodesRef.current.map((item) => item.data.label),
+          ),
+          derivedFromNodeId: sourceNodeId,
+        };
+        upsertAssets([asset]);
+        rememberHistory();
+        canvasDirtyRef.current = true;
+        appendNodesAndSelect([node]);
+        setNotice({ kind: 'success', message: '已裁剪尾帧并添加图片节点' });
+      } finally {
+        if (mediaDerivationsRef.current.get(sourceNodeId) === controller)
+          mediaDerivationsRef.current.delete(sourceNodeId);
+      }
+    },
+    [appendNodesAndSelect, createNodeForAsset, rememberHistory, upsertAssets],
   );
 
   /** 将手动文件保存为独立资产并替换当前节点引用，失败保留草稿与已上传资源。 */
@@ -8098,6 +8172,7 @@ export function WorkspaceApp({
             onAddGenerateNode={handleAddGenerateNode}
             onEditImage={handleCreateImageEditNode}
             onSplitImage={handleSplitImage}
+            onCropLastFrame={handleCropLastFrame}
             onMidjourneyAction={handleMidjourneyAction}
             onRecreateVideo={handleCreateVideoRecreationNode}
             onVideoRecreationChange={updateVideoRecreation}

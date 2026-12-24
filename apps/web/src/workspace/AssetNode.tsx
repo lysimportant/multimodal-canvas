@@ -14,6 +14,7 @@ import {
   Pencil,
   Power,
   RefreshCw,
+  Scissors,
   Share2,
   Square,
   Trash2,
@@ -157,12 +158,15 @@ export const NodeContentContext = createContext<NodeContentHandlers | null>(null
  */
 export type NodeImageEditHandler = (nodeId: string) => void;
 export const NodeImageEditContext = createContext<NodeImageEditHandler | null>(null);
-export type NodeSplitImageHandler = (
+export type NodeMediaDerivationHandler = (
   nodeId: string,
   asset: Asset,
   signal: AbortSignal,
 ) => Promise<void>;
-export const NodeSplitImageContext = createContext<NodeSplitImageHandler | null>(null);
+export const NodeMediaDerivationContext = createContext<{
+  splitImage?: NodeMediaDerivationHandler;
+  cropLastFrame?: NodeMediaDerivationHandler;
+} | null>(null);
 
 export type NodeMidjourneyActionItem = {
   action: MidjourneyChangeAction;
@@ -674,6 +678,64 @@ export function resolveNodeMidjourneyActions(
   };
 }
 
+/** 解析当前回显，供截帧操作核对来源。 */
+export function resolveNodePreviewAsset(data: AssetFlowNode['data']): Asset | undefined {
+  const displayedResultAsset =
+    !data.manualOutput && (data.runStatus === undefined || data.runStatus === 'succeeded')
+      ? data.resultAsset
+      : undefined;
+  const resultPreviewAsset = displayedResultAsset
+    ? ({
+        id: displayedResultAsset.assetId,
+        name: `${data.label}结果`,
+        mediaType: data.mediaType,
+        mimeType: displayedResultAsset.mimeType ?? data.mimeType ?? 'application/octet-stream',
+        sizeBytes: displayedResultAsset.sizeBytes ?? 0,
+        latestVersion: displayedResultAsset.version,
+        status: 'ready',
+        // 公共运行记录会省略 contentUrl，但生成资产仍可通过受保护的资产边界访问。
+        contentUrl:
+          displayedResultAsset.contentUrl ??
+          getResultAssetContentUrl(displayedResultAsset.assetId, displayedResultAsset.version),
+        tags: [],
+      } satisfies Asset)
+    : undefined;
+  const recreationSource = data.videoRecreation?.source;
+  const recreationSourcePreviewAsset =
+    data.mediaType === 'video' && recreationSource && !resultPreviewAsset
+      ? ({
+          id: recreationSource.assetId,
+          name: recreationSource.name,
+          mediaType: 'video',
+          mimeType: videoMimeTypeFromFilename(recreationSource.name),
+          sizeBytes: 0,
+          latestVersion: recreationSource.assetVersion,
+          status: 'ready',
+          contentUrl: getResultAssetContentUrl(
+            recreationSource.assetId,
+            recreationSource.assetVersion,
+          ),
+          tags: [],
+        } satisfies Asset)
+      : undefined;
+  return (
+    resultPreviewAsset ??
+    recreationSourcePreviewAsset ??
+    (data.assetId && data.contentUrl
+      ? ({
+          id: data.assetId,
+          name: data.label,
+          mediaType: data.mediaType,
+          mimeType: data.mimeType ?? 'application/octet-stream',
+          sizeBytes: 0,
+          status: 'ready',
+          contentUrl: data.contentUrl,
+          tags: [],
+        } satisfies Asset)
+      : undefined)
+  );
+}
+
 /** 只拆当前生成回显的固定版本，模型身份优先使用该产物所属的运行记录。 */
 export function resolveNodeSplitImage(
   data: AssetFlowNode['data'],
@@ -996,7 +1058,7 @@ export function AssetNode({
   const deleteNode = useContext(NodeDeleteContext);
   const contentHandlers = useContext(NodeContentContext);
   const editImage = useContext(NodeImageEditContext);
-  const splitImage = useContext(NodeSplitImageContext);
+  const { splitImage, cropLastFrame } = useContext(NodeMediaDerivationContext) ?? {};
   const midjourneyActions = useContext(NodeMidjourneyActionContext);
   const recreateVideo = useContext(NodeVideoRecreationContext);
   const openPrompt = useContext(NodePromptContext);
@@ -1026,9 +1088,9 @@ export function AssetNode({
   const [isDownloading, setIsDownloading] = useState(false);
   /** 保留下载失败信息，用户可以再次点击下载按钮重试。 */
   const [downloadError, setDownloadError] = useState<string | null>(null);
-  const splitAbort = useRef<AbortController | null>(null);
-  const [isSplitting, setIsSplitting] = useState(false);
-  const [splitError, setSplitError] = useState<string | null>(null);
+  const mediaActionAbort = useRef<AbortController | null>(null);
+  const [isDerivingMedia, setIsDerivingMedia] = useState(false);
+  const [mediaActionError, setMediaActionError] = useState<string | null>(null);
   const [mjMenuOpen, setMjMenuOpen] = useState(false);
   const [selectedMjItems, setSelectedMjItems] = useState<NodeMidjourneyActionItem[]>([]);
   const [cardUpscaleQuadrants, setCardUpscaleQuadrants] = useState<MidjourneyQuadrant[]>([]);
@@ -1075,7 +1137,7 @@ export function AssetNode({
     retentionOpen ||
     renameOpen ||
     isDownloading ||
-    isSplitting ||
+    isDerivingMedia ||
     mjMenuOpen ||
     isMjSubmitting ||
     uploadProgress !== null ||
@@ -1240,20 +1302,39 @@ export function AssetNode({
         midjourneyActions.models,
       )
     : undefined;
-  const splitIdentity = splitAsset?.contentUrl;
-  const lastSplitIdentity = useRef(splitIdentity);
+  const cropAsset =
+    cropLastFrame && data.mediaType === 'video' ? resolveNodePreviewAsset(data) : undefined;
+  const canCropLastFrame = Boolean(
+    cropAsset?.contentUrl && knownAssets.get(cropAsset.id)?.status !== 'archived',
+  );
+  const mediaAction = data.mediaType === 'video' ? cropLastFrame : splitImage;
+  const mediaActionAsset =
+    data.mediaType === 'video' ? (canCropLastFrame ? cropAsset : undefined) : splitAsset;
+  const mediaActionIdentity = mediaActionAsset
+    ? JSON.stringify([
+        mediaActionAsset.id,
+        mediaActionAsset.latestVersion,
+        mediaActionAsset.contentUrl,
+      ])
+    : undefined;
+  const lastMediaActionIdentity = useRef(mediaActionIdentity);
   useLayoutEffect(() => {
-    if (lastSplitIdentity.current !== splitIdentity) {
-      lastSplitIdentity.current = splitIdentity;
-      if (splitAbort.current) setSplitError('原图版本已变化，请重新拆图');
-      else setSplitError(null);
-      splitAbort.current = null;
-      setIsSplitting(false);
+    if (lastMediaActionIdentity.current !== mediaActionIdentity) {
+      lastMediaActionIdentity.current = mediaActionIdentity;
+      if (mediaActionAbort.current)
+        setMediaActionError(
+          data.mediaType === 'video'
+            ? '原视频已变化，请重新裁剪尾帧'
+            : '原图版本已变化，请重新拆图',
+        );
+      else setMediaActionError(null);
+      mediaActionAbort.current = null;
+      setIsDerivingMedia(false);
     }
     return () => {
-      splitAbort.current?.abort();
+      mediaActionAbort.current?.abort();
     };
-  }, [id, splitIdentity]);
+  }, [id, mediaActionIdentity, data.mediaType]);
   const retentionMetadata =
     !data.manualOutput && displayedResultAsset
       ? (displayedResultAsset.metadata ??
@@ -1272,56 +1353,11 @@ export function AssetNode({
     retentionRemainingMs !== undefined &&
     retentionRemainingMs > 0 &&
     retentionRemainingMs <= 12 * 3_600_000;
-  const resultPreviewAsset = displayedResultAsset
-    ? ({
-        id: displayedResultAsset.assetId,
-        name: `${data.label}结果`,
-        mediaType: data.mediaType,
-        mimeType: displayedResultAsset.mimeType ?? data.mimeType ?? 'application/octet-stream',
-        sizeBytes: displayedResultAsset.sizeBytes ?? 0,
-        latestVersion: displayedResultAsset.version,
-        status: 'ready',
-        // 公共运行记录会省略 contentUrl，但生成资产仍可通过受保护的资产边界访问。
-        contentUrl:
-          displayedResultAsset.contentUrl ??
-          getResultAssetContentUrl(displayedResultAsset.assetId, displayedResultAsset.version),
-        tags: [],
-        metadata: retentionMetadata,
-      } satisfies Asset)
-    : undefined;
-  const recreationSource = data.videoRecreation?.source;
-  const recreationSourcePreviewAsset =
-    isVideoRecreation && recreationSource && !resultPreviewAsset
-      ? ({
-          id: recreationSource.assetId,
-          name: recreationSource.name,
-          mediaType: 'video',
-          mimeType: videoMimeTypeFromFilename(recreationSource.name),
-          sizeBytes: 0,
-          latestVersion: recreationSource.assetVersion,
-          status: 'ready',
-          contentUrl: getResultAssetContentUrl(
-            recreationSource.assetId,
-            recreationSource.assetVersion,
-          ),
-          tags: [],
-        } satisfies Asset)
-      : undefined;
+  const resolvedPreviewAsset = resolveNodePreviewAsset(data);
   const rawPreviewAsset =
-    resultPreviewAsset ??
-    recreationSourcePreviewAsset ??
-    (data.assetId && data.contentUrl
-      ? ({
-          id: data.assetId,
-          name: data.label,
-          mediaType: data.mediaType,
-          mimeType: data.mimeType ?? 'application/octet-stream',
-          sizeBytes: 0,
-          status: 'ready',
-          contentUrl: data.contentUrl,
-          tags: [],
-        } satisfies Asset)
-      : undefined);
+    displayedResultAsset && resolvedPreviewAsset
+      ? { ...resolvedPreviewAsset, metadata: retentionMetadata }
+      : resolvedPreviewAsset;
   const originalPreviewAsset = rawPreviewAsset
     ? resolveOriginalImageAsset(rawPreviewAsset, knownAssets.get(rawPreviewAsset.id))
     : undefined;
@@ -1587,21 +1623,27 @@ export function AssetNode({
     }
   };
 
-  const handleSplitImage = async () => {
-    if (!splitImage || !splitAsset || writingDisabled || splitAbort.current) return;
+  const handleMediaAction = async () => {
+    if (!mediaAction || !mediaActionAsset || writingDisabled || mediaActionAbort.current) return;
     const abort = new AbortController();
-    splitAbort.current = abort;
-    setIsSplitting(true);
-    setSplitError(null);
+    mediaActionAbort.current = abort;
+    setIsDerivingMedia(true);
+    setMediaActionError(null);
     try {
-      await splitImage(id, splitAsset, abort.signal);
+      await mediaAction(id, mediaActionAsset, abort.signal);
     } catch (error) {
       if (!abort.signal.aborted)
-        setSplitError(error instanceof Error ? error.message : '拆图失败，请重试');
+        setMediaActionError(
+          error instanceof Error
+            ? error.message
+            : data.mediaType === 'video'
+              ? '裁剪尾帧失败，请重试'
+              : '拆图失败，请重试',
+        );
     } finally {
-      if (splitAbort.current === abort) {
-        splitAbort.current = null;
-        if (!abort.signal.aborted) setIsSplitting(false);
+      if (mediaActionAbort.current === abort) {
+        mediaActionAbort.current = null;
+        if (!abort.signal.aborted) setIsDerivingMedia(false);
       }
     }
   };
@@ -2316,28 +2358,53 @@ export function AssetNode({
                   <NodeFloatingActionLabel>复刻短视频</NodeFloatingActionLabel>
                 </NodeFloatingActionButton>
               ) : null}
+              {cropLastFrame && data.mediaType === 'video' && (
+                <NodeFloatingActionButton
+                  type="button"
+                  className="flow-node-action-button nodrag nopan nowheel"
+                  data-node-action="crop-last-frame"
+                  disabled={!canCropLastFrame || writingDisabled || isDerivingMedia}
+                  aria-label="裁剪尾帧"
+                  aria-busy={isDerivingMedia}
+                  title={canCropLastFrame ? '从当前视频尾帧创建图片节点' : '暂无可裁剪的视频'}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void handleMediaAction();
+                  }}
+                >
+                  {isDerivingMedia ? (
+                    <LoaderCircle className="spin" size={18} aria-hidden="true" />
+                  ) : (
+                    <Scissors size={18} aria-hidden="true" />
+                  )}
+                  <NodeFloatingActionLabel>
+                    {isDerivingMedia ? '裁剪尾帧并上传中' : '裁剪尾帧'}
+                  </NodeFloatingActionLabel>
+                </NodeFloatingActionButton>
+              )}
               {splitAsset && (
                 <NodeFloatingActionButton
                   type="button"
                   className="flow-node-action-button nodrag nopan nowheel"
                   data-node-action="split-image"
-                  disabled={writingDisabled || isSplitting}
+                  disabled={writingDisabled || isDerivingMedia}
                   aria-label="拆成四图"
-                  aria-busy={isSplitting}
+                  aria-busy={isDerivingMedia}
                   title="从当前版本原图创建四个独立图片节点"
                   onPointerDown={(event) => event.stopPropagation()}
                   onClick={(event) => {
                     event.stopPropagation();
-                    void handleSplitImage();
+                    void handleMediaAction();
                   }}
                 >
-                  {isSplitting ? (
+                  {isDerivingMedia ? (
                     <LoaderCircle className="spin" size={18} aria-hidden="true" />
                   ) : (
                     <LayoutGrid size={18} aria-hidden="true" />
                   )}
                   <NodeFloatingActionLabel>
-                    {isSplitting ? '拆图并上传中' : '拆成四图'}
+                    {isDerivingMedia ? '拆图并上传中' : '拆成四图'}
                   </NodeFloatingActionLabel>
                 </NodeFloatingActionButton>
               )}
@@ -2612,13 +2679,13 @@ export function AssetNode({
                   </NodeFloatingActionButton>
                 </>
               )}
-              {mobile && splitError && (
+              {mobile && mediaActionError && (
                 <Alert
                   type="error"
                   banner
                   className="flow-node-split-feedback"
                   role="alert"
-                  title={splitError}
+                  title={mediaActionError}
                 />
               )}
               {downloadableMedia && (
@@ -3221,18 +3288,18 @@ export function AssetNode({
           title={downloadError}
         />
       )}
-      {isSplitting && (
+      {isDerivingMedia && (
         <span className="flow-node-upload-feedback" role="status">
-          正在拆图并上传…
+          {data.mediaType === 'video' ? '正在裁剪尾帧并上传…' : '正在拆图并上传…'}
         </span>
       )}
-      {splitError && !mobileActionsOpen && (
+      {mediaActionError && !mobileActionsOpen && (
         <Alert
           type="error"
           banner
           className="flow-node-download-feedback is-error nodrag nopan"
           role="alert"
-          title={splitError}
+          title={mediaActionError}
         />
       )}
       {uploadProgress !== null && (

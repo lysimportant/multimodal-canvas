@@ -118,7 +118,7 @@ import {
   NodeContentContext,
   NodeImageEditContext,
   NodeMidjourneyActionContext,
-  NodeSplitImageContext,
+  NodeMediaDerivationContext,
   NodeDeleteContext,
   NodeEnabledContext,
   NodeLabelChangeContext,
@@ -131,7 +131,7 @@ import {
   type NodeContentHandlers,
   type NodeImageEditHandler,
   type NodeMidjourneyActionContextValue,
-  type NodeSplitImageHandler,
+  type NodeMediaDerivationHandler,
   type NodePromptHandler,
 } from './AssetNode';
 import { AssetRetentionContext } from './asset-retention';
@@ -201,7 +201,8 @@ function renderNode(
   actions: {
     content?: NodeContentHandlers;
     editImage?: NodeImageEditHandler;
-    splitImage?: NodeSplitImageHandler;
+    splitImage?: NodeMediaDerivationHandler;
+    cropLastFrame?: NodeMediaDerivationHandler;
     midjourneyActions?: NodeMidjourneyActionContextValue;
     assets?: ReadonlyMap<string, Asset>;
     openPrompt?: NodePromptHandler;
@@ -218,7 +219,9 @@ function renderNode(
   return render(
     <AssetRetentionContext.Provider value={actions.assets ?? new Map()}>
       <NodeMidjourneyActionContext.Provider value={actions.midjourneyActions ?? null}>
-        <NodeSplitImageContext.Provider value={actions.splitImage ?? null}>
+        <NodeMediaDerivationContext.Provider
+          value={{ splitImage: actions.splitImage, cropLastFrame: actions.cropLastFrame }}
+        >
           <NodeResizeStartContext.Provider value={onResizeStart ?? null}>
             <NodeLabelChangeContext.Provider value={onLabelChange ?? null}>
               <NodeEnabledContext.Provider value={onEnabled ?? null}>
@@ -240,7 +243,7 @@ function renderNode(
               </NodeEnabledContext.Provider>
             </NodeLabelChangeContext.Provider>
           </NodeResizeStartContext.Provider>
-        </NodeSplitImageContext.Provider>
+        </NodeMediaDerivationContext.Provider>
       </NodeMidjourneyActionContext.Provider>
     </AssetRetentionContext.Provider>,
   );
@@ -2516,6 +2519,43 @@ describe('Midjourney 四宫格拆图', () => {
     });
   }
 
+  it('裁剪当前视频版本时禁用重复点击，失败后恢复并展示错误', async () => {
+    const node = makeNode({
+      label: '视频节点',
+      mediaType: 'video',
+      runStatus: 'succeeded',
+      resultAsset: { assetId: 'video-result', version: 3, mimeType: 'video/mp4' },
+    });
+    let rejectCapture!: (reason: Error) => void;
+    const cropLastFrame = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectCapture = reject;
+        }),
+    );
+    renderNode(node, undefined, undefined, undefined, false, undefined, undefined, {
+      cropLastFrame,
+    });
+
+    const button = screen.getByRole('button', { name: '裁剪尾帧' });
+    await userEvent.click(button);
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute('aria-busy', 'true');
+    expect(cropLastFrame).toHaveBeenCalledExactlyOnceWith(
+      node.id,
+      expect.objectContaining({
+        id: 'video-result',
+        latestVersion: 3,
+        contentUrl: '/v1/assets/video-result/versions/3/content',
+      }),
+      expect.any(AbortSignal),
+    );
+
+    rejectCapture(new Error('视频尾帧定位超时，请重试'));
+    expect(await screen.findByText('视频尾帧定位超时，请重试')).toBeInTheDocument();
+    expect(button).toBeEnabled();
+  });
+
   it('提供拆图入口并始终传入当前回显的固定版本', async () => {
     mockThumbnail(1024, 1024);
     const node = makeMidjourneyResult();
@@ -3270,7 +3310,7 @@ describe('归档失败诊断', () => {
     rerender(
       <AssetRetentionContext.Provider value={new Map()}>
         <NodeMidjourneyActionContext.Provider value={{ models, onAction }}>
-          <NodeSplitImageContext.Provider value={vi.fn()}>
+          <NodeMediaDerivationContext.Provider value={{ splitImage: vi.fn() }}>
             <NodeRunContext.Provider value={{ node_1: upscaledRun }}>
               <AssetNode
                 {...({
@@ -3280,7 +3320,7 @@ describe('归档失败诊断', () => {
                 } as NodeProps<AssetFlowNode>)}
               />
             </NodeRunContext.Provider>
-          </NodeSplitImageContext.Provider>
+          </NodeMediaDerivationContext.Provider>
         </NodeMidjourneyActionContext.Provider>
       </AssetRetentionContext.Provider>,
     );

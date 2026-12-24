@@ -98,7 +98,7 @@ import {
   NodeEnabledContext,
   NodeImageEditContext,
   NodeMidjourneyActionContext,
-  NodeSplitImageContext,
+  NodeMediaDerivationContext,
   type NodeMidjourneyActionInput,
   AssetNode,
   NodeVideoRecreationContext,
@@ -438,6 +438,8 @@ export type WorkflowCanvasProps = {
    * @param sourceNodeId 被修改图片的来源节点 ID。
    */
   onEditImage?: (sourceNodeId: string) => void;
+  /** 从当前回显视频裁剪尾帧并创建图片节点。 */
+  onCropLastFrame?: (nodeId: string, asset: Asset, signal: AbortSignal) => Promise<void>;
   /** 从 Midjourney 当前固定版本拆分四张独立图片。 */
   onSplitImage?: (nodeId: string, asset: Asset, signal: AbortSignal) => Promise<void>;
   /** 对 Midjourney 四宫格或拆图后的单图发起 U1-U4 / V1-V4。 */
@@ -600,6 +602,7 @@ function WorkflowCanvasSession({
   onAddGenerateNode,
   onEditImage,
   onSplitImage,
+  onCropLastFrame,
   onMidjourneyAction,
   onRecreateVideo,
   onVideoRecreationChange,
@@ -2337,6 +2340,10 @@ function WorkflowCanvasSession({
     handleCenterNode,
   ]);
 
+  const mediaActions = useMemo(
+    () => ({ splitImage: onSplitImage, cropLastFrame: onCropLastFrame }),
+    [onSplitImage, onCropLastFrame],
+  );
   return (
     <section
       ref={canvasAreaRef}
@@ -2496,7 +2503,7 @@ function WorkflowCanvasSession({
                                     value={onRecreateVideo ?? null}
                                   >
                                     <NodeImageEditContext.Provider value={onEditImage ?? null}>
-                                      <NodeSplitImageContext.Provider value={onSplitImage ?? null}>
+                                      <NodeMediaDerivationContext.Provider value={mediaActions}>
                                         <NodeMidjourneyActionContext.Provider
                                           value={midjourneyActionValue}
                                         >
@@ -2664,7 +2671,7 @@ function WorkflowCanvasSession({
                                             </NodeQuickEditorIdContext.Provider>
                                           </NodePromptContext.Provider>
                                         </NodeMidjourneyActionContext.Provider>
-                                      </NodeSplitImageContext.Provider>
+                                      </NodeMediaDerivationContext.Provider>
                                     </NodeImageEditContext.Provider>
                                   </NodeVideoRecreationContext.Provider>
                                 </NodeContentContext.Provider>

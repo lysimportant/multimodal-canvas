@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Asset } from '@multimodal-canvas/domain';
 import * as auth from '../auth-client';
 import {
+  captureVideoLastFrame,
   createVideoRecreationFrameBatch,
   initialVideoRecreationPreviews,
   loadFrozenVideo,
@@ -148,6 +150,55 @@ afterEach(() => {
   if (originalRevoke) Object.defineProperty(URL, 'revokeObjectURL', originalRevoke);
   else Reflect.deleteProperty(URL, 'revokeObjectURL');
   Reflect.deleteProperty(globalThis, 'caches');
+});
+
+describe('裁剪尾帧', () => {
+  const asset: Asset = {
+    id: source.assetId,
+    name: '示例视频',
+    mediaType: 'video',
+    mimeType: 'video/mp4',
+    contentUrl: '/v1/assets/source-video/versions/4/content',
+    sizeBytes: 0,
+    status: 'ready',
+    tags: [],
+  };
+
+  it('等待解码与尾帧定位，再编码原始尺寸 PNG 并释放视频', async () => {
+    automaticLoad = false;
+    automaticSeek = false;
+    const encode = vi.mocked(HTMLCanvasElement.prototype.toBlob).mockImplementation(function (
+      this: HTMLCanvasElement,
+      callback,
+    ) {
+      expect([this.width, this.height]).toEqual([1920, 1080]);
+      callback(new Blob(['synthetic PNG'], { type: 'image/png' }));
+    });
+    const result = captureVideoLastFrame(asset, new AbortController().signal);
+    await vi.waitFor(() => expect(videos).toHaveLength(1));
+    expect(seekTimes).toEqual([]);
+    loaded(videos[0]);
+    await vi.waitFor(() => expect(seekTimes).toEqual([10]));
+    expect(drawImage).not.toHaveBeenCalled();
+    seeked(videos[0]);
+
+    expect((await result).type).toBe('image/png');
+    expect(drawImage).toHaveBeenCalledWith(videos[0], 0, 0);
+    expect(encode).toHaveBeenCalledWith(expect.any(Function), 'image/png');
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:video-1');
+  });
+
+  it('取消定位时丢弃迟到的画面并释放视频', async () => {
+    automaticSeek = false;
+    const controller = new AbortController();
+    const result = captureVideoLastFrame(asset, controller.signal);
+    await vi.waitFor(() => expect(seekTimes).toEqual([10]));
+    controller.abort();
+    await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+    seeked(videos[0]);
+    expect(drawImage).not.toHaveBeenCalled();
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:video-1');
+  });
 });
 
 describe('原视频截帧 batch', () => {
