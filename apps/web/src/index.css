@@ -1154,6 +1154,10 @@ h2 {
   position: relative;
 }
 
+.canvas-area:focus {
+  outline: none;
+}
+
 .canvas-background-picker {
   align-items: center;
   background: rgb(255 255 255 / 92%);

@@ -2541,6 +2541,10 @@ describe('Midjourney 四宫格拆图', () => {
     await userEvent.click(button);
     expect(button).toBeDisabled();
     expect(button).toHaveAttribute('aria-busy', 'true');
+    const status = screen.getByRole('status');
+    expect(status).toHaveTextContent('正在裁剪尾帧');
+    expect(status).toHaveClass('flow-node-download-overlay');
+    expect(status.querySelector('.flow-node-download-spinner.spin')).not.toBeNull();
     expect(cropLastFrame).toHaveBeenCalledExactlyOnceWith(
       node.id,
       expect.objectContaining({
@@ -2553,6 +2557,7 @@ describe('Midjourney 四宫格拆图', () => {
 
     rejectCapture(new Error('视频尾帧定位超时，请重试'));
     expect(await screen.findByText('视频尾帧定位超时，请重试')).toBeInTheDocument();
+    expect(screen.queryByRole('status')).toBeNull();
     expect(button).toBeEnabled();
   });
 

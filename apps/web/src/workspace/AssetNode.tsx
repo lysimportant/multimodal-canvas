@@ -2379,7 +2379,7 @@ export function AssetNode({
                     <Scissors size={18} aria-hidden="true" />
                   )}
                   <NodeFloatingActionLabel>
-                    {isDerivingMedia ? '裁剪尾帧并上传中' : '裁剪尾帧'}
+                    {isDerivingMedia ? '裁剪尾帧中' : '裁剪尾帧'}
                   </NodeFloatingActionLabel>
                 </NodeFloatingActionButton>
               )}
@@ -3268,18 +3268,30 @@ export function AssetNode({
           </button>
         </Popover>
       ) : null}
-      {isDownloading && (
-        <div className="flow-node-download-overlay" role="status" aria-live="polite">
-          <span className="flow-node-download-pill">
-            <LoaderCircle
-              className="spin flow-node-download-spinner"
-              size={16}
-              aria-hidden="true"
-            />
-            <span className="flow-node-download-text">正在准备下载…</span>
-          </span>
-        </div>
-      )}
+      {(() => {
+        const loadingMessage = isDerivingMedia
+          ? data.mediaType === 'video'
+            ? '正在裁剪尾帧…'
+            : '正在拆图并上传…'
+          : uploadProgress !== null
+            ? `正在上传 ${uploadProgress}%`
+            : isDownloading
+              ? '正在准备下载…'
+              : null;
+        if (!loadingMessage) return null;
+        return (
+          <div className="flow-node-download-overlay" role="status" aria-live="polite">
+            <span className="flow-node-download-pill">
+              <LoaderCircle
+                className="spin flow-node-download-spinner"
+                size={16}
+                aria-hidden="true"
+              />
+              <span className="flow-node-download-text">{loadingMessage}</span>
+            </span>
+          </div>
+        );
+      })()}
       {downloadError && (
         <Alert
           type="error"
@@ -3287,11 +3299,6 @@ export function AssetNode({
           className="flow-node-download-feedback is-error nodrag nopan"
           title={downloadError}
         />
-      )}
-      {isDerivingMedia && (
-        <span className="flow-node-upload-feedback" role="status">
-          {data.mediaType === 'video' ? '正在裁剪尾帧并上传…' : '正在拆图并上传…'}
-        </span>
       )}
       {mediaActionError && !mobileActionsOpen && (
         <Alert
@@ -3301,11 +3308,6 @@ export function AssetNode({
           role="alert"
           title={mediaActionError}
         />
-      )}
-      {uploadProgress !== null && (
-        <span className="flow-node-upload-feedback" role="status">
-          上传 {uploadProgress}%
-        </span>
       )}
       {uploadError && (
         <Alert
