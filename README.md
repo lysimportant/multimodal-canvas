@@ -53,50 +53,42 @@ Canvas 不维护钱包、报价、预估费用或金额账本，也不按模型�
 `NEW_API_CLIENT_ID`、`NEW_API_INSTANCE_ID`、`NEW_API_REDIRECT_URI` 与 New API 的登记一致。`CANVAS_WEB_URL` 是用户实际访问的来源，默认 `http://localhost:8080`，回调路径为 `/v1/auth/newapi/callback`。管理员配置使用 New API 不可变用户 ID。
 同源网关部署不需要 `CORS_ORIGIN`；只有浏览器从其他来源访问 API 时才显式设置 HTTPS origin 列表。
 
-默认使用本栈 PostgreSQL 和 Redis：
+在项目根目录运行 Compose。默认使用本栈 PostgreSQL 和 Redis，Compose 会自动合并同目录已有的 `compose.override.yaml`。
 
 ```bash
-docker compose --env-file .env.compose -f compose.yaml config --quiet
-docker compose --env-file .env.compose -f compose.yaml up -d --build --wait
-docker compose --env-file .env.compose -f compose.yaml ps -a
-docker compose --env-file .env.compose -f compose.yaml stop
+docker compose --env-file .env.compose config --quiet
+docker compose --env-file .env.compose build
+docker compose --env-file .env.compose up -d --no-build --wait
+docker compose --env-file .env.compose ps -a
+docker compose --env-file .env.compose stop
 ```
 
-本机访问 `http://localhost:8080`。服务只发布 Web 回环端口，数据库、Redis 与 API 不对宿主机开放。停止保留数据卷；启动包含 `prisma migrate deploy`，应用既有版本迁移，不能指向未经核对的数据库。
+本机访问 `http://localhost:8080`。服务只发布 Web 回环端口，数据库、Redis 与 API 不对宿主机开放。`build` 只构建镜像，`up` 将镜像及网络配置应用到容器。完整启动依赖迁移服务执行 `prisma migrate deploy`，停止服务保留数据卷。
 
-Windows PowerShell 5.1+ 可使用 `scripts/docker.ps1`，Linux Bash 可使用 `scripts/docker.sh`。`Build` / `build` 只构建镜像，`Start` / `start` 才启动并执行迁移：
-
-```powershell
-.\scripts\docker.ps1 -Action Build
-.\scripts\docker.ps1 -Action Start -NoBrowser
-.\scripts\docker.ps1 -Action Status
-.\scripts\docker.ps1 -Action Stop
-```
+更新已部署环境时保留服务器自己的 `.env.compose`、`compose.override.yaml` 和数据卷。依赖均健康且本次没有数据库迁移时，可以按需更新目标服务，例如只更新 Worker。
 
 ```bash
-bash scripts/docker.sh build
-bash scripts/docker.sh start
-bash scripts/docker.sh status
-bash scripts/docker.sh stop
+docker compose --env-file .env.compose config --quiet
+docker compose --env-file .env.compose build worker
+docker compose --env-file .env.compose up -d --no-build --no-deps --wait worker
 ```
 
-公网入口加 `-Server` / `--server`。旧 `-LocalNewApi` 和本机自签 HTTPS 配套入口已退出，不启动内置 New API 或 Mock，不再依赖 `.local-tests/newapi-account/local-docker`。
+涉及迁移时，先备份 PostgreSQL 并验证可恢复，再走完整启动流程。已有部署若仍使用外部数据库，先单独迁移并核对数据，再切换到内置 PostgreSQL。
 
-从 Windows 本地打包并上传到 `root@47.242.207.224:/opt/multimodal-canvas`，可双击仓库根目录的 `deploy-server.bat`。脚本在本机构建 Linux/amd64 镜像、打包应用与依赖镜像、校验 SHA-256，然后通过 OpenSSH 上传，在服务器执行 `docker compose up -d --no-build --pull never --wait`。服务器使用其已有的 `.env.compose`；本地 `.env.compose` 只供本机构建前校验，不会上传或覆盖服务器文件。使用密码登录时，OpenSSH 会在上传和远端启动时各提示一次；也可事先配置 SSH 密钥。以下命令显式选择内置 PostgreSQL 和公网网关：
+通过外部网络 `canvas-newapi-link` 连接 New API 时，在服务器的覆盖文件中只将 Worker 加入该网络，并同时保留它的 `default` 网络，以继续访问 Redis、PostgreSQL 和 API。确认 New API 在共享网络中的别名为 `new-api-internal`，并为 Worker 配置对应的 `NEW_API_INTERNAL_BASE_URL`。应用网络变更后，从 Worker 验证该别名可解析且 New API 状态端点可访问。
 
-```bat
-deploy-server.bat -Database Local -Gateway On
-deploy-server.bat -PackageOnly
+```bash
+docker compose --env-file .env.compose exec -T worker node -e 'const url = new URL(process.env.NEW_API_INTERNAL_BASE_URL); if (url.hostname !== "new-api-internal") process.exit(1); fetch(new URL("/api/status", url), {signal: AbortSignal.timeout(5000)}).then(r => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1));'
 ```
-
-`-PackageOnly` 只在 `.local-deploy` 生成压缩包，不连接服务器。使用内置 PostgreSQL 且已有运行中的数据库容器时，远端脚本会在更新前将 `pg_dump` 备份到 `.deploy-backups/<发布编号>/canvas.pgdump`；先前的 Compose 文件也存放在该目录。部署会运行已有的 `prisma migrate deploy`，保留服务器环境文件和 Docker 数据卷；已有部署如需更换数据库，应单独迁移并验证数据。
 
 ### 公网 HTTPS
 
-配置自己的 DNS、`MC_DOMAIN` 和对应的 HTTPS `CANVAS_WEB_URL` 后，启用 `server` profile：
+配置自己的 DNS，并确保 `CANVAS_WEB_URL` 等于 `https://<MC_DOMAIN>`，再启用 `server` profile。
 
 ```bash
-docker compose --env-file .env.compose -f compose.yaml --profile server up -d --build --wait
+docker compose --env-file .env.compose --profile server config --quiet
+docker compose --env-file .env.compose --profile server build
+docker compose --env-file .env.compose --profile server up -d --no-build --wait
 ```
 
 New API 回调应匹配公网 HTTPS 来源。供应商媒体引用通过本站短时签名 API 读取 R2 冻结版本，公网网关须支持 GET / HEAD / Range，并隐藏日志中的签名参数；不要求公开 bucket。localhost 素材不能直接供远端供应商读取。

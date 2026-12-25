@@ -1,149 +1,104 @@
-/** 通过临时 Docker 替身验证运维参数与操作边界；不构建镜像、不访问实际容器。 */
+/** 只用 Compose config 解析合成目录，不构建镜像、不访问 Docker 服务。 */
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { copyFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
 
-/** Windows 使用已安装 Git 的 Bash；Linux/macOS 使用 PATH 的 Bash，不安装宿主依赖。 */
-const bash =
-  process.platform === 'win32'
-    ? join(
-        dirname(
-          dirname(
-            execFileSync('where.exe', ['git'], { encoding: 'utf8' }).trim().split(/\r?\n/)[0],
-          ),
-        ),
-        'bin',
-        'bash.exe',
-      )
-    : 'bash';
-const script = fileURLToPath(new URL('../docker.sh', import.meta.url));
-/** 将 Windows 路径转为 Git Bash 可识别格式，不拼接 shell 命令。 */
-const shellPath = (path) =>
-  path.replaceAll('\\', '/').replace(/^([A-Za-z]):\//, (_, drive) => `/${drive.toLowerCase()}/`);
+const mainCompose = new URL('../../compose.yaml', import.meta.url);
+const sharedNetwork = 'canvas-newapi-link';
 
-/** 替身只记录无凭据的 CLI 参数；严格要求脚本清空继承的 Compose profile/env 文件。 */
-async function fixture(t) {
+async function fixture(t, { withOverride = false } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'canvas-docker-cli-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const environmentFile = join(directory, 'synthetic.env');
-  const log = join(directory, 'calls.log');
-  await writeFile(environmentFile, '# synthetic configuration\n');
+  await copyFile(mainCompose, join(directory, 'compose.yaml'));
   await writeFile(
-    join(directory, 'docker'),
-    `#!/usr/bin/env bash
-set -eu
-[[ -z "\${COMPOSE_PROFILES:-}" && -z "\${COMPOSE_ENV_FILES:-}" ]] || exit 94
-printf '%s\\n' "$*" >> "$FAKE_DOCKER_LOG"
-case "$1" in
-  context) printf '%s\\n' "\${FAKE_DOCKER_HOST:-unix:///synthetic/docker.sock}" ;;
-  info) printf '%s\\n' linux ;;
-  compose)
-    if [[ "$*" == *'config --environment'* ]]; then
-      printf '%s\\n' "MC_DOMAIN=canvas.example.com" "CANVAS_WEB_URL=\${FAKE_PUBLIC_ORIGIN:-https://canvas.example.com}" "S3_SECRET_KEY=synthetic-private-value"
-    fi
-    ;;
-  *) exit 93 ;;
-esac
-`,
-    { mode: 0o755 },
+    join(directory, '.env.compose'),
+    [
+      'S3_ENDPOINT=https://synthetic.r2.cloudflarestorage.com',
+      'S3_BUCKET=synthetic-canvas',
+      'S3_ACCESS_KEY=synthetic-access-key',
+      'S3_SECRET_KEY=synthetic-secret-key',
+      'NEW_API_ISSUER=https://newapi.example.test',
+      'NEW_API_CLIENT_ID=canvas',
+      'NEW_API_INSTANCE_ID=main',
+      'MC_DOMAIN=canvas.example.test',
+      'CANVAS_WEB_URL=https://canvas.example.test',
+      '',
+    ].join('\n'),
   );
-  await writeFile(log, '');
-  return {
-    log,
-    run: (arguments_, environment = {}) =>
-      spawnSync(
-        bash,
-        [
-          '-c',
-          'export PATH="$FAKE_DOCKER_DIRECTORY:$PATH"; [[ "$(command -v docker)" == "$FAKE_DOCKER_DIRECTORY/docker" ]] || exit 92; exec bash "$CLI_SCRIPT" "$@"',
-          'docker-cli-test',
-          ...arguments_,
-          '--env-file',
-          shellPath(environmentFile),
-        ],
-        {
-          encoding: 'utf8',
-          env: {
-            ...process.env,
-            DOCKER_HOST: '',
-            COMPOSE_PROFILES: 'inherited-unwanted-profile',
-            COMPOSE_ENV_FILES: '/do-not-load',
-            FAKE_DOCKER_DIRECTORY: shellPath(directory),
-            FAKE_DOCKER_LOG: shellPath(log),
-            CLI_SCRIPT: shellPath(script),
-            ...environment,
-          },
-        },
-      ),
-  };
+  if (withOverride) {
+    await writeFile(
+      join(directory, 'compose.override.yaml'),
+      `services:
+  worker:
+    environment:
+      NEW_API_INTERNAL_BASE_URL: http://new-api-internal:3000
+    networks: [default, ${sharedNetwork}]
+networks:
+  ${sharedNetwork}:
+    external: true
+`,
+    );
+  }
+  return directory;
 }
 
-test('Build 只构建，Start 才启动并使用有界健康等待', async (t) => {
-  const build = await fixture(t);
-  const result = build.run(['build']);
-  assert.equal(result.status, 0, result.stderr);
-  const calls = await readFile(build.log, 'utf8');
-  assert.match(calls, /-f compose\.yaml build\n/);
-  assert.doesNotMatch(calls, /compose\.neon\.yaml/);
-  assert.doesNotMatch(calls, /(?: up | migrate | exec )/);
-  const start = await fixture(t);
-  const started = start.run(['start']);
-  assert.equal(started.status, 0, started.stderr);
-  const startCalls = await readFile(start.log, 'utf8');
-  assert.match(startCalls, /-f compose\.yaml up -d --build --wait --wait-timeout 180/);
-  assert.doesNotMatch(startCalls, /compose\.neon\.yaml/);
-});
-
-test('Build 与 Start 在调用 Docker 前明确拒绝旧参数 --neon', async (t) => {
-  for (const action of ['build', 'start']) {
-    const options = await fixture(t);
-    const result = options.run([action, '--neon']);
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /用法|不支持|未知参数|已移除|不再支持|无效参数/);
-    assert.equal(await readFile(options.log, 'utf8'), '');
-  }
-});
-
-test('Stop 与 Status 仅执行各自操作，不启动设施；profile/env 隔离保留', async (t) => {
-  for (const action of ['stop', 'status']) {
-    const options = await fixture(t);
-    const result = options.run([action]);
-    assert.equal(result.status, 0, result.stderr);
-    const calls = await readFile(options.log, 'utf8');
-    assert.match(calls, /--profile server/);
-    assert.match(calls, action === 'stop' ? / stop\n/ : / ps --all\n/);
-    assert.doesNotMatch(calls, /(?: up | build\n| exec )/);
-  }
-});
-
-test('Server 校验仅读取明确变量，不需要宿主 Node/JQ，来源不匹配即阻断启动', async (t) => {
-  const options = await fixture(t);
-  const result = options.run(['start', '--server'], {
-    FAKE_PUBLIC_ORIGIN: 'http://canvas.example.com',
-  });
-  assert.equal(result.status, 1);
-  assert.doesNotMatch(await readFile(options.log, 'utf8'), / up /);
-  assert.doesNotMatch(result.stdout + result.stderr, /synthetic-private-value/);
-  const valid = await fixture(t);
-  const started = valid.run(['start', '--server']);
-  assert.equal(started.status, 0, started.stderr);
-  assert.doesNotMatch(started.stdout + started.stderr, /synthetic-private-value/);
-});
-
-test('无效参数、旧入口和远程引擎不会执行构建、启动或管理员写入', async (t) => {
-  for (const arguments_ of [['https'], ['start', '--local-newapi'], ['admin', 'invalid']]) {
-    const options = await fixture(t);
-    assert.notEqual(options.run(arguments_).status, 0);
-    assert.doesNotMatch(await readFile(options.log, 'utf8'), /(?: up | build\n| exec )/);
-  }
-  const options = await fixture(t);
-  assert.notEqual(
-    options.run(['start'], { FAKE_DOCKER_HOST: 'ssh://external.example.com' }).status,
-    0,
+function composeConfig(directory, { server = false } = {}) {
+  const args = ['compose', '--env-file', '.env.compose'];
+  if (server) args.push('--profile', 'server');
+  return JSON.parse(
+    execFileSync('docker', [...args, 'config', '--format', 'json'], {
+      cwd: directory,
+      encoding: 'utf8',
+      env: {
+        PATH: process.env.PATH,
+        SystemRoot: process.env.SystemRoot,
+        HOME: process.env.HOME,
+        USERPROFILE: process.env.USERPROFILE,
+        DOCKER_HOST: 'unix:///synthetic-canvas-test/nonexistent.sock',
+        COMPOSE_DISABLE_ENV_FILE: '1',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }),
   );
-  assert.doesNotMatch(await readFile(options.log, 'utf8'), /(?: up | build\n| exec )/);
+}
+
+test('没有覆盖文件时从当前目录加载主文件并保留默认网络', async (t) => {
+  const configuration = composeConfig(await fixture(t));
+  assert.equal(configuration.name, 'multimodal-canvas-app');
+  assert.equal(
+    configuration.services.api.environment.CANVAS_WEB_URL,
+    'https://canvas.example.test',
+  );
+  assert.ok(configuration.services.postgres);
+  assert.equal(configuration.services.gateway, undefined);
+  assert.deepEqual(Object.keys(configuration.networks), ['default']);
+  assert.deepEqual(Object.keys(configuration.services.worker.networks), ['default']);
+});
+
+test('自动发现覆盖文件并只为 Worker 追加 New API 共享网络', async (t) => {
+  const configuration = composeConfig(await fixture(t, { withOverride: true }));
+  assert.equal(configuration.networks[sharedNetwork].external, true);
+  assert.equal(
+    configuration.services.worker.environment.NEW_API_INTERNAL_BASE_URL,
+    'http://new-api-internal:3000',
+  );
+  for (const [name, service] of Object.entries(configuration.services)) {
+    assert.deepEqual(
+      Object.keys(service.networks).sort(),
+      name === 'worker' ? [sharedNetwork, 'default'] : ['default'],
+    );
+  }
+});
+
+test('启用 server profile 时覆盖文件仍自动加载，网关只使用默认网络', async (t) => {
+  const configuration = composeConfig(await fixture(t, { withOverride: true }), { server: true });
+  assert.equal(configuration.services.gateway.environment.MC_DOMAIN, 'canvas.example.test');
+  assert.deepEqual(Object.keys(configuration.services.gateway.networks), ['default']);
+  assert.deepEqual(Object.keys(configuration.services.worker.networks).sort(), [
+    sharedNetwork,
+    'default',
+  ]);
 });
