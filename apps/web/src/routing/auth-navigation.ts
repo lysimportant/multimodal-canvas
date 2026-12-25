@@ -12,6 +12,10 @@ function safeAuthReturnPath(value: string | null | undefined): string {
     if (route.id === 'not-found' || route.id === 'authentication') return appPaths.home;
     // 返回目标只保留业务需要的公开参数，外部查询字段不续传。
     const query = new URLSearchParams();
+    if (route.id === 'studio' && route.view) {
+      query.set('view', route.view);
+      if (route.embedded) query.set('embed', '1');
+    }
     if (route.id === 'workspace' && route.createProject) query.set('create', '1');
     if (route.id === 'settings' && route.projectId) query.set('project', route.projectId);
     return `${route.pathname}${query.size ? `?${query}` : ''}`;

@@ -37,29 +37,57 @@ describe('New API 身份建立后的会话路由', () => {
       const targets = [
         undefined,
         '/',
+        '/?embed=1',
+        '/?embed=1&code=synthetic#preview',
+        '/?embed=true',
+        '/?embed=1&embed=0',
+        '/?code=synthetic#preview',
         '/studio?code=synthetic',
+        '/studio?view=image&embed=1&code=synthetic#preview',
+        '/studio?embed=1&view=video',
+        '/studio?view=video&embed=true',
+        '/studio?view=unknown&embed=1',
+        '/studio?embed=1',
         '/workspace',
-        '/workspace?create=1',
+        '/workspace?create=1&view=image&embed=1',
         '/projects/project-1',
         '/settings?project=project-1',
         '/admin/users',
-        'https://other.example.test',
+        'https://other.example.test/studio?view=image&embed=1',
         '/auth/login',
+        '//other.example.test/?embed=1',
+        '/auth/login?embed=1',
       ];
-      for (const next of targets) {
+      for (const [index, next] of targets.entries()) {
         const search = next === undefined ? '' : `?${new URLSearchParams({ next })}`;
-        const response = await app.inject({ method: 'GET', url: `/v1/auth/newapi/start${search}` });
-        expect(response.statusCode).toBe(302);
+        const response = await app.inject({
+          method: 'GET',
+          url: `/v1/auth/newapi/start${search}`,
+          remoteAddress: `192.0.2.${index + 1}`,
+        });
+        expect(response.statusCode, next).toBe(302);
       }
       expect(returnPaths).toEqual([
         '/',
         '/',
+        '/?embed=1',
+        '/?embed=1',
+        '/',
+        '/',
+        '/',
+        '/studio',
+        '/studio?view=image&embed=1',
+        '/studio?view=video&embed=1',
+        '/studio?view=video',
+        '/studio',
         '/studio',
         '/workspace',
         '/workspace?create=1',
         '/projects/project-1',
         '/settings?project=project-1',
         '/admin/users',
+        '/',
+        '/',
         '/',
         '/',
       ]);

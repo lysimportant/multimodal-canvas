@@ -37,6 +37,7 @@ import { RouteLoadBoundary, RouteLoading } from './startup/RouteFallback';
 import { SessionLoading } from './startup/SessionLoading';
 import { useWorkspacePreferences } from './state/workspace-preferences';
 import { AppRouteShell } from './AppRouteShell';
+import { useEmbeddedAccount } from './use-embedded-account';
 
 type LoginRequestOptions = { createProject?: boolean };
 
@@ -49,6 +50,13 @@ function AppContent() {
   const queryClient = useQueryClient();
   const navigate = useAppNavigate();
   const route = useAppRoute();
+  const [embeddedParent] = useState(() => {
+    if (typeof window === 'undefined' || window.parent === window) return undefined;
+    if (route.id === 'home' && new URLSearchParams(window.location.search).get('embed') === '1')
+      return window.parent;
+    if (route.id === 'studio' && route.embedded) return window.parent;
+    return undefined;
+  });
   const authReturnPath = readAuthReturnPath();
   const isPrivateRoute =
     route.id === 'studio' ||
@@ -60,16 +68,31 @@ function AppContent() {
     readStoredAuthSession(),
   );
   const [authLoading, setAuthLoading] = useState(true);
+  const [authRestoreFailed, setAuthRestoreFailed] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
-  useAutomaticAccountSync(authSession?.user.id, !authLoading, setAuthNotice);
-  const accountQuery = useNewApiAccountQuery(authLoading ? undefined : authSession?.user.id);
+  const accountQuery = useNewApiAccountQuery(
+    authLoading || (embeddedParent && authRestoreFailed) ? undefined : authSession?.user.id,
+  );
+  const embedStatus = useEmbeddedAccount({
+    parent: embeddedParent,
+    authLoading,
+    authRestoreFailed,
+    userId: authSession?.user.id,
+    account: accountQuery.data,
+    accountError: accountQuery.error,
+  });
+  useAutomaticAccountSync(
+    authSession?.user.id,
+    !authLoading && embedStatus === 'ready',
+    setAuthNotice,
+  );
   const [creditsRefreshing, setCreditsRefreshing] = useState(false);
   const authSessionRef = useRef(authSession);
   authSessionRef.current = authSession;
   const pageVisitRef = useRef<{ userId: string; pathname: string } | null>(null);
 
   useEffect(() => {
-    if (!authSession) return;
+    if (!authSession || embedStatus !== 'ready') return;
     const pathname = window.location.pathname;
     const previous = pageVisitRef.current;
     const navigation = performance.getEntriesByType('navigation')[0] as
@@ -89,9 +112,10 @@ function AppContent() {
         action,
         path: pathname,
       });
-  }, [authSession?.user.id, route.pathname]);
+  }, [authSession?.user.id, embedStatus, route.pathname]);
 
   useEffect(() => {
+    if (embedStatus !== 'ready') return;
     const onError = (event: ErrorEvent) => {
       recordOperationLog(authSessionRef.current?.user.id, {
         category: 'system',
@@ -117,7 +141,7 @@ function AppContent() {
       window.removeEventListener('error', onError);
       window.removeEventListener('unhandledrejection', onUnhandledRejection);
     };
-  }, []);
+  }, [embedStatus]);
 
   useEffect(
     () =>
@@ -129,9 +153,10 @@ function AppContent() {
           queryClient.clear();
         authSessionRef.current = session;
         setAuthSession(session);
+        if (embeddedParent) setAuthRestoreFailed(false);
         if (session) setAuthNotice(null);
       }),
-    [queryClient],
+    [embeddedParent, queryClient],
   );
 
   useEffect(() => {
@@ -144,6 +169,7 @@ function AppContent() {
       })
       .catch((error: unknown) => {
         if (active) {
+          setAuthRestoreFailed(true);
           const message =
             error instanceof DOMException && error.name === 'TimeoutError'
               ? 'Canvas API 会话校验超时'
@@ -172,13 +198,13 @@ function AppContent() {
     return setUnauthorizedHandler(() => {
       queryClient.clear();
       setAuthSession(null);
-      if (isPrivateRoute)
+      if (isPrivateRoute && !embeddedParent)
         navigate(buildAuthPagePath(`${window.location.pathname}${window.location.search}`), {
           replace: true,
           transition: false,
         });
     });
-  }, [isPrivateRoute, navigate, queryClient]);
+  }, [embeddedParent, isPrivateRoute, navigate, queryClient]);
 
   useEffect(() => {
     if (authLoading || !authSession || route.id !== 'authentication') return;
@@ -271,21 +297,25 @@ function AppContent() {
   };
   const routedContent =
     route.id === 'studio' && routeProps.authUser ? (
-      <HomeApplication key={routeProps.authUser.id} />
+      <HomeApplication key={routeProps.authUser.id} route={route} />
     ) : (
       <AppRouteShell route={route} {...routeProps} />
     );
 
   return (
     <AccountProvider value={accountActions}>
-      {authLoading ? (
+      {authLoading || embedStatus === 'waiting' ? (
         <SessionLoading />
+      ) : embedStatus === 'login-required' ? (
+        <main role="status">等待 New API 登录</main>
+      ) : embedStatus === 'error' ? (
+        <main role="alert">无法核验画布账号</main>
       ) : (
         <RouteLoadBoundary key={`${route.id}:${route.pathname}`}>
           <Suspense fallback={<RouteLoading />}>{routedContent}</Suspense>
         </RouteLoadBoundary>
       )}
-      {authNotice && (
+      {authNotice && embedStatus === 'ready' && (
         <Alert
           className="notice"
           type="error"

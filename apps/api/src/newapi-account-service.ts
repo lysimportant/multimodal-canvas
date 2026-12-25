@@ -1660,7 +1660,18 @@ function loginReturnPath(value: string | undefined, webUrl: string): string {
     )
   )
     return '/';
+  if (target.pathname === '/') {
+    const embed = target.searchParams.getAll('embed');
+    return embed.length === 1 && embed[0] === '1' ? '/?embed=1' : '/';
+  }
   const query = new URLSearchParams();
+  if (target.pathname === '/studio') {
+    const view = target.searchParams.get('view');
+    if (view === 'image' || view === 'video') {
+      query.set('view', view);
+      if (target.searchParams.get('embed') === '1') query.set('embed', '1');
+    }
+  }
   if (target.pathname === '/workspace' && target.searchParams.get('create') === '1')
     query.set('create', '1');
   const project = target.searchParams.get('project');

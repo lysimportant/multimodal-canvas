@@ -54,6 +54,7 @@ import { useImeDraft } from '../ime';
 import { AccountMenu, useAccountActions } from '../navigation/AccountMenu';
 import { UserCreditsBadge } from '../navigation/UserCreditsBadge';
 import { AppLink, appPaths } from '../routing';
+import type { StudioView } from '../routing/routes';
 import { HOME_FAQ_ITEMS } from '../seo/site-content';
 import { useWorkspacePreferences, type CanvasTheme } from '../state/workspace-preferences';
 import { HomeComposerAssetPopover } from './HomeComposerAssetPopover';
@@ -121,7 +122,13 @@ type HomeView = 'studio' | 'imageStudio' | 'dramaStudio' | 'assets';
 type HomeTopMode = 'general' | 'drama';
 type TemplateScope = 'public' | 'favorites' | 'works';
 
+const STUDIO_ENTRY_VIEWS = { image: 'imageStudio', video: 'dramaStudio' } as const;
+
 export type HomePageProps = {
+  /** 直达链接指定的初始工作台。 */
+  studioView?: StudioView;
+  /** 嵌入时收起工作台侧栏和移动菜单。 */
+  embedded?: boolean;
   /** 当前账户最近打开的项目，只复用现有跳转路径。 */
   continueProject?: HomeProjectItem | null;
   /** 当前账户可见的项目列表，侧栏最多展示最近 5 个快捷入口。 */
@@ -252,6 +259,8 @@ function TemplateTopologySvg({ template }: { template: HomePublicTemplate }) {
 
 /** LoveTV 极简点阵工作台首页：左侧窄栏（含制图工作台与最近项目）+ 居中创作台 + 公开模板广场。 */
 export function HomePage({
+  studioView,
+  embedded = false,
   continueProject = null,
   projects = [],
   onNavigate,
@@ -326,7 +335,15 @@ export function HomePage({
   }
   const prevGalleryRefreshKeyRef = useRef(galleryRefreshKey);
 
-  const [activeView, setActiveView] = useState<HomeView>('studio');
+  const entryView = studioView ? STUDIO_ENTRY_VIEWS[studioView] : 'studio';
+  const [viewSelection, setViewSelection] = useState<{ entryView: HomeView; activeView: HomeView }>(
+    { entryView, activeView: entryView },
+  );
+  if (viewSelection.entryView !== entryView) {
+    setViewSelection({ entryView, activeView: entryView });
+  }
+  const { activeView } = viewSelection;
+  const setActiveView = (view: HomeView) => setViewSelection({ entryView, activeView: view });
   const [topMode, setTopMode] = useState<HomeTopMode>('general');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [mjTipDismissed, setMjTipDismissed] = useState<boolean>(readMjTipDismissed);
@@ -960,26 +977,30 @@ export function HomePage({
   const continueHref = continueProject ? appPaths.project(continueProject.id) : null;
 
   return (
-    <div className="mc-home-studio-shell">
+    <div className={`mc-home-studio-shell${embedded ? ' is-embedded' : ''}`}>
       <a className="mc-skip-link" href="#mc-page-main">
         跳到主要内容
       </a>
 
-      <aside className="mc-home-rail" aria-label="侧边导航">
-        {renderRailContent(false)}
-      </aside>
+      {!embedded && (
+        <>
+          <aside className="mc-home-rail" aria-label="侧边导航">
+            {renderRailContent(false)}
+          </aside>
 
-      <Drawer
-        open={mobileMenuOpen}
-        onClose={() => setMobileMenuOpen(false)}
-        placement="left"
-        size={248}
-        closable={false}
-        className="mc-home-mobile-drawer"
-        styles={{ body: { padding: 0 } }}
-      >
-        {renderRailContent(true)}
-      </Drawer>
+          <Drawer
+            open={mobileMenuOpen}
+            onClose={() => setMobileMenuOpen(false)}
+            placement="left"
+            size={248}
+            closable={false}
+            className="mc-home-mobile-drawer"
+            styles={{ body: { padding: 0 } }}
+          >
+            {renderRailContent(true)}
+          </Drawer>
+        </>
+      )}
 
       <div className="mc-home-workspace">
         <div className="mc-home-ambient-bg" aria-hidden="true">
@@ -989,15 +1010,17 @@ export function HomePage({
         </div>
         <header className="mc-home-topbar">
           <div className="mc-home-topbar-left">
-            <button
-              type="button"
-              className="mc-home-mobile-trigger"
-              aria-label="打开主菜单"
-              aria-expanded={mobileMenuOpen}
-              onClick={() => setMobileMenuOpen(true)}
-            >
-              <Menu size={18} aria-hidden="true" />
-            </button>
+            {!embedded && (
+              <button
+                type="button"
+                className="mc-home-mobile-trigger"
+                aria-label="打开主菜单"
+                aria-expanded={mobileMenuOpen}
+                onClick={() => setMobileMenuOpen(true)}
+              >
+                <Menu size={18} aria-hidden="true" />
+              </button>
+            )}
 
             <div className="mc-home-mode-tabs" role="tablist" aria-label="工作模式">
               <button

@@ -62,6 +62,8 @@ import { App } from './App';
 import * as auth from './auth-client';
 import * as exports from './export-utils';
 import { readOperationLogs } from './operation-log';
+import { navigateApp } from './routing/router';
+import { PUBLIC_API_CATALOG_URL } from './workspace/contracts';
 import { createConnectedResourceReferenceId } from './workspace/connected-prompt-assets';
 import {
   RESOURCE_PANEL_DRAWER_VERSION_KEY,
@@ -463,6 +465,201 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   useWorkspacePreferences.setState(workspacePreferenceDefaults);
+});
+
+describe('嵌入账号核验', () => {
+  const origin = new URL(PUBLIC_API_CATALOG_URL).origin;
+
+  function embedAt(path: string) {
+    const host = { postMessage: vi.fn() };
+    vi.spyOn(window, 'parent', 'get').mockReturnValue(host as unknown as Window);
+    window.history.replaceState(null, '', path);
+    return host;
+  }
+
+  function sendIdentity(host: object, data: unknown, from = origin) {
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent('message', { data, origin: from, source: host as Window }),
+      );
+    });
+  }
+
+  function respondWithAccount({
+    externalUserId = '42',
+    issuer = origin,
+    status = 'active',
+    failureStatus,
+  }: { externalUserId?: string; issuer?: string; status?: string; failureStatus?: number } = {}) {
+    const fallback = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => {
+      const pathname = new URL(String(input), window.location.origin).pathname;
+      if (pathname === '/v1/account/newapi' || pathname === '/v1/account/newapi/sync') {
+        if (failureStatus) return json({ error: 'synthetic failure' }, failureStatus);
+        return json({ account: { issuer, externalUserId, status, groups: [], links: {} } });
+      }
+      return fallback(input, init);
+    });
+  }
+
+  function projectRequests() {
+    return fetchMock.mock.calls.filter(
+      ([input]) => new URL(String(input), window.location.origin).pathname === '/v1/projects',
+    );
+  }
+
+  it('只接受预期父窗口的合法身份，在服务端核验前不挂载工作台，切号时立即撤下', async () => {
+    const host = embedAt('/studio?view=image&embed=1');
+    respondWithAccount();
+    render(<App />);
+
+    expect(host.postMessage.mock.calls).toEqual([[{ type: 'canvas:identify' }, origin]]);
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.stringContaining('/v1/account/newapi'),
+        expect.anything(),
+      ),
+    );
+    sendIdentity(host, { type: 'newapi:identity', userId: '42' }, 'https://external.example.test');
+    sendIdentity(window, { type: 'newapi:identity', userId: '42' });
+    for (const userId of [42, '0', '042', '42\n', '1e2']) {
+      sendIdentity(host, { type: 'newapi:identity', userId });
+    }
+    expect(screen.queryByRole('heading', { name: '制图工作台' })).not.toBeInTheDocument();
+    expect(projectRequests()).toHaveLength(0);
+    expect(host.postMessage).toHaveBeenCalledTimes(1);
+
+    sendIdentity(host, { type: 'newapi:identity', userId: '42' });
+    expect(await screen.findByRole('heading', { name: '制图工作台' })).toBeVisible();
+    expect(host.postMessage).toHaveBeenLastCalledWith({ type: 'canvas:ready' }, origin);
+    sendIdentity(host, { type: 'newapi:identity', userId: '42' });
+    expect(host.postMessage).toHaveBeenCalledTimes(2);
+
+    sendIdentity(host, { type: 'newapi:identity', userId: '43' });
+    expect(screen.queryByRole('heading', { name: '制图工作台' })).not.toBeInTheDocument();
+    expect(host.postMessage.mock.calls).toEqual([
+      [{ type: 'canvas:identify' }, origin],
+      [{ type: 'canvas:ready' }, origin],
+      [{ type: 'canvas:login-required' }, origin],
+    ]);
+  });
+
+  it.each([
+    ['anonymous', 'login-required'],
+    ['mismatch', 'login-required'],
+    ['wrong-issuer', 'login-required'],
+    ['disabled', 'login-required'],
+    ['account-revoked', 'login-required'],
+    ['account-error', 'error'],
+    ['session-error', 'error'],
+  ])('%s 时禁止默认项目读取与创建', async (scenario, signal) => {
+    const host = embedAt('/?embed=1');
+    respondWithAccount({
+      externalUserId: scenario === 'mismatch' ? '41' : '42',
+      issuer: scenario === 'wrong-issuer' ? 'https://external.example.test' : origin,
+      status: scenario === 'disabled' ? 'disabled' : 'active',
+      failureStatus:
+        scenario === 'account-error' ? 503 : scenario === 'account-revoked' ? 401 : undefined,
+    });
+    if (scenario === 'anonymous') {
+      auth.clearAuthSession();
+      vi.mocked(auth.fetchCurrentSession).mockResolvedValue(null);
+    }
+    if (scenario === 'session-error') {
+      vi.mocked(auth.fetchCurrentSession).mockRejectedValue(new Error('synthetic failure'));
+    }
+    render(<App />);
+    sendIdentity(host, { type: 'newapi:identity', userId: '42' });
+
+    await waitFor(() =>
+      expect(host.postMessage).toHaveBeenLastCalledWith({ type: `canvas:${signal}` }, origin),
+    );
+    expect(projectRequests()).toHaveLength(0);
+    expect(screen.queryByRole('region', { name: '测试画布' })).not.toBeInTheDocument();
+  });
+
+  it('账号匹配后才允许根入口读取项目并继续现有画布', async () => {
+    const host = embedAt('/?embed=1');
+    respondWithAccount();
+    render(<App />);
+
+    expect(projectRequests()).toHaveLength(0);
+    sendIdentity(host, { type: 'newapi:identity', userId: '42' });
+    expect(await screen.findByRole('region', { name: '测试画布' })).toBeVisible();
+    expect(host.postMessage).toHaveBeenLastCalledWith({ type: 'canvas:ready' }, origin);
+    expect(window.location.pathname).toBe(`/projects/${project.id}`);
+    const methods = projectRequests().map(([, init]) => init?.method ?? 'GET');
+    expect(methods).toContain('GET');
+    expect(methods).not.toContain('POST');
+  });
+
+  it.each([
+    ['/studio?view=image', '制图工作台'],
+    ['/studio?view=unknown&embed=1', 'LoveTV'],
+  ])('普通框架入口保持原行为 %s', async (path, heading) => {
+    const host = embedAt(path);
+    render(<App />);
+
+    expect(await screen.findByRole('heading', { name: heading })).toBeVisible();
+    expect(host.postMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe('工作台直达入口', () => {
+  it('打开嵌入式制图工作台，并响应同路径视频、返回和未知视图', async () => {
+    window.history.replaceState(null, '', '/studio?view=image&embed=1');
+    render(<App />);
+
+    expect(await screen.findByRole('heading', { name: '制图工作台' })).toBeVisible();
+    expect(screen.getByRole('tab', { name: '制图工作台' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    expect(screen.getByRole('button', { name: '直接生成图片' })).toBeVisible();
+    expect(screen.queryByRole('complementary', { name: '侧边导航' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '打开主菜单' })).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: '设置' })).toBeVisible();
+
+    act(() => {
+      navigateApp('/studio?view=video', { transition: false });
+    });
+    expect(screen.getByRole('region', { name: '短漫剧创作参数' })).toBeVisible();
+    expect(screen.getByRole('tab', { name: '短漫剧工作台' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    expect(screen.getByRole('navigation', { name: '工作台导航' })).toBeVisible();
+
+    window.history.back();
+    expect(await screen.findByRole('heading', { name: '制图工作台' })).toBeVisible();
+
+    act(() => {
+      navigateApp('/studio?view=unknown', { transition: false });
+    });
+    expect(screen.getByRole('heading', { name: 'LoveTV' })).toBeVisible();
+    expect(screen.getByRole('navigation', { name: '工作台导航' })).toBeVisible();
+  });
+
+  it('未登录时沿用原登录入口并返回嵌入式短漫剧工作台', async () => {
+    window.history.replaceState(null, '', '/studio?view=video&embed=1');
+    auth.clearAuthSession();
+    vi.mocked(auth.fetchCurrentSession).mockResolvedValue(null);
+    render(<App />);
+
+    expect(await screen.findByRole('heading', { name: '请先登录' })).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '登录' }));
+    expect(await screen.findByRole('heading', { name: '使用 New API 登录' })).toBeVisible();
+    expect(new URLSearchParams(window.location.search).get('next')).toBe(
+      '/studio?view=video&embed=1',
+    );
+
+    act(() => {
+      auth.persistAuthSession(session);
+    });
+    expect(await screen.findByRole('region', { name: '短漫剧创作参数' })).toBeVisible();
+    expect(screen.getByRole('button', { name: '生成视频' })).toBeVisible();
+    expect(screen.queryByRole('navigation', { name: '工作台导航' })).not.toBeInTheDocument();
+  });
 });
 
 describe('App 手选模型刷新恢复', () => {

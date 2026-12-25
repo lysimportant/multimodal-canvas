@@ -12,7 +12,7 @@ import {
   useProjectsQuery,
   type ProjectSummary,
 } from './query/projects';
-import { appPaths, useAppNavigate } from './routing';
+import { appPaths, useAppNavigate, type AppRoute } from './routing';
 import { clearRememberedProject, readLastProjectId, rememberProject } from './state/last-project';
 import { API_BASE_URL } from './workspace/contracts';
 
@@ -23,7 +23,7 @@ export type HomeCreateCanvasRequest = {
 };
 
 /** 控制台容器，提供最近项目、创作工作台和画布创建入口。 */
-export function HomeApplication() {
+export function HomeApplication({ route }: { route: Extract<AppRoute, { id: 'studio' }> }) {
   const accountActions = useAccountActions();
   const navigate = useAppNavigate();
   const queryClient = useQueryClient();
@@ -150,6 +150,8 @@ export function HomeApplication() {
 
   return (
     <HomePage
+      studioView={route.view}
+      embedded={route.embedded}
       continueProject={continueProject}
       projects={projects}
       onCreateCanvas={handleCreateCanvas}

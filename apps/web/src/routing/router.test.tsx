@@ -74,6 +74,30 @@ describe('application route contracts', () => {
     expect(getNavigationSection(parseAppRoute('/not-found'))).toBeNull();
   });
 
+  it('解析图片和视频工作台直达参数，其他入口保留默认行为', () => {
+    expect(parseAppRoute('/studio?view=image&embed=1')).toEqual({
+      id: 'studio',
+      pathname: '/studio',
+      view: 'image',
+      embedded: true,
+    });
+    expect(parseAppRoute('/studio?view=video&embed=0')).toEqual({
+      id: 'studio',
+      pathname: '/studio',
+      view: 'video',
+    });
+    expect(parseAppRoute('/studio?view=unknown&embed=1')).toEqual({
+      id: 'studio',
+      pathname: '/studio',
+    });
+    expect(parseAppRoute('/studio?embed=1')).toEqual({ id: 'studio', pathname: '/studio' });
+    expect(parseAppRoute('/workspace?view=image&embed=1&create=1')).toEqual({
+      id: 'workspace',
+      pathname: '/workspace',
+      createProject: true,
+    });
+  });
+
   it('旧认证地址均收口到 New API 登录，并显式解析仅打开表单的创建意图', () => {
     for (const page of ['login', 'register', 'verify', 'forgot-password'] as const) {
       expect(parseAppRoute(`/auth/${page}`)).toEqual({
@@ -122,6 +146,17 @@ describe('application route contracts', () => {
         `?${new URLSearchParams({ next: '/workspace?create=1&password=secret&code=123456#private' })}`,
       ),
     ).toBe('/workspace?create=1');
+  });
+
+  it('登录返回只保留受支持的工作台视图和嵌入参数', () => {
+    const loginPath = buildAuthPagePath('/studio?view=video&embed=1&unrelated=1#ignored');
+    expect(readAuthReturnPath(new URL(loginPath, 'http://localhost').search)).toBe(
+      '/studio?view=video&embed=1',
+    );
+    expect(readAuthReturnPath('?next=%2Fstudio%3Fview%3Dimage%26embed%3Dtrue')).toBe(
+      '/studio?view=image',
+    );
+    expect(readAuthReturnPath('?next=%2Fstudio%3Fview%3Dunknown%26embed%3D1')).toBe('/studio');
   });
 });
 

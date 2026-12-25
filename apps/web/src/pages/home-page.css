@@ -7,6 +7,10 @@
   color: var(--mc-text);
 }
 
+.mc-home-studio-shell.is-embedded {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 /* ---------- 左侧窄栏 ---------- */
 .mc-home-rail {
   position: sticky;
@@ -1772,6 +1776,28 @@
 
   .mc-home-search-wrap {
     width: 100%;
+  }
+}
+
+@media (max-width: 560px) {
+  .mc-home-studio-shell.is-embedded .mc-home-topbar {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 6px;
+    height: auto;
+    padding-block: 8px;
+  }
+
+  .mc-home-studio-shell.is-embedded :is(.mc-home-mode-tabs, .mc-home-topbar-right) {
+    flex-wrap: wrap;
+  }
+
+  .mc-home-studio-shell.is-embedded .mc-home-mode-tabs {
+    overflow: visible;
+  }
+
+  .mc-home-studio-shell.is-embedded .mc-home-topbar-right {
+    justify-content: flex-end;
   }
 }
 

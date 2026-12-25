@@ -1,7 +1,9 @@
+export type StudioView = 'image' | 'video';
+
 /** 应用可识别的页面；管理页仍需服务端角色与资源权限校验。 */
 export type AppRoute = (
   | { id: 'home'; pathname: '/' }
-  | { id: 'studio'; pathname: '/studio' }
+  | { id: 'studio'; pathname: '/studio'; view?: StudioView; embedded?: boolean }
   | { id: 'workspace'; pathname: '/workspace'; createProject?: boolean }
   | { id: 'contact'; pathname: '/contact' }
   | { id: 'share'; pathname: '/share' }
@@ -114,7 +116,17 @@ export function parseAppRoute(input: string | Pick<Location, 'pathname' | 'searc
 function parseRoutePath(input: Pick<Location, 'pathname' | 'search'>): AppRoute {
   const { pathname, search } = readLocation(input);
   if (pathname === '/') return { id: 'home', pathname: '/' };
-  if (pathname === appPaths.studio) return { id: 'studio', pathname };
+  if (pathname === appPaths.studio) {
+    const query = new URLSearchParams(search);
+    const view = query.get('view');
+    if (view !== 'image' && view !== 'video') return { id: 'studio', pathname };
+    return {
+      id: 'studio',
+      pathname,
+      view,
+      ...(query.get('embed') === '1' ? { embedded: true } : {}),
+    };
+  }
   if (pathname === '/workspace')
     return {
       id: 'workspace',
