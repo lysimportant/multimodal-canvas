@@ -1,5 +1,6 @@
 import {
   assetPageOptions,
+  type AssetDeletionTarget,
   type AssetScope,
   type AssetStore,
   type AssetListOptions,
@@ -14,23 +15,32 @@ import type { ProjectStore } from './projects';
  */
 export function withAssetOwnershipPolicy(store: AssetStore, projects: ProjectStore): AssetStore {
   if (!store.getOwnership) return store;
-  /** 校验原始范围后返回底层读取范围；null 表示拒绝，历史空 owner 只允许限定到已核验项目。 */
-  const resolveScope = async (id: string, scope: AssetScope = {}): Promise<AssetScope | null> => {
-    if (!scope.ownerId && !scope.projectId) return scope;
+  /** 对单项操作和批量删除使用同一归属校验。批量写入还需复核授权时的归属。 */
+  const resolveAccess = async (
+    id: string,
+    scope: AssetScope = {},
+    readProject = (projectId: string) => projects.get(projectId),
+  ): Promise<AssetDeletionTarget | null> => {
+    if (!scope.ownerId && !scope.projectId) return { id, scope };
     const ownership = await store.getOwnership!(id);
     if (!ownership) return null;
     if (scope.projectId !== undefined && scope.projectId !== ownership.projectId) return null;
-    if (!ownership.projectId)
-      return !scope.ownerId || ownership.ownerId === scope.ownerId ? scope : null;
-    const project = await projects.get(ownership.projectId);
+    if (!ownership.projectId) {
+      if (scope.ownerId && ownership.ownerId !== scope.ownerId) return null;
+      return { id, scope, verifiedOwnership: { ...ownership, projectOwnerId: null } };
+    }
+    const project = await readProject(ownership.projectId);
     if (!project) return null;
     if (ownership.ownerId && project.ownerId && ownership.ownerId !== project.ownerId) return null;
     if (scope.ownerId && (ownership.ownerId ?? project.ownerId) !== scope.ownerId) return null;
-    if (scope.ownerId && !ownership.ownerId && project.ownerId === scope.ownerId) {
-      return { projectId: ownership.projectId };
-    }
-    return scope;
+    return {
+      id,
+      scope: scope.ownerId && !ownership.ownerId ? { projectId: ownership.projectId } : scope,
+      verifiedOwnership: { ...ownership, projectOwnerId: project.ownerId ?? null },
+    };
   };
+  const resolveScope = async (id: string, scope?: AssetScope) =>
+    (await resolveAccess(id, scope))?.scope ?? null;
   /** 先在完整已授权列表过滤再分页，使总数与页面内容不会泄露冲突资产。 */
   const filtered = async (scope: AssetScope = {}, options: AssetListOptions = {}) => {
     const entries = await store.list(scope, { ...options, page: undefined, pageSize: undefined });
@@ -38,6 +48,10 @@ export function withAssetOwnershipPolicy(store: AssetStore, projects: ProjectSto
     return entries.filter((_asset, index) => scopes[index] !== null);
   };
   return {
+    // 路由已核验请求人是该项目所有者，仓库还会在计数和取页时核对项目关系。
+    ...(store.listAuthorizedProjectOnlyPage
+      ? { listAuthorizedProjectOnlyPage: store.listAuthorizedProjectOnlyPage.bind(store) }
+      : {}),
     ...(typeof store.listAuthorizedProjectPage === 'function'
       ? {
           /** 只把已核验的标准 project + personal 查询交给 SQL 权限分页；其它组合沿用逐项鉴权。 */
@@ -111,6 +125,33 @@ export function withAssetOwnershipPolicy(store: AssetStore, projects: ProjectSto
       const resolved = await resolveScope(id, scope);
       return resolved ? store.delete(id, resolved) : false;
     },
+    ...(store.deleteBatch
+      ? {
+          async deleteBatch(targets: readonly AssetDeletionTarget[]) {
+            // 逐项沿用单删的授权规则。只在本次请求内合并同一项目的归属查询。
+            const projectReads = new Map<string, ReturnType<ProjectStore['get']>>();
+            const readProject = (projectId: string) => {
+              let pending = projectReads.get(projectId);
+              if (!pending) {
+                pending = projects.get(projectId);
+                projectReads.set(projectId, pending);
+              }
+              return pending;
+            };
+            const allowed: AssetDeletionTarget[] = [];
+            // 同一批并发的 findUnique 可由 Prisma 合并，限制旧适配器的同时查询数。
+            const batchSize = 32;
+            for (let i = 0; i < targets.length; i += batchSize) {
+              const batch = targets.slice(i, i + batchSize);
+              const checked = await Promise.all(
+                batch.map(({ id, scope }) => resolveAccess(id, scope, readProject)),
+              );
+              for (const target of checked) if (target) allowed.push(target);
+            }
+            return allowed.length ? store.deleteBatch!(allowed) : [];
+          },
+        }
+      : {}),
     async createVersion(id, input, scope) {
       const resolved = await resolveScope(id, scope);
       return resolved ? store.createVersion(id, input, resolved) : undefined;

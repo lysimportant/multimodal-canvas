@@ -206,12 +206,47 @@ describe('useProjectAssets 分页与已知索引', () => {
     expect(hook.result.current.knownAssets).toHaveLength(2);
   });
 
+  it('合并删除回执，后台刷新当前页时保留其余卡片、索引和分页', async () => {
+    const hook = renderHook(useProjectAssets, { initialProps: options });
+    const first = asset('first-page');
+    const kept = asset('kept');
+    const deleted = asset('deleted');
+    const alsoDeleted = asset('also-deleted');
+    const missing = asset('missing');
+    await respond(0, [first], 57);
+    act(() => hook.result.current.pagination.onPageChange(2));
+    await respond(1, [deleted, missing, alsoDeleted, kept], 57, 2);
+
+    act(() => hook.result.current.removeAssets([deleted.id], [missing.id]));
+    expect(requests).toHaveLength(3);
+    expect(requests[2].url.searchParams.get('page')).toBe('2');
+    expect(hook.result.current.pageAssets).toEqual([alsoDeleted, kept]);
+    expect(hook.result.current.knownAssets).toEqual([first, alsoDeleted, kept]);
+    expect(hook.result.current.deletedAssetIds).toEqual(new Set([deleted.id]));
+    expect(hook.result.current.pagination).toMatchObject({ page: 2, total: 57, loading: false });
+
+    act(() => hook.result.current.removeAssets([alsoDeleted.id]));
+    expect(requests).toHaveLength(4);
+    expect(requests[2].signal.aborted).toBe(true);
+    await respond(2, [missing, alsoDeleted, kept], 55, 2);
+    expect(hook.result.current.pageAssets).toEqual([kept]);
+    expect(hook.result.current.knownAssets).toEqual([first, kept]);
+
+    const backfilled = asset('backfilled');
+    await respond(3, [kept, backfilled], 54, 2);
+    expect(hook.result.current.pageAssets).toEqual([kept, backfilled]);
+    expect(hook.result.current.knownAssets).toEqual([first, kept, backfilled]);
+    expect(hook.result.current.pagination).toMatchObject({ page: 2, total: 54, loading: false });
+  });
+
   it('归档或删除造成尾页越界时重新请求最后有效页', async () => {
     const hook = renderHook(useProjectAssets, { initialProps: options });
     await respond(0, [asset('first')], 101);
     act(() => hook.result.current.pagination.onPageChange(3));
     await respond(1, [asset('last')], 101, 3);
     act(() => hook.result.current.removeAsset('last'));
+    expect(hook.result.current.pageAssets).toEqual([]);
+    expect(hook.result.current.pagination).toMatchObject({ page: 3, total: 101, loading: true });
     await respond(2, [], 100, 3);
     expect(hook.result.current.pagination.page).toBe(2);
     expect(hook.result.current.pagination.loading).toBe(true);
@@ -233,6 +268,41 @@ describe('useProjectAssets 分页与已知索引', () => {
 });
 
 describe('useProjectAssets 作用域和权限', () => {
+  it('删除后的后台刷新与后续筛选、会话和权限错误隔离', async () => {
+    const hook = renderHook(useProjectAssets, { initialProps: options });
+    await respond(0, [asset('deleted'), asset('unfiltered')]);
+    act(() => hook.result.current.removeAssets(['deleted']));
+    expect(hook.result.current.pageAssets).toEqual([asset('unfiltered')]);
+
+    hook.rerender({ ...options, query: 'filtered' });
+    expect(requests[1].signal.aborted).toBe(true);
+    expect(hook.result.current.pageAssets).toEqual([]);
+    expect(hook.result.current.pagination.total).toBeNull();
+    await respond(1, [asset('late-unfiltered')]);
+    await tick();
+    await respond(2, [asset('filtered-to-delete'), asset('filtered-kept')]);
+
+    const beforeAuthChange = hook.result.current;
+    act(() => beforeAuthChange.removeAssets(['filtered-to-delete']));
+    expect(hook.result.current.pageAssets).toEqual([asset('filtered-kept')]);
+    act(() => login('user-a', 'admin'));
+    expect(requests[3].signal.aborted).toBe(true);
+    expect(hook.result.current.pageAssets).toEqual([]);
+    expect(hook.result.current.knownAssets).toEqual([]);
+    await respond(3, [asset('previous-session')]);
+    await respond(4, [asset('new-session'), asset('still-visible')]);
+    act(() => beforeAuthChange.removeAssets(['new-session']));
+    expect(requests).toHaveLength(5);
+    expect(hook.result.current.pageAssets).toEqual([asset('new-session'), asset('still-visible')]);
+
+    act(() => hook.result.current.removeAssets(['new-session']));
+    expect(hook.result.current.pageAssets).toEqual([asset('still-visible')]);
+    await reply(5, { error: 'denied' }, 403);
+    expect(hook.result.current.pageAssets).toEqual([]);
+    expect(hook.result.current.knownAssets).toEqual([]);
+    expect(hook.result.current.pagination.error).toBe('denied');
+  });
+
   it('明确删除的 ID 只对当前项目生效，迟到的分页、搜索与快照不能复活该资源', async () => {
     const hook = renderHook(useProjectAssets, { initialProps: options });
     const old = hook.result.current;

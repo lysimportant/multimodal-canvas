@@ -877,6 +877,7 @@ function WorkspaceAppContent({
     seedAssets,
     upsertAssets,
     removeAsset,
+    removeAssets,
     markDeletedAssets,
     deletedAssetIds,
     reload: loadAssets,
@@ -2247,40 +2248,41 @@ function WorkspaceAppContent({
     async (assetIds: readonly string[]) => {
       const requestedIds = [...new Set(assetIds.map((id) => id.trim()).filter(Boolean))];
       if (!requestedIds.length) return [] as string[];
+      const authGeneration = getAuthSessionGeneration();
       const deletedIds: string[] = [];
       for (let index = 0; index < requestedIds.length; index += 500) {
         const chunk = requestedIds.slice(index, index + 500);
-        const response = await apiFetch(`${API_BASE_URL}/v1/assets/batch-delete`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ assetIds: chunk }),
-        });
+        const response = await apiFetch(
+          `${API_BASE_URL}/v1/assets/batch-delete`,
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ assetIds: chunk }),
+          },
+          { expectedAuthGeneration: authGeneration },
+        );
         const result = (await response.json().catch(() => ({}))) as {
           deletedAssetIds?: string[];
           missingAssetIds?: string[];
           error?: string;
         };
+        if (authGeneration !== getAuthSessionGeneration()) throw new AuthSessionChangedError();
         if (!response.ok || !Array.isArray(result.deletedAssetIds))
           throw new Error(result.error ?? '资源批量永久删除失败');
         const requested = new Set(chunk);
-        const confirmed = result.deletedAssetIds.filter((id) => requested.has(id));
-        if (confirmed.length) {
-          markDeletedAssets(confirmed);
-          loadAssets();
-        }
+        const confirmed = [...new Set(result.deletedAssetIds.filter((id) => requested.has(id)))];
+        const missing = Array.isArray(result.missingAssetIds)
+          ? result.missingAssetIds.filter((id) => requested.has(id))
+          : [];
+        removeAssets(confirmed, missing);
         for (const assetId of confirmed) {
           evictImageThumbnailAsset(assetId);
           deletedIds.push(assetId);
         }
-        for (const missingId of result.missingAssetIds ?? []) {
-          if (!requested.has(missingId)) continue;
-          removeAsset(missingId, false);
-          evictImageThumbnailAsset(missingId);
-        }
       }
       return deletedIds;
     },
-    [loadAssets, markDeletedAssets, removeAsset],
+    [removeAssets],
   );
   const deleteAsset = useCallback(
     async (asset: Asset) => {

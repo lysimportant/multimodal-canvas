@@ -212,6 +212,8 @@ export type BuildAppOptions = {
   s3DownloadMode?: S3DownloadMode;
   /** 请求已通过归属、原件和版本校验。地区只决定传输路径。 */
   videoMirror?: import('./video-mirror').VideoMirror;
+  /** 仅适用于已由 Worker 写入杭州的生成原件。 */
+  chinaMediaMirror?: import('./video-mirror').ChinaMediaMirror;
   projectStore?: ProjectStore;
   runService?: RunService;
   /** 本地 Agent 桥接程序打包文件路径；缺省 apps/api/dist/bridge/index.js。 */
@@ -4388,11 +4390,24 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     if (requestedProjectId !== undefined) {
       // 项目 ID 只用于缩小资源范围，项目本身仍需经过当前请求的项目权限校验。
       // 失败统一返回 404，避免通过资源索引探测其他用户的项目是否存在。
-      const project = await projectStore.get(
-        requestedProjectId,
-        projectScope(requestPrincipals, request),
-      );
+      const scope = projectScope(requestPrincipals, request);
+      const project = await projectStore.get(requestedProjectId, scope);
       if (!project) return reply.code(404).send({ error: 'project not found' });
+      const { ownerId } = scope;
+      // 只有明确校验过的项目所有者才能走单项目分页。旧仓库和匿名查询沿用原授权流程。
+      if (
+        parsedQuery.data.scope === 'project' &&
+        ownerId &&
+        project.id === requestedProjectId &&
+        project.ownerId === ownerId &&
+        assetStore.listAuthorizedProjectOnlyPage
+      ) {
+        const { assets, total } = await assetStore.listAuthorizedProjectOnlyPage(
+          { projectId: requestedProjectId, ownerId },
+          options,
+        );
+        return { assets, total, page, pageSize };
+      }
     }
 
     const scopes = assetListScopes(
@@ -4931,6 +4946,18 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           );
         }
       }
+      const mirrored = chinaOriginal(asset, result.data.version, request.headers['cf-ipcountry']);
+      if (
+        options.chinaMediaMirror &&
+        mirrored &&
+        result.data.mode !== 'proxy' &&
+        !result.data.derivative
+      ) {
+        const url = await options.chinaMediaMirror
+          .sign(asset.id, mirrored.digest, asset.sizeBytes, expiresIn, mirrored.type)
+          .catch(() => undefined);
+        if (url) return issue(url);
+      }
       if (
         options.videoMirror &&
         request.headers['cf-ipcountry'] === 'CN' &&
@@ -5138,10 +5165,30 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         asset.mediaType === 'image' && !hasAccessToken
           ? 'private, max-age=86400, immutable'
           : 'private, no-store';
+      // 直连失败后的同版下载仍校验主存储和归属。只在发出响应前切换内容源。
+      const mirror = options.chinaMediaMirror;
+      const mirrored = chinaOriginal(asset, version, request.headers['cf-ipcountry']);
+      let source = content;
+      if (
+        mirror &&
+        mirrored &&
+        !hasAccessToken &&
+        content &&
+        !Buffer.isBuffer(content) &&
+        content.sizeBytes === asset.sizeBytes
+      ) {
+        source = {
+          sizeBytes: content.sizeBytes,
+          open: async (range) =>
+            (await mirror
+              .open(asset.id, mirrored.digest, asset.sizeBytes, mirrored.type, range)
+              .catch(() => undefined)) ?? content.open(range),
+        };
+      }
       return sendAssetContent(
         request,
         reply,
-        content,
+        source,
         asset.mimeType,
         'asset version not found',
         cacheControl,
@@ -5263,17 +5310,34 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       return reply.code(400).send({ error: 'invalid asset batch delete' });
     }
 
-    const deletedAssetIds: string[] = [];
-    const missingAssetIds: string[] = [];
+    const ids = [...new Set(result.data.assetIds)];
     const scope = assetScope(requestPrincipals, request);
-    for (const assetId of new Set(result.data.assetIds)) {
-      if (await assetStore.delete(assetId, scope)) {
-        assetThumbnails.evictAsset(assetId);
-        deletedAssetIds.push(assetId);
-      } else missingAssetIds.push(assetId);
+    const deleted = new Set<string>();
+    if (assetStore.deleteBatch) {
+      const confirmed = await assetStore.deleteBatch(ids.map((id) => ({ id, scope })));
+      for (const id of confirmed) deleted.add(id);
+      for (const id of ids) if (deleted.has(id)) assetThumbnails.evictAsset(id);
+    } else {
+      // 旧适配器仍逐项授权，限制并发，不向存储一次投递整页删除。
+      const concurrency = 4;
+      for (let i = 0; i < ids.length; i += concurrency) {
+        const results = await Promise.allSettled(
+          ids.slice(i, i + concurrency).map(async (id) => {
+            if (await assetStore.delete(id, scope)) {
+              deleted.add(id);
+              assetThumbnails.evictAsset(id);
+            }
+          }),
+        );
+        const failed = results.find((entry) => entry.status === 'rejected');
+        if (failed) throw failed.reason;
+      }
     }
 
-    return { deletedAssetIds, missingAssetIds };
+    return {
+      deletedAssetIds: ids.filter((id) => deleted.has(id)),
+      missingAssetIds: ids.filter((id) => !deleted.has(id)),
+    };
   });
 
   app.delete<{ Params: { assetId: string } }>('/v1/assets/:assetId', async (request, reply) => {
@@ -5450,6 +5514,27 @@ async function sendAssetContent(
       .send(payload);
   }
   return reply.header('content-length', String(sizeBytes)).send(payload);
+}
+
+/** 未提供地区头的自建入口也可使用杭州副本。地区信息只影响路由。 */
+function chinaOriginal(
+  asset: Asset,
+  version: number | undefined,
+  country: string | string[] | undefined,
+): { digest: string; type: 'image' | 'video' } | undefined {
+  if (
+    (country !== undefined && country !== 'CN') ||
+    asset.status !== 'ready' ||
+    asset.latestVersion !== 1 ||
+    (version ?? 1) !== 1 ||
+    (asset.mediaType !== 'image' && asset.mediaType !== 'video') ||
+    asset.metadata?.generated !== true ||
+    asset.metadata.mediaMirror !== 'cn-hangzhou-v1' ||
+    !asset.sha256 ||
+    !/^[0-9a-f]{64}$/.test(asset.sha256)
+  )
+    return undefined;
+  return { digest: asset.sha256, type: asset.mediaType };
 }
 
 /** 读取公开资产元数据而不下载对象存储正文；旧适配器回退到 get。 */

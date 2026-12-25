@@ -141,6 +141,11 @@ services:
       OSS_VIDEO_BUCKET: ${OSS_VIDEO_BUCKET:-}
       OSS_VIDEO_READ_KEY: ${OSS_VIDEO_READ_KEY:-}
       OSS_VIDEO_READ_SECRET: ${OSS_VIDEO_READ_SECRET:-}
+      OSS_CN_ENABLED: ${OSS_CN_ENABLED:-false}
+      OSS_CN_BUCKET: ${OSS_CN_BUCKET:-}
+      OSS_CN_REGION: ${OSS_CN_REGION:-cn-hangzhou}
+      OSS_CN_S3_ENDPOINT: ${OSS_CN_S3_ENDPOINT:-https://s3.oss-cn-hangzhou.aliyuncs.com}
+      OSS_CN_PREFIX: ${OSS_CN_PREFIX:-canvas-cn/}
     image: multimodal-canvas-api:local
     build:
       context: .
@@ -165,6 +170,11 @@ services:
       OSS_VIDEO_BUCKET: ${OSS_VIDEO_BUCKET:-}
       OSS_VIDEO_WRITE_KEY: ${OSS_VIDEO_WRITE_KEY:-}
       OSS_VIDEO_WRITE_SECRET: ${OSS_VIDEO_WRITE_SECRET:-}
+      OSS_CN_ENABLED: ${OSS_CN_ENABLED:-false}
+      OSS_CN_BUCKET: ${OSS_CN_BUCKET:-}
+      OSS_CN_REGION: ${OSS_CN_REGION:-cn-hangzhou}
+      OSS_CN_S3_ENDPOINT: ${OSS_CN_S3_ENDPOINT:-https://s3.oss-cn-hangzhou.aliyuncs.com}
+      OSS_CN_PREFIX: ${OSS_CN_PREFIX:-canvas-cn/}
       OSS_VIDEO_INTERNAL_ENDPOINT: ${OSS_VIDEO_INTERNAL_ENDPOINT:-false}
       OSS_VIDEO_TIMEOUT_MS: ${OSS_VIDEO_TIMEOUT_MS:-}
       NEW_API_INTERNAL_BASE_URL: ${NEW_API_INTERNAL_BASE_URL:-}

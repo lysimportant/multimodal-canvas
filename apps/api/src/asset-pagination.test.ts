@@ -471,6 +471,24 @@ describe('GET /v1/assets Prisma ownership pagination', () => {
       ownershipReads: database.asset.findUnique.mock.calls.length,
       projectReads: projectReads.mock.calls.length,
     }).toEqual({ metadataRows: [25, 25], countQueries: 2, ownershipReads: 0, projectReads: 2 });
+    // 画布左栏默认只看项目。翻到项目末页时不应再逐项读取归属，也不能用个人资源补齐。
+    database.returnedRows.length = 0;
+    database.asset.count.mockClear();
+    projectReads.mockClear();
+    const projectOnly = await app.inject({
+      method: 'GET',
+      url: `/v1/assets?projectId=${project.id}&scope=project&page=121&pageSize=50`,
+      headers: { authorization: `Bearer ${owner.accessToken}` },
+    });
+    expect(projectOnly.statusCode).toBe(200);
+    expect(projectOnly.json()).toMatchObject({ total: 6025, page: 121, pageSize: 50 });
+    expect(projectOnly.json().assets.map((entry: { id: string }) => entry.id)).toEqual(
+      rows.slice(6000, 6025).map((row) => row.id),
+    );
+    expect(database.returnedRows).toEqual([25]);
+    expect(database.asset.count).toHaveBeenCalledTimes(1);
+    expect(database.asset.findUnique).not.toHaveBeenCalled();
+    expect(projectReads).toHaveBeenCalledTimes(1);
     expect(database.reads).not.toHaveBeenCalled();
     expect(database.writes).not.toHaveBeenCalled();
   });

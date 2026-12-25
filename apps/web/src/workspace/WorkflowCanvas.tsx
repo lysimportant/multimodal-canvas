@@ -667,6 +667,12 @@ function WorkflowCanvasSession({
     zoomTo,
   } = useReactFlow();
   const flowStore = useStoreApi();
+  const isLargeCanvas = nodes.length >= LARGE_CANVAS_NODE_COUNT;
+  const [renderNodeContentOnDemand, setRenderNodeContentOnDemand] = useState(isLargeCanvas);
+  // 会话一旦启用按需渲染，删减节点时仍保留，避免同时挂载其他节点的预览。
+  if (isLargeCanvas && !renderNodeContentOnDemand) {
+    setRenderNodeContentOnDemand(true);
+  }
   const [initialViewport] = useState(() => {
     const saved =
       viewportMemoryKey === undefined ? undefined : readCanvasViewport(viewportMemoryKey);
@@ -2516,7 +2522,7 @@ function WorkflowCanvasSession({
                                               value={quickEditorNode?.id ?? null}
                                             >
                                               <CanvasPerformanceContext.Provider
-                                                value={nodes.length >= LARGE_CANVAS_NODE_COUNT}
+                                                value={renderNodeContentOnDemand}
                                               >
                                                 <GenerationBatchViewContext.Provider
                                                   value={batchContext}

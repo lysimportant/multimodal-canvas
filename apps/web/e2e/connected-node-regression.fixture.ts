@@ -246,6 +246,7 @@ async function installConnectedFixture(
   ]);
   await page.addInitScript((user) => {
     localStorage.setItem('multimodal-canvas:auth-session', JSON.stringify({ user }));
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
   }, user);
 
   // Vite HMR 只在浏览器内回应 connected；从不调用 connectToServer。
@@ -321,7 +322,11 @@ async function installConnectedFixture(
           externalUserId: user.id,
           status: 'active',
           groups: [
-            { group: 'synthetic', credentialId: 'synthetic-connected-credential', status: 'ready' },
+            {
+              group: 'synthetic',
+              credentialId: 'synthetic-connected-credential',
+              status: 'active',
+            },
           ],
           links: {},
         },

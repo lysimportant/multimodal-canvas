@@ -6,6 +6,7 @@ import type { PrismaClient } from '@prisma/client';
 import type { ProviderJob, RunResult, RunSnapshot } from '@multimodal-canvas/domain';
 
 import {
+  createWorkerCnMediaMirror,
   createWorkerVideoMirror,
   describeArchiveFailureStage,
   PrismaResultAssetArchiver,
@@ -377,12 +378,14 @@ describe('PrismaResultAssetArchiver', () => {
 
   it('cleans both original and derivative after a confirmed failed transaction', async () => {
     const blob = createBlobStore();
+    const mediaMirror = createBlobStore();
     const archiver = new PrismaResultAssetArchiver(
       fakePrisma(async () => {
         throw new Error('rollback');
       }),
       {
         blobStore: blob,
+        mediaMirror,
         derivativeGenerator: {
           generate: async () => [
             { kind: 'thumbnail', mimeType: 'image/jpeg', content: Buffer.from('jpeg') },
@@ -405,6 +408,9 @@ describe('PrismaResultAssetArchiver', () => {
     ).rejects.toThrow('rollback');
     expect(blob.puts).toHaveLength(2);
     expect(blob.deletes).toEqual(blob.puts.map((entry) => entry.key));
+    expect(mediaMirror.puts).toHaveLength(1);
+    expect(mediaMirror.puts[0].key).toEqual(blob.puts[0].key.replace(/^assets\//, 'canvas-cn/'));
+    expect(mediaMirror.deletes).toEqual([mediaMirror.puts[0].key]);
   });
 
   it('stores text output and creates an asset version with provenance metadata', async () => {
@@ -1501,35 +1507,42 @@ describe('PrismaResultAssetArchiver', () => {
     ]);
   });
 
-  it('keeps R2 usable on mirror failure and never trusts a provider mirror flag', async () => {
-    expect(createWorkerVideoMirror({})).toBeUndefined();
-    expect(() => createWorkerVideoMirror({ OSS_VIDEO_ENABLED: 'true' })).toThrow('香港视频副本');
-    const blob = createBlobStore();
-    const videoMirror = createBlobStore();
-    const put = vi.spyOn(videoMirror, 'put').mockRejectedValue(new Error('offline'));
-    const archiver = new PrismaResultAssetArchiver(statefulPrisma().prisma, {
-      blobStore: blob,
-      videoMirror,
-    });
-    const archived = await archiver.archive({
-      runId: 'video-fallback',
-      snapshot,
-      providerJob,
-      result: { ...result, mediaType: 'video' },
-      archiveInput: {
-        mediaType: 'video',
-        mimeType: 'video/mp4',
-        content: Buffer.from('synthetic-video'),
-        metadata: { videoMirror: 'hk-v1' },
-      },
-    });
-    expect(archived?.assetId).toBeTruthy();
-    expect(archived?.metadata?.videoMirror).toBeUndefined();
-    expect(put).toHaveBeenCalledOnce();
-    expect(blob.puts).toHaveLength(1);
-  });
+  it.each(['videoMirror', 'mediaMirror'] as const)(
+    'keeps R2 usable on %s failure and never trusts provider mirror flags',
+    async (mirrorField) => {
+      expect(createWorkerVideoMirror({})).toBeUndefined();
+      expect(() => createWorkerVideoMirror({ OSS_VIDEO_ENABLED: 'true' })).toThrow('香港视频副本');
+      const blob = createBlobStore();
+      const videoMirror = createBlobStore();
+      const put = vi.spyOn(videoMirror, 'put').mockRejectedValue(new Error('offline'));
+      const archiver = new PrismaResultAssetArchiver(statefulPrisma().prisma, {
+        blobStore: blob,
+        [mirrorField]: videoMirror,
+      });
+      const archived = await archiver.archive({
+        runId: 'video-fallback',
+        snapshot,
+        providerJob,
+        result: { ...result, mediaType: 'video' },
+        archiveInput: {
+          mediaType: 'video',
+          mimeType: 'video/mp4',
+          content: Buffer.from('synthetic-video'),
+          metadata: { videoMirror: 'hk-v1', mediaMirror: 'cn-hangzhou-v1' },
+        },
+      });
+      expect(archived?.assetId).toBeTruthy();
+      expect(archived?.metadata?.videoMirror).toBeUndefined();
+      expect(archived?.metadata?.mediaMirror).toBeUndefined();
+      expect(put).toHaveBeenCalledOnce();
+      expect(blob.puts).toHaveLength(1);
+    },
+  );
 
-  it('后台异步补齐视频预览与香港副本时立即返回主结果，保留临时文件直到写回后清理', async () => {
+  it.each([
+    ['videoMirror', 'hk-v1'],
+    ['mediaMirror', 'cn-hangzhou-v1'],
+  ] as const)('后台补齐视频预览与 %s 时先返回主结果，写回后清理临时文件', async (field, marker) => {
     const blob = createBlobStore();
     const videoBytes = Buffer.from('synthetic-streamed-video');
     let releasePreview!: () => void;
@@ -1543,13 +1556,15 @@ describe('PrismaResultAssetArchiver', () => {
     const mirrorGate = new Promise<void>((resolve) => {
       releaseMirror = resolve;
     });
-    const videoMirror: ResultBlobStore = {
+    const mirror = {
       ...createBlobStore(),
-      putFile: vi.fn(async (_key, filePath) => {
-        capturedTempPath = filePath;
-        await mirrorGate;
-        mirrorReadBytes = (await readFile(filePath)).byteLength;
-      }),
+      putFile: vi.fn(
+        async (_key: string, filePath: string, _sizeBytes: number, _mimeType: string) => {
+          capturedTempPath = filePath;
+          await mirrorGate;
+          mirrorReadBytes = (await readFile(filePath)).byteLength;
+        },
+      ),
     };
     const videoPreviewGenerator = {
       generate: vi.fn(async (input: { filePath?: string }) => {
@@ -1583,6 +1598,10 @@ describe('PrismaResultAssetArchiver', () => {
             update: async ({ data }: { data: Record<string, unknown> }) => {
               storedAssetMetadata = structuredClone(data.metadata as Record<string, unknown>);
             },
+            updateMany: async ({ data }: { data: Record<string, unknown> }) => {
+              storedAssetMetadata = structuredClone(data.metadata as Record<string, unknown>);
+              return { count: 1 };
+            },
           },
           assetVersion: {
             create: async ({ data }: { data: Record<string, unknown> }) => {
@@ -1602,7 +1621,7 @@ describe('PrismaResultAssetArchiver', () => {
 
     const archiver = new PrismaResultAssetArchiver(prisma, {
       blobStore: blob,
-      videoMirror,
+      [field]: mirror,
       derivativeGenerator,
       videoPreviewGenerator,
       backgroundVideoPostProcess: true,
@@ -1661,6 +1680,7 @@ describe('PrismaResultAssetArchiver', () => {
     expect(archived?.metadata).toHaveProperty('derivatives.poster');
     expect(archived?.metadata).not.toHaveProperty('derivatives.preview');
     expect(archived?.metadata).not.toHaveProperty('videoMirror');
+    expect(archived?.metadata).not.toHaveProperty('mediaMirror');
     expect(storedAssetMetadata).toHaveProperty('generated', true);
     expect(storedAssetMetadata).toHaveProperty('expiresAt');
 
@@ -1671,7 +1691,13 @@ describe('PrismaResultAssetArchiver', () => {
 
     expect(previewReadBytes).toBe(videoBytes.byteLength);
     expect(mirrorReadBytes).toBe(videoBytes.byteLength);
-    expect(storedAssetMetadata).toHaveProperty('videoMirror', 'hk-v1');
+    expect(mirror.putFile).toHaveBeenCalledExactlyOnceWith(
+      `${field === 'mediaMirror' ? 'canvas-cn' : 'assets'}/${assetId}/v1-${archived?.sha256}`,
+      capturedTempPath,
+      videoBytes.byteLength,
+      'video/mp4',
+    );
+    expect(storedAssetMetadata).toHaveProperty(field, marker);
     expect(storedAssetMetadata).toHaveProperty('derivatives.poster');
     expect(storedAssetMetadata).toHaveProperty('derivatives.preview.mimeType', 'video/mp4');
     expect(storedAssetMetadata).toHaveProperty('expiresAt');
@@ -1679,6 +1705,150 @@ describe('PrismaResultAssetArchiver', () => {
     // 临时目录在后台任务结束后已清理
     expect(capturedTempPath).toBeTruthy();
     await expect(access(capturedTempPath)).rejects.toThrow();
+  });
+
+  it('杭州图片副本在后台完成，若资产已归档则按相同对象键清理', async () => {
+    const blob = createBlobStore();
+    const mediaMirror = createBlobStore();
+    let releaseMirror!: () => void;
+    const mirrorGate = new Promise<void>((resolve) => {
+      releaseMirror = resolve;
+    });
+    const put = vi.spyOn(mediaMirror, 'put').mockReturnValueOnce(mirrorGate);
+    const updateAsset = vi.fn().mockResolvedValue({ count: 0 });
+    const updateVersion = vi.fn();
+    const prisma = {
+      asset: { findUnique: async () => null },
+      async $transaction(callback: (transaction: unknown) => Promise<unknown>) {
+        return callback({
+          asset: {
+            create: async () => undefined,
+            findUnique: async () => ({ metadata: {}, archivedAt: null }),
+            updateMany: updateAsset,
+          },
+          assetVersion: { create: async () => undefined, updateMany: updateVersion },
+        });
+      },
+    } as unknown as PrismaClient;
+    const archiver = new PrismaResultAssetArchiver(prisma, {
+      blobStore: blob,
+      mediaMirror,
+      backgroundVideoPostProcess: true,
+    });
+    const content = Buffer.from('synthetic-image');
+    try {
+      const archived = await archiver.archive({
+        runId: 'cn-mirror-image-background',
+        snapshot,
+        providerJob,
+        result: { ...result, mediaType: 'image' },
+        archiveInput: { mediaType: 'image', mimeType: 'image/png', content },
+      });
+      expect(archived?.metadata).not.toHaveProperty('mediaMirror');
+      const expectedKey = `canvas-cn/${archived?.assetId}/v1-${archived?.sha256}`;
+      expect(put).toHaveBeenCalledExactlyOnceWith(expectedKey, content, 'image/png');
+      expect(updateAsset).not.toHaveBeenCalled();
+      releaseMirror();
+      await archiver.waitForBackgroundTasks();
+      expect(updateAsset).toHaveBeenCalledExactlyOnceWith({
+        where: { id: archived?.assetId, archivedAt: null },
+        data: { metadata: { mediaMirror: 'cn-hangzhou-v1' } },
+      });
+      expect(updateVersion).not.toHaveBeenCalled();
+      expect(mediaMirror.deletes).toEqual([expectedKey]);
+      expect(blob.deletes).toEqual([]);
+    } finally {
+      releaseMirror();
+      await archiver.waitForBackgroundTasks();
+    }
+  });
+
+  it.each([
+    ['image', 'image/png', true],
+    ['video', 'video/mp4', true],
+    ['audio', 'audio/wav', false],
+    ['text', 'text/plain', false],
+  ] as const)('仅杭州图片和视频原件接收副本标记（%s）', async (mediaType, mimeType, mirrored) => {
+    const blob = createBlobStore();
+    const mediaMirror = createBlobStore();
+    const videoMirror = createBlobStore();
+    const archiver = new PrismaResultAssetArchiver(statefulPrisma().prisma, {
+      blobStore: blob,
+      keyPrefix: 'r2-test',
+      mediaMirror,
+      videoMirror,
+    });
+    const content = Buffer.from(`synthetic-${mediaType}`);
+    const request = {
+      runId: `cn-mirror-${mediaType}`,
+      snapshot,
+      providerJob,
+      result: { ...result, mediaType },
+      archiveInput: {
+        mediaType,
+        mimeType,
+        content,
+        metadata: { videoMirror: 'hk-v1', mediaMirror: 'cn-hangzhou-v1' },
+      },
+    };
+    const archived = await archiver.archive(request);
+    expect(archived?.metadata?.videoMirror).toBeUndefined();
+    expect(archived?.metadata?.mediaMirror).toBe(mirrored ? 'cn-hangzhou-v1' : undefined);
+    expect(await archiver.archive(request)).toEqual(archived);
+    expect(blob.puts).toEqual([
+      {
+        key: `r2-test/${archived?.assetId}/v1-${archived?.sha256}`,
+        content,
+        contentType: mimeType,
+      },
+    ]);
+    expect(mediaMirror.puts).toEqual(
+      mirrored
+        ? [
+            {
+              key: `canvas-cn/${archived?.assetId}/v1-${archived?.sha256}`,
+              content,
+              contentType: mimeType,
+            },
+          ]
+        : [],
+    );
+    expect(videoMirror.puts).toEqual([]);
+  });
+
+  it('杭州副本仅使用固定地址并复用 Worker 写入凭据', async () => {
+    const env = {
+      OSS_CN_ENABLED: 'true',
+      OSS_CN_BUCKET: 'canvas-cn-test',
+      OSS_CN_REGION: 'cn-hangzhou',
+      OSS_CN_S3_ENDPOINT: 'https://s3.oss-cn-hangzhou.aliyuncs.com',
+      OSS_CN_PREFIX: 'canvas-cn/',
+      OSS_VIDEO_INTERNAL_ENDPOINT: 'true',
+      OSS_VIDEO_WRITE_KEY: 'synthetic-worker',
+      OSS_VIDEO_WRITE_SECRET: 'synthetic-secret',
+      S3_BUCKET: 'primary-bucket',
+    };
+    expect(createWorkerCnMediaMirror({ ...env, OSS_CN_ENABLED: 'false' })).toBeUndefined();
+    const mirror = createWorkerCnMediaMirror(env);
+    expect(await mirror?.['client'].config.endpoint?.()).toMatchObject({
+      protocol: 'https:',
+      hostname: 's3.oss-cn-hangzhou.aliyuncs.com',
+    });
+    expect(await mirror?.['client'].config.region()).toBe('cn-hangzhou');
+    expect(await mirror?.['client'].config.credentials()).toMatchObject({
+      accessKeyId: 'synthetic-worker',
+      secretAccessKey: 'synthetic-secret',
+    });
+    for (const invalid of [
+      { OSS_CN_REGION: 'cn-hongkong' },
+      { OSS_CN_S3_ENDPOINT: 'https://s3.oss-cn-hangzhou.aliyuncs.com.example.test' },
+      { OSS_CN_PREFIX: 'other-prefix/' },
+      { OSS_CN_BUCKET: 'invalid/bucket' },
+      { OSS_VIDEO_WRITE_KEY: '' },
+      { S3_BUCKET: '' },
+    ]) {
+      expect(() => createWorkerCnMediaMirror({ ...env, ...invalid })).toThrow('杭州媒体副本');
+    }
   });
 
   it('createWorkerVideoMirror 支持香港内网 endpoint 和自定义超时', () => {

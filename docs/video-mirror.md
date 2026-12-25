@@ -1,6 +1,27 @@
-# 香港 OSS 视频副本
+# OSS 生成原件副本
 
-默认关闭。R2 保持主存储，模型引用、分享、手动下载、原有素材和其他媒体继续使用现有路径。不开启内地 CDN，不迁移历史数据。
+## 杭州图片和视频
+
+默认关闭。R2 仍是主存储，模型读取、分享、历史资产、手动上传和派生文件沿用原路径。无须迁移或重新生成。启用后 Worker 将新生成的图片、视频原件写入杭州私有桶，取代新视频写入香港。原香港桶和已有副本继续按原配置提供服务。
+
+在服务器私有 `.env.compose` 设置以下变量，替换桶名。服务端使用 OSS S3 兼容的公网端点，不依赖自定义域名。复用 API 和 Worker 原有的独立 RAM 凭据，分别对新桶 `canvas-cn/*` 赋予读取与清理、写入与清理权限。保留原有 R2 配置及香港桶凭据，香港内网端点开关不影响杭州。
+
+```dotenv
+OSS_CN_ENABLED=true
+OSS_CN_BUCKET=your-private-bucket
+OSS_CN_REGION=cn-hangzhou
+OSS_CN_S3_ENDPOINT=https://s3.oss-cn-hangzhou.aliyuncs.com
+OSS_CN_PREFIX=canvas-cn/
+```
+
+- 副本键为 `canvas-cn/{assetId}/v1-{sha256}`。上传成功后才记录 `mediaMirror=cn-hangzhou-v1`。失败保留原件。停机前应等待后台写入完成，跨进程不保证补传。
+- API 校验登录、归属、主存储可读性和版本。仅当最新版本和要读取的版本均为 1、没有地区头或地区为 CN、原件有对应标记时尝试杭州。地区头只用于选路。有可用低码率预览时仍按预览质量优先。
+- 节点下载先为同版原件申请短期签名。浏览器请求不附带站点凭据。桶的 CORS 需包含实际画布 HTTPS 来源、GET 和 HEAD，允许 Range 与 If-Range，暴露 Content-Range、Content-Length、Content-Disposition、ETag 和 Accept-Ranges。直连未命中时走同版鉴权 GET，在响应开始前可转发杭州对象或回退主存储。显式代理签名沿用原路径。
+- 在隔离前缀用合成文件核对读写、匿名拒绝、字节范围、校验和及实际来源的 CORS，勿使用用户素材。回退时将 `OSS_CN_ENABLED` 设为 `false` 并更新 API 和 Worker，已签发的地址到期前仍可能有效。关闭期间需用桶生命周期策略管理残留副本。
+
+## 香港视频副本
+
+默认关闭。杭州开关关闭时沿用原有香港写入。符合下列条件的首版视频也可供节点下载。不开启内地 CDN，不迁移历史数据。
 
 ## 启用前
 

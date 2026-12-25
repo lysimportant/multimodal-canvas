@@ -1,8 +1,14 @@
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
-import { GetObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
+import {
+  DeleteObjectCommand,
+  DeleteObjectsCommand,
+  GetObjectCommand,
+  HeadObjectCommand,
+} from '@aws-sdk/client-s3';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -61,6 +67,60 @@ describe('BlobStore implementations', () => {
     await expect(store.head('denied')).rejects.toMatchObject({
       $metadata: { httpStatusCode: 403 },
     });
+  });
+
+  it('batches S3 deletes by 1,000 keys and reports partial and request failures', async () => {
+    const store = new S3BlobStore('test-bucket');
+    const keys = Array.from({ length: 2001 }, (_, index) => `asset/${index}`);
+    const partialFailure = { Key: keys[12], Code: 'AccessDenied' };
+    const requestFailure = new Error('storage unavailable');
+    const send = vi.fn<(command: DeleteObjectsCommand) => Promise<unknown>>();
+    send
+      .mockResolvedValueOnce({ Errors: [partialFailure] })
+      .mockRejectedValueOnce(requestFailure)
+      .mockResolvedValueOnce({});
+    Object.assign(store, { client: { send } });
+
+    expect(await store.deleteBatch(keys)).toEqual([
+      { key: keys[12], error: partialFailure },
+      ...keys.slice(1000, 2000).map((key) => ({ key, error: requestFailure })),
+    ]);
+    expect(send.mock.calls.every(([command]) => command instanceof DeleteObjectsCommand)).toBe(
+      true,
+    );
+    expect(send.mock.calls.map(([command]) => command.input)).toEqual(
+      [keys.slice(0, 1000), keys.slice(1000, 2000), keys.slice(2000)].map((batch) => ({
+        Bucket: 'test-bucket',
+        Delete: { Objects: batch.map((Key) => ({ Key })), Quiet: true },
+      })),
+    );
+  });
+
+  it('falls back to bounded single deletes when S3 bulk deletion is unsupported', async () => {
+    const store = new S3BlobStore('test-bucket');
+    const keys = Array.from({ length: 35 }, (_, index) => `asset/${index}`);
+    const denied = new Error('delete denied');
+    let active = 0;
+    let peak = 0;
+    const send = vi.fn(async (command: DeleteObjectCommand | DeleteObjectsCommand) => {
+      if (command instanceof DeleteObjectsCommand) throw { $metadata: { httpStatusCode: 501 } };
+      active++;
+      peak = Math.max(peak, active);
+      await Promise.resolve();
+      active--;
+      if (command.input.Key === keys[0]) throw denied;
+      return {};
+    });
+    Object.assign(store, { client: { send } });
+
+    expect(await store.deleteBatch(keys)).toEqual([{ key: keys[0], error: denied }]);
+    expect(send).toHaveBeenCalledTimes(keys.length + 1);
+    expect(send.mock.calls[0]?.[0]).toBeInstanceOf(DeleteObjectsCommand);
+    expect(
+      send.mock.calls.slice(1).map(([command]) => (command as DeleteObjectCommand).input.Key),
+    ).toEqual(keys);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThan(keys.length);
   });
 
   it('copies bytes in memory and persists bytes in a local directory', async () => {
@@ -614,6 +674,228 @@ describe('PrismaAssetStore', () => {
     for (const key of managedKeys) expect(await blobStore.get(key)).toBeUndefined();
     expect(await blobStore.get('unmanaged/keep-me')).toEqual(Buffer.from('keep'));
     expect(prisma.asset.delete).toHaveBeenCalledExactlyOnceWith({ where: { id: created.id } });
+  });
+
+  it('deletes only matched rows in one transaction and cleans all managed keys after commit', async () => {
+    const projectId = randomUUID();
+    const ownerId = randomUUID();
+    const firstId = randomUUID();
+    const secondId = randomUUID();
+    const missingId = randomUUID();
+    const firstKey = `assets/${firstId}/v1`;
+    const currentKey = `assets/${firstId}/v2`;
+    const secondKey = `assets/${secondId}/v1`;
+    const firstTarget = {
+      id: firstId,
+      scope: { projectId },
+      verifiedOwnership: { projectId, ownerId: null, projectOwnerId: ownerId },
+    };
+    const secondTarget = { id: secondId, scope: { projectId: null, ownerId } };
+    const missingTarget = { id: missingId, scope: { ownerId } };
+    const where = {
+      OR: [
+        {
+          id: firstId,
+          projectId,
+          AND: { projectId, ownerId: null, project: { is: { ownerId } } },
+        },
+        { id: secondId, projectId: null, ownerId },
+        { id: missingId, ownerId },
+      ],
+    };
+    const findMany = vi.fn().mockResolvedValue([
+      {
+        id: firstId,
+        contentKey: currentKey,
+        metadata: null,
+        versions: [
+          {
+            contentKey: firstKey,
+            metadata: { objectKey: 'unmanaged', derivatives: { '../unmanaged': {} } },
+          },
+          { contentKey: currentKey, metadata: null },
+        ],
+      },
+      { id: secondId, contentKey: secondKey, metadata: null, versions: [] },
+    ]);
+    const deleteMany = vi.fn().mockResolvedValue({ count: 2 });
+    const transaction = { asset: { findMany, deleteMany } };
+    let committed = false;
+    const $transaction = vi.fn(async (callback: (tx: typeof transaction) => Promise<unknown>) => {
+      const result = await callback(transaction);
+      committed = true;
+      return result;
+    });
+    const primary = new MemoryBlobStore();
+    const cleanupError = new Error('primary cleanup failed');
+    const deleteBatch = vi.fn(async (_keys: readonly string[]) => {
+      expect(committed).toBe(true);
+      return [
+        { key: currentKey, error: cleanupError },
+        { key: firstKey, error: cleanupError },
+      ];
+    });
+    Object.assign(primary, { deleteBatch });
+    const secondaryDelete = vi.fn(async (_key: string) => {
+      expect(committed).toBe(true);
+    });
+    const store = new PrismaAssetStore({ $transaction } as never, {
+      blobStore: primary,
+      secondaryBlobStores: [{ delete: secondaryDelete }],
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      expect(
+        await store.deleteBatch([
+          firstTarget,
+          secondTarget,
+          missingTarget,
+          { id: 'legacy-non-uuid', scope: {} },
+        ]),
+      ).toEqual([firstId, secondId]);
+      expect($transaction).toHaveBeenCalledExactlyOnceWith(expect.any(Function), {
+        isolationLevel: 'Serializable',
+      });
+      expect(findMany).toHaveBeenCalledExactlyOnceWith({
+        where,
+        select: {
+          id: true,
+          contentKey: true,
+          metadata: true,
+          versions: { select: { contentKey: true, metadata: true } },
+        },
+      });
+      expect(deleteMany).toHaveBeenCalledExactlyOnceWith({
+        where: { ...where, id: { in: [firstId, secondId] } },
+      });
+      const expectedKeys = [currentKey, firstKey, secondKey].flatMap((key) => [
+        key,
+        `${key}.derivatives/preview`,
+        ...['thumbnail', 'poster', 'waveform', 'final_frame'].flatMap((kind) => [
+          `${key}.derivatives/${kind}`,
+          `${key}/derivatives/${kind}`,
+        ]),
+      ]);
+      expect(deleteBatch).toHaveBeenCalledTimes(1);
+      expect(deleteBatch.mock.calls[0]![0].slice().sort()).toEqual(expectedKeys.sort());
+      expect(secondaryDelete.mock.calls.map(([key]) => key).sort()).toEqual(expectedKeys);
+      expect(warn).toHaveBeenCalledExactlyOnceWith('[asset] 批量清理未完全确认，可能留下孤立对象', {
+        storeIndex: 0,
+        failedObjectCount: 2,
+        totalObjectCount: expectedKeys.length,
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('confirms a database UUID once using the spelling of the first request', async () => {
+    const id = 'bcdef012-3456-4789-8abc-def012345678';
+    const asset = {
+      findMany: vi
+        .fn()
+        .mockResolvedValue([{ id, contentKey: 'assets/fixture/v1', metadata: null, versions: [] }]),
+      deleteMany: vi.fn().mockResolvedValue({ count: 1 }),
+    };
+    const $transaction = (callback: (tx: { asset: typeof asset }) => Promise<unknown>) =>
+      callback({ asset });
+    const store = new PrismaAssetStore({ $transaction } as never, new MemoryBlobStore());
+    await expect(
+      store.deleteBatch([
+        { id: id.toUpperCase(), scope: {} },
+        { id, scope: {} },
+      ]),
+    ).resolves.toEqual([id.toUpperCase()]);
+    expect(asset.deleteMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves rows outside the configured scope or verified ownership untouched', async () => {
+    const projectId = randomUUID();
+    const otherProjectId = randomUUID();
+    const ownerId = randomUUID();
+    const id = randomUUID();
+    const current = {
+      ownerId: null as string | null,
+      projectOwnerId: randomUUID(),
+    };
+    type ScopedTarget = {
+      id: string;
+      projectId: string;
+      AND?: { projectId: string; ownerId: string | null; project: { is: { ownerId: string } } };
+    };
+    const findMany = vi.fn(
+      async ({ where }: { where: { projectId: string; OR: ScopedTarget[] } }) => {
+        const matches = where.OR.some(({ id: targetId, projectId: targetProjectId, AND }) => {
+          if (targetId !== id || targetProjectId !== projectId || where.projectId !== projectId)
+            return false;
+          return (
+            !AND ||
+            (AND.projectId === projectId &&
+              AND.ownerId === current.ownerId &&
+              AND.project.is.ownerId === current.projectOwnerId)
+          );
+        });
+        return matches ? [{ id, contentKey: `assets/${id}/v1`, metadata: null, versions: [] }] : [];
+      },
+    );
+    const deleteMany = vi.fn();
+    const transaction = { asset: { findMany, deleteMany } };
+    const $transaction = vi.fn((callback: (tx: typeof transaction) => Promise<unknown>) =>
+      callback(transaction),
+    );
+    const blobStore = new MemoryBlobStore();
+    const remove = vi.spyOn(blobStore, 'delete');
+    const store = new PrismaAssetStore({ $transaction } as never, { blobStore, projectId });
+
+    await expect(store.deleteBatch([])).resolves.toEqual([]);
+    await expect(store.deleteBatch([{ id: 'legacy-non-uuid', scope: {} }])).resolves.toEqual([]);
+    expect($transaction).not.toHaveBeenCalled();
+    const targets = [
+      { id, scope: { projectId: otherProjectId } },
+      {
+        id,
+        scope: { projectId },
+        verifiedOwnership: { projectId, ownerId: null, projectOwnerId: ownerId },
+      },
+    ];
+    await expect(store.deleteBatch(targets)).resolves.toEqual([]);
+    expect(findMany).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        where: {
+          projectId,
+          OR: [
+            { id, projectId: otherProjectId },
+            { id, projectId, AND: { projectId, ownerId: null, project: { is: { ownerId } } } },
+          ],
+        },
+      }),
+    );
+    current.projectOwnerId = ownerId;
+    current.ownerId = randomUUID();
+    await expect(store.deleteBatch(targets)).resolves.toEqual([]);
+    expect(deleteMany).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  it('rejects a partial metadata delete and does not start object cleanup', async () => {
+    const id = randomUUID();
+    const findMany = vi
+      .fn()
+      .mockResolvedValue([{ id, contentKey: `assets/${id}/v1`, metadata: null, versions: [] }]);
+    const deleteMany = vi.fn().mockResolvedValue({ count: 0 });
+    const transaction = { asset: { findMany, deleteMany } };
+    const $transaction = vi.fn((callback: (tx: typeof transaction) => Promise<unknown>) =>
+      callback(transaction),
+    );
+    const blobStore = new MemoryBlobStore();
+    const remove = vi.spyOn(blobStore, 'delete');
+    const store = new PrismaAssetStore({ $transaction } as never, { blobStore });
+
+    await expect(store.deleteBatch([{ id, scope: {} }])).rejects.toThrow(
+      'Asset batch deletion conflict',
+    );
+    expect(deleteMany).toHaveBeenCalledTimes(1);
+    expect(remove).not.toHaveBeenCalled();
   });
 
   it('does not expose assets from another project', async () => {

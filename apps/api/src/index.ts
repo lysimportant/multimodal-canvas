@@ -1,5 +1,5 @@
 import { buildApp } from './app';
-import { createVideoMirror } from './video-mirror';
+import { createChinaMediaMirror, createVideoMirror } from './video-mirror';
 import { FilePromptSkillStore, PrismaPromptSkillStore } from './prompt-skill-store';
 import { PrismaClient } from '@prisma/client';
 import { PrismaExecutionService } from '@multimodal-canvas/execution';
@@ -138,11 +138,18 @@ const blobStore = prisma
 const s3KeyPrefix = process.env.S3_KEY_PREFIX?.trim() || undefined;
 const assetOrphanPruneEnabled = process.env.ASSET_ORPHAN_PRUNE_ENABLED === 'true';
 const videoMirror = createVideoMirror(process.env);
+const chinaMediaMirror = createChinaMediaMirror(process.env);
 const assetStore = prisma
   ? new PrismaAssetStore(prisma, {
       ...(blobStore ? { blobStore } : {}),
       ...(process.env.S3_BUCKET && localBlobStore
-        ? { secondaryBlobStores: [localBlobStore, ...(videoMirror ? [videoMirror] : [])] }
+        ? {
+            secondaryBlobStores: [
+              localBlobStore,
+              ...(videoMirror ? [videoMirror] : []),
+              ...(chinaMediaMirror ? [chinaMediaMirror] : []),
+            ],
+          }
         : {}),
       ...(s3KeyPrefix ? { keyPrefix: s3KeyPrefix } : {}),
     })
@@ -174,6 +181,7 @@ const app = buildApp({
   promptSkillStore,
   s3DownloadMode,
   videoMirror,
+  chinaMediaMirror,
   runService,
   ...(runService instanceof BullMqRunService
     ? { generationConcurrencyStore: runService.generationConcurrency }

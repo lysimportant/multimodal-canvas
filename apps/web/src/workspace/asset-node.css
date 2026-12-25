@@ -84,7 +84,7 @@
   z-index: 10;
 }
 
-/* 可连接端口沿左右边缘全高拉伸并向外侧扩展热区，锚点仍严格位于边缘垂直中点，
+/* 可连接端口保持垂直居中并沿两侧全高延伸，透明热区跨过圆标到卡片的间隙，
    且内侧仅伸入 6px，避免遮挡节点内按钮。 */
 .flow-asset-node .flow-node-handle:not([aria-disabled='true']) {
   border: 0;
@@ -92,7 +92,7 @@
   cursor: crosshair;
   height: calc(100% - 16px);
   min-height: 36px;
-  width: 12px;
+  width: 18px;
 }
 
 .flow-asset-node .flow-node-handle:not([aria-disabled='true'])::before {
@@ -101,11 +101,42 @@
 }
 
 .flow-asset-node .flow-node-handle--left:not([aria-disabled='true'])::before {
-  inset: -4px 0 -4px -22px;
+  inset: -4px -19px -4px -5px;
 }
 
 .flow-asset-node .flow-node-handle--right:not([aria-disabled='true'])::before {
-  inset: -4px -22px -4px 0;
+  inset: -4px -5px -4px -19px;
+}
+
+/* 圆形标记与原端口共用命中目标，连接锚点和长条热区仍由 Handle 本身决定。 */
+.flow-asset-node .flow-node-handle::after {
+  background:
+    linear-gradient(currentColor, currentColor) center / 10px 2px no-repeat,
+    linear-gradient(currentColor, currentColor) center / 2px 10px no-repeat,
+    var(--mc-surface);
+  border: 2px solid currentColor;
+  border-radius: 50%;
+  box-sizing: border-box;
+  color: var(--mc-accent);
+  content: '';
+  height: 22px;
+  left: 50%;
+  pointer-events: inherit;
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 22px;
+}
+
+.flow-asset-node
+  .flow-node-handle:not([aria-disabled='true']):is(:hover, .connectingfrom, .connectingto)::after {
+  box-shadow: 0 0 0 3px var(--mc-focus);
+  color: var(--mc-accent-strong);
+}
+
+.flow-asset-node .flow-node-handle[aria-disabled='true']::after {
+  background-color: var(--mc-surface-muted);
+  color: var(--mc-text-faint);
 }
 
 .react-flow__node .flow-asset-node.is-selected,

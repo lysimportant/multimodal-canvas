@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream';
 import {
   DeleteObjectCommand,
   GetObjectCommand,
@@ -5,6 +6,7 @@ import {
   S3Client,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import type { AssetByteRange } from './asset-shares';
 
 export interface VideoMirror {
   sign(
@@ -13,6 +15,180 @@ export interface VideoMirror {
     sizeBytes: number,
     expiresIn: number,
   ): Promise<string | undefined>;
+}
+
+export interface ChinaMediaMirror {
+  sign(
+    assetId: string,
+    digest: string,
+    sizeBytes: number,
+    expiresIn: number,
+    mediaType: 'image' | 'video',
+  ): Promise<string | undefined>;
+  open(
+    assetId: string,
+    digest: string,
+    sizeBytes: number,
+    mediaType: 'image' | 'video',
+    range?: AssetByteRange,
+  ): Promise<Readable | undefined>;
+  delete(key: string): Promise<void>;
+}
+
+const chinaMirrorRegion = 'cn-hangzhou';
+const chinaMirrorEndpoint = 'https://s3.oss-cn-hangzhou.aliyuncs.com';
+const chinaMirrorPrefix = 'canvas-cn/';
+const chinaMirrorHeaderTimeoutMs = 1200;
+const assetIdPattern = '[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}';
+const digestPattern = '[a-f0-9]{64}';
+const assetIdRegex = new RegExp(`^${assetIdPattern}$`);
+const digestRegex = new RegExp(`^${digestPattern}$`);
+const mirrorSourceKeyRegex = new RegExp(`^${assetIdPattern}/v1-${digestPattern}$`);
+
+function validChinaMirrorObject(
+  id: string,
+  digest: string,
+  sizeBytes: number,
+  mediaType: 'image' | 'video',
+): boolean {
+  return (
+    assetIdRegex.test(id) &&
+    digestRegex.test(digest) &&
+    Number.isSafeInteger(sizeBytes) &&
+    sizeBytes > 0 &&
+    (mediaType === 'image' || mediaType === 'video')
+  );
+}
+
+function matchesChinaMirrorMediaType(
+  contentTypeHeader: string | undefined,
+  mediaType: 'image' | 'video',
+): boolean {
+  const contentType = contentTypeHeader?.split(';', 1)[0]?.trim().toLowerCase();
+  return (
+    contentType?.startsWith(`${mediaType}/`) === true &&
+    /^[a-z0-9][a-z0-9!#$&^_.+-]*$/.test(contentType.slice(mediaType.length + 1))
+  );
+}
+
+/** 大陆副本仅使用固定区域和私有目录，主存储对象键只用于定位待清理的副本。 */
+export function createChinaMediaMirror(env: NodeJS.ProcessEnv): ChinaMediaMirror | undefined {
+  if (env.OSS_CN_ENABLED !== 'true') return undefined;
+  const bucket = env.OSS_CN_BUCKET?.trim();
+  const accessKeyId = env.OSS_VIDEO_READ_KEY?.trim();
+  const secretAccessKey = env.OSS_VIDEO_READ_SECRET?.trim();
+  const sourcePrefix = (env.S3_KEY_PREFIX?.trim() || 'assets').replace(/^\/+|\/+$/g, '');
+  if (
+    !bucket ||
+    !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket) ||
+    env.OSS_CN_REGION !== chinaMirrorRegion ||
+    env.OSS_CN_S3_ENDPOINT !== chinaMirrorEndpoint ||
+    env.OSS_CN_PREFIX !== chinaMirrorPrefix ||
+    !accessKeyId ||
+    !secretAccessKey ||
+    !env.S3_BUCKET?.trim() ||
+    /[\\\s\u0000-\u001f]/.test(sourcePrefix) ||
+    sourcePrefix.split('/').some((segment) => !segment || segment === '.' || segment === '..')
+  ) {
+    throw new Error('大陆媒体副本的私有桶、区域、地址、目录、API 凭据或主存储配置无效');
+  }
+
+  const client = new S3Client({
+    region: chinaMirrorRegion,
+    endpoint: chinaMirrorEndpoint,
+    forcePathStyle: false,
+    maxAttempts: 1,
+    responseChecksumValidation: 'WHEN_REQUIRED',
+    credentials: { accessKeyId, secretAccessKey },
+  });
+  return {
+    async sign(id, digest, sizeBytes, expiresIn, mediaType) {
+      if (
+        !validChinaMirrorObject(id, digest, sizeBytes, mediaType) ||
+        !Number.isSafeInteger(expiresIn) ||
+        expiresIn < 1 ||
+        expiresIn > 900
+      ) {
+        return undefined;
+      }
+
+      const target = { Bucket: bucket, Key: `${chinaMirrorPrefix}${id}/v1-${digest}` };
+      try {
+        const head = await client.send(new HeadObjectCommand(target), {
+          abortSignal: AbortSignal.timeout(chinaMirrorHeaderTimeoutMs),
+        });
+        if (
+          head.ContentLength !== sizeBytes ||
+          !matchesChinaMirrorMediaType(head.ContentType, mediaType)
+        ) {
+          return undefined;
+        }
+        return await getSignedUrl(client, new GetObjectCommand(target), { expiresIn });
+      } catch {
+        return undefined;
+      }
+    },
+    async open(id, digest, sizeBytes, mediaType, range) {
+      if (!validChinaMirrorObject(id, digest, sizeBytes, mediaType)) return undefined;
+      if (
+        range &&
+        (!Number.isSafeInteger(range.start) ||
+          !Number.isSafeInteger(range.end) ||
+          range.start < 0 ||
+          range.end < range.start ||
+          range.end >= sizeBytes)
+      ) {
+        return undefined;
+      }
+
+      const requestedRange = range ? `bytes=${range.start}-${range.end}` : undefined;
+      const expectedRange = range ? `bytes ${range.start}-${range.end}/${sizeBytes}` : undefined;
+      const expectedLength = range ? range.end - range.start + 1 : sizeBytes;
+      const controller = new AbortController();
+      // 只限等响应头的时间，交还流后由消费方管理正文传输。
+      const headerTimeout = setTimeout(() => controller.abort(), chinaMirrorHeaderTimeoutMs);
+      try {
+        const response = await client.send(
+          new GetObjectCommand({
+            Bucket: bucket,
+            Key: `${chinaMirrorPrefix}${id}/v1-${digest}`,
+            ...(requestedRange ? { Range: requestedRange } : {}),
+          }),
+          { abortSignal: controller.signal },
+        );
+        const body = response.Body;
+        if (!(body instanceof Readable)) return undefined;
+        if (
+          controller.signal.aborted ||
+          response.$metadata.httpStatusCode !== (range ? 206 : 200) ||
+          response.ContentLength !== expectedLength ||
+          response.ContentRange !== expectedRange ||
+          !matchesChinaMirrorMediaType(response.ContentType, mediaType)
+        ) {
+          body.destroy();
+          return undefined;
+        }
+        return body;
+      } catch {
+        return undefined;
+      } finally {
+        clearTimeout(headerTimeout);
+      }
+    },
+    async delete(key) {
+      if (!key.startsWith(`${sourcePrefix}/`)) return;
+      const objectKey = key.slice(sourcePrefix.length + 1);
+      if (!mirrorSourceKeyRegex.test(objectKey)) return;
+      try {
+        await client.send(
+          new DeleteObjectCommand({ Bucket: bucket, Key: `${chinaMirrorPrefix}${objectKey}` }),
+          { abortSignal: AbortSignal.timeout(3000) },
+        );
+      } catch {
+        throw new Error('大陆媒体副本删除失败，等待桶生命周期清理');
+      }
+    },
+  };
 }
 
 /** 专用私有桶。使用服务端固定地域，永不接受客户端传入的对象键、主机或凭据。 */

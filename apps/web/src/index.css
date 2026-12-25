@@ -2683,8 +2683,8 @@ h2 {
 }
 
 .flow-asset-node .react-flow__handle {
-  background: var(--canvas-edge-stroke);
-  border: 3px solid #ffffff;
+  background: transparent;
+  border: 3px solid transparent;
   box-sizing: border-box;
   height: 18px;
   width: 18px;
@@ -2703,11 +2703,6 @@ h2 {
 
 .flow-asset-node .flow-node-handle {
   z-index: 7;
-}
-
-.flow-asset-node .react-flow__handle:hover {
-  background: #12613e;
-  box-shadow: 0 0 0 4px rgb(24 121 78 / 16%);
 }
 
 .react-flow__controls {
@@ -4672,16 +4667,6 @@ h2 {
 .asset-card:hover {
   border-color: var(--mc-accent);
   box-shadow: 0 3px 10px var(--mc-shadow);
-}
-
-.flow-asset-node .react-flow__handle {
-  background: var(--canvas-edge-stroke);
-  border-color: var(--mc-surface);
-}
-
-.flow-asset-node .react-flow__handle:hover {
-  background: var(--mc-accent-strong);
-  box-shadow: 0 0 0 4px var(--mc-focus);
 }
 
 .flow-node-enabled-toggle {

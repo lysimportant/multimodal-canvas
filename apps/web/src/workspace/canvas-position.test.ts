@@ -1,10 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import {
-  CANVAS_NODE_CARD_GAP,
-  CANVAS_NODE_STACK_OFFSET_X,
-  CANVAS_NODE_STACK_OFFSET_Y,
-} from '@multimodal-canvas/domain';
+import { CANVAS_NODE_STACK_OFFSET_X, CANVAS_NODE_STACK_OFFSET_Y } from '@multimodal-canvas/domain';
 import {
   DEFAULT_NODE_FLOW_HEIGHT,
   DEFAULT_NODE_FLOW_WIDTH,
@@ -52,8 +48,26 @@ describe('new node placement', () => {
     const position = getNodePlacementRightOf(source, [source], imageDimensions);
 
     expect(position).toEqual({
-      x: startX,
+      x: source.position.x + source.width + 80,
       y: 50,
+    });
+  });
+
+  it('keeps an explicitly requested horizontal gap', () => {
+    expect(getNodePlacementRightOf(source, [source], imageDimensions, 32)).toEqual({
+      x: source.position.x + source.width + 32,
+      y: 50,
+    });
+  });
+
+  it('skips slots where a nearby card would obscure the side handle', () => {
+    const nearby = {
+      ...imageDimensions,
+      position: { x: startX + imageDimensions.width + 32, y: 50 },
+    };
+    expect(getNodePlacementRightOf(source, [source, nearby], imageDimensions)).toEqual({
+      x: startX,
+      y: 50 - stepY,
     });
   });
 
@@ -148,7 +162,20 @@ describe('上传节点就近排布', () => {
       fallback,
       verticalFirst: false,
     });
-    expect(text.x).toBe(source.position.x + source.width + CANVAS_NODE_CARD_GAP);
+    expect(text.x).toBe(source.position.x + source.width + 80);
+  });
+
+  it('视口内没有空位时向外寻找仍留出 80px 的位置', () => {
+    const source = { ...imageDimensions, position: { x: 0, y: 0 } };
+    const position = placeUploadedCanvasNode({
+      dimensions: imageDimensions,
+      existing: [source],
+      viewport: { left: 0, top: 0, ...imageDimensions },
+      fallback,
+      verticalFirst: false,
+    });
+
+    expect(position).toEqual({ x: source.width + 80, y: 0 });
   });
 });
 

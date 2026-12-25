@@ -41,6 +41,7 @@ export type ProjectAssetOptions = {
 /** 列表绑定完整查询，防止切换条件后的首帧显示旧结果。 */
 type AssetPageState = {
   key: string;
+  pageKey: { filterKey: string; page: number };
   assets: Asset[];
   total: number | null;
   loading: boolean;
@@ -62,7 +63,8 @@ const EMPTY_DELETED_IDS: ReadonlySet<string> = new Set();
  * 查询项目资源页，并维护独立的已知资源索引；翻页、搜索和归档筛选不清空索引。
  * @param options 当前认证用户、项目和已提交的筛选条件。
  * @returns pageAssets 仅供抽屉；knownAssets 供画布、提及与生成解析。
- * upsertAssets/removeAsset 合并已确认的业务结果并刷新当前页；旧项目回调会被忽略。
+ * upsertAssets/removeAssets 合并已确认的业务结果并刷新当前页；旧项目回调会被忽略。
+ * removeAssets 先移出删除回执中的资源，再重查当前页并保留其余卡片。
  * seedAssets 只补齐当前画布已有的显式资源记录，不覆盖索引、不刷新列表。
  * reload 仅重查当前页；失败通过 pagination.error 展示，权限失败同时清空索引。
  * 不预取其他页，也不假定存在按 ID 读取元数据的 API；未浏览资源需由调用方补齐。
@@ -86,8 +88,10 @@ export function useProjectAssets({
   const filterKey = JSON.stringify([scope, search, activeFilter, showArchived, projectOnly]);
   const [selection, setSelection] = useState({ key: filterKey, page: 1 });
   const page = selection.key === filterKey ? selection.page : 1;
-  const [revision, setRevision] = useState(0);
-  const requestKey = JSON.stringify([filterKey, page, revision]);
+  /** 保留删除后正在重查的同页结果；切换筛选或页码时换引用。 */
+  const pageKey = useMemo(() => ({ filterKey, page }), [filterKey, page]);
+  const [refresh, setRefresh] = useState({ revision: 0, keepPreviousPage: false });
+  const requestKey = JSON.stringify([filterKey, page, refresh.revision]);
   const [known, setKnown] = useState({ scope, assets: EMPTY_ASSETS });
   const [deleted, setDeleted] = useState({ identity, ids: EMPTY_DELETED_IDS });
   const [result, setResult] = useState<AssetPageState | null>(null);
@@ -128,12 +132,16 @@ export function useProjectAssets({
       scopeRef.current === identity &&
       generation === getAuthSessionGeneration();
 
-    const empty = { key: requestKey, assets: EMPTY_ASSETS, total: null };
+    const empty = { key: requestKey, pageKey, assets: EMPTY_ASSETS, total: null };
     if (search.length > 512) {
       setResult({ ...empty, loading: false, error: '搜索内容不能超过 512 个字符' });
       return;
     }
-    setResult({ ...empty, loading: true, error: null });
+    setResult((current) =>
+      refresh.keepPreviousPage && current?.pageKey === pageKey && !current.loading && !current.error
+        ? current
+        : { ...empty, loading: true, error: null },
+    );
 
     /** 失败不降级为无 projectId 的全局查询。 */
     const load = async () => {
@@ -224,6 +232,7 @@ export function useProjectAssets({
         }));
         setResult({
           key: requestKey,
+          pageKey,
           assets: pageAssets.filter((asset) => !identity.removedIds.has(asset.id)),
           total,
           loading: false,
@@ -257,6 +266,8 @@ export function useProjectAssets({
     showArchived,
     projectOnly,
     page,
+    pageKey,
+    refresh.keepPreviousPage,
   ]);
 
   /**
@@ -268,7 +279,7 @@ export function useProjectAssets({
     if (!enabled || scopeRef.current !== identity || generation !== getAuthSessionGeneration())
       return;
     requestSequence.current++;
-    setRevision((current) => current + 1);
+    setRefresh(({ revision }) => ({ revision: revision + 1, keepPreviousPage: false }));
   }, [enabled, identity, generation]);
 
   /**
@@ -342,26 +353,47 @@ export function useProjectAssets({
     [enabled, scope, identity, generation],
   );
 
-  /** 删除接口回执后更新索引并重查分页；无法确认删除时只移出当前索引。 */
-  const removeAsset = useCallback(
-    (assetId: string, confirmed = true) => {
+  /** 一次回执更新一次分页；只有明确确认的删除会影响画布。 */
+  const removeAssets = useCallback(
+    (confirmedIds: readonly string[], missingIds: readonly string[] = []) => {
       if (!enabled || scopeRef.current !== identity || generation !== getAuthSessionGeneration())
         return;
-      if (confirmed) markDeletedAssets([assetId]);
-      else
-        setKnown((current) => ({
-          scope,
-          assets:
-            current.scope === scope
-              ? current.assets.filter((asset) => asset.id !== assetId)
-              : EMPTY_ASSETS,
-        }));
-      reload();
+      if (!confirmedIds.length && !missingIds.length) return;
+      const removedIds = new Set([...confirmedIds, ...missingIds]);
+      markDeletedAssets(confirmedIds);
+      if (missingIds.length) {
+        setKnown((current) =>
+          current.scope === scope
+            ? { scope, assets: current.assets.filter((asset) => !removedIds.has(asset.id)) }
+            : current,
+        );
+      }
+      setResult(
+        (current) =>
+          current && {
+            ...current,
+            assets: current.assets.filter((asset) => !removedIds.has(asset.id)),
+          },
+      );
+      requestSequence.current++;
+      setRefresh(({ revision }) => ({ revision: revision + 1, keepPreviousPage: true }));
     },
-    [enabled, scope, identity, generation, markDeletedAssets, reload],
+    [enabled, scope, identity, generation, markDeletedAssets],
   );
 
-  const current = enabled && result?.key === requestKey ? result : null;
+  const removeAsset = useCallback(
+    (assetId: string, confirmed = true) =>
+      confirmed ? removeAssets([assetId]) : removeAssets([], [assetId]),
+    [removeAssets],
+  );
+
+  const resultForPage = enabled && result?.pageKey === pageKey ? result : null;
+  const refreshing =
+    refresh.keepPreviousPage &&
+    resultForPage?.key !== requestKey &&
+    resultForPage?.loading === false &&
+    !resultForPage.error;
+  const current = resultForPage?.key === requestKey || refreshing ? resultForPage : null;
   const total = current?.total ?? null;
   /** 页码从 1 开始；拒绝非整数和负数，已知总数时限制到最后一页。 */
   const onPageChange = useCallback(
@@ -380,7 +412,8 @@ export function useProjectAssets({
     [enabled, identity, total, page, filterKey],
   );
 
-  const loading = enabled && (current?.loading ?? true);
+  const loading =
+    enabled && (!current || current.loading || (refreshing && !current.assets.length));
   const error = current?.error ?? null;
   const pagination = useMemo<ProjectAssetPagination>(
     () => ({
@@ -404,6 +437,7 @@ export function useProjectAssets({
     seedAssets,
     upsertAssets,
     removeAsset,
+    removeAssets,
     reload,
   };
 }

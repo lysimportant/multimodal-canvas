@@ -267,7 +267,8 @@ describe('artifact preview expand button CSS contract', () => {
     expect(overlayRule).toContain('position: absolute;');
     expect(overlayRule).toContain('align-items: center;');
     expect(overlayRule).toContain('justify-content: center;');
-    expect(overlayRule).toContain('backdrop-filter: blur(3px);');
+    expect(overlayRule).toContain(' backdrop-filter: blur(4px);');
+    expect(overlayRule).toContain(' -webkit-backdrop-filter: blur(4px);');
     expect(overlayRule).toContain('pointer-events: none;');
 
     const pillRule = normalizedCss
@@ -280,7 +281,7 @@ describe('artifact preview expand button CSS contract', () => {
 });
 
 describe('node edge handle hit area and audio compact frameless contracts', () => {
-  it('可连接左右端口沿边缘全高拉伸并向节点外侧扩展热区', () => {
+  it('可连接左右端口沿边缘全高拉伸且热区覆盖圆标和卡片之间的间隙', () => {
     const handleRule = normalizedCss
       .slice(
         normalizedCss.indexOf(".flow-asset-node .flow-node-handle:not([aria-disabled='true']) {"),
@@ -288,12 +289,12 @@ describe('node edge handle hit area and audio compact frameless contracts', () =
       .split('}')[0];
     expect(handleRule).toContain('height: calc(100% - 16px);');
     expect(handleRule).toContain('min-height: 36px;');
-    expect(handleRule).toContain('width: 12px;');
+    expect(handleRule).toContain('width: 18px;');
     expect(normalizedCss).toContain(
-      ".flow-asset-node .flow-node-handle--left:not([aria-disabled='true'])::before { inset: -4px 0 -4px -22px; }",
+      ".flow-asset-node .flow-node-handle--left:not([aria-disabled='true'])::before { inset: -4px -19px -4px -5px; }",
     );
     expect(normalizedCss).toContain(
-      ".flow-asset-node .flow-node-handle--right:not([aria-disabled='true'])::before { inset: -4px -22px -4px 0; }",
+      ".flow-asset-node .flow-node-handle--right:not([aria-disabled='true'])::before { inset: -4px -5px -4px -19px; }",
     );
   });
 

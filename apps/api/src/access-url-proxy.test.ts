@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -73,6 +74,7 @@ async function createFixture(
   logger: BuildAppOptions['logger'] = false,
   videoMirror?: BuildAppOptions['videoMirror'],
   getVideoPreviewSource?: AssetStore['getVideoPreviewSource'],
+  chinaMediaMirror?: BuildAppOptions['chinaMediaMirror'],
 ) {
   const nativeUrl =
     'https://account.r2.cloudflarestorage.com/private-bucket/object?X-Amz-Signature=test';
@@ -106,6 +108,7 @@ async function createFixture(
     logger,
     assetStore: store,
     videoMirror,
+    chinaMediaMirror,
     ...(mode === undefined ? {} : { s3DownloadMode: mode }),
     userExists: async (userId) => [ownerId, otherOwnerId].includes(userId),
   });
@@ -663,6 +666,92 @@ describe('direct asset access URL compatibility', () => {
     expect(url).toMatch(/^\/v1\/assets\//);
     expect((await app.inject({ method: 'GET', url })).statusCode).toBe(200);
     expect(presign).toHaveBeenCalledOnce();
+  });
+});
+
+describe('杭州生成原件副本', () => {
+  it.each(['image', 'video'] as const)(
+    '只签发获准且已同步的首版 %s，保留强制代理和失败回退',
+    async (type) => {
+      const sign = vi.fn().mockResolvedValue('https://mirror.example/asset');
+      const mirror = { sign, open: vi.fn(), delete: vi.fn() };
+      const { app, store, ownerHeaders, otherHeaders } = await createFixture(
+        'proxy',
+        false,
+        undefined,
+        undefined,
+        mirror,
+      );
+      const input = {
+        name: 'original',
+        mediaType: type,
+        mimeType: type === 'image' ? 'image/png' : 'video/mp4',
+        content: Buffer.from('original-bytes'),
+        ownerId,
+      };
+      const asset = await store.create({
+        ...input,
+        metadata: { generated: true, mediaMirror: 'cn-hangzhou-v1' },
+      });
+      const other = await store.create({
+        ...input,
+        metadata: { generated: true, videoMirror: 'hk-v1' },
+      });
+      const issue = (payload: Record<string, unknown>, headers = ownerHeaders, id = asset.id) =>
+        app.inject({ method: 'POST', url: `/v1/assets/${id}/access-url`, headers, payload });
+      expect((await issue({ version: 1 }, otherHeaders)).statusCode).toBe(404);
+      expect((await issue({ version: 2 })).statusCode).toBe(404);
+      expect((await issue({ version: 1 }, ownerHeaders, other.id)).json().url).toMatch(/^\/v1\//);
+      expect((await issue({ mode: 'proxy' })).json().url).toMatch(/^\/v1\//);
+      const foreign = { ...ownerHeaders, 'cf-ipcountry': 'US' };
+      expect((await issue({ version: 1 }, foreign)).json().url).toMatch(/^\/v1\//);
+      expect(sign).not.toHaveBeenCalled();
+      expect((await issue({ version: 1 })).json().url).toBe('https://mirror.example/asset');
+      expect(sign).toHaveBeenCalledWith(asset.id, asset.sha256, asset.sizeBytes, 300, type);
+      sign.mockRejectedValueOnce(new Error('offline'));
+      const china = { ...ownerHeaders, 'cf-ipcountry': 'CN' };
+      expect((await issue({ version: 1 }, china)).json().url).toMatch(/^\/v1\//);
+      expect(sign).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('浏览器回退只打开已授权的同版流，HEAD 和错误 Range 不读正文，首次读取失败走原存储', async () => {
+    const open = vi.fn().mockResolvedValueOnce(Readable.from([Buffer.from('bcd')]));
+    const mirror = { sign: vi.fn(), open, delete: vi.fn() };
+    const { app, store, ownerHeaders, otherHeaders } = await createFixture(
+      'proxy',
+      false,
+      undefined,
+      undefined,
+      mirror,
+    );
+    const asset = await store.create({
+      name: 'sample',
+      mediaType: 'video',
+      mimeType: 'video/mp4',
+      ownerId,
+      content: Buffer.from('abcdef'),
+      metadata: { generated: true, mediaMirror: 'cn-hangzhou-v1' },
+    });
+    const url = `/v1/assets/${asset.id}/versions/1/content`;
+    expect((await app.inject({ method: 'GET', url, headers: otherHeaders })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'HEAD', url, headers: ownerHeaders })).statusCode).toBe(200);
+    expect(
+      (await app.inject({ method: 'GET', url, headers: { ...ownerHeaders, range: 'bytes=7-9' } }))
+        .statusCode,
+    ).toBe(416);
+    expect(open).not.toHaveBeenCalled();
+    const response = await app.inject({
+      method: 'GET',
+      url,
+      headers: { ...ownerHeaders, range: 'bytes=1-3' },
+    });
+    expect(response.statusCode).toBe(206);
+    expect(response.body).toBe('bcd');
+    expect(open).toHaveBeenCalledWith(asset.id, asset.sha256, 6, 'video', { start: 1, end: 3 });
+    open.mockRejectedValueOnce(new Error('offline'));
+    expect((await app.inject({ method: 'GET', url, headers: ownerHeaders })).body).toBe('abcdef');
+    expect(open).toHaveBeenCalledTimes(2);
   });
 });
 

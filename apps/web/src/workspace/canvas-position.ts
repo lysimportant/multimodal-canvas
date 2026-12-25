@@ -1,7 +1,5 @@
 import {
-  CANVAS_NODE_CARD_GAP,
   CANVAS_NODE_EXTERNAL_HEADER_HEIGHT,
-  CANVAS_NODE_MINDMAP_HORIZONTAL_GAP,
   CANVAS_NODE_VERTICAL_GAP,
   placeCanvasNodeCard,
   placeCanvasNodesNearSources,
@@ -62,8 +60,8 @@ export function getToolbarCanvasNodePosition(
   return { x: anchor.x - dimensions.width / 2, y: anchor.y };
 }
 
-/** 新节点与源节点右边缘的水平间距，单位为画布像素（与思维导图就近排布一致）。 */
-export const NEW_NODE_PLACEMENT_GAP = CANVAS_NODE_MINDMAP_HORIZONTAL_GAP;
+/** 每侧连接点占约 33px，自动排布预留 80 个画布像素供两侧端口使用。 */
+export const NEW_NODE_PLACEMENT_GAP = 80;
 /** 上下卡片之间的垂直间距（含外置标题栏高度与 16px 上下视觉净距）。 */
 export const NEW_NODE_VERTICAL_GAP = CANVAS_NODE_VERTICAL_GAP;
 
@@ -94,7 +92,13 @@ export function placeUploadedCanvasNode({
 }): FlowPosition {
   const { width, height } = dimensions;
   if (!viewport || dropPosition)
-    return placeCanvasNodeCard({ width, height, existing, origin: dropPosition ?? fallback });
+    return placeCanvasNodeCard({
+      width,
+      height,
+      existing,
+      origin: dropPosition ?? fallback,
+      gap: NEW_NODE_PLACEMENT_GAP,
+    });
 
   const left = viewport.left;
   const right = left + viewport.width - width;
@@ -104,7 +108,7 @@ export function placeUploadedCanvasNode({
     x: left + (viewport.width - width) / 2,
     y: viewport.top + (viewport.height - height) / 2,
   };
-  const stepX = width + CANVAS_NODE_CARD_GAP;
+  const stepX = width + NEW_NODE_PLACEMENT_GAP;
   const stepY = height + CANVAS_NODE_VERTICAL_GAP;
   // 中心两侧都放不下第二张时，略偏向一侧，留出完整的行或列。
   const fitsTwoColumns = right - left >= stepX;
@@ -121,8 +125,8 @@ export function placeUploadedCanvasNode({
   }));
   const nearby = occupied.filter(
     ({ position, width: cardWidth, height: cardHeight }) =>
-      position.x + cardWidth >= left - CANVAS_NODE_CARD_GAP &&
-      position.x <= right + width + CANVAS_NODE_CARD_GAP &&
+      position.x + cardWidth >= left - NEW_NODE_PLACEMENT_GAP &&
+      position.x <= right + width + NEW_NODE_PLACEMENT_GAP &&
       position.y + cardHeight >= top - CANVAS_NODE_VERTICAL_GAP &&
       position.y <= bottom + height + CANVAS_NODE_VERTICAL_GAP,
   );
@@ -138,11 +142,11 @@ export function placeUploadedCanvasNode({
   const horizontal = [
     { x: columns[0], y: anchor.y },
     ...nearby.map((card) => ({
-      x: card.position.x + card.width + CANVAS_NODE_CARD_GAP,
+      x: card.position.x + card.width + NEW_NODE_PLACEMENT_GAP,
       y: anchor.y,
     })),
     { x: columns[1], y: anchor.y },
-    ...nearby.map((card) => ({ x: card.position.x - width - CANVAS_NODE_CARD_GAP, y: anchor.y })),
+    ...nearby.map((card) => ({ x: card.position.x - width - NEW_NODE_PLACEMENT_GAP, y: anchor.y })),
   ];
   const candidates = [
     anchor,
@@ -161,8 +165,8 @@ export function placeUploadedCanvasNode({
     if (
       occupied.some(
         (card) =>
-          x < card.position.x + card.width + CANVAS_NODE_CARD_GAP &&
-          card.position.x < x + width + CANVAS_NODE_CARD_GAP &&
+          x < card.position.x + card.width + NEW_NODE_PLACEMENT_GAP &&
+          card.position.x < x + width + NEW_NODE_PLACEMENT_GAP &&
           y < card.position.y + card.height + CANVAS_NODE_VERTICAL_GAP &&
           card.position.y < y + height + CANVAS_NODE_VERTICAL_GAP,
       )
@@ -173,7 +177,10 @@ export function placeUploadedCanvasNode({
     bestArea = area;
   }
   const origin = verticalFirst ? { x: center.x, y: anchor.y + stepY } : center;
-  return visible ?? placeCanvasNodeCard({ width, height, existing: occupied, origin });
+  return (
+    visible ??
+    placeCanvasNodeCard({ width, height, existing: occupied, origin, gap: NEW_NODE_PLACEMENT_GAP })
+  );
 }
 
 /**
@@ -203,18 +210,20 @@ export function getNodePlacementRightOf(
   source: { position: FlowPosition; width?: number; height?: number },
   existing: readonly PlacedNodeBox[],
   dimensions: { width: number; height: number },
-  gap: number = NEW_NODE_PLACEMENT_GAP,
+  gap?: number,
 ): FlowPosition {
+  const horizontalGap = gap ?? NEW_NODE_PLACEMENT_GAP;
   const [placed] = placeCanvasNodesNearSources({
     sources: [source],
     cards: [dimensions],
     existing,
-    horizontalGap: gap,
+    horizontalGap,
+    clearanceGap: gap === undefined ? NEW_NODE_PLACEMENT_GAP : undefined,
     verticalGap: NEW_NODE_VERTICAL_GAP,
   });
   return (
     placed ?? {
-      x: source.position.x + (source.width ?? dimensions.width) + gap,
+      x: source.position.x + (source.width ?? dimensions.width) + horizontalGap,
       y: source.position.y,
     }
   );

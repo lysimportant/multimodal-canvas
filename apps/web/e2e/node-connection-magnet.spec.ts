@@ -17,6 +17,87 @@ async function center(locator: Locator) {
   return { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
 }
 
+/** 测量外移后的圆标、间隙和扩展热区，确认视觉中心与连线锚点重合。 */
+async function expectPortMarker(handle: Locator, hitsExpandedArea = false) {
+  await expect(handle).toBeVisible();
+  const metrics = await handle.evaluate((element: HTMLElement) => {
+    const bounds = element.getBoundingClientRect();
+    const host = getComputedStyle(element);
+    const marker = getComputedStyle(element, '::after');
+    const width = Number.parseFloat(marker.width);
+    const height = Number.parseFloat(marker.height);
+    const position = (value: string, basis: number) =>
+      value.endsWith('%') ? (Number.parseFloat(value) / 100) * basis : Number.parseFloat(value);
+    const matrix = new DOMMatrixReadOnly(
+      marker.transform === 'none' ? undefined : marker.transform,
+    );
+    const markerX =
+      element.clientLeft +
+      position(marker.left, element.clientWidth) +
+      Number.parseFloat(marker.marginLeft) +
+      matrix.e +
+      width / 2;
+    const markerY =
+      element.clientTop +
+      position(marker.top, element.clientHeight) +
+      Number.parseFloat(marker.marginTop) +
+      matrix.f +
+      height / 2;
+    const centerX = bounds.x + bounds.width / 2;
+    const centerY = bounds.y + bounds.height / 2;
+    const zoomX = bounds.width / element.offsetWidth;
+    const direction = element.dataset.handleSide === 'left' ? -1 : 1;
+    const card = element.closest<HTMLElement>('.flow-asset-node')!;
+    const cardBounds = card.getBoundingClientRect();
+    const cardStyle = getComputedStyle(card);
+    const cardEdgeX = direction === -1 ? cardBounds.left : cardBounds.right;
+    const border = Number.parseFloat(
+      direction === -1 ? cardStyle.borderLeftWidth : cardStyle.borderRightWidth,
+    );
+    const innerEdgeX = cardEdgeX - direction * border * zoomX;
+    const markerInnerEdgeX = centerX - (direction * width * zoomX) / 2;
+    const gapX = (cardEdgeX + markerInnerEdgeX) / 2;
+    const outsideMarker = centerX + direction * (width / 2 + 1.5) * zoomX;
+    return {
+      visible:
+        marker.content !== 'none' &&
+        marker.content !== 'normal' &&
+        marker.display !== 'none' &&
+        marker.visibility === 'visible' &&
+        Number(host.opacity) > 0 &&
+        Number(marker.opacity) > 0,
+      width,
+      height,
+      radius: position(marker.borderTopLeftRadius, width),
+      distance: Math.hypot(
+        (markerX - element.offsetWidth / 2) * zoomX,
+        (markerY - element.offsetHeight / 2) * (bounds.height / element.offsetHeight),
+      ),
+      horizontalOffset: Math.abs(centerX - (innerEdgeX + direction * 22 * zoomX)),
+      verticalOffset: Math.abs(centerY - (cardBounds.top + cardBounds.height / 2)),
+      gapWidth: direction * (markerInnerEdgeX - cardEdgeX),
+      gap: { x: gapX, y: centerY },
+      gapHit: document.elementFromPoint(gapX, centerY) === element,
+      centerHit: document.elementFromPoint(centerX, centerY) === element,
+      expandedHit: document.elementFromPoint(outsideMarker, centerY) === element,
+    };
+  });
+  expect(metrics.visible).toBe(true);
+  expect(metrics.width).toBeGreaterThan(0);
+  expect(metrics.height).toBeCloseTo(metrics.width);
+  expect(metrics.radius).toBeGreaterThanOrEqual(metrics.width / 2);
+  expect(metrics.distance).toBeLessThanOrEqual(1.5);
+  expect(metrics.horizontalOffset).toBeLessThanOrEqual(1.5);
+  expect(metrics.verticalOffset).toBeLessThanOrEqual(1.5);
+  expect(metrics.gapWidth).toBeGreaterThan(0);
+  if (hitsExpandedArea) {
+    expect(metrics.centerHit).toBe(true);
+    expect(metrics.expandedHit).toBe(true);
+    expect(metrics.gapHit).toBe(true);
+  }
+  return metrics.gap;
+}
+
 /** 将真实 SVG 路径的端点变换到屏幕坐标，避免用 d 字符串推断曲线形态。 */
 async function endpoint(path: Locator, end = true) {
   return path.evaluate((element: SVGPathElement, atEnd) => {
@@ -39,13 +120,15 @@ async function expectEndpoint(path: Locator, point: { x: number; y: number }, en
 }
 
 /** 起点由鼠标真实触发库监听，拖动中只读取预览路径。 */
-async function beginConnection(page: Page, handle: Locator) {
-  const point = await center(handle);
+async function beginConnection(page: Page, handle: Locator, start?: { x: number; y: number }) {
+  const anchor = await center(handle);
+  const point = start ?? anchor;
   await page.mouse.move(point.x, point.y);
   await page.mouse.down();
   await page.mouse.move(point.x + 30, point.y, { steps: 3 });
   const preview = page.locator('.react-flow__connectionline .canvas-flow-edge-path');
   await expect(preview).toBeAttached();
+  await expectEndpoint(preview, anchor, false);
   return preview;
 }
 
@@ -75,10 +158,15 @@ for (const viewport of [
         .toBe(true);
       const output = source.locator('.react-flow__handle[data-handleid="output:image"]');
       const input = target.locator('.react-flow__handle[data-handleid="input:referenceImage"]');
+      const visualInput = target.locator('.flow-node-handle--left');
+      const outputGap = await expectPortMarker(output, true);
+      await expectPortMarker(visualInput, true);
+      await expect(input).toHaveCSS('opacity', '0');
+      await expect(input).toHaveCSS('pointer-events', 'none');
       const targetPoint = await center(target);
       const inputPoint = await center(input);
       const dimensions = await target.boundingBox();
-      const preview = await beginConnection(page, output);
+      const preview = await beginConnection(page, output, outputGap);
       await page.mouse.move(targetPoint.x, targetPoint.y, { steps: 12 });
       await expectEndpoint(preview, inputPoint);
       expect(Math.abs(inputPoint.x - targetPoint.x)).toBeGreaterThan(40);
@@ -95,6 +183,7 @@ for (const viewport of [
       await page.mouse.up();
       const settled = page.locator('.react-flow__edge .canvas-flow-edge-path');
       await expect(settled).toHaveCount(1);
+      await expectEndpoint(settled, await center(output), false);
       await expectEndpoint(settled, inputPoint);
       expect(await target.boundingBox()).toEqual(dimensions);
       await page.keyboard.press('Control+s');
@@ -160,11 +249,10 @@ for (const viewport of [
         const inputPoint = await center(input);
         expect(firstPoint).toEqual(inputPoint);
         expect(lastPoint).toEqual(inputPoint);
-        const preview = await beginConnection(
-          page,
-          source.locator('.react-flow__handle[data-handleid="output:image"]'),
-        );
-        await page.mouse.move(inputPoint.x, inputPoint.y, { steps: 10 });
+        const inputGap = await expectPortMarker(input, true);
+        const output = source.locator('.react-flow__handle[data-handleid="output:image"]');
+        const preview = await beginConnection(page, output);
+        await page.mouse.move(inputGap.x, inputGap.y, { steps: 10 });
         await expectEndpoint(preview, firstPoint);
         await page.screenshot({
           path: testInfo.outputPath('role-magnet-preview.png'),
@@ -177,6 +265,7 @@ for (const viewport of [
         await picker.getByRole('menuitem', { name: /^尾帧/ }).click();
         const settled = page.locator('.react-flow__edge .canvas-flow-edge-path');
         await expect(settled).toHaveCount(1);
+        await expectEndpoint(settled, await center(output), false);
         await expectEndpoint(settled, lastPoint);
         await page.keyboard.press('Control+s');
         await expect.poll(() => scenario.canvas().edges[0]?.targetHandle).toBe('input:lastFrame');
@@ -229,7 +318,10 @@ test('混合媒体从同一个左侧入口接入并保持各自角色', async ({
   await page.goto(`/projects/${connectedIds.project}`);
   const target = page.locator(`.react-flow__node[data-id="${connectedIds.target}"]`);
   await expect(target).toBeVisible({ timeout: 30_000 });
-  await page.getByRole('button', { name: '自动适配缩放', exact: true }).click();
+  await page
+    .locator('.react-flow__controls')
+    .getByRole('button', { name: '自动适配缩放', exact: true })
+    .click();
   const input = target.locator('.flow-node-handle--left');
   await expect(target.locator('.react-flow__handle.connectable.target')).toHaveCount(1);
   const sources = [
@@ -261,25 +353,69 @@ test('混合媒体从同一个左侧入口接入并保持各自角色', async ({
   expect(scenario.errors).toEqual([]);
 });
 
+test('禁用的左输入保持圆标并拒绝从上游拖入', async ({ page, scenario }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const canvas = structuredClone(scenario.canvas());
+  const video = canvas.nodes.find((node) => node.id === connectedIds.target)!;
+  video.data.mode = 'source';
+  await page.route(`**/v1/projects/${connectedIds.project}/canvas`, async (route) => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: { canvas } });
+    await route.fallback();
+  });
+  await page.goto(`/projects/${connectedIds.project}`);
+  const source = page.locator(`.react-flow__node[data-id="${connectedIds.source}"]`);
+  const target = page.locator(`.react-flow__node[data-id="${connectedIds.target}"]`);
+  await expect(source).toBeVisible();
+  await expect(target).toBeVisible();
+  const input = target.locator('.flow-node-handle--left');
+  await expect(input).toHaveAttribute('aria-disabled', 'true');
+  await expect(target.locator('.react-flow__handle.connectable.target')).toHaveCount(0);
+  await expectPortMarker(input);
+
+  const preview = await beginConnection(page, source.locator('.flow-node-handle--right'));
+  const bodyPoint = await center(target);
+  await page.mouse.move(bodyPoint.x, bodyPoint.y, { steps: 10 });
+  await expectEndpoint(preview, bodyPoint);
+  const inputPoint = await center(input);
+  await page.mouse.move(inputPoint.x, inputPoint.y, { steps: 4 });
+  await page.mouse.up();
+  await expect(page.locator('.react-flow__edge')).toHaveCount(0);
+  expect(scenario.submissions).toEqual([]);
+  expect(scenario.errors).toEqual([]);
+});
+
 test.describe('移动端两个连接位置', () => {
   test.use({ viewport: { width: 390, height: 844 } });
 
-  test('输入输出保持左右居中且语义句柄不增加交互入口', async ({ page, scenario }, testInfo) => {
+  test('输入输出外移并保持左右居中，圆标和间隙均可命中', async ({ page, scenario }, testInfo) => {
     await page.goto(`/projects/${connectedIds.project}`);
-    for (const id of [connectedIds.source, connectedIds.target]) {
-      const node = page.locator(`.react-flow__node[data-id="${id}"]`);
+    const source = page.locator(`.react-flow__node[data-id="${connectedIds.source}"]`);
+    const target = page.locator(`.react-flow__node[data-id="${connectedIds.target}"]`);
+    for (const node of [source, target]) {
       await expect(node).toBeVisible({ timeout: 30_000 });
       await expect(node.locator('.flow-node-handle')).toHaveCount(2);
       await expect(node.locator('.react-flow__handle.connectable.target')).toHaveCount(1);
       await expect(node.locator('.react-flow__handle.connectable.source')).toHaveCount(1);
-      const box = (await node.boundingBox())!;
-      const input = await center(node.locator('.flow-node-handle--left'));
-      const output = await center(node.locator('.flow-node-handle--right'));
-      expect(Math.abs(input.x - box.x)).toBeLessThanOrEqual(1.5);
-      expect(Math.abs(output.x - box.x - box.width)).toBeLessThanOrEqual(1.5);
-      expect(Math.abs(input.y - box.y - box.height / 2)).toBeLessThanOrEqual(1.5);
+      const inputHandle = node.locator('.flow-node-handle--left');
+      const outputHandle = node.locator('.flow-node-handle--right');
+      await expectPortMarker(inputHandle, true);
+      await expectPortMarker(outputHandle, true);
+      const input = await center(inputHandle);
+      const output = await center(outputHandle);
       expect(Math.abs(output.y - input.y)).toBeLessThanOrEqual(1.5);
     }
+    const sourceOutput = source.locator('.flow-node-handle--right');
+    const targetInput = target.locator('.flow-node-handle--left');
+    const inputPoint = await center(targetInput);
+    const inputGap = await expectPortMarker(targetInput, true);
+    const preview = await beginConnection(page, sourceOutput);
+    await page.mouse.move(inputGap.x, inputGap.y, { steps: 8 });
+    await expectEndpoint(preview, inputPoint);
+    await page.mouse.up();
+    const settled = page.locator('.react-flow__edge .canvas-flow-edge-path');
+    await expect(settled).toHaveCount(1);
+    await expectEndpoint(settled, await center(sourceOutput), false);
+    await expectEndpoint(settled, inputPoint);
     await page.screenshot({ path: testInfo.outputPath('two-handles-mobile.png'), fullPage: true });
     expect(scenario.submissions).toEqual([]);
     expect(scenario.errors).toEqual([]);

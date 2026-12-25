@@ -4,6 +4,7 @@ import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import {
   DeleteObjectCommand,
+  DeleteObjectsCommand,
   GetObjectCommand,
   HeadObjectCommand,
   ListObjectsV2Command,
@@ -39,11 +40,15 @@ export type VideoPreviewSource = AssetContentSource & {
   sign?: (expiresIn: number) => Promise<string>;
 };
 
+type BlobDeleteFailure = { key: string; error: unknown };
+
 /** Object storage boundary used by asset metadata stores. */
 export interface BlobStore {
   put(key: string, content: Buffer): Promise<void>;
   get(key: string): Promise<Buffer | undefined>;
   delete(key: string): Promise<void>;
+  /** 删除指定键并报告未能删除的对象。 */
+  deleteBatch?(keys: readonly string[]): Promise<BlobDeleteFailure[]>;
   /** 可选的无内容存在性检查；只有对象缺失返回 false，权限及传输错误必须抛出。 */
   exists?(key: string): Promise<boolean>;
   /** 查询对象实际长度；缺失返回 undefined，其它存储错误抛出。 */
@@ -57,6 +62,32 @@ export interface BlobStore {
   ): Promise<string>;
   /** 可选的对象列举能力，供孤儿回收使用；不支持时回收器直接跳过。 */
   list?(prefix: string): AsyncIterable<BlobObjectInfo>;
+}
+
+type BlobDeletionStore = Pick<BlobStore, 'delete' | 'deleteBatch'>;
+
+const S3_DELETE_BATCH_SIZE = 1000;
+const BLOB_DELETE_CONCURRENCY = 16;
+
+async function deleteBlobsIndividually(
+  store: Pick<BlobStore, 'delete'>,
+  keys: readonly string[],
+): Promise<BlobDeleteFailure[]> {
+  const failures: BlobDeleteFailure[] = [];
+  // 副本服务可能只保存原视频。跳过派生键的空闲任务应继续取下一项，避免整组等待慢请求。
+  let next = 0;
+  const worker = async () => {
+    while (next < keys.length) {
+      const key = keys[next++]!;
+      try {
+        await store.delete(key);
+      } catch (error) {
+        failures.push({ key, error });
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(BLOB_DELETE_CONCURRENCY, keys.length) }, worker));
+  return failures;
 }
 
 /** 列举结果中的一条对象；lastModifiedMs 缺失时回收器按新对象处理，不会删除。 */
@@ -173,6 +204,42 @@ export class S3BlobStore implements BlobStore {
 
   async delete(key: string) {
     await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }));
+  }
+
+  async deleteBatch(keys: readonly string[]): Promise<BlobDeleteFailure[]> {
+    const failures: BlobDeleteFailure[] = [];
+    for (let offset = 0; offset < keys.length; offset += S3_DELETE_BATCH_SIZE) {
+      const batch = keys.slice(offset, offset + S3_DELETE_BATCH_SIZE);
+      try {
+        const result = await this.client.send(
+          new DeleteObjectsCommand({
+            Bucket: this.bucket,
+            Delete: { Objects: batch.map((Key) => ({ Key })), Quiet: true },
+          }),
+        );
+        const errors = result.Errors ?? [];
+        const errorsByKey = new Map(errors.map((error) => [error.Key, error]));
+        const unidentifiedError = errors.find(({ Key }) => !Key || !batch.includes(Key));
+        for (const key of batch) {
+          const error = errorsByKey.get(key) ?? unidentifiedError;
+          if (error) failures.push({ key, error });
+        }
+      } catch (error) {
+        const detail = asRecord(error);
+        const status = asRecord(detail?.$metadata)?.httpStatusCode;
+        if (
+          status === 405 ||
+          status === 501 ||
+          detail?.name === 'NotImplemented' ||
+          detail?.name === 'UnsupportedOperation'
+        ) {
+          const fallbackFailures = await deleteBlobsIndividually(this, keys.slice(offset));
+          return failures.concat(fallbackFailures);
+        }
+        for (const key of batch) failures.push({ key, error });
+      }
+    }
+    return failures;
   }
 
   /** 使用 HEAD 选择新旧派生键，避免签名时下载预览；不掩盖权限或网络故障。 */
@@ -397,6 +464,12 @@ export type AssetScope = {
   ownerId?: string;
 };
 
+export type AssetDeletionTarget = {
+  id: string;
+  scope: AssetScope;
+  verifiedOwnership?: AssetOwnership & { projectOwnerId: string | null };
+};
+
 /** 指定源文件、固定版本或派生文件；version 与 derivative 不能同时提供。 */
 export type AssetContentSelector = { version?: number; derivative?: string };
 
@@ -561,6 +634,11 @@ export interface AssetStore {
     input: AuthorizedProjectAssetPageInput,
     options?: AssetListOptions,
   ): Promise<AssetListPage>;
+  /** 仅返回已授权的当前项目，不包含个人资源。旧适配器继续走逐项校验。 */
+  listAuthorizedProjectOnlyPage?(
+    input: AuthorizedProjectAssetPageInput,
+    options?: AssetListOptions,
+  ): Promise<AssetListPage>;
   /** 管理与个人资源库共享的元数据索引，不读取对象内容。 */
   listManagement?(scope?: AssetScope): Promise<ManagementAsset[]>;
   /** 定点读取归属以检查历史资源和项目之间的冲突。 */
@@ -592,6 +670,7 @@ export interface AssetStore {
    */
   getContentSource?(id: string, scope?: AssetScope): Promise<AssetContentSource | undefined>;
   delete(id: string, scope?: AssetScope): Promise<boolean>;
+  deleteBatch?(targets: readonly AssetDeletionTarget[]): Promise<string[]>;
   createVersion(
     assetId: string,
     input: CreateAssetVersionInput,
@@ -1188,7 +1267,7 @@ export class MemoryAssetStore implements AssetStore {
 export type PrismaAssetStoreOptions = {
   blobStore?: BlobStore;
   /** 删除资产时一并清理的辅助对象存储（例如配置 R2 时同步删除本地遗留副本）。 */
-  secondaryBlobStores?: readonly Pick<BlobStore, 'delete'>[];
+  secondaryBlobStores?: readonly BlobDeletionStore[];
   projectId?: string;
   ownerId?: string;
   keyPrefix?: string;
@@ -1198,7 +1277,7 @@ export type PrismaAssetStoreOptions = {
 /** PostgreSQL-backed metadata with bytes stored behind BlobStore. */
 export class PrismaAssetStore implements AssetStore {
   private readonly blobStore: BlobStore;
-  private readonly secondaryBlobStores: readonly Pick<BlobStore, 'delete'>[];
+  private readonly secondaryBlobStores: readonly BlobDeletionStore[];
   private readonly projectId?: string;
   private readonly ownerId?: string;
   private readonly keyPrefix: string;
@@ -1448,20 +1527,34 @@ export class PrismaAssetStore implements AssetStore {
     input: AuthorizedProjectAssetPageInput,
     options: AssetListOptions = {},
   ): Promise<AssetListPage> {
-    assertAuthorizedProjectPageInput(input);
     return this.listPageWhere(
       [
-        {
-          AND: [
-            this.listWhereForScope({ projectId: input.projectId }, options),
-            { OR: [{ ownerId: input.ownerId }, { ownerId: null }] },
-            { project: { is: { ownerId: input.ownerId } } },
-          ],
-        },
+        this.authorizedProjectWhere(input, options),
         this.listWhereForScope({ projectId: null, ownerId: input.ownerId }, options),
       ],
       options,
     );
+  }
+
+  async listAuthorizedProjectOnlyPage(
+    input: AuthorizedProjectAssetPageInput,
+    options: AssetListOptions = {},
+  ): Promise<AssetListPage> {
+    return this.listPageWhere([this.authorizedProjectWhere(input, options)], options);
+  }
+
+  private authorizedProjectWhere(
+    input: AuthorizedProjectAssetPageInput,
+    options: AssetListOptions,
+  ): Prisma.AssetWhereInput {
+    assertAuthorizedProjectPageInput(input);
+    return {
+      AND: [
+        this.listWhereForScope({ projectId: input.projectId }, options),
+        { OR: [{ ownerId: input.ownerId }, { ownerId: null }] },
+        { project: { is: { ownerId: input.ownerId } } },
+      ],
+    };
   }
 
   /** 后台索引只读取数据库元数据，不下载 S3 或本地资源内容。 */
@@ -1592,6 +1685,84 @@ export class PrismaAssetStore implements AssetStore {
     if (!row) return false;
     await this.deleteRowAndObjects(id, row);
     return true;
+  }
+
+  async deleteBatch(targets: readonly AssetDeletionTarget[]): Promise<string[]> {
+    const predicates: Prisma.AssetWhereInput[] = [];
+    for (const { id, scope, verifiedOwnership } of targets) {
+      if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) continue;
+      const predicate: Prisma.AssetWhereInput = { id, ...this.scopeWhere(scope) };
+      if (verifiedOwnership) {
+        const { projectId, ownerId, projectOwnerId } = verifiedOwnership;
+        predicate.AND = {
+          projectId,
+          ownerId,
+          ...(projectId === null ? {} : { project: { is: { ownerId: projectOwnerId } } }),
+        };
+      }
+      predicates.push(predicate);
+    }
+    if (!predicates.length) return [];
+    const where: Prisma.AssetWhereInput = { ...this.scopeWhere(), OR: predicates };
+    const rows = await this.prisma.$transaction(
+      async (transaction) => {
+        const selected = await transaction.asset.findMany({
+          where,
+          select: {
+            id: true,
+            contentKey: true,
+            metadata: true,
+            versions: { select: { contentKey: true, metadata: true } },
+          },
+        });
+        if (!selected.length) return selected;
+        const result = await transaction.asset.deleteMany({
+          where: { ...where, id: { in: selected.map(({ id }) => id) } },
+        });
+        if (result.count !== selected.length) throw new Error('Asset batch deletion conflict');
+        return selected;
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+
+    const managedKeys = new Set<string>();
+    for (const row of rows) {
+      for (const { contentKey, metadata } of [row, ...row.versions]) {
+        for (const key of this.managedKeys(contentKey, metadata)) managedKeys.add(key);
+      }
+    }
+    const keys = [...managedKeys];
+    if (keys.length) {
+      const stores = [this.blobStore, ...this.secondaryBlobStores];
+      await Promise.all(
+        stores.map(async (store, storeIndex) => {
+          let failedObjectCount: number;
+          try {
+            const failures = store.deleteBatch
+              ? await store.deleteBatch(keys)
+              : await deleteBlobsIndividually(store, keys);
+            failedObjectCount = failures.length;
+          } catch {
+            failedObjectCount = keys.length;
+          }
+          // 同一存储只报告一次，避免批量失败刷屏或把 SDK 错误中的私有地址写入日志。
+          if (failedObjectCount) {
+            console.warn('[asset] 批量清理未完全确认，可能留下孤立对象', {
+              storeIndex,
+              failedObjectCount,
+              totalObjectCount: keys.length,
+            });
+          }
+        }),
+      );
+    }
+    // PostgreSQL 返回小写 UUID。沿用请求中的拼写，每个实际删除的资源只确认一次。
+    const deleted = new Set(rows.map(({ id }) => id.toLowerCase()));
+    const confirmed: string[] = [];
+    for (const { id } of targets) {
+      if (deleted.delete(id.toLowerCase())) confirmed.push(id);
+    }
+    return confirmed;
   }
 
   private async deleteRowAndObjects(

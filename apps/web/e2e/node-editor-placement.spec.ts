@@ -109,6 +109,7 @@ async function installFixture(
     if (message.type() === 'error') errors.push(message.text());
   });
   await page.addInitScript(() => {
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
     localStorage.setItem(
       'multimodal-canvas:auth-session',
       JSON.stringify({
@@ -145,6 +146,25 @@ async function installFixture(
           email: 'placement@example.test',
           role: 'user',
           createdAt: project.createdAt,
+        },
+      });
+    if (
+      (method === 'GET' && path === '/v1/account/newapi') ||
+      (method === 'POST' && path === '/v1/account/newapi/sync')
+    )
+      return json(route, {
+        account: {
+          issuer: 'https://newapi.example.test',
+          externalUserId: 'placement-user',
+          status: 'active',
+          groups: [
+            {
+              group: 'synthetic',
+              credentialId: 'synthetic-placement-credential',
+              status: 'active',
+            },
+          ],
+          links: {},
         },
       });
     if (method === 'GET' && path === '/v1/projects') return json(route, { projects: [project] });
@@ -195,7 +215,7 @@ async function installFixture(
   });
   await page.goto(`/projects/${project.id}`);
   await expect(page.locator(nodeSelector)).toBeVisible({ timeout: 20_000 });
-  await expect.poll(() => canvasZoom(page)).toBeCloseTo(1.1, 3);
+  await expect.poll(() => canvasZoom(page)).toBeCloseTo(0.9, 3);
   return { errors, requests };
 }
 
@@ -420,14 +440,36 @@ for (const viewport of [
       await node.click({ position: { x: 90, y: 70 } });
       const quickEditor = page.locator('.quick-editor-overlay .node-quick-editor');
       const input = quickEditor.getByRole('textbox', { name: '提示词', exact: true });
+      const quickPromptHeight = 250;
       await expect(input).toBeVisible();
       await expect(node).toHaveClass(/selected/);
-      await expect(node.locator('.flow-asset-node')).toHaveCSS('border-width', '0px');
+      await expect(node.locator('.flow-asset-node')).toHaveCSS('border-width', '1px');
       await expect(node.locator('.react-flow__resize-control')).toHaveCount(0);
-      const handles = node.locator('.react-flow__handle');
-      expect(await handles.count()).toBeGreaterThan(0);
-      for (const handle of await handles.all()) await expect(handle).toHaveCSS('opacity', '0');
-      await expect.poll(async () => (await promptGeometry(input)).height).toBe(300);
+      const mainHandles = node.locator('.flow-node-handle');
+      await expect(mainHandles).toHaveCount(2);
+      for (const handle of await mainHandles.all()) {
+        await expect(handle).toBeVisible();
+        const markVisible = await handle.evaluate((element) => {
+          const handleStyle = getComputedStyle(element);
+          const mark = getComputedStyle(element, '::after');
+          return (
+            Number(handleStyle.opacity) > 0 &&
+            Number(mark.opacity) > 0 &&
+            mark.content !== 'none' &&
+            mark.content !== 'normal' &&
+            mark.display !== 'none' &&
+            mark.visibility === 'visible'
+          );
+        });
+        expect(markVisible).toBe(true);
+      }
+      const semanticHandles = node.locator('.flow-node-semantic-handle');
+      expect(await semanticHandles.count()).toBeGreaterThan(0);
+      for (const handle of await semanticHandles.all()) {
+        await expect(handle).toHaveCSS('opacity', '0');
+        await expect(handle).toHaveCSS('pointer-events', 'none');
+      }
+      await expect.poll(async () => (await promptGeometry(input)).height).toBe(quickPromptHeight);
       if (!referenced) {
         await input.fill(
           Array.from({ length: 80 }, (_, index) => `Line ${index + 1}: preserve the scene.`).join(
@@ -438,7 +480,7 @@ for (const viewport of [
       await input.click({ position: { x: 30, y: 15 } });
       await expect(input).toBeFocused();
       const focused = await promptGeometry(input);
-      expect(focused.height).toBe(300);
+      expect(focused.height).toBe(quickPromptHeight);
       expect(focused.overflowY).toBe('auto');
       expect(focused.scrollHeight).toBeGreaterThan(focused.clientHeight * 2);
       expect(focused.borderWidth).toBe('0px');
@@ -449,7 +491,7 @@ for (const viewport of [
       await page.mouse.wheel(0, 180);
       await expect.poll(async () => (await promptGeometry(input)).scrollTop).toBeGreaterThan(20);
       expect(await quickEditor.evaluate((element) => element.scrollTop)).toBe(editorScrollTop);
-      expect(await promptGeometry(input)).toMatchObject({ height: 300 });
+      expect(await promptGeometry(input)).toMatchObject({ height: quickPromptHeight });
       const nodeAfter = (await node.boundingBox())!;
       expect(nodeAfter.width).toBe(nodeBefore!.width);
       expect(nodeAfter.height).toBe(nodeBefore!.height);
@@ -458,6 +500,19 @@ for (const viewport of [
       await quickEditor.getByRole('button', { name: '打开完整编辑器', exact: true }).click();
       const dialog = page.getByRole('dialog', { name: '输入面板验收节点 · 编辑设置', exact: true });
       await expect(dialog).toBeVisible();
+      await dialog.evaluate(async (element) => {
+        // 弹窗先挂载，再应用入场动画。等动画生效后只等待弹窗自身的有限动画。
+        await new Promise<void>((resolve) => {
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+        });
+        const entering = element.getAnimations().filter((animation) => {
+          const endTime = animation.effect?.getComputedTiming().endTime;
+          return (
+            Number.isFinite(endTime) && (animation.pending || animation.playState === 'running')
+          );
+        });
+        await Promise.allSettled(entering.map((animation) => animation.finished));
+      });
       const expandedInput = dialog.getByRole('textbox', { name: '提示词', exact: true });
       const dialogHeight = Math.min(viewport.height * 0.6, viewport.height - 280);
       await expect
@@ -513,7 +568,7 @@ for (const viewport of [
       await page.screenshot({ path: testInfo.outputPath('prompt-dialog-fixed-height.png') });
       await dialog.getByRole('button', { name: '关闭编辑器', exact: true }).click();
       await expect(input).toBeVisible();
-      expect(await promptGeometry(input)).toMatchObject({ height: 300 });
+      expect(await promptGeometry(input)).toMatchObject({ height: quickPromptHeight });
       expectIsolated(fixture);
     });
   }

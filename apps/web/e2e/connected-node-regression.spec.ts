@@ -128,7 +128,7 @@ async function waitForConnectedCanvas(page: Page, scenario: ConnectedScenario) {
         .locator('.react-flow__viewport')
         .evaluate((element) => new DOMMatrix(getComputedStyle(element).transform).a),
     )
-    .toBeCloseTo(1.1, 3);
+    .toBeCloseTo(0.9, 3);
   await expect(source).toBeInViewport();
   await expect(target).toBeInViewport();
   expectSourcePreserved(scenario);
@@ -332,6 +332,7 @@ async function handleGeometry(node: Locator) {
       y: rect.y + top,
       width: rect.width - left - right,
       height: rect.height - top - bottom,
+      scaleX,
       handles: [
         ...element.querySelectorAll<HTMLElement>('.flow-node-handle[data-handle-side]'),
       ].map((handle) => {
@@ -346,7 +347,7 @@ async function handleGeometry(node: Locator) {
   });
 }
 
-/** 按绝对定位的 padding box 测量，每侧一个圆心且误差不超过 2px；选中态 3px 边框不算锚点偏移。 */
+/** 按定位容器的内边缘测量外移距离，选中态边框不计入 22px。 */
 async function expectCenteredHandles(node: Locator) {
   const geometry = await handleGeometry(node);
   expect(geometry.handles.map((handle) => handle.side).sort()).toEqual(
@@ -354,10 +355,9 @@ async function expectCenteredHandles(node: Locator) {
   );
   for (const [side, [x, y]] of Object.entries(sideCenters)) {
     const handle = geometry.handles.find((item) => item.side === side)!;
-    expect(
-      Math.abs(handle.x - (geometry.x + geometry.width * x)),
-      `${side} 横向偏移`,
-    ).toBeLessThanOrEqual(2);
+    const outward = side === 'left' ? -1 : 1;
+    const expectedX = geometry.x + geometry.width * x + outward * 22 * geometry.scaleX;
+    expect(Math.abs(handle.x - expectedX), `${side} 横向偏移`).toBeLessThanOrEqual(2);
     expect(
       Math.abs(handle.y - (geometry.y + geometry.height * y)),
       `${side} 纵向偏移`,
@@ -666,9 +666,17 @@ for (const viewport of desktopViewports) {
         await expectCenteredHandles(source);
         for (const mode of ['first_last_frame', 'omni_reference'] as const) {
           if (mode === 'omni_reference') {
-            await editor.getByRole('button', { name: '切换到全能参考', exact: true }).click();
-            await expect(editor.getByText('全能参考', { exact: true })).toBeVisible();
-            await expect(editor.getByRole('combobox', { name: /^生成模式：/ })).toHaveCount(0);
+            await editor.getByRole('combobox', { name: '生成模式：首尾帧', exact: true }).click();
+            await page
+              .getByRole('listbox', { name: '生成模式选项', exact: true })
+              .getByRole('option', { name: /^全能参考/ })
+              .click();
+            const modeSelect = editor.getByRole('combobox', {
+              name: '生成模式：全能参考',
+              exact: true,
+            });
+            await expect(modeSelect).toHaveCount(1);
+            await expect(modeSelect).toBeVisible();
           }
           await expectVideoHandles(target, mode);
           const geometry = await expectCenteredHandles(target);

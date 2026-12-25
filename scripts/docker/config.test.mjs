@@ -173,6 +173,7 @@ test('OSS 视频副本默认关闭，未提供凭据仍可解析配置', () => {
   for (const name of ['api', 'worker']) {
     const runtime = services[name].environment;
     assert.equal(runtime.OSS_VIDEO_ENABLED, 'false');
+    assert.equal(runtime.OSS_CN_ENABLED, 'false');
     for (const key of ['READ_KEY', 'READ_SECRET', 'WRITE_KEY', 'WRITE_SECRET']) {
       assert.ok(!runtime[`OSS_VIDEO_${key}`], `${name} 不应含默认 OSS 凭据`);
     }
@@ -188,7 +189,12 @@ test('启用 OSS 后仅 API 取得读凭据、Worker 取得写凭据，其他服
     OSS_VIDEO_WRITE_KEY: 'synthetic-write-id',
     OSS_VIDEO_WRITE_SECRET: 'synthetic-write-secret',
   };
-  const shared = { OSS_VIDEO_ENABLED: 'true', OSS_VIDEO_BUCKET: 'synthetic-video' };
+  const shared = {
+    OSS_VIDEO_ENABLED: 'true',
+    OSS_VIDEO_BUCKET: 'synthetic-video',
+    OSS_CN_ENABLED: 'true',
+    OSS_CN_BUCKET: 'synthetic-cn',
+  };
   const { services } = compose({ profile: 'server', values: { ...shared, ...read, ...write } });
   assert.ok(services.api && services.worker && services.gateway);
   for (const [name, service] of Object.entries(services)) {
@@ -197,6 +203,13 @@ test('启用 OSS 后仅 API 取得读凭据、Worker 取得写凭据，其他服
     if (name === 'api' || name === 'worker') {
       assert.equal(runtime.OSS_VIDEO_ENABLED, shared.OSS_VIDEO_ENABLED);
       assert.equal(runtime.OSS_VIDEO_BUCKET, shared.OSS_VIDEO_BUCKET);
+      assert.equal(runtime.OSS_CN_ENABLED, 'true');
+      assert.equal(runtime.OSS_CN_BUCKET, 'synthetic-cn');
+      assert.equal(runtime.OSS_CN_REGION, 'cn-hangzhou');
+      assert.equal(runtime.OSS_CN_PREFIX, 'canvas-cn/');
+      assert.equal(runtime.OSS_CN_S3_ENDPOINT, 'https://s3.oss-cn-hangzhou.aliyuncs.com');
+    } else {
+      assert.equal(runtime.OSS_CN_BUCKET, undefined);
     }
     const serialized = JSON.stringify(service);
     for (const [key, value] of Object.entries({ ...read, ...write })) {

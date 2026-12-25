@@ -1,12 +1,75 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DeleteObjectsCommand } from '@aws-sdk/client-s3';
+import type { Prisma } from '@prisma/client';
 import { buildApp } from './fixtures/test-app';
-import { MemoryAssetStore } from './assets';
+import { MemoryAssetStore, PrismaAssetStore, S3BlobStore } from './assets';
+import { queryPrisma, queryRow } from './fixtures/asset-query';
 import { withAssetOwnershipPolicy } from './asset-ownership';
 import { MemoryAuthStore } from './auth-store';
 import { MemoryProjectStore } from './projects';
 import { issueTestSession, TestAuthContext } from './fixtures/auth-session';
 
 afterEach(() => vi.unstubAllEnvs());
+
+it('整页批删共用一次项目核验、事务和对象批次，拒绝冲突归属并按请求顺序回执', async () => {
+  vi.stubEnv('API_JWT_SECRET', 'synthetic-batch-test');
+  vi.stubEnv('API_AUTH_TOKEN', '');
+  const auth = new TestAuthContext();
+  const owner = await auth.session({ email: 'batch-owner@example.test' });
+  const ownerId = owner.user.id;
+  const projects = new MemoryProjectStore();
+  const project = await projects.create({ name: '批量删除' }, { ownerId });
+  const projectReads = vi.spyOn(projects, 'get');
+  const rows = Array.from({ length: 50 }, (_, index) =>
+    queryRow(index, {
+      projectId: project.id,
+      ownerId: index % 2 === 0 ? ownerId : null,
+      versions: [],
+    }),
+  );
+  const conflict = queryRow(50, { projectId: project.id, ownerId: 'another-owner' });
+  const database = queryPrisma([...rows, conflict], {}, new Map([[project.id, ownerId]]));
+  const deleteMany = vi.fn(async ({ where }: Prisma.AssetDeleteManyArgs) => ({
+    count: await database.asset.count({ where }),
+  }));
+  const tx = { asset: { ...database.asset, deleteMany } };
+  const $transaction = vi.fn((callback: (client: typeof tx) => Promise<unknown>) => callback(tx));
+  const blobStore = new S3BlobStore('synthetic-bucket');
+  const send = vi.fn(async (_command: DeleteObjectsCommand) => ({}));
+  Object.assign(blobStore, { client: { send } });
+  const assetStore = new PrismaAssetStore({ ...tx, $transaction } as never, { blobStore });
+  const batch = vi.spyOn(assetStore, 'deleteBatch');
+  const app = buildApp({ logger: false, assetStore, projectStore: projects, ...auth.appOptions });
+  try {
+    const ids = rows.map(({ id }) => id).reverse();
+    const response = await app.inject({
+      method: 'POST',
+      url: '/v1/assets/batch-delete',
+      headers: { authorization: `Bearer ${owner.accessToken}` },
+      payload: { assetIds: [conflict.id, ...ids, ids[0], 'missing'] },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({
+      deletedAssetIds: ids,
+      missingAssetIds: [conflict.id, 'missing'],
+    });
+    expect(projectReads).toHaveBeenCalledTimes(1);
+    expect(batch).toHaveBeenCalledTimes(1);
+    expect(batch.mock.calls[0]![0].map(({ id }) => id)).toEqual(ids);
+    expect(batch.mock.calls[0]![0][0]).toMatchObject({
+      scope: { projectId: project.id },
+      verifiedOwnership: { ownerId: null, projectId: project.id, projectOwnerId: ownerId },
+    });
+    expect($transaction).toHaveBeenCalledTimes(1);
+    expect(deleteMany).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(1);
+    const command = send.mock.calls[0]![0];
+    expect(command).toBeInstanceOf(DeleteObjectsCommand);
+    expect(command.input.Delete!.Objects).toHaveLength(500);
+  } finally {
+    await app.close();
+  }
+});
 
 describe('历史项目资源的受约束授权读取', () => {
   it('只有明确属于当前用户的项目可接续空 owner 资源，不能扩大已有项目或个人资源范围', async () => {
