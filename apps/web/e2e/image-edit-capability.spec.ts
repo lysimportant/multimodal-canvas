@@ -58,6 +58,7 @@ test.describe('图片编辑能力可见性（只读）', () => {
     // 2) 画布上确认编辑节点可以运行（但不点击）。
     await page.addInitScript((value) => {
       window.localStorage.setItem('multimodal-canvas:auth-session', JSON.stringify(value));
+      window.localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
     }, session);
     const projectResponse = await page.request.post('/v1/projects', {
       data: { name: `能力可见性验收 ${Date.now()}` },
@@ -67,6 +68,8 @@ test.describe('图片编辑能力可见性（只读）', () => {
 
     await page.setViewportSize({ width: 1800, height: 1100 });
     await page.goto(`/projects/${project.id}`);
+    await expect(page.getByRole('button', { name: '打开项目集合' })).toBeEnabled();
+    await page.getByRole('button', { name: '展开资源栏', exact: true }).click();
 
     const fileName = `capability-check-${Date.now()}.png`;
     await page.locator('.resource-panel input[type="file"]').setInputFiles({
@@ -82,14 +85,9 @@ test.describe('图片编辑能力可见性（只读）', () => {
     ).toBeVisible({
       timeout: 60_000,
     });
-    await page
-      .getByRole('button', { name: `添加 ${fileName} 到画布` })
-      .first()
-      .click();
-
-    const sourceNode = page
-      .locator('.react-flow__node')
-      .filter({ has: page.getByRole('group', { name: `节点操作：${fileName}` }) });
+    const sourceNode = page.locator('.react-flow__node').filter({
+      has: page.getByRole('button', { name: `编辑节点名称：${fileName}`, exact: true }),
+    });
     await expect(sourceNode).toHaveCount(1, { timeout: 30_000 });
     await sourceNode.click();
     const editor = page.getByRole('region', { name: /生成设置$/ });

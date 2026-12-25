@@ -1483,7 +1483,7 @@ export const openApiDocument = {
         responses: {
           '201': response('Direct upload completed', envelope('asset', assetSchema)),
           '400': response('Integrity validation failed', errorSchema),
-          '404': response('Upload not found', errorSchema),
+          '404': response('Upload not found or project unavailable', errorSchema),
           '409': response('Upload metadata or content is not ready', errorSchema),
           '410': response('Upload session expired; upload again (upload_expired)', errorSchema),
           '413': response('File exceeds the 512 MB upload limit (upload_too_large)', errorSchema),
@@ -2770,6 +2770,13 @@ export const openApiDocument = {
           mimeType: { type: 'string' },
           sizeBytes: { type: 'integer', minimum: 1, maximum: 536870912 },
           sha256: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+          projectId: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 512,
+            pattern: '\\S',
+            description: 'Project to associate with the upload. Omit to create a personal asset.',
+          },
         },
         additionalProperties: false,
       },

@@ -41,9 +41,10 @@ appSettingsStore.replaceModels([
   },
 ]);
 const appRunService = new MemoryRunService();
+const appAssetStore = new MemoryAssetStore();
 const app = buildApp({
   logger: false,
-  assetStore: new MemoryAssetStore(),
+  assetStore: appAssetStore,
   settingsStore: appSettingsStore,
   runService: appRunService,
 });
@@ -263,6 +264,28 @@ describe('OpenAPI endpoint', () => {
       additionalProperties: false,
     });
     expect(runSchema.properties.result).toMatchObject({ additionalProperties: false });
+  });
+
+  it('documents project attribution as optional for direct upload completion', async () => {
+    const response = await app.inject({ method: 'GET', url: '/documentation/json' });
+
+    expect(response.statusCode).toBe(200);
+    const { paths, components } = response.json();
+    const completion = paths['/v1/assets/uploads/complete'].post;
+    expect(completion.requestBody.content['application/json'].schema).toEqual({
+      $ref: '#/components/schemas/UploadCompletion',
+    });
+    expect(completion.responses['404'].description).toBe('Upload not found or project unavailable');
+    const schema = components.schemas.UploadCompletion;
+    expect(schema.required).not.toContain('projectId');
+    expect(schema.additionalProperties).toBe(false);
+    expect(schema.properties.projectId).toMatchObject({
+      type: 'string',
+      minLength: 1,
+      maxLength: 512,
+      pattern: '\\S',
+      description: expect.stringContaining('personal asset'),
+    });
   });
 });
 
@@ -880,12 +903,92 @@ describe('asset endpoints', () => {
       },
     });
     expect(complete.statusCode).toBe(201);
-    expect(complete.json().asset).toMatchObject({
+    const { asset } = complete.json();
+    expect(asset).toMatchObject({
       name: 'direct.txt',
       mediaType: 'text',
       sha256: digest,
       tags: ['direct'],
     });
+    expect(await appAssetStore.getOwnership(asset.id)).toMatchObject({ projectId: null });
+  });
+
+  it('completes a direct upload in an owned project and isolates it from other projects', async () => {
+    vi.stubEnv('API_JWT_SECRET', 'project-upload-test-secret');
+    const auth = new TestAuthContext();
+    const assetStore = new MemoryAssetStore();
+    const projectStore = new MemoryProjectStore();
+    const scopedApp = buildApp({ logger: false, assetStore, projectStore, ...auth.appOptions });
+    try {
+      const owner = await auth.session({ email: 'upload-owner@example.test' });
+      const other = await auth.session({ email: 'other-upload-owner@example.test' });
+      const scope = { ownerId: owner.user.id };
+      const headers = { authorization: `Bearer ${owner.accessToken}` };
+      const project = await projectStore.create({ name: 'Upload target' }, scope);
+      const unrelated = await projectStore.create({ name: 'Unrelated project' }, scope);
+      const forbidden = await projectStore.create(
+        { name: 'Another owner project' },
+        { ownerId: other.user.id },
+      );
+      const content = Buffer.from('project upload payload');
+      const metadata = {
+        name: 'project-upload.txt',
+        mimeType: 'text/plain',
+        sizeBytes: content.byteLength,
+        sha256: createHash('sha256').update(content).digest('hex'),
+      };
+      const init = await scopedApp.inject({
+        method: 'POST',
+        url: '/v1/assets/uploads/init',
+        headers,
+        payload: metadata,
+      });
+      expect(init.statusCode).toBe(201);
+      const upload = init.json();
+      const put = await scopedApp.inject({
+        method: 'PUT',
+        url: upload.uploadUrl,
+        headers: { ...headers, 'content-type': 'application/octet-stream' },
+        payload: content,
+      });
+      expect(put.statusCode).toBe(204);
+
+      const complete = (projectId: string) =>
+        scopedApp.inject({
+          method: 'POST',
+          url: upload.completeUrl,
+          headers,
+          payload: { uploadId: upload.uploadId, ...metadata, projectId },
+        });
+      expect((await complete('  ')).statusCode).toBe(400);
+      for (const projectId of [forbidden.id, '00000000-0000-4000-8000-000000000000']) {
+        const response = await complete(projectId);
+        expect(response.statusCode).toBe(404);
+        expect(response.json()).toEqual({ error: 'project not found' });
+      }
+      expect(await assetStore.count()).toBe(0);
+
+      const response = await complete(project.id);
+      expect(response.statusCode).toBe(201);
+      const { asset } = response.json();
+      expect(await assetStore.getOwnership(asset.id)).toEqual({ ...scope, projectId: project.id });
+
+      const list = (projectId: string) =>
+        scopedApp.inject({
+          method: 'GET',
+          url: `/v1/assets?projectId=${encodeURIComponent(projectId)}&scope=project`,
+          headers,
+        });
+      const owned = await list(project.id);
+      expect(owned.statusCode).toBe(200);
+      expect(owned.json()).toMatchObject({ assets: [{ id: asset.id }], total: 1 });
+      const isolated = await list(unrelated.id);
+      expect(isolated.statusCode).toBe(200);
+      expect(isolated.json()).toMatchObject({ assets: [], total: 0 });
+    } finally {
+      await scopedApp.close();
+      vi.unstubAllEnvs();
+    }
   });
 
   it('rejects direct upload bytes whose digest differs from initialization', async () => {

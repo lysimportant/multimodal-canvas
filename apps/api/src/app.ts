@@ -4526,6 +4526,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         mimeType: z.string().min(1),
         sizeBytes: z.number().int().positive(),
         sha256: z.string().regex(/^[a-f0-9]{64}$/i),
+        projectId: z.string().trim().min(1).max(512).optional(),
       })
       .strict()
       .safeParse(request.body);
@@ -4550,6 +4551,17 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       return reply
         .code(409)
         .send({ error: 'upload completion metadata does not match initialization' });
+    }
+    const { projectId } = result.data;
+    if (projectId !== undefined) {
+      const project = await projectStore
+        .get(projectId, projectScope(requestPrincipals, request))
+        .catch((error: unknown) => {
+          // Prisma rejects malformed UUIDs before it can return a missing project.
+          if (isErrorCode(error) && error.code === 'P2023') return undefined;
+          throw error;
+        });
+      if (!project) return reply.code(404).send({ error: 'project not found' });
     }
     const content = await uploadSessionStore.getContent(upload.uploadId, scope);
     if (!content) return reply.code(409).send({ error: 'upload content is not ready' });
@@ -4582,6 +4594,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       mimeType: upload.mimeType,
       content,
       tags: upload.tags,
+      ...(projectId !== undefined ? { projectId } : {}),
       ...(derivatives ? { derivatives } : {}),
       ...(metadata ? { metadata } : {}),
       ...ownerInput(requestPrincipals, request),

@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
-import { CANVAS_NODE_STACK_OFFSET_X, CANVAS_NODE_STACK_OFFSET_Y } from '@multimodal-canvas/domain';
+import {
+  CANVAS_NODE_CARD_GAP,
+  CANVAS_NODE_STACK_OFFSET_X,
+  CANVAS_NODE_STACK_OFFSET_Y,
+} from '@multimodal-canvas/domain';
 import {
   DEFAULT_NODE_FLOW_HEIGHT,
   DEFAULT_NODE_FLOW_WIDTH,
@@ -11,6 +15,7 @@ import {
   getNextElevatedNodeZIndex,
   getToolbarCanvasNodePosition,
   getNodePlacementRightOf,
+  placeUploadedCanvasNode,
 } from './canvas-position';
 
 const imageDimensions = { width: 400, height: 266 };
@@ -95,6 +100,55 @@ describe('new node placement', () => {
   it('elevates new nodes above existing zIndex values', () => {
     expect(getNextElevatedNodeZIndex([])).toBe(NEW_NODE_BASE_Z_INDEX);
     expect(getNextElevatedNodeZIndex([{ zIndex: undefined }, { zIndex: 12 }])).toBe(13);
+  });
+});
+
+describe('上传节点就近排布', () => {
+  const textDimensions = { width: 320, height: 200 };
+  const fallback = { x: 80, y: 80 };
+
+  it('手机视口围绕已有图片依次放下文字和图片，使用占位卡的真实高度', () => {
+    const zoom = 0.85;
+    const viewport = { left: 0, top: 0, width: 390 / zoom, height: (844 - 64) / zoom };
+    const source = {
+      ...imageDimensions,
+      position: {
+        x: (viewport.width - imageDimensions.width) / 2,
+        y: (viewport.height - imageDimensions.height) / 2,
+      },
+    };
+    const options = { viewport, fallback, verticalFirst: true };
+    const text = placeUploadedCanvasNode({
+      ...options,
+      dimensions: textDimensions,
+      existing: [source],
+    });
+    const image = placeUploadedCanvasNode({
+      ...options,
+      dimensions: imageDimensions,
+      existing: [source, { ...textDimensions, position: text }],
+    });
+
+    expect(text.y + textDimensions.height + NEW_NODE_VERTICAL_GAP).toBeCloseTo(source.position.y);
+    expect(image.y).toBeCloseTo(source.position.y + source.height + NEW_NODE_VERTICAL_GAP);
+    expect(text.y).toBeGreaterThanOrEqual(viewport.top);
+    expect(image.y + imageDimensions.height).toBeLessThanOrEqual(viewport.height);
+    expect(text.x).toBeGreaterThanOrEqual(viewport.left);
+    expect(text.x + textDimensions.width).toBeLessThanOrEqual(viewport.width);
+    expect(image.x).toBeGreaterThanOrEqual(viewport.left);
+    expect(image.x + imageDimensions.width).toBeLessThanOrEqual(viewport.width);
+  });
+
+  it('桌面左右都有空位时先尝试已有图片右边缘', () => {
+    const source = { ...imageDimensions, position: { x: 450, y: 245 } };
+    const text = placeUploadedCanvasNode({
+      dimensions: textDimensions,
+      existing: [source],
+      viewport: { left: 0, top: 0, width: 1300, height: 780 },
+      fallback,
+      verticalFirst: false,
+    });
+    expect(text.x).toBe(source.position.x + source.width + CANVAS_NODE_CARD_GAP);
   });
 });
 

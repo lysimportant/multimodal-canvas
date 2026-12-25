@@ -20,6 +20,8 @@ type Project = {
   updatedAt: string;
 };
 
+type BrowserAsset = Asset & { projectId?: string };
+
 type AiSettings = {
   defaultModels: Record<string, string | ModelSelection | null>;
   timeoutMs: number;
@@ -48,6 +50,17 @@ const validPng = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
   'base64',
 );
+const personalAsset: BrowserAsset = {
+  id: 'asset-personal-library',
+  name: 'personal.png',
+  mediaType: 'image',
+  mimeType: 'image/png',
+  contentUrl: '/v1/assets/asset-personal-library/content',
+  sizeBytes: validPng.byteLength,
+  latestVersion: 1,
+  status: 'ready',
+  tags: [],
+};
 const validWebm = Buffer.from(
   'GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQRChYECGFOAZwEAAAAAAAHLEU2bdLlNu4tTq4QVSalmU6yBbk27i1OrhBZUrmtTrIGTTbuLU6uEH0O2dVOsgcFNu4xTq4QcU7trU6yCAbnsrgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmoCrXsYMPQkBEiYRDVcMSTYCGQ2hyb21lV0GGQ2hyb21lFlSua6mup9eBAXPFh2qkl4hJb02DgQFV7oEBhoVWX1ZQOOCKsIEQuoEQU8CBAR9DtnUBAAAAAAAA7OeBAKDdobKBAAAAcAIAnQEqEAAQAAAHCIWFiJmEiAEkEBOtUBBl8CT+/znG/3BmfV2OH9zY5xbIYHWhpqak7oEBpZ8QAgCdASoQABAAAAcIhYWImYSIASQQAGBrAP7/uoMAoLehloEAjgDRAQAAEAkgAMAAwsF/oABAAAB1oZmml+6BAaWS0QEAABAJIADAAMLBf6AAQAAA+4EAoM+hroEA1QARAgAAEAkgAMA6QEGfMZ+YACAA/v2BkP/PzO7cX9Vv/0TX9E1/RNf/Q3B1oZmml+6BAaWS0QEAABAJIADAAMLBf6AAQAAA+4GOHFO7a427i7OBALeG94EB8YHB',
   'base64',
@@ -93,7 +106,11 @@ async function json(route: Route, body: unknown, status = 200) {
 }
 
 /** 内存 Mock 覆盖业务读写；未声明接口立即 abort，并记入调用方的错误列表。 */
-async function mockApi(target: Pick<Page, 'route'>, errors: string[] = []) {
+async function mockApi(
+  target: Pick<Page, 'route'>,
+  errors: string[] = [],
+  initialAssets: BrowserAsset[] = [],
+) {
   let settings: AiSettings = {
     defaultModels: {},
     timeoutMs: 900_000,
@@ -125,7 +142,7 @@ async function mockApi(target: Pick<Page, 'route'>, errors: string[] = []) {
     },
   ];
 
-  const assets: Asset[] = [];
+  const assets = [...initialAssets];
   const accountModels = models.map((model) => ({
     ...model,
     group: 'alpha',
@@ -185,7 +202,7 @@ async function mockApi(target: Pick<Page, 'route'>, errors: string[] = []) {
       ? output.body.byteLength
       : Buffer.byteLength(output.body, 'utf8');
     generatedContent.set(contentUrl, { contentType: output.contentType, body: output.body });
-    const resultAsset: Asset = {
+    const resultAsset: BrowserAsset = {
       id: resultAssetId,
       name: `generated-${mediaType}.${output.extension}`,
       mediaType,
@@ -194,6 +211,7 @@ async function mockApi(target: Pick<Page, 'route'>, errors: string[] = []) {
       status: 'ready',
       contentUrl,
       tags: ['generated'],
+      projectId: project.id,
     };
     const existingAssetIndex = assets.findIndex((asset) => asset.id === resultAssetId);
     if (existingAssetIndex >= 0) assets.splice(existingAssetIndex, 1);
@@ -273,7 +291,11 @@ async function mockApi(target: Pick<Page, 'route'>, errors: string[] = []) {
     }
 
     if (request.method() === 'GET' && path === '/v1/assets') {
-      await json(route, { assets });
+      const visibleAssets =
+        url.searchParams.get('scope') === 'project'
+          ? assets.filter((asset) => asset.projectId === url.searchParams.get('projectId'))
+          : assets;
+      await json(route, { assets: visibleAssets });
       return;
     }
     if (request.method() === 'POST' && path === '/v1/assets/uploads/init') {
@@ -305,22 +327,25 @@ async function mockApi(target: Pick<Page, 'route'>, errors: string[] = []) {
         mimeType?: string;
         sizeBytes?: number;
         sha256?: string;
+        projectId?: string;
       };
       if (!metadata) {
         await json(route, { error: '上传会话不存在' }, 404);
         return;
       }
       const assetId = `asset-${uploadSequence}-${assets.length + 1}`;
-      const asset: Asset = {
+      const asset: BrowserAsset = {
         id: assetId,
         name: body.name ?? metadata.name,
         mediaType: assetMediaType(body.mimeType ?? metadata.mimeType),
         mimeType: body.mimeType ?? metadata.mimeType,
         sizeBytes: body.sizeBytes ?? metadata.sizeBytes,
         sha256: body.sha256 ?? metadata.sha256,
+        latestVersion: 1,
         status: 'ready',
         contentUrl: `/v1/assets/${assetId}/content`,
         tags: [],
+        projectId: body.projectId,
       };
       pendingUploads.delete(uploadId);
       const bytes = uploadedBytes.get(uploadId);
@@ -335,11 +360,17 @@ async function mockApi(target: Pick<Page, 'route'>, errors: string[] = []) {
         url: `${path.replace('/access-url', '/content')}?access_token=synthetic-preview`,
       });
     }
+    const assetPath =
+      /^\/v1\/assets\/([^/]+)(?:\/versions\/([1-9]\d*))?\/(?:content|derivatives\/thumbnail)$/.exec(
+        path,
+      );
+    const asset = assetPath ? assets.find((item) => item.id === assetPath[1]) : undefined;
     if (
       request.method() === 'GET' &&
-      /^\/v1\/assets\/[^/]+\/(?:content|derivatives\/thumbnail)$/.test(path)
+      assetPath &&
+      (!assetPath[2] || asset?.latestVersion === Number(assetPath[2]))
     ) {
-      const contentPath = path.replace('/derivatives/thumbnail', '/content');
+      const contentPath = `/v1/assets/${assetPath[1]}/content`;
       const generated = generatedContent.get(contentPath);
       if (generated) {
         await route.fulfill({
@@ -349,7 +380,6 @@ async function mockApi(target: Pick<Page, 'route'>, errors: string[] = []) {
         });
         return;
       }
-      const asset = assets.find((item) => item.contentUrl === contentPath);
       const body =
         asset?.mediaType === 'image'
           ? validPng
@@ -904,6 +934,30 @@ function nodeByLabel(page: Page, label: string) {
   return page.locator('.flow-asset-node').filter({
     has: page.getByRole('button', { name: `编辑节点名称：${label}`, exact: true }),
   });
+}
+
+function waitForCanvasResponse(page: Page, method: 'GET' | 'PATCH') {
+  return page.waitForResponse(
+    (response) =>
+      response.request().method() === method &&
+      new URL(response.url()).pathname === `/v1/projects/${project.id}/canvas` &&
+      response.ok(),
+  );
+}
+
+async function openCanvasResourcePanel(page: Page, mobile = false) {
+  await page.addInitScript(() => {
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
+  });
+  const loaded = waitForCanvasResponse(page, 'GET');
+  await page.goto(projectPath);
+  await loaded;
+  await expect(page.getByRole('region', { name: '工作流画布' })).toBeVisible();
+  await expect(nodeByLabel(page, '图片生成节点')).toBeVisible();
+  await page
+    .getByRole('button', { name: mobile ? '打开全部资源' : '展开资源栏', exact: true })
+    .click();
+  await expect(page.getByRole('button', { name: '上传资源', exact: true })).toBeEnabled();
 }
 
 /** 使用当前外观入口切换主题，并关闭浮层以恢复画布操作。 */
@@ -1849,8 +1903,7 @@ test('supports theme/sidebar controls, node body connections, and stable node di
   page,
 }) => {
   await page.setViewportSize({ width: 1800, height: 1000 });
-  await page.goto(projectPath);
-  await page.getByRole('button', { name: '展开资源栏', exact: true }).click();
+  await openCanvasResourcePanel(page);
 
   await page.getByRole('button', { name: '新建图片生成节点' }).click();
   await page.locator('.resource-panel input[type="file"]').setInputFiles({
@@ -1862,7 +1915,6 @@ test('supports theme/sidebar controls, node body connections, and stable node di
     .locator('.asset-card')
     .filter({ has: page.getByRole('button', { name: '预览 body-reference.png', exact: true }) });
   await expect(assetCard).toBeVisible();
-  await assetCard.getByRole('button', { name: '添加 body-reference.png 到画布' }).click();
   await expect
     .poll(() =>
       nodeByLabel(page, 'body-reference.png')
@@ -2110,37 +2162,121 @@ test('settings are truly modal and contained on desktop and narrow viewports', a
   }
 });
 
-test('uploads an asset and adds it to the workflow canvas with the add button', async ({
-  page,
-}) => {
-  await page.goto(projectPath);
+for (const [device, width] of [
+  ['桌面', 1440],
+  ['手机', 390],
+] as const) {
+  test(`项目内上传自动添加来源节点并在刷新后恢复（${device}）`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await mockApi(page, unexpectedRequests.get(page), [personalAsset]);
+    const mobile = device === '手机';
+    await openCanvasResourcePanel(page, mobile);
 
-  await page.locator('.resource-panel input[type="file"]').setInputFiles({
-    name: 'story.txt',
-    mimeType: 'text/plain',
-    buffer: Buffer.from('A short story reference.'),
+    const projectOnly = page.getByRole('checkbox', { name: '仅显示当前项目资源' });
+    const personalPreview = page.getByRole('button', { name: `预览 ${personalAsset.name}` });
+    await expect(projectOnly).toBeChecked();
+    await expect(personalPreview).toHaveCount(0);
+
+    const files = [
+      {
+        name: 'story.txt',
+        mimeType: 'text/plain',
+        buffer: Buffer.from('A short story reference.'),
+      },
+      { name: 'reference.png', mimeType: 'image/png', buffer: validPng },
+    ];
+    const sourceNodes = page.locator('.flow-asset-node:not(.flow-generate-node)');
+    await expect(page.locator('.flow-generate-node')).toHaveCount(1);
+    await expect(sourceNodes).toHaveCount(0);
+    const viewport = page.locator('.react-flow__viewport');
+    const transformBeforeUpload = await viewport.evaluate(
+      (element) => getComputedStyle(element).transform,
+    );
+
+    const saved = waitForCanvasResponse(page, 'PATCH');
+    await page.locator('.resource-panel input[type="file"]').setInputFiles(files);
+    await expect(
+      page.getByText(`${files.length} 个资源已加入项目并添加到画布`, { exact: true }),
+    ).toBeVisible();
+    await expect(sourceNodes).toHaveCount(files.length);
+    if (mobile) {
+      await expect(page.getByRole('dialog', { name: '全部资源' })).toBeHidden();
+    }
+    const { canvas } = (await (await saved).json()) as { canvas: CanvasDocument };
+    await expect(viewport).toHaveCSS('transform', transformBeforeUpload);
+    await expect(page.locator('.node-quick-editor')).toHaveCount(0);
+    for (const { name } of files) await expect(nodeByLabel(page, name)).toBeInViewport();
+    if (mobile) {
+      await page.getByRole('button', { name: '打开全部资源', exact: true }).click();
+    }
+    for (const { name } of files) {
+      await expect(page.getByRole('button', { name: `预览 ${name}`, exact: true })).toBeVisible();
+    }
+    const savedSources = canvas.nodes.filter((node) => node.data.mode === 'source');
+    expect(savedSources.map((node) => node.data.label)).toEqual(files.map((file) => file.name));
+
+    await expect(personalPreview).toHaveCount(0);
+    await projectOnly.uncheck();
+    await expect(personalPreview).toBeVisible();
+    await projectOnly.check();
+    await expect(personalPreview).toHaveCount(0);
+    if (mobile) {
+      await page.getByRole('button', { name: '关闭全部资源', exact: true }).click();
+      await expect(page.getByRole('dialog', { name: '全部资源' })).toBeHidden();
+    } else {
+      const undoSaved = waitForCanvasResponse(page, 'PATCH');
+      await page.getByRole('button', { name: '节点工具', exact: true }).hover();
+      await page.getByRole('button', { name: '画布撤销', exact: true }).click();
+      await expect(sourceNodes).toHaveCount(0);
+      await expect(page.locator('.flow-generate-node')).toHaveCount(1);
+      for (const { name } of files) {
+        await expect(page.getByRole('button', { name: `预览 ${name}`, exact: true })).toBeVisible();
+      }
+      await undoSaved;
+
+      const redoSaved = waitForCanvasResponse(page, 'PATCH');
+      await page.getByRole('button', { name: '节点工具', exact: true }).hover();
+      await page.getByRole('button', { name: '画布重做', exact: true }).click();
+      await expect(sourceNodes).toHaveCount(files.length);
+      await redoSaved;
+    }
+
+    const restored = waitForCanvasResponse(page, 'GET');
+    await page.reload();
+    const { canvas: restoredCanvas } = (await (await restored).json()) as {
+      canvas: CanvasDocument;
+    };
+    expect(
+      restoredCanvas.nodes.filter((node) => node.data.mode === 'source').map((node) => node.id),
+    ).toEqual(savedSources.map((node) => node.id));
+    await expect(sourceNodes).toHaveCount(files.length);
+    for (const { name } of files) await expect(nodeByLabel(page, name)).toBeVisible();
   });
+}
 
+test('资源卡片拖入画布不复制来源节点，仍可手动添加', async ({ page }) => {
+  await mockApi(page, unexpectedRequests.get(page), [{ ...personalAsset, projectId: project.id }]);
+  await openCanvasResourcePanel(page);
+  const sourceNodes = page.locator('.flow-asset-node:not(.flow-generate-node)');
   const assetCard = page
     .locator('.asset-card')
-    .filter({ has: page.getByRole('button', { name: '预览 story.txt', exact: true }) });
+    .filter({ has: page.getByRole('button', { name: `预览 ${personalAsset.name}`, exact: true }) });
   await expect(assetCard).toBeVisible();
-  await expect(page.getByRole('status').filter({ hasText: '1 个资源已加入项目' })).toBeVisible();
-
+  await expect(sourceNodes).toHaveCount(0);
   await assetCard.dragTo(page.locator('.canvas-area'));
-  await expect(page.locator('.flow-asset-node')).toHaveCount(0);
-
-  await page.getByRole('button', { name: '添加 story.txt 到画布' }).click();
-  await expect(page.locator('.flow-asset-node')).toHaveCount(1);
-  await expect(nodeByLabel(page, 'story.txt')).toBeVisible();
+  await expect(sourceNodes).toHaveCount(0);
+  await assetCard.getByRole('button', { name: `添加 ${personalAsset.name} 到画布` }).click();
+  await expect(sourceNodes).toHaveCount(1);
+  await expect(nodeByLabel(page, personalAsset.name)).toBeVisible();
 });
 
 test('connects three image references to one video generation node', async ({ page }) => {
   await page.setViewportSize({ width: 1800, height: 1400 });
-  await page.goto(projectPath);
-  await page.getByRole('button', { name: '展开资源栏', exact: true }).click();
+  await openCanvasResourcePanel(page);
 
-  for (const name of ['character.png', 'style.png', 'frame.png']) {
+  const names = ['character.png', 'style.png', 'frame.png'];
+  const sourceNodes = page.locator('.flow-asset-node:not(.flow-generate-node)');
+  for (const [index, name] of names.entries()) {
     await page.locator('.resource-panel input[type="file"]').setInputFiles({
       name,
       mimeType: 'image/png',
@@ -2151,16 +2287,15 @@ test('connects three image references to one video generation node', async ({ pa
         .locator('.asset-card')
         .filter({ has: page.getByRole('button', { name: `预览 ${name}`, exact: true }) }),
     ).toBeVisible();
+    await expect(sourceNodes).toHaveCount(index + 1);
   }
 
   await page.getByRole('button', { name: '新建视频生成节点' }).click();
   await expectOmniOnly(page.locator('.node-quick-editor'));
   const videoNode = nodeByLabel(page, '视频生成节点');
   await expect(videoNode).toHaveCount(1);
-  const sourceNodes = page.locator('.flow-asset-node:not(.flow-generate-node)');
   await moveNode(page, videoNode, 1100, 500);
-  for (const [index, name] of ['character.png', 'style.png', 'frame.png'].entries()) {
-    await page.getByRole('button', { name: `添加 ${name} 到画布` }).click();
+  for (const [index, name] of names.entries()) {
     await expect
       .poll(() =>
         nodeByLabel(page, name)
@@ -2169,7 +2304,6 @@ test('connects three image references to one video generation node', async ({ pa
       )
       .toBe(1);
     await moveNode(page, nodeByLabel(page, name), 180, 120 + index * 400);
-    await expect(sourceNodes).toHaveCount(index + 1);
   }
 
   await focusCanvas(page);
@@ -2286,8 +2420,7 @@ test('connects mixed text, image, and audio references to one video generation n
   page,
 }) => {
   await page.setViewportSize({ width: 1800, height: 1400 });
-  await page.goto(projectPath);
-  await page.getByRole('button', { name: '展开资源栏', exact: true }).click();
+  await openCanvasResourcePanel(page);
 
   const references = [
     {
@@ -2300,27 +2433,26 @@ test('connects mixed text, image, and audio references to one video generation n
     { name: 'voice-track.wav', mimeType: 'audio/wav', buffer: validWav, role: 'audioTrack' },
   ] as const;
 
-  for (const reference of references) {
+  const sourceNodes = page.locator('.flow-asset-node:not(.flow-generate-node)');
+  for (const [index, reference] of references.entries()) {
     await page.locator('.resource-panel input[type="file"]').setInputFiles(reference);
     await expect(
       page
         .locator('.asset-card')
         .filter({ has: page.getByRole('button', { name: `预览 ${reference.name}`, exact: true }) }),
     ).toBeVisible();
+    await expect(sourceNodes).toHaveCount(index + 1);
   }
 
   await page.getByRole('button', { name: '新建视频生成节点' }).click();
   await expectOmniOnly(page.locator('.node-quick-editor'));
   const videoNode = nodeByLabel(page, '视频生成节点');
   await expect(videoNode).toHaveCount(1);
-  const sourceNodes = page.locator('.flow-asset-node:not(.flow-generate-node)');
   // 视频节点放在来源右侧，避免图片卡片遮挡统一左侧输入口。
   await moveNode(page, videoNode, 1100, 500);
 
   for (const [index, reference] of references.entries()) {
-    await page.getByRole('button', { name: `添加 ${reference.name} 到画布` }).click();
     await moveNode(page, nodeByLabel(page, reference.name), 180, 120 + index * 400);
-    await expect(sourceNodes).toHaveCount(index + 1);
   }
 
   await focusCanvas(page);

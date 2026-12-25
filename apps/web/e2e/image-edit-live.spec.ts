@@ -77,6 +77,7 @@ test.describe('真实栈图片编辑验收', () => {
     const session = await login(page);
     await page.addInitScript((value) => {
       window.localStorage.setItem('multimodal-canvas:auth-session', JSON.stringify(value));
+      window.localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
     }, session);
 
     const projectResponse = await page.request.post('/v1/projects', {
@@ -88,14 +89,15 @@ test.describe('真实栈图片编辑验收', () => {
 
     await page.setViewportSize({ width: 1800, height: 1100 });
     await page.goto(`/projects/${project.id}`);
+    await expect(page.getByRole('button', { name: '打开项目集合' })).toBeEnabled();
+    await page.getByRole('button', { name: '展开资源栏', exact: true }).click();
 
-    // 上传本地合成 PNG 并放进画布，作为“修改图片”的来源节点。
-    // 资源库是账户级的，重复执行会有同名资源，只取最新的一张。
+    // 上传本地合成 PNG，直接使用本次上传自动创建的来源节点。
     const fileName = `live-edit-source-${Date.now()}.png`;
     const uploadResponse = page.waitForResponse(
       (response) =>
         response.request().method() === 'POST' &&
-        /\/v1\/assets\/uploads\/[^/]+\/complete$/.test(new URL(response.url()).pathname),
+        new URL(response.url()).pathname === '/v1/assets/uploads/complete',
     );
     await page.locator('.resource-panel input[type="file"]').setInputFiles({
       name: fileName,
@@ -110,14 +112,9 @@ test.describe('真实栈图片编辑验收', () => {
       .filter({ has: page.getByRole('button', { name: `预览 ${fileName}`, exact: true }) })
       .first();
     await expect(assetCard).toBeVisible({ timeout: 60_000 });
-    await page
-      .getByRole('button', { name: `添加 ${fileName} 到画布` })
-      .first()
-      .click();
-
-    const sourceNode = page
-      .locator('.react-flow__node')
-      .filter({ has: page.getByRole('group', { name: `节点操作：${fileName}` }) });
+    const sourceNode = page.locator('.react-flow__node').filter({
+      has: page.getByRole('button', { name: `编辑节点名称：${fileName}`, exact: true }),
+    });
     await expect(sourceNode).toHaveCount(1, { timeout: 30_000 });
     await expect(sourceNode.locator('img').first()).toBeVisible({ timeout: 60_000 });
     const sourceImgBefore = await sourceNode.locator('img').first().getAttribute('src');

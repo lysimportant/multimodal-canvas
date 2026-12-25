@@ -1463,6 +1463,61 @@ describe('App 外部画布同步与草稿保护', () => {
 });
 
 describe('App 资源抽屉集成', () => {
+  const uploadedAsset = { ...asset, id: 'uploaded-asset', name: 'uploaded.png' };
+
+  function canvasUploadFile(name: string) {
+    const bytes = new Uint8Array([1, 2, 3]);
+    const file = new File([bytes], name, { type: 'image/png' });
+    Object.defineProperty(file, 'arrayBuffer', { value: async () => bytes.buffer });
+    return file;
+  }
+
+  function completeCanvasUpload() {
+    resourceAssets = [uploadedAsset, ...resourceAssets];
+    return json({ asset: uploadedAsset });
+  }
+
+  function mockCanvasUpload(complete: () => Response | Promise<Response>, failingName?: string) {
+    const api = fetchMock.getMockImplementation()!;
+    const initBodies: Record<string, unknown>[] = [];
+    const completeBodies: Record<string, unknown>[] = [];
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), 'http://localhost:3000').pathname;
+      if (path === '/v1/assets/uploads/init' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        initBodies.push(body);
+        if (failingName && body.name === failingName) {
+          return json({ error: '合成文件上传失败' }, 500);
+        }
+        return json({
+          uploadId: 'test-upload',
+          uploadUrl: '/test-upload',
+          completeUrl: '/v1/assets/uploads/complete',
+        });
+      }
+      if (path === '/v1/assets/uploads/complete' && init?.method === 'POST') {
+        completeBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return complete();
+      }
+      return api(input, init);
+    });
+    const request = {
+      open: vi.fn(),
+      send: vi.fn(),
+      setRequestHeader: vi.fn(),
+      status: 200,
+      upload: { onprogress: null as ((event: ProgressEvent) => void) | null },
+      onload: null as (() => void) | null,
+    };
+    vi.stubGlobal(
+      'XMLHttpRequest',
+      vi.fn(function () {
+        return request;
+      }),
+    );
+    return { request, initBodies, completeBodies };
+  }
+
   it('50 个资源与已选节点连续 20 次位置更新保持侧栏和编辑回调稳定', async () => {
     resourceAssets = Array.from({ length: 50 }, (_, index) => ({
       ...asset,
@@ -1734,51 +1789,20 @@ describe('App 资源抽屉集成', () => {
         : api(input, init),
     );
     await renderCanvas();
-    const file = new File(['image'], 'retry.png', { type: 'image/png' });
-    Object.defineProperty(file, 'arrayBuffer', {
-      value: async () => new Uint8Array([1, 2, 3]).buffer,
-    });
+    const file = canvasUploadFile('retry.png');
     act(() => view.resource!.onFilesSelected([file]));
     expect(await screen.findByText(new RegExp(message))).toBeVisible();
     expect(view.resource!.isUploading).toBe(false);
   });
 
   it.each(['选择文件', '拖入文件'] as const)(
-    '%s 回调持续同步上传状态、进度和新增资源',
+    '%s 回调持续同步上传状态、进度和新增资源来源节点',
     async (entry) => {
-      const api = fetchMock.getMockImplementation()!;
       const complete = pendingResponse();
-      const uploadedAsset = { ...asset, id: 'uploaded-asset', name: 'uploaded.png' };
-      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const path = new URL(String(input), 'http://localhost:3000').pathname;
-        if (path === '/v1/assets/uploads/init')
-          return json({
-            uploadId: 'test-upload',
-            uploadUrl: '/test-upload',
-            completeUrl: '/v1/assets/uploads/complete',
-          });
-        if (path === '/v1/assets/uploads/complete') return complete.promise;
-        return api(input, init);
-      });
-      const request = {
-        open: vi.fn(),
-        send: vi.fn(),
-        setRequestHeader: vi.fn(),
-        status: 200,
-        upload: { onprogress: null as ((event: ProgressEvent) => void) | null },
-        onload: null as (() => void) | null,
-      };
-      vi.stubGlobal(
-        'XMLHttpRequest',
-        vi.fn(function () {
-          return request;
-        }),
-      );
+      const { request, initBodies, completeBodies } = mockCanvasUpload(() => complete.promise);
       await renderCanvas();
-      const file = new File(['image'], 'uploaded.png', { type: 'image/png' });
-      Object.defineProperty(file, 'arrayBuffer', {
-        value: async () => new Uint8Array([1, 2, 3]).buffer,
-      });
+      const revealBeforeUpload = view.canvas!.revealNodesRequest;
+      const file = canvasUploadFile(uploadedAsset.name);
       const preventDefault = vi.fn();
       act(() => {
         if (entry === '选择文件') view.resource!.onFilesSelected([file]);
@@ -1800,16 +1824,99 @@ describe('App 资源抽屉集成', () => {
       expect(view.resource!.uploadProgress).toBe(45);
       await act(async () => request.onload!());
       expect(view.resource).toMatchObject({ isUploading: true, uploadProgress: 90 });
-      resourceAssets = [uploadedAsset, ...resourceAssets];
-      await act(async () => complete.resolve(json({ asset: uploadedAsset })));
+      expect(initBodies).toEqual([expect.objectContaining({ name: file.name })]);
+      expect(initBodies[0]).not.toHaveProperty('projectId');
+      expect(completeBodies).toEqual([
+        expect.objectContaining({
+          uploadId: 'test-upload',
+          projectId: project.id,
+          name: file.name,
+        }),
+      ]);
+      await act(async () => complete.resolve(completeCanvasUpload()));
       await waitFor(() =>
         expect(view.resource).toMatchObject({ isUploading: false, uploadProgress: null }),
       );
-      expect(view.resource!.assets.map((entry) => entry.id)).toEqual(['uploaded-asset', asset.id]);
-      expect(view.canvas!.nodes).toHaveLength(2);
+      expect(view.resource!.assets.map((entry) => entry.id)).toEqual([uploadedAsset.id, asset.id]);
+      expect(view.canvas!.nodes).toHaveLength(3);
+      expect(view.canvas!.nodes[2]).toMatchObject({
+        selected: false,
+        data: { mode: 'source', assetId: uploadedAsset.id },
+      });
+      expect(view.canvas!.revealNodesRequest).toBe(revealBeforeUpload);
+      expect(view.canvas!.selectedNode).toBeNull();
       expect(preventDefault).toHaveBeenCalledTimes(entry === '拖入文件' ? 1 : 0);
     },
   );
+
+  it('画布拖入文件在落点只创建一个来源节点', async () => {
+    const { request, initBodies, completeBodies } = mockCanvasUpload(completeCanvasUpload);
+    request.send.mockImplementation(() => request.onload!());
+    await renderCanvas();
+    const revealBeforeUpload = view.canvas!.revealNodesRequest;
+    const file = canvasUploadFile(uploadedAsset.name);
+    const position = { x: 420, y: 260 };
+    act(() => view.canvas!.onCanvasDrop([file], undefined, position));
+    await waitFor(() => expect(view.resource!.isUploading).toBe(false));
+    expect(initBodies).toHaveLength(1);
+    expect(initBodies[0]).not.toHaveProperty('projectId');
+    expect(completeBodies).toEqual([expect.objectContaining({ projectId: project.id })]);
+    expect(view.canvas!.nodes).toHaveLength(3);
+    expect(view.canvas!.nodes[2]).toMatchObject({
+      position,
+      selected: false,
+      data: { mode: 'source', assetId: uploadedAsset.id },
+    });
+    expect(view.canvas!.revealNodesRequest).toBe(revealBeforeUpload);
+    expect(view.canvas!.selectedNode).toBeNull();
+  });
+
+  it('编辑器上传返回资源并创建来源节点，保留正在编辑的节点选中状态', async () => {
+    const { request, initBodies, completeBodies } = mockCanvasUpload(completeCanvasUpload);
+    request.send.mockImplementation(() => request.onload!());
+    await renderCanvas();
+    act(() => view.canvas!.onNodeSelect(view.canvas!.nodes[0]));
+    const revealBeforeUpload = view.canvas!.revealNodesRequest;
+
+    await act(async () => {
+      const uploaded = await view.canvas!.onUploadResource!(canvasUploadFile(uploadedAsset.name));
+      expect(uploaded.id).toBe(uploadedAsset.id);
+    });
+
+    expect(initBodies).toHaveLength(1);
+    expect(initBodies[0]).not.toHaveProperty('projectId');
+    expect(completeBodies).toEqual([expect.objectContaining({ projectId: project.id })]);
+    expect(view.canvas!.nodes).toHaveLength(3);
+    expect(view.canvas!.nodes[2]).toMatchObject({
+      selected: false,
+      data: { mode: 'source', assetId: uploadedAsset.id },
+    });
+    expect(view.canvas!.revealNodesRequest).toBe(revealBeforeUpload);
+    expect(view.canvas!.selectedNode?.id).toBe('empty-one');
+    expect(view.canvas!.nodes.filter((node) => node.selected).map((node) => node.id)).toEqual([
+      'empty-one',
+    ]);
+  });
+
+  it('批量上传的后续文件失败时保留已上传的资源及其来源节点', async () => {
+    const failingFile = canvasUploadFile('failed.png');
+    const upload = mockCanvasUpload(completeCanvasUpload, failingFile.name);
+    upload.request.send.mockImplementation(() => upload.request.onload!());
+    await renderCanvas();
+    const file = canvasUploadFile(uploadedAsset.name);
+    act(() => view.resource!.onFilesSelected([file, failingFile]));
+    await waitFor(() => expect(view.resource!.isUploading).toBe(false));
+    expect(upload.initBodies.map((body) => body.name)).toEqual([file.name, failingFile.name]);
+    expect(upload.request.send).toHaveBeenCalledTimes(1);
+    expect(upload.completeBodies).toHaveLength(1);
+    expect(view.canvas!.nodes).toHaveLength(3);
+    expect(view.canvas!.nodes[2]).toMatchObject({
+      data: { mode: 'source', assetId: uploadedAsset.id },
+    });
+    await waitFor(() =>
+      expect(view.resource!.assets.map((entry) => entry.id)).toEqual([uploadedAsset.id, asset.id]),
+    );
+  });
 
   it('鉴权身份变化重建资源状态，退出后卸载资源库', async () => {
     await renderCanvas();

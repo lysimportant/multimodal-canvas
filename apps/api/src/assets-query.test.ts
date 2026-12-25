@@ -17,8 +17,9 @@ describe('Prisma asset query boundaries', () => {
   });
 
   it('pushes owner/project, media type, status, skip/take and a stable tie-breaker into Prisma', async () => {
+    const selected = { ...queryRow(2, { projectId: null }), owner: { role: 'ADMIN' } };
     const fixture = queryPrisma([
-      queryRow(2, { projectId: null }),
+      selected,
       queryRow(1, { projectId: null }),
       queryRow(3, { projectId: null, ownerId: 'owner-b' }),
       queryRow(4, { projectId: 'project-a' }),
@@ -28,7 +29,7 @@ describe('Prisma asset query boundaries', () => {
     const scope = { ownerId: 'owner-a', projectId: null };
     const options = { mediaType: 'image', status: 'ready', page: 2, pageSize: 1 } as const;
     const result = await fixture.store.list(scope, options);
-    expect(result.map((asset) => asset.id)).toEqual([queryRow(2).id]);
+    expect(result.map((asset) => asset.id)).toEqual([selected.id]);
     expect(await fixture.store.count(scope, options)).toBe(2);
     const expectedWhere = { ...scope, mediaType: 'IMAGE', status: 'READY' };
     expect(fixture.asset.findMany).toHaveBeenCalledExactlyOnceWith({
@@ -47,12 +48,16 @@ describe('Prisma asset query boundaries', () => {
         tags: true,
         archivedAt: true,
         metadata: true,
+        createdAt: true,
+        owner: { select: { role: true } },
         versions: { orderBy: { version: 'desc' }, take: 1, select: { version: true } },
       },
     });
     expect(fixture.asset.count).toHaveBeenCalledExactlyOnceWith({ where: expectedWhere });
     expect(result[0]).not.toHaveProperty('content');
     expect(result[0]).not.toHaveProperty('contentKey');
+    expect(result[0]).not.toHaveProperty('createdAt');
+    expect(result[0]).not.toHaveProperty('owner');
     expect(result[0]).not.toHaveProperty('ownerId');
     expect(result[0]).not.toHaveProperty('projectId');
   });

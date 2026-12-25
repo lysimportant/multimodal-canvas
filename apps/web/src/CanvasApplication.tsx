@@ -61,6 +61,7 @@ import {
   applyNodeChanges,
   useEdgesState,
   useNodesState,
+  useStoreApi,
   type Connection,
   type OnEdgesChange,
   type OnNodesChange,
@@ -80,7 +81,6 @@ import {
   type DragEvent,
   type InputHTMLAttributes,
   type MouseEvent,
-  type ReactNode,
   type SetStateAction,
 } from 'react';
 
@@ -148,7 +148,11 @@ import {
   UPLOAD_TIMEOUT_MS,
 } from './upload-utils';
 import { createUniqueNodeLabel } from './app-contract-utils';
-import { getNextElevatedNodeZIndex, getNodePlacementRightOf } from './workspace/canvas-position';
+import {
+  getNextElevatedNodeZIndex,
+  getNodePlacementRightOf,
+  placeUploadedCanvasNode,
+} from './workspace/canvas-position';
 import { createGenerationBatch } from './workspace/generation-batch';
 import {
   collectConnectedPromptAssets,
@@ -296,6 +300,7 @@ import {
 } from './workspace/contracts';
 import {
   apiFetch,
+  AuthSessionChangedError,
   getAuthSessionGeneration,
   readStoredAuthSession,
   verifyUnauthorized,
@@ -344,17 +349,20 @@ function readLocalCanvasDraft(encoded: string): LocalCanvasDraft {
 /** 画布运行相关异步任务共享的本地生命周期令牌。 */
 type RunPollingLifecycle = { active: boolean };
 
+type CanvasOperationScope = {
+  lifecycle: RunPollingLifecycle;
+  authGeneration: number;
+  projectId: string;
+};
+
 /** 一次用户生成动作的本地边界；批量目标共享停止意图，但不关联其它节点历史 Run。 */
-type NodeRunOperation = {
+type NodeRunOperation = CanvasOperationScope & {
   id: string;
   sourceNodeId: string;
   nodeIds: Set<string>;
   runs: Map<string, RunRecord>;
   cancellingRunIds: Set<string>;
   stopRequested: boolean;
-  lifecycle: RunPollingLifecycle;
-  authGeneration: number;
-  projectId: string;
 };
 
 /** API 只在旧视频发送状态未知且当前提交与原请求完全一致时返回该确认边界。 */
@@ -693,11 +701,13 @@ const themeOptions: Array<{ value: CanvasTheme; label: string; swatch: string }>
 async function uploadAsset(
   file: File,
   onProgress: (progress: number) => void,
+  projectId: string,
+  authGeneration: number,
   signal?: AbortSignal,
 ) {
   assertUploadSize(file);
   try {
-    return await performUploadAsset(file, onProgress, signal);
+    return await performUploadAsset(file, onProgress, projectId, authGeneration, signal);
   } catch (error) {
     if (error instanceof Error && error.name === 'TimeoutError') {
       throw new Error(`${file.name} 上传超时，请检查网络后重试`);
@@ -709,6 +719,8 @@ async function uploadAsset(
 async function performUploadAsset(
   file: File,
   onProgress: (progress: number) => void,
+  projectId: string,
+  authGeneration: number,
   signal?: AbortSignal,
 ) {
   signal?.throwIfAborted();
@@ -726,12 +738,16 @@ async function performUploadAsset(
     sizeBytes: content.byteLength,
     sha256,
   };
-  const initResponse = await apiFetch(`${API_BASE_URL}/v1/assets/uploads/init`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(buildUploadInitPayload(metadata)),
-    signal: uploadSignal(),
-  });
+  const initResponse = await apiFetch(
+    `${API_BASE_URL}/v1/assets/uploads/init`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(buildUploadInitPayload(metadata)),
+      signal: uploadSignal(),
+    },
+    { expectedAuthGeneration: authGeneration },
+  );
   const initResult = (await initResponse.json().catch(() => ({}))) as {
     uploadId?: string;
     uploadUrl?: string;
@@ -747,9 +763,9 @@ async function performUploadAsset(
     throw new Error(uploadFailureMessage(file.name, initResponse.status, initResult.error));
   }
 
-  const uploadGeneration = getAuthSessionGeneration();
-  const uploadExpiresAt = readStoredAuthSession()?.expiresAt;
   signal?.throwIfAborted();
+  if (authGeneration !== getAuthSessionGeneration()) throw new AuthSessionChangedError();
+  const uploadExpiresAt = readStoredAuthSession()?.expiresAt;
   await new Promise<void>((resolve, reject) => {
     const request = new XMLHttpRequest();
     request.open('PUT', resolveUploadUrl(initResult.uploadUrl!, API_BASE_URL));
@@ -770,7 +786,7 @@ async function performUploadAsset(
     request.onload = () => {
       if (request.status < 200 || request.status >= 300) {
         if (request.status === 401) {
-          void verifyUnauthorized(API_BASE_URL, uploadGeneration, uploadExpiresAt);
+          void verifyUnauthorized(API_BASE_URL, authGeneration, uploadExpiresAt);
           reject(new Error(uploadFailureMessage(file.name, request.status)));
           return;
         }
@@ -789,9 +805,13 @@ async function performUploadAsset(
     {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(buildUploadCompletePayload(initResult.uploadId, metadata)),
+      body: JSON.stringify({
+        ...buildUploadCompletePayload(initResult.uploadId, metadata),
+        projectId,
+      }),
       signal: uploadSignal(),
     },
+    { expectedAuthGeneration: authGeneration },
   );
   const completeResult = (await completeResponse.json().catch(() => ({}))) as {
     asset?: Asset;
@@ -804,38 +824,32 @@ async function performUploadAsset(
   return completeResult.asset;
 }
 
-/** 将当前项目的图片目录提供给各预览入口，包括 portal 中的弹窗。 */
-function WorkspaceProviders({
-  children,
-  comparisonCatalog,
-}: {
-  children: ReactNode;
-  comparisonCatalog: ImageComparisonCatalog;
-}) {
-  return (
-    <ReactFlowProvider>
-      <ImageComparisonCatalogContext.Provider value={comparisonCatalog}>
-        {children}
-      </ImageComparisonCatalogContext.Provider>
-    </ReactFlowProvider>
-  );
-}
-
-export function WorkspaceApp({
-  route,
-  initialProject,
-  authUser,
-  onRequestLogin,
-  onLoggedOut,
-  onNavigate,
-}: {
+type WorkspaceAppProps = {
   route: Extract<AppRoute, { id: 'project' }>;
   initialProject: ProjectSummary;
   authUser: AuthUser | null;
   onRequestLogin: () => void;
   onLoggedOut: () => void;
   onNavigate: (to: string) => void;
-}) {
+};
+
+export function WorkspaceApp(props: WorkspaceAppProps) {
+  return (
+    <ReactFlowProvider>
+      <WorkspaceAppContent {...props} />
+    </ReactFlowProvider>
+  );
+}
+
+function WorkspaceAppContent({
+  route,
+  initialProject,
+  authUser,
+  onRequestLogin,
+  onLoggedOut,
+  onNavigate,
+}: WorkspaceAppProps) {
+  const flowStore = useStoreApi();
   const [modal, modalHolder] = Modal.useModal();
   const [renamingAsset, setRenamingAsset] = useState<Asset | null>(null);
   /** 清理确认异步等待期间只允许一个清理事务，避免重复确认与历史快照。 */
@@ -895,6 +909,7 @@ export function WorkspaceApp({
   );
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const canvasAssetUploadsRef = useRef(new Map<AbortController, number>());
   const setNoticeState = useAppNotice();
   const setNotice: Dispatch<SetStateAction<{ kind: 'error' | 'success'; message: string } | null>> =
     useCallback(
@@ -1207,14 +1222,21 @@ export function WorkspaceApp({
     runPollingLifecycleRef.current.active = false;
     const lifecycle: RunPollingLifecycle = { active: true };
     runPollingLifecycleRef.current = lifecycle;
+    const uploads = canvasAssetUploadsRef.current;
+    setIsUploading(false);
+    setUploadProgress(null);
     nodeRunControlStore.clearAll();
     nodeRunOperationByNodeRef.current.clear();
     nodeRunLocksRef.current.clear();
+    nodeContentLocksRef.current = new Set();
+    pendingNodeUploadsRef.current = new Map();
     syncNodeLocks();
     return () => {
       lifecycle.active = false;
       clearTimeout(latestCanvasRetryRef.current);
       if (runPollingLifecycleRef.current === lifecycle) {
+        for (const upload of uploads.keys()) upload.abort();
+        uploads.clear();
         for (const split of mediaDerivationsRef.current.values()) split.abort();
         mediaDerivationsRef.current.clear();
         nodeRunControlStore.clearAll();
@@ -1224,9 +1246,9 @@ export function WorkspaceApp({
     };
   }, [authUser?.id, nodeRunControlStore, projectId, syncNodeLocks]);
 
-  /** 仅接纳仍属于当前账号、项目和画布生命周期的生成操作。 */
+  /** 仅接纳仍属于当前账号、项目和画布生命周期的操作。 */
   const isOperationCurrent = useCallback(
-    (operation: NodeRunOperation) =>
+    (operation: CanvasOperationScope) =>
       operation.lifecycle.active &&
       operation.lifecycle === runPollingLifecycleRef.current &&
       operation.authGeneration === getAuthSessionGeneration() &&
@@ -3232,11 +3254,12 @@ export function WorkspaceApp({
   }, [canvasRevision, edges, groups, isCanvasReady, nodes, projectId, saveCanvas]);
 
   const createNodeForAsset = useCallback(
-    (asset: Asset, position: { x: number; y: number }): AssetFlowNode => {
-      const label = createUniqueNodeLabel(
-        asset.name,
-        nodesRef.current.map((node) => node.data.label),
-      );
+    (
+      asset: Asset,
+      position: { x: number; y: number },
+      usedLabels = nodesRef.current.map((node) => node.data.label),
+    ): AssetFlowNode => {
+      const label = createUniqueNodeLabel(asset.name, usedLabels);
       return withNodeAutoGrowthLimit({
         id: `node_${asset.id}_${crypto.randomUUID()}`,
         type: asset.mediaType,
@@ -3516,8 +3539,8 @@ export function WorkspaceApp({
     [setNodes],
   );
 
-  const appendNodesAndSelect = useCallback(
-    (newNodes: AssetFlowNode[]) => {
+  const appendNodes = useCallback(
+    (newNodes: AssetFlowNode[], selection: 'select-last' | 'preserve' = 'select-last') => {
       if (newNodes.length === 0) return;
       recordOperationLog(authUser?.id, {
         category: 'canvas',
@@ -3527,92 +3550,203 @@ export function WorkspaceApp({
         nodeTypes: newNodes.map((node) => node.data.mediaType),
         count: newNodes.length,
       });
-      setSelectedGroupId(null);
-      const selectedId = newNodes[newNodes.length - 1].id;
-      setNodes((current) => {
+      const selectedId = selection === 'select-last' ? newNodes[newNodes.length - 1].id : null;
+      const append = (current: AssetFlowNode[]) => {
         let nextZIndex = getNextElevatedNodeZIndex(current);
         return [
-          ...current.map((node) => (node.selected ? { ...node, selected: false } : node)),
+          ...current.map((node) =>
+            selection !== 'preserve' && node.selected ? { ...node, selected: false } : node,
+          ),
           ...newNodes.map((node) => ({
             ...node,
             selected: node.id === selectedId,
             zIndex: nextZIndex++,
           })),
         ];
-      });
-      setSelectedNodeId(selectedId);
+      };
+      const current = nodesRef.current;
+      const next = append(current);
+      nodesRef.current = next;
+      setNodes((latest) => (latest === current ? next : append(latest)));
+      if (selection !== 'preserve') {
+        setSelectedGroupId(null);
+        setSelectedNodeId(selectedId);
+      }
     },
     [authUser?.id, initialProject.id, setNodes],
   );
 
-  /** 把本地文件收成项目资源，不在画布上新建节点，供提示词资源条引用。 */
+  /** 一批来源节点作为一次画布编辑，首个拖入文件保留用户指定的坐标。 */
+  const addUploadedSources = useCallback(
+    (uploaded: Asset[], dropPosition?: { x: number; y: number }) => {
+      if (uploaded.length === 0) return;
+      const existing = [...nodesRef.current];
+      const labels = existing.map((node) => node.data.label);
+      const {
+        width,
+        height,
+        transform: [x, y, zoom],
+      } = flowStore.getState();
+      const viewport =
+        width > 0 && height > 0 && zoom > 0
+          ? { left: -x / zoom, top: -y / zoom, width: width / zoom, height: height / zoom }
+          : undefined;
+      const fallback = canvasCenterPositionRef.current ?? { x: 80, y: 80 };
+      const newNodes = uploaded.map((asset, index) => {
+        const dimensions = getNewNodeDimensions(asset.mediaType);
+        const position =
+          index === 0 && dropPosition
+            ? dropPosition
+            : placeUploadedCanvasNode({
+                dimensions,
+                existing,
+                viewport,
+                fallback,
+                verticalFirst: isMobileWorkspace,
+                dropPosition,
+              });
+        const node = createNodeForAsset(asset, position, labels);
+        labels.push(node.data.label);
+        existing.push(node);
+        return node;
+      });
+      rememberHistory();
+      canvasDirtyRef.current = true;
+      appendNodes(newNodes, 'preserve');
+    },
+    [appendNodes, createNodeForAsset, flowStore, isMobileWorkspace, rememberHistory],
+  );
+
+  /** 上传与进度绑定发起时的画布和认证代次，切换后只清理对应任务。 */
+  const beginCanvasAssetUpload = useCallback(() => {
+    if (!isCanvasReady || isProjectLoading || !projectId || projectId !== initialProject.id)
+      throw new Error('画布尚未就绪，请稍后上传');
+    const scope = {
+      lifecycle: runPollingLifecycleRef.current,
+      authGeneration: getAuthSessionGeneration(),
+      projectId,
+    };
+    const controller = new AbortController();
+    const uploads = canvasAssetUploadsRef.current;
+    const isCurrent = () => isOperationCurrent(scope) && !controller.signal.aborted;
+    const requireCurrent = () => {
+      if (!isCurrent()) throw new Error('项目或账号已切换，请重新上传');
+    };
+    const updateProgress = (progress: number) => {
+      if (!isCurrent()) return;
+      uploads.set(controller, progress);
+      setUploadProgress(uploads.values().next().value ?? null);
+    };
+    requireCurrent();
+    setIsUploading(true);
+    updateProgress(0);
+    return {
+      isCurrent,
+      requireCurrent,
+      upload: (file: File) => {
+        requireCurrent();
+        updateProgress(0);
+        return uploadAsset(
+          file,
+          updateProgress,
+          projectId,
+          scope.authGeneration,
+          controller.signal,
+        );
+      },
+      finish: () => {
+        uploads.delete(controller);
+        if (!isCurrent()) return;
+        setIsUploading(uploads.size > 0);
+        setUploadProgress(uploads.values().next().value ?? null);
+      },
+    };
+  }, [initialProject.id, isCanvasReady, isOperationCurrent, isProjectLoading, projectId]);
+
+  /** 编辑器继续绑定其参考资料，来源节点加入画布时保留当前选中项。 */
   const uploadProjectAsset = useCallback(
     async (file: File) => {
-      setIsUploading(true);
-      setUploadProgress(0);
+      const operation = beginCanvasAssetUpload();
       try {
-        const asset = await uploadAsset(file, setUploadProgress);
+        const asset = await operation.upload(file);
+        operation.requireCurrent();
         upsertAssets([asset]);
+        addUploadedSources([asset]);
         return asset;
       } catch (error) {
-        setNotice({ kind: 'error', message: error instanceof Error ? error.message : '上传失败' });
+        if (operation.isCurrent())
+          setNotice({
+            kind: 'error',
+            message: error instanceof Error ? error.message : '上传失败',
+          });
         throw error;
       } finally {
-        setIsUploading(false);
-        setUploadProgress(0);
+        operation.finish();
       }
     },
-    [upsertAssets],
+    [addUploadedSources, beginCanvasAssetUpload, setNotice, upsertAssets],
   );
 
   const uploadFiles = useCallback(
     async (files: File[], position?: { x: number; y: number }) => {
       if (files.length === 0) return;
-      setIsUploading(true);
-      setUploadProgress(0);
-      setNotice(null);
-      const uploaded: Asset[] = [];
+      let operation: ReturnType<typeof beginCanvasAssetUpload> | undefined;
       try {
-        files.forEach(assertUploadSize);
+        operation = beginCanvasAssetUpload();
+        setNotice(null);
+        const uploaded: Asset[] = [];
+        const failures: string[] = [];
         for (const file of files) {
-          uploaded.push(await uploadAsset(file, setUploadProgress));
+          try {
+            uploaded.push(await operation.upload(file));
+          } catch (error) {
+            failures.push(error instanceof Error ? error.message : `${file.name} 上传失败`);
+          }
+          if (!operation.isCurrent()) return;
         }
-        upsertAssets(uploaded);
-        if (position) {
-          rememberHistory();
-          canvasDirtyRef.current = true;
-          appendNodesAndSelect(
-            uploaded.map((asset, index) =>
-              createNodeForAsset(asset, { x: position.x + index * 34, y: position.y + index * 34 }),
-            ),
-          );
+        if (uploaded.length) {
+          upsertAssets(uploaded);
+          addUploadedSources(uploaded, position);
+          if (!position) setShowMobileResources(false);
         }
-        setNotice({ kind: 'success', message: `${uploaded.length} 个资源已加入项目` });
+        const success = `${uploaded.length} 个资源已加入项目并添加到画布`;
+        const failure =
+          failures.length === 1 && uploaded.length === 0
+            ? failures[0]
+            : `${failures.length} 个文件上传失败。${failures[0]}`;
+        setNotice(
+          failures.length
+            ? { kind: 'error', message: uploaded.length ? `${success}。${failure}` : failure }
+            : { kind: 'success', message: success },
+        );
       } catch (error) {
-        setNotice({ kind: 'error', message: error instanceof Error ? error.message : '上传失败' });
+        if (!operation || operation.isCurrent())
+          setNotice({
+            kind: 'error',
+            message: error instanceof Error ? error.message : '上传失败',
+          });
       } finally {
-        setIsUploading(false);
-        setUploadProgress(null);
+        operation?.finish();
       }
     },
-    [appendNodesAndSelect, createNodeForAsset, rememberHistory, upsertAssets],
+    [addUploadedSources, beginCanvasAssetUpload, setNotice, upsertAssets],
   );
 
   /** 手动拆分当前 Midjourney 固定版本；全部上传并复核来源后再一次性写入四节点。 */
   const handleSplitImage = useCallback(
     async (sourceNodeId: string, sourceAsset: Asset, requestSignal: AbortSignal) => {
+      const operationProjectId = projectIdRef.current;
+      if (!operationProjectId) throw new Error('项目已变化，请重新拆图');
       if (mediaDerivationsRef.current.has(sourceNodeId)) throw new Error('正在拆图，请稍候');
       const controller = new AbortController();
       mediaDerivationsRef.current.set(sourceNodeId, controller);
       const signal = AbortSignal.any([requestSignal, controller.signal]);
-      const operationProjectId = projectIdRef.current;
       const lifecycle = runPollingLifecycleRef.current;
       const authGeneration = getAuthSessionGeneration();
       const isOperationCurrent = () =>
         !signal.aborted &&
         lifecycle.active &&
         lifecycle === runPollingLifecycleRef.current &&
-        operationProjectId !== null &&
         projectIdRef.current === operationProjectId &&
         getAuthSessionGeneration() === authGeneration;
       const getCurrentSource = () => {
@@ -3641,7 +3775,9 @@ export function WorkspaceApp({
 
         const uploaded: Asset[] = [];
         for (const file of files) {
-          uploaded.push(await uploadAsset(file, () => undefined, signal));
+          uploaded.push(
+            await uploadAsset(file, () => undefined, operationProjectId, authGeneration, signal),
+          );
           if (!isOperationCurrent() || !getCurrentSource())
             throw new Error('原图版本或项目已变化，请重新拆图');
         }
@@ -3745,11 +3881,12 @@ export function WorkspaceApp({
   /** 按当前视频内容创建独立图片资产，来源变化时停止写入画布。 */
   const handleCropLastFrame = useCallback(
     async (sourceNodeId: string, sourceAsset: Asset, requestSignal: AbortSignal) => {
+      const operationProjectId = projectIdRef.current;
+      if (!operationProjectId) throw new Error('项目已变化，请重新裁剪尾帧');
       if (mediaDerivationsRef.current.has(sourceNodeId)) throw new Error('正在裁剪尾帧，请稍候');
       const controller = new AbortController();
       mediaDerivationsRef.current.set(sourceNodeId, controller);
       const signal = AbortSignal.any([requestSignal, controller.signal]);
-      const operationProjectId = projectIdRef.current;
       const lifecycle = runPollingLifecycleRef.current;
       const authGeneration = getAuthSessionGeneration();
       const requireCurrentSource = () => {
@@ -3757,7 +3894,6 @@ export function WorkspaceApp({
         const source = nodesRef.current.find((node) => node.id === sourceNodeId);
         const current = source && resolveNodePreviewAsset(source.data);
         if (
-          !operationProjectId ||
           projectIdRef.current !== operationProjectId ||
           !lifecycle.active ||
           lifecycle !== runPollingLifecycleRef.current ||
@@ -3779,7 +3915,13 @@ export function WorkspaceApp({
         const png = await captureVideoLastFrame(sourceAsset, signal);
         const label = requireCurrentSource().data.label + '末帧';
         const file = new File([png], label + '.png', { type: 'image/png' });
-        const asset = await uploadAsset(file, () => undefined, signal);
+        const asset = await uploadAsset(
+          file,
+          () => undefined,
+          operationProjectId,
+          authGeneration,
+          signal,
+        );
         const source = requireCurrentSource();
         const dimensions = getNewNodeDimensions('image');
         const position = placeCanvasNodeCard({
@@ -3804,14 +3946,14 @@ export function WorkspaceApp({
         upsertAssets([asset]);
         rememberHistory();
         canvasDirtyRef.current = true;
-        appendNodesAndSelect([node]);
+        appendNodes([node]);
         setNotice({ kind: 'success', message: '已裁剪尾帧并添加图片节点' });
       } finally {
         if (mediaDerivationsRef.current.get(sourceNodeId) === controller)
           mediaDerivationsRef.current.delete(sourceNodeId);
       }
     },
-    [appendNodesAndSelect, createNodeForAsset, rememberHistory, upsertAssets],
+    [appendNodes, createNodeForAsset, rememberHistory, upsertAssets],
   );
 
   /** 将手动文件保存为独立资产并替换当前节点引用，失败保留草稿与已上传资源。 */
@@ -3827,15 +3969,27 @@ export function WorkspaceApp({
         textFile && !originalFile.type.startsWith('text/')
           ? new File([originalFile], originalFile.name, { type: 'text/plain' })
           : originalFile;
-      const lifecycle = runPollingLifecycleRef.current;
-      nodeContentLocksRef.current.add(nodeId);
+      const scope = {
+        lifecycle: runPollingLifecycleRef.current,
+        authGeneration: getAuthSessionGeneration(),
+        projectId,
+      };
+      if (!isOperationCurrent(scope)) throw new Error('项目或账号已切换，请重新上传');
+      const locks = nodeContentLocksRef.current;
+      const pendingUploads = pendingNodeUploadsRef.current;
+      const reportProgress = (value: number) => {
+        if (isOperationCurrent(scope)) onProgress(value);
+      };
+      locks.add(nodeId);
       syncNodeLocks();
       try {
-        const pending = pendingNodeUploadsRef.current.get(nodeId);
+        const pending = pendingUploads.get(nodeId);
         const asset =
-          pending?.file === originalFile ? pending.asset : await uploadAsset(file, onProgress);
-        pendingNodeUploadsRef.current.set(nodeId, { file: originalFile, asset });
-        if (!lifecycle.active) throw new Error('已离开项目，上传资源已保留在资源库');
+          pending?.file === originalFile
+            ? pending.asset
+            : await uploadAsset(file, reportProgress, projectId, scope.authGeneration);
+        if (!isOperationCurrent(scope)) throw new Error('已离开项目，上传资源已保留在资源库');
+        pendingUploads.set(nodeId, { file: originalFile, asset });
         upsertAssets([asset]);
         const currentNode = nodesRef.current.find((candidate) => candidate.id === nodeId);
         if (!currentNode) throw new Error('节点已删除，上传资源已保留在资源库');
@@ -3872,14 +4026,23 @@ export function WorkspaceApp({
           canvasDirtyRef.current = true;
         }
         await saveCanvas();
-        pendingNodeUploadsRef.current.delete(nodeId);
-        onProgress(100);
+        pendingUploads.delete(nodeId);
+        reportProgress(100);
       } finally {
-        nodeContentLocksRef.current.delete(nodeId);
-        if (lifecycle.active) syncNodeLocks();
+        locks.delete(nodeId);
+        if (isOperationCurrent(scope)) syncNodeLocks();
       }
     },
-    [isNodeBusy, projectId, rememberHistory, saveCanvas, setNodes, syncNodeLocks, upsertAssets],
+    [
+      isNodeBusy,
+      isOperationCurrent,
+      projectId,
+      rememberHistory,
+      saveCanvas,
+      setNodes,
+      syncNodeLocks,
+      upsertAssets,
+    ],
   );
 
   /** 正文编辑复用文件上传与保存契约；相同失败草稿重试沿用原文件身份。 */
@@ -3924,11 +4087,11 @@ export function WorkspaceApp({
         canvasCenterPositionRef.current ?? ({ x: 80 + column * 230, y: 80 + row * 210 } as const);
       const node = createNodeForAsset(asset, position);
       rememberHistory();
-      appendNodesAndSelect([node]);
+      appendNodes([node]);
       canvasDirtyRef.current = true;
       setNotice({ kind: 'success', message: `${asset.name} 已添加到画布` });
     },
-    [appendNodesAndSelect, createNodeForAsset, nodes.length, rememberHistory],
+    [appendNodes, createNodeForAsset, nodes.length, rememberHistory],
   );
 
   /** 资源重命名先编辑草稿，取消不会写入资源库。 */
@@ -3969,13 +4132,13 @@ export function WorkspaceApp({
     [],
   );
 
-  /** 文件选择只上传到资源库，保留 uploadFiles 的当前依赖。 */
+  /** 文件选择与画布工具栏共用项目上传入口。 */
   const handleResourceFilesSelected = useCallback(
     (files: FileList | File[]) => void uploadFiles(Array.from(files)),
     [uploadFiles],
   );
 
-  /** 资源区接收文件时阻止浏览器默认打开，不创建画布节点。 */
+  /** 资源区接收文件时阻止浏览器默认打开。 */
   const handleResourceDrop = useCallback(
     (event: DragEvent) => {
       event.preventDefault();
@@ -4036,7 +4199,7 @@ export function WorkspaceApp({
         return;
       }
       rememberHistory();
-      appendNodesAndSelect([node]);
+      appendNodes([node]);
       canvasDirtyRef.current = true;
       setNotice(
         nodePreferenceNoticeRef.current
@@ -4044,7 +4207,7 @@ export function WorkspaceApp({
           : { kind: 'success', message: `${mediaLabels[mediaType]}生成节点已添加` },
       );
     },
-    [appendNodesAndSelect, createGenerateNode, nodes.length, rememberHistory],
+    [appendNodes, createGenerateNode, nodes.length, rememberHistory],
   );
 
   /**
@@ -4074,7 +4237,7 @@ export function WorkspaceApp({
         return;
       }
       rememberHistory();
-      appendNodesAndSelect([node]);
+      appendNodes([node]);
       canvasDirtyRef.current = true;
       setShowSkillWorkbench(false);
       setNotice({
@@ -4082,7 +4245,7 @@ export function WorkspaceApp({
         message: `已用「${skill.name}」新建文本节点，填写创作需求后点生成`,
       });
     },
-    [appendNodesAndSelect, createGenerateNode, nodes.length, rememberHistory],
+    [appendNodes, createGenerateNode, nodes.length, rememberHistory],
   );
 
   /**
@@ -4164,7 +4327,7 @@ export function WorkspaceApp({
           });
         }
         rememberHistory();
-        // 不调用独占选择的 appendNodesAndSelect，来源的选择和所有数据保持原样。
+        // 保留来源选择，使用本次批量分叉规划的层级和布局。
         recordOperationLog(authUser?.id, {
           category: 'canvas',
           action: '添加引用生成节点',
@@ -4270,7 +4433,7 @@ export function WorkspaceApp({
         return;
       }
       rememberHistory();
-      appendNodesAndSelect([node]);
+      appendNodes([node]);
       setEdges((current) => [
         ...current,
         {
@@ -4286,13 +4449,7 @@ export function WorkspaceApp({
           : { kind: 'success', message: `${request.label}已创建并连线` },
       );
     },
-    [
-      appendNodesAndSelect,
-      createGenerateNode,
-      handleAddSelectionGenerateNode,
-      rememberHistory,
-      setEdges,
-    ],
+    [appendNodes, createGenerateNode, handleAddSelectionGenerateNode, rememberHistory, setEdges],
   );
 
   /**
@@ -7011,7 +7168,7 @@ export function WorkspaceApp({
           parameters: {},
         });
         rememberHistory();
-        appendNodesAndSelect([child]);
+        appendNodes([child]);
         canvasDirtyRef.current = true;
         setNotice({ kind: 'success', message: '已创建短视频复刻节点' });
         return;
@@ -7098,7 +7255,7 @@ export function WorkspaceApp({
       isNodeBusy,
       createGenerateNode,
       commitForkGraph,
-      appendNodesAndSelect,
+      appendNodes,
       rememberHistory,
     ],
   );
@@ -7389,7 +7546,7 @@ export function WorkspaceApp({
     selectedNode,
   ]);
   return (
-    <WorkspaceProviders comparisonCatalog={imageComparisonCatalog}>
+    <ImageComparisonCatalogContext.Provider value={imageComparisonCatalog}>
       {modalHolder}
       <Modal
         open={Boolean(stopConfirmationNodeId)}
@@ -8243,7 +8400,7 @@ export function WorkspaceApp({
           }}
         />
       </main>
-    </WorkspaceProviders>
+    </ImageComparisonCatalogContext.Provider>
   );
 }
 

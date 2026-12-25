@@ -1,6 +1,9 @@
 import {
+  CANVAS_NODE_CARD_GAP,
+  CANVAS_NODE_EXTERNAL_HEADER_HEIGHT,
   CANVAS_NODE_MINDMAP_HORIZONTAL_GAP,
   CANVAS_NODE_VERTICAL_GAP,
+  placeCanvasNodeCard,
   placeCanvasNodesNearSources,
 } from '@multimodal-canvas/domain';
 import { DEFAULT_FLOW_NODE_WIDTH, DEFAULT_FLOW_NODE_HEIGHT } from '../canvas-utils';
@@ -72,6 +75,106 @@ export type PlacedNodeBox = {
   width?: number;
   height?: number;
 };
+
+/** 上传优先使用当前视口内的近处空位。手机优先试上、下方，再回退到普通画布排布。 */
+export function placeUploadedCanvasNode({
+  dimensions,
+  existing,
+  viewport,
+  fallback,
+  verticalFirst,
+  dropPosition,
+}: {
+  dimensions: { width: number; height: number };
+  existing: readonly PlacedNodeBox[];
+  viewport?: CanvasViewportBounds;
+  fallback: FlowPosition;
+  verticalFirst: boolean;
+  dropPosition?: FlowPosition;
+}): FlowPosition {
+  const { width, height } = dimensions;
+  if (!viewport || dropPosition)
+    return placeCanvasNodeCard({ width, height, existing, origin: dropPosition ?? fallback });
+
+  const left = viewport.left;
+  const right = left + viewport.width - width;
+  const top = viewport.top + CANVAS_NODE_EXTERNAL_HEADER_HEIGHT;
+  const bottom = viewport.top + viewport.height - height;
+  const center = {
+    x: left + (viewport.width - width) / 2,
+    y: viewport.top + (viewport.height - height) / 2,
+  };
+  const stepX = width + CANVAS_NODE_CARD_GAP;
+  const stepY = height + CANVAS_NODE_VERTICAL_GAP;
+  // 中心两侧都放不下第二张时，略偏向一侧，留出完整的行或列。
+  const fitsTwoColumns = right - left >= stepX;
+  const useTwoRows = bottom - top >= stepY && (verticalFirst || !fitsTwoColumns);
+  const centerX = fitsTwoColumns && !useTwoRows ? Math.min(center.x, right - stepX) : center.x;
+  const centerY = useTwoRows ? Math.min(center.y, bottom - stepY) : center.y;
+  const clampX = (x: number) => (left <= right ? Math.max(left, Math.min(x, right)) : center.x);
+  const clampY = (y: number) => (top <= bottom ? Math.max(top, Math.min(y, bottom)) : center.y);
+  const anchor = { x: clampX(centerX), y: clampY(centerY) };
+  const occupied = existing.map((node) => ({
+    position: node.position,
+    width: node.width ?? DEFAULT_FLOW_NODE_WIDTH,
+    height: node.height ?? DEFAULT_FLOW_NODE_HEIGHT,
+  }));
+  const nearby = occupied.filter(
+    ({ position, width: cardWidth, height: cardHeight }) =>
+      position.x + cardWidth >= left - CANVAS_NODE_CARD_GAP &&
+      position.x <= right + width + CANVAS_NODE_CARD_GAP &&
+      position.y + cardHeight >= top - CANVAS_NODE_VERTICAL_GAP &&
+      position.y <= bottom + height + CANVAS_NODE_VERTICAL_GAP,
+  );
+  const rows = [clampY(anchor.y - stepY), clampY(anchor.y + stepY)];
+  const columns = [clampX(anchor.x + stepX), clampX(anchor.x - stepX)];
+  const vertical = [
+    ...rows.map((y) => ({ x: anchor.x, y })),
+    ...nearby.flatMap((card) => [
+      { x: anchor.x, y: card.position.y - height - CANVAS_NODE_VERTICAL_GAP },
+      { x: anchor.x, y: card.position.y + card.height + CANVAS_NODE_VERTICAL_GAP },
+    ]),
+  ];
+  const horizontal = [
+    { x: columns[0], y: anchor.y },
+    ...nearby.map((card) => ({
+      x: card.position.x + card.width + CANVAS_NODE_CARD_GAP,
+      y: anchor.y,
+    })),
+    { x: columns[1], y: anchor.y },
+    ...nearby.map((card) => ({ x: card.position.x - width - CANVAS_NODE_CARD_GAP, y: anchor.y })),
+  ];
+  const candidates = [
+    anchor,
+    ...(verticalFirst ? [...vertical, ...horizontal] : [...horizontal, ...vertical]),
+    ...rows.flatMap((y) => columns.map((x) => ({ x, y }))),
+  ];
+  let visible: FlowPosition | undefined;
+  let bestArea = 0;
+  for (const position of candidates) {
+    const { x, y } = position;
+    const visibleWidth = Math.min(x + width, right + width) - Math.max(x, left);
+    const visibleHeight = Math.min(y + height, bottom + height) - Math.max(y, top);
+    if (visibleWidth <= 0 || visibleHeight <= 0) continue;
+    const area = visibleWidth * visibleHeight;
+    if (area <= bestArea) continue;
+    if (
+      occupied.some(
+        (card) =>
+          x < card.position.x + card.width + CANVAS_NODE_CARD_GAP &&
+          card.position.x < x + width + CANVAS_NODE_CARD_GAP &&
+          y < card.position.y + card.height + CANVAS_NODE_VERTICAL_GAP &&
+          card.position.y < y + height + CANVAS_NODE_VERTICAL_GAP,
+      )
+    )
+      continue;
+    if (x >= left && x <= right && y >= top && y <= bottom) return position;
+    visible = position;
+    bestArea = area;
+  }
+  const origin = verticalFirst ? { x: center.x, y: anchor.y + stepY } : center;
+  return visible ?? placeCanvasNodeCard({ width, height, existing: occupied, origin });
+}
 
 /**
  * 计算下一批新建节点应分配的起始 zIndex（严格高于现有全部节点）。
