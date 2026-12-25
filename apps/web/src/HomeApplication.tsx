@@ -23,7 +23,13 @@ export type HomeCreateCanvasRequest = {
 };
 
 /** 控制台容器，提供最近项目、创作工作台和画布创建入口。 */
-export function HomeApplication({ route }: { route: Extract<AppRoute, { id: 'studio' }> }) {
+export function HomeApplication({
+  route,
+  embeddedShortcuts,
+}: {
+  route: Extract<AppRoute, { id: 'studio' }>;
+  embeddedShortcuts: boolean;
+}) {
   const accountActions = useAccountActions();
   const navigate = useAppNavigate();
   const queryClient = useQueryClient();
@@ -152,6 +158,7 @@ export function HomeApplication({ route }: { route: Extract<AppRoute, { id: 'stu
     <HomePage
       studioView={route.view}
       embedded={route.embedded}
+      embeddedShortcuts={embeddedShortcuts}
       continueProject={continueProject}
       projects={projects}
       onCreateCanvas={handleCreateCanvas}

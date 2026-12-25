@@ -129,6 +129,8 @@ export type HomePageProps = {
   studioView?: StudioView;
   /** 嵌入时收起工作台侧栏和移动菜单。 */
   embedded?: boolean;
+  /** 受信嵌入页用 Ctrl+Enter 放大。 */
+  embeddedShortcuts?: boolean;
   /** 当前账户最近打开的项目，只复用现有跳转路径。 */
   continueProject?: HomeProjectItem | null;
   /** 当前账户可见的项目列表，侧栏最多展示最近 5 个快捷入口。 */
@@ -261,6 +263,7 @@ function TemplateTopologySvg({ template }: { template: HomePublicTemplate }) {
 export function HomePage({
   studioView,
   embedded = false,
+  embeddedShortcuts,
   continueProject = null,
   projects = [],
   onNavigate,
@@ -1124,6 +1127,7 @@ export function HomePage({
             />
           ) : activeView === 'dramaStudio' ? (
             <HomeDramaStudioView
+              embeddedShortcuts={embeddedShortcuts}
               imageStudio={imageStudio}
               userId={account?.user?.id}
               galleryRefreshKey={galleryRefreshKey}

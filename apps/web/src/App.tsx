@@ -38,6 +38,7 @@ import { SessionLoading } from './startup/SessionLoading';
 import { useWorkspacePreferences } from './state/workspace-preferences';
 import { AppRouteShell } from './AppRouteShell';
 import { useEmbeddedAccount } from './use-embedded-account';
+import { useEmbeddedShortcuts } from './use-embedded-shortcuts';
 
 type LoginRequestOptions = { createProject?: boolean };
 
@@ -81,6 +82,8 @@ function AppContent() {
     account: accountQuery.data,
     accountError: accountQuery.error,
   });
+  const shortcutParent = embedStatus === 'ready' ? embeddedParent : undefined;
+  useEmbeddedShortcuts(shortcutParent);
   useAutomaticAccountSync(
     authSession?.user.id,
     !authLoading && embedStatus === 'ready',
@@ -297,7 +300,11 @@ function AppContent() {
   };
   const routedContent =
     route.id === 'studio' && routeProps.authUser ? (
-      <HomeApplication key={routeProps.authUser.id} route={route} />
+      <HomeApplication
+        key={routeProps.authUser.id}
+        route={route}
+        embeddedShortcuts={Boolean(shortcutParent)}
+      />
     ) : (
       <AppRouteShell route={route} {...routeProps} />
     );

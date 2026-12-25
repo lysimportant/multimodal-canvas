@@ -477,7 +477,7 @@ describe('嵌入账号核验', () => {
     return host;
   }
 
-  function sendIdentity(host: object, data: unknown, from = origin) {
+  function sendHostMessage(host: object, data: unknown, from = origin) {
     act(() => {
       window.dispatchEvent(
         new MessageEvent('message', { data, origin: from, source: host as Window }),
@@ -520,22 +520,26 @@ describe('嵌入账号核验', () => {
         expect.anything(),
       ),
     );
-    sendIdentity(host, { type: 'newapi:identity', userId: '42' }, 'https://external.example.test');
-    sendIdentity(window, { type: 'newapi:identity', userId: '42' });
+    sendHostMessage(
+      host,
+      { type: 'newapi:identity', userId: '42' },
+      'https://external.example.test',
+    );
+    sendHostMessage(window, { type: 'newapi:identity', userId: '42' });
     for (const userId of [42, '0', '042', '42\n', '1e2']) {
-      sendIdentity(host, { type: 'newapi:identity', userId });
+      sendHostMessage(host, { type: 'newapi:identity', userId });
     }
     expect(screen.queryByRole('heading', { name: '制图工作台' })).not.toBeInTheDocument();
     expect(projectRequests()).toHaveLength(0);
     expect(host.postMessage).toHaveBeenCalledTimes(1);
 
-    sendIdentity(host, { type: 'newapi:identity', userId: '42' });
+    sendHostMessage(host, { type: 'newapi:identity', userId: '42' });
     expect(await screen.findByRole('heading', { name: '制图工作台' })).toBeVisible();
     expect(host.postMessage).toHaveBeenLastCalledWith({ type: 'canvas:ready' }, origin);
-    sendIdentity(host, { type: 'newapi:identity', userId: '42' });
+    sendHostMessage(host, { type: 'newapi:identity', userId: '42' });
     expect(host.postMessage).toHaveBeenCalledTimes(2);
 
-    sendIdentity(host, { type: 'newapi:identity', userId: '43' });
+    sendHostMessage(host, { type: 'newapi:identity', userId: '43' });
     expect(screen.queryByRole('heading', { name: '制图工作台' })).not.toBeInTheDocument();
     expect(host.postMessage.mock.calls).toEqual([
       [{ type: 'canvas:identify' }, origin],
@@ -569,7 +573,7 @@ describe('嵌入账号核验', () => {
       vi.mocked(auth.fetchCurrentSession).mockRejectedValue(new Error('synthetic failure'));
     }
     render(<App />);
-    sendIdentity(host, { type: 'newapi:identity', userId: '42' });
+    sendHostMessage(host, { type: 'newapi:identity', userId: '42' });
 
     await waitFor(() =>
       expect(host.postMessage).toHaveBeenLastCalledWith({ type: `canvas:${signal}` }, origin),
@@ -584,13 +588,16 @@ describe('嵌入账号核验', () => {
     render(<App />);
 
     expect(projectRequests()).toHaveLength(0);
-    sendIdentity(host, { type: 'newapi:identity', userId: '42' });
-    expect(await screen.findByRole('region', { name: '测试画布' })).toBeVisible();
+    sendHostMessage(host, { type: 'newapi:identity', userId: '42' });
+    const canvasRegion = await screen.findByRole('region', { name: '测试画布' });
+    expect(canvasRegion).toBeVisible();
     expect(host.postMessage).toHaveBeenLastCalledWith({ type: 'canvas:ready' }, origin);
     expect(window.location.pathname).toBe(`/projects/${project.id}`);
     const methods = projectRequests().map(([, init]) => init?.method ?? 'GET');
     expect(methods).toContain('GET');
     expect(methods).not.toContain('POST');
+    expect(fireEvent.keyDown(canvasRegion, { key: 'Enter', ctrlKey: true })).toBe(false);
+    expect(host.postMessage).toHaveBeenLastCalledWith({ type: 'canvas:expand' }, origin);
   });
 
   it.each([
@@ -603,9 +610,100 @@ describe('嵌入账号核验', () => {
     expect(await screen.findByRole('heading', { name: heading })).toBeVisible();
     expect(host.postMessage).not.toHaveBeenCalled();
   });
+
+  it('嵌入快捷键在账号就绪后用 Ctrl+Enter 放大并阻止视频生成', async () => {
+    const host = embedAt('/studio?view=video&embed=1');
+    respondWithAccount();
+    render(<App />);
+
+    const expand = { key: 'Enter', ctrlKey: true };
+    expect(fireEvent.keyDown(window, expand)).toBe(true);
+    expect(host.postMessage).toHaveBeenCalledTimes(1);
+    sendHostMessage(host, { type: 'newapi:identity', userId: '42' });
+    const prompt = await screen.findByRole('textbox', { name: '运镜与动作描述' });
+    const generateError = /请先选择一个可用的视频模型/;
+    expect(prompt).toHaveAttribute('placeholder', expect.stringContaining('Ctrl + Enter 放大'));
+
+    expect(fireEvent.keyDown(prompt, { ...expand, isComposing: true })).toBe(true);
+    expect(fireEvent.keyDown(prompt, { ...expand, keyCode: 229 })).toBe(true);
+    expect(host.postMessage).toHaveBeenCalledTimes(2);
+
+    expect(fireEvent.keyDown(window, { ...expand, shiftKey: true })).toBe(true);
+    expect(fireEvent.keyDown(window, { ...expand, altKey: true })).toBe(true);
+    expect(fireEvent.keyDown(window, { ...expand, metaKey: true })).toBe(true);
+    expect(host.postMessage).toHaveBeenCalledTimes(2);
+
+    expect(fireEvent.keyDown(prompt, expand)).toBe(false);
+    expect(fireEvent.keyDown(prompt, { ...expand, repeat: true })).toBe(false);
+    expect(host.postMessage).toHaveBeenLastCalledWith({ type: 'canvas:expand' }, origin);
+    expect(host.postMessage).toHaveBeenCalledTimes(3);
+    expect(screen.queryByText(generateError)).not.toBeInTheDocument();
+    fireEvent.keyDown(prompt, { key: 'Enter', metaKey: true });
+    expect(await screen.findByText(generateError)).toBeVisible();
+  });
+
+  it('快速按 Esc 可在放大确认前请求还原，并按受信状态决定是否保留本地操作', async () => {
+    const host = embedAt('/studio?view=video&embed=1');
+    respondWithAccount();
+    render(<App />);
+
+    const escape = { key: 'Escape' };
+    expect(fireEvent.keyDown(window, escape)).toBe(true);
+    expect(host.postMessage.mock.calls).toEqual([[{ type: 'canvas:identify' }, origin]]);
+    sendHostMessage(host, { type: 'newapi:identity', userId: '42' });
+    const prompt = await screen.findByRole('textbox', { name: '运镜与动作描述' });
+    const localKeyDown = vi.fn();
+    prompt.addEventListener('keydown', localKeyDown);
+    host.postMessage.mockClear();
+
+    fireEvent.keyDown(prompt, { key: 'Enter', ctrlKey: true });
+    expect(fireEvent.keyDown(prompt, escape)).toBe(true);
+    expect(localKeyDown).toHaveBeenCalledTimes(1);
+    expect(host.postMessage.mock.calls).toEqual([
+      [{ type: 'canvas:expand' }, origin],
+      [{ type: 'canvas:restore' }, origin],
+    ]);
+
+    sendHostMessage(host, { type: 'newapi:expanded' }, 'https://external.example.test');
+    sendHostMessage(window, { type: 'newapi:expanded' });
+    sendHostMessage(host, { type: 'newapi:expanded', extra: true });
+    expect(fireEvent.keyDown(prompt, escape)).toBe(true);
+    expect(localKeyDown).toHaveBeenCalledTimes(2);
+    expect(host.postMessage).toHaveBeenLastCalledWith({ type: 'canvas:restore' }, origin);
+
+    sendHostMessage(host, { type: 'newapi:expanded' });
+    expect(fireEvent.keyDown(prompt, { ...escape, isComposing: true })).toBe(true);
+    expect(fireEvent.keyDown(prompt, { ...escape, ctrlKey: true })).toBe(true);
+    expect(host.postMessage).toHaveBeenCalledTimes(3);
+    localKeyDown.mockClear();
+    sendHostMessage(host, { type: 'newapi:restored', extra: true });
+    expect(fireEvent.keyDown(prompt, escape)).toBe(false);
+    expect(fireEvent.keyDown(prompt, { ...escape, repeat: true })).toBe(false);
+    expect(localKeyDown).not.toHaveBeenCalled();
+    expect(host.postMessage).toHaveBeenLastCalledWith({ type: 'canvas:restore' }, origin);
+    expect(host.postMessage).toHaveBeenCalledTimes(4);
+
+    sendHostMessage(host, { type: 'newapi:restored' });
+    expect(fireEvent.keyDown(prompt, escape)).toBe(true);
+    expect(fireEvent.keyDown(prompt, { ...escape, repeat: true })).toBe(true);
+    expect(localKeyDown).toHaveBeenCalledTimes(2);
+    expect(host.postMessage).toHaveBeenLastCalledWith({ type: 'canvas:restore' }, origin);
+    expect(host.postMessage).toHaveBeenCalledTimes(5);
+  });
 });
 
 describe('工作台直达入口', () => {
+  it('独立站的视频工作台保留 Ctrl+Enter 生成提示和快捷键', async () => {
+    window.history.replaceState(null, '', '/studio?view=video&embed=1');
+    render(<App />);
+
+    const prompt = await screen.findByRole('textbox', { name: '运镜与动作描述' });
+    expect(prompt).toHaveAttribute('placeholder', expect.stringContaining('Cmd/Ctrl + Enter 生成'));
+    expect(fireEvent.keyDown(prompt, { key: 'Escape' })).toBe(true);
+    fireEvent.keyDown(prompt, { key: 'Enter', ctrlKey: true });
+    expect(await screen.findByText(/请先选择一个可用的视频模型/)).toBeVisible();
+  });
+
   it('打开嵌入式制图工作台，并响应同路径视频、返回和未知视图', async () => {
     window.history.replaceState(null, '', '/studio?view=image&embed=1');
     render(<App />);

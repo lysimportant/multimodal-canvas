@@ -19,7 +19,7 @@ import {
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 
 import { apiFetch } from '../auth-client';
-import { useImeDraft } from '../ime';
+import { isImeKeyboardEvent, useImeDraft } from '../ime';
 import { AppLink, appPaths } from '../routing';
 import { API_BASE_URL } from '../workspace/contracts';
 import { HomeComposerAssetPopover } from './HomeComposerAssetPopover';
@@ -125,6 +125,7 @@ function AuthenticatedVideoPlayer({ asset }: { asset: Asset }) {
 }
 
 export type HomeDramaStudioViewProps = {
+  embeddedShortcuts?: boolean;
   imageStudio?: HomeImageStudioController;
   userId?: string;
   galleryRefreshKey?: number;
@@ -136,6 +137,7 @@ export type HomeDramaStudioViewProps = {
 
 /** 首页内嵌「短漫剧工作台」：双栏视频直出工作台，直接调用画布视频模型，支持最高 45s 镜头时长与无密钥配置直连。 */
 export function HomeDramaStudioView({
+  embeddedShortcuts,
   imageStudio,
   userId,
   galleryRefreshKey = 0,
@@ -154,7 +156,7 @@ export function HomeDramaStudioView({
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const { bind: promptBinding } = useImeDraft<HTMLTextAreaElement>({
+  const { bind: promptBinding, isComposing: promptIsComposing } = useImeDraft<HTMLTextAreaElement>({
     value: prompt,
     onCommit: setPrompt,
   });
@@ -267,9 +269,12 @@ export function HomeDramaStudioView({
               rows={5}
               className="mc-drama-textarea"
               aria-label="运镜与动作描述"
-              placeholder="描述主体动作与镜头运动；点右上 @ 引用素材关联 @图1 / @视频1 / @音频1… (Cmd/Ctrl + Enter 生成)"
+              placeholder={`描述主体动作与镜头运动；点右上 @ 引用素材关联 @图1 / @视频1 / @音频1… (${
+                embeddedShortcuts ? 'Ctrl + Enter 放大，Cmd + Enter 生成' : 'Cmd/Ctrl + Enter 生成'
+              })`}
               {...promptBinding}
               onKeyDown={(event) => {
+                if (isImeKeyboardEvent(event) || promptIsComposing()) return;
                 if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
                   event.preventDefault();
                   handleSubmit();
