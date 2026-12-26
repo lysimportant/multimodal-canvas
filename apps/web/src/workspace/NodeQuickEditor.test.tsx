@@ -1552,6 +1552,91 @@ describe('NodeQuickEditor', () => {
     expect(props.onGenerationCountChange).not.toHaveBeenCalled();
   });
 
+  it('生成按钮积分按图片模型分组、档位和份数更新，保留星光图标和生成操作', async () => {
+    const user = userEvent.setup();
+    const props = makeProps({
+      node: {
+        ...imageNode,
+        data: { ...imageNode.data, parameters: { size: '2K' }, generationCount: 3 },
+      },
+      models: [
+        {
+          id: 'image-model',
+          name: '同名图片模型',
+          group: '其他分组',
+          credentialId: '22222222-2222-4222-8222-222222222222',
+          mediaTypes: ['image'],
+          pricingSummary: {
+            billingMode: '按张计费',
+            headline: '9 积分 / 张',
+            compact: '9 积分 / 张',
+          },
+        },
+        {
+          id: 'image-model',
+          name: '同名图片模型',
+          mediaTypes: ['image'],
+          pricingSummary: {
+            billingMode: '按张计费',
+            headline: '按档位计费',
+            compact: '按档位计费',
+            tiers: [
+              { label: '2K', price: '2 积分 / 张' },
+              { label: '4K', price: '4 积分 / 张' },
+            ],
+          },
+        },
+      ],
+    });
+    const { rerender } = renderRaw(<NodeQuickEditor {...props} />);
+    const run = screen.getByRole('button', { name: '生成' });
+    expect(run.querySelector('svg.lucide-sparkles')).toHaveAttribute('aria-hidden', 'true');
+    expect(within(run).getByText('6 积分')).toHaveClass('node-quick-editor-run-price');
+
+    rerender(
+      <NodeQuickEditor
+        {...props}
+        node={{
+          ...props.node,
+          data: { ...props.node.data, parameters: { size: '4K' }, generationCount: 2 },
+        }}
+      />,
+    );
+    expect(within(run).getByText('8 积分')).toHaveClass('node-quick-editor-run-price');
+    await user.click(run);
+    expect(props.onRun).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['未选模型', undefined],
+    ['模型已移除', 'removed-model'],
+    ['所选模型无报价', 'image-model'],
+  ])('生成按钮积分在%s时不显示其他模型的报价', (_label, modelAlias) => {
+    const props = makeProps({
+      node: { ...imageNode, data: { ...imageNode.data, modelAlias } },
+      models: [
+        {
+          id: 'image-model',
+          name: '同名图片模型',
+          group: '其他分组',
+          credentialId: '22222222-2222-4222-8222-222222222222',
+          mediaTypes: ['image'],
+          pricingSummary: {
+            billingMode: '按张计费',
+            headline: '9 积分 / 张',
+            compact: '9 积分 / 张',
+          },
+        },
+        { id: 'image-model', name: '所选图片模型', mediaTypes: ['image'] },
+      ],
+    });
+    renderRaw(<NodeQuickEditor {...props} />);
+
+    const run = screen.getByRole('button', { name: '生成' });
+    expect(run).toBeEnabled();
+    expect(run.querySelector('.node-quick-editor-run-price')).not.toBeInTheDocument();
+  });
+
   it('非法历史数量继续阻止运行，读取有效的已保存数量后恢复', () => {
     const onGenerationCountChange = vi.fn();
     const props = makeProps({ onGenerationCountChange });

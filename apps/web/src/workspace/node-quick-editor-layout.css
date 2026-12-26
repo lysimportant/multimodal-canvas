@@ -26,7 +26,7 @@
   overflow: hidden;
 }
 
-/* 仅底部操作栏靠右，不能把顶部模型、模式等设置一并挪走。 */
+/* 底栏操作组靠右，字数使用自动外边距留在左侧。 */
 :is(.node-quick-editor, .node-quick-editor-dialog)
   .node-quick-editor-controls:not(.node-quick-editor-topbar) {
   justify-content: flex-end;
@@ -37,25 +37,31 @@
   min-width: 112px;
 }
 
-/* 面板窄于设计宽度时（节点缩窄或移动端）先收起按钮文字；Skill、数量和生成仍在同一行，不横向溢出。 */
-@container (max-width: 500px) {
+/* 底栏变窄时收起部分操作文字，为积分信息腾出空间。 */
+@container node-quick-editor-footer (max-width: 500px) {
   .node-quick-editor-run-group {
     flex: 0 1 auto;
     gap: 4px;
-    max-width: 100%;
   }
 
-  .node-quick-editor-controls .prompt-skill-trigger,
-  .node-quick-editor .node-quick-editor-run {
+  .node-quick-editor-run-group .prompt-skill-trigger,
+  .node-quick-editor-run-group .node-quick-editor-run:not(:has(> .node-quick-editor-run-price)) {
     flex: 0 0 36px;
     min-width: 36px;
     padding: 0;
     width: 36px;
   }
 
+  .node-quick-editor-run-group .node-quick-editor-run:has(> .node-quick-editor-run-price) {
+    gap: 4px;
+    padding-inline: 6px;
+  }
+
   .node-quick-editor-run-group .prompt-skill-trigger > span,
   .node-quick-editor-run-group .prompt-skill-trigger > .lucide-chevron-down,
-  .node-quick-editor-run-group .node-quick-editor-run > span {
+  .node-quick-editor-run-group
+    .node-quick-editor-run:not(:has(> .node-quick-editor-run-price))
+    > span {
     display: none;
   }
 
@@ -65,13 +71,13 @@
   }
 }
 
-@container (max-width: 360px) {
+@container node-quick-editor-footer (max-width: 360px) {
   .node-quick-editor-run-group {
     gap: 2px;
   }
 
-  .node-quick-editor-controls .prompt-skill-trigger,
-  .node-quick-editor .node-quick-editor-run {
+  .node-quick-editor-run-group .prompt-skill-trigger,
+  .node-quick-editor-run-group .node-quick-editor-run:not(:has(> .node-quick-editor-run-price)) {
     flex-basis: 28px;
     min-width: 28px;
     width: 28px;

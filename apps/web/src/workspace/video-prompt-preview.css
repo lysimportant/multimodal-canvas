@@ -43,7 +43,18 @@
   opacity: 1;
 }
 
-@container (max-width: 440px) {
+@container node-quick-editor-footer (max-width: 360px) {
+  .node-quick-editor-run-group .video-prompt-auto-match-trigger.ant-btn {
+    width: 32px;
+    padding: 0;
+  }
+
+  .node-quick-editor-run-group .video-prompt-auto-match-trigger > span {
+    display: none;
+  }
+}
+
+@container node-quick-editor-footer (max-width: 220px) {
   .node-quick-editor-run-group .video-prompt-preview-trigger {
     width: 32px;
     padding: 0;

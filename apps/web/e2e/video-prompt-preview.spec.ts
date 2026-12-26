@@ -46,6 +46,15 @@ for (const { width, channel } of [
       group: 'test',
       credentialId: 'preview-credential',
       available: true,
+      pricingSummary: {
+        billingMode: '任务按秒计费',
+        headline: '15 – 25 积分 / 秒',
+        compact: '15–25积分/秒',
+        tiers: [
+          { label: '720p 单价', price: '15 积分 / 秒' },
+          { label: '1080p 单价', price: '25 积分 / 秒' },
+        ],
+      },
     };
     const account = {
       issuer: 'https://synthetic.test',
@@ -76,6 +85,7 @@ for (const { width, channel } of [
             modelAlias: model.id,
             credentialId: model.credentialId,
             videoMode: 'omni_reference',
+            parameters: { resolution: '720p', duration: 30, aspectRatio: '16:9' },
             promptDocument: {
               version: 1,
               blocks: [
@@ -97,11 +107,10 @@ for (const { width, channel } of [
       ],
       edges: [],
     });
-    await page.addInitScript(
-      (value) =>
-        localStorage.setItem('multimodal-canvas:auth-session', JSON.stringify({ user: value })),
-      user,
-    );
+    await page.addInitScript((value) => {
+      localStorage.setItem('multimodal-canvas:auth-session', JSON.stringify({ user: value }));
+      localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
+    }, user);
     page.on('pageerror', (error) => errors.push(error.message));
     page.on('console', (message) => {
       if (message.type() === 'error') errors.push(message.text());
@@ -154,19 +163,35 @@ for (const { width, channel } of [
       const node = page.locator('.react-flow__node[data-id="preview-node"]');
       await expect(node).toBeVisible({ timeout: 20000 });
       await node.getByText('尚未生成', { exact: true }).click();
-      await expect(page.getByRole('button', { name: '查看真实提示词' })).toBeVisible();
+      await expect(page.getByRole('button', { name: '真提示词', exact: true })).toBeVisible();
     };
     await openEditor();
     await expect.poll(() => syncCount).toBe(1);
-    const trigger = page.getByRole('button', { name: '查看真实提示词' });
+    const trigger = page.getByRole('button', { name: '真提示词', exact: true });
     const composer = trigger.locator(
       'xpath=ancestor::*[contains(@class,"node-quick-editor-run-group")]',
     );
     const triggerBox = (await trigger.boundingBox())!;
     const composerBox = (await composer.boundingBox())!;
-    const generateBox = (await composer
-      .getByRole('button', { name: '生成', exact: true })
-      .boundingBox())!;
+    const generate = composer.getByRole('button', { name: '生成', exact: true });
+    const price = generate.locator('.node-quick-editor-run-price');
+    await expect(price).toBeVisible();
+    await expect(price).toHaveText('450 积分');
+    await expect(generate.locator('.lucide-sparkles')).toBeVisible();
+    await expect(generate.getByText('生成', { exact: true })).toBeVisible();
+    const count = page.locator('.node-quick-editor-prompt-count');
+    const initialLength = '使用走进房间。\n'.length + '人物转身，看向窗外。'.length * 150;
+    await expect(count).toHaveText(`${initialLength} 字`);
+    const countBox = (await count.boundingBox())!;
+    const generateBox = (await generate.boundingBox())!;
+    expect(countBox.x).toBeGreaterThanOrEqual(0);
+    expect(countBox.x).toBeLessThan(composerBox.x);
+    expect(composerBox.x + composerBox.width).toBeLessThanOrEqual(width + 1);
+    expect(await price.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    await page.locator('.node-quick-editor').screenshot({
+      path: info.outputPath(`editor-${width}.png`),
+      animations: 'disabled',
+    });
     expect(
       Math.abs(triggerBox.y + triggerBox.height / 2 - generateBox.y - generateBox.height / 2),
     ).toBeLessThan(3);
@@ -202,6 +227,17 @@ for (const { width, channel } of [
     await page.reload();
     await openEditor();
     await expect.poll(() => syncCount).toBe(2);
+    if (width === 1440 && !channel) {
+      await page.getByRole('button', { name: '媒体参数', exact: true }).click();
+      const duration = page.getByLabel('自定义时长（秒）');
+      await duration.fill('12');
+      await expect(price).toHaveText('180 积分');
+      await duration.press('Escape');
+      const prompt = page.getByRole('textbox', { name: '提示词', exact: true });
+      await prompt.press('Control+End');
+      await page.keyboard.insertText('镜头拉远🎬');
+      await expect(count).toHaveText(`${initialLength + 5} 字`);
+    }
     expect(unexpected).toEqual([]);
     expect(errors).toEqual([]);
   });

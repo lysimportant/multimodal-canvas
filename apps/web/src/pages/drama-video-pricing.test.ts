@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
-import { resolveDramaVideoButtonPrice, resolveImageStudioButtonPrice } from './drama-video-pricing';
+import {
+  resolveDramaVideoButtonPrice,
+  resolveImageStudioButtonPrice,
+  resolveNodeButtonPrice,
+} from './drama-video-pricing';
 
 describe('resolveDramaVideoButtonPrice', () => {
   it('returns null when pricingSummary is absent or empty', () => {
@@ -146,5 +150,135 @@ describe('resolveImageStudioButtonPrice', () => {
         compact: '动态计费',
       })?.label,
     ).toBe('动态计费');
+  });
+});
+
+describe('resolveNodeButtonPrice', () => {
+  const perSecondSummary = {
+    billingMode: '任务按秒计费',
+    headline: '15 – 25 积分 / 秒',
+    compact: '15–25积分/秒',
+    tiers: [
+      { label: '720p 单价', price: '15 积分 / 秒' },
+      { label: '1080p 单价', price: '25 积分 / 秒' },
+      { label: '参考视频附加', price: '+10 积分 / 秒' },
+    ],
+  };
+
+  it.each([
+    ['image', '张'],
+    ['text', '次'],
+    ['video', '条'],
+  ] as const)('scales the %s per-%s price by generation count', (mediaType, unit) => {
+    const summary = {
+      billingMode: `按${unit}计费`,
+      headline: `12.5 积分 / ${unit}`,
+      compact: `12.5积分/${unit}`,
+    };
+
+    expect(resolveNodeButtonPrice(summary, { mediaType })?.label).toBe('12.5 积分');
+    expect(resolveNodeButtonPrice(summary, { mediaType, generationCount: 3 })).toEqual({
+      label: '37.5 积分',
+      detail: `按${unit}计费 · 12.5 积分 / ${unit} × 3 ${unit} · 实际扣费以上游结算为准`,
+      estimated: false,
+    });
+  });
+
+  it('combines selected per-second pricing, known duration and count, and retains the reference surcharge', () => {
+    const price = resolveNodeButtonPrice(perSecondSummary, {
+      mediaType: 'video',
+      resolution: '720P',
+      duration: 15,
+      hasReferenceVideo: true,
+      generationCount: 3,
+    });
+
+    expect(price).toEqual({
+      label: '675 积分起',
+      detail: expect.stringContaining('720p 单价 15 积分 / 秒 × 15 秒 × 3 次'),
+      estimated: true,
+    });
+    expect(price?.detail).toContain('参考视频附加 +10 积分 / 秒');
+  });
+
+  it.each([undefined, -1, 0])(
+    'preserves the selected unit price at automatic duration %s',
+    (duration) => {
+      const price = resolveNodeButtonPrice(perSecondSummary, {
+        mediaType: 'video',
+        resolution: '720p',
+        duration,
+        generationCount: 3,
+        hasReferenceVideo: true,
+      });
+
+      expect(price?.label).toBe('15 积分 / 秒');
+      expect(price?.detail).toContain('参考视频附加 +10 积分 / 秒');
+      expect(price?.estimated).toBe(true);
+    },
+  );
+
+  it('keeps a unit range when the selected resolution has no exact tier', () => {
+    expect(
+      resolveNodeButtonPrice(perSecondSummary, {
+        mediaType: 'video',
+        resolution: 'adaptive',
+        duration: 15,
+        generationCount: 3,
+      })?.label,
+    ).toBe('15–25积分/秒');
+  });
+
+  it('keeps mixed, token-based, and dynamic prices without inventing a total', () => {
+    const options = {
+      mediaType: 'video',
+      resolution: '720p',
+      duration: 15,
+      generationCount: 3,
+    } as const;
+    expect(
+      resolveNodeButtonPrice(
+        {
+          billingMode: '任务计费',
+          headline: '550 积分 / 条',
+          compact: '550积分/条',
+          tiers: [
+            { label: '720p 按条', price: '550 积分 / 条' },
+            { label: '720p 按秒', price: '20 积分 / 秒' },
+          ],
+        },
+        options,
+      )?.label,
+    ).toBe('550积分/条');
+    expect(
+      resolveNodeButtonPrice(
+        {
+          billingMode: '按量计费',
+          headline: '输入 12 积分 · 输出 40 积分 / 1M',
+          compact: '12积分/1M',
+        },
+        { mediaType: 'text', generationCount: 3 },
+      )?.label,
+    ).toBe('12积分/1M');
+    expect(
+      resolveNodeButtonPrice(
+        { billingMode: '动态计费', headline: '动态计费', compact: '动态计费' },
+        options,
+      )?.label,
+    ).toBe('动态计费');
+  });
+
+  it('returns null for missing prices and keeps the rate when generation count is invalid', () => {
+    const options = { mediaType: 'image', generationCount: 0 } as const;
+    expect(resolveNodeButtonPrice(undefined, options)).toBeNull();
+    expect(
+      resolveNodeButtonPrice({ billingMode: '', headline: '', compact: '' }, options),
+    ).toBeNull();
+    expect(
+      resolveNodeButtonPrice(
+        { billingMode: '按张计费', headline: '20 积分 / 张', compact: '20积分/张' },
+        options,
+      )?.label,
+    ).toBe('20积分/张');
   });
 });

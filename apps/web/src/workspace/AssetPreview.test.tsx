@@ -10,6 +10,7 @@ import { clearAuthSession, persistAuthSession } from '../auth-client';
 import * as exports from '../export-utils';
 import type { ProjectExportDownload } from '../export-utils';
 import * as downloads from './node-asset-download';
+import * as compression from './lossless-png';
 import { clearImageThumbnailCache } from './image-thumbnail-cache';
 
 /** 保存测试前的剪贴板配置，避免不同用例之间泄漏模拟状态。 */
@@ -837,6 +838,24 @@ describe('AssetPreview', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('节点普通附件下载也使用当前节点名和原始后缀', async () => {
+    render(
+      <AssetPreview
+        asset={makeAsset({
+          name: '模型输出.bin',
+          mimeType: 'application/octet-stream',
+          contentUrl: 'blob:http://localhost:3000/synthetic-output',
+        })}
+        downloadNode={{ label: '草稿', modelAlias: 'test-model' }}
+        mode="content"
+      />,
+    );
+    expect(await screen.findByRole('link', { name: '下载文件：模型输出.bin' })).toHaveAttribute(
+      'download',
+      `草稿_${window.location.hostname}_test-model_默认_TV.bin`,
+    );
+  });
+
   it('distinguishes an absent or expired artifact URL', async () => {
     const onLoadStateChange = vi.fn();
     render(
@@ -874,6 +893,53 @@ describe('AssetViewerDialog 原文件下载', () => {
     expect(viewer).toBeVisible();
     expect(within(viewer).getByRole('button', { name: '下载原文件' })).toBeEnabled();
     expect(within(viewer).queryByRole('button', { name: '取消下载' })).not.toBeInTheDocument();
+  });
+
+  it('节点图片预览的原文件与无损副本下载都传递节点命名信息', async () => {
+    const node = {
+      label: '首帧',
+      modelAlias: 'synthetic-image',
+      parameters: { aspectRatio: '16:9' },
+    };
+    const asset = makeAsset({
+      mediaType: 'image',
+      mimeType: 'image/png',
+      contentUrl: '/v1/assets/asset_1/versions/3/content',
+      latestVersion: 3,
+    });
+    const original = { blob: new Blob(['original']), filename: '原图.png' };
+    const fetchDownload = vi.spyOn(downloads, 'fetchNodeAssetDownload').mockResolvedValue(original);
+    const compressed = new Blob(['png']);
+    vi.spyOn(compression, 'compressPngLosslessly').mockResolvedValue({
+      blob: compressed,
+      originalBytes: original.blob.size,
+      compressedBytes: compressed.size,
+      improved: true,
+    });
+    const saveDownload = vi.spyOn(exports, 'downloadProjectExport').mockImplementation(() => {});
+    render(<AssetPreview asset={asset} mode="content" downloadNode={node} />);
+
+    await userEvent.click(screen.getByRole('button', { name: '预览图片：生成结果' }));
+    const viewer = within(screen.getByRole('dialog'));
+    await userEvent.click(viewer.getByRole('button', { name: '下载原文件' }));
+    await waitFor(() => {
+      expect(saveDownload).toHaveBeenNthCalledWith(1, { ...original, node });
+    });
+    await userEvent.click(viewer.getByRole('button', { name: '无损压缩副本' }));
+    await waitFor(() => {
+      expect(saveDownload).toHaveBeenNthCalledWith(2, {
+        blob: compressed,
+        filename: '原图-无损压缩.png',
+        node: { ...node, losslessCopy: true },
+      });
+    });
+    expect(fetchDownload).toHaveBeenNthCalledWith(1, asset, expect.any(AbortSignal));
+    expect(fetchDownload).toHaveBeenNthCalledWith(
+      2,
+      asset,
+      expect.any(AbortSignal),
+      32 * 1024 * 1024,
+    );
   });
 
   it.each([

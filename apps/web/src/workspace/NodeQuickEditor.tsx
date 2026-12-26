@@ -8,9 +8,9 @@ import {
   Languages,
   Link2,
   LoaderCircle,
-  Play,
   Search,
   SlidersHorizontal,
+  Sparkles,
   Square,
   ThumbsUp,
   X,
@@ -22,6 +22,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -68,6 +69,7 @@ import {
   Input,
 } from '@multimodal-canvas/ui';
 import type { AssetFlowNode } from '../canvas-utils';
+import { resolveNodeButtonPrice } from '../pages/drama-video-pricing';
 import { TextPromptEditor } from '../TextPromptEditor';
 import {
   MidjourneyAdjuster,
@@ -307,6 +309,15 @@ const automaticVideoDurationOption: MediaOption = {
 
 /** 固定时长滑块的秒数范围；不扩大模型合同，旧值只在用户拖动时改变。 */
 const VIDEO_DURATION_RANGE = { min: 5, max: 45, default: 10 } as const;
+
+const promptSegmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter() : undefined;
+
+/** 组合表情算一个字，长文本不需要分配与字数等长的数组。 */
+function promptCharacterCount(text: string): number {
+  let count = 0;
+  for (const _ of promptSegmenter?.segment(text) ?? text) count++;
+  return count;
+}
 
 /** 自动比例按模型根据提示词和输入素材决定；强制沿用素材的模式另显示原素材标签。 */
 const adaptiveVideoAspectRatioOption: MediaOption = {
@@ -630,16 +641,16 @@ export function NodeQuickEditor({
     ? (videoReferenceSyntaxOptions.find((option) => option.value === node.data.videoReferenceSyntax)
         ?.label ?? '自定义')
     : '自动';
+  const currentPromptDocument: PromptDocument =
+    promptDraft?.nodeId === node.id
+      ? promptDraft.document
+      : (node.data.promptDocument ?? {
+          version: 1,
+          blocks: [{ type: 'text', text: node.data.prompt ?? '' }],
+        });
   /** 素材登记表：按实际发送顺序展示编号，节点与上游用同一份指代。 */
   const referenceRegistry = (() => {
     if (node.data.mediaType !== 'video') return [];
-    const document =
-      promptDraft?.nodeId === node.id
-        ? promptDraft.document
-        : (node.data.promptDocument ?? {
-            version: 1 as const,
-            blocks: [{ type: 'text' as const, text: node.data.prompt ?? '' }],
-          });
     try {
       return collectVideoPromptReferences(
         {
@@ -649,7 +660,7 @@ export function NodeQuickEditor({
           videoReferences,
           videoReferenceSyntax: node.data.videoReferenceSyntax,
         },
-        document,
+        currentPromptDocument,
         connectedAssets,
         node.data.resourceRefs,
       );
@@ -776,9 +787,8 @@ export function NodeQuickEditor({
   useEffect(() => {
     setDurationDraft(storedDuration === undefined ? '' : String(storedDuration));
   }, [node.id, storedDuration]);
-  const generationCountIssue = isValidGenerationCount(
-    node.data.generationCount ?? DEFAULT_GENERATION_COUNT,
-  )
+  const generationCount = node.data.generationCount ?? DEFAULT_GENERATION_COUNT;
+  const generationCountIssue = isValidGenerationCount(generationCount)
     ? undefined
     : `生成数量必须为 1 至 ${GENERATION_COUNT_MAX} 的整数`;
   const durationValue = Number(durationDraft);
@@ -795,6 +805,24 @@ export function NodeQuickEditor({
     true,
     currentModel,
   );
+  const runPrice =
+    busy || !storedModelAlias
+      ? null
+      : resolveNodeButtonPrice(selectedModel?.pricingSummary, {
+          mediaType: node.data.mediaType,
+          resolution:
+            node.data.mediaType === 'image'
+              ? imageResolutionOptionValue(imageOutputParameters)
+              : node.data.mediaType === 'video'
+                ? mediaOptions.videoResolutionValue
+                : undefined,
+          duration:
+            node.data.mediaType === 'video' && storedDuration !== undefined
+              ? Number(storedDuration)
+              : undefined,
+          hasReferenceVideo: referenceRegistry.some((reference) => reference.mediaType === 'video'),
+          generationCount,
+        });
   const inferenceOptions = getInferenceStrengthOptions(
     selectedModel,
     node.data.mediaType,
@@ -805,13 +833,17 @@ export function NodeQuickEditor({
   const effectivePrompt = node.data.promptDocument
     ? renderPromptDocument(node.data.promptDocument)
     : (node.data.prompt ?? '');
+  // 旧引用在编辑器内已拆成名称文字和内联缩略图，只计算一次可见正文。
+  const draftText = useMemo(
+    () =>
+      promptDraft?.nodeId === node.id
+        ? renderPromptDocument(promptDraft.document)
+        : effectivePrompt,
+    [promptDraft, node.id, effectivePrompt],
+  );
+  const promptCount = useMemo(() => promptCharacterCount(draftText), [draftText]);
   const mjPersonalization = showMidjourney
-    ? midjourneyPersonalizationNotice(
-        promptDraft?.nodeId === node.id
-          ? renderPromptDocument(promptDraft.document)
-          : effectivePrompt,
-        parameters.midjourney,
-      )
+    ? midjourneyPersonalizationNotice(draftText, parameters.midjourney)
     : undefined;
   const hasPrompt = Boolean(effectivePrompt.trim());
   /** 图片编辑必须由用户写明修改意图，不能靠连线输入代替提示词。 */
@@ -1010,9 +1042,7 @@ export function NodeQuickEditor({
     <div className="node-quick-editor-field node-quick-editor-prompt">
       <TextPromptEditor
         nodeId={node.id}
-        onDraftDocumentChange={
-          node.data.mediaType === 'video' || showMidjourney ? observePromptDraft : undefined
-        }
+        onDraftDocumentChange={observePromptDraft}
         value={node.data.prompt ?? ''}
         promptDocument={node.data.promptDocument}
         assets={assets}
@@ -1574,6 +1604,7 @@ export function NodeQuickEditor({
 
   const controls = (
     <div className="node-quick-editor-controls">
+      <span className="node-quick-editor-prompt-count">{promptCount} 字</span>
       <div className="node-quick-editor-run-group">
         {node.data.mediaType === 'video' && (
           <>
@@ -1594,14 +1625,7 @@ export function NodeQuickEditor({
             </Tooltip>
             <VideoPromptPreview
               key={node.id}
-              document={
-                promptDraft?.nodeId === node.id
-                  ? promptDraft.document
-                  : (node.data.promptDocument ?? {
-                      version: 1,
-                      blocks: [{ type: 'text', text: node.data.prompt ?? '' }],
-                    })
-              }
+              document={currentPromptDocument}
               context={{
                 modelAlias: node.data.modelAlias,
                 videoMode: node.data.videoMode,
@@ -1641,7 +1665,14 @@ export function NodeQuickEditor({
         ) : (
           <>
             {canRunSameNode(node) ? (
-              <Tooltip title={runIssue ?? '立即开始生成当前节点'} placement="top">
+              <Tooltip
+                title={
+                  runPrice
+                    ? `${runIssue ?? '立即开始生成当前节点'} · ${runPrice.detail}`
+                    : (runIssue ?? '立即开始生成当前节点')
+                }
+                placement="top"
+              >
                 <Button
                   type="button"
                   className="button button-primary node-quick-editor-run"
@@ -1657,9 +1688,12 @@ export function NodeQuickEditor({
                   {busy ? (
                     <LoaderCircle className="spin" size={16} aria-hidden="true" />
                   ) : (
-                    <Play size={16} aria-hidden="true" />
+                    <Sparkles size={16} aria-hidden="true" />
                   )}
                   <span>{busy ? '生成中' : '生成'}</span>
+                  {runPrice && (
+                    <span className="node-quick-editor-run-price">{runPrice.label}</span>
+                  )}
                 </Button>
               </Tooltip>
             ) : null}

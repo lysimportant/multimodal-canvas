@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   buildProjectExportUrl,
@@ -7,7 +7,35 @@ import {
   filenameFromContentDisposition,
   sanitizeDownloadFilename,
   type DownloadDocument,
+  type ProjectExportDownload,
 } from './export-utils';
+
+function downloadFixture(download: ProjectExportDownload) {
+  const anchor = {
+    href: '',
+    download: '',
+    rel: '',
+    style: { display: '' },
+    click: vi.fn(),
+    remove: vi.fn(),
+  };
+  const appendChild = vi.fn();
+  const documentRef = {
+    createElement: vi.fn(() => anchor),
+    body: { appendChild },
+    documentElement: { appendChild },
+  } as unknown as DownloadDocument;
+  const createObjectURL = vi.fn(() => 'blob:export');
+  const revokeObjectURL = vi.fn();
+  downloadProjectExport(download, {
+    documentRef,
+    urlApi: { createObjectURL, revokeObjectURL },
+    schedule: (callback) => callback(),
+  });
+  return { anchor, createObjectURL, revokeObjectURL };
+}
+
+afterEach(() => vi.unstubAllGlobals());
 
 describe('project export helpers', () => {
   it('builds an encoded project export URL', () => {
@@ -85,39 +113,113 @@ describe('project export helpers', () => {
   });
 
   it('creates, clicks, and revokes a temporary browser download link', () => {
-    const click = vi.fn();
-    const remove = vi.fn();
-    const anchor = {
-      href: '',
-      download: '',
-      rel: '',
-      style: { display: '' },
-      click,
-      remove,
-    };
-    const appendChild = vi.fn();
-    const fakeDocument = {
-      createElement: vi.fn(() => anchor),
-      body: { appendChild },
-      documentElement: { appendChild },
-    } as unknown as DownloadDocument;
-    const createObjectURL = vi.fn(() => 'blob:export');
-    const revokeObjectURL = vi.fn();
-
-    downloadProjectExport(
-      { blob: new Blob(['content']), filename: '../result.zip' },
-      {
-        documentRef: fakeDocument,
-        urlApi: { createObjectURL, revokeObjectURL },
-        schedule: (callback) => callback(),
-      },
-    );
+    const { anchor, createObjectURL, revokeObjectURL } = downloadFixture({
+      blob: new Blob(['content']),
+      filename: '../result.zip',
+    });
 
     expect(createObjectURL).toHaveBeenCalledOnce();
     expect(anchor.href).toBe('blob:export');
     expect(anchor.download).toMatch(/^LoveTV漫剧画布_.*_\.\. result_\d{8}-\d{4}\.zip$/);
-    expect(click).toHaveBeenCalledOnce();
-    expect(remove).toHaveBeenCalledOnce();
+    expect(anchor.click).toHaveBeenCalledOnce();
+    expect(anchor.remove).toHaveBeenCalledOnce();
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:export');
+  });
+});
+
+describe('node download filenames', () => {
+  it('uses the node name, hostname without port, model, and normalized public parameters', () => {
+    vi.stubGlobal('window', { location: new URL('https://canvas.example:8443/project') });
+    const { anchor } = downloadFixture({
+      blob: new Blob(['fixture'], { type: 'video/mp4' }),
+      filename: 'server-name.MP4',
+      node: {
+        label: '镜头/01:夜景',
+        modelAlias: 'video-model',
+        parameters: {
+          video_resolution: '720P',
+          aspect_ratio: '16:9',
+          durationSeconds: '30 秒',
+          prompt: 'private prompt fixture',
+          apiKey: 'private key fixture',
+          baseUrl: 'https://upstream.invalid',
+        },
+      },
+    });
+
+    expect(anchor.download).toBe('镜头 01 夜景_canvas.example_video-model_720p-16x9-30s_TV.MP4');
+  });
+
+  it('keeps sizes and ratios through legacy aliases and honors the actual MIME', () => {
+    vi.stubGlobal('window', { location: new URL('https://canvas.example') });
+    const { anchor } = downloadFixture({
+      blob: new Blob(['fixture'], { type: 'image/webp; charset=binary' }),
+      filename: 'wrong.png',
+      node: {
+        label: '构图',
+        modelAlias: 'image-model',
+        parameters: { imageSize: '1024×768', ratio: '4 / 3' },
+      },
+    });
+
+    expect(anchor.download).toBe('构图_canvas.example_image-model_1024x768-4x3_TV.webp');
+  });
+
+  it('distinguishes compressed copies while keeping the node prefix and TV suffix', () => {
+    vi.stubGlobal('window', { location: new URL('https://canvas.example') });
+    const { anchor } = downloadFixture({
+      blob: new Blob(['fixture'], { type: 'image/png' }),
+      filename: '原图-无损压缩.png',
+      node: {
+        label: '首帧',
+        modelAlias: 'image-model',
+        parameters: { size: '2k' },
+        losslessCopy: true,
+      },
+    });
+    expect(anchor.download).toBe('首帧_canvas.example_image-model_2K-无损压缩_TV.png');
+  });
+
+  it('uses explicit fallbacks and ignores non-public values even in allowlisted fields', () => {
+    vi.stubGlobal('window', undefined);
+    const { anchor } = downloadFixture({
+      blob: new Blob(['fixture'], { type: 'application/octet-stream' }),
+      filename: 'attachment.mkv',
+      node: {
+        label: '...',
+        modelAlias: ' ',
+        parameters: { resolution: 'https://private.invalid', duration: -1, ratio: 'free text' },
+      },
+    });
+
+    expect(anchor.download).toBe('节点_未知站点_未知模型_默认_TV.mkv');
+  });
+
+  it('reconstructs a missing extension and uses explicitly provided pixel dimensions', () => {
+    vi.stubGlobal('window', { location: new URL('https://canvas.example') });
+    const { anchor } = downloadFixture({
+      blob: new Blob(['fixture'], { type: 'image/png' }),
+      filename: 'attachment',
+      node: { label: 'CON.art', parameters: { width: 768, height: 512 } },
+    });
+
+    expect(anchor.download).toBe('_CON.art_canvas.example_未知模型_768x512_TV.png');
+  });
+
+  it('keeps the suffix and a valid Unicode name when long metadata is shortened', () => {
+    vi.stubGlobal('window', { location: new URL('https://canvas.example') });
+    const { anchor } = downloadFixture({
+      blob: new Blob(['fixture'], { type: 'image/jpeg' }),
+      filename: 'source.jpeg',
+      node: {
+        label: '画🎬'.repeat(100),
+        modelAlias: 'very-long-model-'.repeat(20),
+        parameters: { size: '2K' },
+      },
+    });
+
+    expect(new TextEncoder().encode(anchor.download).length).toBeLessThanOrEqual(180);
+    expect(anchor.download).not.toMatch(/[\ud800-\udfff]/u);
+    expect(anchor.download).toMatch(/^画🎬.*_canvas\.example_very-long-model-.*_2K_TV\.jpeg$/u);
   });
 });

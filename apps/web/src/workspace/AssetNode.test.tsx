@@ -103,7 +103,10 @@ vi.mock('@xyflow/react', async () => {
 });
 
 vi.mock('./node-asset-download', () => ({ fetchNodeAssetDownload: vi.fn() }));
-vi.mock('../export-utils', () => ({ downloadProjectExport: vi.fn() }));
+vi.mock('../export-utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../export-utils')>()),
+  downloadProjectExport: vi.fn(),
+}));
 
 import type { NodeProps } from '@xyflow/react';
 import type { Asset, RunRecord } from '@multimodal-canvas/domain';
@@ -1725,15 +1728,130 @@ describe('AssetNode result presentation', () => {
   ])('下载 $label 与当前回显使用相同资产地址', async ({ data, assetId, url, buttonName }) => {
     const download = { blob: new Blob(['media']), filename: '下载.png' };
     vi.mocked(fetchNodeAssetDownload).mockResolvedValueOnce(download);
-    renderNode(makeNode(data));
+    const node = makeNode(data);
+    renderNode(node);
 
     await userEvent.click(screen.getByRole('button', { name: buttonName }));
-    await waitFor(() => expect(downloadProjectExport).toHaveBeenCalledWith(download));
+    await waitFor(() =>
+      expect(downloadProjectExport).toHaveBeenCalledWith({
+        ...download,
+        node: { label: node.data.label },
+      }),
+    );
     expect(fetchNodeAssetDownload).toHaveBeenCalledWith(
       expect.objectContaining({ id: assetId, contentUrl: url }),
       expect.any(AbortSignal),
     );
   });
+
+  it('节点改名后快捷下载和预览下载都使用新名称及实际视频版本的运行设置', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
+    vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
+    const result = {
+      assetId: 'video-result',
+      version: 3,
+      mimeType: 'video/mp4',
+      contentUrl: 'https://assets.example/video-result.mp4',
+    };
+    const node = makeNode({
+      mediaType: 'video',
+      runStatus: 'succeeded',
+      resultAsset: result,
+      stale: true,
+      modelAlias: 'next-model',
+      parameters: { resolution: '720p', duration: 5 },
+    });
+    const parameters = { resolution: '1080p', duration: 10 };
+    const run = {
+      status: 'succeeded',
+      modelAlias: 'result-model',
+      snapshot: { modelAlias: 'result-model', parameters },
+      result: { asset: result },
+    } as unknown as RunRecord;
+    const runs = { [node.id]: run };
+    const scene = (label: string) => (
+      <NodeRunContext.Provider value={runs}>
+        <AssetNode
+          {...({ id: node.id, data: { ...node.data, label } } as NodeProps<AssetFlowNode>)}
+        />
+      </NodeRunContext.Provider>
+    );
+    const download = { blob: new Blob(['media']), filename: '原文件.mp4' };
+    vi.mocked(fetchNodeAssetDownload)
+      .mockResolvedValueOnce(download)
+      .mockResolvedValueOnce(download);
+    const view = render(scene('旧名称'));
+    view.rerender(scene('当前名称'));
+
+    await user.click(screen.getByRole('button', { name: '下载视频' }));
+    await user.click(screen.getByRole('button', { name: '预览视频：当前名称结果' }));
+    const viewer = await screen.findByRole('dialog', { name: '当前名称结果' });
+    await user.click(within(viewer).getByRole('button', { name: '下载原文件' }));
+
+    const expected = {
+      ...download,
+      node: { label: '当前名称', modelAlias: 'result-model', parameters },
+    };
+    await waitFor(() => expect(downloadProjectExport).toHaveBeenCalledTimes(2));
+    expect(downloadProjectExport).toHaveBeenNthCalledWith(1, expected);
+    expect(downloadProjectExport).toHaveBeenNthCalledWith(2, expected);
+    for (const [asset] of vi.mocked(fetchNodeAssetDownload).mock.calls) {
+      expect(asset).toMatchObject({ id: result.assetId, latestVersion: result.version });
+    }
+  });
+
+  it.each([
+    { label: '不同版本', history: { assetId: 'result-image', version: 1 } },
+    { label: '缺少版本的旧记录', history: { assetId: 'result-image' }, useNodeSettings: true },
+    { label: '无运行记录的旧结果', history: undefined, useNodeSettings: true },
+    { label: '待更新的结果', history: undefined, stale: true },
+    { label: '手动替换内容', history: { assetId: 'result-image', version: 3 }, manualOutput: true },
+  ])(
+    '下载 $label 时只使用归属明确的配置',
+    async ({ history, useNodeSettings, stale, manualOutput }) => {
+      const modelAlias = 'node-model';
+      const parameters = { size: '2K' };
+      const node = makeNode({
+        mediaType: 'image',
+        mimeType: 'image/png',
+        runStatus: 'succeeded',
+        resultAsset: { assetId: 'result-image', version: 3, mimeType: 'image/png' },
+        modelAlias,
+        parameters,
+        stale,
+        ...(manualOutput && {
+          manualOutput,
+          assetId: 'result-image',
+          contentUrl: '/v1/assets/result-image/versions/3/content',
+        }),
+      });
+      const run = history
+        ? ({
+            status: 'succeeded',
+            modelAlias: 'old-model',
+            snapshot: { modelAlias: 'old-model', parameters: { size: '4K' } },
+            result: { asset: history },
+          } as unknown as RunRecord)
+        : undefined;
+      mockThumbnail(640, 360);
+      const download = { blob: new Blob(['media']), filename: '原文件.png' };
+      vi.mocked(fetchNodeAssetDownload).mockResolvedValueOnce(download);
+      render(
+        <NodeRunContext.Provider value={run ? { [node.id]: run } : null}>
+          <AssetNode {...({ id: node.id, data: node.data } as NodeProps<AssetFlowNode>)} />
+        </NodeRunContext.Provider>,
+      );
+
+      await userEvent.click(screen.getByRole('button', { name: '下载图片' }));
+      await waitFor(() =>
+        expect(downloadProjectExport).toHaveBeenCalledWith({
+          ...download,
+          node: { label: node.data.label, ...(useNodeSettings && { modelAlias, parameters }) },
+        }),
+      );
+    },
+  );
 
   it('下载失败显示错误并允许重试', async () => {
     vi.mocked(fetchNodeAssetDownload).mockRejectedValueOnce(new Error('下载失败（403），请重试'));
@@ -2027,7 +2145,12 @@ describe('AssetNode result presentation', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 
     await user.click(within(sideControls).getByRole('button', { name: '右上快捷操作：下载' }));
-    await waitFor(() => expect(downloadProjectExport).toHaveBeenCalledWith(download));
+    await waitFor(() =>
+      expect(downloadProjectExport).toHaveBeenCalledWith({
+        ...download,
+        node: { label: node.data.label },
+      }),
+    );
     expect(fetchNodeAssetDownload).toHaveBeenCalledWith(
       expect.objectContaining({
         id: 'side-actions-video',
@@ -2084,7 +2207,16 @@ describe('AssetNode result presentation', () => {
     await userEvent.click(screen.getByRole('button', { name: '关闭节点信息' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     await userEvent.click(screen.getByRole('button', { name: '下载图片' }));
-    await waitFor(() => expect(downloadProjectExport).toHaveBeenCalledWith(download));
+    await waitFor(() =>
+      expect(downloadProjectExport).toHaveBeenCalledWith({
+        ...download,
+        node: {
+          label: '文案生成',
+          modelAlias: 'gpt-image-2.5-sunburst',
+          parameters: { resolution: '4k', aspectRatio: '16:9' },
+        },
+      }),
+    );
   });
 
   it.each([

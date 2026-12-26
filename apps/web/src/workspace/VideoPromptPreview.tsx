@@ -37,11 +37,11 @@ export function VideoPromptPreview({
         type="button"
         className="video-prompt-preview-trigger"
         onClick={() => setOpen(true)}
-        aria-label="查看真实提示词"
-        title="查看真实提示词"
+        aria-label="真提示词"
+        title="真提示词"
       >
         <Eye size={14} aria-hidden="true" />
-        <span>查看真实提示词</span>
+        <span>真提示词</span>
       </Button>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent

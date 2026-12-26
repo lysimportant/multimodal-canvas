@@ -68,6 +68,20 @@
   position: relative;
 }
 
+:is(.node-quick-editor, .node-quick-editor-dialog)
+  .node-quick-editor-controls:not(.node-quick-editor-topbar) {
+  align-items: center;
+  container: node-quick-editor-footer / inline-size;
+}
+
+.node-quick-editor-prompt-count {
+  margin-inline-end: auto;
+  color: var(--mc-text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .node-quick-editor-controls > .compact-select {
   flex: 1 1 100px;
   min-width: min(100px, 100%);
@@ -264,7 +278,11 @@
   align-items: center;
   display: flex;
   flex: 0 0 auto;
+  flex-wrap: wrap;
   gap: 6px;
+  justify-content: flex-end;
+  margin-inline-start: auto;
+  max-width: 100%;
   min-width: 0;
 }
 
@@ -283,11 +301,32 @@
 }
 
 :is(.node-quick-editor, .node-quick-editor-dialog) .node-quick-editor-run {
+  align-self: center;
   flex: 0 0 auto;
   justify-content: center;
   min-width: 36px;
   padding: 0 10px;
   width: auto;
+}
+
+.node-quick-editor-run-group .node-quick-editor-run:has(> .node-quick-editor-run-price) {
+  flex: 0 1 auto;
+  height: auto;
+  max-width: 100%;
+  min-height: 36px;
+  padding-block: 4px;
+}
+
+.node-quick-editor-run > svg {
+  flex-shrink: 0;
+}
+
+.node-quick-editor-run-price {
+  border-inline-start: 1px solid var(--mc-border-strong);
+  padding-inline-start: 6px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 :is(.node-quick-editor, .node-quick-editor-dialog) .node-quick-editor-run-new {

@@ -89,7 +89,7 @@ import { AssetPreview, type AssetPreviewLoadState } from './AssetPreview';
 import { AssetShareButton, resolveAssetShareVersion } from './AssetShareButton';
 import { resolveOriginalImageAsset } from './image-thumbnail-cache';
 import { summarizeConnectedVideoInputs } from './video-input-summary';
-import { downloadProjectExport } from '../export-utils';
+import { downloadProjectExport, type NodeDownloadContext } from '../export-utils';
 import { fetchNodeAssetDownload } from './node-asset-download';
 import { mediaIcons, mediaLabels, modeLabels, type ModelEntry } from './contracts';
 import { NodeDurationBadge, useSharedNodeClock } from './NodeDurationBadge';
@@ -736,6 +736,47 @@ export function resolveNodePreviewAsset(data: AssetFlowNode['data']): Asset | un
   );
 }
 
+/** 下载沿用当前节点名，生成设置只从身份与回显一致的结果读取。 */
+function resolveNodeDownloadContext(
+  data: AssetFlowNode['data'],
+  asset: Asset | undefined,
+  hasGeneratedResult: boolean,
+  run: RunRecord | undefined,
+): NodeDownloadContext {
+  const { label, modelAlias, parameters } = data;
+  if (data.manualOutput || (data.videoRecreation && !hasGeneratedResult)) return { label };
+
+  if (asset && hasGeneratedResult && run) {
+    const version = resolveAssetShareVersion(asset);
+    const results = [run.result?.asset, ...(run.result?.imageAssets ?? [])].filter(
+      (result) => result !== undefined,
+    );
+    const sameAsset = results.filter((result) => result.assetId === asset.id);
+    if (data.runId !== undefined && data.runId !== run.id) return { label };
+    if (
+      run.status === 'succeeded' &&
+      version !== undefined &&
+      sameAsset.some((result) => result.version === version)
+    ) {
+      return {
+        label,
+        modelAlias: run.snapshot?.modelAlias ?? run.modelAlias,
+        parameters: run.snapshot?.parameters,
+      };
+    }
+    const conflictsWithResult =
+      results.length > 0 &&
+      !sameAsset.some(
+        (result) =>
+          version === undefined || result.version === undefined || result.version === version,
+      );
+    if (conflictsWithResult) return { label };
+  }
+
+  if (data.stale) return { label };
+  return { label, ...(modelAlias && { modelAlias }), ...(parameters && { parameters }) };
+}
+
 /** 只拆当前生成回显的固定版本，模型身份优先使用该产物所属的运行记录。 */
 export function resolveNodeSplitImage(
   data: AssetFlowNode['data'],
@@ -1367,6 +1408,12 @@ export function AssetNode({
   const previewAsset = originalPreviewAsset
     ? { ...originalPreviewAsset, sizeBytes: fileSize ?? 0 }
     : undefined;
+  const downloadNode = resolveNodeDownloadContext(
+    data,
+    previewAsset,
+    Boolean(displayedResultAsset),
+    currentRun,
+  );
   const infoTimes = getNodeInfoTimes(id, {
     ...data,
     resultAsset: displayedResultAsset,
@@ -1610,7 +1657,7 @@ export function AssetNode({
     setDownloadError(null);
     try {
       const download = await fetchNodeAssetDownload(previewAsset, abort.signal);
-      if (!abort.signal.aborted) downloadProjectExport(download);
+      if (!abort.signal.aborted) downloadProjectExport({ ...download, node: downloadNode });
     } catch (reason) {
       if (!abort.signal.aborted) {
         setDownloadError(reason instanceof Error ? reason.message : '下载失败，请重试');
@@ -3177,6 +3224,7 @@ export function AssetNode({
         <div className="flow-node-preview">
           <AssetPreview
             asset={previewAsset}
+            downloadNode={downloadNode}
             audioWaveform={data.mediaType === 'audio'}
             thumbnail
             className="flow-node-preview-content"

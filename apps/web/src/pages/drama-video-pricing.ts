@@ -1,3 +1,9 @@
+import {
+  DEFAULT_GENERATION_COUNT,
+  isValidGenerationCount,
+  type MediaType,
+} from '@multimodal-canvas/domain';
+
 import type { ModelPricingSummary } from '../workspace/contracts';
 
 export type DramaVideoButtonPrice = {
@@ -21,12 +27,13 @@ function formatCredits(value: number): string {
   return value.toFixed(precision).replace(/\.?0+$/, '');
 }
 
-function parseCreditPrice(text: string): ParsedCreditPrice | null {
+function parseCreditPrice(text: string, exact = false): ParsedCreditPrice | null {
   const match = text.match(CREDIT_PRICE_PATTERN);
-  if (!match) return null;
+  if (!match || (exact && match[0] !== text.trim())) return null;
   const min = Number(match[1]);
   if (!Number.isFinite(min) || min < 0) return null;
   const max = match[2] !== undefined ? Number(match[2]) : undefined;
+  if (exact && max !== undefined && (!Number.isFinite(max) || max < min)) return null;
   const unit = match[3] as ParsedCreditPrice['unit'];
   return {
     min,
@@ -65,6 +72,14 @@ function buildDetail(
   return lines.join(' · ');
 }
 
+function referenceVideoSurcharge(
+  tiers: NonNullable<ModelPricingSummary['tiers']>,
+  active: boolean,
+) {
+  const tier = active ? tiers.find((item) => item.label.includes('参考视频')) : undefined;
+  return tier ? `${tier.label} ${tier.price}` : undefined;
+}
+
 /** 仅依据服务端返回的模型 pricingSummary 计算短漫剧「生成视频」按钮展示的费用文案。 */
 export function resolveDramaVideoButtonPrice(
   pricingSummary: ModelPricingSummary | undefined,
@@ -81,11 +96,8 @@ export function resolveDramaVideoButtonPrice(
   if (!compact && !headline && tiers.length === 0) return null;
 
   const duration = Number.isFinite(options.duration) && options.duration > 0 ? options.duration : 0;
-  const hasRefVideo = options.hasReferenceVideo === true;
-  const surchargeTier = tiers.find((tier) => tier.label.includes('参考视频'));
-  const surchargeSuffix = hasRefVideo && surchargeTier ? '起' : '';
-  const surchargeNote =
-    hasRefVideo && surchargeTier ? `${surchargeTier.label} ${surchargeTier.price}` : undefined;
+  const surchargeNote = referenceVideoSurcharge(tiers, options.hasReferenceVideo === true);
+  const surchargeSuffix = surchargeNote ? '起' : '';
   const summaryNote = pricingSummary.note?.trim() || undefined;
   const billingMode = pricingSummary.billingMode?.trim() || '';
 
@@ -227,6 +239,77 @@ export function resolveImageStudioButtonPrice(
   return {
     label: fallbackLabel,
     detail: buildDetail([billingMode, headline || compact], undefined, summaryNote),
+    estimated: true,
+  };
+}
+
+/** 用节点本次提交的数量和确定时长换算服务端单价，保留无法换算的报价。 */
+export function resolveNodeButtonPrice(
+  pricingSummary: ModelPricingSummary | undefined,
+  options: {
+    mediaType: MediaType;
+    resolution?: string;
+    duration?: number;
+    hasReferenceVideo?: boolean;
+    generationCount?: number;
+  },
+): DramaVideoButtonPrice | null {
+  if (!pricingSummary) return null;
+  const compact = pricingSummary.compact?.trim() ?? '';
+  const headline = pricingSummary.headline?.trim() ?? '';
+  const billingMode = pricingSummary.billingMode?.trim() ?? '';
+  const summaryNote = pricingSummary.note?.trim() || undefined;
+  const tiers = pricingSummary.tiers ?? [];
+  const surchargeNote = referenceVideoSurcharge(
+    tiers,
+    options.mediaType === 'video' && options.hasReferenceVideo === true,
+  );
+  const baseTiers = tiers.filter((tier) => !tier.label.includes('参考视频'));
+  const resolution = options.resolution ?? '';
+  const matchingTiers = baseTiers.filter((tier) => tierMatchesResolution(tier.label, resolution));
+  const selectedTier = matchingTiers.length === 1 ? matchingTiers[0] : undefined;
+  const tierDetail = matchingTiers.map((tier) => `${tier.label} ${tier.price}`).join(' / ');
+  const priceDetail = tierDetail || headline || compact;
+  const fallbackLabel = selectedTier?.price.trim() || compact || headline;
+  if (!fallbackLabel) return null;
+
+  // Mixed task pricing and unresolved resolution tiers only have display prices.
+  const canUseRate =
+    (selectedTier || baseTiers.length === 0) &&
+    !['任务计费', '按量计费', '动态计费'].includes(billingMode);
+  const rate = canUseRate
+    ? parseCreditPrice(selectedTier?.price.trim() || headline || compact, true)
+    : null;
+  const count = options.generationCount ?? DEFAULT_GENERATION_COUNT;
+  const seconds = options.duration ?? 0;
+  if (rate?.unit && isValidGenerationCount(count)) {
+    const perSecond = rate.unit === '秒';
+    const multiplier = perSecond ? seconds * count : count;
+    const min = rate.min * multiplier;
+    const max = rate.max !== undefined ? rate.max * multiplier : undefined;
+    if (
+      multiplier > 0 &&
+      min >= 0 &&
+      Number.isSafeInteger(Math.ceil(max ?? min)) &&
+      (perSecond || rate.max === undefined || selectedTier)
+    ) {
+      const durationDetail = perSecond ? ` × ${seconds} 秒` : '';
+      const countDetail = count > 1 ? ` × ${count} ${perSecond ? '次' : rate.unit}` : '';
+      return {
+        label: `${formatAmountRange(min, max)}${surchargeNote ? '起' : ''}`,
+        detail: buildDetail(
+          [billingMode, `${priceDetail}${durationDetail}${countDetail}`],
+          surchargeNote,
+          summaryNote,
+        ),
+        estimated: perSecond || max !== undefined || Boolean(surchargeNote),
+      };
+    }
+  }
+
+  return {
+    label: fallbackLabel,
+    detail: buildDetail([billingMode, priceDetail], surchargeNote, summaryNote),
     estimated: true,
   };
 }

@@ -1,5 +1,6 @@
 /** 桌面连线回归只驱动隔离项目的真实 UI；不修改生产代码或调用真实生成接口。 */
 import { expect, type Locator, type Page, type TestInfo } from '@playwright/test';
+import { readFileSync } from 'node:fs';
 import {
   promptDocumentSchema,
   renderPromptDocument,
@@ -140,6 +141,29 @@ async function openProject(page: Page, scenario: ConnectedScenario) {
   await page.goto(`/projects/${connectedIds.project}`);
   return waitForConnectedCanvas(page, scenario);
 }
+
+test('节点和预览下载使用相同的节点名称、站点、模型和原图', async ({ page, scenario, baseURL }) => {
+  await page.setViewportSize({ width: 1600, height: 1100 });
+  const { source } = await openProject(page, scenario);
+  const expectedName = `${connectedLabels.source}_${new URL(baseURL!).hostname}_synthetic-connected-image_默认_TV.jpg`;
+  const original = readFileSync(new URL('../public/demo/field-study-poster.jpg', import.meta.url));
+  const download = async (button: Locator) => {
+    const pending = page.waitForEvent('download');
+    await button.click();
+    const file = await pending;
+    expect(file.suggestedFilename()).toBe(expectedName);
+    expect(readFileSync((await file.path())!)).toEqual(original);
+  };
+  await source.click({ position: { x: 40, y: 40 } });
+  await download(source.getByRole('button', { name: '下载图片', exact: true }));
+  await source
+    .locator('img')
+    .first()
+    .click({ position: { x: 16, y: 16 } });
+  await download(page.getByRole('button', { name: '下载原文件', exact: true }));
+  expect(scenario.submissions).toEqual([]);
+  expectSourcePreserved(scenario);
+});
 
 /** 点击视频卡片打开实际快捷编辑器，不调用内部状态更新函数。 */
 async function openTargetEditor(page: Page) {

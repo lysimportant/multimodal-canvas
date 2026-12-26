@@ -152,7 +152,7 @@ describe('视频真实提示词入口', () => {
       />,
     );
     expect(typeof accepted).toBe('boolean');
-    fireEvent.click(screen.getByRole('button', { name: '查看真实提示词' }));
+    fireEvent.click(screen.getByRole('button', { name: '真提示词' }));
     // 能力声明不再拦截预览：无论声明是否可用都按通用编号展示，与真实提交一致。
     expect(screen.getByLabelText('真实提示词正文')).toHaveTextContent('Image 1');
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
@@ -181,7 +181,7 @@ describe('视频真实提示词入口', () => {
                 label: 'hero',
                 inline: true,
               },
-              { type: 'text', text: '走进房间' },
+              { type: 'text', text: '走进房间👩🏽‍🚀' },
             ],
           }}
         />
@@ -192,12 +192,18 @@ describe('视频真实提示词入口', () => {
     selectInlinePrompt(input, readInlinePrompt(input).length);
     await user.keyboard('。转身');
     const edits = onDocumentChange.mock.calls.length;
-    const trigger = screen.getByRole('button', { name: '查看真实提示词' });
+    const trigger = screen.getByRole('button', { name: '真提示词' });
     expect(trigger.closest('.node-quick-editor-run-group')).not.toBeNull();
+    expect(trigger).toHaveAttribute('title', '真提示词');
+    expect(trigger).toHaveTextContent('真提示词');
+    // 内联缩略图的隐藏标签 hero 不在正文里，组合表情只占一个字。
+    expect(screen.getByText('8 字')).toHaveClass('node-quick-editor-prompt-count');
     trigger.focus();
     await user.keyboard('{Enter}');
     const dialog = screen.getByRole('dialog', { name: '真实提示词' });
-    expect(within(dialog).getByLabelText('真实提示词正文')).toHaveTextContent('图1走进房间。转身');
+    expect(within(dialog).getByLabelText('真实提示词正文')).toHaveTextContent(
+      '图1走进房间👩🏽‍🚀。转身',
+    );
     expect(onDocumentChange).toHaveBeenCalledTimes(edits);
     await user.click(within(dialog).getByRole('button', { name: '关闭真实提示词' }));
     expect(screen.queryByRole('dialog', { name: '真实提示词' })).not.toBeInTheDocument();
@@ -207,10 +213,12 @@ describe('视频真实提示词入口', () => {
     const { rerender } = render(
       <PreviewEditor nodeId="video" value="" videoReferenceContext={{}} />,
     );
-    fireEvent.click(screen.getByRole('button', { name: '查看真实提示词' }));
+    expect(screen.getByText('0 字')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '真提示词' }));
     expect(screen.getByRole('status')).toHaveTextContent('输入框中暂无提示词');
     rerender(<PreviewEditor nodeId="image" value="图片提示词" />);
-    expect(screen.queryByRole('button', { name: '查看真实提示词' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '真提示词' })).not.toBeInTheDocument();
+    expect(screen.getByText('5 字')).toBeInTheDocument();
   });
 
   it('版本缺失时展示错误且不显示猜测的正文', () => {
@@ -234,7 +242,7 @@ describe('视频真实提示词入口', () => {
         }}
       />,
     );
-    fireEvent.click(screen.getByRole('button', { name: '查看真实提示词' }));
+    fireEvent.click(screen.getByRole('button', { name: '真提示词' }));
     expect(screen.getByRole('alert')).toHaveTextContent('版本尚未确定');
     expect(screen.queryByLabelText('真实提示词正文')).not.toBeInTheDocument();
   });
@@ -252,7 +260,7 @@ describe('视频自动引用入口', () => {
       />,
     );
     const autoMatch = screen.getByRole('button', { name: '自动引用' });
-    const preview = screen.getByRole('button', { name: '查看真实提示词' });
+    const preview = screen.getByRole('button', { name: '真提示词' });
     expect(autoMatch).toHaveTextContent(/^自动引用$/);
     expect(autoMatch.closest('.node-quick-editor-run-group')).not.toBeNull();
     expect(autoMatch.nextElementSibling).toBe(preview);
@@ -305,7 +313,7 @@ describe('视频自动引用入口', () => {
     expect(onDocumentChange).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('status')).toHaveTextContent('已自动匹配并添加 3 处资源引用');
 
-    await user.click(screen.getByRole('button', { name: '查看真实提示词' }));
+    await user.click(screen.getByRole('button', { name: '真提示词' }));
     const dialog = screen.getByRole('dialog', { name: '真实提示词' });
     expect(within(dialog).getByLabelText('真实提示词正文')).toHaveTextContent(
       '图1 江迟走过视频1 雨夜走廊，低声说：「江迟在这里等心跳声」。声音：音频1 心跳声渐强。',

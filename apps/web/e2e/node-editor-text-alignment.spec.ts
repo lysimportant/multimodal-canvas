@@ -251,7 +251,8 @@ async function expectRightAligned(editor: Locator) {
   });
   expect(geometry.rightDifference).toBeLessThan(1);
   await expect(editor.getByRole('button', { name: '自动引用', exact: true })).toBeVisible();
-  await expect(editor.getByRole('button', { name: '查看真实提示词', exact: true })).toBeVisible();
+  await expect(editor.getByRole('button', { name: '真提示词', exact: true })).toBeVisible();
+  await expect(editor.locator('.node-quick-editor-prompt-count')).toHaveText(`${prompt.length} 字`);
   await expect(editor.getByRole('button', { name: '生成', exact: true })).toBeVisible();
   for (const gap of geometry.gaps) expect(gap).toBeGreaterThanOrEqual(-1);
   expect(geometry.rowDifference).toBeLessThan(1);
@@ -317,6 +318,9 @@ for (const zoom of [0.6, 0.75, 1, 1.2]) {
       expect(Math.abs(caret.x - last.left)).toBeLessThan(1);
       expect(Math.abs(caret.y - last.top)).toBeLessThan(1);
       await page.keyboard.insertText('验收');
+      await expect(editor.locator('.node-quick-editor-prompt-count')).toHaveText(
+        `${prompt.length + 2} 字`,
+      );
       await expect
         .poll(async () => (await nativePromptState(input)).value)
         .toBe(editablePrompt.slice(0, lastOffset) + '验收' + editablePrompt.slice(lastOffset));

@@ -43,7 +43,11 @@ import {
   readAuthSession,
   subscribeAuthSession,
 } from '../auth-client';
-import { downloadProjectExport } from '../export-utils';
+import {
+  downloadProjectExport,
+  nodeDownloadFilename,
+  type NodeDownloadContext,
+} from '../export-utils';
 import { isApiOriginUrl, resolveUploadUrl } from '../upload-utils';
 import { API_BASE_URL } from './contracts';
 import { fetchNodeAssetDownload } from './node-asset-download';
@@ -75,6 +79,7 @@ export type AssetPreviewLoadState = 'loading' | 'ready' | 'error' | 'missing';
 /** 资源预览的展示、交互和加载通知配置。 */
 export type AssetPreviewProps = {
   asset: Asset;
+  downloadNode?: NodeDownloadContext;
   className?: string;
   interactive?: boolean;
   mode?: AssetPreviewMode;
@@ -464,6 +469,7 @@ function useAuthenticatedAssetUrl(
 /** 根据资源类型显示真实内容，加载失败时提供重试入口。 */
 export function AssetPreview({
   asset,
+  downloadNode,
   className = '',
   interactive = false,
   mode,
@@ -571,6 +577,7 @@ export function AssetPreview({
       <FileArtifactPreview
         key={`${src}:${reloadKey}`}
         asset={asset}
+        downloadNode={downloadNode}
         src={src}
         className={className}
         onRetry={retry}
@@ -583,6 +590,7 @@ export function AssetPreview({
     <MediaArtifactPreview
       key={`${asset.id}:${kind === 'video' ? asset.contentUrl : src}:${asset.latestVersion}:${reloadKey}:${kind === 'video' ? getAuthSessionGeneration() : 0}`}
       asset={asset}
+      downloadNode={downloadNode}
       kind={kind}
       src={src}
       isThumbnail={!!thumbnailSource}
@@ -982,6 +990,7 @@ function ZoomableMediaStage({
 /** 页内预览弹窗的资源、打开状态和已解析地址。 */
 export type AssetViewerDialogProps = {
   asset: Asset;
+  downloadNode?: NodeDownloadContext;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** 原图尺寸就绪通知；不能用展示缩略图的尺寸代替。 */
@@ -1138,6 +1147,7 @@ function useCachedVideoPreview(asset: Asset, open: boolean, reloadKey: number) {
  */
 export function AssetViewerDialog({
   asset: inputAsset,
+  downloadNode,
   open,
   onOpenChange,
   src,
@@ -1315,7 +1325,9 @@ export function AssetViewerDialog({
     setDownloadError(null);
     try {
       const download = await fetchNodeAssetDownload(asset, abort.signal);
-      if (!abort.signal.aborted) downloadProjectExport(download);
+      if (!abort.signal.aborted) {
+        downloadProjectExport(downloadNode ? { ...download, node: downloadNode } : download);
+      }
     } catch (reason) {
       if (!abort.signal.aborted) {
         setDownloadError(reason instanceof Error ? reason.message : '下载失败，请重试');
@@ -1558,6 +1570,7 @@ export function AssetViewerDialog({
           ) : (
             <FileArtifactPreview
               asset={asset}
+              downloadNode={downloadNode}
               src={resolvedSrc}
               className="artifact-preview-viewer-file"
               onRetry={retry}
@@ -1567,7 +1580,7 @@ export function AssetViewerDialog({
             <span className="artifact-preview-file-size">
               文件大小：{formatAssetFileSize(asset.sizeBytes)}
             </span>
-            <AssetCompression key={downloadIdentity} asset={asset} />
+            <AssetCompression key={downloadIdentity} asset={asset} downloadNode={downloadNode} />
           </div>
         </DialogContent>
       )}
@@ -1592,6 +1605,7 @@ export function AssetViewerDialog({
  */
 function MediaArtifactPreview({
   asset,
+  downloadNode,
   kind,
   src,
   isThumbnail = false,
@@ -1608,6 +1622,7 @@ function MediaArtifactPreview({
   onInteractionChange,
 }: {
   asset: Asset;
+  downloadNode?: NodeDownloadContext;
   kind: 'image' | 'video' | 'audio';
   src: string;
   isThumbnail?: boolean;
@@ -2009,6 +2024,7 @@ function MediaArtifactPreview({
       {canPreviewInDialog && viewerOpen && (
         <AssetViewerDialog
           asset={asset}
+          downloadNode={downloadNode}
           open={viewerOpen}
           onOpenChange={(open) => {
             if (!open && kind === 'video' && videoRef.current?.error) setLoadState('error');
@@ -2061,12 +2077,14 @@ function CanvasAudioPlayer({
 
 function FileArtifactPreview({
   asset,
+  downloadNode,
   src,
   className,
   onRetry,
   onLoadStateChange,
 }: {
   asset: Asset;
+  downloadNode?: NodeDownloadContext;
   src: string;
   className: string;
   onRetry: () => void;
@@ -2104,7 +2122,9 @@ function FileArtifactPreview({
       <a
         className="artifact-preview-action"
         href={src}
-        download={asset.name}
+        download={
+          downloadNode ? nodeDownloadFilename(asset.name, asset.mimeType, downloadNode) : asset.name
+        }
         aria-label={`下载文件：${asset.name}`}
         title="下载文件"
       >
