@@ -118,6 +118,7 @@ describe('Moon video contracts', () => {
         ),
       );
       expect(contract?.referenceLimits).toEqual({ images, videos, audios, total });
+      expect(contract).not.toHaveProperty('maxPromptLength');
     },
   );
 });

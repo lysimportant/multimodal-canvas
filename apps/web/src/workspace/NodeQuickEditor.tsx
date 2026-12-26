@@ -535,7 +535,7 @@ export function NodeQuickEditor({
         text:
           error instanceof Error
             ? error.message
-            : '自动匹配资源引用失败，请检查提示词长度或引用数量。',
+            : '自动匹配资源引用失败，请检查提示词文档结构和现有引用。',
       });
     } finally {
       autoMatchingRef.current = false;

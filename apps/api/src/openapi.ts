@@ -249,7 +249,7 @@ const promptTextBlockSchema = {
   required: ['type', 'text'],
   properties: {
     type: { type: 'string', const: 'text' },
-    text: { type: 'string', maxLength: 20_000 },
+    text: { type: 'string' },
   },
   additionalProperties: false,
 } as const;
@@ -453,7 +453,7 @@ const nodeSchema = {
         mode: nodeModeSchema,
         enabled: { type: 'boolean' },
         stale: { type: 'boolean' },
-        prompt: { type: 'string', maxLength: 20000 },
+        prompt: { type: 'string' },
         promptDocument: { $ref: '#/components/schemas/PromptDocument' },
         promptSkillId: { type: 'string', minLength: 1, maxLength: 80 },
         parameters: { type: 'object', additionalProperties: true },

@@ -68,6 +68,25 @@ function reference(
 }
 
 describe('源流精确视频合同', () => {
+  it.each(models)(
+    '%s 保留必填提示词与型号能力，合同不声明字数上限',
+    (modelAlias, upstreamModel, min, max, images, videos, audios, total) => {
+      const contract = yuanliuVideoContractForModel(modelAlias);
+
+      expect(contract).toMatchObject({
+        modelAlias,
+        upstreamModel,
+        modes: ['text_to_video', 'omni_reference'],
+        requiresPrompt: true,
+        parameterKeys: expect.arrayContaining(['prompt']),
+        duration: { min, max },
+        referenceLimits: { images, videos, audios, total },
+      });
+      expect(contract).not.toHaveProperty('maxPromptLength');
+      expect(yuanliuVideoContractForModel(upstreamModel)).toBe(contract);
+    },
+  );
+
   it('持久化保留精确型号、显式参数、重复参考与 40 项边界，不修正非法旧参数', () => {
     const parameters = { duration: 30, quality: 'high', ratio: '9:16' };
     const node = {

@@ -1,0 +1,9 @@
+services:
+  worker:
+    networks:
+      - default
+      - canvas-newapi-link
+
+networks:
+  canvas-newapi-link:
+    external: true

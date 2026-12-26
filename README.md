@@ -53,19 +53,34 @@ Canvas 不维护钱包、报价、预估费用或金额账本，也不按模型�
 `NEW_API_CLIENT_ID`、`NEW_API_INSTANCE_ID`、`NEW_API_REDIRECT_URI` 与 New API 的登记一致。`CANVAS_WEB_URL` 是用户实际访问的来源，默认 `http://localhost:8080`，回调路径为 `/v1/auth/newapi/callback`。管理员配置使用 New API 不可变用户 ID。
 同源网关部署不需要 `CORS_ORIGIN`；只有浏览器从其他来源访问 API 时才显式设置 HTTPS origin 列表。
 
-在项目根目录运行 Compose。默认使用本栈 PostgreSQL 和 Redis，Compose 会自动合并同目录已有的 `compose.override.yaml`。
+### 本机独立启动
+
+本机没有 `canvas-newapi-link` 共享网络时，从项目根目录用 `-f compose.yaml` 只加载主文件，并在本机的 `.env.compose` 中留空 `NEW_API_INTERNAL_BASE_URL`。本栈使用自己的 PostgreSQL、Redis 和默认网络。
 
 ```bash
-docker compose --env-file .env.compose config --quiet
-docker compose --env-file .env.compose build
-docker compose --env-file .env.compose up -d --no-build --wait
-docker compose --env-file .env.compose ps -a
-docker compose --env-file .env.compose stop
+docker compose -f compose.yaml --env-file .env.compose config --quiet
+docker compose -f compose.yaml --env-file .env.compose build
+docker compose -f compose.yaml --env-file .env.compose up -d --no-build --wait
+docker compose -f compose.yaml --env-file .env.compose ps -a
+docker compose -f compose.yaml --env-file .env.compose stop
 ```
 
 本机访问 `http://localhost:8080`。服务只发布 Web 回环端口，数据库、Redis 与 API 不对宿主机开放。`build` 只构建镜像，`up` 将镜像及网络配置应用到容器。完整启动依赖迁移服务执行 `prisma migrate deploy`，停止服务保留数据卷。
 
-更新已部署环境时保留服务器自己的 `.env.compose`、`compose.override.yaml` 和数据卷。依赖均健康且本次没有数据库迁移时，可以按需更新目标服务，例如只更新 Worker。
+### 服务器部署和更新
+
+部署包同时包含 `compose.yaml` 和 `compose.override.yaml`，保留服务器自己的 `.env.compose` 和数据卷。服务器已有覆盖文件时，部署前先与仓库版本核对。确认外部网络 `canvas-newapi-link` 已存在，New API 已加入且在该网络的别名为 `new-api-internal`。在服务器的 `.env.compose` 中将 `NEW_API_INTERNAL_BASE_URL` 设置为该别名对应的服务地址。
+
+在项目根目录直接运行以下命令，Compose 会自动发现并合并覆盖文件。只有 Worker 加入共享网络，同时保留 `default` 网络以访问 Redis、PostgreSQL 和 API。
+
+```bash
+docker network inspect canvas-newapi-link --format '{{.Name}}'
+docker compose --env-file .env.compose config --quiet
+docker compose --env-file .env.compose build
+docker compose --env-file .env.compose up -d --no-build --wait
+```
+
+更新时，依赖均健康且本次没有数据库迁移，可以按需更新目标服务，例如只更新 Worker。
 
 ```bash
 docker compose --env-file .env.compose config --quiet
@@ -75,9 +90,10 @@ docker compose --env-file .env.compose up -d --no-build --no-deps --wait worker
 
 涉及迁移时，先备份 PostgreSQL 并验证可恢复，再走完整启动流程。已有部署若仍使用外部数据库，先单独迁移并核对数据，再切换到内置 PostgreSQL。
 
-通过外部网络 `canvas-newapi-link` 连接 New API 时，在服务器的覆盖文件中只将 Worker 加入该网络，并同时保留它的 `default` 网络，以继续访问 Redis、PostgreSQL 和 API。确认 New API 在共享网络中的别名为 `new-api-internal`，并为 Worker 配置对应的 `NEW_API_INTERNAL_BASE_URL`。应用网络变更后，从 Worker 验证该别名可解析且 New API 状态端点可访问。
+Worker 重建后，检查容器同时连在当前 Compose 项目的默认网络和 `canvas-newapi-link` 上，再从 Worker 访问 `new-api-internal` 的状态端点，验证别名解析和 HTTP 连通性。
 
 ```bash
+docker inspect --format '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}' "$(docker compose --env-file .env.compose ps -q worker)"
 docker compose --env-file .env.compose exec -T worker node -e 'const url = new URL(process.env.NEW_API_INTERNAL_BASE_URL); if (url.hostname !== "new-api-internal") process.exit(1); fetch(new URL("/api/status", url), {signal: AbortSignal.timeout(5000)}).then(r => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1));'
 ```
 

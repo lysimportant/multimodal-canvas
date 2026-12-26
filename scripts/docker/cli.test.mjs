@@ -7,12 +7,14 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 const mainCompose = new URL('../../compose.yaml', import.meta.url);
+const overrideCompose = new URL('../../compose.override.yaml', import.meta.url);
 const sharedNetwork = 'canvas-newapi-link';
 
 async function fixture(t, { withOverride = false } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'canvas-docker-cli-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   await copyFile(mainCompose, join(directory, 'compose.yaml'));
+  if (withOverride) await copyFile(overrideCompose, join(directory, 'compose.override.yaml'));
   await writeFile(
     join(directory, '.env.compose'),
     [
@@ -25,23 +27,10 @@ async function fixture(t, { withOverride = false } = {}) {
       'NEW_API_INSTANCE_ID=main',
       'MC_DOMAIN=canvas.example.test',
       'CANVAS_WEB_URL=https://canvas.example.test',
+      ...(withOverride ? ['NEW_API_INTERNAL_BASE_URL=http://new-api-internal:3000'] : []),
       '',
     ].join('\n'),
   );
-  if (withOverride) {
-    await writeFile(
-      join(directory, 'compose.override.yaml'),
-      `services:
-  worker:
-    environment:
-      NEW_API_INTERNAL_BASE_URL: http://new-api-internal:3000
-    networks: [default, ${sharedNetwork}]
-networks:
-  ${sharedNetwork}:
-    external: true
-`,
-    );
-  }
   return directory;
 }
 
@@ -76,6 +65,7 @@ test('没有覆盖文件时从当前目录加载主文件并保留默认网络',
   assert.equal(configuration.services.gateway, undefined);
   assert.deepEqual(Object.keys(configuration.networks), ['default']);
   assert.deepEqual(Object.keys(configuration.services.worker.networks), ['default']);
+  assert.equal(configuration.services.worker.environment.NEW_API_INTERNAL_BASE_URL, '');
 });
 
 test('自动发现覆盖文件并只为 Worker 追加 New API 共享网络', async (t) => {

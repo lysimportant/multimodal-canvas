@@ -285,7 +285,7 @@ export const promptMentionSchema = z
 export const promptTextBlockSchema = z
   .object({
     type: z.literal('text'),
-    text: z.string().max(20_000),
+    text: z.string(),
   })
   .strip();
 
@@ -306,12 +306,8 @@ export const promptDocumentSchema = z
   .strip()
   .superRefine((document, context) => {
     const mentionIds = new Set<string>();
-    let textLength = 0;
     document.blocks.forEach((block, index) => {
-      if (block.type === 'text') {
-        textLength += block.text.length;
-        return;
-      }
+      if (block.type === 'text') return;
       if (mentionIds.has(block.mentionId)) {
         context.addIssue({
           code: z.ZodIssueCode.custom,
@@ -328,13 +324,6 @@ export const promptDocumentSchema = z
         });
       }
     });
-    if (textLength > 20_000) {
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'prompt document text exceeds the 20000-character limit',
-        path: ['blocks'],
-      });
-    }
   });
 
 /**
@@ -587,7 +576,7 @@ export const requestPromptPartSchema = z.object({
   role: z.string().trim().min(1).max(64).optional(),
   /** Chat Completions 的 `name` 字段，用于保留画布上的输入身份。 */
   name: z.string().trim().min(1).max(160).optional(),
-  text: z.string().max(200_000),
+  text: z.string(),
 });
 
 /**
@@ -632,7 +621,7 @@ export const requestPromptRecordSchema = z.object({
   /** 按实际发送顺序排列的文本块；纯图片 prompt 只有一项。 */
   parts: z.array(requestPromptPartSchema),
   /** 真正发送出去的负向内容；未发送时留空，不回填节点上的编辑值。 */
-  negativeText: z.string().max(20_000).optional(),
+  negativeText: z.string().optional(),
   resources: z.array(requestPromptResourceSchema),
   sendStatus: requestPromptSendStatusSchema,
   createdAt: z.string().datetime(),
@@ -999,7 +988,7 @@ export const nodeDataSchema = z.object({
   manualOutput: z.boolean().optional(),
   /** 明确重新生成的运行 ID；界面只允许该运行成功后替换手动输出，失败仍保留资产。 */
   manualOutputRunId: z.string().trim().min(1).optional(),
-  prompt: z.string().trim().max(20_000).optional(),
+  prompt: z.string().trim().optional(),
   /** 版本化提示词文档；存在时它是唯一执行来源，旧 prompt 仅作兼容字段。 */
   promptDocument: promptDocumentSchema.optional(),
   /** 节点选中的提示词技能；仅显式优化时使用，普通生成不自动执行。 */

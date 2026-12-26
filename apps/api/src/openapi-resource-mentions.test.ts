@@ -155,6 +155,19 @@ describe('resource mention OpenAPI contract', () => {
       $ref: '#/components/schemas/PromptDocument',
     });
   });
+
+  it('accepts ordinary prompt text without advertising character limits', () => {
+    const { Canvas, PromptTextBlock, PromptDocument, RunRequestPromptRecord } =
+      document.components.schemas;
+    const nodeData = Canvas.properties.nodes.items.properties.data.properties;
+    const recordFields = RunRequestPromptRecord.properties;
+
+    expect(nodeData.prompt).toEqual({ type: 'string' });
+    expect(PromptTextBlock.properties.text).toEqual({ type: 'string' });
+    expect(PromptDocument.properties.blocks).toMatchObject({ minItems: 1, maxItems: 2_000 });
+    expect(recordFields.parts.items.properties.text).toEqual({ type: 'string' });
+    expect(recordFields.negativeText).toEqual({ type: 'string' });
+  });
 });
 
 describe('独立短视频复刻分析 OpenAPI', () => {
@@ -176,7 +189,7 @@ describe('独立短视频复刻分析 OpenAPI', () => {
     const schema = document.components.schemas.ReversePromptAnalysis;
     expect(schema.properties.purpose.enum).toEqual(['video_recreation']);
     expect(schema.required).not.toContain('purpose');
-    expect(schema.properties.prompt.type).toBe('string');
+    expect(schema.properties.prompt).toMatchObject({ type: 'string', maxLength: 20_000 });
     expect(schema.properties.prompt.description).toContain('JSON.stringify(template)');
   });
 });

@@ -46,8 +46,44 @@ import {
   imageEditSourceOf,
   isImageEditSourceNode,
   nodeHasEcho,
+  renderRequestPromptText,
+  requestPromptRecordSchema,
   requestPromptResourceSchema,
+  REQUEST_PROMPT_SCHEMA_VERSION,
 } from './index';
+
+describe('request prompt text contract', () => {
+  it('preserves the complete positive and negative request text', () => {
+    const text = `  ${'画'.repeat(200_001)}\n`;
+    const negativeText = `  ${'雾'.repeat(20_001)}\n`;
+    const record = {
+      schemaVersion: REQUEST_PROMPT_SCHEMA_VERSION,
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      requestIdentity: 'POST /videos#1',
+      provider: 'newapi',
+      modelAlias: 'video-model',
+      mediaType: 'video',
+      format: 'plain',
+      parts: [{ order: 0, text }],
+      negativeText,
+      resources: [],
+      sendStatus: 'sent',
+      createdAt: '2026-09-16T10:00:00.000Z',
+    };
+
+    const parsed = requestPromptRecordSchema.parse(record);
+    expect(parsed).toEqual(record);
+    expect(renderRequestPromptText(parsed)).toBe(text);
+    expect(
+      requestPromptRecordSchema.safeParse({ ...record, parts: [{ order: 0, text: 42 }] }).success,
+    ).toBe(false);
+    expect(requestPromptRecordSchema.safeParse({ ...record, negativeText: 42 }).success).toBe(
+      false,
+    );
+  });
+});
 
 describe('request prompt resource contract', () => {
   it('GlobalStore 图片合同独立于 New API 权限且旧合同不注入 provider 默认值', () => {
@@ -473,24 +509,27 @@ describe('canvas protocol', () => {
     expect(document.nodes[1].data.parameters).toMatchObject({ resolution: '1080p', duration: 8 });
   });
 
-  it('rejects invalid node prompt and empty inference strength settings', () => {
-    const invalidPrompt = canvasDocumentSchema.safeParse({
+  it('accepts a long legacy node prompt and still rejects a non-string prompt', () => {
+    const prompt = `${'场'.repeat(20_001)}\n景`;
+    const node = {
+      id: 'node_image',
+      type: 'image',
+      position: { x: 0, y: 0 },
+      data: { label: 'Generate', mediaType: 'image', mode: 'generate', prompt },
+    };
+    const document = canvasDocumentSchema.parse({
       revision: 0,
-      nodes: [
-        {
-          id: 'node_image',
-          type: 'image',
-          position: { x: 0, y: 0 },
-          data: {
-            label: 'Generate',
-            mediaType: 'image',
-            mode: 'generate',
-            prompt: 'x'.repeat(20_001),
-          },
-        },
-      ],
+      nodes: [node],
       edges: [],
     });
+    expect(document.nodes[0].data.prompt).toBe(prompt);
+    expect(renderPromptDocument(getEffectivePromptDocument(document.nodes[0].data))).toBe(prompt);
+    expect(
+      canvasNodeSchema.safeParse({ ...node, data: { ...node.data, prompt: 42 } }).success,
+    ).toBe(false);
+  });
+
+  it('accepts dynamic inference strength and rejects empty values', () => {
     const dynamicStrength = canvasDocumentSchema.safeParse({
       revision: 0,
       nodes: [
@@ -526,7 +565,6 @@ describe('canvas protocol', () => {
       edges: [],
     });
 
-    expect(invalidPrompt.success).toBe(false);
     expect(dynamicStrength.success).toBe(true);
     expect(invalidStrength.success).toBe(false);
   });
@@ -747,9 +785,31 @@ describe('canvas protocol', () => {
     });
   });
 
-  it('rejects empty documents, duplicate mention ids, and invalid mention fields', () => {
+  it('preserves long text within and across document blocks', () => {
+    const first = `  ${'日'.repeat(11_000)}\n`;
+    const second = `  ${'夜'.repeat(11_000)}  `;
+    const text = first + second;
+    const blockLayouts = [
+      [{ type: 'text', text }],
+      [
+        { type: 'text', text: first },
+        { type: 'text', text: second },
+      ],
+    ];
+    for (const blocks of blockLayouts) {
+      const document = { version: 1, blocks };
+      const parsed = promptDocumentSchema.parse(document);
+      expect(parsed).toEqual(document);
+      expect(renderPromptDocument(parsed)).toBe(text);
+    }
+  });
+
+  it('rejects empty documents, duplicate mention ids, and invalid block fields', () => {
     const base = { version: 1 as const, blocks: [{ type: 'text' as const, text: '' }] };
     expect(promptDocumentSchema.safeParse({ ...base, blocks: [] }).success).toBe(false);
+    expect(
+      promptDocumentSchema.safeParse({ ...base, blocks: [{ type: 'text', text: 42 }] }).success,
+    ).toBe(false);
     expect(
       promptDocumentSchema.safeParse({
         version: 1,

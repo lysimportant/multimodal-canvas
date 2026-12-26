@@ -80,7 +80,9 @@ New API / 上游负责模型支持能力、额度、计费和请求是否接受�
 - 根据改动选择验证：文档检查格式、链接和敏感信息；代码检查格式、类型与相关测试；API/Provider 增加错误路径和合同验证；UI 增加必要的实际交互；跨模块增加构建及集成检查。
 - 不删除测试或放宽断言、超时来伪造通过。失败须区分本次回归、既有问题和环境问题；只对幂等且疑似瞬态失败有限重试，保留原始证据。
 - 部署须有本次授权，先核对目标服务、活动运行与恢复依据。普通代码更新不要顺带运行迁移、重置卷或更新无关服务；不得为验收触发付费生成。
-- 在项目根目录直接运行 `docker compose --env-file .env.compose`，让预检、构建和启动自动读取主文件及服务器已有的 `compose.override.yaml`。只有 Worker 加入 `canvas-newapi-link`，并同时保留 Compose 默认网络。部署后从 Worker 使用只读检查验证 `new-api-internal` 的解析和连通性。
+- 部署包同时带 `compose.yaml` 和 `compose.override.yaml`，保留服务器自己的 `.env.compose` 和数据卷。部署前核对服务器已有覆盖文件、外部网络 `canvas-newapi-link`、New API 在该网络的 `new-api-internal` 别名及服务器配置的 `NEW_API_INTERNAL_BASE_URL`。
+- 服务器在项目根目录直接运行 `docker compose --env-file .env.compose`，让预检、构建和启动自动合并两份文件。只有 Worker 加入共享网络，并同时保留 Compose 默认网络。重建后检查 Worker 的两张网络，并从 Worker 只读验证内部别名解析和 HTTP 连通性。
+- 本机没有共享网络时，使用 `docker compose -f compose.yaml --env-file .env.compose` 独立启动，并留空本机的 `NEW_API_INTERNAL_BASE_URL`。
 - 本地默认入口是 `http://localhost:8080`。部署与数据库组合以当前 [README.md](README.md) 和 Compose 文件为准，不把历史环境假定为当前环境。
 
 常用验证命令；按任务选择，修改后以当前脚本定义为准：

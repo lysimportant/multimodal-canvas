@@ -15,8 +15,6 @@ export type YuanliuVideoModelContract = {
   resolutions: readonly string[];
   defaultResolution: string;
   aspectRatios: readonly string[];
-  /** 与插件一致按 Unicode 字符计数，而非 UTF-16 代码单元。 */
-  maxPromptLength: number;
   /** 节点参数白名单；媒体必须由受授权的端口或冻结提及提供。 */
   parameterKeys: readonly string[];
   requiresPrompt: true;
@@ -34,7 +32,6 @@ type YuanliuVideoModelSpec = {
   videos: number;
   audios: number;
   total?: number;
-  prompt: number;
 };
 
 /** 已确认固定画幅；auto 和 adaptive 按各精确型号分别声明。 */
@@ -51,7 +48,6 @@ const yuanliuVideoModelSpecs: Readonly<Record<string, YuanliuVideoModelSpec>> = 
     images: 30,
     videos: 0,
     audios: 10,
-    prompt: 16_000,
   },
   yl_g7zy_seedance_v2_0_std: {
     alias: 'Yuan-Seedance-2.0-LJ',
@@ -61,7 +57,6 @@ const yuanliuVideoModelSpecs: Readonly<Record<string, YuanliuVideoModelSpec>> = 
     images: 9,
     videos: 0,
     audios: 0,
-    prompt: 16_000,
   },
   yl_g7zy_seedance_v2_0_std_full: {
     alias: 'Yuan-Seedance-2.0-LJ-Full',
@@ -72,7 +67,6 @@ const yuanliuVideoModelSpecs: Readonly<Record<string, YuanliuVideoModelSpec>> = 
     videos: 3,
     audios: 3,
     total: 15,
-    prompt: 16_000,
   },
   yl_g7zy_seedance_v2_5: {
     alias: 'Yuan-Seedance-2.5-LJ',
@@ -82,7 +76,6 @@ const yuanliuVideoModelSpecs: Readonly<Record<string, YuanliuVideoModelSpec>> = 
     images: 30,
     videos: 0,
     audios: 0,
-    prompt: 16_000,
   },
   yl_g7zy_seedance_v2_5_full: {
     alias: 'Yuan-Seedance-2.5-LJ-Full',
@@ -93,7 +86,6 @@ const yuanliuVideoModelSpecs: Readonly<Record<string, YuanliuVideoModelSpec>> = 
     videos: 10,
     audios: 10,
     total: 50,
-    prompt: 16_000,
   },
   'yl_seedance-2-0_ba0687ff09f2': {
     alias: 'Yuan-Seedance-2.0-HD',
@@ -104,7 +96,6 @@ const yuanliuVideoModelSpecs: Readonly<Record<string, YuanliuVideoModelSpec>> = 
     images: 9,
     videos: 0,
     audios: 0,
-    prompt: 10_000,
   },
   'yl_seedance-2-5_6caffaca7390': {
     alias: 'Yuan-Seedance-2.5-HD',
@@ -114,7 +105,6 @@ const yuanliuVideoModelSpecs: Readonly<Record<string, YuanliuVideoModelSpec>> = 
     images: 30,
     videos: 0,
     audios: 0,
-    prompt: 16_000,
   },
   'yl_seedance-2-5_0fab2f1b1f10': {
     alias: 'Yuan-Seedance-2.5-HD-Full',
@@ -124,7 +114,6 @@ const yuanliuVideoModelSpecs: Readonly<Record<string, YuanliuVideoModelSpec>> = 
     images: 30,
     videos: 10,
     audios: 10,
-    prompt: 16_000,
   },
   'yl_seedance-2-5_750271498003': {
     alias: 'Yuan-Seedance-2.5-HD-PerSecond',
@@ -134,7 +123,6 @@ const yuanliuVideoModelSpecs: Readonly<Record<string, YuanliuVideoModelSpec>> = 
     images: 30,
     videos: 10,
     audios: 10,
-    prompt: 16_000,
   },
   yl_api_hmstudio_seedance_v2_5_101010_7d58bbb217e6: {
     alias: 'Yuan-Seedance-2.5-YS-Full',
@@ -143,7 +131,6 @@ const yuanliuVideoModelSpecs: Readonly<Record<string, YuanliuVideoModelSpec>> = 
     images: 10,
     videos: 10,
     audios: 10,
-    prompt: 16_000,
   },
   yl_api_hmstudio_seedance_v2_5_dc729300ff39: {
     alias: 'Yuan-Seedance-2.5-YS',
@@ -152,7 +139,6 @@ const yuanliuVideoModelSpecs: Readonly<Record<string, YuanliuVideoModelSpec>> = 
     images: 10,
     videos: 0,
     audios: 0,
-    prompt: 16_000,
   },
   'yl_video-30_76dbb7993f8e': {
     alias: 'Yuan-Seedance-2.5-YL1',
@@ -162,7 +148,6 @@ const yuanliuVideoModelSpecs: Readonly<Record<string, YuanliuVideoModelSpec>> = 
     images: 9,
     videos: 0,
     audios: 0,
-    prompt: 8_000,
   },
   yl_api_hmstudio_seedance_v2_0_514a65db713b: {
     alias: 'Yuan-Seedance-2.0-YS',
@@ -171,7 +156,6 @@ const yuanliuVideoModelSpecs: Readonly<Record<string, YuanliuVideoModelSpec>> = 
     images: 9,
     videos: 0,
     audios: 0,
-    prompt: 16_000,
   },
 };
 
@@ -225,7 +209,6 @@ for (const [upstreamModel, spec] of Object.entries(yuanliuVideoModelSpecs)) {
       ...(spec.adaptiveRatio ? [spec.adaptiveRatio] : []),
       ...fixedAspectRatios,
     ]),
-    maxPromptLength: spec.prompt,
     parameterKeys: yuanliuVideoParameterKeys,
     requiresPrompt: true,
   });

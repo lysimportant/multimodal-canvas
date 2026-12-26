@@ -243,6 +243,20 @@ describe('fork-generate-node', () => {
     expect(result.prompt).toContain('已写好的文章');
   });
 
+  it('完整拼接各自超过两万字的原提示词和回显正文', () => {
+    const prompt = `${'镜头'.repeat(10_001)}原提示词尾部`;
+    const generatedText = `${'正文'.repeat(10_001)}回显尾部`;
+    const appendedText = `\n\n${GENERATED_CONTENT_MARKER}\n${generatedText}`;
+
+    const result = appendGeneratedContentToPrompt({ prompt }, generatedText);
+
+    expect(result.promptDocument.blocks).toEqual([
+      { type: 'text', text: prompt },
+      { type: 'text', text: appendedText },
+    ]);
+    expect(result.prompt).toBe(prompt + appendedText);
+  });
+
   it('回显为空时拒绝拼接', () => {
     expect(() => appendGeneratedContentToPrompt({ prompt: '写一篇' }, '  ')).toThrow(
       '无法读取当前回显正文',

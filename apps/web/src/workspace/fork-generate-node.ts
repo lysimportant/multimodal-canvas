@@ -135,7 +135,7 @@ export function freezeImageEditSource(source: AssetFlowNode): ImageEditSource | 
  * @param source 当前提示词。
  * @param generatedText 已生成正文。
  * @returns 子节点应写入的 prompt 与 promptDocument。
- * @throws 回显为空或拼接后超出文档限制。
+ * @throws 回显为空，或拼接后的文档结构或资源引用未通过校验。
  */
 export function appendGeneratedContentToPrompt(
   source: { prompt?: string; promptDocument?: PromptDocument },
@@ -155,7 +155,7 @@ export function appendGeneratedContentToPrompt(
   };
   const parsed = promptDocumentSchema.safeParse(next);
   if (!parsed.success) {
-    throw new Error('拼接后的提示词超出限制，请缩短提示词或回显正文后再试');
+    throw new Error('无法追加回显正文，请检查提示词文档结构和资源引用');
   }
   return {
     promptDocument: parsed.data,
