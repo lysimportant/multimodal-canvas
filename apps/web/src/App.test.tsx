@@ -600,6 +600,122 @@ describe('嵌入账号核验', () => {
     expect(host.postMessage).toHaveBeenLastCalledWith({ type: 'canvas:expand' }, origin);
   });
 
+  it('嵌入充值等待画布保存，连点只通知一次，宿主停留时可以再试', async () => {
+    const host = embedAt('/?embed=1');
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
+    respondWithAccount();
+    const fallback = fetchMock.getMockImplementation()!;
+    const releaseSave = pendingResponse();
+    const save = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      await releaseSave.promise;
+      return fallback(input, init);
+    });
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).endsWith('/canvas') && init?.method === 'PATCH'
+        ? save(input, init)
+        : fallback(input, init),
+    );
+    render(<App />);
+    expect(screen.queryByRole('button', { name: '积分充值' })).not.toBeInTheDocument();
+    sendHostMessage(host, { type: 'newapi:identity', userId: '42' });
+    const topUp = await screen.findByRole('button', { name: '积分充值' });
+    await waitFor(() => expect(topUp).toBeEnabled());
+    host.postMessage.mockClear();
+
+    fillNode('empty-one', '充值前保存的编辑');
+    fireEvent.click(topUp, { detail: 1 });
+    fireEvent.click(topUp, { detail: 2 });
+    expect(topUp).toBeDisabled();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(host.postMessage).not.toHaveBeenCalled();
+
+    await act(async () => releaseSave.resolve(json({})));
+    expect(canvas.nodes[0].data.prompt).toBe('充值前保存的编辑');
+    expect(topUp).toBeEnabled();
+    fireEvent.click(topUp, { detail: 2 });
+    expect(host.postMessage.mock.calls).toEqual([[{ type: 'canvas:open-wallet' }, origin]]);
+    expect(open).not.toHaveBeenCalled();
+
+    fireEvent.click(topUp, { detail: 1 });
+    await waitFor(() => expect(host.postMessage).toHaveBeenCalledTimes(2));
+    expect(host.postMessage).toHaveBeenLastCalledWith({ type: 'canvas:open-wallet' }, origin);
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it('嵌入充值保存失败时显示错误、保留草稿，重试成功后才通知宿主', async () => {
+    const host = embedAt('/?embed=1');
+    respondWithAccount();
+    render(<App />);
+    sendHostMessage(host, { type: 'newapi:identity', userId: '42' });
+    const topUp = await screen.findByRole('button', { name: '积分充值' });
+    await waitFor(() => expect(topUp).toBeEnabled());
+    host.postMessage.mockClear();
+
+    saveFailure = '充值前画布保存失败';
+    fillNode('empty-one', '应保留的充值前草稿');
+    fireEvent.click(topUp);
+    expect(await screen.findByText('充值前画布保存失败')).toBeVisible();
+    expect(view.canvas!.nodes[0].data.prompt).toBe('应保留的充值前草稿');
+    expect(host.postMessage).not.toHaveBeenCalled();
+    expect(window.location.pathname).toBe(`/projects/${project.id}`);
+
+    saveFailure = null;
+    fireEvent.click(topUp);
+    await waitFor(() =>
+      expect(host.postMessage.mock.calls).toEqual([[{ type: 'canvas:open-wallet' }, origin]]),
+    );
+    expect(canvas.nodes[0].data.prompt).toBe('应保留的充值前草稿');
+  });
+
+  it('嵌入充值沿用节点内容写入锁', async () => {
+    const host = embedAt('/?embed=1');
+    respondWithAccount();
+    const api = fetchMock.getMockImplementation()!;
+    const upload = pendingResponse();
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).endsWith('/v1/assets/uploads/init') ? upload.promise : api(input, init),
+    );
+    render(<App />);
+    sendHostMessage(host, { type: 'newapi:identity', userId: '42' });
+    const topUp = await screen.findByRole('button', { name: '积分充值' });
+    await waitFor(() => expect(topUp).toBeEnabled());
+    host.postMessage.mockClear();
+
+    const file = new File(['text'], 'source.txt', { type: 'text/plain' });
+    Object.defineProperty(file, 'arrayBuffer', {
+      value: async () => new Uint8Array([1, 2, 3]).buffer,
+    });
+    let result!: Promise<string | void>;
+    act(() => {
+      result = view
+        .canvas!.nodeContentHandlers!.upload('empty-one', file, vi.fn())
+        .catch((error: Error) => error.message);
+    });
+    fireEvent.click(topUp);
+    expect(await screen.findByText('节点内容正在保存，请完成后再离开画布')).toBeVisible();
+    expect(host.postMessage).not.toHaveBeenCalled();
+    await act(async () => upload.resolve(json({ error: '合成上传失败' }, 500)));
+    expect(await result).toBe('合成上传失败');
+
+    fireEvent.click(topUp);
+    await waitFor(() =>
+      expect(host.postMessage.mock.calls).toEqual([[{ type: 'canvas:open-wallet' }, origin]]),
+    );
+  });
+
+  it('独立画布充值仍在新标签打开账号服务的钱包', async () => {
+    const issuer = 'https://wallet.example.test';
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
+    respondWithAccount({ issuer });
+    await renderCanvas();
+    fireEvent.click(await screen.findByRole('button', { name: '积分充值' }));
+    expect(open).toHaveBeenCalledExactlyOnceWith(
+      `${issuer}/console/topup`,
+      '_blank',
+      'noopener,noreferrer',
+    );
+  });
+
   it.each([
     ['/studio?view=image', '制图工作台'],
     ['/studio?view=unknown&embed=1', 'LoveTV'],

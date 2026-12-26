@@ -31,6 +31,7 @@ export type AccountActions = {
   creditsRefreshing?: boolean;
   onRefreshCredits?: () => void;
   topUpUrl?: string;
+  onOpenWallet?: () => void;
   onRequestLogin: () => void;
   onLogout: () => void;
 };

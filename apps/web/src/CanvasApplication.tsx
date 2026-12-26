@@ -1047,6 +1047,8 @@ function WorkspaceAppContent({
   }, [isMobileWorkspace]);
   const [showExportMenu, setShowExportMenu] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
+  const [openingWallet, setOpeningWallet] = useState(false);
+  const openingWalletRef = useRef(false);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [showAgentConnections, setShowAgentConnections] = useState(false);
   useEffect(() => setShowAgentConnections(false), [projectId, authUser?.id]);
@@ -3107,6 +3109,19 @@ function WorkspaceAppContent({
     if (isCanvasReady && projectId && awaitingRemoteCanvasRef.current) queueLatestCanvas(2000);
   }, [isCanvasReady, projectId, queueLatestCanvas]);
 
+  const canLeaveCanvas = () => {
+    if (nodeContentLocksRef.current.size === 0) return true;
+    setNotice({ kind: 'error', message: '节点内容正在保存，请完成后再离开画布' });
+    return false;
+  };
+
+  const showLeaveCanvasError = (error: unknown) => {
+    setNotice({
+      kind: 'error',
+      message: error instanceof Error ? error.message : '保存失败，暂未离开画布',
+    });
+  };
+
   /**
    * 离开画布前先保存当前编辑。
    * 同页导航在保存成功后跳转，失败则停留并保留草稿。
@@ -3118,13 +3133,9 @@ function WorkspaceAppContent({
     if (!shouldInterceptAppLink(event, href, opensNewTab ? undefined : target, undefined)) {
       return;
     }
-    if (nodeContentLocksRef.current.size > 0) {
-      event.preventDefault();
-      setNotice({ kind: 'error', message: '节点内容正在保存，请完成后再离开画布' });
-      return;
-    }
+    event.preventDefault();
+    if (!canLeaveCanvas()) return;
     if (opensNewTab) {
-      event.preventDefault();
       const next = appPaths.withProject(href, projectId);
       const popup = window.open('about:blank', '_blank');
       if (popup) popup.opener = null;
@@ -3138,22 +3149,51 @@ function WorkspaceAppContent({
         })
         .catch((error: unknown) => {
           popup?.close();
-          setNotice({
-            kind: 'error',
-            message: error instanceof Error ? error.message : '保存失败，暂未离开画布',
-          });
+          showLeaveCanvasError(error);
         });
       return;
     }
-    event.preventDefault();
     void saveCanvas()
       .then(() => onNavigate(appPaths.withProject(href, projectId)))
-      .catch((error: unknown) => {
-        setNotice({
-          kind: 'error',
-          message: error instanceof Error ? error.message : '保存失败，暂未离开画布',
-        });
-      });
+      .catch(showLeaveCanvasError);
+  };
+
+  const handleTopUp = async (
+    event: MouseEvent<HTMLButtonElement>,
+    closeAccountMenu: () => void,
+  ) => {
+    if (accountActions?.onOpenWallet) {
+      if (!projectId || openingWalletRef.current || event.detail > 1 || !canLeaveCanvas()) return;
+      const scope = {
+        lifecycle: runPollingLifecycleRef.current,
+        authGeneration: getAuthSessionGeneration(),
+        projectId,
+      };
+      openingWalletRef.current = true;
+      setOpeningWallet(true);
+      try {
+        await saveCanvas();
+        const openWallet = accountActionsRef.current?.onOpenWallet;
+        if (!openWallet || !isOperationCurrent(scope) || !canLeaveCanvas()) return;
+        if (canvasDirtyRef.current || awaitingRemoteCanvasRef.current)
+          throw new Error('画布尚未保存到项目，请保存后再充值');
+        closeAccountMenu();
+        setShowMobileMenu(false);
+        openWallet();
+      } catch (error) {
+        if (isOperationCurrent(scope)) showLeaveCanvasError(error);
+      } finally {
+        openingWalletRef.current = false;
+        setOpeningWallet(false);
+      }
+      return;
+    }
+
+    if (accountActions?.topUpUrl) {
+      closeAccountMenu();
+      setShowMobileMenu(false);
+      window.open(accountActions.topUpUrl, '_blank', 'noopener,noreferrer');
+    }
   };
 
   const exportProject = useCallback(
@@ -7844,18 +7884,18 @@ function WorkspaceAppContent({
                           <span className="topbar-cluster-divider" aria-hidden="true" />
                         </>
                       )}
-                    {authUser && accountActions?.topUpUrl && (
+                    {authUser && (accountActions?.onOpenWallet || accountActions?.topUpUrl) && (
                       <>
                         <UiButton
                           type="button"
                           className="topbar-topup-button"
                           aria-label="积分充值"
                           title="前往 New API 钱包充值"
-                          onClick={() => {
-                            closeAccountMenu();
-                            setShowMobileMenu(false);
-                            window.open(accountActions.topUpUrl, '_blank', 'noopener,noreferrer');
-                          }}
+                          disabled={
+                            Boolean(accountActions.onOpenWallet) &&
+                            (openingWallet || !isCanvasReady || isProjectLoading)
+                          }
+                          onClick={(event) => void handleTopUp(event, closeAccountMenu)}
                         >
                           充值
                         </UiButton>

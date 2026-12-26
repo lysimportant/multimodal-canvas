@@ -82,8 +82,9 @@ function AppContent() {
     account: accountQuery.data,
     accountError: accountQuery.error,
   });
-  const shortcutParent = embedStatus === 'ready' ? embeddedParent : undefined;
-  useEmbeddedShortcuts(shortcutParent);
+  const readyEmbeddedParent = embedStatus === 'ready' ? embeddedParent : undefined;
+  const accountIssuer = accountQuery.data?.issuer;
+  useEmbeddedShortcuts(readyEmbeddedParent);
   useAutomaticAccountSync(
     authSession?.user.id,
     !authLoading && embedStatus === 'ready',
@@ -275,21 +276,29 @@ function AppContent() {
       credits: accountQuery.data?.credits,
       creditsRefreshing: creditsRefreshing || accountQuery.isFetching,
       onRefreshCredits: handleRefreshCredits,
-      topUpUrl: accountQuery.data?.issuer
-        ? `${accountQuery.data.issuer.replace(/\/+$/, '')}/console/topup`
-        : undefined,
+      topUpUrl:
+        !embeddedParent && accountIssuer
+          ? `${accountIssuer.replace(/\/+$/, '')}/console/topup`
+          : undefined,
+      // 就绪时，账号核验已将 issuer 与父窗口的可信 HTTPS 来源匹配。
+      onOpenWallet:
+        readyEmbeddedParent && accountIssuer
+          ? () => readyEmbeddedParent.postMessage({ type: 'canvas:open-wallet' }, accountIssuer)
+          : undefined,
       onRequestLogin: () => handleRequestLogin(),
       onLogout: handleLogout,
     }),
     [
       accountQuery.data?.credits,
-      accountQuery.data?.issuer,
       accountQuery.isFetching,
+      accountIssuer,
       authSession?.user,
       creditsRefreshing,
+      embeddedParent,
       handleLogout,
       handleRefreshCredits,
       handleRequestLogin,
+      readyEmbeddedParent,
     ],
   );
 
@@ -303,7 +312,7 @@ function AppContent() {
       <HomeApplication
         key={routeProps.authUser.id}
         route={route}
-        embeddedShortcuts={Boolean(shortcutParent)}
+        embeddedShortcuts={Boolean(readyEmbeddedParent)}
       />
     ) : (
       <AppRouteShell route={route} {...routeProps} />
