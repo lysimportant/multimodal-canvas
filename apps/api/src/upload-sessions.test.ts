@@ -20,7 +20,7 @@ describe('UploadSessionStore', () => {
       uploadUrl: (uploadId) => `/v1/assets/uploads/${uploadId}`,
     });
     const session = await store.create(input);
-    expect(session.expiresAt).toBe(1_000 + 15 * 60 * 1000);
+    expect(session.expiresAt).toBe(1_000 + 45 * 60 * 1000);
     expect(await store.getUploadUrl(session.uploadId)).toBe(
       `/v1/assets/uploads/${session.uploadId}`,
     );
@@ -31,8 +31,8 @@ describe('UploadSessionStore', () => {
     expect(await store.getContent(session.uploadId)).toEqual(Buffer.from('hello'));
     expect((await store.get(session.uploadId))?.tags).toEqual(['reference']);
 
-    now += 15 * 60 * 1000;
-    expect((await store.get(session.uploadId))?.expiresAt).toBe(901_000);
+    now += 45 * 60 * 1000;
+    expect((await store.get(session.uploadId))?.expiresAt).toBe(2_701_000);
     await store.delete(session.uploadId);
     expect(await store.get(session.uploadId)).toBeUndefined();
   });
@@ -93,10 +93,12 @@ describe('UploadSessionStore', () => {
     const blobStore = new MemoryBlobStore();
     const store = new PrismaUploadSessionStore({ uploadSession } as never, {
       blobStore,
+      now: () => 1_000,
       uploadUrlForKey: async (key) => `https://storage.test/${key}`,
     });
 
     const session = await store.create(input);
+    expect(rows.get(session.uploadId)?.expiresAt).toEqual(new Date(2_701_000));
     expect(await store.getUploadUrl(session.uploadId)).toContain('/uploads/upload_');
     await store.putContent(session.uploadId, Buffer.from('hello'));
     expect(await store.getContent(session.uploadId)).toEqual(Buffer.from('hello'));

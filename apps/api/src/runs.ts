@@ -157,6 +157,8 @@ export type RunExecutorRequest = {
   userId?: string;
   /** 仅进程内传递的已读取资源内容，不写入运行快照。 */
   resolvedMentions?: readonly ResolvedMention[];
+  /** 仅本次视频超分请求使用的冻结版本文件，不进入快照或请求记录。 */
+  upscaleFiles?: Map<string, Blob>;
   /** 检查读取资源期间的取消状态，发送前必须停止已取消运行。 */
   isCancelled?: () => boolean;
   /** 由内存运行服务提供的真实运行身份，供 Provider 发送前留存请求。 */

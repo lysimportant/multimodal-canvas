@@ -130,6 +130,8 @@ export type ResourceMentionEditorProps = {
   onUploadResource?: (file: File) => Promise<Asset>;
   /** 上传或选择项目资源后独立保存参考资料；缺省时仅留在本地资料池，不插入正文。 */
   onResourceAttach?: (asset: Asset) => void;
+  /** 仅展示资料条，并将新增资料限制为此媒体类型。 */
+  resourceOnlyMediaType?: Asset['mediaType'];
   /** 提及详情按钮的可选回调。 */
   onMentionDetails?: (mention: PromptMention, asset: Asset | undefined) => void;
   /** 粘贴纯文本前的可选转换回调。 */
@@ -210,6 +212,7 @@ export function ResourceMentionEditor({
   onDocumentChange,
   onUploadResource,
   onResourceAttach,
+  resourceOnlyMediaType,
   onMentionDetails,
   onTransformPastedText,
   placeholder = '输入提示词',
@@ -1005,6 +1008,8 @@ export function ResourceMentionEditor({
   const attachReference = useCallback(
     (asset: Asset) => {
       if (disabled) throw new Error('当前节点不能添加参考资料');
+      if (resourceOnlyMediaType && asset.mediaType !== resourceOnlyMediaType)
+        throw new Error(`请添加${mediaLabels[resourceOnlyMediaType]}素材`);
       const assetVersion = getAssetVersion(asset);
       if (assetVersion === undefined) throw new Error('资源缺少明确版本，请刷新项目资料后重试');
       if (onResourceAttach) {
@@ -1031,7 +1036,7 @@ export function ResourceMentionEditor({
         ]),
       );
     },
-    [disabled, onResourceAttach],
+    [disabled, onResourceAttach, resourceOnlyMediaType],
   );
 
   /** 文件上传只增加资料池，不改变正文、原生选区或已有引用原子。 */
@@ -1437,6 +1442,15 @@ export function ResourceMentionEditor({
       if (!assetId) return;
       const asset = activeAssets.find((candidate) => candidate.id === assetId);
       if (!asset) return;
+      if (resourceOnlyMediaType) {
+        try {
+          attachReference(asset);
+          setProtectedEditMessage(null);
+        } catch (error) {
+          setProtectedEditMessage(error instanceof Error ? error.message : '添加资料失败');
+        }
+        return;
+      }
       const input = textareaRef.current;
       if (input) {
         const rect = input.getBoundingClientRect();
@@ -1450,7 +1464,7 @@ export function ResourceMentionEditor({
       setPendingDropAssetId(asset.id);
       setActiveIndex(0);
     },
-    [activeAssets, disabled],
+    [activeAssets, attachReference, disabled, resourceOnlyMediaType],
   );
 
   const handleDragOver = useCallback((event: DragEvent<HTMLDivElement>) => {
@@ -1885,7 +1899,9 @@ export function ResourceMentionEditor({
             title={
               referencePickActive
                 ? '退出添加参考资料'
-                : '添加参考资料：点击画布中的图片、视频、音频或文字'
+                : resourceOnlyMediaType
+                  ? `添加参考资料：点击画布中的${mediaLabels[resourceOnlyMediaType]}节点`
+                  : '添加参考资料：点击画布中的图片、视频、音频或文字'
             }
             placement="top"
           >
@@ -1901,7 +1917,7 @@ export function ResourceMentionEditor({
             </UiButton>
           </Tooltip>
         )}
-        {isMobileWorkspace && (
+        {isMobileWorkspace && !resourceOnlyMediaType && (
           <Tooltip title="拍照并添加到参考资料" placement="top">
             <UiButton
               type="button"
@@ -2034,7 +2050,11 @@ export function ResourceMentionEditor({
         })}
         <FilePicker
           ref={fileInputRef}
-          accept="image/*,video/*,audio/*,text/plain,text/markdown,.txt,.md"
+          accept={
+            resourceOnlyMediaType
+              ? `${resourceOnlyMediaType}/*`
+              : 'image/*,video/*,audio/*,text/plain,text/markdown,.txt,.md'
+          }
           multiple
           disabled={disabled || !onUploadResource || uploading}
           onFilesSelected={(files) => {
@@ -2104,6 +2124,7 @@ export function ResourceMentionEditor({
 
       <div
         className="resource-mention-composer"
+        hidden={Boolean(resourceOnlyMediaType)}
         onMouseMove={handleComposerMouseMove}
         onMouseLeave={handleComposerMouseLeave}
       >
@@ -2168,7 +2189,7 @@ export function ResourceMentionEditor({
           onScroll={() => pickerPopoverRef.current?.forceAlign()}
           placeholder={placeholder.trim() || '输入提示词'}
           ariaLabel={ariaLabel}
-          disabled={disabled}
+          disabled={disabled || Boolean(resourceOnlyMediaType)}
           controls={pickerOpen ? pickerId : undefined}
           expanded={pickerOpen || undefined}
           activeDescendant={
@@ -2177,7 +2198,7 @@ export function ResourceMentionEditor({
               : undefined
           }
         />
-        {pickerOpen && (
+        {pickerOpen && !resourceOnlyMediaType && (
           <Popover
             ref={pickerPopoverRef}
             open
@@ -2213,6 +2234,7 @@ export function ResourceMentionEditor({
         <ReferenceResourceDialog
           nodeId={nodeId}
           assets={assets}
+          mediaType={resourceOnlyMediaType}
           onSearchProjectResources={onSearchProjectResources}
           uploadRevision={resourceCatalogRevision}
           uploading={uploading}

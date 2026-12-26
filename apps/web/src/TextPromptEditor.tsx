@@ -56,6 +56,8 @@ type TextPromptEditorProps = {
   onUploadResource?: (file: File) => Promise<Asset>;
   /** 上传完成只添加独立资料，不把资源原子或名称写入正文。 */
   onResourceAttach?: (asset: Asset) => void;
+  /** 仅展示资料条，并将新增资料限制为此媒体类型。 */
+  resourceOnlyMediaType?: ResourceMentionEditorProps['resourceOnlyMediaType'];
   /** 查看提及资源详情的可选回调。 */
   onMentionDetails?: (mention: PromptMention, asset: Asset | undefined) => void;
   /** 粘贴纯文本前的可选转换回调。 */
@@ -94,6 +96,7 @@ export function TextPromptEditor({
   onDocumentChange,
   onUploadResource,
   onResourceAttach,
+  resourceOnlyMediaType,
   onMentionDetails,
   onTransformPastedText,
   ariaLabel,
@@ -165,6 +168,7 @@ export function TextPromptEditor({
         onDocumentChange={onDocumentChange}
         onUploadResource={onUploadResource}
         onResourceAttach={onResourceAttach}
+        resourceOnlyMediaType={resourceOnlyMediaType}
         onMentionDetails={onMentionDetails}
         onTransformPastedText={onTransformPastedText}
         placeholder={placeholder}

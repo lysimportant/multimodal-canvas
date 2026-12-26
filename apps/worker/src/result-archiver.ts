@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { execFile as execFileCallback } from 'node:child_process';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { createReadStream } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isIP } from 'node:net';
@@ -531,6 +531,8 @@ export type PrismaResultAssetArchiverOptions = {
   fetchImpl?: typeof fetch;
   /** 可选归档大小上限（字节）；未配置表示不限制，容量由磁盘/对象存储决定。 */
   maxBytes?: number;
+  /** 视频下载的临时目录根路径，必须已存在。缺省使用系统临时目录。 */
+  archiveDirectory?: string;
   /**
    * 下载空闲超时（毫秒）：连续这么久没有任何进展才中止，不限制总下载时长。
    * 与 Provider 请求超时会话分属两套语义，生产由 RESULT_ASSET_DOWNLOAD_TIMEOUT_MS 配置。
@@ -592,6 +594,7 @@ export class PrismaResultAssetArchiver {
   private readonly backgroundVideoPostProcess: boolean;
   private readonly backgroundTasks = new Set<Promise<void>>();
   private readonly maxBytes?: number;
+  private readonly archiveDirectory: string;
   private readonly fetchTimeoutMs: number;
   private readonly allowHttp: boolean;
   private readonly strictDns: boolean;
@@ -617,6 +620,11 @@ export class PrismaResultAssetArchiver {
       options.maxBytes === undefined
         ? undefined
         : positiveLimit(options.maxBytes, 'max asset size');
+    const archiveDirectory = options.archiveDirectory?.trim();
+    if (archiveDirectory !== undefined && !isAbsolute(archiveDirectory)) {
+      throw new TypeError('RESULT_ASSET_ARCHIVE_DIR must be an absolute directory');
+    }
+    this.archiveDirectory = archiveDirectory ?? tmpdir();
     this.fetchTimeoutMs = positiveLimit(
       options.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS,
       'asset fetch timeout',
@@ -1521,11 +1529,22 @@ export class PrismaResultAssetArchiver {
       ) {
         throw new Error('provider result download media type mismatch');
       }
-      const contentLength = Number(response.headers.get('content-length') ?? 0);
-      if (Number.isFinite(contentLength) && contentLength > 0) {
+      const rawLength = response.headers.get('content-length');
+      const contentEncoding = response.headers.get('content-encoding')?.trim().toLowerCase();
+      const declaredLength = rawLength && /^\d+$/.test(rawLength) ? Number(rawLength) : undefined;
+      // fetch 可能解压响应体，线上的压缩长度无法用于校验解码后的文件。
+      const contentLength =
+        (!contentEncoding || contentEncoding === 'identity') && Number.isSafeInteger(declaredLength)
+          ? declaredLength
+          : undefined;
+      if (contentLength !== undefined) {
         this.assertWithinLimit(contentLength);
       }
-      directory = await mkdtemp(join(tmpdir(), 'multimodal-canvas-worker-archive-'));
+      try {
+        directory = await mkdtemp(join(this.archiveDirectory, 'multimodal-canvas-worker-archive-'));
+      } catch {
+        throw new Error('cannot create private result archive directory');
+      }
       const filePath = join(directory, 'content.bin');
       if (!response.body || typeof response.body.getReader !== 'function') {
         let payload: ArrayBuffer;
@@ -1540,6 +1559,9 @@ export class PrismaResultAssetArchiver {
           throw new Error('provider returned an empty result payload');
         }
         this.assertWithinLimit(bytes.byteLength);
+        if (contentLength !== undefined && bytes.byteLength !== contentLength) {
+          throw new Error('provider result download length does not match Content-Length');
+        }
         await writeFile(filePath, bytes, { flag: 'wx' });
         return {
           directory,
@@ -1549,9 +1571,9 @@ export class PrismaResultAssetArchiver {
           mimeType,
         };
       }
-      this.assertWithinLimit(contentLength);
       reader = response.body.getReader();
       const fileHandle = await open(filePath, 'wx');
+      const hash = createHash('sha256');
       let position = 0;
       try {
         for (;;) {
@@ -1565,28 +1587,41 @@ export class PrismaResultAssetArchiver {
           }
           if (chunk.done) break;
           const value = chunk.value;
-          if (!value) continue;
+          if (!value?.byteLength) continue;
           watchdog.touch();
-          const buffer = Buffer.from(value);
-          const { bytesWritten } = await waitForDownloadStage(
-            fileHandle.write(buffer, 0, buffer.byteLength, position),
-            controller.signal,
-          );
-          position += bytesWritten;
+          const nextPosition = position + value.byteLength;
+          this.assertWithinLimit(nextPosition);
+          if (contentLength !== undefined && nextPosition > contentLength) {
+            throw new Error('provider result download length does not match Content-Length');
+          }
+          let offset = 0;
+          while (offset < value.byteLength) {
+            const { bytesWritten } = await waitForDownloadStage(
+              fileHandle.write(value, offset, value.byteLength - offset, position),
+              controller.signal,
+            );
+            if (bytesWritten === 0)
+              throw new Error('provider result download file write made no progress');
+            offset += bytesWritten;
+            position += bytesWritten;
+            watchdog.touch();
+          }
+          hash.update(value);
         }
-      } finally {
+      } catch (error) {
         await fileHandle.close().catch(() => undefined);
-        await reader.cancel().catch(() => undefined);
+        throw error;
       }
-      const { size } = await stat(filePath);
-      const sha256 = await sha256File(filePath);
-      if (requiresHttpsCandidate && size === 0) {
+      await fileHandle.close();
+      if (contentLength !== undefined && position !== contentLength) {
+        throw new Error('provider result download length does not match Content-Length');
+      }
+      if (requiresHttpsCandidate && position === 0) {
         throw new Error('provider returned an empty result payload');
       }
-      this.assertWithinLimit(size);
-      return { directory, filePath, sizeBytes: size, sha256, mimeType };
+      throwIfCancelled(cancellationSignal);
+      return { directory, filePath, sizeBytes: position, sha256: hash.digest('hex'), mimeType };
     } catch (error) {
-      await reader?.cancel().catch(() => undefined);
       if (directory) await rm(directory, { recursive: true, force: true }).catch(() => undefined);
       if (!requiresHttpsCandidate || error instanceof ResultUrlUnavailableError) throw error;
       const failure = new Error(
@@ -1883,15 +1918,6 @@ function sha256Hex(value: Buffer | string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-/** 流式读取文件摘要，避免把大体积结果整体载入内存。 */
-async function sha256File(filePath: string): Promise<string> {
-  const hash = createHash('sha256');
-  for await (const chunk of createReadStream(filePath)) {
-    hash.update(chunk as Buffer);
-  }
-  return hash.digest('hex');
-}
-
 /** 归一 fetch 初始化器里的 headers，保持原样传给受信任的下载适配器。 */
 function requestHeaders(init: RequestInit['headers']): Record<string, string> | undefined {
   if (!init) return undefined;
@@ -2014,6 +2040,7 @@ export function createResultAssetArchiverFromEnvironment(): {
   const mediaMirror = createWorkerCnMediaMirror(process.env);
   const archiver = new PrismaResultAssetArchiver(prisma, {
     blobStore,
+    archiveDirectory: process.env.RESULT_ASSET_ARCHIVE_DIR,
     mediaMirror,
     videoMirror: mediaMirror ? undefined : createWorkerVideoMirror(process.env),
     trustedInternalOrigins: parseTrustedNewApiInternalOrigin(process.env),

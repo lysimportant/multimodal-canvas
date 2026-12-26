@@ -5,7 +5,7 @@ import type { MediaType } from '@multimodal-canvas/domain';
 
 import type { BlobStore } from './assets';
 
-export const DIRECT_UPLOAD_TTL_MS = 15 * 60 * 1000;
+export const DIRECT_UPLOAD_TTL_MS = 45 * 60 * 1000;
 
 export type UploadSessionInput = {
   name: string;

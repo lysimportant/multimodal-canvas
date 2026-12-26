@@ -35,7 +35,10 @@ import {
   type ProjectStore,
   type UpdateProjectModelDefaultsInput,
 } from './projects';
-import { withLocalResourceReferences } from './local-resource-references';
+import {
+  resourceReferenceByteLimit,
+  withLocalResourceReferences,
+} from './local-resource-references';
 import {
   InvalidProjectRunCursorError,
   listProjectRunsPage,
@@ -247,7 +250,7 @@ export type BuildAppOptions = {
 };
 
 const MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
-// 请求体、SSE 和模型引用下载沿用现有配置上限，上传扩容不影响这些边界。
+// 通用请求体和 SSE 保留各自配置上限。
 const MAX_CONFIGURED_BYTES = 100 * 1024 * 1024;
 // multipart 边界和文件头不计入单文件的 512 MB 限额。
 const MAX_MULTIPART_BODY_BYTES = MAX_UPLOAD_BYTES + 1024 * 1024;
@@ -800,6 +803,10 @@ async function resolveRunAssetRefs(input: {
     ...(input.ownerId ? { ownerId: input.ownerId } : {}),
   };
   const assetCache = new Map<string, Promise<{ ref: FrozenRunAssetRef; mediaType: MediaType }>>();
+  const videoMaxBytes = resourceReferenceByteLimit(
+    'video',
+    Number(process.env.RESOURCE_MENTION_MAX_BYTES),
+  );
   /**
    * 冻结运行输入优先读取元数据，并检查所选版本可读；对象内容
    * 由真正发送请求的执行器按需读取。旧实现用 `get` 会在每次提交运行时从对象
@@ -862,6 +869,12 @@ async function resolveRunAssetRefs(input: {
         throw new RunAssetFreezeError(
           'asset_version_unavailable',
           `资产 ${assetId} 的版本 ${pinnedVersion} 已不可用，无法恢复这次图片编辑`,
+        );
+      }
+      if (asset.mediaType === 'video' && selected.sizeBytes > videoMaxBytes) {
+        throw new RunAssetFreezeError(
+          'asset_unavailable',
+          `资产 ${assetId} 的版本 ${selected.version} 超出 ${videoMaxBytes} 字节限制`,
         );
       }
       if (
@@ -962,8 +975,6 @@ export function readPinnedImageEditSource(
   return { sourceNodeId: parsed.data.sourceNodeId, version: parsed.data.version };
 }
 
-const DEFAULT_RESOURCE_MENTION_MAX_BYTES = 50 * 1024 * 1024;
-
 type PromptMentionResolutionInput = {
   assetStore: AssetStore;
   canvas: CanvasDocument;
@@ -1047,10 +1058,7 @@ async function resolvePromptMentionRefs(
     projectId: null,
     ...(input.ownerId ? { ownerId: input.ownerId } : {}),
   };
-  const maxBytes = parseByteLimit(
-    process.env.RESOURCE_MENTION_MAX_BYTES,
-    DEFAULT_RESOURCE_MENTION_MAX_BYTES,
-  );
+  const configuredMaxBytes = Number(process.env.RESOURCE_MENTION_MAX_BYTES);
   /**
    * 冻结提及只读取公开元数据，绝不读取对象字节。画布每次自动保存都会走这里，
    * 旧实现调用 `get` 会从对象存储完整下载每个被引用素材，导致保存耗时随素材
@@ -1178,6 +1186,7 @@ async function resolvePromptMentionRefs(
         });
         continue;
       }
+      const maxBytes = resourceReferenceByteLimit(block.mediaType, configuredMaxBytes);
       if (selectedVersion.sizeBytes <= 0 || selectedVersion.sizeBytes > maxBytes) {
         diagnostics.push({
           ...base,
@@ -1459,10 +1468,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           options.runExecutor,
           assetStore,
           projectStore,
-          parseByteLimit(
-            process.env.RESOURCE_MENTION_MAX_BYTES,
-            DEFAULT_RESOURCE_MENTION_MAX_BYTES,
-          ),
+          Number(process.env.RESOURCE_MENTION_MAX_BYTES),
           createProviderAssetUrlSignerFromEnvironment(),
         )
       : options.runExecutor;

@@ -23,7 +23,12 @@ import { Dropdown, message, Tooltip, type MenuProps } from 'antd';
 import { useEffect, useId, useState } from 'react';
 import { createPortal } from 'react-dom';
 
-import { isImageEditSourceNode, mediaTypes, type MediaType } from '@multimodal-canvas/domain';
+import {
+  isImageEditSourceNode,
+  isVideoUpscaleModel,
+  mediaTypes,
+  type MediaType,
+} from '@multimodal-canvas/domain';
 import type { AssetFlowNode } from '../canvas-utils';
 import {
   getConnectionDropNodePosition,
@@ -374,7 +379,9 @@ function nodeMenuItems(
           () => run(() => (stoppable ? void props.onStopNode?.(node.id) : props.onRunNode(node))),
           stoppable ? !props.onStopNode || stopRequested : unavailable,
         ),
-        ...(stoppable || running
+        ...(stoppable ||
+        running ||
+        (node.data.mediaType === 'video' && isVideoUpscaleModel(node.data.modelAlias))
           ? []
           : [
               menuItem(

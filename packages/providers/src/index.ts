@@ -46,6 +46,8 @@ import {
   videoInputRoleForPromptMention,
   videoFamilyForModel,
   videoModeForPromptMentions,
+  VIDEO_FILE_MAX_BYTES,
+  isVideoUpscaleModel,
   isGeminiChatImageModel,
   isMidjourneyModel,
   applyMidjourneyPrompt,
@@ -96,7 +98,8 @@ export type ResolvedMention = FrozenPromptMention & {
   /** 当前 Worker 已读取并校验的不可变资产版本内容。 */
   source:
     | { kind: 'data-url'; mimeType: string; dataUrl: string }
-    | { kind: 'remote-url'; mimeType: string; url: string };
+    | { kind: 'remote-url'; mimeType: string; url: string }
+    | { kind: 'upscale-file'; mimeType: string; path: string };
 };
 
 export type ProviderCapability = {
@@ -205,6 +208,8 @@ export type ProviderJobUpdate = Partial<ProviderJob> & Pick<ProviderJob, 'provid
 
 /** New API 执行输入，包含已有任务恢复与本地持久化回调。 */
 export type NewApiProviderRequest = MockProviderRequest & {
+  /** 仅本次视频超分使用，键为核验后的冻结版本地址；清空时不影响已构造的 multipart。 */
+  upscaleFiles?: Map<string, Blob>;
   /** 调用方可逐张归档标准同步 Images 响应；不改变请求中的 n。 */
   acceptImageBatch?: boolean;
   /**
@@ -1820,7 +1825,7 @@ export type NewApiVideoProviderOptions = NewApiProviderOptions & {
   pollIntervalMs?: number;
   /** 仅供隔离测试显式限制查询次数；生产默认持续查询，直到任务终态或主动取消。 */
   maxPollAttempts?: number;
-  /** 同源受保护视频的下载上限，单位字节；默认 50 MiB；仅对 `inline` 交付生效。 */
+  /** 内联交付的显式字节上限；默认受保护视频文件 200 MiB，其他内容 50 MiB。 */
   maxContentBytes?: number;
   /**
    * 受保护视频的交付方式：`inline` 下载到内存并返回 base64（默认，兼容内存执行器）；
@@ -1872,6 +1877,7 @@ export class NewApiVideoProvider {
   private readonly pollIntervalMs: number;
   private readonly maxPollAttempts?: number;
   private readonly maxContentBytes: number;
+  private readonly maxVideoDownloadBytes: number;
   private readonly maxResponseBytes: number;
   private readonly videoContentDelivery: 'inline' | 'url';
   /** 新任务默认合同，不覆盖历史任务的冻结合同。 */
@@ -1903,6 +1909,8 @@ export class NewApiVideoProvider {
       defaultVideoContentLimit,
       'maxContentBytes',
     );
+    this.maxVideoDownloadBytes =
+      options.maxContentBytes === undefined ? VIDEO_FILE_MAX_BYTES : this.maxContentBytes;
     this.maxResponseBytes = positiveInteger(
       options.maxResponseBytes,
       defaultResponseContentLimit,
@@ -1915,13 +1923,20 @@ export class NewApiVideoProvider {
    * 执行或恢复视频任务；新建要求先落盘合同，返回媒体、usage 与脱敏任务摘要。
    * @throws 只读恢复缺少有效平台身份或显式冻结合同时，在请求和回调前抛出不可重试的脱敏错误。
    */
-  async execute({
+  execute(request: NewApiProviderRequest): Promise<ProviderExecution<VideoProviderOutput>> {
+    const files = request.upscaleFiles;
+    const execution = this.executeVideo(request);
+    return files ? execution.finally(() => files.clear()) : execution;
+  }
+
+  private async executeVideo({
     snapshot,
     reportProgress,
     providerJob: existingProviderJob,
     resumeOnly,
     onProviderJob,
     resolvedMentions,
+    upscaleFiles,
     signal,
     runId,
     attempt,
@@ -1969,7 +1984,11 @@ export class NewApiVideoProvider {
         retryable: false,
       });
     }
-    const contract = resolveVideoContract(existingProviderJob, this.videoContract);
+    const upscale = isVideoUpscaleModel(snapshot.modelAlias);
+    const contract = resolveVideoContract(
+      existingProviderJob,
+      upscale ? 'newapi-video-v1' : this.videoContract,
+    );
     const unified = contract === 'newapi-unified-v1';
     const openaiVideo = contract === 'newapi-video-v1';
     const manju = openaiVideo && snapshot.modelAlias === MANJU_SEEDANCE_MODEL;
@@ -1977,6 +1996,7 @@ export class NewApiVideoProvider {
     const yuanliu = Boolean(yuanliuVideoContractForModel(snapshot.modelAlias));
     let platformJobId = normalizeErrorField(existingProviderJob?.platformJobId);
     const jobsPath = videoJobsPath(contract);
+    if (platformJobId) upscaleFiles?.clear();
     const requestIds: NewApiRequestIds = {
       requestId: sanitizeProviderDiagnosticField(existingProviderJob?.payload?.requestId, [
         this.apiKey,
@@ -2013,6 +2033,12 @@ export class NewApiVideoProvider {
         });
       }
       // 已受理任务只按冻结合同查询；原素材失效或新增参数校验不得阻断取回结果。
+      if (upscale && !openaiVideo) {
+        throw new NewApiProviderError('视频超分需要 newapi-video-v1 合同', {
+          code: 'VIDEO_CONTRACT_UNSUPPORTED',
+          retryable: false,
+        });
+      }
       const { inputs: absorbedMentionInputs, absorbedMentionIds } =
         collectAbsorbedVideoMentionInputs(snapshot, resolvedMentions);
       assertPromptMentionsUnsupported(
@@ -2022,35 +2048,65 @@ export class NewApiVideoProvider {
         resolvedMentions,
         absorbedMentionIds,
       );
-      const inputs = mapVideoInputs(snapshot, absorbedMentionInputs);
-      const videoPromptDocument = renderVideoPromptReferences(
-        snapshot,
-        target.data.promptDocument,
-        inputs,
-        contract,
-      );
       const idempotencyKey = standardRequestIdempotencyKey(snapshot, existingProviderJob);
-      const mapPayload = manju
-        ? manjuVideoPayload
-        : unified
-          ? unifiedVideoPayload
-          : openaiVideo
-            ? openaiVideoPayload
-            : videoPayload;
-      const mappedBody = mapPayload(
-        snapshot,
-        target.data.label,
-        target.data.prompt,
-        inputs,
-        videoPromptDocument,
-      );
-      // Manju 的 metadata 只回显用户数据，不能经过通用 content 合并或被当成素材记录。
-      const body = manju ? mappedBody : openVideoRequestBody(snapshot, mappedBody, inputs);
+      let body: Record<string, unknown> | FormData;
+      let promptCapture: RequestPromptPayload | undefined;
+      if (upscale) {
+        const upload = videoUpscaleRequest(
+          snapshot,
+          absorbedMentionInputs,
+          [this.apiKey],
+          upscaleFiles,
+        );
+        body = upload.body;
+        if (onRequestPrompt) {
+          promptCapture = { format: 'plain', parts: [], resources: upload.resources };
+        }
+      } else {
+        const inputs = mapVideoInputs(snapshot, absorbedMentionInputs);
+        const videoPromptDocument = renderVideoPromptReferences(
+          snapshot,
+          target.data.promptDocument,
+          inputs,
+          contract,
+        );
+        const mapPayload = manju
+          ? manjuVideoPayload
+          : unified
+            ? unifiedVideoPayload
+            : openaiVideo
+              ? openaiVideoPayload
+              : videoPayload;
+        const mappedBody = mapPayload(
+          snapshot,
+          target.data.label,
+          target.data.prompt,
+          inputs,
+          videoPromptDocument,
+        );
+        // Manju 的 metadata 只回显用户数据，不能经过通用 content 合并或被当成素材记录。
+        body = manju ? mappedBody : openVideoRequestBody(snapshot, mappedBody, inputs);
+        if (onRequestPrompt) {
+          promptCapture = {
+            format: 'plain',
+            parts: [{ order: 0, text: sentPromptText(body) }],
+            resources: videoPromptResources(snapshot, body, inputs, [this.apiKey], manju),
+            // 只有真正写入创建体的负向字段才进入记录，画布上的编辑值不参与。
+            negativeText: normalizeErrorField(
+              body.negative_prompt ??
+                body.negativePrompt ??
+                (!manju && isRecord(body.metadata) && isRecord(body.metadata.input)
+                  ? body.metadata.input.negative_prompt
+                  : undefined),
+            ),
+          };
+        }
+      }
       const pendingPayload = videoJobPayloadSummary(contract, 'submitting', snapshot.modelAlias);
       // 记录必须先于合同落盘：记录失败时不写 submitting 标记，避免留下
       // 与供应商无法核对的任务状态。两者都在创建 POST 之前完成。
       // 未接线时不增加等待点，保持原有的同步推进到时序。
-      if (onRequestPrompt) {
+      if (promptCapture) {
         await reportRequestPrompt({
           snapshot,
           provider: 'newapi',
@@ -2059,17 +2115,7 @@ export class NewApiVideoProvider {
           onRequestPrompt,
           runId,
           attempt,
-          format: 'plain',
-          parts: [{ order: 0, text: sentPromptText(body) }],
-          resources: videoPromptResources(snapshot, body, inputs, [this.apiKey], manju),
-          // 只有真正写入创建体的负向字段才进入记录，画布上的编辑值不参与。
-          negativeText: normalizeErrorField(
-            body.negative_prompt ??
-              body.negativePrompt ??
-              (!manju && isRecord(body.metadata) && isRecord(body.metadata.input)
-                ? body.metadata.input.negative_prompt
-                : undefined),
-          ),
+          ...promptCapture,
         });
       }
       if (!onProviderJob) {
@@ -2133,6 +2179,8 @@ export class NewApiVideoProvider {
           );
         }
         throw error;
+      } finally {
+        upscaleFiles?.clear();
       }
       platformJobId = videoPlatformId(submission.payload, contract, snapshot.modelAlias);
       requestIds.requestId = submission.requestId;
@@ -2259,7 +2307,7 @@ export class NewApiVideoProvider {
         requestIds.pollNewApiRequestId =
           statusResponse.newApiRequestId ?? requestIds.pollNewApiRequestId;
         const polledId = videoPlatformId(statusResponse.payload, contract, snapshot.modelAlias);
-        if ((unified || (openaiVideo && yuanliu)) && polledId !== platformJobId) {
+        if ((unified || (openaiVideo && (yuanliu || upscale))) && polledId !== platformJobId) {
           throw new NewApiProviderError('New API 视频查询返回了不同的平台任务身份', {
             code: 'VIDEO_TASK_ID_MISMATCH',
             retryable: false,
@@ -2604,24 +2652,25 @@ export class NewApiVideoProvider {
   private async requestJson(
     url: string,
     method: 'GET' | 'POST',
-    body?: Record<string, unknown>,
+    body?: Record<string, unknown> | FormData,
     idempotencyKey?: string,
     externalSignal?: AbortSignal,
     contract: FrozenVideoContract = 'legacy-v1',
     authority?: NewApiExecutionAuthority,
   ): Promise<{ payload: Record<string, unknown> } & NewApiRequestIds> {
     throwIfProviderSignalAborted(externalSignal);
+    const isForm = body instanceof FormData;
     return this.fetchResponse(
       url,
       {
         method,
         redirect: 'error',
-        ...(body ? { body: JSON.stringify(body) } : {}),
+        ...(body ? { body: isForm ? body : JSON.stringify(body) } : {}),
         headers: {
           authorization: `Bearer ${this.apiKey}`,
           accept: 'application/json',
           ...(method === 'POST' ? newApiExecutionHeaders(authority) : {}),
-          ...(body ? { 'content-type': 'application/json' } : {}),
+          ...(body && !isForm ? { 'content-type': 'application/json' } : {}),
           ...(method === 'POST' && idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}),
         },
       },
@@ -2630,7 +2679,11 @@ export class NewApiVideoProvider {
         throwIfProviderSignalAborted(
           externalSignal,
           method === 'POST' && isRecord(payload)
-            ? videoPlatformId(payload, contract, normalizeErrorField(body?.model))
+            ? videoPlatformId(
+                payload,
+                contract,
+                normalizeErrorField(isForm ? body.get('model') : body?.model),
+              )
             : undefined,
         );
         if (!response.ok)
@@ -2639,6 +2692,7 @@ export class NewApiVideoProvider {
             payload,
             [this.apiKey],
             method === 'POST' ? '视频创建' : '视频查询',
+            isForm,
           );
         if (!isRecord(payload) || isBinaryResponsePayload(payload)) {
           throw new NewApiProviderError('New API 视频响应不是有效 JSON', {
@@ -2668,14 +2722,20 @@ export class NewApiVideoProvider {
       },
       async (response, requestSignal) => {
         const declaredLength = Number(response.headers.get('content-length'));
-        if (Number.isFinite(declaredLength) && declaredLength > this.maxContentBytes) {
+        const mimeType = normalizedMimeType(response.headers.get('content-type'));
+        const maxBytes =
+          response.ok &&
+          (!mimeType || mimeType === 'application/octet-stream' || mimeType.startsWith('video/'))
+            ? this.maxVideoDownloadBytes
+            : this.maxContentBytes;
+        if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
           discardResponseBody(response);
           throw new NewApiProviderError('New API 视频内容超过归档大小限制', {
             code: 'VIDEO_CONTENT_TOO_LARGE',
             retryable: false,
           });
         }
-        const payload = await readResponsePayload(response, this.maxContentBytes, requestSignal);
+        const payload = await readResponsePayload(response, maxBytes, requestSignal);
         throwIfProviderSignalAborted(externalSignal, platformJobId);
         if (!response.ok) throw providerResponseError(response, payload, [this.apiKey], '视频下载');
         if (!isBinaryResponsePayload(payload) || payload.bytes.byteLength === 0) {
@@ -2684,7 +2744,6 @@ export class NewApiVideoProvider {
             retryable: false,
           });
         }
-        const mimeType = normalizedMimeType(payload.mimeType);
         if (mimeType && mimeType !== 'application/octet-stream' && !mimeType.startsWith('video/')) {
           throw new NewApiProviderError('New API 视频下载响应 MIME 类型不匹配', {
             code: 'VIDEO_CONTENT_TYPE_INVALID',
@@ -3155,7 +3214,7 @@ function videoPlatformId(
 ): string | undefined {
   if (contract === 'newapi-unified-v1') return normalizeErrorField(payload.task_id);
   if (contract === 'newapi-video-v1') {
-    return yuanliuVideoContractForModel(modelAlias)
+    return isVideoUpscaleModel(modelAlias) || yuanliuVideoContractForModel(modelAlias)
       ? normalizeErrorField(payload.id)
       : extractOpenAiVideoId(payload);
   }
@@ -3549,6 +3608,127 @@ function openaiVideoPayload(
     payload.last_frame = payload.last_frame.url.trim();
   }
   return payload;
+}
+
+/** 将已水合的视频引用按资源顺序编码为 multipart 文件，网关决定接受的文件数量。 */
+function videoUpscaleRequest(
+  snapshot: RunSnapshot,
+  extraInputs: readonly RunInputSnapshot[],
+  sensitiveValues: readonly string[],
+  upscaleFiles?: ReadonlyMap<string, Blob>,
+): { body: FormData; resources: RequestPromptResource[] } {
+  const body = new FormData();
+  body.append('model', snapshot.modelAlias);
+  const resources: RequestPromptResource[] = [];
+  const seen = new Set<string>();
+  const inputs = orderResourceReferenceInputs(snapshot, [
+    ...orderedRunInputs(snapshot),
+    ...extraInputs,
+  ]);
+  for (const input of inputs) {
+    const data = input.snapshot.data;
+    if (data.mediaType === 'text') continue;
+    if (data.mediaType !== 'video') {
+      throw new NewApiProviderError('视频超分只接收视频素材作为文件输入', {
+        code: 'UNSUPPORTED_INPUT_ROLE',
+        retryable: false,
+      });
+    }
+    const assetId = input.sourceAssetId ?? data.assetId;
+    const assetVersion = input.sourceAssetVersion;
+    const path = frozenVideoUploadPath(assetId, assetVersion);
+    const suppliedFile = path ? upscaleFiles?.get(path) : undefined;
+    const parsed =
+      suppliedFile === undefined && data.contentUrl ? parseDataUrl(data.contentUrl) : undefined;
+    const declaredMimeType = normalizedMimeType(data.mimeType);
+    const mimeType = suppliedFile?.type ?? parsed?.mimeType;
+    const invalidFile = () => inputRoleValueError('video', input.role, '已读取的有效冻结视频文件');
+    if (
+      (data.assetId !== undefined && data.assetId !== assetId) ||
+      (assetVersion !== undefined && !path) ||
+      !mimeType ||
+      !/^video\/[a-z0-9][a-z0-9+.-]*$/.test(mimeType) ||
+      (declaredMimeType !== undefined && declaredMimeType !== mimeType)
+    ) {
+      throw invalidFile();
+    }
+
+    let file: Blob;
+    if (suppliedFile !== undefined) {
+      if (
+        !(suppliedFile instanceof Blob) ||
+        data.contentUrl !== path ||
+        !Number.isSafeInteger(suppliedFile.size) ||
+        suppliedFile.size <= 0
+      ) {
+        throw invalidFile();
+      }
+      assertVideoUpscaleFileSize(suppliedFile.size);
+      file = suppliedFile;
+    } else if (parsed) {
+      const base64 = parsed.base64.replace(/[\t\n\f\r ]/g, '');
+      const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+      assertVideoUpscaleFileSize(Math.floor((base64.length * 3) / 4) - padding);
+      let binary: string;
+      try {
+        binary = atob(base64);
+      } catch {
+        throw invalidFile();
+      }
+      if (!binary.length) throw invalidFile();
+      file = new Blob([Buffer.from(binary, 'latin1')], { type: mimeType });
+    } else {
+      throw invalidFile();
+    }
+    if (assetId && assetVersion !== undefined) {
+      const identity = videoPromptReferenceIdentity({
+        assetId,
+        assetVersion,
+        mediaType: 'video',
+        role: input.role,
+      });
+      // 每条绑定先校验内容，再去重，避免有效绑定掩盖坏引用。
+      if (seen.has(identity)) continue;
+      seen.add(identity);
+    }
+    const sortOrder = resources.length;
+    const filename = `video-${sortOrder + 1}.${formatFromMimeType(mimeType) ?? 'video'}`;
+    body.append('video', file, filename);
+
+    const protectedValues = [
+      ...sensitiveValues,
+      ...(path ? [path] : []),
+      ...(parsed ? [parsed.base64] : []),
+    ];
+    const publicAssetId = requestResourceName(assetId, protectedValues, 512);
+    const name = requestResourceName(data.label, protectedValues);
+    resources.push({
+      ...(publicAssetId ? { assetId: publicAssetId } : {}),
+      ...(publicAssetId && assetVersion !== undefined ? { assetVersion } : {}),
+      ...(name ? { name } : {}),
+      role: input.role,
+      sortOrder,
+      mediaType: 'video',
+    });
+  }
+  return { body, resources };
+}
+
+/** 内存文件身份使用与素材端点一致的规范化固定版本路径。 */
+function frozenVideoUploadPath(assetId?: string, version?: number): string | undefined {
+  if (!assetId || version === undefined || !Number.isSafeInteger(version) || version <= 0) {
+    return undefined;
+  }
+  return `/v1/assets/${encodeURIComponent(assetId)}/versions/${version}/content`;
+}
+
+function assertVideoUpscaleFileSize(size: number): void {
+  if (size > VIDEO_FILE_MAX_BYTES) {
+    throw new NewApiProviderError('视频超分文件超过 200 MiB 大小限制', {
+      code: 'VIDEO_CONTENT_TOO_LARGE',
+      retryable: false,
+    });
+  }
 }
 
 /** 只消费服务端冻结的匹配节点契约，不从用户参数或模型名称推断渠道。 */
@@ -4306,6 +4486,7 @@ function providerResponseError(
   payload: unknown,
   sensitiveValues: readonly string[] = [],
   action = 'New API 请求',
+  videoFileUpload = false,
 ): NewApiProviderError {
   const providerError = extractProviderError(payload, sensitiveValues);
   const requestId = providerError.requestId ?? responseRequestId(response, sensitiveValues);
@@ -4317,7 +4498,7 @@ function providerResponseError(
   });
   const extra = isNoAvailableChannel(providerError.code, providerError.message)
     ? '当前分组没有可用渠道，请在网关中为该模型配置渠道或更换分组/密钥。'
-    : action === '视频创建' && isInvalidVideoReference(providerError)
+    : action === '视频创建' && !videoFileUpload && isInvalidVideoReference(providerError)
       ? '上游未接受参考素材地址。请检查本站素材链接是否可在不登录的情况下返回媒体内容，以及线上 Worker、API 与网关插件是否使用一致的版本和配置；本地检查通过也不代表供应商网络可访问。修正前不要重复提交生成。'
       : undefined;
   return new NewApiProviderError(
@@ -6122,7 +6303,10 @@ function resolvePromptSource(
  *
  * @throws 当冻结提及没有对应文档块、媒体身份不一致或内容尚未解析时抛错。
  */
-export function resolveProviderMentions(snapshot: RunSnapshot): ResolvedMention[] {
+export function resolveProviderMentions(
+  snapshot: RunSnapshot,
+  upscaleFiles?: ReadonlyMap<string, Blob>,
+): ResolvedMention[] {
   return (snapshot.promptMentions ?? []).map((frozen) => {
     const nodeId = frozen.nodeId ?? snapshot.targetNodeId;
     const node = snapshot.nodes.find((candidate) => candidate.id === nodeId);
@@ -6152,6 +6336,14 @@ export function resolveProviderMentions(snapshot: RunSnapshot): ResolvedMention[
         : hydratedBlock.contentUrl.trim()
       : undefined;
     const remoteUrl = dataUrl ? providerRemoteUrl(dataUrl) : undefined;
+    const upscalePath =
+      nodeId === snapshot.targetNodeId &&
+      node.data.mediaType === 'video' &&
+      frozen.mediaType === 'video' &&
+      isVideoUpscaleModel(snapshot.modelAlias)
+        ? frozenVideoUploadPath(frozen.assetId, frozen.assetVersion)
+        : undefined;
+    const upscaleFile = upscalePath ? upscaleFiles?.get(upscalePath) : undefined;
     const hasHydratedDuration =
       Object.prototype.hasOwnProperty.call(hydratedBlock, 'sourceDurationSeconds') ||
       Object.prototype.hasOwnProperty.call(hydratedBlock, 'durationSeconds');
@@ -6168,7 +6360,24 @@ export function resolveProviderMentions(snapshot: RunSnapshot): ResolvedMention[
         ? rawHydratedDuration
         : undefined;
     const videoMediaReference = node.data.mediaType === 'video' && frozen.mediaType !== 'text';
-    if (!mimeType || (!dataUrl?.startsWith('data:') && !(videoMediaReference && remoteUrl))) {
+    let source: ResolvedMention['source'];
+    if (upscalePath && upscaleFile !== undefined) {
+      if (
+        !(upscaleFile instanceof Blob) ||
+        (block.assetVersion !== undefined && block.assetVersion !== frozen.assetVersion) ||
+        (hydratedBlock.contentUrl !== undefined && hydratedBlock.contentUrl !== upscalePath) ||
+        (mimeType !== undefined && normalizedMimeType(mimeType) !== upscaleFile.type)
+      ) {
+        throw new Error(
+          `resolved prompt mention ${frozen.mentionId} does not match its frozen video file`,
+        );
+      }
+      source = { kind: 'upscale-file', mimeType: upscaleFile.type, path: upscalePath };
+    } else if (mimeType && remoteUrl && videoMediaReference) {
+      source = { kind: 'remote-url', mimeType, url: yuanliuReference ? dataUrl! : remoteUrl };
+    } else if (mimeType && dataUrl?.startsWith('data:')) {
+      source = { kind: 'data-url', mimeType, dataUrl };
+    } else {
       throw new Error(
         `resolved prompt mention ${frozen.mentionId} has no provider-readable content`,
       );
@@ -6181,9 +6390,7 @@ export function resolveProviderMentions(snapshot: RunSnapshot): ResolvedMention[
         : frozen.durationSeconds !== undefined
           ? { durationSeconds: frozen.durationSeconds }
           : {}),
-      source: remoteUrl
-        ? { kind: 'remote-url' as const, mimeType, url: yuanliuReference ? dataUrl! : remoteUrl }
-        : { kind: 'data-url' as const, mimeType, dataUrl: dataUrl! },
+      source,
     };
   });
 }
@@ -6297,6 +6504,7 @@ function collectAbsorbedVideoMentionInputs(
   );
   const inputs: RunInputSnapshot[] = [];
   const absorbedMentionIds = new Set<string>();
+  const upscale = isVideoUpscaleModel(snapshot.modelAlias);
   for (const [blockOrder, block] of documentMentions.entries()) {
     const role = videoInputRoleForPromptMention(
       block.mediaType,
@@ -6331,8 +6539,30 @@ function collectAbsorbedVideoMentionInputs(
         '冻结身份与提示词块不一致',
       );
     }
+    if (resolved.source.kind === 'upscale-file') {
+      const frozen = snapshot.promptMentions?.find(
+        (mention) =>
+          (mention.nodeId ?? snapshot.targetNodeId) === target.id &&
+          mention.mentionId === resolved.mentionId,
+      );
+      if (
+        !upscale ||
+        frozen?.mediaType !== 'video' ||
+        frozen.assetId !== resolved.assetId ||
+        frozen.assetVersion !== resolved.assetVersion ||
+        resolved.source.path !== frozenVideoUploadPath(frozen.assetId, frozen.assetVersion)
+      ) {
+        throw promptMentionMappingError(
+          snapshot,
+          resolved,
+          'RESOURCE_MENTION_RESOLUTION_INVALID',
+          '没有匹配的冻结视频文件',
+        );
+      }
+    }
     const referenceKey = `${resolved.assetId}:${resolved.assetVersion}:${role}`;
-    if (existingReferences.has(referenceKey)) continue;
+    // 视频超分在验证文件内容后才合并重复的连线和提及。
+    if (!upscale && existingReferences.has(referenceKey)) continue;
     existingReferences.add(referenceKey);
     inputs.push({
       nodeId: `mention:${resolved.mentionId}`,
@@ -6352,7 +6582,11 @@ function collectAbsorbedVideoMentionInputs(
           mediaType: resolved.mediaType,
           mode: 'source',
           contentUrl:
-            resolved.source.kind === 'data-url' ? resolved.source.dataUrl : resolved.source.url,
+            resolved.source.kind === 'upscale-file'
+              ? resolved.source.path
+              : resolved.source.kind === 'data-url'
+                ? resolved.source.dataUrl
+                : resolved.source.url,
           mimeType: resolved.source.mimeType,
           assetId: resolved.assetId,
         },
@@ -7262,7 +7496,12 @@ function endpointReferenceContent(
       }));
   for (const mention of mentions ?? []) {
     if (mention.nodeId !== snapshot.targetNodeId) continue;
-    const url = mention.source.kind === 'data-url' ? mention.source.dataUrl : mention.source.url;
+    const url =
+      mention.source.kind === 'data-url'
+        ? mention.source.dataUrl
+        : mention.source.kind === 'remote-url'
+          ? mention.source.url
+          : undefined;
     if (mention.mediaType === 'text')
       entries.push({
         mediaType: 'text',

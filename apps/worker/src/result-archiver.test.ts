@@ -1,6 +1,17 @@
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
-import { access, readFile } from 'node:fs/promises';
+import {
+  access,
+  mkdtemp,
+  open,
+  readdir,
+  readFile,
+  rmdir,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { PrismaClient } from '@prisma/client';
 import type { ProviderJob, RunResult, RunSnapshot } from '@multimodal-canvas/domain';
@@ -16,6 +27,11 @@ import {
   type ArchiveFailureStage,
   type ResultBlobStore,
 } from './result-archiver';
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...fs, open: vi.fn(fs.open) };
+});
 
 const projectId = '123e4567-e89b-12d3-a456-426614174000';
 const userId = '123e4567-e89b-12d3-a456-426614174001';
@@ -2116,6 +2132,258 @@ describe('归档失败诊断', () => {
       server.closeAllConnections();
       await closed;
     }
+  });
+});
+
+describe('视频结果流式归档', () => {
+  function archiveVideo(
+    response: Response,
+    options: Pick<
+      ConstructorParameters<typeof PrismaResultAssetArchiver>[1],
+      'maxBytes' | 'archiveDirectory'
+    > = {},
+    signal?: AbortSignal,
+  ) {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(response);
+    const record = vi.fn(async (_data: Record<string, unknown>) => undefined);
+    const putFile = vi.fn(async (_key: string, path: string) => {
+      return readFile(path).then(() => undefined);
+    });
+    const archiver = new PrismaResultAssetArchiver(fakePrisma(record), {
+      ...options,
+      blobStore: { ...createBlobStore(), putFile },
+      fetchImpl,
+      strictDns: false,
+    });
+    const archive = archiver.archive({
+      runId: 'synthetic-video-stream',
+      snapshot: { ...snapshot, modelAlias: '视频超分' },
+      result: { ...result, mediaType: 'video' },
+      providerJob: { ...providerJob, platformJobId: 'synthetic-platform-job' },
+      archiveInput: {
+        mediaType: 'video',
+        mimeType: 'video/mp4',
+        contentUrl: 'https://cdn.example/output.mp4',
+      },
+      signal,
+    });
+    return { archive, putFile, record, fetchImpl };
+  }
+
+  function videoResponse(chunks: Uint8Array[], headers: Record<string, string> = {}) {
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(chunk);
+          controller.close();
+        },
+      }),
+      { headers: { 'content-type': 'video/mp4', ...headers } },
+    );
+  }
+
+  it('短写时完整写入剩余字节并用同一遍内容计算 SHA-256', async () => {
+    const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+    const chunk = new Uint8Array(1024 * 1024);
+    chunk.fill(123);
+    const writeCalls = vi.fn();
+    vi.mocked(open).mockImplementationOnce(async (...args) => {
+      const handle = await fs.open(...args);
+      const write = handle.write.bind(handle);
+      Object.assign(handle, {
+        write: (bytes: Uint8Array, offset: number, length: number, position: number) => {
+          writeCalls(offset, length, position);
+          return write(bytes, offset, Math.min(length, Math.ceil(chunk.length / 2)), position);
+        },
+      });
+      return handle;
+    });
+    const content = Buffer.concat([chunk, Uint8Array.of(1, 2, 3)]);
+    const { archive, putFile, record, fetchImpl } = archiveVideo(
+      videoResponse([chunk, Uint8Array.of(1, 2, 3)], {
+        'content-length': String(content.length),
+      }),
+    );
+    let stagedPath = '';
+    putFile.mockImplementationOnce(async (_key, filePath) => {
+      stagedPath = filePath;
+      expect((await readFile(filePath)).equals(content)).toBe(true);
+    });
+    await archive;
+    expect(writeCalls.mock.calls).toEqual([
+      [0, chunk.length, 0],
+      [chunk.length / 2, chunk.length / 2, chunk.length / 2],
+      [0, 3, chunk.length],
+    ]);
+    expect(record).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sizeBytes: BigInt(content.length),
+        sha256: createHash('sha256').update(content).digest('hex'),
+      }),
+    );
+    expect(fetchImpl).toHaveBeenCalledExactlyOnceWith(
+      'https://cdn.example/output.mp4',
+      expect.not.objectContaining({ method: 'POST' }),
+    );
+    expect(resolve(dirname(dirname(stagedPath)))).toBe(resolve(tmpdir()));
+    await expect(access(stagedPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it.each(['relative/archive', '', '   '])('拒绝非绝对的归档暂存路径 %j', (archiveDirectory) => {
+    expect(
+      () =>
+        new PrismaResultAssetArchiver(
+          fakePrisma(async () => undefined),
+          {
+            blobStore: createBlobStore(),
+            archiveDirectory,
+          },
+        ),
+    ).toThrow('RESULT_ASSET_ARCHIVE_DIR must be an absolute directory');
+  });
+
+  it.each(['成功', '长度不符', '取消'])(
+    '使用自定义暂存目录并在%s后只清理本次文件',
+    async (outcome) => {
+      const parent = await mkdtemp(join(tmpdir(), 'canvas-archive-directory-test-'));
+      const otherFile = join(parent, 'existing-fixture');
+      const initial = Buffer.from('preserve this file');
+      await writeFile(otherFile, initial, { flag: 'wx' });
+      let stagedPath = '';
+      const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+      let reachedOpen!: () => void;
+      const opened = new Promise<void>((resolve) => {
+        reachedOpen = resolve;
+      });
+      vi.mocked(open).mockImplementationOnce(async (...args) => {
+        stagedPath = String(args[0]);
+        const handle = await fs.open(...args);
+        reachedOpen();
+        return handle;
+      });
+      const controller = new AbortController();
+      const bytes = Uint8Array.of(1, 2, 3);
+      const response =
+        outcome === '取消'
+          ? new Response(
+              new ReadableStream({
+                start(stream) {
+                  stream.enqueue(bytes);
+                },
+              }),
+              { headers: { 'content-type': 'video/mp4' } },
+            )
+          : videoResponse([bytes], outcome === '长度不符' ? { 'content-length': '4' } : {});
+      try {
+        const { archive, putFile } = archiveVideo(
+          response,
+          { archiveDirectory: parent },
+          controller.signal,
+        );
+        if (outcome === '取消') {
+          await opened;
+          controller.abort();
+          await expect(archive).rejects.toMatchObject({ name: 'AbortError' });
+        } else if (outcome === '长度不符') {
+          await expect(archive).rejects.toThrow('Content-Length');
+        } else {
+          await expect(archive).resolves.toBeDefined();
+          expect(putFile).toHaveBeenCalledOnce();
+        }
+        expect(resolve(dirname(dirname(stagedPath)))).toBe(resolve(parent));
+        expect(await readdir(parent)).toEqual(['existing-fixture']);
+        expect(await readFile(otherFile)).toEqual(initial);
+      } finally {
+        await unlink(otherFile);
+        await rmdir(parent);
+      }
+    },
+  );
+
+  it.each([
+    { name: '截断', headers: { 'content-length': '4' }, message: 'Content-Length' },
+    { name: '超出声明长度', headers: { 'content-length': '2' }, message: 'Content-Length' },
+    { name: '超出实际大小上限', headers: {}, maxBytes: 2, message: 'exceeds the 2-byte limit' },
+    { name: '零写入进展', headers: {}, zeroWrite: true, message: 'write made no progress' },
+  ])('$name 时终止下载并清理文件', async ({ headers, maxBytes, zeroWrite, message }) => {
+    const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+    let stagedPath = '';
+    vi.mocked(open).mockImplementationOnce(async (...args) => {
+      stagedPath = String(args[0]);
+      const handle = await fs.open(...args);
+      if (zeroWrite) {
+        Object.assign(handle, {
+          write: async (bytes: Uint8Array) => ({ buffer: bytes, bytesWritten: 0 }),
+        });
+      }
+      return handle;
+    });
+    const { archive, putFile, record, fetchImpl } = archiveVideo(
+      videoResponse([Uint8Array.of(1, 2, 3)], headers as Record<string, string>),
+      { maxBytes },
+    );
+    await expect(archive).rejects.toThrow(message);
+    expect(putFile).not.toHaveBeenCalled();
+    expect(record).not.toHaveBeenCalled();
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(stagedPath).not.toBe('');
+    await expect(access(stagedPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('压缩 HTTP 响应以解压后的实际字节归档', async () => {
+    const data = Uint8Array.of(11, 22, 33);
+    const { archive, putFile } = archiveVideo(
+      videoResponse([data], { 'content-length': '30', 'content-encoding': 'gzip' }),
+      { maxBytes: 3 },
+    );
+    await expect(archive).resolves.toBeDefined();
+    expect(putFile).toHaveBeenCalledExactlyOnceWith(
+      expect.any(String),
+      expect.any(String),
+      data.length,
+      'video/mp4',
+    );
+  });
+
+  it('取消时清理部分结果，不等待卡住的底层 cancel', async () => {
+    const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+    const abort = new AbortController();
+    let stagedPath = '';
+    let receivedBytes!: () => void;
+    const written = new Promise<void>((resolve) => {
+      receivedBytes = resolve;
+    });
+    vi.mocked(open).mockImplementationOnce(async (...args) => {
+      stagedPath = String(args[0]);
+      const handle = await fs.open(...args);
+      const write = handle.write.bind(handle);
+      Object.assign(handle, {
+        write: async (bytes: Uint8Array, offset: number, length: number, position: number) => {
+          const progress = await write(bytes, offset, length, position);
+          receivedBytes();
+          return progress;
+        },
+      });
+      return handle;
+    });
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
+    const response = new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(Uint8Array.of(1, 2, 3));
+        },
+        cancel,
+      }),
+      { headers: { 'content-type': 'video/mp4' } },
+    );
+    const { archive, putFile, fetchImpl } = archiveVideo(response, {}, abort.signal);
+    await written;
+    abort.abort();
+    await expect(archive).rejects.toMatchObject({ name: 'AbortError' });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(putFile).not.toHaveBeenCalled();
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    await expect(access(stagedPath)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });
 

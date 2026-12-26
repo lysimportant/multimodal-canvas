@@ -1,0 +1,13 @@
+# 主机须预建 /var/lib/canvas-video-archive，属主 UID/GID 为 1000:1000，权限为 0700。
+# Linux 生产环境在 .env.compose 中按此顺序加载：
+# COMPOSE_FILE=compose.yaml:compose.override.yaml:compose.video-archive.yaml
+services:
+  worker:
+    environment:
+      RESULT_ASSET_ARCHIVE_DIR: /run/video-archive
+    volumes:
+      - type: bind
+        source: /var/lib/canvas-video-archive
+        target: /run/video-archive
+        bind:
+          create_host_path: false

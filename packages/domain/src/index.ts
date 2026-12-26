@@ -23,6 +23,9 @@ export * from './image-output-parameters.js';
 export * from './midjourney.js';
 
 export const mediaTypes = ['text', 'image', 'audio', 'video'] as const;
+/** 单个视频文件默认允许的最大字节数。 */
+export const VIDEO_FILE_MAX_BYTES = 200 * 1024 * 1024;
+
 /** 画布节点模式。历史 `transform` 读取时归一为 `generate`，产品不再区分转换节点。 */
 export const nodeModes = ['source', 'generate'] as const;
 
@@ -1888,6 +1891,11 @@ const targetNodePortRoles: Record<MediaType, readonly PortRole[]> = {
 /** Returns the input roles exposed by a target node's media type. */
 export function targetPortRolesForMediaType(mediaType: MediaType): PortRole[] {
   return [...targetNodePortRoles[mediaType]];
+}
+
+/** 判断模型 ID 是否精确匹配视频超分合同。 */
+export function isVideoUpscaleModel(modelAlias?: string): boolean {
+  return modelAlias === '视频超分';
 }
 
 /** 按模型别名识别视频供应商家族，用于能力矩阵而不是写死字段名。 */

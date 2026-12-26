@@ -15,7 +15,7 @@ import { FileProjectStore, PrismaProjectStore } from './projects';
 import { BullMqRunService, MemoryRunService, redisConnectionFromUrl } from './runs';
 import { PrismaWebhookEventStore } from './webhooks';
 import { FfmpegMediaDerivativeGenerator, FfprobeMediaMetadataExtractor } from './media';
-import { PrismaUploadSessionStore } from './upload-sessions';
+import { DIRECT_UPLOAD_TTL_MS, PrismaUploadSessionStore } from './upload-sessions';
 import { PrismaRunPersistence } from './run-persistence';
 import { PrismaAuthStore } from './auth-store';
 import { createNewApiRunExecutor } from './newapi-run-executor';
@@ -161,7 +161,7 @@ const uploadSessionStore = prisma
         ? {
             uploadUrlForKey: (contentKey) =>
               blobStore.createPresignedPutUrl(contentKey, {
-                expiresIn: 15 * 60,
+                expiresIn: DIRECT_UPLOAD_TTL_MS / 1000,
               }),
           }
         : {}),

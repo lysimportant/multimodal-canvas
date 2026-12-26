@@ -357,18 +357,21 @@ describe('Worker production startup configuration', () => {
     });
   });
 
-  it('accepts the bounded result asset limit and an explicit ffprobe command', () => {
-    expect(
-      validateWorkerStartupConfiguration({
-        ...productionEnvironment,
-        RESULT_ASSET_MAX_BYTES: String(50 * 1024 * 1024),
-        FFPROBE_ENABLED: 'true',
-        FFPROBE_PATH: 'ffprobe',
-      }),
-    ).toEqual([]);
-  });
+  it.each([4, 50 * 1024 * 1024, 200 * 1024 * 1024])(
+    'accepts result asset limit %s and an explicit ffprobe command',
+    (maxBytes) => {
+      expect(
+        validateWorkerStartupConfiguration({
+          ...productionEnvironment,
+          RESULT_ASSET_MAX_BYTES: String(maxBytes),
+          FFPROBE_ENABLED: 'true',
+          FFPROBE_PATH: 'ffprobe',
+        }),
+      ).toEqual([]);
+    },
+  );
 
-  it.each(['0', '-1', '1.5', '1e3', '52428801', '9007199254740992', 'not-a-number', '  '])(
+  it.each(['0', '-1', '1.5', '1e3', '209715201', '9007199254740992', 'not-a-number', '  '])(
     'rejects invalid explicit result asset limit %s in production',
     (value) => {
       const issues = validateWorkerStartupConfiguration({
@@ -378,7 +381,7 @@ describe('Worker production startup configuration', () => {
 
       expect(issues).toContainEqual({
         variable: 'RESULT_ASSET_MAX_BYTES',
-        message: 'must be a positive safe integer no greater than 52428800',
+        message: 'must be a positive safe integer no greater than 209715200',
       });
     },
   );

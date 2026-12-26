@@ -35,6 +35,25 @@ function sourceNode(count = 3): AssetFlowNode {
 }
 
 describe('批量生成画布', () => {
+  it('视频超分一次只提交原节点，保留普通生成时的批量次数', () => {
+    const source: AssetFlowNode = {
+      ...sourceNode(3),
+      type: 'video',
+      data: {
+        label: '清晰化片段',
+        mediaType: 'video',
+        mode: 'generate',
+        modelAlias: '视频超分',
+        generationCount: 3,
+      },
+    };
+    const nodes = [source];
+    const result = createGenerationBatch(source, nodes, []);
+    expect(result.nodes).toBe(nodes);
+    expect(result.targets).toEqual([source]);
+    expect(source.data.generationCount).toBe(3);
+  });
+
   it('批量图片的新成员保存官方 size，不回写原节点的 K 档或共享嵌套参数', () => {
     const source = sourceNode();
     source.data.parameters = {

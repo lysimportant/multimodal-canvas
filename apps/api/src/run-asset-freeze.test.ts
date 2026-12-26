@@ -1,4 +1,8 @@
-import type { CanvasDocument, MediaType } from '@multimodal-canvas/domain';
+import {
+  VIDEO_FILE_MAX_BYTES,
+  type CanvasDocument,
+  type MediaType,
+} from '@multimodal-canvas/domain';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { buildApp } from './fixtures/test-app';
@@ -79,6 +83,63 @@ describe('run asset version snapshots', () => {
   afterEach(async () => {
     await Promise.all(apps.splice(0).map((app) => app.close()));
     vi.unstubAllEnvs();
+  });
+
+  it.each([
+    { name: '默认的 200 MiB', sizeBytes: VIDEO_FILE_MAX_BYTES, status: 202 },
+    { name: '默认超出 1 字节', sizeBytes: VIDEO_FILE_MAX_BYTES + 1, status: 400 },
+    { name: '显式更小的限额', sizeBytes: 4, configured: '3', status: 400 },
+  ] as const)('视频连线冻结固定版本：$name', async (test) => {
+    const { sizeBytes, status } = test;
+    vi.stubEnv('RESOURCE_MENTION_MAX_BYTES', 'configured' in test ? test.configured : undefined);
+    const assetStore = new MemoryAssetStore();
+    const projectStore = new MemoryProjectStore();
+    const project = await projectStore.create({ name: 'Video input size' });
+    const asset = await assetStore.create({
+      projectId: project.id,
+      name: 'fixture.mp4',
+      mediaType: 'video',
+      mimeType: 'video/mp4',
+      content: Buffer.from('synthetic'),
+    });
+    const versions = await assetStore.listVersions(asset.id);
+    vi.spyOn(assetStore, 'listVersions').mockResolvedValue([{ ...versions[0]!, sizeBytes }]);
+    const exists = vi.spyOn(assetStore, 'hasContent');
+    const read = vi.spyOn(assetStore, 'getVersionContent');
+    const canvas = assetCanvas(asset.id, 'video');
+    canvas.nodes[0]!.data.contentUrl = `/v1/assets/${asset.id}/versions/1/content`;
+    await projectStore.updateCanvas(project.id, canvas);
+    const runService = new MemoryRunService();
+    const app = buildApp({ logger: false, assetStore, projectStore, runService });
+    apps.push(app);
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/v1/nodes/node_target/runs',
+      payload: { projectId: project.id },
+    });
+    expect(response.statusCode, response.body).toBe(status);
+    expect(read).not.toHaveBeenCalled();
+    if (status === 202) {
+      expect(exists).toHaveBeenCalledWith(
+        asset.id,
+        { version: 1 },
+        expect.objectContaining({ projectId: project.id }),
+      );
+      const run = await runService.get(response.json().run.id);
+      expect(run?.snapshot.inputs[0]).toMatchObject({
+        sourceAssetId: asset.id,
+        sourceAssetVersion: 1,
+      });
+    } else {
+      expect(response.json()).toMatchObject({
+        code: 'asset_unavailable',
+        error: expect.stringContaining(
+          `超出 ${'configured' in test ? test.configured : VIDEO_FILE_MAX_BYTES} 字节限制`,
+        ),
+      });
+      expect(exists).not.toHaveBeenCalled();
+    }
   });
 
   it('freezes the queued asset version in nodes and inputs when a newer version is added', async () => {

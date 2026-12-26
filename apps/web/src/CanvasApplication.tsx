@@ -100,6 +100,7 @@ import {
   type VideoReferenceSyntax,
   videoRecreationConfigSchema,
   isPortConnectionAllowed,
+  isVideoUpscaleModel,
   getNodeGenerationCount,
   isValidGenerationCount,
   renderPromptDocument,
@@ -158,6 +159,7 @@ import {
   collectConnectedPromptAssets,
   createConnectedResourceReferenceId,
   createSelectedNodesPromptDocument,
+  hasVideoUpscaleInput,
   missingReferenceAssetVersions,
 } from './workspace/connected-prompt-assets';
 import {
@@ -4630,7 +4632,13 @@ function WorkspaceAppContent({
         model,
       );
       updateNodeDataAndMarkDownstreamStale(targetNodeId, () => nextData);
-      pruneIncompatibleTargetEdges(targetNodeId, nextData);
+      if (
+        nextData.mediaType !== 'video' ||
+        (!isVideoUpscaleModel(targetNode.data.modelAlias) &&
+          !isVideoUpscaleModel(nextData.modelAlias))
+      ) {
+        pruneIncompatibleTargetEdges(targetNodeId, nextData);
+      }
       checkpointCanvasDraft();
       if (authUser && targetNode.data.mode !== 'source') {
         try {
@@ -4723,6 +4731,14 @@ function WorkspaceAppContent({
       const target = nodesRef.current.find((node) => node.id === targetId);
       if (target && isNodeBusy(targetId)) throw new Error('节点正在生成，请完成后再添加参考资源');
       const source = nodesRef.current.find((node) => node.id === sourceId);
+      if (
+        target?.data.mediaType === 'video' &&
+        isVideoUpscaleModel(target.data.modelAlias) &&
+        source &&
+        source.data.mediaType !== 'video'
+      ) {
+        throw new Error('请选择要超分的视频节点');
+      }
       const referenceAssets = source
         ? await ensureReferenceAssetVersions([source], assets)
         : { assets, resolved: [] };
@@ -6239,9 +6255,11 @@ function WorkspaceAppContent({
       recreation?: UnknownVideoRecreation,
     ) => {
       const currentNode = nodesRef.current.find((candidate) => candidate.id === node.id) ?? node;
+      const videoUpscale =
+        currentNode.data.mediaType === 'video' && isVideoUpscaleModel(currentNode.data.modelAlias);
       const operationId = existingOperation?.id ?? createOperationLogId('operation');
       if (!existingOperation) {
-        const requestedCount = currentNode.data.generationCount;
+        const requestedCount = videoUpscale ? 1 : currentNode.data.generationCount;
         recordOperationLog(authUser?.id, {
           category: 'generation',
           action: '用户触发生成',
@@ -6258,8 +6276,22 @@ function WorkspaceAppContent({
         });
       }
       try {
-        const recreationIssue = recreationGenerationIssue(currentNode.data);
+        const recreationIssue = videoUpscale
+          ? undefined
+          : recreationGenerationIssue(currentNode.data);
         if (recreationIssue) throw new Error(recreationIssue);
+        if (videoUpscale) {
+          if (target === 'newNode') throw new Error('请在视频超分节点上点击生成');
+          const connected = collectConnectedPromptAssets(
+            currentNode.id,
+            nodesRef.current,
+            edgesRef.current,
+            assetsRef.current,
+          );
+          if (!hasVideoUpscaleInput(currentNode.data, connected)) {
+            throw new Error('请先上传或连接要超分的视频');
+          }
+        }
         // 工具栏、命令面板和新节点入口也必须预检，不能仅依靠快捷编辑器禁用按钮。
         if (currentNode.data.mediaType === 'image') {
           resolveImageOutputParameters(
@@ -6505,7 +6537,7 @@ function WorkspaceAppContent({
         return;
       }
       try {
-        getNodeGenerationCount(nodeSnapshot.data);
+        if (!videoUpscale) getNodeGenerationCount(nodeSnapshot.data);
       } catch (error) {
         setNotice({ kind: 'error', message: (error as Error).message });
         return;
@@ -6594,8 +6626,9 @@ function WorkspaceAppContent({
               : (promptOverride?.prompt ?? target.data.prompt)
           )?.trim();
           const inferenceStrength = target.data.inferenceStrength;
-          const parameters =
-            target.data.mediaType === 'image'
+          const parameters = videoUpscale
+            ? {}
+            : target.data.mediaType === 'image'
               ? normalizeImageOutputParameters(target.data.parameters ?? {}, target.data.modelAlias)
               : (target.data.parameters ?? {});
           return {
@@ -6610,8 +6643,8 @@ function WorkspaceAppContent({
                 : {}),
               parameters: {
                 ...parameters,
-                ...(prompt ? { prompt } : {}),
-                ...(inferenceStrength ? { inferenceStrength } : {}),
+                ...(!videoUpscale && prompt ? { prompt } : {}),
+                ...(!videoUpscale && inferenceStrength ? { inferenceStrength } : {}),
               },
               ...(promptDocument ? { promptDocument } : {}),
               ...(recreation ? { recreateFromRunId: recreation.previousRunId } : {}),

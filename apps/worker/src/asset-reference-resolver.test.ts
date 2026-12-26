@@ -1,3 +1,5 @@
+import { Readable } from 'node:stream';
+import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MediaType, RunSnapshot } from '@multimodal-canvas/domain';
 import { NewApiProvider, NewApiVideoProvider } from '@multimodal-canvas/providers';
@@ -48,6 +50,8 @@ import {
   StoredAssetReferenceResolver,
 } from './asset-reference-resolver';
 import { createInitialWorkflowState, createNodeRunSnapshot } from './workflow-dag';
+import { acquireVideoUpscaleUpload } from './video-upscale-upload-limit';
+import { VideoUpscaleTemporaryFiles } from './video-upscale-temporary-files';
 import {
   createAuthorizedTestRunWorker,
   withTestExecutionBindings,
@@ -76,6 +80,189 @@ function createRunWorker(options: Parameters<typeof createAuthorizedTestRunWorke
 }
 
 describe('StoredAssetReferenceResolver', () => {
+  it('从 S3 冻结对象限流写入文件，不调用全量响应读取方法', async () => {
+    const bytes = Buffer.from([0, 127, 255]);
+    const body = Object.assign(Readable.from([bytes]), { transformToByteArray: vi.fn() });
+    const send = vi.fn(
+      async (_command: GetObjectCommand, _options?: { abortSignal: AbortSignal }) => ({
+        Body: body,
+        ContentLength: bytes.length,
+      }),
+    );
+    const mockClient = vi
+      .spyOn(S3Client.prototype, 'send')
+      .mockImplementation(send as unknown as S3Client['send']);
+    const adapter = new S3AssetReferenceBlobStore('synthetic-bucket');
+    const temporaryFiles = new VideoUpscaleTemporaryFiles();
+    try {
+      const signal = new AbortController().signal;
+      const file = await adapter.getBlob(
+        'synthetic-frozen-key',
+        4,
+        'video/mp4',
+        signal,
+        temporaryFiles,
+      );
+      expect(file?.size).toBe(bytes.length);
+      expect(Buffer.from(await file!.arrayBuffer())).toEqual(bytes);
+      expect(body.transformToByteArray).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledExactlyOnceWith(expect.any(GetObjectCommand), {
+        abortSignal: signal,
+      });
+      const [command] = send.mock.calls[0]!;
+      expect(command.input).toMatchObject({ Key: 'synthetic-frozen-key', Range: 'bytes=0-3' });
+    } finally {
+      mockClient.mockRestore();
+      await adapter.close();
+      await temporaryFiles.close();
+    }
+  });
+
+  it.each([3, 4])('核对存储 Blob 的实际字节数 %d，再发布冻结路径', async (size) => {
+    const content = Buffer.from([0, 127, 255]);
+    const source = asset(videoAssetId, 'video', 'video/mp4', content, projectId);
+    const { repository, blobStore } = fixtures({ assets: [source] });
+    const file = new Blob([new Uint8Array(size)], { type: 'video/mp4' });
+    const getBlob = vi.fn(async () => file);
+    blobStore.getBlob = getBlob;
+    const readFile = vi.spyOn(file, 'arrayBuffer');
+    const snapshot = referenceSnapshot({
+      assetId: videoAssetId,
+      sourceMediaType: 'video',
+      targetMediaType: 'video',
+      role: 'content',
+      modelAlias: '视频超分',
+    });
+    const upscaleFiles = new Map<string, Blob>();
+    const signal = new AbortController().signal;
+    const resolution = new StoredAssetReferenceResolver(repository, blobStore).resolve(snapshot, {
+      userId,
+      upscaleFiles,
+      signal,
+    });
+    const path = `/v1/assets/${videoAssetId}/versions/1/content`;
+    if (size === content.length) {
+      await expect(resolution).resolves.toMatchObject({
+        inputs: [{ snapshot: { data: { contentUrl: path } } }],
+      });
+      expect(upscaleFiles.get(path)).toBe(file);
+    } else {
+      await expect(resolution).rejects.toThrow('content size does not match its metadata');
+      expect(upscaleFiles.size).toBe(0);
+    }
+    expect(getBlob).toHaveBeenCalledExactlyOnceWith(source.contentKey, 4, 'video/mp4', signal);
+    expect(blobStore.get).not.toHaveBeenCalled();
+    expect(readFile).not.toHaveBeenCalled();
+  });
+
+  it('reads a frozen video marked as exactly 200 MiB by the blob adapter', async () => {
+    const limit = 200 * 1024 * 1024;
+    const content = Buffer.from('fixture');
+    // 模拟存储返回的字节长度，不在测试进程分配 200 MiB 或转换大型 base64。
+    Object.defineProperty(content, 'byteLength', { value: limit });
+    const { repository, blobStore } = fixtures({
+      assets: [asset(videoAssetId, 'video', 'video/mp4', content, projectId)],
+    });
+    blobStore.get.mockResolvedValueOnce(content);
+    const snapshot = referenceSnapshot({
+      assetId: videoAssetId,
+      sourceMediaType: 'video',
+      targetMediaType: 'video',
+      role: 'content',
+      modelAlias: '视频超分',
+    });
+
+    const hydrated = await new StoredAssetReferenceResolver(repository, blobStore).resolve(
+      snapshot,
+    );
+    expect(blobStore.get).toHaveBeenCalledExactlyOnceWith('objects/video-current', limit + 1);
+    expect(hydrated.inputs[0]?.snapshot.data.contentUrl).toBe(
+      `data:video/mp4;base64,${content.toString('base64')}`,
+    );
+  });
+
+  it.each([
+    ['video', 'video/mp4', videoAssetId, 200 * 1024 * 1024, undefined],
+    ['image', 'image/png', imageAssetId, 50 * 1024 * 1024, undefined],
+    ['video', 'video/mp4', videoAssetId, 4, 4],
+  ] as const)(
+    'rejects a %s fixed version one byte over the applicable limit before reading it',
+    async (mediaType, mimeType, assetId, limit, maxBytes) => {
+      const content = Buffer.from('12345');
+      const { repository, blobStore } = fixtures({
+        assets: [
+          {
+            ...asset(assetId, mediaType, mimeType, content, projectId),
+            sizeBytes: BigInt(limit + 1),
+          },
+        ],
+      });
+      const snapshot = referenceSnapshot({
+        assetId,
+        sourceMediaType: mediaType,
+        targetMediaType: 'video',
+        role: mediaType === 'video' ? 'content' : 'firstFrame',
+        modelAlias: mediaType === 'video' ? '视频超分' : 'ordinary-video-model',
+      });
+
+      await expect(
+        new StoredAssetReferenceResolver(repository, blobStore, { maxBytes }).resolve(snapshot),
+      ).rejects.toThrow(`exceeds the ${limit}-byte limit`);
+      expect(blobStore.get).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects a returned frozen video larger than its claimed 200 MiB size', async () => {
+    const limit = 200 * 1024 * 1024;
+    const content = Buffer.from('fixture');
+    Object.defineProperty(content, 'byteLength', { value: limit + 1 });
+    const { repository, blobStore } = fixtures({
+      assets: [
+        {
+          ...asset(videoAssetId, 'video', 'video/mp4', content, projectId),
+          sizeBytes: BigInt(limit),
+        },
+      ],
+    });
+    blobStore.get.mockResolvedValueOnce(content);
+    const snapshot = referenceSnapshot({
+      assetId: videoAssetId,
+      sourceMediaType: 'video',
+      targetMediaType: 'video',
+      role: 'content',
+      modelAlias: '视频超分',
+    });
+
+    await expect(
+      new StoredAssetReferenceResolver(repository, blobStore).resolve(snapshot),
+    ).rejects.toThrow(`exceeds the ${limit}-byte limit`);
+    expect(blobStore.get).toHaveBeenCalledExactlyOnceWith('objects/video-current', limit + 1);
+  });
+
+  it.each(['https://media.example.invalid/unowned.mp4', 'data:video/mp4;base64,YWJj'])(
+    'rejects a video upscale input without a frozen asset: %s',
+    async (contentUrl) => {
+      const snapshot = referenceSnapshot({
+        assetId: videoAssetId,
+        sourceMediaType: 'video',
+        targetMediaType: 'video',
+        role: 'content',
+        modelAlias: '视频超分',
+        contentUrl,
+      });
+      const input = snapshot.inputs[0]!;
+      delete input.sourceAssetId;
+      delete input.snapshot.data.assetId;
+      const { repository, blobStore } = fixtures();
+
+      await expect(
+        new StoredAssetReferenceResolver(repository, blobStore).resolve(snapshot, { userId }),
+      ).rejects.toThrow('缺少可读取的冻结视频资产');
+      expect(repository.findAsset).not.toHaveBeenCalled();
+      expect(blobStore.get).not.toHaveBeenCalled();
+    },
+  );
+
   it('ignores legacy expiresAt and expiredAt metadata and signs full provider TTL', async () => {
     const content = Buffer.from('retained-video');
     const snapshot = referenceSnapshot({
@@ -1530,6 +1717,216 @@ describe('StoredAssetReferenceResolver', () => {
 });
 
 describe('createRunWorker asset hydration boundary', () => {
+  it.each(['视频连线', '上传引用'])(
+    '%s读取视频超分的固定版本且只在 Provider 内提供字节',
+    async (source) => {
+      const content = Buffer.from('frozen video upscale input');
+      const current = Buffer.from('newer video not selected for upscale');
+      const modelAlias = '视频超分';
+      const contentUrl = `/v1/assets/${videoAssetId}/versions/2/content`;
+      const snapshot = withTestExecutionBindings(
+        source === '视频连线'
+          ? referenceSnapshot({
+              assetId: videoAssetId,
+              sourceMediaType: 'video',
+              targetMediaType: 'video',
+              role: 'content',
+              mimeType: 'video/mp4',
+              modelAlias,
+              contentUrl,
+            })
+          : promptMentionSnapshot({
+              assetId: videoAssetId,
+              assetVersion: 2,
+              label: '上传视频',
+              mediaType: 'video',
+              targetMediaType: 'video',
+              modelAlias,
+            }),
+      );
+      const binding = snapshot.executionBindings![snapshot.targetNodeId]!;
+      binding.videoReferences = {
+        version: 1,
+        adapter: 'seedance-video',
+        tokenSyntax: 'numbered-media',
+        maxImages: 0,
+        maxVideos: 1,
+        maxAudios: 0,
+      };
+      const { repository, blobStore } = fixtures({
+        assets: [asset(videoAssetId, 'video', 'video/mp4', current, null, userId)],
+        versions: [
+          {
+            assetId: videoAssetId,
+            version: 2,
+            sizeBytes: BigInt(content.byteLength),
+            contentKey: 'objects/upscale-video-v2',
+          },
+        ],
+        blobs: {
+          'objects/video-current': current,
+          'objects/upscale-video-v2': content,
+        },
+      });
+      const createProviderGetUrl = vi.fn(async () => 'https://objects.example.invalid/upscale.mp4');
+      const providerAssetUrlSigner = vi.fn(() => 'https://canvas.example.invalid/upscale.mp4');
+      const providerAssetPreflight = vi.fn(async () => {});
+      if (source === '视频连线') blobStore.createProviderGetUrl = createProviderGetUrl;
+      let allowCleanup!: () => void;
+      const delayedCleanup = new Promise<void>((resolve) => {
+        allowCleanup = resolve;
+      });
+      const getBlob = vi.fn<NonNullable<AssetReferenceBlobStore['getBlob']>>(
+        async (key, readLimit, mimeType, signal, temporaryFiles) => {
+          expect(key).toBe('objects/upscale-video-v2');
+          const close = temporaryFiles!.close.bind(temporaryFiles);
+          vi.spyOn(temporaryFiles!, 'close').mockImplementation(async () => {
+            await delayedCleanup;
+            await close();
+          });
+          return temporaryFiles!.write(Readable.from([content]), readLimit - 1, mimeType, signal);
+        },
+      );
+      blobStore.getBlob = getBlob;
+
+      let requestFiles: Map<string, Blob> | undefined;
+      const execute = vi.fn<
+        NonNullable<Parameters<typeof createRunWorker>[0]['videoProvider']>['execute']
+      >(async (request) => {
+        requestFiles = request.upscaleFiles;
+        expect(requestFiles?.size).toBe(1);
+        const file = requestFiles?.get(contentUrl);
+        expect(file?.type).toBe('video/mp4');
+        expect(Buffer.from(await file!.arrayBuffer())).toEqual(content);
+        if (source === '视频连线') {
+          expect(request.snapshot.inputs[0]).toMatchObject({
+            sourceAssetId: videoAssetId,
+            sourceAssetVersion: 2,
+            snapshot: { data: { contentUrl, mimeType: 'video/mp4' } },
+          });
+        } else {
+          expect(request.resolvedMentions).toEqual([
+            expect.objectContaining({
+              assetId: videoAssetId,
+              assetVersion: 2,
+              source: { kind: 'upscale-file', mimeType: 'video/mp4', path: contentUrl },
+            }),
+          ]);
+        }
+        const accepted = request.onProviderJob?.({
+          provider: 'newapi',
+          status: 'submitted',
+          platformJobId: 'synthetic-upscale-worker-task',
+        });
+        try {
+          await vi.waitFor(() =>
+            expect(persistence.upsertProviderJob).toHaveBeenCalledWith(
+              expect.objectContaining({
+                providerJob: expect.objectContaining({
+                  platformJobId: 'synthetic-upscale-worker-task',
+                }),
+              }),
+            ),
+          );
+        } finally {
+          allowCleanup();
+          await accepted;
+        }
+        expect(requestFiles?.size).toBe(0);
+        await expect(file!.arrayBuffer()).rejects.toThrow();
+        // 原任务仍在 Provider 里，本进程应已能接纳两次后续上传。
+        const waitSignal = AbortSignal.timeout(1000);
+        const first = await acquireVideoUpscaleUpload(waitSignal);
+        try {
+          const second = await acquireVideoUpscaleUpload(waitSignal);
+          second();
+        } finally {
+          first();
+        }
+        return {
+          result: {
+            provider: 'newapi',
+            summary: 'synthetic upscale result',
+            targetNodeId: snapshot.targetNodeId,
+            mediaType: 'video',
+            inputCount: 1,
+          },
+          output: {
+            mediaType: 'video',
+            kind: 'url',
+            url: 'https://media.example.invalid/upscaled.mp4',
+            mimeType: 'video/mp4',
+          },
+        };
+      });
+      const persistence = {
+        getProviderCredentials: vi.fn(async () => ({
+          baseUrl: 'https://newapi.example.invalid/v1',
+          apiKey: 'synthetic-upscale-worker-key',
+        })),
+        ensureRun: vi.fn(async () => {}),
+        updateRun: vi.fn(async () => {}),
+        upsertProviderJob: vi.fn(async () => {}),
+      };
+      const job: StubJob = {
+        id: projectId,
+        data: {
+          runId: projectId,
+          userId,
+          snapshot,
+          attempt: 1,
+          provider: 'newapi',
+          cancelRequested: false,
+        },
+        async updateData(data) {
+          this.data = data;
+        },
+        async updateProgress() {},
+      };
+      bullmqState.job = job;
+      createRunWorker({
+        connection: { host: '127.0.0.1', port: 6379 },
+        stepDelayMs: 0,
+        providerName: 'newapi',
+        videoProvider: { execute },
+        assetReferenceResolver: new StoredAssetReferenceResolver(repository, blobStore, {
+          providerAssetUrlSigner,
+          providerAssetPreflight,
+        }),
+        persistence,
+        resultArchiver: async () => ({
+          assetId: '123e4567-e89b-42d3-a456-426614174715',
+          version: 1,
+          mimeType: 'video/mp4',
+        }),
+      });
+
+      await expect(bullmqState.processor?.(job)).resolves.toMatchObject({ status: 'succeeded' });
+      expect(execute).toHaveBeenCalledOnce();
+      expect(requestFiles?.size).toBe(0);
+      expect(repository.findVersion).toHaveBeenCalledExactlyOnceWith(videoAssetId, 2);
+      expect(getBlob).toHaveBeenCalledExactlyOnceWith(
+        'objects/upscale-video-v2',
+        content.length + 1,
+        'video/mp4',
+        expect.any(AbortSignal),
+        expect.anything(),
+      );
+      expect(blobStore.get).not.toHaveBeenCalled();
+      expect(createProviderGetUrl).not.toHaveBeenCalled();
+      expect(providerAssetUrlSigner).not.toHaveBeenCalled();
+      expect(providerAssetPreflight).not.toHaveBeenCalled();
+      const durable = JSON.stringify([
+        job.data,
+        persistence.ensureRun.mock.calls,
+        persistence.updateRun.mock.calls,
+        persistence.upsertProviderJob.mock.calls,
+      ]);
+      expect(durable).not.toContain(content.toString('base64'));
+      expect(durable).not.toContain('upscaleFiles');
+    },
+  );
+
   it('Yuan 合并同版本同用途重复参考并保留不同冻结版本，公共任务归档及持久记录不含素材签名或字节', async () => {
     const audioAssetId = '123e4567-e89b-42d3-a456-426614174714';
     const secret = 'synthetic-yuan-worker-signing-secret';

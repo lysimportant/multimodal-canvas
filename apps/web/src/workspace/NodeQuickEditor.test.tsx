@@ -4461,6 +4461,182 @@ describe('NodeQuickEditor', () => {
     expect(screen.getByRole('button', { name: '生成' })).toBeEnabled();
   });
 
+  describe('视频超分', () => {
+    const upscaleModel: NodeQuickEditorProps['models'][number] = {
+      id: '视频超分',
+      name: '视频超分',
+      mediaTypes: ['video'],
+      credentialId: testCredentialId,
+      pricingSummary: { billingMode: '按秒计费', compact: '5 积分/秒', headline: '5 积分/秒' },
+    };
+    const ordinaryModel: NodeQuickEditorProps['models'][number] = {
+      id: '视频超分-实验',
+      name: '普通视频模型',
+      mediaTypes: ['video'],
+      credentialId: testCredentialId,
+    };
+    const asset = {
+      id: 'synthetic-video',
+      name: '样例片段.mp4',
+      mediaType: 'video' as const,
+      mimeType: 'video/mp4',
+      sizeBytes: 32,
+      status: 'ready' as const,
+      latestVersion: 2,
+      contentUrl: '/v1/assets/synthetic-video/versions/2/content',
+      tags: [],
+      createdAt: '2026-09-01T00:00:00.000Z',
+    };
+    const upscaleNode: AssetFlowNode = {
+      ...videoNode,
+      data: { ...videoNode.data, prompt: undefined, modelAlias: upscaleModel.id },
+    };
+
+    it('按精确 ID 切换固定模式，保留旧参数、文字与引用且价格显示目录单价', async () => {
+      const user = userEvent.setup();
+      const oldParameters = { duration: 20, resolution: '720P', aspectRatio: '9:16', width: -1 };
+      const onRun = vi.fn();
+      const onVideoModeChange = vi.fn();
+      const onModelChange = vi.fn();
+      function ModelEditor() {
+        const [node, setNode] = useState<AssetFlowNode>({
+          ...videoNode,
+          data: {
+            ...videoNode.data,
+            modelAlias: ordinaryModel.id,
+            videoMode: 'text_to_video',
+            parameters: oldParameters,
+            generationCount: 4,
+          },
+        });
+        return (
+          <NodeQuickEditor
+            {...makeProps({
+              node,
+              models: [ordinaryModel, upscaleModel],
+              connectedAssets: [{ ...asset, assetVersion: 2 }],
+              onVideoModeChange,
+              onRun,
+              onModelChange: (selection) => {
+                const model = [ordinaryModel, upscaleModel].find(
+                  (candidate) => candidate.id === selection.modelAlias,
+                );
+                const data = applyNodeGenerationDefaults({ ...node.data, ...selection }, model);
+                onModelChange(data);
+                setNode({ ...node, data });
+              },
+            })}
+          />
+        );
+      }
+
+      renderRaw(<ModelEditor />);
+      expect(screen.getByRole('textbox', { name: '提示词' })).toBeVisible();
+      await user.click(screen.getByRole('combobox', { name: /^模型：普通视频模型/ }));
+      await user.click(screen.getByRole('option', { name: /^视频超分(?: |$)/ }));
+      expect(
+        within(screen.getByRole('group', { name: '生成模式' })).getByText('视频超分'),
+      ).toBeVisible();
+      expect(screen.queryByRole('combobox', { name: /生成模式/ })).not.toBeInTheDocument();
+      expect(screen.queryByRole('textbox', { name: '提示词' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '媒体参数' })).not.toBeInTheDocument();
+      expect(screen.getByText('画面尺寸放大 2 倍，保留原音轨。')).toBeVisible();
+      expect(screen.getByRole('button', { name: '预览并命名 样例片段' })).toBeVisible();
+      expect(screen.getByRole('button', { name: '生成' })).toHaveTextContent('5 积分/秒');
+      await user.click(screen.getByRole('button', { name: '生成' }));
+      expect(onRun).toHaveBeenCalledOnce();
+      expect(onModelChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          videoMode: 'omni_reference',
+          prompt: '产品旋转展示',
+          parameters: oldParameters,
+          generationCount: 4,
+        }),
+      );
+      expect(onVideoModeChange).not.toHaveBeenCalled();
+
+      await user.click(screen.getByRole('combobox', { name: /^模型：视频超分/ }));
+      await user.click(screen.getByRole('option', { name: /^普通视频模型/ }));
+      expect(screen.getByRole('textbox', { name: '提示词' })).toHaveValue('产品旋转展示');
+      expect(screen.getByRole('combobox', { name: /生成模式/ })).toBeVisible();
+      expect(screen.getByRole('button', { name: '媒体参数' })).toHaveTextContent('20s');
+      expect(screen.getByRole('button', { name: '预览并命名 样例片段' })).toBeVisible();
+    });
+
+    it('空提示词时可上传视频并生成，无视频时直接提示所需操作', async () => {
+      const user = userEvent.setup();
+      const upload = vi.fn(async () => asset);
+      const onRun = vi.fn();
+      function UploadEditor() {
+        const [attached, setAttached] = useState(false);
+        return (
+          <NodeQuickEditor
+            {...makeProps({
+              node: {
+                ...upscaleNode,
+                data: {
+                  ...upscaleNode.data,
+                  resourceRefs: attached
+                    ? [
+                        {
+                          id: 'attached-video',
+                          assetId: asset.id,
+                          assetVersion: 2,
+                          mediaType: 'video',
+                          name: asset.name,
+                          attached: true,
+                        },
+                      ]
+                    : [],
+                },
+              },
+              models: [upscaleModel],
+              assets: attached ? [asset] : [],
+              onUploadResource: upload,
+              onResourceAttach: () => setAttached(true),
+              onRun,
+            })}
+          />
+        );
+      }
+
+      const { container } = renderRaw(<UploadEditor />);
+      expect(screen.getByRole('status')).toHaveTextContent('请先上传或连接要超分的视频');
+      expect(screen.getByRole('button', { name: '生成' })).toBeDisabled();
+      await user.click(screen.getByRole('button', { name: '上传引用资源' }));
+      await waitFor(() =>
+        expect(screen.getByRole('dialog', { name: '选择参考资料' })).toBeVisible(),
+      );
+      const picker = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+      expect(picker.accept).toBe('video/*');
+      const file = new File(['synthetic clip'], asset.name, { type: asset.mimeType });
+      await user.upload(picker, file);
+      expect(upload).toHaveBeenCalledWith(file);
+      expect(screen.queryByText('请先上传或连接要超分的视频')).not.toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: '关闭参考资料选择' }));
+      await user.click(screen.getByRole('button', { name: '生成' }));
+      expect(onRun).toHaveBeenCalledOnce();
+    });
+
+    it('空提示词时可从已连接的视频生成，非视频连线不满足输入条件', async () => {
+      const user = userEvent.setup();
+      const onRun = vi.fn();
+      const props = makeProps({
+        node: upscaleNode,
+        models: [upscaleModel],
+        hasConnectedInput: true,
+        onRun,
+      });
+      const { rerender } = renderRaw(
+        <NodeQuickEditor {...props} connectedAssets={[{ ...asset, mediaType: 'image' }]} />,
+      );
+      expect(screen.getByRole('button', { name: '生成' })).toBeDisabled();
+      rerender(<NodeQuickEditor {...props} connectedAssets={[{ ...asset, assetVersion: 2 }]} />);
+      await user.click(screen.getByRole('button', { name: '生成' }));
+      expect(onRun).toHaveBeenCalledOnce();
+    });
+  });
+
   it('普通全能参考节点显示生成模式下拉且全能参考排在首位', async () => {
     const user = userEvent.setup();
     const onVideoModeChange = vi.fn();

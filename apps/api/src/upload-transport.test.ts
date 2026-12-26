@@ -203,7 +203,7 @@ describe('API entrypoint proxy trust validation', () => {
 });
 
 describe('API entrypoint upload transport', () => {
-  it.each([undefined, 'direct'])('retains 15-minute S3 signing for mode %s', async (mode) => {
+  it.each([undefined, 'direct'])('uses 45-minute S3 signing for mode %s', async (mode) => {
     vi.stubEnv('S3_UPLOAD_MODE', mode);
     const { S3BlobStore } = await import('./assets');
     const presign = vi
@@ -216,7 +216,7 @@ describe('API entrypoint upload transport', () => {
     expect(await store!.getUploadUrl('upload-test', { ownerId: 'owner-test' })).toBe(
       'https://account.r2.cloudflarestorage.com/signed-upload',
     );
-    expect(presign).toHaveBeenCalledExactlyOnceWith('uploads/upload-test', { expiresIn: 900 });
+    expect(presign).toHaveBeenCalledExactlyOnceWith('uploads/upload-test', { expiresIn: 45 * 60 });
     expect(entryMocks.listen).toHaveBeenCalledExactlyOnceWith({ host: '0.0.0.0', port: 3000 });
   });
 

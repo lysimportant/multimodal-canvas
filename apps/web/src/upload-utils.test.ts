@@ -10,6 +10,7 @@ import {
   sha256Hex,
   uploadFailureMessage,
   MAX_UPLOAD_SIZE_BYTES,
+  UPLOAD_TIMEOUT_MS,
 } from './upload-utils';
 
 const metadata = {
@@ -20,6 +21,10 @@ const metadata = {
 };
 
 describe('upload protocol helpers', () => {
+  it('allows 30 minutes for a browser upload request', () => {
+    expect(UPLOAD_TIMEOUT_MS).toBe(30 * 60 * 1000);
+  });
+
   it('accepts exactly 512 MB and rejects larger files before reading content', () => {
     expect(() =>
       assertUploadSize({ name: 'boundary.bin', size: MAX_UPLOAD_SIZE_BYTES }),

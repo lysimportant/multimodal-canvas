@@ -2,7 +2,12 @@
 import { MemoryAiSettingsStore } from './fixtures/memory-ai-settings';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { CanvasDocument, MediaType, RunRecord } from '@multimodal-canvas/domain';
+import {
+  VIDEO_FILE_MAX_BYTES,
+  type CanvasDocument,
+  type MediaType,
+  type RunRecord,
+} from '@multimodal-canvas/domain';
 
 import { buildApp } from './fixtures/test-app';
 import { MemoryAssetStore } from './assets';
@@ -78,6 +83,136 @@ async function waitForRun(
 }
 
 describe('资源提及 HTTP 边界', () => {
+  it.each([
+    {
+      name: '默认上限 200 MiB',
+      mediaType: 'video',
+      sizeBytes: VIDEO_FILE_MAX_BYTES,
+      maxBytes: VIDEO_FILE_MAX_BYTES,
+      accepted: true,
+    },
+    {
+      name: '默认上限超过 1 字节',
+      mediaType: 'video',
+      sizeBytes: VIDEO_FILE_MAX_BYTES + 1,
+      maxBytes: VIDEO_FILE_MAX_BYTES,
+      accepted: false,
+    },
+    {
+      name: '显式视频限额较低',
+      mediaType: 'video',
+      sizeBytes: 4,
+      maxBytes: 3,
+      configured: '3',
+      accepted: false,
+    },
+    {
+      name: '显式视频限额介于 100 与 200 MiB',
+      mediaType: 'video',
+      sizeBytes: 150 * 1024 * 1024 + 1,
+      maxBytes: 150 * 1024 * 1024,
+      configured: String(150 * 1024 * 1024),
+      accepted: false,
+    },
+    {
+      name: '非视频仍使用 50 MiB',
+      mediaType: 'text',
+      sizeBytes: 50 * 1024 * 1024 + 1,
+      maxBytes: 50 * 1024 * 1024,
+      accepted: false,
+    },
+  ] as const)('画布保存和提交检查独立资料的固定版本大小：$name', async (test) => {
+    const { mediaType, sizeBytes, maxBytes, accepted } = test;
+    vi.stubEnv('RESOURCE_MENTION_MAX_BYTES', 'configured' in test ? test.configured : undefined);
+    const assetStore = new MemoryAssetStore();
+    const projectStore = new MemoryProjectStore();
+    const project = await projectStore.create({ name: '参考文件读取边界' });
+    const mimeType = mediaType === 'video' ? 'video/mp4' : 'text/plain';
+    const asset = await assetStore.create({
+      projectId: project.id,
+      name: mediaType === 'video' ? 'clip.mp4' : 'sample.txt',
+      mediaType,
+      mimeType,
+      content: Buffer.from('synthetic'),
+    });
+    // 边界只涉及冻结元数据，实际内容保留为小型合成对象。
+    const versions = await assetStore.listVersions(asset.id);
+    vi.spyOn(assetStore, 'listVersions').mockResolvedValue([{ ...versions[0]!, sizeBytes }]);
+    const exists = vi.spyOn(assetStore, 'hasContent');
+    const read = vi.spyOn(assetStore, 'getVersionContent');
+    const app = buildApp({ logger: false, assetStore, projectStore });
+    apps.push(app);
+    const canvas: CanvasDocument = {
+      revision: 0,
+      edges: [],
+      nodes: [
+        {
+          id: 'size-target',
+          type: mediaType,
+          position: { x: 0, y: 0 },
+          data: {
+            label: '检查视频限额',
+            mediaType,
+            mode: 'generate',
+            resourceRefs: [
+              {
+                id: 'fixture-reference',
+                assetId: asset.id,
+                assetVersion: 1,
+                mediaType,
+                name: asset.name,
+                attached: true,
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const saved = await app.inject({
+      method: 'PATCH',
+      url: `/v1/projects/${project.id}/canvas`,
+      payload: canvas,
+    });
+    expect(saved.statusCode, saved.body).toBe(accepted ? 200 : 400);
+    expect(exists).not.toHaveBeenCalled();
+    if (!accepted) {
+      expect(saved.json()).toMatchObject({
+        issues: [
+          {
+            code: 'RESOURCE_MENTION_SIZE_EXCEEDED',
+            message: expect.stringContaining(`超出 ${maxBytes} 字节限制`),
+          },
+        ],
+      });
+      await storeCanvas(projectStore, project.id, canvas);
+    }
+    const submitted = await app.inject({
+      method: 'POST',
+      url: '/v1/nodes/size-target/runs',
+      payload: { projectId: project.id },
+    });
+    expect(submitted.statusCode, submitted.body).toBe(accepted ? 202 : 400);
+    expect(read).not.toHaveBeenCalled();
+    if (accepted) {
+      expect(exists).toHaveBeenCalledWith(
+        asset.id,
+        { version: 1 },
+        expect.objectContaining({ projectId: project.id }),
+      );
+      expect(submitted.json().run.snapshot.promptMentions).toEqual([
+        expect.objectContaining({ assetId: asset.id, assetVersion: 1 }),
+      ]);
+    } else {
+      expect(exists).not.toHaveBeenCalled();
+      expect(submitted.json().issues).toEqual([
+        expect.objectContaining({
+          code: 'RESOURCE_MENTION_SIZE_EXCEEDED',
+          message: expect.stringContaining(`超出 ${maxBytes} 字节限制`),
+        }),
+      ]);
+    }
+  });
+
   it('运行记录只标注节点当前已删除的结果，不把历史成功结果当成当前输出', async () => {
     const assetStore = new MemoryAssetStore();
     const projectStore = new MemoryProjectStore();

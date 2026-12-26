@@ -1,4 +1,8 @@
-import { getNodeGenerationCount, normalizeImageOutputParameters } from '@multimodal-canvas/domain';
+import {
+  getNodeGenerationCount,
+  isVideoUpscaleModel,
+  normalizeImageOutputParameters,
+} from '@multimodal-canvas/domain';
 import type { AssetFlowNode, FlowEdge } from '../canvas-utils';
 import { toCanvasDocument, withNodeAutoGrowthLimit } from '../canvas-utils';
 import { getNodePlacementRightOf } from './canvas-position';
@@ -27,6 +31,9 @@ export function createGenerationBatch(
   nodes: AssetFlowNode[],
   edges: FlowEdge[],
 ): GenerationBatch {
+  if (source.data.mediaType === 'video' && isVideoUpscaleModel(source.data.modelAlias)) {
+    return { nodes, edges, targets: [source] };
+  }
   const count = getNodeGenerationCount(source.data);
   if (count === 1) return { nodes, edges, targets: [source] };
   const batchId = `batch_${crypto.randomUUID()}`;

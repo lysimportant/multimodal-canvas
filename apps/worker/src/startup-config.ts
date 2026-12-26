@@ -1,5 +1,5 @@
 import { normalizeProviderAssetEndpoint } from '@multimodal-canvas/credential-crypto';
-import { DEFAULT_GENERATION_CONCURRENCY } from '@multimodal-canvas/domain';
+import { DEFAULT_GENERATION_CONCURRENCY, VIDEO_FILE_MAX_BYTES } from '@multimodal-canvas/domain';
 
 export { normalizeProviderAssetEndpoint } from '@multimodal-canvas/credential-crypto';
 
@@ -11,8 +11,6 @@ export type StartupConfigurationIssue = {
 };
 
 const ENCRYPTION_KEY_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-
-const MAX_RESULT_ASSET_BYTES = 50 * 1024 * 1024;
 
 /** 启动配置错误；保留生产环境消息前缀，不回显配置中的原始值。 */
 export class StartupConfigurationError extends Error {
@@ -122,12 +120,7 @@ export function validateWorkerStartupConfiguration(
     issues.push({ variable: 'RUN_SERVICE', message: 'must be "bullmq" when configured' });
   }
 
-  validateByteLimitEnvironment(
-    environment,
-    'RESULT_ASSET_MAX_BYTES',
-    MAX_RESULT_ASSET_BYTES,
-    issues,
-  );
+  validateByteLimitEnvironment(environment, 'RESULT_ASSET_MAX_BYTES', VIDEO_FILE_MAX_BYTES, issues);
   validateMediaToolConfiguration(environment, 'FFPROBE_ENABLED', 'FFPROBE_PATH', issues);
   validateMediaToolConfiguration(environment, 'FFMPEG_ENABLED', 'FFMPEG_PATH', issues);
 

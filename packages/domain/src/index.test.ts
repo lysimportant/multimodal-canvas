@@ -22,6 +22,7 @@ import {
   isPortConnectionAllowed,
   targetPortRolesForNode,
   implementedVideoModes,
+  isVideoUpscaleModel,
   videoFamilyForModel,
   videoImageRolesForMode,
   videoModeCapability,
@@ -51,6 +52,15 @@ import {
   requestPromptResourceSchema,
   REQUEST_PROMPT_SCHEMA_VERSION,
 } from './index';
+
+describe('video upscale model', () => {
+  it('matches only the exact catalog ID', () => {
+    expect(isVideoUpscaleModel('视频超分')).toBe(true);
+    expect(isVideoUpscaleModel('视频超分-增强')).toBe(false);
+    expect(isVideoUpscaleModel(' 视频超分 ')).toBe(false);
+    expect(isVideoUpscaleModel()).toBe(false);
+  });
+});
 
 describe('request prompt text contract', () => {
   it('preserves the complete positive and negative request text', () => {

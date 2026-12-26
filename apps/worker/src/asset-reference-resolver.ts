@@ -1,19 +1,24 @@
-import { open } from 'node:fs/promises';
+import { openAsBlob } from 'node:fs';
+import { open, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { Readable } from 'node:stream';
 import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { PrismaClient } from '@prisma/client';
 import {
   imageEditReferencesRequirePublicUrl,
   imageEditSourceSchema,
+  isVideoUpscaleModel,
   parseVideoReferenceCapability,
   runSnapshotSchema,
+  VIDEO_FILE_MAX_BYTES,
   type FrozenPromptMention,
   type MediaType,
   type RunInputSnapshot,
   type RunSnapshot,
 } from '@multimodal-canvas/domain';
 import { normalizeProviderAssetEndpoint } from './startup-config.js';
+import type { VideoUpscaleTemporaryFiles } from './video-upscale-temporary-files.js';
 import {
   createProviderAssetUrlSignerFromEnvironment,
   type ProviderAssetUrlSigner,
@@ -58,6 +63,14 @@ export interface AssetReferenceRepository {
 
 export interface AssetReferenceBlobStore {
   get(key: string, readLimitBytes: number): Promise<Buffer | undefined>;
+  /** 支持文件 Blob 的存储可避免把整个文件复制进内存。 */
+  getBlob?(
+    key: string,
+    readLimitBytes: number,
+    mimeType: string,
+    signal?: AbortSignal,
+    temporaryFiles?: VideoUpscaleTemporaryFiles,
+  ): Promise<Blob | undefined>;
   /** 为 Provider 生成只读短期 URL；未配置公网对象端点的存储可省略。 */
   createProviderGetUrl?(
     key: string,
@@ -67,19 +80,27 @@ export interface AssetReferenceBlobStore {
 }
 
 export interface AssetReferenceResolver {
-  resolve(snapshot: RunSnapshot, context?: { userId?: string }): Promise<RunSnapshot>;
+  resolve(snapshot: RunSnapshot, context?: AssetReferenceResolveContext): Promise<RunSnapshot>;
   /** 发送前复核已解析资源的当前归属与归档状态，不重新读取文件；旧注入实现可省略。 */
   assertAccessible?(snapshot: RunSnapshot, context?: { userId?: string }): Promise<void>;
 }
 
+type AssetReferenceResolveContext = {
+  userId?: string;
+  /** 当前超分提交的临时文件缓存，不能进入运行快照。 */
+  upscaleFiles?: Map<string, Blob>;
+  signal?: AbortSignal;
+  temporaryFiles?: VideoUpscaleTemporaryFiles;
+};
+
 type ParsedAssetUrl = { assetId: string; version?: number };
 
 /**
- * 将冻结素材解析为 Provider 可读的临时签名 URL 或内存 data URL。
+ * 将冻结素材解析为 Provider 可读的签名 URL、data URL 或独立缓存中的 Blob。
  * 可注入签名链接预检；返回快照不得跨越队列或持久化边界。
  */
 export class StoredAssetReferenceResolver implements AssetReferenceResolver {
-  private readonly maxBytes: number;
+  private readonly maxBytes?: number;
   private readonly providerAssetUrlSigner?: ProviderAssetUrlSigner;
   /** 只检查本次可信签发的地址，不读取用户自带的外部 URL。 */
   private readonly providerAssetPreflight?: ProviderAssetPreflight;
@@ -93,19 +114,42 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
       providerAssetPreflight?: ProviderAssetPreflight;
     } = {},
   ) {
-    this.maxBytes = positiveByteLimit(options.maxBytes ?? DEFAULT_MAX_BYTES);
+    this.maxBytes =
+      options.maxBytes === undefined ? undefined : positiveByteLimit(options.maxBytes);
     this.providerAssetUrlSigner = options.providerAssetUrlSigner;
     this.providerAssetPreflight = options.providerAssetPreflight;
   }
 
-  async resolve(snapshot: RunSnapshot, context: { userId?: string } = {}): Promise<RunSnapshot> {
+  async resolve(
+    snapshot: RunSnapshot,
+    context: AssetReferenceResolveContext = {},
+  ): Promise<RunSnapshot> {
     const cache = new Map<string, Promise<ResolvedAsset>>();
     const providerUrlCache = new Map<string, Promise<string>>();
-    const hydratedInputs = await Promise.all(
-      snapshot.inputs.map((input) =>
-        this.resolveInput(snapshot, context.userId, input, cache, providerUrlCache),
-      ),
-    );
+    const upscaleFiles =
+      context.upscaleFiles &&
+      isVideoUpscaleModel(snapshot.modelAlias) &&
+      snapshot.nodes.some(
+        (node) => node.id === snapshot.targetNodeId && node.data.mediaType === 'video',
+      )
+        ? new Map<string, Blob>()
+        : undefined;
+    const resolveInput = (input: RunInputSnapshot) =>
+      this.resolveInput(
+        snapshot,
+        context.userId,
+        input,
+        cache,
+        providerUrlCache,
+        upscaleFiles,
+        context.signal,
+        context.temporaryFiles,
+      );
+    const hydratedInputs = upscaleFiles ? [] : await Promise.all(snapshot.inputs.map(resolveInput));
+    // 同一运行的媒体顺序读取，失败时不会留下其他并行读操作占用内存。
+    if (upscaleFiles) {
+      for (const input of snapshot.inputs) hydratedInputs.push(await resolveInput(input));
+    }
     const hydratedNodes = new Map(
       hydratedInputs.map((input) => [input.nodeId, input.snapshot] as const),
     );
@@ -114,6 +158,9 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
       context.userId,
       cache,
       providerUrlCache,
+      upscaleFiles,
+      context.signal,
+      context.temporaryFiles,
     );
     const imageEditSourceContents = await this.resolveImageEditSources(
       snapshot,
@@ -131,13 +178,13 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
         // 冻结的 assetId/version 与队列快照都不受影响。
         return {
           ...hydrated,
-          data: { ...hydrated.data, contentUrl: imageEditContent.dataUrl },
+          data: { ...hydrated.data, contentUrl: imageEditContent.contentUrl },
         };
       }),
       inputs: hydratedInputs,
     });
 
-    // `promptMentionNodes` contains provider-only data URLs. Inject them after
+    // `promptMentionNodes` contains provider-only media fields. Inject them after
     // the durable schema parse so they cannot be serialized back into queue or
     // persistence payloads, while preserving any separately hydrated input
     // fields on a node that also owns inline mentions.
@@ -154,6 +201,8 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
       }),
     };
     await this.assertAccessible(resolvedSnapshot, context);
+    context.signal?.throwIfAborted();
+    for (const [path, file] of upscaleFiles ?? []) context.upscaleFiles?.set(path, file);
     return resolvedSnapshot;
   }
 
@@ -191,6 +240,9 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
     userId: string | undefined,
     cache: Map<string, Promise<ResolvedAsset>>,
     providerUrlCache: Map<string, Promise<string>>,
+    upscaleFiles?: Map<string, Blob>,
+    signal?: AbortSignal,
+    temporaryFiles?: VideoUpscaleTemporaryFiles,
   ): Promise<Map<string, RunSnapshot['nodes'][number]>> {
     if (!snapshot.promptMentions || snapshot.promptMentions.length === 0) return new Map();
 
@@ -220,9 +272,18 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
         if (!documentMentionIds.has(mentionId)) {
           throw new Error(`frozen prompt mention ${mentionId} is missing from node ${nodeId}`);
         }
-        const key = `${mention.assetId}:${mention.assetVersion}`;
+        const files = nodeId === snapshot.targetNodeId ? upscaleFiles : undefined;
+        const key = assetReadCacheKey(mention.assetId, mention.assetVersion, files);
         const resolved = await cached(cache, key, () =>
-          this.loadAsset(snapshot.projectId, userId, mention.assetId, mention.assetVersion),
+          this.loadAsset(
+            snapshot.projectId,
+            userId,
+            mention.assetId,
+            mention.assetVersion,
+            files,
+            signal,
+            temporaryFiles,
+          ),
         );
         assertPromptMentionMetadata(mention, resolved, nodeId);
         hydrated.set(`${nodeId}\0${mentionId}`, {
@@ -256,7 +317,7 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
         return {
           ...block,
           assetVersion: mention.assetVersion,
-          contentUrl: resolved.providerContentUrl ?? resolved.dataUrl,
+          contentUrl: resolved.providerContentUrl ?? resolved.contentUrl,
           mimeType: resolved.mimeType,
           sourceDurationSeconds: resolved.durationSeconds,
         };
@@ -343,6 +404,9 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
     input: RunInputSnapshot,
     cache: Map<string, Promise<ResolvedAsset>>,
     providerUrlCache: Map<string, Promise<string>>,
+    upscaleFiles?: Map<string, Blob>,
+    signal?: AbortSignal,
+    temporaryFiles?: VideoUpscaleTemporaryFiles,
   ): Promise<RunInputSnapshot> {
     const inputContentUrl = input.snapshot.data.contentUrl;
     const parsedUrl = parseRelativeAssetUrl(inputContentUrl);
@@ -355,7 +419,12 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
       input.snapshot.data.assetId,
       parsedUrl?.assetId,
     ].filter((value): value is string => Boolean(value));
-    if (identifiers.length === 0) return input;
+    if (identifiers.length === 0) {
+      if (input.snapshot.data.mediaType === 'video' && isVideoUpscaleModel(snapshot.modelAlias)) {
+        throw new Error(`视频超分的输入节点 ${input.nodeId} 缺少可读取的冻结视频资产`);
+      }
+      return input;
+    }
 
     const assetId = identifiers[0];
     if (!assetId || identifiers.some((identifier) => identifier !== assetId)) {
@@ -375,9 +444,17 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
     if (input.sourceAssetVersion !== undefined && input.sourceAssetVersion !== version) {
       throw new Error(`asset reference ${assetId} version does not match its frozen input`);
     }
-    const cacheKey = `${assetId}:${version}`;
+    const cacheKey = assetReadCacheKey(assetId, version, upscaleFiles);
     const resolved = await cached(cache, cacheKey, () =>
-      this.loadAsset(snapshot.projectId, userId, assetId, version),
+      this.loadAsset(
+        snapshot.projectId,
+        userId,
+        assetId,
+        version,
+        upscaleFiles,
+        signal,
+        temporaryFiles,
+      ),
     );
     assertInputMetadata(input, resolved);
     const providerContentUrl = await this.providerContentUrl(
@@ -423,11 +500,8 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
     resolved: ResolvedAsset,
     cache: Map<string, Promise<string>>,
   ): Promise<string> {
-    const consumer = snapshot.nodes.find((node) => node.id === consumerNodeId);
-    const modelAlias =
-      consumerNodeId === snapshot.targetNodeId ? snapshot.modelAlias : consumer?.data.modelAlias;
     const policy = providerAssetUrlPolicy(snapshot, consumerNodeId, resolved.mediaType);
-    if (policy === 'data') return resolved.dataUrl;
+    if (policy === 'data') return resolved.contentUrl;
     const signer = this.blobStore.createProviderGetUrl;
     // 已有显式 S3 公网配置保持兼容；默认使用本站接口，不公开存储桶或对象 key。
     if (!signer && this.providerAssetUrlSigner) {
@@ -445,7 +519,7 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
       });
     }
     if (!signer) {
-      if (policy === 'preferred') return resolved.dataUrl;
+      if (policy === 'preferred') return resolved.contentUrl;
       throw new Error(
         '参考素材需要公网 HTTPS 访问：部署后会自动使用网站域名；当前网站地址或签名密钥不可用。本机 localhost 无法被远端模型读取。',
       );
@@ -465,7 +539,11 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
     userId: string | undefined,
     assetId: string,
     version: number,
+    upscaleFiles?: Map<string, Blob>,
+    signal?: AbortSignal,
+    temporaryFiles?: VideoUpscaleTemporaryFiles,
   ): Promise<ResolvedAsset> {
+    signal?.throwIfAborted();
     const asset = await this.requireAccessibleAsset(projectId, userId, assetId);
     assertMimeMatchesMediaType(asset.mimeType, asset.mediaType, assetId);
 
@@ -476,24 +554,61 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
     if (selected.assetId !== assetId || selected.version !== version) {
       throw new Error(`asset reference ${assetId} returned an inconsistent version`);
     }
+    const videoUpload = upscaleFiles !== undefined && asset.mediaType === 'video';
+    const maxBytes = videoUpload
+      ? Math.min(this.maxBytes ?? VIDEO_FILE_MAX_BYTES, VIDEO_FILE_MAX_BYTES)
+      : (this.maxBytes ?? (asset.mediaType === 'video' ? VIDEO_FILE_MAX_BYTES : DEFAULT_MAX_BYTES));
     const expectedSize = selected.sizeBytes;
     if (expectedSize <= 0n) throw new Error(`asset reference ${assetId} is empty`);
-    if (expectedSize > BigInt(this.maxBytes)) {
-      throw new Error(`asset reference ${assetId} exceeds the ${this.maxBytes}-byte limit`);
+    if (expectedSize > BigInt(maxBytes)) {
+      throw new Error(`asset reference ${assetId} exceeds the ${maxBytes}-byte limit`);
     }
-
-    const content = await this.blobStore.get(selected.contentKey, Number(expectedSize) + 1);
-    if (!content) throw new Error(`asset reference ${assetId} content is missing`);
-    if (content.byteLength > this.maxBytes) {
-      throw new Error(`asset reference ${assetId} exceeds the ${this.maxBytes}-byte limit`);
-    }
-    if (BigInt(content.byteLength) !== expectedSize) {
-      throw new Error(`asset reference ${assetId} content size does not match its metadata`);
-    }
-    if (asset.mediaType === 'text') assertUtf8Text(content, assetId);
 
     const mimeType = normalizeMimeType(asset.mimeType);
-    const providerMimeType = asset.mediaType === 'text' ? 'text/plain' : mimeType;
+    const readLimit = Number(expectedSize) + 1;
+    signal?.throwIfAborted();
+    const content =
+      videoUpload && this.blobStore.getBlob
+        ? await this.blobStore.getBlob(
+            selected.contentKey,
+            readLimit,
+            mimeType,
+            signal,
+            ...(temporaryFiles ? [temporaryFiles] : []),
+          )
+        : await this.blobStore.get(selected.contentKey, readLimit);
+    signal?.throwIfAborted();
+    if (!content) throw new Error(`asset reference ${assetId} content is missing`);
+    const contentSize = BigInt(content instanceof Blob ? content.size : content.byteLength);
+    if (contentSize > BigInt(maxBytes)) {
+      throw new Error(`asset reference ${assetId} exceeds the ${maxBytes}-byte limit`);
+    }
+    if (contentSize !== expectedSize) {
+      throw new Error(`asset reference ${assetId} content size does not match its metadata`);
+    }
+    let contentUrl: string;
+    if (videoUpload) {
+      contentUrl = `/v1/assets/${encodeURIComponent(assetId)}/versions/${version}/content`;
+      const file =
+        content instanceof Blob
+          ? content
+          : new Blob(
+              [
+                content.buffer instanceof ArrayBuffer
+                  ? new Uint8Array(content.buffer, content.byteOffset, content.byteLength)
+                  : Uint8Array.from(content),
+              ],
+              { type: mimeType },
+            );
+      if (file.type !== mimeType) {
+        throw new Error(`asset reference ${assetId} content MIME type does not match its metadata`);
+      }
+      upscaleFiles.set(contentUrl, file);
+    } else {
+      if (content instanceof Blob) throw new Error('unexpected binary asset reference');
+      if (asset.mediaType === 'text') assertUtf8Text(content, assetId);
+      contentUrl = `data:${asset.mediaType === 'text' ? 'text/plain' : mimeType};base64,${content.toString('base64')}`;
+    }
     return {
       assetId,
       version,
@@ -503,7 +618,7 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
       mimeType,
       contentKey: selected.contentKey,
       sizeBytes: Number(expectedSize),
-      dataUrl: `data:${providerMimeType};base64,${content.toString('base64')}`,
+      contentUrl,
       ...((asset.mediaType === 'video' || asset.mediaType === 'audio') &&
       selected.durationSeconds !== undefined
         ? { durationSeconds: selected.durationSeconds }
@@ -542,10 +657,18 @@ type ResolvedAsset = {
   contentKey: string;
   /** 当前选中不可变版本的实际字节数，仅用于进程内模型限制复查。 */
   sizeBytes: number;
-  dataUrl: string;
+  contentUrl: string;
   durationSeconds?: number;
   providerContentUrl?: string;
 };
+
+function assetReadCacheKey(
+  assetId: string,
+  version: number,
+  upscaleFiles?: ReadonlyMap<string, Blob>,
+): string {
+  return upscaleFiles ? `${assetId}:${version}:upscale` : `${assetId}:${version}`;
+}
 
 class PrismaAssetReferenceRepository implements AssetReferenceRepository {
   constructor(private readonly prisma: PrismaClient) {}
@@ -614,6 +737,28 @@ class FileAssetReferenceBlobStore implements AssetReferenceBlobStore {
       throw error;
     } finally {
       await handle?.close();
+    }
+  }
+
+  async getBlob(key: string, readLimitBytes: number, mimeType: string): Promise<Blob | undefined> {
+    const target = this.pathFor(key);
+    const limit = positiveByteLimit(readLimitBytes);
+    try {
+      const content = await openAsBlob(target, { type: mimeType });
+      if (content.size > limit)
+        throw new Error(`stored asset exceeds the ${limit}-byte read limit`);
+      return content;
+    } catch (error) {
+      // openAsBlob 对不存在的文件也返回 ERR_INVALID_ARG_VALUE，复查以保持缺失语义。
+      if (isNodeError(error) && error.code === 'ERR_INVALID_ARG_VALUE') {
+        try {
+          await stat(target);
+        } catch (statError) {
+          if (isNodeError(statError) && statError.code === 'ENOENT') return undefined;
+          throw statError;
+        }
+      }
+      throw error;
     }
   }
 
@@ -688,26 +833,74 @@ export class S3AssetReferenceBlobStore implements AssetReferenceBlobStore {
   }
 
   async get(key: string, readLimitBytes: number): Promise<Buffer | undefined> {
+    const content = await this.getBytes(key, readLimitBytes);
+    return content ? Buffer.from(content) : undefined;
+  }
+
+  async getBlob(
+    key: string,
+    readLimitBytes: number,
+    mimeType: string,
+    signal?: AbortSignal,
+    temporaryFiles?: VideoUpscaleTemporaryFiles,
+  ): Promise<Blob | undefined> {
+    if (temporaryFiles) {
+      const limit = positiveByteLimit(readLimitBytes);
+      const response = await this.getObject(key, limit, signal);
+      if (!response?.Body) return undefined;
+      if (!(response.Body instanceof Readable)) {
+        throw new Error('stored video response does not provide a readable stream');
+      }
+      // readLimit includes a one-byte guard for the frozen version.
+      if (response.ContentLength !== undefined && response.ContentLength >= limit) {
+        response.Body.destroy();
+        throw new Error('stored video exceeds its frozen byte length');
+      }
+      return temporaryFiles.write(response.Body, limit - 1, mimeType, signal);
+    }
+    const content = await this.getBytes(key, readLimitBytes, signal);
+    if (!content) return undefined;
+    const bytes =
+      content.buffer instanceof ArrayBuffer
+        ? new Uint8Array(content.buffer, content.byteOffset, content.byteLength)
+        : Uint8Array.from(content);
+    return new Blob([bytes], { type: mimeType });
+  }
+
+  private async getBytes(
+    key: string,
+    readLimitBytes: number,
+    signal?: AbortSignal,
+  ): Promise<Uint8Array | undefined> {
     const limit = positiveByteLimit(readLimitBytes);
+    const response = await this.getObject(key, limit, signal);
+    if (!response?.Body) return undefined;
+    if (response.ContentLength !== undefined && response.ContentLength > limit) {
+      const body = response.Body as typeof response.Body & { destroy?: () => void };
+      body.destroy?.();
+      throw new Error(`stored asset exceeds the ${limit}-byte read limit`);
+    }
+    const content = await response.Body.transformToByteArray().catch((error: unknown) => {
+      if (isS3NotFound(error)) return undefined;
+      throw error;
+    });
+    if (!content) return undefined;
+    if (content.byteLength > limit) {
+      throw new Error(`stored asset exceeds the ${limit}-byte read limit`);
+    }
+    return content;
+  }
+
+  private async getObject(key: string, limit: number, signal?: AbortSignal) {
     try {
-      const response = await this.client.send(
-        new GetObjectCommand({
-          Bucket: this.bucket,
-          Key: key,
-          Range: `bytes=0-${limit - 1}`,
-        }),
-      );
-      if (!response.Body) return undefined;
-      if (response.ContentLength !== undefined && response.ContentLength > limit) {
-        const body = response.Body as typeof response.Body & { destroy?: () => void };
-        body.destroy?.();
-        throw new Error(`stored asset exceeds the ${limit}-byte read limit`);
-      }
-      const content = Buffer.from(await response.Body.transformToByteArray());
-      if (content.byteLength > limit) {
-        throw new Error(`stored asset exceeds the ${limit}-byte read limit`);
-      }
-      return content;
+      const command = new GetObjectCommand({
+        Bucket: this.bucket,
+        Key: key,
+        Range: `bytes=0-${limit - 1}`,
+      });
+      return signal
+        ? await this.client.send(command, { abortSignal: signal })
+        : await this.client.send(command);
     } catch (error) {
       if (isS3NotFound(error)) return undefined;
       throw error;
@@ -726,9 +919,9 @@ export function createAssetReferenceResolverFromEnvironment(): {
   close?: () => Promise<void>;
 } {
   if (!process.env.DATABASE_URL) return {};
-  const maxBytes = positiveByteLimit(
-    Number(process.env.RESULT_ASSET_MAX_BYTES ?? DEFAULT_MAX_BYTES),
-  );
+  const configuredMaxBytes = process.env.RESULT_ASSET_MAX_BYTES;
+  const maxBytes =
+    configuredMaxBytes === undefined ? undefined : positiveByteLimit(Number(configuredMaxBytes));
   const prisma = new PrismaClient();
   const blobStore: AssetReferenceBlobStore = process.env.S3_BUCKET
     ? new S3AssetReferenceBlobStore(process.env.S3_BUCKET, {
@@ -807,6 +1000,12 @@ function providerAssetUrlPolicy(
   const binding = snapshot.executionBindings?.[consumerNodeId];
   const modelAlias =
     consumerNodeId === snapshot.targetNodeId ? snapshot.modelAlias : consumer?.data.modelAlias;
+  if (
+    consumer?.data.mediaType === 'video' &&
+    mediaType === 'video' &&
+    isVideoUpscaleModel(modelAlias)
+  )
+    return 'data';
   if (
     consumer?.data.mediaType === 'video' &&
     mediaType !== 'text' &&

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   canvasDocumentSchema,
   promptDocumentSchema,
+  VIDEO_FILE_MAX_BYTES,
   type CanvasDocument,
   type MediaType,
   type PromptDocument,
@@ -11,7 +12,7 @@ import { z } from 'zod';
 import type { AssetScope, AssetStore } from './assets';
 import { EXPORT_SCHEMA_VERSION, sanitizeExportValue, type WorkflowExport } from './export';
 
-/** 单个资源提及的默认大小上限，单位为字节。 */
+/** 非视频资源提及的默认大小上限，单位为字节。 */
 const DEFAULT_IMPORT_MENTION_MAX_BYTES = 50 * 1024 * 1024;
 
 /** 导入报告中单项资源提及问题的稳定代码。 */
@@ -167,6 +168,7 @@ export async function importWorkflowExport(
     assetScope?: AssetScope;
     /** 导入目标项目；省略时使用导出文件中的项目 ID。 */
     projectId?: string;
+    /** 可覆盖提及大小默认值，视频仍受共享最大字节数约束。 */
     maxMentionBytes?: number;
   },
 ): Promise<WorkflowImportResult> {
@@ -179,9 +181,8 @@ export async function importWorkflowExport(
   const importedCanvas = copyToAnotherProject
     ? remapWorkflowCanvas(workflow.canvas, nodeIdMap)
     : workflow.canvas;
-  const maxMentionBytes = positiveByteLimit(
-    options.maxMentionBytes ?? DEFAULT_IMPORT_MENTION_MAX_BYTES,
-  );
+  const maxMentionBytes =
+    options.maxMentionBytes === undefined ? undefined : positiveByteLimit(options.maxMentionBytes);
   const baseScope = options.assetScope ?? {};
   // 项目权限由调用方先行确认；项目资源不要求额外的 ownerId，兼容
   // 匿名创建或未来共享项目产生的项目资产。
@@ -290,7 +291,9 @@ export async function importWorkflowExport(
         block,
         lookup,
         options.assetStore,
-        maxMentionBytes,
+        block.mediaType === 'video'
+          ? Math.min(maxMentionBytes ?? VIDEO_FILE_MAX_BYTES, VIDEO_FILE_MAX_BYTES)
+          : (maxMentionBytes ?? DEFAULT_IMPORT_MENTION_MAX_BYTES),
       );
       if (issue) {
         issues.push(issue);

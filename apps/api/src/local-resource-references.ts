@@ -1,4 +1,9 @@
-import { imageEditReferencesRequirePublicUrl, type MediaType } from '@multimodal-canvas/domain';
+import {
+  imageEditReferencesRequirePublicUrl,
+  isVideoUpscaleModel,
+  VIDEO_FILE_MAX_BYTES,
+  type MediaType,
+} from '@multimodal-canvas/domain';
 import type { ProviderAssetUrlSigner } from '@multimodal-canvas/credential-crypto';
 import type { ResolvedMention } from '@multimodal-canvas/providers';
 
@@ -9,21 +14,39 @@ import type { RunExecutor, RunExecutorRequest } from './runs';
 /** 本地图片编辑可读取的输入角色，与图片 Provider 映射保持一致。 */
 const imageSourceRoles = new Set(['imageEdit', 'content', 'referenceImage']);
 
+/** 视频使用共享上限，其他媒体沿用原配置范围和默认值。 */
+export function resourceReferenceByteLimit(
+  mediaType: MediaType,
+  configuredMaxBytes?: number,
+): number {
+  const video = mediaType === 'video';
+  const maxConfiguredBytes = video ? VIDEO_FILE_MAX_BYTES : 100 * 1024 * 1024;
+  if (
+    configuredMaxBytes !== undefined &&
+    Number.isSafeInteger(configuredMaxBytes) &&
+    configuredMaxBytes > 0 &&
+    configuredMaxBytes <= maxConfiguredBytes
+  ) {
+    return configuredMaxBytes;
+  }
+  return video ? VIDEO_FILE_MAX_BYTES : 50 * 1024 * 1024;
+}
+
 /**
  * 为 API 内存运行读取文字、聊天多模态、图片编辑及已确认视频合同的冻结参考。
  * @param executor 已配置的真实 Provider 执行器，不在此重试或下载外部 URL。
  * @param assetStore 已套用项目归属策略的资产存储。
  * @param projectStore 项目存储，执行前重新确认项目未归档且用户仍有访问权。
- * @param maxBytes 单项资源允许读取的字节上限，使用 API 资源提及限制。
+ * @param configuredMaxBytes API 资源提及配置，缺省按媒体类型确定读取限制。
  * @param providerAssetUrlSigner 为已授权冻结版本签发本站公网 HTTPS 地址；Yuan 媒体必需。
- * @returns 仅将临时素材 URL 和已解析提及交给 Provider 的执行器，不改写持久快照。
+ * @returns 将临时素材地址、已解析提及和超分文件交给 Provider 的执行器，不改写持久快照。
  * @throws 项目/资产不可访问、归档、版本不可用、格式或大小非法、运行已取消时停止请求。
  */
 export function withLocalResourceReferences(
   executor: RunExecutor,
   assetStore: AssetStore,
   projectStore: ProjectStore,
-  maxBytes: number,
+  configuredMaxBytes?: number,
   providerAssetUrlSigner?: ProviderAssetUrlSigner,
 ): RunExecutor {
   return async (request: RunExecutorRequest) => {
@@ -32,9 +55,10 @@ export function withLocalResourceReferences(
       return typeof executor === 'function' ? executor(request) : executor.execute(request);
     }
     const videoTarget = target.data.mediaType === 'video';
-    // 图片目标只在该模型的目录明确要求公网参考图时才签发地址，否则维持内联 base64。
+    const videoUpscale = videoTarget && isVideoUpscaleModel(request.snapshot.modelAlias);
+    // 视频超分需要固定版本字节。图片目标仅在目录要求公网参考图时签发地址。
     const publicUrlTarget = videoTarget
-      ? true
+      ? !videoUpscale
       : target.data.mediaType === 'image' &&
         imageEditReferencesRequirePublicUrl(request.snapshot, target.id);
     // 已有公共任务只查询结果，不能因原图后来失效阻断恢复。
@@ -43,6 +67,7 @@ export function withLocalResourceReferences(
     }
     const resourceInputs = request.snapshot.inputs.filter((input) => {
       const mediaType = input.snapshot.data.mediaType;
+      if (videoUpscale && mediaType === 'video') return true;
       if (mediaType === 'text') {
         return ['prompt', 'content', 'transcript', 'negativePrompt'].includes(input.role);
       }
@@ -73,7 +98,7 @@ export function withLocalResourceReferences(
           videoTarget ||
           (target.data.mediaType === 'image' && mention.mediaType === 'image')),
     );
-    if (resourceInputs.length === 0 && frozenMentions.length === 0) {
+    if (!videoUpscale && resourceInputs.length === 0 && frozenMentions.length === 0) {
       return typeof executor === 'function' ? executor(request) : executor.execute(request);
     }
 
@@ -92,12 +117,18 @@ export function withLocalResourceReferences(
     };
     await assertProjectAccessible();
 
-    const readAssets: Array<{ assetId: string; scope: AssetScope }> = [];
+    const readAssets: Array<{ assetId: string; scope: AssetScope; mediaType: MediaType }> = [];
     const providerUrls = new Map<string, string>();
+    const upscaleFiles = videoUpscale ? new Map<string, Blob>() : undefined;
+    // 视频只读取已冻结的对象，避免在大小检查和复查归属时下载当前版本。
+    const readAsset = (assetId: string, scope: AssetScope, mediaType: MediaType) =>
+      mediaType === 'video' && assetStore.getMetadata
+        ? assetStore.getMetadata(assetId, scope)
+        : assetStore.get(assetId, scope);
     /** 后续资源读取或请求说明落库期间，先前已读资源也可能被撤销。只复查元数据。 */
     const assertReadAssetsAccessible = async () => {
-      for (const { assetId, scope } of readAssets) {
-        const asset = await assetStore.get(assetId, scope);
+      for (const { assetId, scope, mediaType } of readAssets) {
+        const asset = await readAsset(assetId, scope, mediaType);
         if (!asset || asset.status === 'archived') {
           throw new Error(`资源 ${assetId} 已不可访问或已归档`);
         }
@@ -119,9 +150,9 @@ export function withLocalResourceReferences(
         projectId: null,
         ...(request.userId ? { ownerId: request.userId } : {}),
       };
-      const projectAsset = await assetStore.get(assetId, projectScope);
+      const projectAsset = await readAsset(assetId, projectScope, mediaType);
       const scope = projectAsset ? projectScope : globalScope;
-      const asset = projectAsset ?? (await assetStore.get(assetId, globalScope));
+      const asset = projectAsset ?? (await readAsset(assetId, globalScope, mediaType));
       if (!asset || asset.status === 'archived')
         throw new Error(`资源 ${assetId} 已不可访问或已归档`);
       const mimeType = resourceMimeType(asset.mimeType, mediaType, assetId);
@@ -142,9 +173,22 @@ export function withLocalResourceReferences(
         (candidate) => candidate.version === version,
       );
       if (!selected) throw new Error(`资源 ${assetId} 的冻结版本 ${version} 已不可用`);
-      const readLimitBytes = maxBytes;
+      const readLimitBytes = resourceReferenceByteLimit(mediaType, configuredMaxBytes);
       if (selected.sizeBytes <= 0 || selected.sizeBytes > readLimitBytes)
         throw new Error(`资源 ${assetId} 的冻结版本超出大小限制`);
+      const upscalePath =
+        upscaleFiles && mediaType === 'video'
+          ? `/v1/assets/${encodeURIComponent(assetId)}/versions/${version}/content`
+          : undefined;
+      const alreadyRead = upscalePath ? upscaleFiles?.get(upscalePath) : undefined;
+      if (upscalePath && alreadyRead) {
+        if (alreadyRead.size !== selected.sizeBytes || alreadyRead.type !== mimeType) {
+          throw new Error(`资源 ${assetId} 的冻结视频与重复引用的元数据不一致`);
+        }
+        readAssets.push({ assetId, scope, mediaType });
+        assertActive();
+        return { kind: 'upscale-file', mimeType, path: upscalePath };
+      }
       const content = await assetStore.getVersionContent(assetId, version, scope);
       if (!content) throw new Error(`资源 ${assetId} 的冻结版本 ${version} 内容不可用`);
       if (
@@ -161,11 +205,19 @@ export function withLocalResourceReferences(
           throw new Error(`资源 ${assetId} 的内容不是有效 UTF-8 文本`);
         }
       }
-      const current = await assetStore.get(assetId, scope);
+      const current = await readAsset(assetId, scope, mediaType);
       if (!current || current.status === 'archived')
         throw new Error(`资源 ${assetId} 已不可访问或已归档`);
-      readAssets.push({ assetId, scope });
+      readAssets.push({ assetId, scope, mediaType });
       assertActive();
+      if (upscalePath && upscaleFiles) {
+        const bytes =
+          content.buffer instanceof ArrayBuffer
+            ? new Uint8Array(content.buffer, content.byteOffset, content.length)
+            : new Uint8Array(content);
+        upscaleFiles.set(upscalePath, new Blob([bytes], { type: mimeType }));
+        return { kind: 'upscale-file', mimeType, path: upscalePath };
+      }
       if (publicUrlTarget && mediaType !== 'text') {
         if (!providerAssetUrlSigner) {
           throw new Error(
@@ -206,7 +258,12 @@ export function withLocalResourceReferences(
     const inputs = [...request.snapshot.inputs];
     for (const input of resourceInputs) {
       const assetId = input.sourceAssetId ?? input.snapshot.data.assetId;
-      if (!assetId) continue;
+      if (!assetId) {
+        if (videoUpscale && input.snapshot.data.mediaType === 'video') {
+          throw new Error(`视频超分的输入节点 ${input.nodeId} 缺少可读取的冻结视频资产`);
+        }
+        continue;
+      }
       const matched = /^\/v1\/assets\/([^/]+)\/versions\/([1-9]\d*)\/content$/.exec(
         input.snapshot.data.contentUrl ?? '',
       );
@@ -236,7 +293,12 @@ export function withLocalResourceReferences(
         ...input.snapshot,
         data: {
           ...input.snapshot.data,
-          contentUrl: source.kind === 'data-url' ? source.dataUrl : source.url,
+          contentUrl:
+            source.kind === 'upscale-file'
+              ? source.path
+              : source.kind === 'data-url'
+                ? source.dataUrl
+                : source.url,
           mimeType: source.mimeType,
           ...(input.snapshot.data.mediaType === 'text' ? { prompt: undefined } : {}),
         },
@@ -267,7 +329,8 @@ export function withLocalResourceReferences(
         inputs,
         nodes: request.snapshot.nodes.map((node) => hydratedNodes.get(node.id) ?? node),
       },
-      ...(resolvedMentions.length ? { resolvedMentions } : {}),
+      ...(videoUpscale || resolvedMentions.length ? { resolvedMentions } : {}),
+      ...(upscaleFiles ? { upscaleFiles } : {}),
       onRequestPrompt: async (record) => {
         assertActive();
         await request.onRequestPrompt?.(record);
@@ -276,7 +339,13 @@ export function withLocalResourceReferences(
         assertActive();
       },
     };
-    return typeof executor === 'function' ? executor(prepared) : executor.execute(prepared);
+    try {
+      return await (typeof executor === 'function'
+        ? executor(prepared)
+        : executor.execute(prepared));
+    } finally {
+      upscaleFiles?.clear();
+    }
   };
 }
 

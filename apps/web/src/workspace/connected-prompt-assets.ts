@@ -33,6 +33,28 @@ export type ConnectedPromptAsset = Pick<Asset, 'id' | 'name' | 'mediaType'> &
     videoInputBindings?: readonly { nodeId: string; role: PortRole; sortOrder: number }[];
   };
 
+/** 视频超分可使用独立附加、内联引用或连线中的现有视频。 */
+export function hasVideoUpscaleInput(
+  data: Pick<AssetFlowNode['data'], 'resourceRefs' | 'promptDocument'>,
+  connectedAssets: readonly ConnectedPromptAsset[],
+): boolean {
+  return (
+    connectedAssets.some(
+      (asset) =>
+        asset.mediaType === 'video' && !asset.versionUnavailable && asset.status !== 'archived',
+    ) ||
+    (data.resourceRefs?.some((ref) => ref.attached && ref.mediaType === 'video') ?? false) ||
+    (data.promptDocument?.blocks.some(
+      (block) =>
+        block.type === 'mention' &&
+        block.mediaType === 'video' &&
+        !block.placeholder &&
+        !block.placeholderReason,
+    ) ??
+      false)
+  );
+}
+
 /** 对已合并的引用行名称应用来源标题，仅替换默认名，不覆盖独立别名。 */
 export function promptResourceRowName(name: string, connected?: ConnectedPromptAsset): string {
   return connected?.sourceDisplayName &&

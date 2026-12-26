@@ -7,7 +7,7 @@ export type UploadMetadata = {
 
 /** 单文件限制；在读取文件和计算摘要之前校验，避免大文件占用浏览器内存。 */
 export const MAX_UPLOAD_SIZE_BYTES = 512 * 1024 * 1024;
-export const UPLOAD_TIMEOUT_MS = 10 * 60 * 1000;
+export const UPLOAD_TIMEOUT_MS = 30 * 60 * 1000;
 
 export function assertUploadSize(file: Pick<File, 'name' | 'size'>) {
   if (file.size > MAX_UPLOAD_SIZE_BYTES) {

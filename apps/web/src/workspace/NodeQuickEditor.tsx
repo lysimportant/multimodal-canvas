@@ -47,6 +47,7 @@ import {
   ImageOutputParameterError,
   isGeminiChatImageModel,
   isMidjourneyModel,
+  isVideoUpscaleModel,
   normalizeImageOutputParameters,
   parseVideoReferenceCapability,
   resolveImageOutputParameters,
@@ -84,7 +85,7 @@ import { recreationGenerationIssue } from './video-recreation-node';
 import { AssetPreview } from './AssetPreview';
 import { collectVideoPromptReferences } from './video-prompt-reference-labels';
 import { autoMatchVideoPromptReferences } from './video-prompt-auto-match';
-import type { ConnectedPromptAsset } from './connected-prompt-assets';
+import { hasVideoUpscaleInput, type ConnectedPromptAsset } from './connected-prompt-assets';
 import { resultAssetContentUrl } from './node-echo-text';
 import { canForkNewNode, canRunSameNode, nodeHasPrompt } from './fork-generate-node';
 import { type NodeRunControlStore, useNodeRunControl } from './node-run-control';
@@ -605,6 +606,11 @@ export function NodeQuickEditor({
     setVideoAdvancedOpen(false);
   };
   const storedModelAlias = node.data.modelAlias ?? '';
+  const videoUpscale = node.data.mediaType === 'video' && isVideoUpscaleModel(storedModelAlias);
+  const videoUpscaleInputIssue =
+    videoUpscale && !hasVideoUpscaleInput(node.data, connectedAssets)
+      ? '请先上传或连接要超分的视频'
+      : undefined;
   const currentCredentialId = node.data.credentialId;
   const availableModels = models;
   const selectedModel = findSelectedModel(availableModels, storedModelAlias, currentCredentialId);
@@ -650,7 +656,7 @@ export function NodeQuickEditor({
         });
   /** 素材登记表：按实际发送顺序展示编号，节点与上游用同一份指代。 */
   const referenceRegistry = (() => {
-    if (node.data.mediaType !== 'video') return [];
+    if (node.data.mediaType !== 'video' || videoUpscale) return [];
     try {
       return collectVideoPromptReferences(
         {
@@ -787,13 +793,16 @@ export function NodeQuickEditor({
   useEffect(() => {
     setDurationDraft(storedDuration === undefined ? '' : String(storedDuration));
   }, [node.id, storedDuration]);
-  const generationCount = node.data.generationCount ?? DEFAULT_GENERATION_COUNT;
+  const generationCount = videoUpscale
+    ? DEFAULT_GENERATION_COUNT
+    : (node.data.generationCount ?? DEFAULT_GENERATION_COUNT);
   const generationCountIssue = isValidGenerationCount(generationCount)
     ? undefined
     : `生成数量必须为 1 至 ${GENERATION_COUNT_MAX} 的整数`;
   const durationValue = Number(durationDraft);
   const durationIssue =
     node.data.mediaType === 'video' &&
+    !videoUpscale &&
     durationDraft !== '' &&
     (!Number.isFinite(durationValue) || (durationValue <= 0 && durationValue !== -1))
       ? '视频时长必须为正数秒，或使用 -1 自动时长'
@@ -813,11 +822,11 @@ export function NodeQuickEditor({
           resolution:
             node.data.mediaType === 'image'
               ? imageResolutionOptionValue(imageOutputParameters)
-              : node.data.mediaType === 'video'
+              : node.data.mediaType === 'video' && !videoUpscale
                 ? mediaOptions.videoResolutionValue
                 : undefined,
           duration:
-            node.data.mediaType === 'video' && storedDuration !== undefined
+            node.data.mediaType === 'video' && !videoUpscale && storedDuration !== undefined
               ? Number(storedDuration)
               : undefined,
           hasReferenceVideo: referenceRegistry.some((reference) => reference.mediaType === 'video'),
@@ -848,11 +857,10 @@ export function NodeQuickEditor({
   const hasPrompt = Boolean(effectivePrompt.trim());
   /** 图片编辑必须由用户写明修改意图，不能靠连线输入代替提示词。 */
   const imageEditPromptRequired = Boolean(imageEditSource);
-  const hasRunnableParameters = Boolean(mjOperation)
-    ? true
-    : imageEditPromptRequired
-      ? hasPrompt
-      : hasPrompt || hasConnectedInput;
+  const hasRunnableParameters = videoUpscale
+    ? !videoUpscaleInputIssue
+    : Boolean(mjOperation) ||
+      (imageEditPromptRequired ? hasPrompt : hasPrompt || hasConnectedInput);
   const invalidVideoDimensions = (['width', 'height'] as const).filter((field) => {
     const value = parameters[field];
     return (
@@ -863,14 +871,14 @@ export function NodeQuickEditor({
   const imageEditSourceIssue = imageEditSource?.versionUnavailable
     ? '来源图已不可读取或版本已变更，请重新从图片节点创建修改节点'
     : undefined;
-  const recreationIssue = recreationGenerationIssue(node.data);
+  const recreationIssue = videoUpscale ? undefined : recreationGenerationIssue(node.data);
   const mediaParameterIssue =
     recreationIssue ??
     imageOutputParameterIssue ??
     durationIssue ??
     (node.data.mediaType === 'audio'
       ? getAudioParameterIssue(parameters)
-      : node.data.mediaType === 'video' && invalidVideoDimensions.length > 0
+      : node.data.mediaType === 'video' && !videoUpscale && invalidVideoDimensions.length > 0
         ? '视频宽高必须为正整数像素，且不能超过安全整数范围'
         : imageEditSourceIssue);
   const runIssue = busy
@@ -879,6 +887,7 @@ export function NodeQuickEditor({
       ? '节点已停用'
       : (generationCountIssue ??
         mediaParameterIssue ??
+        videoUpscaleInputIssue ??
         (!hasRunnableParameters
           ? imageEditPromptRequired
             ? '请先填写想用这张图修改什么'
@@ -1040,6 +1049,9 @@ export function NodeQuickEditor({
 
   const promptEditor = (
     <div className="node-quick-editor-field node-quick-editor-prompt">
+      {videoUpscale && (
+        <p className="node-quick-editor-upscale-note">画面尺寸放大 2 倍，保留原音轨。</p>
+      )}
       <TextPromptEditor
         nodeId={node.id}
         onDraftDocumentChange={observePromptDraft}
@@ -1055,7 +1067,7 @@ export function NodeQuickEditor({
             : undefined
         }
         videoReferenceContext={
-          node.data.mediaType === 'video'
+          node.data.mediaType === 'video' && !videoUpscale
             ? {
                 modelAlias: node.data.modelAlias,
                 videoMode: node.data.videoMode,
@@ -1076,6 +1088,7 @@ export function NodeQuickEditor({
         }
         onUploadResource={onUploadResource}
         onResourceAttach={onResourceAttach}
+        resourceOnlyMediaType={videoUpscale ? 'video' : undefined}
         referencePickActive={referencePickActive}
         onReferencePickToggle={
           onReferencePickToggle
@@ -1090,6 +1103,11 @@ export function NodeQuickEditor({
         onResourceReorder={onResourceReorder}
         onResourceRemove={onResourceRemove}
       />
+      {videoUpscaleInputIssue && (
+        <p className="node-quick-editor-parameter-issue" role="status">
+          {videoUpscaleInputIssue}
+        </p>
+      )}
       {!mediaSettingsOpen && <MidjourneyPersonalizationNotice notice={mjPersonalization} />}
     </div>
   );
@@ -1153,23 +1171,27 @@ export function NodeQuickEditor({
     'omni_reference',
     ...videoModes.filter((mode) => mode !== 'omni_reference'),
   ];
-  const videoModeEditor =
-    node.data.mediaType === 'video' && !isRecreation ? (
-      <NodeParameterSelect
-        label="生成模式"
-        placeholder="请选择生成模式"
-        value={currentVideoMode}
-        disabled={!onVideoModeChange}
-        options={orderedVideoModes.map((mode) => ({
-          value: mode,
-          label: videoModeLabels[mode],
-          description: videoModeDescriptions[mode],
-        }))}
-        onChange={(value) => changeVideoMode(value as VideoMode)}
-        className="node-quick-editor-select-group node-quick-editor-video-mode"
-        placement={topPopupPlacement}
-      />
-    ) : null;
+  const videoModeEditor = videoUpscale ? (
+    <div className="compact-select node-quick-editor-video-mode" role="group" aria-label="生成模式">
+      <span className="compact-select-label">生成模式</span>
+      <strong>视频超分</strong>
+    </div>
+  ) : node.data.mediaType === 'video' && !isRecreation ? (
+    <NodeParameterSelect
+      label="生成模式"
+      placeholder="请选择生成模式"
+      value={currentVideoMode}
+      disabled={!onVideoModeChange}
+      options={orderedVideoModes.map((mode) => ({
+        value: mode,
+        label: videoModeLabels[mode],
+        description: videoModeDescriptions[mode],
+      }))}
+      onChange={(value) => changeVideoMode(value as VideoMode)}
+      className="node-quick-editor-select-group node-quick-editor-video-mode"
+      placement={topPopupPlacement}
+    />
+  ) : null;
 
   const mediaParameterEditor = mjOperation ? (
     <div className="node-quick-editor-media-settings" role="group" aria-label="Midjourney 操作">
@@ -1367,7 +1389,7 @@ export function NodeQuickEditor({
       : summaryItems;
   /** 所有媒体参数在同一浮层内直接编辑。 */
   const mediaSummary =
-    node.data.mediaType === 'text' ? null : (
+    node.data.mediaType === 'text' || videoUpscale ? null : (
       <Popover
         trigger={isRecreation ? ['hover', 'click'] : ['click']}
         placement={dialogOpen ? 'bottomRight' : 'topRight'}
@@ -1570,7 +1592,11 @@ export function NodeQuickEditor({
           label={isRecreation ? '视频生成模型' : '模型'}
           value={currentModelValue}
           options={modelOptions}
-          onChange={(value) => onModelChange(parseModelOptionValue(value))}
+          onChange={(value) => {
+            const selection = parseModelOptionValue(value);
+            if (isVideoUpscaleModel(selection.modelAlias)) closeMediaSettings();
+            onModelChange(selection);
+          }}
           className="node-quick-editor-select-group"
           placement={topPopupPlacement}
           optionLayout="two-column"
@@ -1604,9 +1630,9 @@ export function NodeQuickEditor({
 
   const controls = (
     <div className="node-quick-editor-controls">
-      <span className="node-quick-editor-prompt-count">{promptCount} 字</span>
+      {!videoUpscale && <span className="node-quick-editor-prompt-count">{promptCount} 字</span>}
       <div className="node-quick-editor-run-group">
-        {node.data.mediaType === 'video' && (
+        {node.data.mediaType === 'video' && !videoUpscale && (
           <>
             <Tooltip
               title="按当前节点与画布节点名称自动匹配提示词，插入引用并关联对应画布节点"
@@ -1697,7 +1723,7 @@ export function NodeQuickEditor({
                 </Button>
               </Tooltip>
             ) : null}
-            {canForkNewNode(node) ? (
+            {!videoUpscale && canForkNewNode(node) ? (
               <Tooltip
                 title={
                   busy
@@ -3045,6 +3071,9 @@ export function applyNodeGenerationDefaults(
   model: ModelEntry | undefined,
 ): AssetFlowNode['data'] {
   const mediaType = data.mediaType;
+  if (mediaType === 'video' && isVideoUpscaleModel(data.modelAlias ?? model?.id)) {
+    return { ...data, videoMode: 'omni_reference' };
+  }
   const parameters = readNodeMediaParameters(data);
   // MJ 版本之间保留已有设置，切换出 MJ 图片生成时才清除专属参数。
   if (

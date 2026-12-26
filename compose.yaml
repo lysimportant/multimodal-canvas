@@ -20,6 +20,7 @@ x-runtime-environment: &runtime-environment
   RUN_QUEUE_BACKOFF_MS: ${RUN_QUEUE_BACKOFF_MS:-}
   WORKER_PROVIDER: newapi
   WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-20}
+  NEW_API_TIMEOUT_MS: ${NEW_API_TIMEOUT_MS:-1800000}
   S3_ENDPOINT: ${S3_ENDPOINT:?必须配置 Cloudflare R2 S3_ENDPOINT}
   S3_BUCKET: ${S3_BUCKET:?必须配置已有 R2 S3_BUCKET}
   # 可选对象存储资产前缀（默认 assets）；多套环境共用同一桶时必须配置不同前缀隔离。
@@ -35,9 +36,9 @@ x-runtime-environment: &runtime-environment
   # 直连反而更慢（10MB 视频 12-21s vs 2.8-3.2s，11MB 图片 18.6s vs 3.7s）。
   # 对象存储网络路径更好的部署可设 S3_DOWNLOAD_MODE=direct 打开预签名直连；前端会回退 proxy 签名地址。
   S3_DOWNLOAD_MODE: ${S3_DOWNLOAD_MODE:-proxy}
-  RESULT_ASSET_S3_TIMEOUT_MS: ${RESULT_ASSET_S3_TIMEOUT_MS:-900000}
+  RESULT_ASSET_S3_TIMEOUT_MS: ${RESULT_ASSET_S3_TIMEOUT_MS:-1800000}
   # 归档下载的空闲超时（毫秒）：只有连续这么久没有任何进展才中止，不限制总传输时长。
-  RESULT_ASSET_DOWNLOAD_TIMEOUT_MS: ${RESULT_ASSET_DOWNLOAD_TIMEOUT_MS:-300000}
+  RESULT_ASSET_DOWNLOAD_TIMEOUT_MS: ${RESULT_ASSET_DOWNLOAD_TIMEOUT_MS:-600000}
   S3_PROVIDER_ENDPOINT: ${S3_PROVIDER_ENDPOINT:-}
   AWS_REQUEST_CHECKSUM_CALCULATION: WHEN_REQUIRED
   AWS_RESPONSE_CHECKSUM_VALIDATION: WHEN_REQUIRED
@@ -62,7 +63,7 @@ x-runtime: &runtime
   restart: unless-stopped
   read_only: true
   tmpfs:
-    - /tmp:rw,noexec,nosuid,size=512m
+    - &runtime-tmpfs /tmp:rw,noexec,nosuid,size=512m
   volumes:
     - app_secrets:/run/multimodal:ro
   environment: *runtime-environment
@@ -164,8 +165,12 @@ services:
 
   worker:
     <<: *runtime
+    tmpfs:
+      - *runtime-tmpfs
+      - /run/video-upscale:rw,noexec,nosuid,nodev,size=640m,uid=1000,gid=1000,mode=0700
     environment:
       <<: *runtime-environment
+      VIDEO_UPSCALE_TEMP_DIR: /run/video-upscale
       OSS_VIDEO_ENABLED: ${OSS_VIDEO_ENABLED:-false}
       OSS_VIDEO_BUCKET: ${OSS_VIDEO_BUCKET:-}
       OSS_VIDEO_WRITE_KEY: ${OSS_VIDEO_WRITE_KEY:-}

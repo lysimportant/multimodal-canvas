@@ -1,6 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
-import type { CanvasDocument, PromptMention } from '@multimodal-canvas/domain';
+import {
+  VIDEO_FILE_MAX_BYTES,
+  type CanvasDocument,
+  type PromptMention,
+} from '@multimodal-canvas/domain';
 
 import { MemoryAssetStore } from './assets';
 import { createWorkflowExport } from './export';
@@ -61,6 +65,82 @@ function workflowForCanvas(canvas: ReturnType<typeof canvasWithMention>) {
 }
 
 describe('workflow import contract', () => {
+  it.each([
+    {
+      name: '接受 200 MiB 视频',
+      mediaType: 'video',
+      sizeBytes: VIDEO_FILE_MAX_BYTES,
+      accepted: true,
+    },
+    {
+      name: '拒绝超过上限一个字节的视频',
+      mediaType: 'video',
+      sizeBytes: VIDEO_FILE_MAX_BYTES + 1,
+      accepted: false,
+      expectedMax: VIDEO_FILE_MAX_BYTES,
+    },
+    {
+      name: '遵守显式较低上限',
+      mediaType: 'video',
+      sizeBytes: 5,
+      maxMentionBytes: 4,
+      accepted: false,
+      expectedMax: 4,
+    },
+    {
+      name: '显式配置不能放宽 200 MiB 的视频上限',
+      mediaType: 'video',
+      sizeBytes: VIDEO_FILE_MAX_BYTES + 1,
+      maxMentionBytes: VIDEO_FILE_MAX_BYTES + 1,
+      accepted: false,
+      expectedMax: VIDEO_FILE_MAX_BYTES,
+    },
+    {
+      name: '非视频默认上限还是 50 MiB',
+      mediaType: 'text',
+      sizeBytes: 50 * 1024 * 1024 + 1,
+      accepted: false,
+      expectedMax: 50 * 1024 * 1024,
+    },
+  ] as const)('按固定版本大小校验提及：$name', async (test) => {
+    const { mediaType, sizeBytes } = test;
+    const store = new MemoryAssetStore();
+    const asset = await store.create({
+      projectId: 'project-source',
+      name: mediaType === 'video' ? 'fixture.mp4' : 'fixture.txt',
+      mediaType,
+      mimeType: mediaType === 'video' ? 'video/mp4' : 'text/plain',
+      content: Buffer.from('synthetic'),
+    });
+    await store.createVersion(asset.id, { content: Buffer.from('newer synthetic version') });
+    const versions = await store.listVersions(asset.id);
+    vi.spyOn(store, 'listVersions').mockResolvedValue(
+      versions.map((version) => (version.version === 1 ? { ...version, sizeBytes } : version)),
+    );
+    const canvas = canvasWithMention();
+    const mention = canvas.nodes[0]!.data.promptDocument!.blocks[1] as PromptMention;
+    mention.assetId = asset.id;
+    mention.mediaType = mediaType;
+    const imported = await importWorkflowExport(workflowForCanvas(canvas), {
+      assetStore: store,
+      ...('maxMentionBytes' in test ? { maxMentionBytes: test.maxMentionBytes } : {}),
+    });
+    const block = imported.canvas.nodes[0]?.data.promptDocument?.blocks[1];
+    expect(block).toMatchObject({ assetId: asset.id, assetVersion: 1, mediaType });
+    if (test.accepted) {
+      expect(block).not.toHaveProperty('placeholder');
+      expect(imported.issues).toEqual([]);
+    } else {
+      expect(block).toMatchObject({ placeholder: true, placeholderReason: 'size_exceeded' });
+      expect(imported.issues).toEqual([
+        expect.objectContaining({
+          code: 'RESOURCE_MENTION_IMPORT_SIZE_EXCEEDED',
+          message: expect.stringContaining(`超出 ${test.expectedMax} 字节限制`),
+        }),
+      ]);
+    }
+  });
+
   it.each(['assetId', 'resourceRefs', 'imageEditSource'] as const)(
     'rejects unavailable %s references before importing the graph',
     async (field) => {

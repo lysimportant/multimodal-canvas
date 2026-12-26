@@ -82,6 +82,12 @@
   white-space: nowrap;
 }
 
+.node-quick-editor-upscale-note {
+  margin: 0;
+  color: var(--mc-text-muted);
+  font-size: 13px;
+}
+
 .node-quick-editor-controls > .compact-select {
   flex: 1 1 100px;
   min-width: min(100px, 100%);

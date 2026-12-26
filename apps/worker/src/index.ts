@@ -16,6 +16,7 @@ import {
   GLOBALSTORE_IMAGE_CONTRACT,
   GLOBALSTORE_VIDEO_CONTRACT,
   IMAGE2PRO_IMAGE_TASK_CONTRACT,
+  isVideoUpscaleModel,
   requestPromptRecordSchema,
   parseReversePromptOutput,
   createMockPromptOptimizationOutput,
@@ -90,6 +91,8 @@ import {
 import { resolveWorkerConcurrency, shouldStartWorkerProcess } from './startup-config';
 import { PrismaWorkerExecutionAuthorization } from './execution-authorization';
 import { createMockWorkerOutput } from './mock-output';
+import { acquireVideoUpscaleUpload } from './video-upscale-upload-limit';
+import { VideoUpscaleTemporaryFiles } from './video-upscale-temporary-files';
 import {
   cachedWorkflowResult,
   assertWorkflowModelAliases,
@@ -1667,6 +1670,7 @@ export function createRunWorker(options: {
         cancellationPollMs,
       );
       const cancellationSignal = cancellationMonitor.controller.signal;
+      let releaseActiveUpscaleUpload: (() => Promise<void>) | undefined;
       let activeProviderJob: ProviderJob | undefined;
       let activeArchiveFinalizationPending = false;
       let activeArchivePhase = false;
@@ -1863,18 +1867,57 @@ export function createRunWorker(options: {
             canResumeImage2proProviderJob(existingNodeProviderJob, retrieveOnlyObserved);
           const resumeSubmittedTask = resumeSubmittedVideo || resumeSubmittedImage2pro;
           const requestAssetResolver = resumeSubmittedTask ? undefined : assetResolver;
+          const upscaleFiles =
+            !stagedResult &&
+            !resumeSubmittedTask &&
+            currentData.provider === 'newapi' &&
+            !isGlobalStoreNode(executionSnapshot, node.id) &&
+            node.data.mediaType === 'video' &&
+            isVideoUpscaleModel(nodeSnapshot.modelAlias)
+              ? new Map<string, Blob>()
+              : undefined;
+          const temporaryFiles = upscaleFiles
+            ? new VideoUpscaleTemporaryFiles(
+                process.env.VIDEO_UPSCALE_TEMP_DIR?.trim() || undefined,
+              )
+            : undefined;
+          if (upscaleFiles && temporaryFiles) {
+            const release = await acquireVideoUpscaleUpload(cancellationSignal);
+            let cleanup: Promise<void> | undefined;
+            releaseActiveUpscaleUpload = () => {
+              upscaleFiles.clear();
+              cleanup ??= temporaryFiles
+                .close()
+                .catch(() => {
+                  runLogger.warn({ workflowNodeId: node.id }, '视频超分临时文件清理失败');
+                })
+                .finally(release);
+              return cleanup;
+            };
+            cancellationSignal.throwIfAborted();
+          }
+          const releaseNodeUpscaleUpload = releaseActiveUpscaleUpload;
           const versionedNodeSnapshot = assetResolver
             ? withWorkflowAssetVersions(nodeSnapshot, currentWorkflowState)
             : nodeSnapshot;
           const providerSnapshot = requestAssetResolver
             ? await requestAssetResolver.resolve(
                 versionedNodeSnapshot,
-                currentData.userId ? { userId: currentData.userId } : undefined,
+                upscaleFiles
+                  ? {
+                      userId: currentData.userId,
+                      upscaleFiles,
+                      signal: cancellationSignal,
+                      temporaryFiles,
+                    }
+                  : currentData.userId
+                    ? { userId: currentData.userId }
+                    : undefined,
               )
             : versionedNodeSnapshot;
           const resolvedMentions =
             requestAssetResolver && providerSnapshot.promptMentions?.length
-              ? resolveProviderMentions(providerSnapshot)
+              ? resolveProviderMentions(providerSnapshot, upscaleFiles)
               : undefined;
           const requestProviderJobId = workflowRequestProviderJobId(providerJob);
           const providerRequestJob =
@@ -2018,6 +2061,7 @@ export function createRunWorker(options: {
                 acceptImageBatch:
                   node.id === executionSnapshot.targetNodeId && node.data.mediaType === 'image',
                 ...(resolvedMentions?.length ? { resolvedMentions } : {}),
+                ...(upscaleFiles ? { upscaleFiles } : {}),
                 providerJob: providerRequestJob,
                 signal: cancellationSignal,
                 ...(resumeOnly ? { resumeOnly: true } : {}),
@@ -2029,6 +2073,10 @@ export function createRunWorker(options: {
                     }
                   : {}),
                 onProviderJob: async (update) => {
+                  // 先启动清理，同时写入已受理的平台任务号，避免文件系统延迟阻断回执持久化。
+                  const uploadCleanup = update.platformJobId?.trim()
+                    ? releaseNodeUpscaleUpload?.()
+                    : undefined;
                   if (
                     cancellationSignal.aborted &&
                     node.data.mediaType !== 'video' &&
@@ -2108,6 +2156,7 @@ export function createRunWorker(options: {
                       : { providerJob: callbackData.providerJob }),
                   });
                   await persistProviderJobStrict(merged);
+                  if (uploadCleanup) await uploadCleanup;
                   if (
                     image2proNode &&
                     merged.payload?.contract === IMAGE2PRO_IMAGE_TASK_CONTRACT &&
@@ -2199,6 +2248,8 @@ export function createRunWorker(options: {
               cancellationSignal,
               currentData.provider === 'newapi' && node.data.mediaType === 'video',
             ));
+          if (releaseNodeUpscaleUpload) await releaseNodeUpscaleUpload();
+          releaseActiveUpscaleUpload = undefined;
           const execution = 'result' in returned ? returned : { result: returned };
 
           // 先留存脱敏响应回执和供应商 usage 元数据，取消、校验或归档失败均可按原身份恢复。
@@ -2738,6 +2789,7 @@ export function createRunWorker(options: {
         }
         return envelope;
       } catch (rawError) {
+        if (releaseActiveUpscaleUpload) await releaseActiveUpscaleUpload();
         if (activeProviderJob)
           activeProviderJob = attachProviderErrorMetadata(activeProviderJob, rawError);
         // Skill 输出已经收到但不符合输出合同；这不是归档失败，也不能通过
@@ -3023,6 +3075,7 @@ export function createRunWorker(options: {
         }
         throw error;
       } finally {
+        if (releaseActiveUpscaleUpload) await releaseActiveUpscaleUpload();
         cancellationMonitor.stop();
       }
     },
@@ -3929,6 +3982,7 @@ function createNewApiProviders(
     process.env.NEW_API_TIMEOUT_MS?.trim() || configuredTimeoutMs || 900_000,
   );
   const responseMaxBytes = Number(process.env.NEW_API_MAX_RESPONSE_BYTES ?? 50 * 1024 * 1024);
+  const configuredVideoContentMaxBytes = process.env.NEW_API_VIDEO_MAX_CONTENT_BYTES;
   const internalOrigin = parseTrustedNewApiInternalOrigin(process.env);
   const baseFetch = createInternalNewApiFetch(fetch, internalOrigin);
   const fetchImpl = cancellationSignal
@@ -3953,7 +4007,10 @@ function createNewApiProviders(
     timeoutMs,
     maxResponseBytes: responseMaxBytes,
     pollIntervalMs: Number(process.env.NEW_API_VIDEO_POLL_INTERVAL_MS ?? 2_000),
-    maxContentBytes: Number(process.env.NEW_API_VIDEO_MAX_CONTENT_BYTES ?? 50 * 1024 * 1024),
+    maxContentBytes:
+      configuredVideoContentMaxBytes === undefined
+        ? undefined
+        : Number(configuredVideoContentMaxBytes),
     videoContentDelivery: 'url',
     awaitSubmissionOnCancel: true,
     ...(internalOrigin ? { fetchImpl: baseFetch } : {}),

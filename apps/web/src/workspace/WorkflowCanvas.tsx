@@ -59,7 +59,7 @@ import type {
   VideoRecreationConfig,
   VideoReferenceSyntax,
 } from '@multimodal-canvas/domain';
-import { portRoles, videoImageRolesForMode } from '@multimodal-canvas/domain';
+import { isVideoUpscaleModel, portRoles, videoImageRolesForMode } from '@multimodal-canvas/domain';
 import type { CanvasTheme } from '../state/workspace-preferences';
 import type { AssetFlowNode, FlowEdge } from '../canvas-utils';
 import { getNewNodeDimensions } from '../canvas-utils';
@@ -320,6 +320,8 @@ const REFERENCE_PICK_MESSAGE_KEY = 'node-reference-pick';
 /** 添加模式入口立即展示的说明，告知用户如何结束当前选择。 */
 const REFERENCE_PICK_NOTICE =
   '当前处于添加参考资料模式；连续点击画布中的图片、视频、音频或文字，按 Esc 或点击“完成添加”退出';
+const VIDEO_UPSCALE_REFERENCE_PICK_NOTICE =
+  '添加源视频：点击画布中的视频节点，按 Esc 或点击“完成添加”退出';
 
 export type WorkflowCanvasProps = {
   /** 当前项目用于创建独立 Skill 优化任务。 */
@@ -2138,6 +2140,8 @@ function WorkflowCanvasSession({
     ? (editorNodes.find((candidate) => candidate.id === quickEditorNode.id) ?? quickEditorNode)
     : null;
   const editorBusy = editorNode ? isNodeBusy(editorNode) : false;
+  const videoUpscaleReferencePick =
+    editorNode?.data.mediaType === 'video' && isVideoUpscaleModel(editorNode.data.modelAlias);
   const quickEditor = useMemo(() => {
     if (!editorNode) return null;
     return (
@@ -2206,7 +2210,9 @@ function WorkflowCanvasSession({
                 void referenceMessageApi.info({
                   key: REFERENCE_PICK_MESSAGE_KEY,
                   duration: 0,
-                  content: REFERENCE_PICK_NOTICE,
+                  content: videoUpscaleReferencePick
+                    ? VIDEO_UPSCALE_REFERENCE_PICK_NOTICE
+                    : REFERENCE_PICK_NOTICE,
                 });
               }
             : undefined
@@ -2323,6 +2329,7 @@ function WorkflowCanvasSession({
     onResourceRemove,
     onAddNodeReference,
     referenceTargetId,
+    videoUpscaleReferencePick,
     cancelSelectionGesture,
     exitReferencePick,
     referenceMessageApi,
@@ -2410,7 +2417,9 @@ function WorkflowCanvasSession({
         <div className="node-reference-pick-banner nodrag nopan nowheel" role="status">
           <span>
             {referencePickMessage ??
-              '添加参考资料：连续点击画布中的图片、视频、音频或文字，按 Esc 或点击“完成添加”退出'}
+              (videoUpscaleReferencePick
+                ? VIDEO_UPSCALE_REFERENCE_PICK_NOTICE
+                : '添加参考资料：连续点击画布中的图片、视频、音频或文字，按 Esc 或点击“完成添加”退出')}
           </span>
           <Button type="button" onClick={exitReferencePick}>
             完成添加
