@@ -76,8 +76,45 @@
   box-shadow: 0 1px 2px color-mix(in srgb, var(--mc-shadow) 35%, transparent);
 }
 
-.react-flow__node:not(.selected):has(> .flow-asset-node:is(:hover, :focus-within)) {
-  z-index: 20 !important;
+/* React Flow 为选中和新建节点设置内联层级。临时抬高节点外层，
+   使圆标和跨过卡片间隙的热区都能盖住高层级邻卡。 */
+.react-flow__node:not(.is-generation-batch-hidden):is(
+    :focus-visible:has(> .flow-asset-node),
+    :has(> .flow-asset-node > .flow-node-handle:is(.connectingfrom, .connectingto))
+  ) {
+  z-index: 2147483646 !important;
+}
+
+.react-flow__node:not(.is-generation-batch-hidden):focus-visible > .flow-asset-node {
+  --flow-node-handle-marker-opacity: 1;
+}
+
+@media (any-hover: hover) {
+  .react-flow__node:not(.is-generation-batch-hidden):has(> .flow-asset-node:hover) {
+    z-index: 2147483647 !important;
+  }
+
+  .react-flow__node:not(.is-generation-batch-hidden) > .flow-asset-node:hover {
+    --flow-node-handle-marker-opacity: 1;
+  }
+
+  /* 禁用输入仍保持不可命中；让卡片接收这侧圆标和间隙的悬停。 */
+  .react-flow__node:not(.is-generation-batch-hidden)
+    > .flow-asset-node:has(> .flow-node-handle--left[aria-disabled='true'])::before {
+    content: '';
+    height: 22px;
+    left: -33px;
+    position: absolute;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 33px;
+  }
+}
+
+@media (any-hover: none) {
+  .react-flow__node.selected:not(.is-generation-batch-hidden) > .flow-asset-node {
+    --flow-node-handle-marker-opacity: 1;
+  }
 }
 
 .flow-asset-node .react-flow__handle {
@@ -121,6 +158,7 @@
   content: '';
   height: 22px;
   left: 50%;
+  opacity: var(--flow-node-handle-marker-opacity, 0);
   pointer-events: inherit;
   position: absolute;
   top: 50%;
@@ -128,10 +166,16 @@
   width: 22px;
 }
 
-.flow-asset-node
-  .flow-node-handle:not([aria-disabled='true']):is(:hover, .connectingfrom, .connectingto)::after {
+.flow-asset-node .flow-node-handle:not([aria-disabled='true']):hover::after {
   box-shadow: 0 0 0 3px var(--mc-focus);
   color: var(--mc-accent-strong);
+}
+
+.flow-asset-node
+  .flow-node-handle:not([aria-disabled='true']):is(.connectingfrom, .connectingto)::after {
+  box-shadow: 0 0 0 3px var(--mc-focus);
+  color: var(--mc-accent-strong);
+  opacity: 1;
 }
 
 .flow-asset-node .flow-node-handle[aria-disabled='true']::after {

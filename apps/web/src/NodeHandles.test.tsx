@@ -59,7 +59,7 @@ describe('NodeHandles', () => {
     ).toHaveLength(0);
   });
 
-  it('两个主连接点常显并保留尺寸测量和连接命中区域', () => {
+  it('两个主端口保留尺寸测量和连接命中区域', () => {
     const { container } = render(<NodeHandles mediaType="video" mode="generate" />);
     const handles = Array.from(container.querySelectorAll('.flow-node-handle')) as HTMLElement[];
 
