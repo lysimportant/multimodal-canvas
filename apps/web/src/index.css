@@ -1566,12 +1566,21 @@ h2 {
   font-weight: 600;
   gap: 8px;
   left: 50%;
+  max-width: calc(100% - 16px);
   padding: 5px 8px 5px 14px;
   pointer-events: auto;
   position: absolute;
   top: 16px;
   transform: translateX(-50%);
+  width: max-content;
   z-index: 36;
+}
+
+.canvas-selection-bar-count {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .canvas-selection-bar-btn {
@@ -1582,11 +1591,13 @@ h2 {
   color: var(--mc-text, #18212f);
   cursor: pointer;
   display: inline-flex;
+  flex: none;
   font-size: 12px;
   font-weight: 600;
   gap: 4px;
   height: 28px;
   padding: 0 10px;
+  white-space: nowrap;
 }
 
 .canvas-selection-bar-btn:hover,
@@ -1606,6 +1617,53 @@ h2 {
   background: #b42318;
   border-color: #b42318;
   color: #ffffff;
+}
+
+@media (min-width: 901px) and (max-width: 1440px) {
+  .canvas-selection-bar {
+    /* 资源抽屉从左侧 12px 起占用 248px，顶栏高 64px。 */
+    --resource-drawer-edge: 260px;
+    left: calc((100% + var(--resource-drawer-edge)) / 2);
+    max-width: calc(100% - var(--resource-drawer-edge) - 24px);
+    top: 76px;
+  }
+}
+
+@media (max-width: 600px) {
+  .canvas-selection-bar {
+    gap: 4px;
+    padding: 4px 6px 4px 8px;
+  }
+
+  .canvas-selection-bar-btn {
+    height: 36px;
+    padding: 0 6px;
+  }
+
+  .canvas-selection-bar-btn-compact {
+    justify-content: center;
+    width: 36px;
+  }
+
+  .canvas-selection-bar-btn-compact > span {
+    display: none;
+  }
+}
+
+@media (max-width: 380px) {
+  .canvas-selection-bar-count > span {
+    clip-path: inset(50%);
+    height: 1px;
+    overflow: hidden;
+    position: absolute;
+    width: 1px;
+  }
+}
+
+@media (max-width: 340px) {
+  .canvas-selection-bar-btn {
+    padding-inline: 4px;
+  }
 }
 
 .canvas-area > .react-flow {

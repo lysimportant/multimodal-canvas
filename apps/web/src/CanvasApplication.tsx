@@ -14,7 +14,11 @@ import { useAppNotice } from './use-app-notice';
 import { useNodeFocusOffer } from './use-node-focus-offer';
 import { mergeRemoteCanvasRuntime, remoteCanvasMatches } from './canvas-remote-sync';
 import { CanvasHistory } from './canvas-history';
-import { arrangeCanvasNodes, arrangeSelectedCanvasNodes } from './canvas-auto-arrange';
+import {
+  arrangeCanvasNodes,
+  arrangeSelectedCanvasNodes,
+  type SelectionLayoutDirection,
+} from './canvas-auto-arrange';
 import './workspace/canvas-arrange-button.css';
 import { MobileWorkspacePanel, useMobileWorkspace } from './workspace/MobileWorkspacePanel';
 import {
@@ -1434,40 +1438,39 @@ function WorkspaceAppContent({
     rememberHistory,
   ]);
 
-  /** 仅整理当前选中的节点，保留未选中节点位置与引用，只记录一步撤销。 */
-  const arrangeSelectedCanvas = useCallback(() => {
-    if (!isCanvasReady || isProjectLoading) return;
-    const current = currentCanvasSnapshot();
-    if (current.nodes.some((node) => node.dragging || node.resizing)) return;
-    const selectedIds = new Set(
-      current.nodes.filter((node) => node.selected && !node.hidden).map((node) => node.id),
-    );
-    if (selectedIds.size < 2) return;
-    try {
-      const groups = reconcileCanvasGroupMembers(current.groups, current.nodes);
-      const arranged = arrangeSelectedCanvasNodes(
-        current.nodes,
-        selectedIds,
-        groups,
-        current.edges,
+  /** 按指定方向整理选中的可见节点，只记录一步撤销。 */
+  const arrangeSelectedCanvas = useCallback(
+    (direction: SelectionLayoutDirection) => {
+      if (!isCanvasReady || isProjectLoading) return;
+      const current = currentCanvasSnapshot();
+      if (current.nodes.some((node) => node.dragging || node.resizing)) return;
+      const selectedIds = new Set(
+        projectGenerationBatches(current.nodes, [])
+          .nodes.filter((node) => node.selected && !node.hidden)
+          .map((node) => node.id),
       );
-      if (arranged.nodes === current.nodes && arranged.groups === current.groups) return;
-      rememberHistory();
-      applyHistorySnapshot({ ...current, ...arranged });
-      setDropTargetGroupId(null);
-    } catch (error) {
-      setNotice({
-        kind: 'error',
-        message: error instanceof Error ? error.message : '整理选中节点失败',
-      });
-    }
-  }, [
-    applyHistorySnapshot,
-    currentCanvasSnapshot,
-    isCanvasReady,
-    isProjectLoading,
-    rememberHistory,
-  ]);
+      if (selectedIds.size < 2) return;
+      try {
+        const arranged = arrangeSelectedCanvasNodes(
+          current.nodes,
+          selectedIds,
+          current.groups,
+          current.edges,
+          direction,
+        );
+        if (arranged.nodes === current.nodes && arranged.groups === current.groups) return;
+        rememberHistory();
+        applyHistorySnapshot({ ...current, ...arranged });
+        setDropTargetGroupId(null);
+      } catch (error) {
+        setNotice({
+          kind: 'error',
+          message: error instanceof Error ? error.message : '整理选中节点失败',
+        });
+      }
+    },
+    [applyHistorySnapshot, currentCanvasSnapshot, isCanvasReady, isProjectLoading, rememberHistory],
+  );
 
   /** 撤销用户编辑，运行状态从当前会话合并而非从历史回滚。 */
   const undoCanvas = useCallback(() => {
@@ -5574,6 +5577,60 @@ function WorkspaceAppContent({
     ],
   );
 
+  const pasteClipboardIntoCanvas = useCallback(
+    (clipboard: CanvasClipboard, action: '粘贴节点' | '复制节点') => {
+      if (clipboard.nodes.length === 0) return;
+      const pasted = pasteCanvasClipboard(clipboard);
+      // 剪贴板不携带 URL，按当前项目资产恢复素材预览。
+      const hydratedNodes = pasted.nodes.map((node) => {
+        const assetId = node.data.assetId;
+        const asset = assetId ? assets.find((candidate) => candidate.id === assetId) : undefined;
+        if (!asset) return node;
+        return {
+          ...node,
+          data: { ...node.data, contentUrl: asset.contentUrl, mimeType: asset.mimeType },
+        };
+      });
+      rememberHistory();
+      recordOperationLog(authUser?.id, {
+        category: 'canvas',
+        action,
+        projectId: initialProject.id,
+        nodeIds: hydratedNodes.map((node) => node.id),
+        nodeTypes: hydratedNodes.map((node) => node.data.mediaType),
+        count: hydratedNodes.length,
+      });
+      setNodes((current) => {
+        const next = [...current.map((node) => ({ ...node, selected: false })), ...hydratedNodes];
+        // 整组复制会重建组与成员 ID；只复制部分成员时剪贴板不携带悬空归属。
+        const pastedGroups = pasted.groups ?? [];
+        if (pastedGroups.length > 0) {
+          setGroups((currentGroups) =>
+            normalizeCanvasGroups(
+              [...currentGroups, ...pastedGroups],
+              next.map((node) => node.id),
+            ),
+          );
+        }
+        return next;
+      });
+      setEdges((current) => [...current, ...pasted.edges]);
+      setSelectedGroupId(null);
+      setSelectedNodeId(hydratedNodes[0]?.id ?? null);
+      canvasDirtyRef.current = true;
+    },
+    [assets, authUser?.id, initialProject.id, rememberHistory, setEdges, setNodes],
+  );
+
+  const duplicateCanvasNode = useCallback(
+    (nodeId: string) => {
+      const node = nodesRef.current.find((candidate) => candidate.id === nodeId);
+      if (!node) return;
+      pasteClipboardIntoCanvas(copyCanvasSelection([node], [], nodeId), '复制节点');
+    },
+    [pasteClipboardIntoCanvas],
+  );
+
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (isImeKeyboardEvent(event)) return;
@@ -5673,51 +5730,7 @@ function WorkspaceAppContent({
               // Browser clipboard permissions are optional; use the in-memory fallback.
             }
           }
-          if (!clipboard || clipboard.nodes.length === 0) return;
-          rememberHistory();
-          const pasted = pasteCanvasClipboard(clipboard);
-          // 剪贴板刻意不携带 URL；粘贴回当前项目后按资产 ID 重新水合
-          // 当前用户可见的规范内容地址，避免源节点预览因安全清洗而消失。
-          const hydratedNodes = pasted.nodes.map((node) => {
-            const assetId = node.data.assetId;
-            const asset = assetId
-              ? assets.find((candidate) => candidate.id === assetId)
-              : undefined;
-            if (!asset) return node;
-            return {
-              ...node,
-              data: { ...node.data, contentUrl: asset.contentUrl, mimeType: asset.mimeType },
-            };
-          });
-          recordOperationLog(authUser?.id, {
-            category: 'canvas',
-            action: '粘贴节点',
-            projectId: initialProject.id,
-            nodeIds: hydratedNodes.map((node) => node.id),
-            nodeTypes: hydratedNodes.map((node) => node.data.mediaType),
-            count: hydratedNodes.length,
-          });
-          setNodes((current) => {
-            const next = [
-              ...current.map((node) => ({ ...node, selected: false })),
-              ...hydratedNodes,
-            ];
-            // 整组复制会重建组与成员 ID；只复制部分成员时剪贴板不携带悬空归属。
-            const pastedGroups = pasted.groups ?? [];
-            if (pastedGroups.length > 0) {
-              setGroups((currentGroups) =>
-                normalizeCanvasGroups(
-                  [...currentGroups, ...pastedGroups],
-                  next.map((node) => node.id),
-                ),
-              );
-            }
-            return next;
-          });
-          setEdges((current) => [...current, ...pasted.edges]);
-          setSelectedGroupId(null);
-          setSelectedNodeId(hydratedNodes[0]?.id ?? null);
-          canvasDirtyRef.current = true;
+          if (clipboard) pasteClipboardIntoCanvas(clipboard, '粘贴节点');
         })();
         return;
       }
@@ -5728,15 +5741,11 @@ function WorkspaceAppContent({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
     deleteCanvasSelection,
-    authUser?.id,
-    assets,
-    initialProject.id,
+    pasteClipboardIntoCanvas,
     redoCanvas,
-    rememberHistory,
     saveCanvas,
     selectedNode,
     selectedGroupId,
-    setEdges,
     setNodes,
     undoCanvas,
   ]);
@@ -8398,6 +8407,7 @@ function WorkspaceAppContent({
             onRunNode={handleRunNode}
             onRunNodeWithTrigger={handleRunNode}
             onStopNode={requestStopNode}
+            onDuplicateNode={duplicateCanvasNode}
             onDeleteNode={(nodeId) => deleteCanvasSelection([nodeId])}
             onDeleteSelection={() => deleteCanvasSelection()}
             nodeContentHandlers={nodeContentHandlers}

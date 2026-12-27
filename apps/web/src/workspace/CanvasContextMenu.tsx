@@ -103,6 +103,7 @@ type CanvasContextMenuProps = {
   runControlStore?: NodeRunControlStore;
   onCenterNode: (node: AssetFlowNode) => void;
   onNodeEnabledChange: (nodeId: string, enabled: boolean) => void;
+  onDuplicateNode?: (nodeId: string) => void;
   onDeleteNode: (nodeId: string) => void;
   /** 删除当前多选中的节点（由 App 统一弹出确认框）。 */
   onDeleteSelection?: () => void;
@@ -143,6 +144,7 @@ export function CanvasContextMenu(props: CanvasContextMenuProps) {
   const tooltipId = useId();
   const [hoveredItem, setHoveredItem] = useState<string | null>(null);
   const [focusedItem, setFocusedItem] = useState<string | null>(null);
+  const [isNarrowViewport, setIsNarrowViewport] = useState(() => window.innerWidth <= 600);
   /** 将库的实际锚点限制在当前视口，避免缩放后固定点落到屏幕外。 */
   const clampAnchor = (position: { x: number; y: number }) => ({
     x: Math.max(0, Math.min(position.x, window.innerWidth - 1)),
@@ -150,10 +152,13 @@ export function CanvasContextMenu(props: CanvasContextMenuProps) {
   });
   const [anchorPosition, setAnchorPosition] = useState(() => clampAnchor(target.clientPosition));
   useEffect(() => {
-    const updateAnchor = () => setAnchorPosition(clampAnchor(target.clientPosition));
-    updateAnchor();
-    window.addEventListener('resize', updateAnchor);
-    return () => window.removeEventListener('resize', updateAnchor);
+    const updateLayout = () => {
+      setAnchorPosition(clampAnchor(target.clientPosition));
+      setIsNarrowViewport(window.innerWidth <= 600);
+    };
+    updateLayout();
+    window.addEventListener('resize', updateLayout);
+    return () => window.removeEventListener('resize', updateLayout);
   }, [target.clientPosition.x, target.clientPosition.y]);
   useEffect(() => {
     const dismiss = () => onClose('outside');
@@ -193,7 +198,7 @@ export function CanvasContextMenu(props: CanvasContextMenuProps) {
             title={item.title}
             open={open}
             trigger={[]}
-            placement="right"
+            placement={target.kind === 'node' && isNarrowViewport ? 'top' : 'right'}
             destroyOnHidden
             getPopupContainer={() => document.body}
             styles={{ root: { pointerEvents: 'none' } }}
@@ -337,6 +342,7 @@ function nodeMenuItems(
   selectedText?: string,
   linkUrl?: string,
 ): MenuProps['items'] {
+  const { onDuplicateNode } = props;
   const enabled = node.data.enabled !== false;
   const running = [
     'queued',
@@ -429,6 +435,13 @@ function nodeMenuItems(
       key: 'layout',
       label: '节点布局',
       children: [
+        ...(onDuplicateNode
+          ? [
+              menuItem('duplicate-node', CopyPlus, '复制节点', '在旁边创建副本，不触发生成', () =>
+                run(() => onDuplicateNode(node.id)),
+              ),
+            ]
+          : []),
         menuItem('center', LocateFixed, '定位并居中节点', '将视图定位到当前节点', () =>
           run(() => props.onCenterNode(node)),
         ),

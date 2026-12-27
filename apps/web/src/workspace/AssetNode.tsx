@@ -3225,6 +3225,7 @@ export function AssetNode({
           <AssetPreview
             asset={previewAsset}
             downloadNode={downloadNode}
+            inlineVideoControls={data.mediaType === 'video'}
             audioWaveform={data.mediaType === 'audio'}
             thumbnail
             className="flow-node-preview-content"

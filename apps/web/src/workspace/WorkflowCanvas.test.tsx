@@ -4387,7 +4387,7 @@ describe('WorkflowCanvas 拖动左侧 x 与底部 y 全屏对齐虚线', () => {
     });
   });
 
-  it('多选操作条展示整理按钮并触发 onArrangeSelection', async () => {
+  it('多选操作条分别按横向和纵向触发排列', async () => {
     const user = userEvent.setup();
     const onArrangeSelection = vi.fn();
     const nodes = [
@@ -4404,10 +4404,36 @@ describe('WorkflowCanvas 拖动左侧 x 与底部 y 全屏对齐虚线', () => {
     );
 
     const toolbar = screen.getByRole('toolbar', { name: '多选节点操作' });
-    const arrangeButton = within(toolbar).getByRole('button', { name: '整理选中的 2 个节点' });
-    expect(arrangeButton).toHaveTextContent('整理');
-    await user.click(arrangeButton);
-    expect(onArrangeSelection).toHaveBeenCalledOnce();
+    await user.click(within(toolbar).getByRole('button', { name: '横向排列' }));
+    await user.click(within(toolbar).getByRole('button', { name: '纵向排列' }));
+    expect(onArrangeSelection).toHaveBeenCalledTimes(2);
+    expect(onArrangeSelection).toHaveBeenNthCalledWith(1, 'horizontal');
+    expect(onArrangeSelection).toHaveBeenNthCalledWith(2, 'vertical');
+  });
+
+  it('手动适配多选节点时按工具条底边预留顶部空间', async () => {
+    const user = userEvent.setup();
+    const nodes = [
+      { ...generateNode, id: 'sel-a', selected: true },
+      { ...generateNode, id: 'sel-b', selected: true },
+      { ...generateNode, id: 'sel-c', selected: false },
+    ];
+    render(<WorkflowCanvas {...createProps({ nodes, onArrangeSelection: vi.fn() })} />);
+    const canvas = screen.getByRole('region', { name: '工作流画布' });
+    const toolbar = screen.getByRole('toolbar', { name: '多选节点操作' });
+    vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue(createMockRect(0, 64, 1440, 1136));
+    vi.spyOn(toolbar, 'getBoundingClientRect').mockReturnValue(createMockRect(400, 140, 400, 40));
+
+    const controls = document.querySelector<HTMLElement>('.react-flow__controls')!;
+    await user.click(within(controls).getByRole('button', { name: '自动适配缩放' }));
+
+    expect(reactFlowMock.fitView).toHaveBeenCalledExactlyOnceWith({
+      nodes: [{ id: 'sel-a' }, { id: 'sel-b' }],
+      padding: { x: 0.16, y: 0.16, top: '128px' },
+      maxZoom: 0.9,
+      minZoom: 0.25,
+      duration: 220,
+    });
   });
 
   it('自动适配缩放与重置 100% 优先以选中节点为中心，未选中时以全部可见节点为中心', async () => {

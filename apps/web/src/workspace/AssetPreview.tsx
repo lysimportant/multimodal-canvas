@@ -58,6 +58,7 @@ import { ImagePreviewStage } from './ImagePreviewStage';
 import { ImageComparisonCatalogContext } from './image-comparison-context';
 import { ImageComparisonPicker } from './ImageComparisonPicker';
 import { MediaPreviewPlayer, type VideoPlaybackMode } from './MediaPreviewPlayer';
+import { NodeVideoControls } from './NodeVideoControls';
 import { loadCachedFrozenVideo, MAX_CACHED_VIDEO_BYTES } from './video-recreation-frames';
 import {
   getImageThumbnailSource,
@@ -80,6 +81,8 @@ export type AssetPreviewLoadState = 'loading' | 'ready' | 'error' | 'missing';
 export type AssetPreviewProps = {
   asset: Asset;
   downloadNode?: NodeDownloadContext;
+  /** 视频节点首次播放后显示画布内播放栏。 */
+  inlineVideoControls?: boolean;
   className?: string;
   interactive?: boolean;
   mode?: AssetPreviewMode;
@@ -470,6 +473,7 @@ function useAuthenticatedAssetUrl(
 export function AssetPreview({
   asset,
   downloadNode,
+  inlineVideoControls = false,
   className = '',
   interactive = false,
   mode,
@@ -591,6 +595,7 @@ export function AssetPreview({
       key={`${asset.id}:${kind === 'video' ? asset.contentUrl : src}:${asset.latestVersion}:${reloadKey}:${kind === 'video' ? getAuthSessionGeneration() : 0}`}
       asset={asset}
       downloadNode={downloadNode}
+      inlineVideoControls={inlineVideoControls}
       kind={kind}
       src={src}
       isThumbnail={!!thumbnailSource}
@@ -1606,6 +1611,7 @@ export function AssetViewerDialog({
 function MediaArtifactPreview({
   asset,
   downloadNode,
+  inlineVideoControls,
   kind,
   src,
   isThumbnail = false,
@@ -1623,6 +1629,7 @@ function MediaArtifactPreview({
 }: {
   asset: Asset;
   downloadNode?: NodeDownloadContext;
+  inlineVideoControls: boolean;
   kind: 'image' | 'video' | 'audio';
   src: string;
   isThumbnail?: boolean;
@@ -1643,6 +1650,7 @@ function MediaArtifactPreview({
   const failedInline = loadState === 'error';
   const [viewerOpen, setViewerOpen] = useState(false);
   const [videoPlaying, setVideoPlaying] = useState(false);
+  const [videoStarted, setVideoStarted] = useState(false);
   const [requested, setRequested] = useState(false);
   const [selectedPlayback, setSelectedPlayback] = useState<VideoPlaybackMode>('preview');
   const [previewAvailable, setPreviewAvailable] = useState(false);
@@ -1702,6 +1710,8 @@ function MediaArtifactPreview({
   /** 缓存图片可能在 effect 前完成加载，复核元素状态以免重新盖上加载遮罩。 */
   const imageRef = useRef<HTMLImageElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const centralPlayButton = useRef<HTMLButtonElement>(null);
+  const focusInlinePlayback = useRef(false);
   const requestPlaybackChange = (next: VideoPlaybackMode) => {
     if (next === selectedPlayback) return;
     const video = videoRef.current;
@@ -1807,8 +1817,17 @@ function MediaArtifactPreview({
       return;
     }
     setRequested(true);
-    if (video.paused) {
+    const replay = inlineVideoControls && video.ended;
+    if (video.paused || replay) {
       setPlaybackError(undefined);
+      if (replay) {
+        try {
+          video.currentTime = 0;
+        } catch {
+          // 流不支持跳转时，由浏览器重载当前源后重播。
+        }
+        if (video.currentTime > 0 && !video.seeking) video.load();
+      }
       void video.play()?.catch((reason: unknown) => {
         if (
           videoRef.current !== video ||
@@ -1837,6 +1856,7 @@ function MediaArtifactPreview({
     event.preventDefault();
     event.stopPropagation();
     pendingPlay.current = false;
+    focusInlinePlayback.current = false;
     if (kind === 'video') setRequested(true);
     setViewerOpen(true);
   };
@@ -1914,8 +1934,13 @@ function MediaArtifactPreview({
           setRequested(true);
           setVideoPlaying(true);
           setPlaybackError(undefined);
+          if (inlineVideoControls && !videoStarted) {
+            focusInlinePlayback.current = document.activeElement === centralPlayButton.current;
+            setVideoStarted(true);
+          }
         }}
         onPause={() => setVideoPlaying(false)}
+        onEnded={() => setVideoPlaying(false)}
       />
     ) : audioWaveform ? (
       <CanvasAudioPlayer
@@ -1961,6 +1986,43 @@ function MediaArtifactPreview({
     );
   }
 
+  const showNodeVideoControls =
+    kind === 'video' && inlineVideoControls && videoStarted && !viewerOpen && loadState === 'ready';
+  const qualityButton = kind === 'video' && previewAvailable && !viewerOpen && (
+    <Button
+      type="button"
+      className="artifact-preview-quality-button nodrag nopan nowheel"
+      aria-label={actualPlayback === 'preview' ? '切换原画' : '切换轻量预览'}
+      disabled={stream.loading || cached.loading}
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={(event) => {
+        event.stopPropagation();
+        requestPlaybackChange(actualPlayback === 'preview' ? 'original' : 'preview');
+      }}
+    >
+      {stream.loading || cached.loading
+        ? '正在切换…'
+        : actualPlayback === 'preview'
+          ? '原画'
+          : '轻量'}
+    </Button>
+  );
+  const expandButton = canPreviewInDialog && (
+    <Button
+      type="button"
+      className="artifact-preview-open-button nodrag nopan nowheel"
+      aria-label={`预览${mediaKindLabel(kind)}：${asset.name}`}
+      title={`预览${mediaKindLabel(kind)}`}
+      onPointerEnter={() => {
+        if (kind === 'image') prefetchOriginalImage(resolveOriginalImageAsset(asset));
+      }}
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={openViewer}
+    >
+      <Expand className="artifact-preview-open-icon" size={24} aria-hidden="true" />
+    </Button>
+  );
+
   const capturePointer = kind !== 'audio' && (showInlineControls || useNativeVideoControls);
   return (
     <div
@@ -1972,54 +2034,43 @@ function MediaArtifactPreview({
           {playbackError}
         </Typography.Text>
       )}
-      {kind === 'video' && controls && !videoPlaying && loadState === 'ready' && (
-        <Button
-          type="button"
-          className="artifact-preview-play-button nodrag nopan nowheel"
-          aria-label="播放视频"
-          title="播放视频"
-          onPointerDown={(event) => event.stopPropagation()}
-          onClick={(event) => {
-            event.stopPropagation();
-            toggleVideoPlayback();
-          }}
+      {kind === 'video' &&
+        controls &&
+        !videoPlaying &&
+        loadState === 'ready' &&
+        (!inlineVideoControls || (!videoStarted && !viewerOpen)) && (
+          <Button
+            type="button"
+            ref={centralPlayButton}
+            className="artifact-preview-play-button nodrag nopan nowheel"
+            aria-label="播放视频"
+            title="播放视频"
+            onPointerDown={(event) => event.stopPropagation()}
+            onClick={(event) => {
+              event.stopPropagation();
+              toggleVideoPlayback();
+            }}
+          >
+            <span aria-hidden="true" className="artifact-preview-play-icon" />
+          </Button>
+        )}
+      {showNodeVideoControls ? (
+        <NodeVideoControls
+          videoRef={videoRef}
+          playing={videoPlaying}
+          focusPlayback={focusInlinePlayback.current}
+          onTogglePlayback={toggleVideoPlayback}
         >
-          <span aria-hidden="true" className="artifact-preview-play-icon" />
-        </Button>
-      )}
-      {kind === 'video' && previewAvailable && !viewerOpen && (
-        <Button
-          type="button"
-          className="artifact-preview-quality-button nodrag nopan nowheel"
-          aria-label={actualPlayback === 'preview' ? '切换原画' : '切换轻量预览'}
-          disabled={stream.loading || cached.loading}
-          onPointerDown={(event) => event.stopPropagation()}
-          onClick={(event) => {
-            event.stopPropagation();
-            requestPlaybackChange(actualPlayback === 'preview' ? 'original' : 'preview');
-          }}
-        >
-          {stream.loading || cached.loading
-            ? '正在切换…'
-            : actualPlayback === 'preview'
-              ? '原画'
-              : '轻量'}
-        </Button>
-      )}
-      {canPreviewInDialog && (
-        <Button
-          type="button"
-          className="artifact-preview-open-button nodrag nopan nowheel"
-          aria-label={`预览${mediaKindLabel(kind)}：${asset.name}`}
-          title={`预览${mediaKindLabel(kind)}`}
-          onPointerEnter={() => {
-            if (kind === 'image') prefetchOriginalImage(resolveOriginalImageAsset(asset));
-          }}
-          onPointerDown={(event) => event.stopPropagation()}
-          onClick={openViewer}
-        >
-          <Expand className="artifact-preview-open-icon" size={24} aria-hidden="true" />
-        </Button>
+          {qualityButton}
+          {expandButton}
+        </NodeVideoControls>
+      ) : (
+        (!inlineVideoControls || !viewerOpen) && (
+          <>
+            {qualityButton}
+            {expandButton}
+          </>
+        )
       )}
       {canPreviewInDialog && viewerOpen && (
         <AssetViewerDialog

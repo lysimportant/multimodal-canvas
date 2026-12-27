@@ -454,16 +454,18 @@ export function arrangeCanvasNodes(
   };
 }
 
+export type SelectionLayoutDirection = 'horizontal' | 'vertical';
+
 /**
- * 仅整理当前选中的节点并按其原左上角锚点原地排序排布；未选中节点位置与引用保持不变。
- * 选中节点之间存在连线时按上下游从左到右排列，否则按原位置从上到下、从左到右网格排列（每行最多 5 个）。
- * 若选中节点属于已有分组，则自动扩充对应分组外框以包裹整理后的成员。
+ * 从选区原左上角开始，按内部依赖层级排列成一行或一列，同层保持原视觉顺序。
+ * 未选节点及分组归属保持原样，组框扩展到允许的最大尺寸。
  */
 export function arrangeSelectedCanvasNodes(
   nodes: AssetFlowNode[],
   selectedIds: ReadonlySet<string>,
   groups: CanvasGroup[],
   edges: readonly FlowEdge[] = [],
+  direction: SelectionLayoutDirection = 'horizontal',
 ): { nodes: AssetFlowNode[]; groups: CanvasGroup[] } {
   const selectedNodes = nodes.filter((node) => selectedIds.has(node.id));
   if (selectedNodes.length < 2) return { nodes, groups };
@@ -475,48 +477,55 @@ export function arrangeSelectedCanvasNodes(
     anchorY = Math.min(anchorY, node.position.y);
   }
 
-  const orderedSelectedNodes = [...selectedNodes].sort(
+  const { levels } = dependencyLevels(selectedNodes, edges);
+  selectedNodes.sort(
     (a, b) =>
+      levels.get(a.id)! - levels.get(b.id)! ||
       Math.round((a.position.y - anchorY) / 120) - Math.round((b.position.y - anchorY) / 120) ||
       a.position.x - b.position.x ||
       a.position.y - b.position.y ||
       a.id.localeCompare(b.id),
   );
-  const internalEdges = edges.filter(
-    (edge) => selectedIds.has(edge.source) && selectedIds.has(edge.target),
-  );
-  const components = connectedComponents(orderedSelectedNodes, internalEdges);
-  const { levels, outgoing } = dependencyLevels(orderedSelectedNodes, internalEdges);
-  const sections = separateConnectedNodes(orderedSelectedNodes, components);
-  const layout = measureBlocks(
-    sections,
-    Math.min(MAX_COLUMNS, orderedSelectedNodes.length),
-    levels,
-    outgoing,
-  );
+
+  const horizontal = direction === 'horizontal';
+  const axis = horizontal ? 'width' : 'height';
+  const gap = horizontal ? COLUMN_GAP : ROW_GAP;
+  const fallback = horizontal ? DEFAULT_FLOW_NODE_WIDTH : DEFAULT_FLOW_NODE_HEIGHT;
+  const positions = new Map<string, AssetFlowNode['position']>();
+  let offset = 0;
+  for (const node of selectedNodes) {
+    positions.set(
+      node.id,
+      horizontal ? { x: anchorX + offset, y: anchorY } : { x: anchorX, y: anchorY + offset },
+    );
+    offset += nodeDimension(node[axis], node.measured?.[axis], fallback) + gap;
+  }
 
   const nextNodes = nodes.map((node) => {
-    if (!selectedIds.has(node.id)) return node;
-    const local = layout.positions.get(node.id);
-    if (!local) return node;
-    const nextX = anchorX + local.x;
-    const nextY = anchorY + local.y;
-    return node.position.x === nextX && node.position.y === nextY
+    const position = positions.get(node.id);
+    return !position || (node.position.x === position.x && node.position.y === position.y)
       ? node
-      : { ...node, position: { x: nextX, y: nextY } };
+      : { ...node, position };
   });
   const resolvedNodes = nextNodes.every((node, index) => node === nodes[index]) ? nodes : nextNodes;
   const nodeById = new Map(resolvedNodes.map((node) => [node.id, node]));
 
   const nextGroups = groups.map((group) => {
-    if (!group.nodeIds.some((id) => selectedIds.has(id))) return group;
     let updated = group;
     for (const id of group.nodeIds) {
       if (!selectedIds.has(id)) continue;
       const member = nodeById.get(id);
       if (member) updated = expandGroupToFitNode(updated, member);
     }
-    return updated;
+    if (updated === group) return group;
+    const width = Math.min(updated.width, CANVAS_GROUP_MAX_SIZE);
+    const height = Math.min(updated.height, CANVAS_GROUP_MAX_SIZE);
+    return width === group.width &&
+      height === group.height &&
+      updated.position.x === group.position.x &&
+      updated.position.y === group.position.y
+      ? group
+      : { ...updated, width, height };
   });
   const resolvedGroups = nextGroups.every((group, index) => group === groups[index])
     ? groups

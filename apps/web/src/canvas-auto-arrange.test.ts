@@ -3,6 +3,7 @@ import {
   CANVAS_GROUP_MAX_SIZE,
   CANVAS_GROUP_MIN_SIZE,
   CANVAS_GROUP_NODE_LIMIT,
+  canvasDocumentSchema,
   canvasGroupSchema,
   type CanvasGroup,
 } from '@multimodal-canvas/domain';
@@ -12,6 +13,7 @@ import {
   CANVAS_GROUP_PADDING,
   DEFAULT_FLOW_NODE_HEIGHT,
   DEFAULT_FLOW_NODE_WIDTH,
+  toCanvasDocument,
   type AssetFlowNode,
   type FlowEdge,
 } from './canvas-utils';
@@ -763,4 +765,78 @@ describe('arrangeSelectedCanvasNodes', () => {
       arranged.nodes[1].position.x + 200,
     );
   });
+
+  it.each([
+    { direction: 'horizontal', positions: [-100, 160, 400, 720, 780 + DEFAULT_FLOW_NODE_WIDTH] },
+    { direction: 'vertical', positions: [0, 180, 380, 610, 910] },
+  ] as const)('$direction 把混合大小的分叉与孤立节点排成直线', ({ direction, positions }) => {
+    const isolated = node(0, { position: { x: 220, y: 20 } });
+    const source = node(1, {
+      position: { x: 600, y: 490 },
+      width: 180,
+      height: 120,
+      measured: { width: 999, height: 999 },
+    });
+    const left = node(2, {
+      position: { x: 100, y: 160 },
+      width: undefined,
+      height: undefined,
+      measured: { width: 260, height: 150 },
+    });
+    const right = node(3, { position: { x: 300, y: 170 }, width: undefined, height: 220 });
+    const target = node(4, { position: { x: -100, y: 0 } });
+    const outside = node(5, { position: { x: -1000, y: -1000 } });
+    const nodes = [target, right, outside, isolated, source, left];
+    const selectedIds = new Set([isolated.id, source.id, left.id, right.id, target.id]);
+    const edges = [edge(1, 3), edge(1, 2), edge(3, 4), edge(2, 4), edge(5, 0), edge(3, 5)];
+
+    const arranged = arrangeSelectedCanvasNodes(nodes, selectedIds, [], edges, direction);
+    expect(arranged.nodes.map((entry) => entry.id)).toEqual(nodes.map((entry) => entry.id));
+    expect(arranged.nodes[2]).toBe(outside);
+    const positionById = new Map(arranged.nodes.map((entry) => [entry.id, entry.position]));
+    for (const [index, value] of positions.entries()) {
+      expect(positionById.get(`node-${index}`)).toEqual(
+        direction === 'horizontal' ? { x: value, y: 0 } : { x: -100, y: value },
+      );
+    }
+    expect(
+      arrangeSelectedCanvasNodes(arranged.nodes, selectedIds, [], edges, direction).nodes,
+    ).toBe(arranged.nodes);
+  });
+
+  it.each([
+    { direction: 'horizontal', axis: 'x', dimension: 'width', stride: 260 },
+    { direction: 'vertical', axis: 'y', dimension: 'height', stride: 180 },
+  ] as const)(
+    '$direction 不折行或截断超过 500 个所选节点',
+    ({ direction, axis, dimension, stride }) => {
+      const nodes = Array.from({ length: CANVAS_GROUP_NODE_LIMIT + 1 }, (_, index) =>
+        node(index, { position: { x: index, y: 0 } }),
+      );
+      const selectedIds = new Set(nodes.map((entry) => entry.id));
+      const memberIds = nodes.slice(0, CANVAS_GROUP_NODE_LIMIT).map((entry) => entry.id);
+      const groups = [group('long-selection', memberIds, { position: { x: -24, y: -24 } })];
+
+      const arranged = arrangeSelectedCanvasNodes(nodes, selectedIds, groups, [], direction);
+      expect(arranged.nodes.map((entry) => entry.position)).toEqual(
+        nodes.map((_, index) => ({ x: 0, y: 0, [axis]: index * stride })),
+      );
+      expect(arranged.groups[0][dimension]).toBe(CANVAS_GROUP_MAX_SIZE);
+      expect(arranged.groups[0].nodeIds).toBe(memberIds);
+      expect(canvasGroupSchema.safeParse(arranged.groups[0]).success).toBe(true);
+      expect(
+        canvasDocumentSchema.safeParse(toCanvasDocument(arranged.nodes, [], 1, arranged.groups))
+          .success,
+      ).toBe(true);
+      const repeated = arrangeSelectedCanvasNodes(
+        arranged.nodes,
+        selectedIds,
+        arranged.groups,
+        [],
+        direction,
+      );
+      expect(repeated.nodes).toBe(arranged.nodes);
+      expect(repeated.groups).toBe(arranged.groups);
+    },
+  );
 });

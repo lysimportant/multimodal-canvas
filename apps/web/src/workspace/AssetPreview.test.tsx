@@ -679,6 +679,117 @@ describe('AssetPreview', () => {
     expect(screen.queryByRole('button', { name: '播放视频' })).not.toBeInTheDocument();
   });
 
+  it('节点视频从中央播放切换到底栏，并可更新进度、拖动、静音和暂停恢复', async () => {
+    const { container } = render(
+      <AssetPreview
+        asset={makeAsset({
+          mediaType: 'video',
+          mimeType: 'video/mp4',
+          contentUrl: 'data:video/mp4;base64,AA==',
+        })}
+        mode="content"
+        inlineVideoControls
+      />,
+    );
+    const video = container.querySelector('video')!;
+    const play = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    const pause = vi.fn();
+    let paused = true;
+    let ended = false;
+    Object.defineProperties(video, {
+      duration: { value: 10 },
+      paused: { get: () => paused },
+      ended: { get: () => ended },
+      play: { value: play },
+      pause: { value: pause },
+    });
+    fireEvent.loadedMetadata(video);
+
+    expect(video).not.toHaveAttribute('controls');
+    expect(container.querySelector('.node-video-controls')).not.toBeInTheDocument();
+    const initialPlay = screen.getByRole('button', { name: '播放视频' });
+    expect(initialPlay).toHaveClass('artifact-preview-play-button');
+    await userEvent.click(initialPlay);
+    expect(play).toHaveBeenCalledTimes(1);
+    paused = false;
+    fireEvent.play(video);
+
+    const controls = container.querySelector<HTMLElement>('.node-video-controls')!;
+    const toolbar = within(controls);
+    const progress = toolbar.getByRole('slider', { name: '视频播放进度' });
+    const time = controls.querySelector('.node-video-time');
+    expect(progress).toBeEnabled();
+    expect(progress).toHaveAttribute('max', '10');
+    expect(time).toHaveTextContent('0:00 / 0:10');
+    expect(screen.queryByRole('button', { name: '播放视频' })).not.toBeInTheDocument();
+    expect(toolbar.getByRole('button', { name: '暂停视频' })).toHaveFocus();
+
+    video.currentTime = 3;
+    fireEvent.timeUpdate(video);
+    expect(progress).toHaveValue('3');
+    expect(time).toHaveTextContent('0:03 / 0:10');
+    fireEvent.change(progress, { target: { value: '7' } });
+    expect(video.currentTime).toBe(7);
+    fireEvent.seeked(video);
+    expect(progress).toHaveValue('7');
+    expect(time).toHaveTextContent('0:07 / 0:10');
+
+    expect(video.muted).toBe(true);
+    await userEvent.click(toolbar.getByRole('button', { name: '取消静音' }));
+    expect(video.muted).toBe(false);
+    await userEvent.click(toolbar.getByRole('button', { name: '静音' }));
+    expect(video.muted).toBe(true);
+    expect(toolbar.getByRole('button', { name: '取消静音' })).toBeInTheDocument();
+
+    await userEvent.click(toolbar.getByRole('button', { name: '暂停视频' }));
+    expect(pause).toHaveBeenCalledTimes(1);
+    paused = true;
+    fireEvent.pause(video);
+    expect(container.querySelector('.artifact-preview-play-button')).not.toBeInTheDocument();
+    expect(progress).toHaveValue('7');
+    await userEvent.click(toolbar.getByRole('button', { name: '播放视频' }));
+    expect(play).toHaveBeenCalledTimes(2);
+    paused = false;
+    fireEvent.play(video);
+    expect(toolbar.getByRole('button', { name: '暂停视频' })).toBeInTheDocument();
+    paused = true;
+    ended = true;
+    video.currentTime = 10;
+    fireEvent.ended(video);
+    await userEvent.click(toolbar.getByRole('button', { name: '播放视频' }));
+    expect(play).toHaveBeenCalledTimes(3);
+    expect(video.currentTime).toBe(0);
+  });
+
+  it('节点视频没有有效时长时禁用拖动，并在元数据到达后恢复进度条', () => {
+    const { container } = render(
+      <AssetPreview
+        asset={makeAsset({
+          mediaType: 'video',
+          mimeType: 'video/mp4',
+          contentUrl: 'data:video/mp4;base64,AA==',
+        })}
+        mode="content"
+        inlineVideoControls
+      />,
+    );
+    const video = container.querySelector('video')!;
+    let duration = Infinity;
+    Object.defineProperty(video, 'duration', { get: () => duration });
+    fireEvent.play(video);
+
+    const controls = container.querySelector<HTMLElement>('.node-video-controls')!;
+    const progress = within(controls).getByRole('slider', { name: '视频播放进度' });
+    expect(progress).toBeDisabled();
+    expect(controls.querySelector('.node-video-time')).toHaveTextContent('0:00 / 0:00');
+
+    duration = 75;
+    fireEvent.loadedMetadata(video);
+    expect(progress).toBeEnabled();
+    expect(progress).toHaveAttribute('max', '75');
+    expect(controls.querySelector('.node-video-time')).toHaveTextContent('0:00 / 1:15');
+  });
+
   it('preserves compact resource-card sizing hooks on the shell and media', () => {
     const { container } = render(
       <AssetPreview
@@ -726,6 +837,9 @@ describe('AssetPreview', () => {
     fireEvent.click(screen.getByRole('button', { name: '关闭预览' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     expect(screen.getByRole('button', { name: '播放视频' })).toBeInTheDocument();
+    fireEvent.play(video!);
+    expect(container.querySelector('.node-video-controls')).not.toBeInTheDocument();
+    expect(screen.queryByRole('slider', { name: '视频播放进度' })).not.toBeInTheDocument();
     fireEvent.error(video!);
     expect(await screen.findByRole('alert')).toHaveTextContent('视频加载失败');
     expect(videoStates).toContain('error');

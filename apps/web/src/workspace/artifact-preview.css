@@ -348,6 +348,137 @@
   pointer-events: none;
 }
 
+.artifact-preview-video-shell > .node-video-controls {
+  background: linear-gradient(transparent, rgb(0 0 0 / 54%) 18%, rgb(0 0 0 / 86%));
+  color: #fff;
+  display: grid;
+  inset: auto 0 0;
+  padding: 0 8px 4px;
+  pointer-events: auto;
+  position: absolute;
+  z-index: 2;
+}
+
+.artifact-preview-video-shell .node-video-seek {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  border-radius: 3px;
+  cursor: pointer;
+  height: var(--node-video-seek-height, 18px);
+  margin: 0;
+  min-width: 0;
+  padding: 0;
+  pointer-events: auto;
+  touch-action: none;
+  width: 100%;
+}
+
+.node-video-seek::-webkit-slider-runnable-track {
+  background: linear-gradient(
+    to right,
+    #fff var(--played, 0%),
+    rgb(255 255 255 / 42%) var(--played, 0%)
+  );
+  border-radius: 999px;
+  height: 4px;
+}
+
+.node-video-seek::-webkit-slider-thumb {
+  appearance: none;
+  background: #fff;
+  border: 1px solid rgb(0 0 0 / 55%);
+  border-radius: 50%;
+  box-sizing: border-box;
+  height: 12px;
+  margin-top: -4px;
+  width: 12px;
+}
+
+.node-video-seek::-moz-range-track {
+  background: rgb(255 255 255 / 42%);
+  border-radius: 999px;
+  height: 4px;
+}
+
+.node-video-seek::-moz-range-progress {
+  background: #fff;
+  border-radius: 999px;
+  height: 4px;
+}
+
+.node-video-seek::-moz-range-thumb {
+  background: #fff;
+  border: 1px solid rgb(0 0 0 / 55%);
+  border-radius: 50%;
+  box-sizing: border-box;
+  height: 12px;
+  width: 12px;
+}
+
+.artifact-preview-video-shell .node-video-seek:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.artifact-preview-video-shell .node-video-actions {
+  align-items: center;
+  display: flex;
+  gap: 3px;
+  height: var(--node-video-action-height, 30px);
+  min-width: 0;
+}
+
+.node-video-time {
+  flex: 1 1 auto;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.artifact-preview-video-shell .node-video-actions > button {
+  align-items: center;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  box-shadow: none;
+  color: #fff;
+  display: inline-flex;
+  flex: 0 0 auto;
+  font-size: 11px;
+  height: 100%;
+  inset: auto;
+  justify-content: center;
+  min-width: var(--node-video-action-height, 30px);
+  opacity: 1;
+  padding: 0 5px;
+  pointer-events: auto;
+  position: static;
+  width: auto;
+}
+
+.artifact-preview-video-shell .node-video-actions > button > svg {
+  height: 16px;
+  width: 16px;
+}
+
+.artifact-preview-video-shell .node-video-actions > button:enabled:hover {
+  background: rgb(255 255 255 / 20%);
+  border-color: transparent;
+  color: #fff;
+}
+
+.artifact-preview-video-shell .node-video-actions > button:disabled {
+  opacity: 0.65;
+}
+
+.artifact-preview-video-shell :is(.node-video-seek, .node-video-actions > button):focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: -2px;
+}
+
 .artifact-preview-audio-shell {
   padding: 10px;
 }

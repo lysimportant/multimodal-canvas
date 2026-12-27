@@ -117,10 +117,11 @@ async function fulfillMedia(
 
 /**
  * 安装登录、画布和私有资源 Mock；未声明的写请求及外部地址一律拒绝并记为错误。
- * @param page 只用于本次 PC Web 验收的独立页面。
+ * @param page 只用于本次 Web 验收的独立页面。
  * @param kind 要展示的媒体类型。
  * @param failedAttempts 哪些授权代次返回 503；同一代次的 Range 请求保持相同结果。
  * @param withPreview 是否为冻结视频签发轻量播放地址。
+ * @param nodeWidth 画布节点的初始宽度。
  * @returns 请求、授权和错误证据，不产生真实 API、生成或素材写入。
  */
 async function installFixture(
@@ -128,6 +129,7 @@ async function installFixture(
   kind: 'image' | 'video' | 'audio',
   failedAttempts: number[],
   withPreview = false,
+  nodeWidth = 360,
 ): Promise<PreviewFixture> {
   const asset: Asset = {
     id: `recovery-${kind}`,
@@ -151,7 +153,7 @@ async function installFixture(
         id: 'recovery-node',
         type: kind,
         position: { x: 320, y: 220 },
-        width: 360,
+        width: nodeWidth,
         height: 260,
         data: {
           createdAt: project.createdAt,
@@ -191,6 +193,7 @@ async function installFixture(
     fixture.errors.push('console: ' + message.text());
   });
   await page.addInitScript(() => {
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
     localStorage.setItem(
       'multimodal-canvas:auth-session',
       JSON.stringify({
@@ -270,7 +273,8 @@ async function installFixture(
       return json({
         url: signedUrl,
         ...(playbackPath ? { playback: 'preview' } : {}),
-        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        // 签发时间与页面的模拟时钟保持一致，快进后新签的地址仍有完整有效期。
+        expiresAt: new Date((await page.evaluate(() => Date.now())) + 60_000).toISOString(),
       });
     }
     if (
@@ -394,6 +398,84 @@ function expectIsolated(fixture: PreviewFixture): void {
 }
 
 for (const width of [1440, 390]) {
+  test(`节点播放栏可暂停、定位和切换画质，操作不拖动画布（${width}）`, async ({ page }, info) => {
+    await page.setViewportSize({ width, height: 844 });
+    const fixture = await installFixture(page, 'video', [], true);
+    await page.goto(`/projects/${project.id}`);
+    const node = page.locator('.react-flow__node[data-id="recovery-node"]');
+    const media = node.locator('video');
+    const play = node.getByRole('button', { name: '播放视频', exact: true });
+    const pause = node.getByRole('button', { name: '暂停视频', exact: true });
+    const seek = node.getByRole('slider', { name: '视频播放进度' });
+    const bar = node.locator('.node-video-controls');
+    await expect(media).toHaveAttribute('poster', /^blob:/);
+    await expect(bar).toHaveCount(0);
+    expect(fixture.authorizations).toHaveLength(0);
+    await play.click();
+    await expectDecodedMedia(media, 'video');
+    await expect(seek).toBeEnabled();
+    await expect
+      .poll(() => seek.evaluate((s: HTMLInputElement) => s.valueAsNumber))
+      .toBeGreaterThan(0);
+    await pause.click();
+    await expect(media).toHaveJSProperty('paused', true);
+    await expect(bar.locator('.node-video-time')).toHaveText(/\d+:\d\d\s*\/\s*\d+:\d\d/);
+    const before = await node.boundingBox();
+    await bar.locator('.node-video-time').click();
+    await expect(page.locator('.node-quick-editor:visible')).toHaveCount(0);
+    const rect = (await seek.boundingBox())!;
+    const duration = await media.evaluate((el: HTMLVideoElement) => el.duration);
+    const at = (fraction: number) => rect.x + rect.width * fraction;
+    const center = rect.y + rect.height / 2;
+    await page.mouse.click(at(0.25), center);
+    await expect
+      .poll(() => media.evaluate((el: HTMLVideoElement) => el.currentTime / el.duration))
+      .toBeCloseTo(0.25, 1);
+    await page.mouse.move(at(0.25), center);
+    await page.mouse.down();
+    await page.mouse.move(at(0.7), center, { steps: 8 });
+    await page.mouse.up();
+    const position = await media.evaluate((el: HTMLVideoElement) => el.currentTime);
+    expect(position / duration).toBeCloseTo(0.7, 1);
+    await seek.press('ArrowLeft');
+    await expect
+      .poll(() => media.evaluate((el: HTMLVideoElement) => el.currentTime))
+      .toBeLessThan(position);
+    const pausedAt = await media.evaluate((el: HTMLVideoElement) => el.currentTime);
+    await node.getByRole('button', { name: '取消静音', exact: true }).click();
+    await expect(media).toHaveJSProperty('muted', false);
+    await node.getByRole('button', { name: '静音', exact: true }).click();
+    await expect(media).toHaveJSProperty('muted', true);
+    const bounds = (await bar.boundingBox())!;
+    const summary = await node.locator('.flow-node-input-summary').boundingBox();
+    if (summary) expect(summary.y + summary.height).toBeLessThanOrEqual(bounds.y + 1);
+    expect(await bar.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    await node.screenshot({ path: info.outputPath('node-controls.png'), animations: 'disabled' });
+    await node.getByRole('button', { name: '切换原画', exact: true }).click();
+    await expect(media).toHaveAttribute('src', /\/content\?/);
+    await expectDecodedMedia(media, 'video');
+    await expect
+      .poll(() => media.evaluate((el: HTMLVideoElement) => el.currentTime))
+      .toBeCloseTo(pausedAt, 1);
+    await expect(media).toHaveJSProperty('paused', true);
+    expect(await node.boundingBox()).toEqual(before);
+    await expect(page.locator('.node-quick-editor:visible')).toHaveCount(0);
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await play.click();
+    await expect(media).toHaveJSProperty('paused', false);
+    await expect
+      .poll(() => media.evaluate((el: HTMLVideoElement) => el.currentTime))
+      .toBeGreaterThan(pausedAt);
+    await expect(media).toHaveJSProperty('ended', true);
+    await play.click();
+    await expect(media).toHaveJSProperty('paused', false);
+    await expect
+      .poll(() => media.evaluate((el: HTMLVideoElement) => el.currentTime))
+      .toBeLessThan(pausedAt);
+    expect(fixture.authorizations).toHaveLength(2);
+    expectIsolated(fixture);
+  });
+
   test(`轻量视频仅在手动切换后请求原画，保留进度（${width}）`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 });
     const fixture = await installFixture(page, 'video', [], true);
@@ -439,6 +521,11 @@ for (const width of [1440, 390]) {
     expect(await video.evaluate((el: HTMLVideoElement) => el.paused)).toBe(true);
     await viewer.getByRole('button', { name: '关闭预览', exact: true }).click();
     await expect(node.locator('video')).toHaveAttribute('src', /\/content\?/);
+    const slider = node.getByRole('slider', { name: '视频播放进度' });
+    await expect
+      .poll(() => slider.evaluate((el: HTMLInputElement) => el.valueAsNumber))
+      .toBeCloseTo(position, 1);
+    await expect(node.getByRole('button', { name: '播放视频', exact: true })).toBeVisible();
     expect(fixture.authorizations.map((r) => r.body)).toEqual([
       { version: frozenVersion, playback: 'preview' },
       { version: frozenVersion },
@@ -450,6 +537,37 @@ for (const width of [1440, 390]) {
     expectIsolated(fixture);
   });
 }
+
+test.describe('触屏视频节点', () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+  test('窄节点可触控定位、展开和返回', async ({ page }, info) => {
+    const fixture = await installFixture(page, 'video', [], true, 240);
+    await page.goto(`/projects/${project.id}`);
+    const node = page.locator('.react-flow__node[data-id="recovery-node"]');
+    const media = node.locator('video');
+    await node.getByRole('button', { name: '播放视频', exact: true }).tap();
+    await expectDecodedMedia(media, 'video');
+    await node.getByRole('button', { name: '暂停视频', exact: true }).tap();
+    await expect(media).toHaveJSProperty('paused', true);
+    const seek = node.getByRole('slider', { name: '视频播放进度' });
+    const rect = (await seek.boundingBox())!;
+    await page.touchscreen.tap(rect.x + rect.width * 0.6, rect.y + rect.height / 2);
+    await expect
+      .poll(() => media.evaluate((el: HTMLVideoElement) => el.currentTime / el.duration))
+      .toBeCloseTo(0.6, 1);
+    const bar = node.locator('.node-video-controls');
+    expect(await bar.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    await node.screenshot({ path: info.outputPath('touch-controls.png'), animations: 'disabled' });
+    await node.getByRole('button', { name: /^预览视频：/ }).tap();
+    const viewer = page.getByRole('dialog', { name: fixture.asset.name, exact: true });
+    await expect(bar).toHaveCount(0);
+    await viewer.getByRole('button', { name: '关闭预览', exact: true }).tap();
+    await expect(seek).toBeEnabled();
+    await expect(page.locator('.node-quick-editor:visible')).toHaveCount(0);
+    expect(fixture.authorizations).toHaveLength(1);
+    expectIsolated(fixture);
+  });
+});
 
 test('PC 视频签名失败后代理恢复，过期后弹窗复用缓冲并实际播放与定位，不撑大节点', async ({
   page,

@@ -181,3 +181,45 @@ test('整理三节点分叉将父节点放在第一列并居中于第二列的�
   expect(fixture.errors).toEqual([]);
   expect(errors).toEqual([]);
 });
+
+test('多选横竖排列保存全部节点位置，并能撤销回横向排列', async ({ page, baseURL }) => {
+  const nodeCount = 12;
+  const fixture = await installFixture(page, baseURL, {
+    nodes: nodeCount,
+    imageNodes: 0,
+    sidebarImages: 0,
+  });
+  await page.addInitScript(() => {
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
+  });
+  await page.goto('/projects/' + project.id);
+  await expect(page.locator('.react-flow__node')).toHaveCount(nodeCount);
+
+  const canvas = page.locator('.canvas-area');
+  await canvas.focus();
+  await page.keyboard.press('Control+a');
+  const toolbar = page.getByRole('toolbar', { name: '多选节点操作' });
+  await expect(toolbar).toContainText(`已选中 ${nodeCount} 个节点`);
+
+  const savedPositions = () => fixture.canvas().nodes.map((node) => node.position);
+  const savedLayout = () => {
+    const positions = savedPositions();
+    return {
+      nodes: positions.length,
+      columns: new Set(positions.map(({ x }) => x)).size,
+      rows: new Set(positions.map(({ y }) => y)).size,
+    };
+  };
+  await toolbar.getByRole('button', { name: '横向排列', exact: true }).click();
+  await expect.poll(savedLayout).toEqual({ nodes: nodeCount, columns: nodeCount, rows: 1 });
+  const horizontalPositions = savedPositions();
+
+  await toolbar.getByRole('button', { name: '纵向排列', exact: true }).click();
+  await expect.poll(savedLayout).toEqual({ nodes: nodeCount, columns: 1, rows: nodeCount });
+
+  await canvas.focus();
+  await page.keyboard.press('Control+z');
+  await expect.poll(savedPositions).toEqual(horizontalPositions);
+  expect(fixture.counts().blockedRequests).toBe(0);
+  expect(fixture.errors).toEqual([]);
+});

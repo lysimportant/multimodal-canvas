@@ -84,6 +84,7 @@ async function installFixture(page: Page, source: CanvasDocument = initialCanvas
     if (message.type() === 'error') errors.push(message.text());
   });
   await page.addInitScript(() => {
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
     localStorage.setItem(
       'multimodal-canvas:auth-session',
       JSON.stringify({
@@ -123,6 +124,8 @@ async function installFixture(page: Page, source: CanvasDocument = initialCanvas
       errors.push('组验收拒绝未声明写入：' + request.method() + ' ' + path);
       return route.fulfill({ status: 403, body: '禁止验收之外的写入' });
     }
+    if (request.method() === 'GET' && path === '/v1/account/newapi')
+      return json(route, { account: { status: 'unlinked', groups: [], links: {} } });
     if (path.endsWith('/events'))
       return route.fulfill({ contentType: 'text/event-stream', body: ': ready\n\n' });
     if (path === '/v1/projects') return json(route, { projects: [project] });
@@ -377,6 +380,45 @@ for (const viewport of [
     expect(after.y - before.y).toBeCloseTo(20, 0);
     await save(page);
     expect(fixture.canvas().groups).toHaveLength(2);
+    expect(fixture.errors).toEqual([]);
+  });
+}
+
+for (const viewport of [
+  { width: 1920, height: 1080 },
+  { width: 768, height: 950 },
+]) {
+  test(`${viewport.width} 右键复制节点后可单次撤销`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    const fixture = await installFixture(page);
+    const original = initialCanvas.nodes[0]!;
+    const nodes = page.locator('.react-flow__node');
+    const selected = page.locator('.react-flow__node.selected');
+    await nodes.filter({ hasText: original.data.label }).click({ button: 'right' });
+
+    const menu = page.getByRole('menu', { name: `${original.data.label}节点操作` });
+    await menu.getByRole('menuitem', { name: '复制节点', exact: true }).click();
+    await expect(menu).toHaveCount(0);
+    await expect(nodes).toHaveCount(initialCanvas.nodes.length + 1);
+    await expect(selected).toHaveCount(1);
+
+    await save(page);
+    const initialIds = initialCanvas.nodes.map((node) => node.id);
+    const copiedNodes = fixture.canvas().nodes.filter((node) => !initialIds.includes(node.id));
+    expect(copiedNodes).toHaveLength(1);
+    const [copy] = copiedNodes;
+    expect(copy).toMatchObject({
+      type: 'text',
+      data: { prompt: original.data.prompt },
+      position: { x: original.position.x + 48, y: original.position.y + 48 },
+    });
+    await expect(selected).toHaveAttribute('data-id', copy!.id);
+
+    await page.locator('.canvas-area').focus();
+    await page.keyboard.press('Control+z');
+    await expect(nodes).toHaveCount(initialCanvas.nodes.length);
+    await save(page);
+    expect(fixture.canvas().nodes.map((node) => node.id)).toEqual(initialIds);
     expect(fixture.errors).toEqual([]);
   });
 }

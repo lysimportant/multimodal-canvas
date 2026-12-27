@@ -17,6 +17,7 @@ import {
   type Connection,
   type ConnectionLineComponentProps,
   type FinalConnectionState,
+  type FitViewOptions,
   type InternalNode,
   type IsValidConnection,
   type OnConnectStart,
@@ -27,7 +28,18 @@ import {
   type OnNodesChange,
   type NodeProps,
 } from '@xyflow/react';
-import { FileText, Group, LayoutGrid, Maximize2, Minus, Plus, Trash2, Upload } from 'lucide-react';
+import {
+  ArrowLeftRight,
+  ArrowUpDown,
+  FileText,
+  Group,
+  LayoutGrid,
+  Maximize2,
+  Minus,
+  Plus,
+  Trash2,
+  Upload,
+} from 'lucide-react';
 import { createPortal } from 'react-dom';
 import {
   memo,
@@ -61,6 +73,7 @@ import type {
 } from '@multimodal-canvas/domain';
 import { isVideoUpscaleModel, portRoles, videoImageRolesForMode } from '@multimodal-canvas/domain';
 import type { CanvasTheme } from '../state/workspace-preferences';
+import type { SelectionLayoutDirection } from '../canvas-auto-arrange';
 import type { AssetFlowNode, FlowEdge } from '../canvas-utils';
 import { getNewNodeDimensions } from '../canvas-utils';
 import { isNodeInViewport } from './viewport-visibility';
@@ -428,6 +441,7 @@ export type WorkflowCanvasProps = {
   /** 带入口标记的生成回调；缺省时保持旧的 onRunNode 参数契约。 */
   onRunNodeWithTrigger?: (node: AssetFlowNode, target?: NodeRunTarget, trigger?: string) => void;
   onStopNode?: NodeStopHandler;
+  onDuplicateNode?: (nodeId: string) => void;
   /** App owns graph history and persistence, so deletion is handed back to it. */
   onDeleteNode?: (nodeId: string) => void;
   /** 删除当前多选中的画布节点（由 App 统一确认并处理关联素材）。 */
@@ -483,8 +497,8 @@ export type WorkflowCanvasProps = {
   ) => void;
   /** 整理全部节点，由 App 原子更新布局与历史。 */
   onArrangeNodes?: () => void;
-  /** 整理当前多选节点，由 App 原子更新布局与历史。 */
-  onArrangeSelection?: () => void;
+  /** 按指定方向排列当前多选节点，由 App 原子更新布局与历史。 */
+  onArrangeSelection?: (direction: SelectionLayoutDirection) => void;
   /** 装载完成且至少有两个节点时允许整理。 */
   canArrangeNodes?: boolean;
   /** 整组移动或缩放前记录一次历史。 */
@@ -598,6 +612,7 @@ function WorkflowCanvasSession({
   onRunNode,
   onRunNodeWithTrigger,
   onStopNode,
+  onDuplicateNode,
   onDeleteNode,
   onDeleteSelection,
   nodeContentHandlers,
@@ -730,6 +745,7 @@ function WorkflowCanvasSession({
   /** 复刻节点先聚焦并允许拖动，连续第二次点击同一节点才打开编辑窗口。 */
   const focusedRecreationNodeRef = useRef<string | null>(null);
   const canvasAreaRef = useRef<HTMLElement>(null);
+  const selectionToolbarRef = useRef<HTMLDivElement>(null);
   /** 画布相对 React Flow 容器的屏幕边界，移动帧只读缓存，单位为 CSS 像素。 */
   const canvasBoundsRef = useRef<CanvasViewportBounds | null>(null);
   /** 视口动画期间只切换装饰层，不广播 React 状态或改变节点几何。 */
@@ -1618,9 +1634,26 @@ function WorkflowCanvasSession({
     if (typeof fitView !== 'function') return;
     const targetNodes = resolveZoomTargetNodes(nodeActionsRef.current.nodes);
     if (targetNodes.length === 0) return;
+    let padding: FitViewOptions['padding'] = FLOW_FIT_VIEW_OPTIONS.padding;
+    const canvas = canvasAreaRef.current;
+    const selectionToolbar = selectionToolbarRef.current;
+    if (targetNodes.length > 1 && canvas && selectionToolbar) {
+      const canvasRect = canvas.getBoundingClientRect();
+      const toolbarRect = selectionToolbar.getBoundingClientRect();
+      const toolbarBottom = toolbarRect.bottom - canvasRect.top;
+      if (canvasRect.height > 0 && toolbarRect.height > 0 && toolbarBottom > 0) {
+        // 矮视口最多预留一半高度，避免工具条留白挤占全部节点显示空间。
+        const top = Math.min(Math.ceil(toolbarBottom + 12), Math.floor(canvasRect.height / 2));
+        padding = {
+          x: FLOW_FIT_VIEW_OPTIONS.padding,
+          y: FLOW_FIT_VIEW_OPTIONS.padding,
+          top: `${top}px`,
+        };
+      }
+    }
     void fitView({
       nodes: targetNodes.map((node) => ({ id: node.id })),
-      padding: 0.16,
+      padding,
       maxZoom: AUTO_FOCUS_MAX_ZOOM,
       minZoom: FIT_VIEW_MIN_ZOOM,
       duration: 220,
@@ -2430,29 +2463,47 @@ function WorkflowCanvasSession({
         !referenceTargetId &&
         (onArrangeSelection || onCreateGroup || onDeleteSelection) && (
           <div
+            ref={selectionToolbarRef}
             className="canvas-selection-bar nodrag nopan nowheel"
             role="toolbar"
             aria-label="多选节点操作"
             onPointerDown={(event) => event.stopPropagation()}
           >
-            <span>已选中 {selectedResourceNodes.length} 个节点</span>
+            <span className="canvas-selection-bar-count">
+              <span>已选中 </span>
+              {selectedResourceNodes.length}
+              <span> 个节点</span>
+            </span>
             {onArrangeSelection && (
-              <Button
-                type="button"
-                className="canvas-selection-bar-btn"
-                aria-label={`整理选中的 ${selectedResourceNodes.length} 个节点`}
-                title="整理并排序选中的节点（可撤销）"
-                onClick={onArrangeSelection}
-              >
-                <LayoutGrid size={14} aria-hidden="true" />
-                <span>整理</span>
-              </Button>
+              <>
+                <Button
+                  type="button"
+                  className="canvas-selection-bar-btn"
+                  aria-label="横向排列"
+                  title="横向排列选中的节点（可撤销）"
+                  onClick={() => onArrangeSelection('horizontal')}
+                >
+                  <ArrowLeftRight size={14} aria-hidden="true" />
+                  <span>横向排列</span>
+                </Button>
+                <Button
+                  type="button"
+                  className="canvas-selection-bar-btn"
+                  aria-label="纵向排列"
+                  title="纵向排列选中的节点（可撤销）"
+                  onClick={() => onArrangeSelection('vertical')}
+                >
+                  <ArrowUpDown size={14} aria-hidden="true" />
+                  <span>纵向排列</span>
+                </Button>
+              </>
             )}
             {onCreateGroup && (
               <Button
                 type="button"
-                className="canvas-selection-bar-btn"
+                className="canvas-selection-bar-btn canvas-selection-bar-btn-compact"
                 aria-label={`为选中的 ${selectedResourceNodes.length} 个节点新建分组`}
+                title="新建分组"
                 onClick={onCreateGroup}
               >
                 <Group size={14} aria-hidden="true" />
@@ -2462,8 +2513,9 @@ function WorkflowCanvasSession({
             {onDeleteSelection && (
               <Button
                 type="button"
-                className="canvas-selection-bar-btn is-danger"
+                className="canvas-selection-bar-btn canvas-selection-bar-btn-compact is-danger"
                 aria-label={`删除选中的 ${selectedResourceNodes.length} 个节点`}
+                title="删除选中的节点"
                 onClick={onDeleteSelection}
               >
                 <Trash2 size={14} aria-hidden="true" />
@@ -2770,6 +2822,7 @@ function WorkflowCanvasSession({
           runControlStore={nodeRunControlStore}
           onCenterNode={handleCenterNode}
           onNodeEnabledChange={onNodeEnabledChange}
+          onDuplicateNode={onDuplicateNode}
           onDeleteNode={(nodeId) => onDeleteNode?.(nodeId)}
           onDeleteSelection={onDeleteSelection}
           onAddGenerateNode={onAddGenerateNode}
