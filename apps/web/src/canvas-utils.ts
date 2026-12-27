@@ -899,13 +899,12 @@ export function pasteCanvasClipboard(
 /**
  * 为粘贴出来的节点生成新的提及身份。
  *
- * 提及 ID 只在单个提示词文档内定位，但复制节点仍应得到新的身份，避免
- * 编辑器、撤销记录或后续导出把复制品误认为原节点的提及。旧节点没有
- * 结构化文档时保持原有数据不变。
+ * 普通提及在复制后获得新的身份。视频复刻保留模板 ID，供运行时校验冻结引用。
+ * 旧节点没有结构化文档时保留原有数据。
  *
  * @param data 待复制的节点数据。
  * @param createId 生成唯一后缀的函数，测试和调用方可注入稳定实现。
- * @returns 保留原字段并替换提及 ID 的节点数据。
+ * @returns 保留原字段并替换普通提及 ID 的节点数据。
  */
 function remapPromptMentionIds(
   data: AssetFlowNode['data'],
@@ -918,7 +917,8 @@ function remapPromptMentionIds(
     promptDocument: {
       ...document,
       blocks: document.blocks.map((block) =>
-        block.type === 'mention'
+        block.type === 'mention' &&
+        !(data.videoRecreation && block.mentionId.startsWith('recreation_'))
           ? { ...block, mentionId: `mention_copy_${createId()}` }
           : { ...block },
       ),

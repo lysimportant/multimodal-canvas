@@ -5624,9 +5624,18 @@ function WorkspaceAppContent({
 
   const duplicateCanvasNode = useCallback(
     (nodeId: string) => {
-      const node = nodesRef.current.find((candidate) => candidate.id === nodeId);
+      const currentNodes = nodesRef.current;
+      const node = currentNodes.find((candidate) => candidate.id === nodeId);
       if (!node) return;
-      pasteClipboardIntoCanvas(copyCanvasSelection([node], [], nodeId), '复制节点');
+      const nodeIds = new Set(currentNodes.map((candidate) => candidate.id));
+      // 画布内复制可引用原来源节点，系统剪贴板仍只携带选区内的边。
+      const incomingEdges = edgesRef.current
+        .filter(
+          (edge) => edge.target === nodeId && edge.source !== nodeId && nodeIds.has(edge.source),
+        )
+        .map((edge) => ({ ...edge, selected: false }));
+      const clipboard = copyCanvasSelection([node], [], nodeId);
+      pasteClipboardIntoCanvas({ ...clipboard, edges: incomingEdges }, '复制节点');
     },
     [pasteClipboardIntoCanvas],
   );

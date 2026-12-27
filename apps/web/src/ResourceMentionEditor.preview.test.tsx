@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 import * as auth from './auth-client';
+import { INLINE_REFERENCE, readInlinePrompt } from './InlinePromptInput';
 import { ResourceMentionEditor } from './ResourceMentionEditor';
 import { clearImageThumbnailCache } from './workspace/image-thumbnail-cache';
 
@@ -67,6 +68,187 @@ afterEach(() => {
 });
 
 describe('资源引用的悬浮展示与版本缩略图', () => {
+  it('旧副本没有入边时，五项固定资料和重复提及按原顺序显示，目录外首项复用同版画布素材', async () => {
+    const images = [
+      imageAsset,
+      ...[2, 3, 4, 5].map((i) => ({ ...imageAsset, id: `ref-${i}`, name: `图片${i}` })),
+    ];
+    const refs = images.map(({ id, name }) => ({
+      id: `connected:source:source-${id}:${id}`,
+      assetId: id,
+      name,
+      assetVersion: 1,
+      mediaType: 'image' as const,
+      attached: true,
+    }));
+    const onDocumentChange = vi.fn();
+    render(
+      <ResourceMentionEditor
+        nodeId="node_copy_detached"
+        assets={images.slice(1)}
+        canvasAssets={[
+          { ...imageAsset, assetVersion: 2, name: '同一素材的其他版本' },
+          { ...imageAsset, assetVersion: 1, sourceNodeId: 'image-source' },
+        ]}
+        resourceRefs={refs}
+        onDocumentChange={onDocumentChange}
+        promptDocument={{
+          version: 1,
+          blocks: [...refs, refs[0]!].map((ref, index) => ({
+            type: 'mention',
+            mentionId: `mention_copy_${index}`,
+            assetId: ref.assetId,
+            assetVersion: ref.assetVersion,
+            mediaType: ref.mediaType,
+            label: ref.name,
+            inline: true,
+          })),
+        }}
+      />,
+    );
+    const editor = screen.getByRole('textbox');
+    const cards = screen.getAllByRole('article');
+    expect(cards.map((card) => card.dataset.resourceKey)).toEqual(
+      refs.map((ref) => JSON.stringify([ref.assetId, ref.assetVersion])),
+    );
+    await waitFor(() => expect(editor.querySelectorAll('img[src^="blob:"]')).toHaveLength(6));
+    for (const card of cards) {
+      expect(card.querySelector('img')).toHaveAttribute('src', 'blob:mention-preview-thumbnail');
+    }
+    expect(
+      vi
+        .mocked(auth.apiFetch)
+        .mock.calls.map(([url]) => String(url))
+        .sort(),
+    ).toEqual(
+      images
+        .map(({ id }) => `http://localhost:3000/v1/assets/${id}/versions/1/derivatives/thumbnail`)
+        .sort(),
+    );
+    await userEvent.click(screen.getByRole('button', { name: '预览并命名 参考图' }));
+    const dialog = await screen.findByRole('dialog', { name: '资源预览' });
+    await waitFor(() => expect(within(dialog).getByRole('img')).toBeInTheDocument());
+    expect(onDocumentChange).not.toHaveBeenCalled();
+  });
+
+  it('无连线和同版元数据的独立资料只请求固定版缩略图，不能用新版填充原图详情', async () => {
+    const reference = {
+      id: 'attached-first',
+      assetId: imageAsset.id,
+      assetVersion: 3,
+      name: imageAsset.name,
+      mediaType: imageAsset.mediaType,
+      attached: true,
+    };
+    render(
+      <ResourceMentionEditor
+        nodeId="node_copy_frozen"
+        assets={[]}
+        canvasAssets={[{ ...imageAsset, assetVersion: 9 }]}
+        resourceRefs={[reference]}
+        promptDocument={{
+          version: 1,
+          blocks: [
+            {
+              type: 'mention',
+              mentionId: 'first',
+              assetId: imageAsset.id,
+              assetVersion: 3,
+              label: imageAsset.name,
+              mediaType: 'image',
+              inline: true,
+            },
+          ],
+        }}
+      />,
+    );
+    for (const container of [screen.getByRole('textbox'), screen.getByRole('article')]) {
+      await waitFor(() =>
+        expect(container.querySelector('img')).toHaveAttribute(
+          'src',
+          'blob:mention-preview-thumbnail',
+        ),
+      );
+    }
+    await userEvent.click(screen.getByRole('button', { name: '预览并命名 参考图' }));
+    const dialog = await screen.findByRole('dialog', { name: '资源预览' });
+    expect(dialog.querySelector('.resource-mention-media-icon')).toBeInTheDocument();
+    expect(auth.apiFetch).toHaveBeenCalledTimes(1);
+    expect(auth.apiFetch).toHaveBeenCalledWith(
+      'http://localhost:3000/v1/assets/mention-preview-image/versions/3/derivatives/thumbnail',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+  });
+
+  it.each([403, 404])('独立资料小图返回 %i 时不请求最新版或原图', async (status) => {
+    vi.mocked(auth.apiFetch).mockResolvedValue(new Response(null, { status }));
+    render(
+      <ResourceMentionEditor
+        nodeId="detached-only"
+        resourceRefs={[
+          {
+            id: 'attached',
+            assetId: imageAsset.id,
+            assetVersion: 4,
+            mediaType: 'image',
+            name: imageAsset.name,
+            attached: true,
+          },
+        ]}
+      />,
+    );
+    await screen.findByText(new RegExp(`缩略图读取失败.*${status}`));
+    expect(auth.apiFetch).toHaveBeenCalledTimes(1);
+    expect(auth.apiFetch).toHaveBeenCalledWith(
+      'http://localhost:3000/v1/assets/mention-preview-image/versions/4/derivatives/thumbnail',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+  });
+
+  it('归档和明确无权访问的引用不能通过画布同版来源恢复预览', async () => {
+    const refs = ['archived', 'forbidden'].map((id) => ({
+      id,
+      assetId: id,
+      name: id,
+      mediaType: 'image' as const,
+      attached: true,
+      assetVersion: 1,
+    }));
+    render(
+      <ResourceMentionEditor
+        nodeId="unavailable"
+        assets={[{ ...imageAsset, id: 'archived', status: 'archived' }]}
+        canvasAssets={refs.map((ref) => ({ ...imageAsset, id: ref.assetId, assetVersion: 1 }))}
+        resourceRefs={refs}
+        promptDocument={{
+          version: 1,
+          blocks: refs.map((ref) => ({
+            type: 'mention',
+            mentionId: ref.id,
+            assetId: ref.assetId,
+            assetVersion: 1,
+            label: ref.name,
+            mediaType: 'image',
+            inline: true,
+            ...(ref.id === 'forbidden'
+              ? { placeholder: true, placeholderReason: 'forbidden' as const }
+              : {}),
+          })),
+        }}
+      />,
+    );
+    expect(screen.getAllByRole('article')).toHaveLength(2);
+    for (const card of screen.getAllByRole('article')) expect(card).toHaveClass('is-missing');
+    expect(
+      screen.getByRole('textbox').querySelectorAll('.resource-mention-media-icon'),
+    ).toHaveLength(2);
+    await userEvent.click(screen.getByRole('button', { name: '预览并命名 forbidden' }));
+    const dialog = await screen.findByRole('dialog', { name: '资源预览' });
+    expect(dialog.querySelector('.resource-mention-media-icon')).toBeInTheDocument();
+    expect(auth.apiFetch).not.toHaveBeenCalled();
+  });
+
   it.each([
     { mediaType: 'image', mimeType: 'image/png', tag: 'img' },
     { mediaType: 'video', mimeType: 'video/mp4', tag: 'video' },
@@ -163,7 +345,9 @@ describe('资源引用的悬浮展示与版本缩略图', () => {
     expect(within(card).getByLabelText('引用顺序 1')).toHaveTextContent('1');
     expect(within(card).getByRole('button', { name: '删除 声音' })).toBeEnabled();
     expect(within(editor).getByRole('img', { name: '音频' })).toBeInTheDocument();
-    expect(editor.textContent).toBe('');
+    // 原子末尾有输入法保护字符，正文中只能读到一个引用，不能混入编号文字。
+    expect(editor.textContent).toBe('\u200B');
+    expect(readInlinePrompt(editor)).toBe(INLINE_REFERENCE);
     expect(screen.queryByText('Audio1')).not.toBeInTheDocument();
     expect(auth.apiFetch).not.toHaveBeenCalled();
   });
@@ -214,14 +398,22 @@ describe('资源引用的悬浮展示与版本缩略图', () => {
     await waitFor(() =>
       expect(hover.querySelector('img')).toHaveAttribute('src', 'blob:mention-preview-thumbnail'),
     );
-    await user.type(editor, ' @');
-    const option = await screen.findByRole('option', { name: /参考图/ });
-    await waitFor(() =>
-      expect(option.querySelector('img')).toHaveAttribute('src', 'blob:mention-preview-thumbnail'),
-    );
     expect(auth.apiFetch).toHaveBeenCalledTimes(1);
     expect(auth.apiFetch).toHaveBeenCalledWith(
       'http://localhost:3000/v1/assets/mention-preview-image/versions/1/derivatives/thumbnail',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    // 合并选择器同时展示节点的 v1 和目录的 v9；仅新增一次 v9 小图请求。
+    await user.type(editor, ' @');
+    const option = await screen.findByRole('option', { name: /参考图.*v1\b/ });
+    expect(option.querySelector('img')).toHaveAttribute('src', 'blob:mention-preview-thumbnail');
+    const latest = await screen.findByRole('option', { name: /参考图.*v9\b/ });
+    await waitFor(() =>
+      expect(latest.querySelector('img')).toHaveAttribute('src', 'blob:mention-preview-thumbnail'),
+    );
+    expect(auth.apiFetch).toHaveBeenCalledTimes(2);
+    expect(auth.apiFetch).toHaveBeenLastCalledWith(
+      'http://localhost:3000/v1/assets/mention-preview-image/versions/9/derivatives/thumbnail',
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     await user.keyboard('{Escape}');
@@ -233,10 +425,16 @@ describe('资源引用的悬浮展示与版本缩略图', () => {
         'http://localhost:3000/v1/assets/mention-preview-image/versions/1/content?access_token=synthetic',
       ),
     );
-    expect(auth.apiFetch).toHaveBeenCalledTimes(2);
-    expect(auth.apiFetch).toHaveBeenLastCalledWith(
+    // 详情申请展示地址，并为大图查看器预热同一个冻结版本。
+    expect(auth.apiFetch).toHaveBeenCalledTimes(4);
+    expect(auth.apiFetch).toHaveBeenNthCalledWith(
+      3,
       'http://localhost:3000/v1/assets/mention-preview-image/access-url',
       expect.objectContaining({ method: 'POST', body: JSON.stringify({ version: 1 }) }),
+    );
+    expect(auth.apiFetch).toHaveBeenLastCalledWith(
+      'http://localhost:3000/v1/assets/mention-preview-image/versions/1/content',
+      expect.objectContaining({ cache: 'force-cache' }),
     );
   });
 

@@ -67,6 +67,7 @@ import {
 import { createPromptMentionId } from './resource-mention-sync';
 import { ReferenceResourceDialog } from './ReferenceResourceDialog';
 import { AssetPreview } from './workspace/AssetPreview';
+import { getImageThumbnailSource } from './workspace/image-thumbnail-cache';
 import { CameraCaptureDialog } from './workspace/CameraCaptureDialog';
 import { useMobileWorkspace } from './workspace/MobileWorkspacePanel';
 import {
@@ -102,7 +103,7 @@ export type ResourceMentionEditorProps = {
 
   /** 画布连到当前节点的资源，进入上方资源条。 */
   connectedAssets?: readonly ConnectedPromptAsset[];
-  /** 当前画布上其他可用节点的资源，在 `@` 搜索框中仅次于节点资源优先展示。 */
+  /** 当前画布上其他可用节点的资源，用于 `@` 搜索和已固定引用的展示。 */
   canvasAssets?: readonly ConnectedPromptAsset[];
   /** 连续添加参考资料模式的受控状态；只改变入口外观，不在编辑器内添加连线。 */
   referencePickActive?: boolean;
@@ -504,6 +505,37 @@ export function ResourceMentionEditor({
     () => collectCanvasSearchEntries(canvasAssets, assets),
     [canvasAssets, assets],
   );
+  // 只为展示补全固定版本，不能把画布上的其他素材添加到本节点的执行输入。
+  const canvasPreviews = useMemo(() => {
+    const previews = new Map<string, ConnectedPromptAsset>();
+    for (const asset of canvasAssets) {
+      if (asset.assetVersion === undefined) continue;
+      const key = resourceIdentity(asset.id, asset.assetVersion);
+      if (!previews.has(key)) previews.set(key, asset);
+    }
+    return previews;
+  }, [canvasAssets]);
+  const attachedPreviewKeys = useMemo(
+    () =>
+      new Set(
+        resourceRefs
+          .filter(
+            (ref) => ref.attached && ref.mediaType === 'image' && ref.assetVersion !== undefined,
+          )
+          .map((ref) => resourceIdentity(ref.assetId, ref.assetVersion)),
+      ),
+    [resourceRefs],
+  );
+  const archivedPreviewIds = useMemo(() => {
+    const archived = new Set<string>();
+    for (const asset of assets) {
+      if (asset.status === 'archived' || asset.archivedAt) archived.add(asset.id);
+    }
+    for (const asset of [...connectedAssets, ...canvasAssets]) {
+      if (asset.status === 'archived') archived.add(asset.id);
+    }
+    return archived;
+  }, [assets, connectedAssets, canvasAssets]);
   const pickerQuery = searchQuery ?? trigger?.query ?? '';
   const query = pickerQuery.trim().toLocaleLowerCase();
   const precedingSegment =
@@ -1528,17 +1560,29 @@ export function ResourceMentionEditor({
     const entries = nodeSearchEntries.map((entry) => {
       // 仅投影引用条/预览的标题；搜索、正文提及和实际资产名称沿用既有规则。
       const name = promptResourceRowName(entry.name, connectedByKey.get(entry.key));
-      return {
-        key: entry.key,
+      const identity = {
         assetId: entry.asset.id,
         assetVersion: entry.assetVersion,
         mediaType: entry.asset.mediaType,
+      };
+      const matches = ({ mention }: MentionRange) =>
+        mention.assetId === identity.assetId &&
+        mention.assetVersion === identity.assetVersion &&
+        mention.mediaType === identity.mediaType;
+      const mention = mentionRanges.find(matches)?.mention;
+      const asset = mergeCanvasPreview(entry.asset, canvasPreviews.get(entry.key));
+      return {
+        key: entry.key,
+        ...identity,
         name,
-        asset: entry.asset,
-        mentionId: mentionRanges.find(
-          (range) =>
-            resourceIdentity(range.mention.assetId, range.mention.assetVersion) === entry.key,
-        )?.mention.mentionId,
+        asset,
+        mentionId: mention?.mentionId,
+        unavailableReason: getMentionUnavailableReason(
+          mention ?? retainedMentions.find(matches)?.mention ?? identity,
+          asset,
+          archivedPreviewIds,
+        ),
+        allowFrozenThumbnail: attachedPreviewKeys.has(entry.key),
       };
     });
     if (imageLabels) {
@@ -1556,7 +1600,17 @@ export function ResourceMentionEditor({
     return entries.sort(
       (left, right) => (order.get(left.key) ?? Infinity) - (order.get(right.key) ?? Infinity),
     );
-  }, [nodeSearchEntries, connectedAssets, mentionRanges, resourceRefs, imageLabels]);
+  }, [
+    nodeSearchEntries,
+    connectedAssets,
+    canvasPreviews,
+    attachedPreviewKeys,
+    archivedPreviewIds,
+    mentionRanges,
+    retainedMentions,
+    resourceRefs,
+    imageLabels,
+  ]);
 
   /**
    * 只回传完整资源条的新顺序，等待父层保存；不修改正文或提前更新序号。
@@ -1936,13 +1990,7 @@ export function ResourceMentionEditor({
         {stripItems.map((item, index) => {
           const imageReference = imageLabels?.get(item.key);
           const order = imageReference?.index ?? index + 1;
-          const mention = mentionRanges.find(
-            (range) => range.mention.mentionId === item.mentionId,
-          )?.mention;
-          const resolvedAsset = item.asset;
-          const unavailableReason = mention
-            ? getMentionUnavailableReason(mention, resolvedAsset as Asset | undefined)
-            : undefined;
+          const { unavailableReason } = item;
           return (
             <div
               key={item.key}
@@ -2019,15 +2067,12 @@ export function ResourceMentionEditor({
                   setResourceNameError(null);
                 }}
               >
-                {canPreviewMentionAsset(resolvedAsset) && !unavailableReason ? (
-                  <MentionPreview
-                    asset={resolvedAsset as Asset}
-                    mediaType={item.mediaType}
-                    thumbnail
-                  />
-                ) : (
-                  <MentionMediaIcon mediaType={item.mediaType} />
-                )}
+                <MentionPreview
+                  asset={unavailableReason ? undefined : item.asset}
+                  mediaType={item.mediaType}
+                  allowFrozenThumbnail={item.allowFrozenThumbnail}
+                  thumbnail
+                />
               </UiButton>
               <span className="resource-mention-thumb-order" aria-label={`引用顺序 ${order}`}>
                 {order}
@@ -2134,8 +2179,15 @@ export function ResourceMentionEditor({
           value={text}
           resetKey={inputResetKey}
           atoms={mentionRanges.map(({ mention, start }) => {
-            const asset = resolveMentionAsset(mention, assets, connectedAssets);
             const key = resourceIdentity(mention.assetId, mention.assetVersion);
+            const resolved = mergeCanvasPreview(
+              resolveMentionAsset(mention, assets, connectedAssets),
+              canvasPreviews.get(key),
+            );
+            const asset = getMentionUnavailableReason(mention, resolved, archivedPreviewIds)
+              ? undefined
+              : resolved;
+            const allowFrozenThumbnail = attachedPreviewKeys.has(key);
             const imageLabel =
               mention.inline && !mention.executionOnly ? imageLabels?.get(key)?.label : undefined;
             return {
@@ -2163,6 +2215,7 @@ export function ResourceMentionEditor({
                         asset={asset}
                         mediaType={mention.mediaType}
                         className="resource-mention-hover-preview"
+                        allowFrozenThumbnail={allowFrozenThumbnail}
                         thumbnail
                       />
                     </div>
@@ -2174,7 +2227,12 @@ export function ResourceMentionEditor({
                     aria-description={imageLabel ?? referenceLabels?.get(key)?.join(' / ')}
                     data-image-label={imageLabel}
                   >
-                    <MentionPreview asset={asset} mediaType={mention.mediaType} thumbnail />
+                    <MentionPreview
+                      asset={asset}
+                      mediaType={mention.mediaType}
+                      allowFrozenThumbnail={allowFrozenThumbnail}
+                      thumbnail
+                    />
                   </span>
                 </Popover>
               ),
@@ -2273,7 +2331,7 @@ export function ResourceMentionEditor({
           >
             <DialogTitle>资源预览</DialogTitle>
             <div className={`resource-mention-dialog-preview is-${dialogItem.mediaType}`}>
-              {canPreviewMentionAsset(dialogItem.asset) ? (
+              {!dialogItem.unavailableReason && canPreviewMentionAsset(dialogItem.asset) ? (
                 <AssetPreview asset={dialogItem.asset as Asset} mode="content" />
               ) : (
                 <MentionMediaIcon mediaType={dialogItem.mediaType} />
@@ -2824,10 +2882,12 @@ function canPreviewMentionAsset(
 }
 
 function getMentionUnavailableReason(
-  mention: PromptMention,
-  asset: Asset | undefined,
+  mention: Pick<PromptMention, 'assetId' | 'placeholder' | 'placeholderReason'>,
+  asset: ConnectedPromptAsset | undefined,
+  archivedPreviewIds?: ReadonlySet<string>,
 ): { code: string; label: string } | undefined {
-  if (asset?.status === 'archived') return { code: 'archived', label: '资源已归档' };
+  if (asset?.status === 'archived' || archivedPreviewIds?.has(mention.assetId))
+    return { code: 'archived', label: '资源已归档' };
   const labels: Record<string, string> = {
     not_found: '资源不可用',
     forbidden: '无权访问资源',
@@ -2840,9 +2900,20 @@ function getMentionUnavailableReason(
     const code = mention.placeholderReason ?? 'not_found';
     return { code, label: labels[code] ?? '资源不可用' };
   }
+  if (asset?.versionUnavailable) return { code: 'version_missing', label: '版本不可用' };
   if (asset) return undefined;
   const code = 'not_found';
   return { code, label: labels[code] ?? '资源不可用' };
+}
+
+/** 同版本画布元数据只补充预览，沿用已解析的内容路径。 */
+function mergeCanvasPreview(
+  asset: ConnectedPromptAsset | undefined,
+  canvas: ConnectedPromptAsset | undefined,
+): ConnectedPromptAsset | undefined {
+  if (!asset || !canvas || canvas.mediaType !== asset.mediaType) return asset;
+  if (canvas.versionUnavailable) return { ...asset, versionUnavailable: true };
+  return canvas.mimeType && !asset.mimeType ? { ...asset, mimeType: canvas.mimeType } : asset;
 }
 
 /**
@@ -2859,7 +2930,9 @@ function resolveMentionAsset(
     connectedAssets.find(
       (item) => item.id === mention.assetId && item.assetVersion === mention.assetVersion,
     ) ??
-    connectedAssets.find((item) => item.id === mention.assetId);
+    (mention.assetVersion === undefined
+      ? connectedAssets.find((item) => item.id === mention.assetId)
+      : undefined);
   if (!asset) {
     // 分页目录未加载不等于引用已失效；冻结身份可继续引用，访问权限仍由 API 校验。
     if (mention.assetVersion === undefined || mention.placeholder || mention.placeholderReason)
@@ -2908,20 +2981,44 @@ function MentionPreview({
   mediaType,
   className = 'resource-mention-preview',
   thumbnail = false,
+  allowFrozenThumbnail = false,
 }: {
   asset: SearchEntry['asset'] | undefined;
   mediaType: MediaType;
   className?: string;
   thumbnail?: boolean;
+  allowFrozenThumbnail?: boolean;
 }) {
   if (mediaType === 'audio') return <MentionMediaIcon mediaType={mediaType} />;
-  if (!canPreviewMentionAsset(asset)) return <MentionMediaIcon mediaType={mediaType} />;
+  if (!asset) return <MentionMediaIcon mediaType={mediaType} />;
+  let previewAsset = asset;
+  if (!canPreviewMentionAsset(asset)) {
+    const version = asset.assetVersion;
+    if (
+      allowFrozenThumbnail &&
+      thumbnail &&
+      mediaType === 'image' &&
+      asset.mediaType === 'image' &&
+      !asset.mimeType &&
+      asset.status !== 'archived' &&
+      !asset.versionUnavailable &&
+      version !== undefined &&
+      Number.isSafeInteger(version) &&
+      version > 0 &&
+      asset.contentUrl === resultAssetContentUrl(asset.id, version) &&
+      getImageThumbnailSource(asset as Asset)?.immutable
+    ) {
+      // 仅衍生图可直接按冻结路径鉴权读取，空 MIME 不写回引用或用于原图详情。
+      previewAsset = { ...asset, mimeType: '' };
+    } else return <MentionMediaIcon mediaType={mediaType} />;
+  }
   const preview = (
     <AssetPreview
-      asset={asset as Asset}
+      asset={previewAsset as Asset}
       mode="compact"
       className={className}
       thumbnail={thumbnail && mediaType === 'image'}
+      mediaClickPreviewEnabled={false}
     />
   );
   return mediaType === 'video' && className === 'resource-mention-preview' ? (

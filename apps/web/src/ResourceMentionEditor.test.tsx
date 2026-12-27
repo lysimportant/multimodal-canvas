@@ -323,7 +323,12 @@ describe('ResourceMentionEditor', () => {
     expect(screen.getAllByRole('option')).toHaveLength(4);
   });
 
-  it('上传与添加参考资料入口前置，受控高亮并在缺少回调时隐藏', async () => {
+  it('手机端上传与添加参考资料入口前置，受控高亮并在缺少回调时隐藏', async () => {
+    const matchMedia = window.matchMedia.bind(window);
+    vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+      ...matchMedia(query),
+      matches: query === '(max-width: 600px)',
+    }));
     const user = userEvent.setup();
     const onReferencePickToggle = vi.fn();
     const view = render(

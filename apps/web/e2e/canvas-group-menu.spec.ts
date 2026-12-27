@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
-import type { CanvasDocument } from '@multimodal-canvas/domain';
+import type { Asset, CanvasDocument } from '@multimodal-canvas/domain';
 
 /** 专用画布使用隔离接口，不连接供应商。 */
 const project = {
@@ -8,6 +8,11 @@ const project = {
   createdAt: '2026-09-17T10:00:00.000Z',
   updatedAt: '2026-09-17T10:00:00.000Z',
 };
+const referenceImageVersion = 2;
+const referenceImagePng = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  'base64',
+);
 /** 媒体类型不同的两个组成员以及一个组外节点。 */
 const initialCanvas: CanvasDocument = {
   revision: 1,
@@ -62,7 +67,11 @@ async function json(route: Route, body: unknown) {
 }
 
 /** 安装可保存并刷新恢复的隔离画布，记录未声明请求与页面错误。 */
-async function installFixture(page: Page, source: CanvasDocument = initialCanvas) {
+async function installFixture(
+  page: Page,
+  source: CanvasDocument = initialCanvas,
+  assets: Asset[] = [],
+) {
   const baseURL = test.info().project.use.baseURL;
   if (
     !baseURL ||
@@ -117,6 +126,25 @@ async function installFixture(page: Page, source: CanvasDocument = initialCanvas
         },
       });
     if (path === '/v1/prompt-skills') return json(route, { skills: [] });
+    for (const asset of assets) {
+      const assetPath = `/v1/assets/${asset.id}`;
+      const versions = [referenceImageVersion, asset.latestVersion];
+      if (request.method() === 'POST' && path === `${assetPath}/access-url`) {
+        const version = request.postDataJSON()?.version ?? asset.latestVersion;
+        if (versions.includes(version))
+          return json(route, { url: `${assetPath}/versions/${version}/content` });
+      }
+      if (
+        request.method() === 'GET' &&
+        versions.some((version) =>
+          [
+            `${assetPath}/versions/${version}/content`,
+            `${assetPath}/versions/${version}/derivatives/thumbnail`,
+          ].includes(path),
+        )
+      )
+        return route.fulfill({ contentType: 'image/png', body: referenceImagePng });
+    }
     if (
       !['GET', 'HEAD'].includes(request.method()) &&
       !(request.method() === 'PATCH' && path === `/v1/projects/${project.id}/canvas`)
@@ -137,7 +165,7 @@ async function installFixture(page: Page, source: CanvasDocument = initialCanvas
     }
     if (path.endsWith('/models/defaults')) return json(route, { defaults: {} });
     if (path.endsWith('/runs')) return json(route, { runs: [] });
-    if (path === '/v1/assets') return json(route, { assets: [] });
+    if (path === '/v1/assets') return json(route, { assets });
     if (path === '/v1/settings/ai')
       return json(route, {
         settings: { defaultModels: {}, timeoutMs: 900_000 },
@@ -147,7 +175,9 @@ async function installFixture(page: Page, source: CanvasDocument = initialCanvas
     return route.fulfill({ status: 404, body: '未声明的验收接口' });
   });
   await page.goto(`/projects/${project.id}`);
-  await expect(page.locator('.react-flow__node')).toHaveCount(3, { timeout: 60_000 });
+  await expect(page.locator('.react-flow__node')).toHaveCount(source.nodes.length, {
+    timeout: 60_000,
+  });
   return { errors, canvas: () => canvas };
 }
 
@@ -422,6 +452,125 @@ for (const viewport of [
     expect(fixture.errors).toEqual([]);
   });
 }
+
+test('右键复制保留有序入边和固定引用，保存后单次撤销恢复原图', async ({ page }) => {
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  const source = structuredClone(initialCanvas);
+  const textNode = source.nodes[0]!;
+  const imageNode = source.nodes[1]!;
+  const original = source.nodes[2]!;
+  const downstream = {
+    ...structuredClone(textNode),
+    id: 'duplicate-downstream',
+    position: { x: 1180, y: 180 },
+  };
+  source.nodes.push(downstream);
+  const asset: Asset = {
+    id: 'duplicate-reference-image',
+    name: '合成参考图.png',
+    mediaType: 'image',
+    mimeType: 'image/png',
+    sizeBytes: referenceImagePng.byteLength,
+    status: 'ready',
+    latestVersion: 5,
+    contentUrl: '/v1/assets/duplicate-reference-image/versions/5/content',
+    tags: [],
+  };
+  Object.assign(imageNode.data, {
+    mode: 'source',
+    assetId: asset.id,
+    mimeType: asset.mimeType,
+    contentUrl: `/v1/assets/${asset.id}/versions/${referenceImageVersion}/content`,
+  });
+  const mention = {
+    type: 'mention',
+    mentionId: 'duplicate-reference-before-copy',
+    assetId: asset.id,
+    assetVersion: referenceImageVersion,
+    mediaType: 'image',
+    label: '固定参考图',
+    inline: true,
+  } as const;
+  original.data.promptDocument = { version: 1, blocks: [mention] };
+  original.data.resourceRefs = [
+    {
+      id: `connected:source:${imageNode.id}:${asset.id}`,
+      assetId: asset.id,
+      assetVersion: referenceImageVersion,
+      mediaType: 'image',
+      name: mention.label,
+    },
+  ];
+  const inboundEdges = [
+    {
+      id: 'duplicate-image-input',
+      sourceNodeId: imageNode.id,
+      sourceHandle: 'output:image',
+      targetNodeId: original.id,
+      targetHandle: 'input:referenceImage',
+      order: 0,
+    },
+    {
+      id: 'duplicate-text-input',
+      sourceNodeId: textNode.id,
+      sourceHandle: 'output:text',
+      targetNodeId: original.id,
+      targetHandle: 'input:prompt',
+      order: 1,
+    },
+  ];
+  source.edges = [
+    ...inboundEdges,
+    {
+      id: 'duplicate-video-output',
+      sourceNodeId: original.id,
+      sourceHandle: 'output:video',
+      targetNodeId: downstream.id,
+      targetHandle: 'input:content',
+      order: 0,
+    },
+  ];
+
+  const fixture = await installFixture(page, source, [asset]);
+  const nodes = page.locator('.react-flow__node');
+  await nodes.filter({ hasText: original.data.label }).click({ button: 'right' });
+  const menu = page.getByRole('menu', { name: `${original.data.label}节点操作` });
+  await menu.getByRole('menuitem', { name: '复制节点', exact: true }).click();
+  await expect(nodes).toHaveCount(source.nodes.length + 1);
+  await save(page);
+
+  const saved = fixture.canvas();
+  const initialIds = source.nodes.map((node) => node.id);
+  const [copy] = saved.nodes.filter((node) => !initialIds.includes(node.id));
+  expect(copy).toBeDefined();
+  expect(saved.edges.slice(0, source.edges.length)).toEqual(source.edges);
+  expect(saved.edges.slice(source.edges.length)).toEqual(
+    inboundEdges.map((edge) => ({ ...edge, id: expect.any(String), targetNodeId: copy!.id })),
+  );
+  expect(new Set(saved.edges.map((edge) => edge.id)).size).toBe(saved.edges.length);
+  expect(copy!.data.resourceRefs).toEqual(original.data.resourceRefs);
+  expect(copy!.data.promptDocument?.blocks).toEqual([
+    { ...mention, mentionId: expect.any(String) },
+  ]);
+  expect(copy!.data.promptDocument?.blocks[0]).not.toMatchObject({ mentionId: mention.mentionId });
+
+  await page.locator('.canvas-area').focus();
+  await page.keyboard.press('Control+z');
+  await expect(nodes).toHaveCount(source.nodes.length);
+  await save(page);
+  await expect.poll(() => fixture.canvas().revision).toBeGreaterThan(saved.revision);
+  const restored = fixture.canvas();
+  expect(restored.nodes.map(({ id, position }) => ({ id, position }))).toEqual(
+    source.nodes.map(({ id, position }) => ({ id, position })),
+  );
+  expect(restored.edges).toEqual(source.edges);
+  expect(restored.groups).toEqual(source.groups);
+  expect(restored.nodes.find((node) => node.id === original.id)?.data).toMatchObject({
+    promptDocument: original.data.promptDocument,
+    resourceRefs: original.data.resourceRefs,
+  });
+  expect(fixture.errors).toEqual([]);
+});
 
 /** 隔离重叠场景：前景标题不被组外节点遮挡，正文仍交给节点交互。 */
 test('组标题在节点重叠时保持可见可拖动', async ({ page }, testInfo) => {

@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { canvasDocumentSchema, type VideoRecreationConfig } from '@multimodal-canvas/domain';
 import { applyVideoRecreationConfig, recreationGenerationIssue } from './video-recreation-node';
-import { fromCanvasDocument, toCanvasDocument, type FlowNodeData } from '../canvas-utils';
+import {
+  copyCanvasSelection,
+  fromCanvasDocument,
+  pasteCanvasClipboard,
+  toCanvasDocument,
+  type FlowNodeData,
+} from '../canvas-utils';
 
 /** 无用户外观硬编码的可保存复刻配置。 */
 const config: VideoRecreationConfig = {
@@ -30,6 +36,44 @@ const data: FlowNodeData = {
 };
 
 describe('复刻节点集成数据', () => {
+  it('复制时保留角色、商品的模板标识和手改正文，普通提及仍分配新标识', () => {
+    const source = applyVideoRecreationConfig(data, {
+      ...config,
+      product: { assetId: 'bottle', assetVersion: 3, name: '包装' },
+      productDescription: '饮料瓶外观展示',
+    });
+    expect(recreationGenerationIssue(source)).toBeUndefined();
+    const template = source.promptDocument!.blocks;
+    expect(template.filter((block) => block.type === 'mention')).toMatchObject([
+      { mentionId: 'recreation_actor', assetId: 'face', assetVersion: 2 },
+      { mentionId: 'recreation_product', assetId: 'bottle', assetVersion: 3 },
+    ]);
+    const extra = {
+      type: 'mention',
+      mentionId: 'extra',
+      assetId: 'window',
+      assetVersion: 8,
+      mediaType: 'image',
+      label: '窗户',
+    } as const;
+    const edit = { type: 'text', text: '改为从窗边入画' } as const;
+    source.promptDocument = { version: 1, blocks: [...template, edit, extra] };
+    const clipboard = copyCanvasSelection(
+      [{ id: 'original', type: 'video', position: { x: 1, y: 2 }, data: source }],
+      [],
+      'original',
+    );
+    const copy = pasteCanvasClipboard(clipboard);
+    const saved = canvasDocumentSchema.parse(toCanvasDocument(copy.nodes, copy.edges, 1));
+    expect(saved.nodes[0]!.data.promptDocument?.blocks).toEqual([
+      ...template,
+      edit,
+      { ...extra, mentionId: expect.stringMatching(/^mention_copy_/) },
+    ]);
+    expect(saved.nodes[0]!.data.resourceRefs).toEqual(source.resourceRefs);
+    expect(source.promptDocument.blocks.at(-1)).toEqual(extra);
+  });
+
   it('空草稿即使有手写提示词也不能生成', () => {
     expect(recreationGenerationIssue({ ...data, videoRecreationDraft: true })).toContain(
       '选择参考视频',
