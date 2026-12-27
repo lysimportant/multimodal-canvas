@@ -1,9 +1,17 @@
 import '@testing-library/jest-dom/vitest';
 
-import { message } from 'antd';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { App as AntApp } from 'antd';
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render as renderComponent,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ComponentProps } from 'react';
+import { useRef, type ComponentProps, type ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AssetFlowNode } from '../canvas-utils';
@@ -17,6 +25,20 @@ vi.mock('./node-echo-text', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./node-echo-text')>();
   return { ...actual, fetchNodeEchoText };
 });
+
+function render(element: ReactNode) {
+  return renderComponent(element, {
+    wrapper: ({ children }) => {
+      const messageContainer = useRef<HTMLDivElement>(null);
+      return (
+        <AntApp component={false} message={{ getContainer: () => messageContainer.current! }}>
+          <div ref={messageContainer} data-testid="context-menu-messages" />
+          {children}
+        </AntApp>
+      );
+    },
+  });
+}
 
 /** 使用实际画布命令契约，未设置的回调保持缺省。 */
 function props(
@@ -83,8 +105,6 @@ const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(window.navig
 
 beforeEach(() => {
   fetchNodeEchoText.mockReset();
-  vi.spyOn(message, 'success').mockImplementation(() => undefined as never);
-  vi.spyOn(message, 'error').mockImplementation(() => undefined as never);
 });
 
 afterEach(() => {
@@ -275,7 +295,9 @@ describe('CanvasContextMenu', () => {
     );
     await user.click(copySelection);
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('选中的一段文字'));
-    expect(message.success).toHaveBeenCalledWith('已复制选中文字');
+    expect(
+      await within(screen.getByTestId('context-menu-messages')).findByText('已复制选中文字'),
+    ).toBeVisible();
     expect(inputs.onRunNode).not.toHaveBeenCalled();
     expect(inputs.onEditImage).not.toHaveBeenCalled();
     openSpy.mockRestore();
@@ -349,7 +371,9 @@ describe('CanvasContextMenu', () => {
       '/v1/assets/text-result/versions/3/content',
     );
     expect(writeText).not.toHaveBeenCalledWith('备用提示词');
-    expect(message.success).toHaveBeenCalledWith('文本已复制');
+    expect(
+      await within(screen.getByTestId('context-menu-messages')).findByText('文本已复制'),
+    ).toBeVisible();
   });
 
   it('文本结果读取失败明确报错且不降级复制提示词', async () => {
@@ -374,7 +398,9 @@ describe('CanvasContextMenu', () => {
     );
 
     await user.click(screen.getByRole('menuitem', { name: '复制文本' }));
-    await waitFor(() => expect(message.error).toHaveBeenCalledWith('无法读取当前回显正文'));
+    expect(
+      await within(screen.getByTestId('context-menu-messages')).findByText('无法读取当前回显正文'),
+    ).toBeVisible();
     expect(writeText).not.toHaveBeenCalled();
   });
 
@@ -489,7 +515,9 @@ describe('CanvasContextMenu', () => {
     await user.click(screen.getByRole('menuitem', { name: '复制文本' }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('用户提示词'));
     expect(fetchNodeEchoText).not.toHaveBeenCalled();
-    expect(message.error).toHaveBeenCalledWith('denied');
+    expect(
+      await within(screen.getByTestId('context-menu-messages')).findByText('denied'),
+    ).toBeVisible();
 
     cleanup();
     render(

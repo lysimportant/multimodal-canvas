@@ -11,45 +11,30 @@ const phoneViewports = [
 ];
 /** 四种创建入口始终留在底部胶囊，不随更多工具折叠。 */
 const createNames = ['文字', '图片', '音频', '视频'].map((name) => `新建${name}生成节点`);
+const uploadName = '上传资产';
 /** 手机平铺两组动作；桌面仅收纳节点动作。 */
-const nodeNames = ['上传资产', '新建分组', '整理画布节点', '清空', '画布撤销', '画布重做'];
-const systemNames = ['技能工作台', '搜索', '外观', '自动适配缩放'];
+const nodeNames = ['新建分组', '整理画布节点', '清空', '画布撤销', '画布重做'];
+const systemNames = ['搜索', '自动适配缩放'];
 const actionNames = [...nodeNames, ...systemNames];
-const desktopNames = [...createNames, '节点工具', ...systemNames];
+const desktopNames = [...createNames, uploadName, '节点工具', ...systemNames];
 const removedTools = /鼠标选择模式|平移与框选|取消框选|短视频复刻/;
 /** 仅对内存项目执行画布写入，不调用真实 API 或 Provider。 */
 type WorkspaceFixture = Awaited<ReturnType<typeof installFixture>>;
 
-/** 手机胶囊与画布、右下角缩放控件的实测几何，单位为 CSS 像素。 */
+type ToolbarRect = Pick<DOMRect, 'left' | 'top' | 'right' | 'bottom' | 'width' | 'height'>;
+type ToolbarOverlap = { width: number; height: number; area: number };
+
+/** 手机胶囊与画布、右下角缩放控件及缩放百分比的实测几何，单位为 CSS 像素。 */
 type ToolbarGeometry = {
   viewport: { width: number; height: number };
-  canvas: {
-    left: number;
-    top: number;
-    right: number;
-    bottom: number;
-    width: number;
-    height: number;
-  };
-  capsule: {
-    left: number;
-    top: number;
-    right: number;
-    bottom: number;
-    width: number;
-    height: number;
-  };
-  controls: {
-    left: number;
-    top: number;
-    right: number;
-    bottom: number;
-    width: number;
-    height: number;
-  };
+  canvas: ToolbarRect;
+  capsule: ToolbarRect;
+  controls: ToolbarRect;
+  zoomBadge: ToolbarRect;
   centerOffset: number;
   bottomGap: number;
-  controlsOverlap: { width: number; height: number; area: number };
+  controlsOverlap: ToolbarOverlap;
+  zoomBadgeOverlap: ToolbarOverlap;
 };
 
 /** 沿用移动工作区的小夹具与资源栏偏好，每例审计未隔离请求和浏览器错误。 */
@@ -62,6 +47,7 @@ const test = base.extend<{ workspace: WorkspaceFixture }>({
         sidebarImages: 2,
       });
       await page.addInitScript(() => {
+        localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
         localStorage.setItem('multimodal-canvas:resource-panel-collapsed', 'true');
         localStorage.setItem('multimodal-canvas:resource-panel-drawer-version', '1');
       });
@@ -99,12 +85,14 @@ async function readToolbarGeometry(page: Page): Promise<ToolbarGeometry> {
     const canvas = document.querySelector<HTMLElement>('.canvas-area');
     const capsule = document.querySelector<HTMLElement>('.canvas-node-tools.is-mobile');
     const controls = document.querySelector<HTMLElement>('.react-flow__controls');
-    if (!canvas || !capsule || !controls) {
-      throw new Error('手机胶囊、画布或缩放控件尚未渲染');
+    const zoomBadge = document.querySelector<HTMLElement>('.canvas-zoom-badge');
+    if (!canvas || !capsule || !controls || !zoomBadge) {
+      throw new Error('手机胶囊、画布、缩放控件或缩放百分比尚未渲染');
     }
     const canvasRect = canvas.getBoundingClientRect();
     const capsuleRect = capsule.getBoundingClientRect();
     const controlsRect = controls.getBoundingClientRect();
+    const zoomBadgeRect = zoomBadge.getBoundingClientRect();
     const round = (value: number) => Math.round(value * 100) / 100;
     const serialize = (rect: DOMRect) => ({
       left: round(rect.left),
@@ -114,44 +102,47 @@ async function readToolbarGeometry(page: Page): Promise<ToolbarGeometry> {
       width: round(rect.width),
       height: round(rect.height),
     });
-    const overlapWidth = Math.max(
-      0,
-      Math.min(capsuleRect.right, controlsRect.right) -
-        Math.max(capsuleRect.left, controlsRect.left),
-    );
-    const overlapHeight = Math.max(
-      0,
-      Math.min(capsuleRect.bottom, controlsRect.bottom) -
-        Math.max(capsuleRect.top, controlsRect.top),
-    );
+    const overlap = (target: DOMRect) => {
+      const width = Math.max(
+        0,
+        Math.min(capsuleRect.right, target.right) - Math.max(capsuleRect.left, target.left),
+      );
+      const height = Math.max(
+        0,
+        Math.min(capsuleRect.bottom, target.bottom) - Math.max(capsuleRect.top, target.top),
+      );
+      return { width: round(width), height: round(height), area: round(width * height) };
+    };
     return {
       viewport: { width: window.innerWidth, height: window.innerHeight },
       canvas: serialize(canvasRect),
       capsule: serialize(capsuleRect),
       controls: serialize(controlsRect),
+      zoomBadge: serialize(zoomBadgeRect),
       centerOffset: round(
         (capsuleRect.left + capsuleRect.right) / 2 - (canvasRect.left + canvasRect.right) / 2,
       ),
       bottomGap: round(canvasRect.bottom - capsuleRect.bottom),
-      controlsOverlap: {
-        width: round(overlapWidth),
-        height: round(overlapHeight),
-        area: round(overlapWidth * overlapHeight),
-      },
+      controlsOverlap: overlap(controlsRect),
+      zoomBadgeOverlap: overlap(zoomBadgeRect),
     };
   });
 }
 
-/** 验证手机初始胶囊只含四种创建入口和折叠箭头，并完整落在视口内。 */
+/** 验证四种创建入口、独立上传和折叠箭头完整落在手机视口内。 */
 async function expectClosedPhoneTools(page: Page) {
   const capsule = page.locator('.canvas-node-tools');
   const create = capsule.getByRole('group', { name: '创建节点', exact: true });
+  const upload = capsule.getByRole('button', { name: uploadName, exact: true });
   const arrow = capsule.getByRole('button', { name: '更多画布工具', exact: true });
-  await expect(capsule.locator('button:visible')).toHaveCount(5);
+  await expect(capsule.locator('button:visible')).toHaveCount(6);
   await expect(create.getByRole('button')).toHaveCount(4);
+  await expect(create.getByRole('button', { name: uploadName, exact: true })).toHaveCount(0);
   for (const name of createNames) {
     await expect(create.getByRole('button', { name, exact: true })).toBeInViewport({ ratio: 1 });
   }
+  await expect(upload).toHaveCount(1);
+  await expect(upload).toBeInViewport({ ratio: 1 });
   await expect(arrow).toBeInViewport({ ratio: 1 });
   await expect(arrow).toHaveAttribute('aria-expanded', 'false');
   await expect(page.getByRole('dialog', { name: '更多画布工具', exact: true })).toBeHidden();
@@ -164,7 +155,7 @@ async function expectClosedPhoneTools(page: Page) {
       return rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1;
     });
   });
-  expect(contained, '五个按钮不得溢出胶囊边界').toBe(true);
+  expect(contained, '六个按钮不得溢出胶囊边界').toBe(true);
   await expectNoHorizontalOverflow(page.locator('html'));
 }
 
@@ -198,9 +189,13 @@ for (const viewport of phoneViewports) {
         geometry.viewport.height - 10,
       );
       expect(geometry.controlsOverlap.area, '胶囊不得覆盖右下角缩放控件').toBe(0);
+      expect(geometry.zoomBadgeOverlap.area, '胶囊不得覆盖缩放百分比').toBe(0);
+      const zoomBadge = page.getByRole('button', { name: /^当前画布缩放 / });
+      await expect(zoomBadge).toBeInViewport({ ratio: 1 });
+      await zoomBadge.click({ trial: true });
     });
 
-    test('默认五个按钮，更多动作完整显示在箭头上方且无横向溢出', async ({ page }, testInfo) => {
+    test('默认六个按钮，更多动作完整显示在箭头上方且无横向溢出', async ({ page }, testInfo) => {
       await expectClosedPhoneTools(page);
       await screenshot(page, testInfo, 'phone-tools-initial');
       const arrow = page.getByRole('button', { name: '更多画布工具', exact: true });
@@ -211,7 +206,9 @@ for (const viewport of phoneViewports) {
       await screenshot(page, testInfo, 'phone-tools-open');
       await expect(popup).toBeInViewport({ ratio: 1 });
       await expect(popup.getByRole('button', { name: removedTools })).toHaveCount(0);
+      await expect(popup.getByRole('button', { name: uploadName, exact: true })).toHaveCount(0);
       await expect(popup.getByRole('button')).toHaveCount(actionNames.length);
+      await expect(popup.getByRole('button').first()).toHaveAccessibleName('新建分组');
       for (const name of actionNames) {
         const action = popup.getByRole('button', { name, exact: true });
         await expect(action).toBeVisible();
@@ -236,6 +233,40 @@ for (const viewport of phoneViewports) {
       expect(arrowBox).not.toBeNull();
       expect(popupBox!.y + popupBox!.height).toBeLessThanOrEqual(arrowBox!.y + 1);
     });
+  });
+}
+
+for (const layout of ['手机', '桌面']) {
+  test(`${layout}胶囊在折叠时直接打开资源文件选择器`, async ({ page, workspace }) => {
+    const mobile = layout === '手机';
+    if (!mobile) await page.setViewportSize({ width: 1440, height: 900 });
+    const capsule = page.locator('.canvas-node-tools');
+    const create = capsule.getByRole('group', { name: '创建节点', exact: true });
+    const upload = capsule.getByRole('button', { name: uploadName, exact: true });
+    const trigger = capsule.getByRole('button', {
+      name: mobile ? '更多画布工具' : '节点工具',
+      exact: true,
+    });
+    const writes = workspace.counts().canvasWrites;
+    await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    await expect(create.getByRole('button', { name: uploadName, exact: true })).toHaveCount(0);
+    await expect(upload).toHaveCount(1);
+    await expect(upload).toBeInViewport({ ratio: 1 });
+    if (!mobile) {
+      await create.getByRole('button', { name: '新建视频生成节点', exact: true }).focus();
+      await page.keyboard.press('Tab');
+      await expect(upload).toBeFocused();
+    }
+    const [chooser] = await Promise.all([
+      page.waitForEvent('filechooser'),
+      mobile ? upload.click() : page.keyboard.press('Enter'),
+    ]);
+    expect(await chooser.element().evaluate((input) => !!input.closest('.resource-panel'))).toBe(
+      true,
+    );
+    expect(chooser.isMultiple()).toBe(true);
+    await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(workspace.counts().canvasWrites).toBe(writes);
   });
 }
 
@@ -305,8 +336,9 @@ test('嵌套外观与清空选项可访问，只切换外观而不执行清空',
   const writes = workspace.counts().canvasWrites;
   const arrow = page.getByRole('button', { name: '更多画布工具', exact: true });
   const popup = page.getByRole('dialog', { name: '更多画布工具', exact: true });
-  await arrow.click();
-  await popup.getByRole('button', { name: '外观', exact: true }).click();
+  await page.getByRole('button', { name: '打开画布菜单', exact: true }).click();
+  const menu = page.getByRole('dialog', { name: '画布菜单', exact: true });
+  await menu.getByRole('button', { name: '外观', exact: true }).click();
   const appearance = page.getByRole('dialog', { name: '主题、画布背景与连接线', exact: true });
   await expect(appearance).toBeVisible();
   await appearance.getByRole('button', { name: '深色', exact: true }).click();
@@ -317,8 +349,8 @@ test('嵌套外观与清空选项可访问，只切换外观而不执行清空',
   await expect
     .poll(() => page.evaluate(() => localStorage.getItem('multimodal-canvas:theme')))
     .toBe('dark');
-  await expect(popup).toBeVisible();
-  await arrow.click();
+  await expect(menu).toBeVisible();
+  await menu.getByRole('button', { name: '关闭画布菜单', exact: true }).click();
   await expect(appearance).toBeHidden();
   await expectClosedPhoneTools(page);
   await arrow.click();
@@ -368,6 +400,8 @@ test('桌面节点工具向上展开为一排，跨间隔及清空子菜单不�
   await expect(panel).toBeVisible();
   await expect(panel.getByRole('button')).toHaveCount(nodeNames.length);
   await expect(panel.getByRole('button', { name: removedTools })).toHaveCount(0);
+  await expect(panel.getByRole('button', { name: uploadName, exact: true })).toHaveCount(0);
+  await expect(capsule.getByRole('button', { name: uploadName, exact: true })).toHaveCount(1);
   for (const name of nodeNames) {
     await expect(panel.getByRole('button', { name, exact: true })).toBeInViewport({ ratio: 1 });
   }
@@ -390,7 +424,7 @@ test('桌面节点工具向上展开为一排，跨间隔及清空子菜单不�
 
   await trigger.focus();
   await page.keyboard.press('Enter');
-  await expect(panel.getByRole('button', { name: '上传资产' })).toBeFocused();
+  await expect(panel.getByRole('button', { name: '新建分组' })).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(panel).toBeHidden();
   await expect(trigger).toBeFocused();
@@ -422,37 +456,37 @@ test('桌面收纳节点工具，600px 及以下折叠，跨断点后重新进�
   await expectClosedPhoneTools(page);
 });
 
-test('桌面积分旁只占一个编辑入口，悬停、键盘返回与节点复制文本互不干扰', async ({ page }, info) => {
+test('桌面底栏节点工具、命令面板和节点复制文本互不干扰', async ({ page }, info) => {
   await page.setViewportSize({ width: 1366, height: 768 });
   const topbar = page.locator('.topbar');
-  const trigger = topbar.getByRole('button', { name: '画布编辑工具', exact: true });
-  const panel = topbar.getByRole('dialog', { name: '画布编辑工具' });
+  const capsule = page.locator('.canvas-node-tools');
+  const trigger = capsule.getByRole('button', { name: '节点工具', exact: true });
+  const panel = capsule.getByRole('dialog', { name: '节点工具', exact: true });
+  const search = capsule.getByRole('button', { name: '搜索', exact: true });
+  await expect(trigger).toHaveCount(1);
   await expect(trigger).toBeVisible();
   await expect(panel).toBeHidden();
   await expect(topbar.locator('.topbar-tool-cluster')).toHaveCount(0);
   await trigger.hover();
   await expect(panel).toBeVisible();
-  await expect(panel.getByRole('button')).toHaveCount(5);
-  await expect(panel.getByRole('button', { name: '整理节点' })).toBeEnabled();
-  await expect(panel.getByRole('button', { name: '撤销' })).toBeDisabled();
-  await panel.getByRole('button', { name: '外观' }).hover();
-  await expect(panel.getByRole('dialog', { name: '主题、画布背景与连接线' })).toBeVisible();
+  await expect(panel.getByRole('button')).toHaveCount(nodeNames.length);
+  await expect(panel.getByRole('button', { name: '整理画布节点', exact: true })).toBeEnabled();
+  await expect(panel.getByRole('button', { name: '画布撤销', exact: true })).toBeDisabled();
   await page.mouse.move(100, 240);
   await expect(panel).toBeHidden();
-  await trigger.focus();
-  await page.keyboard.press('Enter');
-  await expect(panel.getByRole('button', { name: '打开命令面板' })).toBeFocused();
+  await trigger.press('Enter');
+  await expect(panel.getByRole('button', { name: '新建分组', exact: true })).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(panel).toBeHidden();
   await expect(trigger).toBeFocused();
-  await trigger.press('Enter');
-  await panel.getByRole('button', { name: '打开命令面板' }).click();
+
+  await search.press('Enter');
   const palette = page.getByRole('dialog', { name: '命令面板' });
   await expect(palette.getByRole('searchbox')).toBeFocused();
   await expect(panel).toBeHidden();
   await page.keyboard.press('Escape');
   await expect(palette).toBeHidden();
-  await expect(trigger).toBeFocused();
+  await expect(search).toBeFocused();
   await page.evaluate(() => {
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,

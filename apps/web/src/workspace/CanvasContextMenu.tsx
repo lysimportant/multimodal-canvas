@@ -19,7 +19,7 @@ import {
   WandSparkles,
   type LucideIcon,
 } from 'lucide-react';
-import { Dropdown, message, Tooltip, type MenuProps } from 'antd';
+import { App as AntApp, Dropdown, Tooltip, type MenuProps } from 'antd';
 import { useEffect, useId, useState } from 'react';
 import { createPortal } from 'react-dom';
 
@@ -49,6 +49,8 @@ import { type NodeRunControlStore, useNodeRunControl } from './node-run-control'
 import type { ClearActionCounts } from './ClearCanvasMenu';
 
 import './canvas-context-menu.css';
+
+type ContextMessage = ReturnType<typeof AntApp.useApp>['message'];
 
 /** 右键菜单的来源上下文；坐标与返回焦点共同冻结到本次打开时。 */
 export type CanvasContextMenuTarget =
@@ -137,6 +139,7 @@ type CanvasContextMenuProps = {
 /** 使用 Ant Design 菜单处理定位与键盘导航，保留画布动作和关闭原因。 */
 export function CanvasContextMenu(props: CanvasContextMenuProps) {
   const { target, onClose } = props;
+  const { message } = AntApp.useApp();
   const runControl = useNodeRunControl(
     props.runControlStore,
     target.kind === 'node' ? target.node.id : undefined,
@@ -215,6 +218,7 @@ export function CanvasContextMenu(props: CanvasContextMenuProps) {
           target.node,
           runControl,
           runAction,
+          message,
           target.selectedText,
           target.linkUrl,
         )
@@ -245,6 +249,7 @@ export function CanvasContextMenu(props: CanvasContextMenuProps) {
             props,
             target.flowPosition,
             runAction,
+            message,
             target.kind === 'selection' ? target.count : undefined,
             target.selectedText,
             target.linkUrl,
@@ -339,6 +344,7 @@ function nodeMenuItems(
   node: AssetFlowNode,
   runControl: ReturnType<typeof useNodeRunControl>,
   run: (action: () => void) => void,
+  message: ContextMessage,
   selectedText?: string,
   linkUrl?: string,
 ): MenuProps['items'] {
@@ -423,7 +429,7 @@ function nodeMenuItems(
         ...(trimmedSelection
           ? [
               menuItem('copy-selection', Copy, '复制选中文字', '复制当前选中的文字内容', () => {
-                run(() => void copyPlainText(trimmedSelection, '已复制选中文字'));
+                run(() => void copyPlainText(message, trimmedSelection, '已复制选中文字'));
               }),
             ]
           : []),
@@ -464,7 +470,7 @@ function nodeMenuItems(
     ...(canCopyText
       ? [
           menuItem('copy-text', Copy, '复制文本', '复制当前节点的用户可见文本', () => {
-            run(() => void copyNodeText(textEchoNode, promptText));
+            run(() => void copyNodeText(message, textEchoNode, promptText));
           }),
         ]
       : []),
@@ -486,6 +492,7 @@ function canvasMenuItems(
   props: CanvasContextMenuProps,
   position: { x: number; y: number },
   run: (action: () => void) => void,
+  message: ContextMessage,
   selectedCount?: number,
   selectedText?: string,
   linkUrl?: string,
@@ -496,7 +503,7 @@ function canvasMenuItems(
     ...(trimmedSelection
       ? [
           menuItem('copy-selection', Copy, '复制选中文字', '复制当前选中的文字内容', () => {
-            run(() => void copyPlainText(trimmedSelection, '已复制选中文字'));
+            run(() => void copyPlainText(message, trimmedSelection, '已复制选中文字'));
           }),
         ]
       : []),
@@ -703,7 +710,7 @@ function openUrlInNewTab(url: string) {
 }
 
 /** 复制纯文本到剪贴板并给出明确反馈。 */
-async function copyPlainText(text: string, successText: string) {
+async function copyPlainText(message: ContextMessage, text: string, successText: string) {
   try {
     if (!navigator.clipboard?.writeText) throw new Error('当前浏览器不允许访问剪贴板');
     await navigator.clipboard.writeText(text);
@@ -714,7 +721,11 @@ async function copyPlainText(text: string, successText: string) {
 }
 
 /** 复制节点的用户可见文本；正文读取失败不得退回提示词。 */
-async function copyNodeText(echoNode: AssetFlowNode | undefined, promptText: string) {
+async function copyNodeText(
+  message: ContextMessage,
+  echoNode: AssetFlowNode | undefined,
+  promptText: string,
+) {
   try {
     let text = promptText;
     if (echoNode) text = await fetchNodeEchoText(echoNode);

@@ -10,6 +10,13 @@
   margin: 0;
 }
 
+.canvas-node-primary-tools {
+  align-items: center;
+  display: flex;
+  flex: 0 0 auto;
+  gap: inherit;
+}
+
 .desktop-node-tools {
   display: flex;
   pointer-events: auto;
@@ -58,8 +65,9 @@
   width: 34px;
 }
 
-/* 手机只保留四个媒体入口和展开箭头，不再依赖横向滚动寻找动作。 */
+/* 手机常驻四个媒体入口、上传资产和展开箭头。 */
 .canvas-node-tools.is-mobile {
+  --mobile-tool-size: 40px;
   bottom: calc(10px + env(safe-area-inset-bottom, 0px));
   gap: 6px;
   left: 50%;
@@ -73,17 +81,29 @@
 }
 
 .canvas-node-tools.is-mobile .canvas-node-tool {
-  flex: 0 0 40px;
-  height: 40px;
-  width: 40px;
+  flex: 0 0 var(--mobile-tool-size);
+  height: var(--mobile-tool-size);
+  width: var(--mobile-tool-size);
 }
 
-/* 320px 宽度需给右下角缩放控件留出空隙，五个动作仍完整保留。 */
-@media (max-width: 340px) {
-  .canvas-node-tools.is-mobile .canvas-node-tool {
-    flex-basis: 38px;
-    height: 38px;
-    width: 38px;
+/* 320px 时胶囊宽 228px，右侧留出 46px 给缩放控件。 */
+@media (max-width: 375px) {
+  .canvas-node-tools.is-mobile {
+    --mobile-tool-size: 34px;
+    gap: 4px;
+    padding-inline: 4px;
+  }
+
+  .canvas-node-tools.is-mobile .canvas-node-tool-group {
+    gap: 2px;
+  }
+}
+
+/* 窄屏的缩放百分比始终可点，紧邻缩放按钮上方。 */
+@media (max-width: 500px) {
+  .canvas-area:has(> .canvas-node-tools.is-mobile) .canvas-zoom-badge {
+    bottom: calc(109px + env(safe-area-inset-bottom, 0px));
+    right: 15px;
   }
 }
 

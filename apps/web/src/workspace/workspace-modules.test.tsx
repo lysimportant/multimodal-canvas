@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { RunRecord } from '@multimodal-canvas/domain';
 import type { AssetFlowNode } from '../canvas-utils';
+import { AppearancePicker } from './AppearancePicker';
 import { CanvasNodeToolbar } from './CanvasNodeToolbar';
 import { RunPanel } from './RunPanel';
 import { useRunResultState, type RunResultState } from './useRunResultState';
@@ -82,10 +83,6 @@ describe('workspace modules', () => {
       onUndo: vi.fn(),
       onRedo: vi.fn(),
       onSearch: vi.fn(),
-      onTheme: vi.fn(),
-      onBackground: vi.fn(),
-      onEdgePathStyle: vi.fn(),
-      onEdgeEffect: vi.fn(),
       onFit: vi.fn(),
     };
     render(
@@ -96,14 +93,6 @@ describe('workspace modules', () => {
         onUndoCanvas={callbacks.onUndo}
         onRedoCanvas={callbacks.onRedo}
         onOpenSearch={callbacks.onSearch}
-        canvasTheme="eye-care"
-        onThemeChange={callbacks.onTheme}
-        canvasBackground="dots"
-        onBackgroundChange={callbacks.onBackground}
-        canvasEdgePathStyle="bezier"
-        onEdgePathStyleChange={callbacks.onEdgePathStyle}
-        canvasEdgeEffect="meteor"
-        onEdgeEffectChange={callbacks.onEdgeEffect}
         onFitView={callbacks.onFit}
         canClearCanvas={false}
         canUndo={false}
@@ -126,7 +115,7 @@ describe('workspace modules', () => {
 
     await user.click(screen.getByRole('button', { name: '上传资产' }));
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
-    await user.click(trigger);
+    await user.hover(trigger);
     await user.click(screen.getByRole('button', { name: '画布重做' }));
     await user.click(screen.getByRole('button', { name: '搜索' }));
     await user.click(screen.getByRole('button', { name: '自动适配缩放' }));
@@ -135,6 +124,31 @@ describe('workspace modules', () => {
     expect(callbacks.onRedo).toHaveBeenCalledTimes(1);
     expect(callbacks.onSearch).toHaveBeenCalledTimes(1);
     expect(callbacks.onFit).toHaveBeenCalledTimes(1);
+    expect(callbacks.onClear).not.toHaveBeenCalled();
+    expect(callbacks.onUndo).not.toHaveBeenCalled();
+  });
+
+  it('forwards themes, backgrounds and edge appearance through the appearance picker', async () => {
+    const user = userEvent.setup();
+    const callbacks = {
+      onTheme: vi.fn(),
+      onBackground: vi.fn(),
+      onEdgePathStyle: vi.fn(),
+      onEdgeEffect: vi.fn(),
+    };
+    render(
+      <AppearancePicker
+        placement="bottom"
+        canvasTheme="eye-care"
+        onThemeChange={callbacks.onTheme}
+        canvasBackground="dots"
+        onBackgroundChange={callbacks.onBackground}
+        canvasEdgePathStyle="bezier"
+        onEdgePathStyleChange={callbacks.onEdgePathStyle}
+        canvasEdgeEffect="meteor"
+        onEdgeEffectChange={callbacks.onEdgeEffect}
+      />,
+    );
 
     await user.click(screen.getByRole('button', { name: '外观' }));
     const card = await screen.findByRole('dialog', { name: '主题、画布背景与连接线' });
@@ -173,8 +187,6 @@ describe('workspace modules', () => {
     expect(callbacks.onEdgeEffect).toHaveBeenLastCalledWith('meteor');
     expect(callbacks.onEdgeEffect).toHaveBeenCalledTimes(2);
     expect(callbacks.onEdgePathStyle).toHaveBeenCalledTimes(1);
-    expect(callbacks.onClear).not.toHaveBeenCalled();
-    expect(callbacks.onUndo).not.toHaveBeenCalled();
   });
 
   it('keeps cancellation inside the independent run panel', async () => {

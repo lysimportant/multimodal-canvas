@@ -40,32 +40,42 @@ describe('CanvasNodeToolbar', () => {
     expect(
       screen.queryByRole('button', { name: /鼠标选择模式|平移与框选|取消框选|短视频复刻/ }),
     ).not.toBeInTheDocument();
+    const create = screen.getByRole('group', { name: '创建节点' });
+    const upload = screen.getByRole('button', { name: '上传资产' });
     const trigger = screen.getByRole('button', { name: '节点工具' });
+    expect(within(create).getAllByRole('button')).toHaveLength(4);
+    expect(create).not.toContainElement(upload);
+    expect(upload).toBeEnabled();
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
-    expect(screen.getAllByRole('button')).toHaveLength(5);
+    expect(screen.getAllByRole('button')).toHaveLength(6);
     expect(screen.queryByRole('group', { name: '节点组' })).not.toBeInTheDocument();
     await userEvent.hover(trigger);
     expect(trigger).toHaveAttribute('aria-expanded', 'true');
     const panel = screen.getByRole('dialog', { name: '节点工具' });
-    expect(within(panel).getAllByRole('button')).toHaveLength(3);
-    for (const name of ['上传资产', '新建分组', '整理画布节点']) {
-      expect(screen.getByRole('button', { name })).toBeEnabled();
-    }
+    const actions = within(panel).getAllByRole('button');
+    const [group, arrange] = actions;
+    expect(actions).toHaveLength(2);
+    expect(group).toHaveAccessibleName('新建分组');
+    expect(group).toBeEnabled();
+    expect(arrange).toHaveAccessibleName('整理画布节点');
+    expect(arrange).toBeEnabled();
+    expect(within(panel).queryByRole('button', { name: '上传资产' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '上传资产' })).toBe(upload);
   });
 
   it('悬停不抢焦点，跨间隔移入浮层保持展开，离开整个区域收起', async () => {
     const user = userEvent.setup();
-    render(<CanvasNodeToolbar onAddGenerateNode={vi.fn()} onRequestUpload={vi.fn()} />);
+    render(<CanvasNodeToolbar onAddGenerateNode={vi.fn()} onCreateGroup={vi.fn()} />);
     const media = screen.getByRole('button', { name: '新建文字生成节点' });
     media.focus();
     const trigger = screen.getByRole('button', { name: '节点工具' });
     await user.hover(trigger);
     expect(media).toHaveFocus();
-    const upload = screen.getByRole('button', { name: '上传资产' });
+    const group = screen.getByRole('button', { name: '新建分组' });
     await user.unhover(trigger);
-    await user.hover(upload);
+    await user.hover(group);
     expect(trigger).toHaveAttribute('aria-expanded', 'true');
-    await user.unhover(upload);
+    await user.unhover(group);
     await waitFor(() => expect(trigger).toHaveAttribute('aria-expanded', 'false'));
     expect(screen.queryByRole('dialog', { name: '节点工具' })).not.toBeInTheDocument();
   });
@@ -98,7 +108,13 @@ describe('CanvasNodeToolbar', () => {
 
   it('触屏点击切换，外部点击收起且不触发节点动作', async () => {
     const upload = vi.fn();
-    render(<CanvasNodeToolbar onAddGenerateNode={vi.fn()} onRequestUpload={upload} />);
+    render(
+      <CanvasNodeToolbar
+        onAddGenerateNode={vi.fn()}
+        onRequestUpload={upload}
+        onCreateGroup={vi.fn()}
+      />,
+    );
     const trigger = screen.getByRole('button', { name: '节点工具' });
     const tap = () => {
       fireEvent.pointerDown(trigger, { pointerType: 'touch' });
@@ -163,14 +179,19 @@ describe('CanvasNodeToolbar', () => {
   it.each([
     { label: 'Enter', key: '{Enter}' },
     { label: 'Space', key: ' ' },
-  ])('四个媒体入口后可通过 Tab 聚焦节点工具并用 $label 新建分组', async ({ key }) => {
+  ])('可依次用 Tab 聚焦四个媒体入口、上传和节点工具，并用 $label 新建分组', async ({ key }) => {
     const user = userEvent.setup();
     const onCreateGroup = vi.fn();
     const onAddGenerateNode = vi.fn();
+    const onRequestUpload = vi.fn();
     const parentClick = vi.fn();
     render(
       <div onClick={parentClick}>
-        <CanvasNodeToolbar onAddGenerateNode={onAddGenerateNode} onCreateGroup={onCreateGroup} />
+        <CanvasNodeToolbar
+          onAddGenerateNode={onAddGenerateNode}
+          onRequestUpload={onRequestUpload}
+          onCreateGroup={onCreateGroup}
+        />
       </div>,
     );
     for (const name of [
@@ -178,6 +199,7 @@ describe('CanvasNodeToolbar', () => {
       '新建图片生成节点',
       '新建音频生成节点',
       '新建视频生成节点',
+      '上传资产',
       '节点工具',
     ]) {
       await user.tab();
@@ -190,6 +212,7 @@ describe('CanvasNodeToolbar', () => {
     expect(screen.queryByRole('dialog', { name: '节点工具' })).not.toBeInTheDocument();
     expect(onCreateGroup).toHaveBeenCalledExactlyOnceWith();
     expect(onAddGenerateNode).not.toHaveBeenCalled();
+    expect(onRequestUpload).not.toHaveBeenCalled();
     expect(parentClick).not.toHaveBeenCalled();
   });
 
@@ -218,10 +241,11 @@ describe('CanvasNodeToolbar', () => {
       </div>,
     );
     const trigger = screen.getByRole('button', { name: '节点工具' });
-    await userEvent.click(trigger);
     const upload = screen.getByRole('button', { name: '上传资产' });
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
     fireEvent.pointerDown(upload);
     await userEvent.click(upload);
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
     await userEvent.click(screen.getByRole('button', { name: '自动适配缩放' }));
     await userEvent.click(trigger);
     const undo = screen.getByRole('button', { name: '画布撤销' });

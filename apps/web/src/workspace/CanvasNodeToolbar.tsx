@@ -32,7 +32,7 @@ import './CanvasNodeToolbar.mobile.css';
 /**
  * 画布底部工具胶囊。
  *
- * 左侧固定四个媒体入口；桌面把节点工具放在系统组首位，手机仍共用更多工具弹层。
+ * 四个媒体入口和上传按钮常驻，桌面节点工具与手机更多工具各自收纳其余操作。
  */
 export function CanvasNodeToolbar({
   onOpenSkillWorkbench: _onOpenSkillWorkbench,
@@ -127,7 +127,7 @@ export function CanvasNodeToolbar({
     const frame = requestAnimationFrame(() => morePanelRef.current?.focus());
     return () => cancelAnimationFrame(frame);
   }, [showMore]);
-  /** 节点图相关操作：上传、分组、整理、清空、撤销、重做。 */
+  /** 节点图相关操作：分组、整理、清空、撤销、重做。 */
   const nodeActions: ReactNode[] = [];
   /** 工作台系统操作：搜索、适配缩放（主题与技能工作台已移至右上角悬停菜单）。 */
   const systemActions: ReactNode[] = [];
@@ -135,26 +135,6 @@ export function CanvasNodeToolbar({
   const stopCanvasEvent = (event: ReactPointerEvent<HTMLButtonElement>) => {
     event.stopPropagation();
   };
-
-  if (onRequestUpload) {
-    nodeActions.push(
-      <Button
-        type="button"
-        className="canvas-node-tool canvas-node-action-tool"
-        aria-label="上传资产"
-        title="上传资产"
-        key="upload"
-        onPointerDown={stopCanvasEvent}
-        onClick={(event) => {
-          event.stopPropagation();
-          closeNodeTools();
-          onRequestUpload();
-        }}
-      >
-        <Upload size={16} aria-hidden="true" />
-      </Button>,
-    );
-  }
 
   if (onCreateGroup) {
     nodeActions.push(
@@ -305,26 +285,44 @@ export function CanvasNodeToolbar({
 
   return (
     <div className={`canvas-node-tools${mobile ? ' is-mobile' : ''}`} aria-label="画布工具">
-      <div className="canvas-node-tool-group" role="group" aria-label="创建节点">
-        {mediaTypes.map((mediaType) => {
-          const Icon = mediaIcons[mediaType];
-          return (
-            <Tooltip
-              title={`新建${mediaLabels[mediaType]}生成节点`}
-              placement="top"
-              key={mediaType}
-            >
-              <Button
-                type="button"
-                className={`canvas-node-tool media-icon-${mediaType}`}
-                aria-label={`新建${mediaLabels[mediaType]}生成节点`}
-                onClick={() => onAddGenerateNode(mediaType)}
+      <div className="canvas-node-primary-tools">
+        <div className="canvas-node-tool-group" role="group" aria-label="创建节点">
+          {mediaTypes.map((mediaType) => {
+            const Icon = mediaIcons[mediaType];
+            return (
+              <Tooltip
+                title={`新建${mediaLabels[mediaType]}生成节点`}
+                placement="top"
+                key={mediaType}
               >
-                <Icon size={14} aria-hidden="true" />
-              </Button>
-            </Tooltip>
-          );
-        })}
+                <Button
+                  type="button"
+                  className={`canvas-node-tool media-icon-${mediaType}`}
+                  aria-label={`新建${mediaLabels[mediaType]}生成节点`}
+                  onClick={() => onAddGenerateNode(mediaType)}
+                >
+                  <Icon size={14} aria-hidden="true" />
+                </Button>
+              </Tooltip>
+            );
+          })}
+        </div>
+        {onRequestUpload && (
+          <Button
+            type="button"
+            className="canvas-node-tool canvas-node-action-tool"
+            aria-label="上传资产"
+            title="上传资产"
+            onPointerDown={stopCanvasEvent}
+            onClick={(event) => {
+              event.stopPropagation();
+              closeNodeTools();
+              onRequestUpload();
+            }}
+          >
+            <Upload size={16} aria-hidden="true" />
+          </Button>
+        )}
       </div>
       {mobile ? (
         <Popover
