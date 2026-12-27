@@ -1212,6 +1212,97 @@ describe('App 外部画布同步与草稿保护', () => {
     expect(canvas.nodes[0].data.prompt).toBe('尚未保存的内容');
   });
 
+  it.each([
+    { remoteSaved: true, recovery: '远端已写入时自动确认' },
+    { remoteSaved: false, recovery: '远端未写入时继续保存新编辑' },
+  ])('自动保存断网保留草稿且不重复提交：$recovery', async ({ remoteSaved }) => {
+    const api = fetchMock.getMockImplementation()!;
+    const canvasPath = `/v1/projects/${project.id}/canvas`;
+    let offline = false;
+    let reconnectedReads = 0;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), window.location.origin);
+      const method = init?.method ?? 'GET';
+      if (url.pathname === '/v1/auth/me' && method === 'GET') {
+        return json({ ...session, expiresAt: new Date(Date.now() + 3_600_000).toISOString() });
+      }
+      if (url.pathname === '/v1/account/newapi' && method === 'GET') {
+        return json({
+          account: { issuer: '', externalUserId: '', status: 'unlinked', groups: [], links: {} },
+        });
+      }
+      if (!String(input).endsWith(canvasPath)) return api(input, init);
+      if (method === 'PATCH') {
+        const write = JSON.parse(String(init?.body)) as CanvasDocument;
+        if (offline) {
+          if (remoteSaved) canvas = { ...write, revision: 2 };
+          throw new TypeError('Failed to fetch');
+        }
+        if (write.revision !== canvas.revision) return json({ revision: canvas.revision }, 409);
+      } else {
+        if (offline) throw new TypeError('Failed to fetch');
+        reconnectedReads += 1;
+      }
+      return api(input, init);
+    });
+    await renderCanvas();
+    reconnectedReads = 0;
+    offline = true;
+
+    const unconfirmedState = '网络连接中断，画布保存未确认，请在连接恢复后手动保存';
+    vi.useFakeTimers();
+    try {
+      fillNode('empty-one', '断网时自动保存的草稿');
+      await act(async () => vi.advanceTimersByTimeAsync(400));
+      const writes = canvasRequests();
+      expect(writes).toHaveLength(1);
+      const first = JSON.parse(String(writes[0][1]?.body)) as CanvasDocument;
+      expect(first.revision).toBe(1);
+      expect(first.nodes[0].data.prompt).toBe('断网时自动保存的草稿');
+      expect(view.canvas!.nodes[0].data.prompt).toBe('断网时自动保存的草稿');
+      expect(JSON.parse(localStorage.getItem(draftKey)!)).toMatchObject({
+        revision: 1,
+        nodes: [{ data: { prompt: '断网时自动保存的草稿' } }, expect.anything()],
+        pendingWrites: [first],
+      });
+      expect(screen.getByRole('status', { name: unconfirmedState })).toBeInTheDocument();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(screen.queryByText('Failed to fetch')).not.toBeInTheDocument();
+
+      // 节点运行时选中变化会重新排队自动保存，但没有改动持久化内容。
+      act(() => view.canvas!.onNodesChange([{ type: 'select', id: 'empty-one', selected: true }]));
+      await act(async () => vi.advanceTimersByTimeAsync(400));
+      expect(canvasRequests()).toHaveLength(1);
+
+      offline = false;
+      await act(async () => window.dispatchEvent(new Event('online')));
+      await act(async () => vi.advanceTimersByTimeAsync(400));
+      expect(reconnectedReads).toBe(1);
+      expect(canvasRequests()).toHaveLength(1);
+      if (remoteSaved) {
+        expect(screen.getByRole('status', { name: '已保存到项目' })).toBeInTheDocument();
+        expect(JSON.parse(localStorage.getItem(draftKey)!)).toMatchObject({ revision: 2 });
+        expect(JSON.parse(localStorage.getItem(draftKey)!)).not.toHaveProperty('pendingWrites');
+      } else {
+        expect(screen.getByRole('status', { name: unconfirmedState })).toBeInTheDocument();
+        fillNode('empty-one', '网络恢复后的新编辑');
+        await act(async () => vi.advanceTimersByTimeAsync(400));
+        const recovered = canvasRequests();
+        expect(recovered).toHaveLength(2);
+        expect(JSON.parse(String(recovered[1][1]?.body))).toMatchObject({
+          revision: 1,
+          nodes: [{ data: { prompt: '网络恢复后的新编辑' } }, expect.anything()],
+        });
+        expect(canvas.revision).toBe(2);
+        expect(canvas.nodes[0].data.prompt).toBe('网络恢复后的新编辑');
+        expect(screen.getByRole('status', { name: '已保存到项目' })).toBeInTheDocument();
+      }
+      expectNoSyncControls();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('干净画布收到新修订后显示外部节点与连线，不回写画布', async () => {
     const emit = captureEvents();
     await renderCanvas();

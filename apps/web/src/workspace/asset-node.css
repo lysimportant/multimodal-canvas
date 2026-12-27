@@ -310,7 +310,7 @@
   overflow: hidden;
 }
 
-/* 素材预览保留节点的命中区域与边框占位，按原画幅露出画布。 */
+/* 素材预览保留节点的命中区域与边框占位，状态由外部名称提示。 */
 .react-flow__node
   .flow-asset-node:has(
     > .flow-node-preview > .artifact-preview-media-shell > img[src],
@@ -319,7 +319,10 @@
   ) {
   background: transparent;
   border: 1px solid transparent;
+  border-radius: 0;
   box-shadow: none;
+  outline: none;
+  transition: none;
 }
 
 .flow-asset-node
@@ -332,20 +335,33 @@
   border-radius: 0;
 }
 
+.react-flow__node:focus-visible:has(
+    > .flow-asset-node > .flow-node-preview > .artifact-preview-media-shell > img[src],
+    > .flow-asset-node > .flow-node-preview > .artifact-preview-media-shell > video[poster],
+    > .flow-asset-node > .flow-node-preview > .artifact-preview-media-shell > video[src]
+  ) {
+  outline: none;
+}
+
 .react-flow__node
   .flow-asset-node.is-selected:has(
     > .flow-node-preview > .artifact-preview-media-shell > img[src],
     > .flow-node-preview > .artifact-preview-media-shell > video[poster],
     > .flow-node-preview > .artifact-preview-media-shell > video[src]
-  ),
+  )
+  > .flow-node-external-label
+  > .flow-node-external-label-text,
 .react-flow__node:focus-visible
   > .flow-asset-node:has(
     > .flow-node-preview > .artifact-preview-media-shell > img[src],
     > .flow-node-preview > .artifact-preview-media-shell > video[poster],
     > .flow-node-preview > .artifact-preview-media-shell > video[src]
-  ) {
-  outline: 2px solid var(--mc-accent-strong);
-  outline-offset: 1px;
+  )
+  > .flow-node-external-label
+  > .flow-node-external-label-text {
+  color: var(--mc-accent-strong);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 /* 柔和渐变作为生成底图，运行信息直接置于其上。 */
@@ -627,6 +643,13 @@
   visibility: hidden;
   width: max-content;
   z-index: 6;
+}
+
+.flow-asset-node
+  > .flow-node-header.flow-node-floating-controls:has(
+    > [data-node-action='capture-frame'][aria-expanded='true']
+  ) {
+  z-index: 8;
 }
 
 @media (min-width: 1280px) {
@@ -1299,7 +1322,10 @@
 }
 
 .flow-asset-node:has(> .flow-node-preview .node-video-controls) > .flow-node-input-summary {
-  bottom: calc(10px + var(--node-video-seek-height) + var(--node-video-action-height));
+  bottom: calc(
+    10px + var(--node-video-seek-height) + var(--node-video-action-height) +
+      var(--node-video-time-height, 0px)
+  );
 }
 
 @media (pointer: coarse) {
@@ -1312,6 +1338,97 @@
 /* 失败浮层已经占满节点底部，输入摘要让位，避免被错误正文盖住半截。 */
 .flow-asset-node:has(.flow-node-preview-recovery) > .flow-node-input-summary {
   display: none;
+}
+
+/* 媒体和节点仍占满原来的布局；把控件对齐到 contain 画面。 */
+.flow-asset-node[data-preview-fitted]
+  > .flow-node-preview
+  > .artifact-preview-media-shell
+  > :is(.artifact-preview-open-button.ant-btn, .artifact-preview-quality-button.ant-btn) {
+  translate: calc(-1 * var(--flow-node-preview-inset-x, 0px))
+    calc(-1 * var(--flow-node-preview-inset-y, 0px));
+}
+
+.flow-asset-node[data-preview-fitted]
+  > .flow-node-preview
+  > .artifact-preview-media-shell
+  > .node-video-controls {
+  --node-video-controls-side-inset: min(
+    var(--flow-node-preview-inset-x, 0px),
+    max(0px, (100% - var(--node-video-controls-min-width, 148px)) / 2)
+  );
+  left: var(--node-video-controls-side-inset);
+  right: var(--node-video-controls-side-inset);
+  translate: 0 calc(-1 * var(--flow-node-preview-inset-y, 0px));
+}
+
+/* 竖屏控件把时间放在独立一行，让操作按钮和进度条保持可用。 */
+.flow-asset-node[data-preview-compact-controls] {
+  --node-video-time-height: 14px;
+}
+
+@media (pointer: coarse) {
+  .flow-asset-node[data-preview-compact-controls] {
+    --node-video-controls-min-width: 172px;
+  }
+}
+
+.flow-asset-node[data-preview-compact-controls] > .flow-node-preview .node-video-controls {
+  padding-inline: 6px;
+}
+
+.flow-asset-node[data-preview-compact-controls] > .flow-node-preview .node-video-actions {
+  column-gap: 2px;
+  flex-wrap: wrap;
+  height: auto;
+}
+
+.flow-asset-node[data-preview-compact-controls] > .flow-node-preview .node-video-time {
+  flex: 0 0 100%;
+  line-height: var(--node-video-time-height);
+  order: -1;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.flow-asset-node[data-preview-compact-controls] > .flow-node-preview .node-video-actions > button {
+  flex: 1 1 0;
+  height: var(--node-video-action-height, 30px);
+  min-width: 0;
+  padding-inline: 2px;
+}
+
+.flow-asset-node[data-preview-compact-controls]
+  > .flow-node-preview
+  .node-video-actions
+  > .artifact-preview-quality-button {
+  flex-grow: 1.35;
+  line-height: 1;
+  white-space: normal;
+}
+
+.flow-asset-node[data-preview-fitted] > .flow-node-external-label {
+  top: calc(var(--flow-node-preview-inset-y, 0px) - 25px * var(--flow-node-inverse-zoom, 1));
+}
+
+.flow-asset-node[data-preview-fitted] > .flow-node-side-controls {
+  top: calc(var(--flow-node-preview-inset-y, 0px) - 28px * var(--flow-node-inverse-zoom, 1));
+}
+
+.flow-asset-node[data-preview-fitted] > .flow-node-header.flow-node-floating-controls {
+  bottom: calc(
+    100% + 44px * var(--flow-node-inverse-zoom, 1) - var(--flow-node-preview-inset-y, 0px)
+  );
+}
+
+.flow-asset-node[data-preview-fitted] .flow-node-mobile-trigger.ant-btn {
+  bottom: calc(
+    100% + 8px * var(--flow-node-inverse-zoom, 1) - var(--flow-node-preview-inset-y, 0px)
+  );
+}
+
+.flow-asset-node[data-preview-fitted] > .flow-node-input-summary {
+  translate: 0 calc(-1 * var(--flow-node-preview-inset-y, 0px));
 }
 
 .flow-node-input-chip {

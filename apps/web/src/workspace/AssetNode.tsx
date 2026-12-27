@@ -1,7 +1,10 @@
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  AudioLines,
+  Camera,
   Check,
+  ChevronDown,
   Circle,
   Clapperboard,
   Clock3,
@@ -14,7 +17,6 @@ import {
   Pencil,
   Power,
   RefreshCw,
-  Scissors,
   Share2,
   Square,
   Trash2,
@@ -23,7 +25,7 @@ import {
   WandSparkles,
   X,
 } from 'lucide-react';
-import { Alert, Button as AntdButton, Popover, Tooltip, Typography } from 'antd';
+import { Alert, Button as AntdButton, Dropdown, Popover, Tooltip, Typography } from 'antd';
 import {
   useNodeConnections,
   useUpdateNodeInternals,
@@ -89,6 +91,7 @@ import { AssetPreview, type AssetPreviewLoadState } from './AssetPreview';
 import { AssetShareButton, resolveAssetShareVersion } from './AssetShareButton';
 import { resolveOriginalImageAsset } from './image-thumbnail-cache';
 import { summarizeConnectedVideoInputs } from './video-input-summary';
+import type { VideoFrameSelection } from './video-recreation-frames';
 import { downloadProjectExport, type NodeDownloadContext } from '../export-utils';
 import { fetchNodeAssetDownload } from './node-asset-download';
 import { mediaIcons, mediaLabels, modeLabels, type ModelEntry } from './contracts';
@@ -163,10 +166,36 @@ export type NodeMediaDerivationHandler = (
   asset: Asset,
   signal: AbortSignal,
 ) => Promise<void>;
+export type NodeVideoFrameHandler = (
+  nodeId: string,
+  asset: Asset,
+  signal: AbortSignal,
+  selection: VideoFrameSelection,
+) => Promise<void>;
 export const NodeMediaDerivationContext = createContext<{
   splitImage?: NodeMediaDerivationHandler;
-  cropLastFrame?: NodeMediaDerivationHandler;
+  captureFrame?: NodeVideoFrameHandler;
+  extractAudio?: NodeMediaDerivationHandler;
 } | null>(null);
+
+const mediaDerivationMessages = {
+  splitImage: {
+    loading: '正在拆图并上传…',
+    failure: '拆图失败，请重试',
+    sourceChanged: '原图版本已变化，请重新拆图',
+  },
+  captureFrame: {
+    loading: '正在截图…',
+    failure: '截图失败，请重试',
+    sourceChanged: '原视频已变化，请重新截图',
+  },
+  extractAudio: {
+    loading: '正在分离音频…',
+    failure: '分离音频失败，请重试',
+    sourceChanged: '原视频已变化，请重新分离音频',
+  },
+};
+type MediaDerivationKind = keyof typeof mediaDerivationMessages;
 
 export type NodeMidjourneyActionItem = {
   action: MidjourneyChangeAction;
@@ -1099,7 +1128,7 @@ export function AssetNode({
   const deleteNode = useContext(NodeDeleteContext);
   const contentHandlers = useContext(NodeContentContext);
   const editImage = useContext(NodeImageEditContext);
-  const { splitImage, cropLastFrame } = useContext(NodeMediaDerivationContext) ?? {};
+  const { splitImage, captureFrame, extractAudio } = useContext(NodeMediaDerivationContext) ?? {};
   const midjourneyActions = useContext(NodeMidjourneyActionContext);
   const recreateVideo = useContext(NodeVideoRecreationContext);
   const openPrompt = useContext(NodePromptContext);
@@ -1129,9 +1158,17 @@ export function AssetNode({
   const [isDownloading, setIsDownloading] = useState(false);
   /** 保留下载失败信息，用户可以再次点击下载按钮重试。 */
   const [downloadError, setDownloadError] = useState<string | null>(null);
-  const mediaActionAbort = useRef<AbortController | null>(null);
-  const [isDerivingMedia, setIsDerivingMedia] = useState(false);
+  const mediaActionRequest = useRef<{
+    controller: AbortController;
+    kind: MediaDerivationKind;
+  } | null>(null);
+  const [mediaActionKind, setMediaActionKind] = useState<MediaDerivationKind | null>(null);
+  const isDerivingMedia = mediaActionKind !== null;
   const [mediaActionError, setMediaActionError] = useState<string | null>(null);
+  const inlinePreviewRef = useRef<HTMLDivElement>(null);
+  const frameMenuTrigger = useRef<HTMLButtonElement>(null);
+  const frameMenuId = useId();
+  const [frameMenuOpen, setFrameMenuOpen] = useState(false);
   const [mjMenuOpen, setMjMenuOpen] = useState(false);
   const [selectedMjItems, setSelectedMjItems] = useState<NodeMidjourneyActionItem[]>([]);
   const [cardUpscaleQuadrants, setCardUpscaleQuadrants] = useState<MidjourneyQuadrant[]>([]);
@@ -1147,8 +1184,8 @@ export function AssetNode({
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [retryFile, setRetryFile] = useState<File | null>(null);
-  /** 像素来自原图解码，按资产版本隔离；不参与节点外框尺寸计算。 */
-  const [imageDimensions, setImageDimensions] = useState<{
+  /** 画面尺寸按当前资产版本隔离，只用于回显布局和图片尺寸提示。 */
+  const [mediaDimensions, setMediaDimensions] = useState<{
     identity: string;
     width: number;
     height: number;
@@ -1179,6 +1216,7 @@ export function AssetNode({
     renameOpen ||
     isDownloading ||
     isDerivingMedia ||
+    frameMenuOpen ||
     mjMenuOpen ||
     isMjSubmitting ||
     uploadProgress !== null ||
@@ -1208,6 +1246,9 @@ export function AssetNode({
   useEffect(() => {
     if (!controlsVisible && mjMenuOpen) setMjMenuOpen(false);
   }, [controlsVisible, mjMenuOpen]);
+  useEffect(() => {
+    if (!controlsVisible || (mobile && !mobileActionsOpen)) setFrameMenuOpen(false);
+  }, [controlsVisible, mobile, mobileActionsOpen]);
   useEffect(() => {
     if (selectionMode || mobile || batchView?.hidden) {
       setMjCardMenusOpen({ upscale: false, variation: false });
@@ -1270,18 +1311,6 @@ export function AssetNode({
     };
   }, [constrainControls, controlsVisible, mobile]);
 
-  useLayoutEffect(() => {
-    if (controlsVisible && !mobile) constrainControls();
-  }, [
-    constrainControls,
-    controlsVisible,
-    mobile,
-    positionAbsoluteX,
-    positionAbsoluteY,
-    viewportX,
-    viewportY,
-    zoom,
-  ]);
   // 仅可见悬浮卡片或信息面板中的活动计时订阅共享时钟。
   const durationNow = useSharedNodeClock(
     (infoOpen || (mobile ? mobileActionsOpen : controlsVisible)) &&
@@ -1343,16 +1372,20 @@ export function AssetNode({
         midjourneyActions.models,
       )
     : undefined;
-  const cropAsset =
-    cropLastFrame && data.mediaType === 'video' ? resolveNodePreviewAsset(data) : undefined;
-  const canCropLastFrame = Boolean(
-    cropAsset?.contentUrl && knownAssets.get(cropAsset.id)?.status !== 'archived',
+  const videoDerivationAsset =
+    (captureFrame || extractAudio) && data.mediaType === 'video'
+      ? resolveNodePreviewAsset(data)
+      : undefined;
+  const canDeriveVideo = Boolean(
+    videoDerivationAsset?.contentUrl &&
+    knownAssets.get(videoDerivationAsset.id)?.status !== 'archived',
   );
-  const mediaAction = data.mediaType === 'video' ? cropLastFrame : splitImage;
   const mediaActionAsset =
-    data.mediaType === 'video' ? (canCropLastFrame ? cropAsset : undefined) : splitAsset;
+    data.mediaType === 'video' ? (canDeriveVideo ? videoDerivationAsset : undefined) : splitAsset;
   const mediaActionIdentity = mediaActionAsset
     ? JSON.stringify([
+        id,
+        data.mediaType,
         mediaActionAsset.id,
         mediaActionAsset.latestVersion,
         mediaActionAsset.contentUrl,
@@ -1362,20 +1395,16 @@ export function AssetNode({
   useLayoutEffect(() => {
     if (lastMediaActionIdentity.current !== mediaActionIdentity) {
       lastMediaActionIdentity.current = mediaActionIdentity;
-      if (mediaActionAbort.current)
-        setMediaActionError(
-          data.mediaType === 'video'
-            ? '原视频已变化，请重新裁剪尾帧'
-            : '原图版本已变化，请重新拆图',
-        );
-      else setMediaActionError(null);
-      mediaActionAbort.current = null;
-      setIsDerivingMedia(false);
+      setFrameMenuOpen(false);
+      const request = mediaActionRequest.current;
+      setMediaActionError(request ? mediaDerivationMessages[request.kind].sourceChanged : null);
+      mediaActionRequest.current = null;
+      setMediaActionKind(null);
     }
     return () => {
-      mediaActionAbort.current?.abort();
+      mediaActionRequest.current?.controller.abort();
     };
-  }, [id, mediaActionIdentity, data.mediaType]);
+  }, [mediaActionIdentity]);
   const retentionMetadata =
     !data.manualOutput && displayedResultAsset
       ? (displayedResultAsset.metadata ??
@@ -1425,10 +1454,11 @@ export function AssetNode({
       ? displayedResultTiming
       : data.nodeTiming;
   const previewIdentity = previewAsset
-    ? `${previewAsset.id}:${previewAsset.contentUrl}:${previewAsset.mimeType}`
+    ? `${previewAsset.id}:${previewAsset.latestVersion}:${previewAsset.contentUrl}:${previewAsset.mimeType}`
     : '';
-  const actualImageSize =
-    imageDimensions?.identity === previewIdentity ? imageDimensions : undefined;
+  const actualMediaSize =
+    mediaDimensions?.identity === previewIdentity ? mediaDimensions : undefined;
+  const actualImageSize = previewAsset?.mediaType === 'image' ? actualMediaSize : undefined;
   /** 当前设置只用于对照，不能冒充历史请求或供应商实际返回的像素。 */
   const selectedImageSize = useMemo(() => {
     if (data.mediaType !== 'image') return undefined;
@@ -1450,8 +1480,8 @@ export function AssetNode({
     (actualImageSize.width < requestedSize.width || actualImageSize.height < requestedSize.height)
       ? `实际 ${actualImageSize.width}×${actualImageSize.height}，未达到所选 ${requestedSize.width}×${requestedSize.height}`
       : undefined;
-  /** 同一版本重复加载不触发额外渲染；切换版本后不沿用旧图尺寸。 */
-  const handleNaturalImageSize = useCallback(
+  /** 同一版本重复加载不触发额外渲染；切换版本后不沿用旧画面尺寸。 */
+  const handleNaturalMediaSize = useCallback(
     (width: number, height: number) => {
       if (
         !Number.isSafeInteger(width) ||
@@ -1460,7 +1490,7 @@ export function AssetNode({
         height <= 0
       )
         return;
-      setImageDimensions((current) =>
+      setMediaDimensions((current) =>
         current?.identity === previewIdentity &&
         current.width === width &&
         current.height === height
@@ -1476,6 +1506,7 @@ export function AssetNode({
     effectiveRunStatus,
   );
   const writingDisabled = isNodeRunning(effectiveRunStatus) || uploadProgress !== null;
+  const videoDerivationDisabled = !canDeriveVideo || writingDisabled || isDerivingMedia;
   /** 仅图片和视频提供下载，下载内容始终与当前回显产物一致。 */
   const downloadableMedia = data.mediaType === 'image' || data.mediaType === 'video';
   /** 只分享已就绪的明确版本；新任务的排队、运行或失败不沿用旧结果入口。 */
@@ -1519,6 +1550,51 @@ export function AssetNode({
   const effectivePreviewLoadState = previewAsset?.contentUrl
     ? (previewLoadState ?? 'loading')
     : 'missing';
+  let previewInsetX = 0;
+  let previewInsetY = 0;
+  let compactVideoControls = false;
+  if (
+    renderDetail === 'full' &&
+    presentationState === 'preview' &&
+    effectivePreviewLoadState === 'ready' &&
+    effectiveRunStatus !== 'failed' &&
+    effectiveRunStatus !== 'cancelled' &&
+    !isRecovering &&
+    actualMediaSize &&
+    typeof width === 'number' &&
+    typeof height === 'number' &&
+    Number.isFinite(width) &&
+    Number.isFinite(height) &&
+    width > 2 &&
+    height > 2
+  ) {
+    // 边框虽透明，仍占两侧各 1px。使用 React Flow 已测量的尺寸，避免单独观察节点。
+    const innerWidth = width - 2;
+    const innerHeight = height - 2;
+    const scale = Math.min(
+      innerWidth / actualMediaSize.width,
+      innerHeight / actualMediaSize.height,
+    );
+    const previewWidth = actualMediaSize.width * scale;
+    previewInsetX = Math.max(0, (innerWidth - previewWidth) / 2);
+    previewInsetY = Math.max(0, (innerHeight - actualMediaSize.height * scale) / 2);
+    compactVideoControls = previewAsset?.mediaType === 'video' && previewWidth < 240;
+  }
+  const horizontallyFitted = previewInsetX > 0.01;
+  const verticallyFitted = previewInsetY > 0.01;
+  useLayoutEffect(() => {
+    if (controlsVisible && !mobile) constrainControls();
+  }, [
+    constrainControls,
+    controlsVisible,
+    mobile,
+    positionAbsoluteX,
+    positionAbsoluteY,
+    previewInsetY,
+    viewportX,
+    viewportY,
+    zoom,
+  ]);
   const canRetry = Boolean(retryNode) && data.mode !== 'source';
   const createsNewVideo =
     data.mediaType === 'video' &&
@@ -1670,27 +1746,28 @@ export function AssetNode({
     }
   };
 
-  const handleMediaAction = async () => {
-    if (!mediaAction || !mediaActionAsset || writingDisabled || mediaActionAbort.current) return;
-    const abort = new AbortController();
-    mediaActionAbort.current = abort;
-    setIsDerivingMedia(true);
+  const handleMediaAction = async (
+    kind: MediaDerivationKind,
+    action: NodeMediaDerivationHandler,
+  ) => {
+    if (!mediaActionAsset || writingDisabled || mediaActionRequest.current) return;
+    const request = { controller: new AbortController(), kind };
+    mediaActionRequest.current = request;
+    const { signal } = request.controller;
+    setFrameMenuOpen(false);
+    setMediaActionKind(kind);
     setMediaActionError(null);
     try {
-      await mediaAction(id, mediaActionAsset, abort.signal);
+      await action(id, mediaActionAsset, signal);
     } catch (error) {
-      if (!abort.signal.aborted)
+      if (!signal.aborted)
         setMediaActionError(
-          error instanceof Error
-            ? error.message
-            : data.mediaType === 'video'
-              ? '裁剪尾帧失败，请重试'
-              : '拆图失败，请重试',
+          error instanceof Error ? error.message : mediaDerivationMessages[kind].failure,
         );
     } finally {
-      if (mediaActionAbort.current === abort) {
-        mediaActionAbort.current = null;
-        if (!abort.signal.aborted) setIsDerivingMedia(false);
+      if (mediaActionRequest.current === request) {
+        mediaActionRequest.current = null;
+        if (!signal.aborted) setMediaActionKind(null);
       }
     }
   };
@@ -2032,6 +2109,16 @@ export function AssetNode({
       data-batch-root={batchView?.rootNodeId}
       data-render-detail={renderDetail}
       data-selection-mode={selectionMode}
+      data-preview-fitted={horizontallyFitted || verticallyFitted || undefined}
+      data-preview-compact-controls={compactVideoControls || undefined}
+      style={
+        horizontallyFitted || verticallyFitted
+          ? ({
+              '--flow-node-preview-inset-x': horizontallyFitted ? `${previewInsetX}px` : undefined,
+              '--flow-node-preview-inset-y': verticallyFitted ? `${previewInsetY}px` : undefined,
+            } as CSSProperties)
+          : undefined
+      }
       onMouseEnter={() => {
         if (!selectionMode && !mobile) setHovered(true);
       }}
@@ -2405,32 +2492,120 @@ export function AssetNode({
                   <NodeFloatingActionLabel>复刻短视频</NodeFloatingActionLabel>
                 </NodeFloatingActionButton>
               ) : null}
-              {cropLastFrame && data.mediaType === 'video' && (
+              {captureFrame && data.mediaType === 'video' && (
+                <Dropdown
+                  open={frameMenuOpen && !videoDerivationDisabled}
+                  onOpenChange={setFrameMenuOpen}
+                  trigger={['click']}
+                  autoFocus
+                  disabled={videoDerivationDisabled}
+                  destroyOnHidden
+                  rootClassName="nodrag nopan nowheel"
+                  getPopupContainer={(trigger) =>
+                    trigger.closest<HTMLElement>(
+                      mobile ? '[role="dialog"]' : '.flow-node-floating-controls',
+                    ) ?? trigger.ownerDocument.body
+                  }
+                  menu={{
+                    id: frameMenuId,
+                    'aria-label': '视频截图',
+                    items: [
+                      { key: 'current', label: '当前帧' },
+                      { key: 'first', label: '首帧' },
+                      { key: 'last', label: '尾帧' },
+                    ],
+                    onPointerDown: (event) => event.stopPropagation(),
+                    onDoubleClick: (event) => event.stopPropagation(),
+                    onKeyDown: (event) => {
+                      if (event.key === 'Tab') return;
+                      event.stopPropagation();
+                      if (event.key === 'Escape') {
+                        event.preventDefault();
+                        setFrameMenuOpen(false);
+                        frameMenuTrigger.current?.focus({ preventScroll: true });
+                      }
+                    },
+                    onClick: ({ key, domEvent }) => {
+                      domEvent.stopPropagation();
+                      setFrameMenuOpen(false);
+                      if (key !== 'current' && key !== 'first' && key !== 'last') return;
+                      // 只读取当前节点的内联预览，菜单打开期间视频仍可继续播放。
+                      const selection: VideoFrameSelection =
+                        key === 'current'
+                          ? {
+                              kind: key,
+                              timeSeconds:
+                                inlinePreviewRef.current?.querySelector('video')?.currentTime ?? 0,
+                            }
+                          : { kind: key };
+                      void handleMediaAction('captureFrame', (nodeId, asset, signal) =>
+                        captureFrame(nodeId, asset, signal, selection),
+                      );
+                    },
+                  }}
+                >
+                  <Button
+                    ref={frameMenuTrigger}
+                    type="button"
+                    variant="ghost"
+                    className="flow-node-action-button nodrag nopan nowheel"
+                    data-node-action="capture-frame"
+                    aria-label="截图"
+                    aria-haspopup="menu"
+                    aria-expanded={frameMenuOpen && !videoDerivationDisabled}
+                    aria-controls={
+                      frameMenuOpen && !videoDerivationDisabled ? frameMenuId : undefined
+                    }
+                    aria-busy={mediaActionKind === 'captureFrame'}
+                    title={canDeriveVideo ? '从当前视频创建截图节点' : '暂无可截图的视频'}
+                    onPointerDown={(event) => event.stopPropagation()}
+                    onClick={(event) => event.stopPropagation()}
+                    onKeyDown={(event) => {
+                      if (event.key === 'ArrowDown') {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        setFrameMenuOpen(true);
+                      }
+                    }}
+                  >
+                    {mediaActionKind === 'captureFrame' ? (
+                      <LoaderCircle className="spin" size={18} aria-hidden="true" />
+                    ) : (
+                      <Camera size={18} aria-hidden="true" />
+                    )}
+                    <NodeFloatingActionLabel>
+                      {mediaActionKind === 'captureFrame' ? '截图中' : '截图'}
+                    </NodeFloatingActionLabel>
+                    <ChevronDown size={14} aria-hidden="true" />
+                  </Button>
+                </Dropdown>
+              )}
+              {extractAudio && data.mediaType === 'video' && (
                 <NodeFloatingActionButton
                   type="button"
                   className="flow-node-action-button nodrag nopan nowheel"
-                  data-node-action="crop-last-frame"
-                  disabled={!canCropLastFrame || writingDisabled || isDerivingMedia}
-                  aria-label="裁剪尾帧"
-                  aria-busy={isDerivingMedia}
-                  title={canCropLastFrame ? '从当前视频尾帧创建图片节点' : '暂无可裁剪的视频'}
+                  data-node-action="extract-audio"
+                  disabled={videoDerivationDisabled}
+                  aria-label="分离音频"
+                  aria-busy={mediaActionKind === 'extractAudio'}
+                  title={canDeriveVideo ? '从当前视频创建独立音频节点' : '暂无可分离音频的视频'}
                   onPointerDown={(event) => event.stopPropagation()}
                   onClick={(event) => {
                     event.stopPropagation();
-                    void handleMediaAction();
+                    void handleMediaAction('extractAudio', extractAudio);
                   }}
                 >
-                  {isDerivingMedia ? (
+                  {mediaActionKind === 'extractAudio' ? (
                     <LoaderCircle className="spin" size={18} aria-hidden="true" />
                   ) : (
-                    <Scissors size={18} aria-hidden="true" />
+                    <AudioLines size={18} aria-hidden="true" />
                   )}
                   <NodeFloatingActionLabel>
-                    {isDerivingMedia ? '裁剪尾帧中' : '裁剪尾帧'}
+                    {mediaActionKind === 'extractAudio' ? '分离音频中' : '分离音频'}
                   </NodeFloatingActionLabel>
                 </NodeFloatingActionButton>
               )}
-              {splitAsset && (
+              {splitAsset && splitImage && (
                 <NodeFloatingActionButton
                   type="button"
                   className="flow-node-action-button nodrag nopan nowheel"
@@ -2442,7 +2617,7 @@ export function AssetNode({
                   onPointerDown={(event) => event.stopPropagation()}
                   onClick={(event) => {
                     event.stopPropagation();
-                    void handleMediaAction();
+                    void handleMediaAction('splitImage', splitImage);
                   }}
                 >
                   {isDerivingMedia ? (
@@ -3221,7 +3396,7 @@ export function AssetNode({
           </span>
         </div>
       ) : presentationState === 'preview' && previewAsset ? (
-        <div className="flow-node-preview">
+        <div className="flow-node-preview" ref={inlinePreviewRef}>
           <AssetPreview
             asset={previewAsset}
             downloadNode={downloadNode}
@@ -3238,7 +3413,11 @@ export function AssetNode({
             }
             onInteractionChange={setPreviewInteracting}
             onLoadStateChange={handlePreviewLoadState}
-            onNaturalSize={data.mediaType === 'image' ? handleNaturalImageSize : undefined}
+            onNaturalSize={
+              previewAsset.mediaType === 'image' || previewAsset.mediaType === 'video'
+                ? handleNaturalMediaSize
+                : undefined
+            }
           />
           {(effectiveRunStatus === 'failed' ||
             effectiveRunStatus === 'cancelled' ||
@@ -3318,10 +3497,8 @@ export function AssetNode({
         </Popover>
       ) : null}
       {(() => {
-        const loadingMessage = isDerivingMedia
-          ? data.mediaType === 'video'
-            ? '正在裁剪尾帧…'
-            : '正在拆图并上传…'
+        const loadingMessage = mediaActionKind
+          ? mediaDerivationMessages[mediaActionKind].loading
           : uploadProgress !== null
             ? `正在上传 ${uploadProgress}%`
             : isDownloading

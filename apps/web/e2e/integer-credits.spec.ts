@@ -9,17 +9,18 @@ for (const viewport of [
   test.describe('整数积分 ' + viewport.width, () => {
     test.use({ viewport });
 
-    test('旧 API 小数显示为整数，键盘刷新保持 1 元 100 积分', async ({
-      page,
-      baseURL,
-    }, testInfo) => {
+    test('旧 API 小数显示为只读整数，余额变化时自动更新', async ({ page, baseURL }, testInfo) => {
       const fixture = await installFixture(page, baseURL, {
         nodes: 1,
         imageNodes: 1,
         sidebarImages: 1,
       });
-      let refreshes = 0;
-      let credits = 9999999340410.55;
+      await page.addInitScript(() => {
+        localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
+      });
+      const initialCredits = 9999999340410.55;
+      let credits = initialCredits;
+      let updatedBalanceReads = 0;
       const allowedOrigins = new Set([
         new URL(baseURL!).origin,
         new URL(process.env.VITE_API_BASE_URL ?? 'http://localhost:3000').origin,
@@ -32,11 +33,7 @@ for (const viewport of [
         if (!allowedOrigins.has(url.origin) || (!isStatus && !isSync)) {
           return route.fallback();
         }
-        const refreshed = url.searchParams.get('refresh') === '1';
-        if (refreshed) {
-          refreshes += 1;
-          credits = 532;
-        }
+        if (isStatus && credits !== initialCredits) updatedBalanceReads += 1;
         return route.fulfill({
           contentType: 'application/json',
           body: JSON.stringify({
@@ -45,7 +42,7 @@ for (const viewport of [
               externalUserId: 'integer-credits-fixture',
               displayName: '整数积分测试用户',
               status: 'active',
-              credits,
+              credits: isSync ? initialCredits : credits,
               groups: [],
               links: {},
             },
@@ -54,15 +51,18 @@ for (const viewport of [
       });
       await page.goto('/projects/' + project.id);
       await expect(page.locator('.react-flow__node')).toHaveCount(1);
-      if (viewport.width <= 600) {
+      const mobile = viewport.width <= 600;
+      if (mobile) {
         await page.getByRole('button', { name: '打开画布菜单', exact: true }).click();
       }
-      const badge = page.getByRole('button', {
-        name: '当前积分 9,999,999,340,411 积分，点击刷新',
-        exact: true,
-      });
+      const tools = mobile
+        ? page.getByRole('dialog', { name: '画布菜单', exact: true })
+        : page.locator('.app-shell > .topbar');
+      const badge = tools.getByRole('status', { name: '当前积分', exact: true });
       await expect(badge).toBeVisible();
-      await expect(badge).toBeEnabled();
+      await expect(badge).toHaveText('9,999,999,340,411 积分');
+      await expect(badge).toHaveJSProperty('tabIndex', -1);
+      await expect(page.getByRole('button', { name: /当前积分|刷新积分/ })).toHaveCount(0);
       // 手机抽屉含入场动画，等待最终布局后检查边界。
       await expect
         .poll(async () => {
@@ -76,14 +76,41 @@ for (const viewport of [
       await expect
         .poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
         .toBe(true);
+      const accountActions = ['积分充值', '新手引导', '连接 Agent', '账户菜单'];
+      const mobileActions = [
+        '打开命令面板',
+        '撤销',
+        '重做',
+        '整理节点',
+        '外观',
+        '打开设置',
+        '导出',
+        '运行',
+      ];
+      for (const name of mobile ? [...accountActions, ...mobileActions] : accountActions) {
+        const button = tools.getByRole('button', { name, exact: true });
+        await expect(button).toBeVisible();
+        await expect(button).toBeInViewport({ ratio: 1 });
+        if (mobile && accountActions.includes(name)) {
+          await expect
+            .poll(async () => {
+              const bounds = await button.boundingBox();
+              const badgeBounds = await badge.boundingBox();
+              return (
+                bounds !== null &&
+                badgeBounds !== null &&
+                bounds.width >= 44 &&
+                bounds.height >= 44 &&
+                bounds.y >= badgeBounds.y + badgeBounds.height
+              );
+            })
+            .toBe(true);
+        }
+      }
       await page.screenshot({ path: testInfo.outputPath('integer-credits.png') });
-      await badge.focus();
-      await expect(badge).toBeFocused();
-      await badge.press('Enter');
-      await expect(
-        page.getByRole('button', { name: '当前积分 532 积分，点击刷新', exact: true }),
-      ).toBeEnabled();
-      expect(refreshes).toBe(1);
+      credits = 532;
+      await expect(badge).toHaveText('532 积分', { timeout: 15_000 });
+      expect(updatedBalanceReads).toBeGreaterThan(0);
       expect(fixture.errors).toEqual([]);
       expect(fixture.counts().blockedRequests).toBe(0);
     });

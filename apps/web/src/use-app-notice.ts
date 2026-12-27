@@ -10,6 +10,9 @@ import {
   type SetStateAction,
 } from 'react';
 import { getNoticeAutoDismissMs, type Notice } from './app-contract-utils';
+import { isBrowserNetworkErrorMessage } from './network-error';
+
+const networkNotice = '网络连接中断，请检查网络后重试';
 
 /**
  * 操作提示沿用 setState 调用契约，由应用级 Ant Design message 负责浮层。
@@ -20,9 +23,14 @@ export function useAppNotice(): Dispatch<SetStateAction<Notice | null>> {
   const key = useId();
   const [request, setRequest] = useState<{ notice: Notice | null }>({ notice: null });
   const setNotice = useCallback<Dispatch<SetStateAction<Notice | null>>>((value) => {
-    setRequest((current) => ({
-      notice: typeof value === 'function' ? value(current.notice) : value,
-    }));
+    setRequest((current) => {
+      const notice = typeof value === 'function' ? value(current.notice) : value;
+      if (notice?.kind !== 'error' || !isBrowserNetworkErrorMessage(notice.message))
+        return { notice };
+      if (current.notice?.kind === 'error' && current.notice.message === networkNotice)
+        return current;
+      return { notice: { ...notice, message: networkNotice } };
+    });
   }, []);
 
   useEffect(() => {

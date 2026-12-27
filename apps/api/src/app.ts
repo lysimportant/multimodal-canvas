@@ -110,6 +110,7 @@ import {
   type MediaMetadataExtractor,
   type MediaProbeInput,
 } from './media';
+import { VideoAudioError, type VideoAudioExtractor } from './video-audio';
 import {
   MemoryUploadSessionStore,
   type UploadSessionScope,
@@ -241,6 +242,7 @@ export type BuildAppOptions = {
     Partial<RequestPromptStore>;
   mediaMetadataExtractor?: MediaMetadataExtractor;
   mediaDerivativeGenerator?: MediaDerivativeGenerator;
+  videoAudioExtractor?: VideoAudioExtractor;
   uploadSessionStore?: UploadSessionStore;
   /** multipart 手动上传走本地卷；分阶段上传以创建会话时的位置为准。 */
   localFirstUploads?: boolean;
@@ -251,6 +253,17 @@ export type BuildAppOptions = {
   authService?: AuthService;
   /** Shared limiter; defaults to a bounded in-memory fallback. */
   rateLimiter?: RateLimiter;
+};
+
+const VIDEO_AUDIO_ERRORS: Record<VideoAudioError['code'], readonly [number, string]> = {
+  no_audio_track: [422, '视频没有可用音轨'],
+  invalid_video: [422, '无法读取视频音轨'],
+  audio_too_large: [413, '提取的音频超过大小限制'],
+  ffmpeg_unavailable: [503, '音频提取服务暂不可用'],
+  audio_timeout: [504, '音频提取超时，请重试'],
+  audio_busy: [503, '音频提取服务繁忙，请稍后重试'],
+  source_missing: [404, '源视频或版本不存在'],
+  source_too_large: [413, '源视频超过大小限制'],
 };
 
 const MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
@@ -4651,6 +4664,117 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     const { content: _content, ...response } = asset;
     return reply.code(201).send({ asset: response });
   });
+
+  app.post<{ Params: { assetId: string } }>(
+    '/v1/assets/:assetId/extract-audio',
+    async (request, reply) => {
+      const body = z
+        .object({
+          projectId: z.string().trim().min(1).max(512),
+          version: z.number().int().min(1).max(2147483647).optional(),
+          name: z.string().trim().min(1).max(240),
+        })
+        .strict()
+        .safeParse(request.body);
+      if (!body.success) {
+        return reply.code(400).send({ code: 'invalid_request', error: '音频提取参数无效' });
+      }
+
+      const { projectId, version: requestedVersion, name } = body.data;
+      const { assetId } = request.params;
+      const owner = projectScope(requestPrincipals, request);
+      const controller = new AbortController();
+      const { signal } = controller;
+      const cancel = () => controller.abort();
+      reply.raw.once('close', cancel);
+      try {
+        if (reply.raw.destroyed) cancel();
+        signal.throwIfAborted();
+        const project = await projectStore.get(projectId, owner);
+        if (!project)
+          return reply.code(404).send({ code: 'project_not_found', error: '项目不存在' });
+        if (project.archivedAt)
+          return reply.code(400).send({ code: 'project_archived', error: '项目已归档' });
+
+        let sourceScope: AssetScope = { ...owner, projectId };
+        let asset = await getAssetMetadataOnly(assetStore, assetId, sourceScope);
+        if (!asset) {
+          sourceScope = { ...owner, projectId: null };
+          asset = await getAssetMetadataOnly(assetStore, assetId, sourceScope);
+        }
+        if (!asset) throw new VideoAudioError('source_missing');
+        if (asset.status !== 'ready')
+          return reply.code(400).send({ code: 'asset_archived', error: '源素材已归档' });
+        if (asset.mediaType !== 'video') throw new VideoAudioError('invalid_video');
+
+        const extractor = options.videoAudioExtractor;
+        if (!extractor) throw new VideoAudioError('ffmpeg_unavailable');
+
+        // 有版本时只读该固定对象；没有版本索引的历史素材才读取当前原件。
+        const version = requestedVersion ?? asset.latestVersion;
+        signal.throwIfAborted();
+        let source: AssetContentSource | Buffer | undefined;
+        if (version === undefined) {
+          source = assetStore.getContentSource
+            ? await assetStore.getContentSource(assetId, sourceScope)
+            : (await assetStore.get(assetId, sourceScope))?.content;
+        } else {
+          source = assetStore.getVersionContentSource
+            ? await assetStore.getVersionContentSource(assetId, version, sourceScope)
+            : await assetStore.getVersionContent(assetId, version, sourceScope);
+        }
+        signal.throwIfAborted();
+        if (!source) throw new VideoAudioError('source_missing');
+
+        const content = await extractor(source, signal);
+        signal.throwIfAborted();
+        if (content.byteLength === 0) throw new VideoAudioError('invalid_video');
+        const input = { content, mimeType: 'audio/mpeg', mediaType: 'audio' } as const;
+        const metadata = await tryExtractMediaMetadata(mediaMetadataExtractor, input, request.log);
+        signal.throwIfAborted();
+        const derivatives = await tryGenerateMediaDerivatives(
+          mediaDerivativeGenerator,
+          input,
+          request.log,
+        );
+        signal.throwIfAborted();
+
+        // 转码期间项目或源素材可能被归档、删除或更改归属。
+        const [currentProject, currentAsset] = await Promise.all([
+          projectStore.get(projectId, owner),
+          getAssetMetadataOnly(assetStore, assetId, sourceScope),
+        ]);
+        signal.throwIfAborted();
+        if (!currentProject)
+          return reply.code(404).send({ code: 'project_not_found', error: '项目不存在' });
+        if (currentProject.archivedAt)
+          return reply.code(400).send({ code: 'project_archived', error: '项目已归档' });
+        if (!currentAsset) throw new VideoAudioError('source_missing');
+        if (currentAsset.status !== 'ready')
+          return reply.code(400).send({ code: 'asset_archived', error: '源素材已归档' });
+
+        const saved = await assetStore.create({
+          name,
+          projectId,
+          ...owner,
+          ...input,
+          ...(metadata ? { metadata } : {}),
+          ...(derivatives ? { derivatives } : {}),
+        });
+        const { content: _content, ...publicAsset } = saved;
+        return reply.code(201).send({ asset: publicAsset });
+      } catch (error) {
+        if (signal.aborted) return reply;
+        if (isErrorCode(error) && error.code === 'P2023')
+          return reply.code(404).send({ code: 'source_missing', error: '项目或源视频不存在' });
+        if (!(error instanceof VideoAudioError)) throw error;
+        const [status, message] = VIDEO_AUDIO_ERRORS[error.code];
+        return reply.code(status).send({ code: error.code, error: message });
+      } finally {
+        reply.raw.off('close', cancel);
+      }
+    },
+  );
 
   app.post<{ Params: { assetId: string } }>('/v1/assets/:assetId/share', async (request, reply) => {
     reply.header('cache-control', 'no-store');

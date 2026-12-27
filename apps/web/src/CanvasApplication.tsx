@@ -11,6 +11,7 @@ import {
   type ImageComparisonCatalog,
 } from './workspace/image-comparison-context';
 import { useAppNotice } from './use-app-notice';
+import { isBrowserNetworkError, retryNetworkRead } from './network-error';
 import { useNodeFocusOffer } from './use-node-focus-offer';
 import { mergeRemoteCanvasRuntime, remoteCanvasMatches } from './canvas-remote-sync';
 import { CanvasHistory } from './canvas-history';
@@ -102,6 +103,7 @@ import {
   type VideoMode,
   type VideoRecreationConfig,
   type VideoReferenceSyntax,
+  assetSchema,
   videoRecreationConfigSchema,
   isPortConnectionAllowed,
   isVideoUpscaleModel,
@@ -250,16 +252,18 @@ const ManagementPage = lazy(() =>
 import { projectQueryKeys, type ProjectSummary } from './query/projects';
 import { appPaths, shouldInterceptAppLink, type AppRoute } from './routing';
 import {
-  NodeMediaDerivationContext,
   resolveNodeMidjourneyActions,
   resolveNodeSplitImage,
   resolveNodePreviewAsset,
   runStatusLabel,
   sortMidjourneyActionItems,
+  type NodeMediaDerivationHandler,
   type NodeMidjourneyActionInput,
+  type NodeVideoFrameHandler,
 } from './workspace/AssetNode';
+import { resolveAssetShareVersion } from './workspace/AssetShareButton';
 import { splitImageGrid } from './workspace/split-image-grid';
-import { captureVideoLastFrame } from './workspace/video-recreation-frames';
+import { captureVideoFrame, type VideoFrameSelection } from './workspace/video-recreation-frames';
 import { ResourcePanel } from './workspace/ResourcePanel';
 import { canvasAssetSeeds, useProjectAssets } from './use-project-assets';
 import { SettingsPanel } from './workspace/SettingsPanel';
@@ -321,6 +325,30 @@ import {
 import '@xyflow/react/dist/style.css';
 
 const CANVAS_DRAFT_KEY_PREFIX = 'multimodal-canvas:canvas';
+const BACKGROUND_READ_RETRY_DELAYS = [250, 1_000];
+const RUN_READ_RETRY_DELAYS = [500, 1_500, 4_000];
+const CANVAS_SAVE_NETWORK_ERROR = '网络连接中断，画布保存未确认，请在连接恢复后手动保存';
+
+class RunStatusNetworkError extends Error {
+  constructor() {
+    super('网络连接中断，暂时无法确认任务状态，请在连接恢复后查看运行记录');
+  }
+}
+
+const audioExtractionErrors = new Map([
+  ['no_audio_track', '视频没有可用音轨'],
+  ['invalid_video', '无法读取视频音轨'],
+  ['audio_too_large', '分离出的音频超过大小限制'],
+  ['ffmpeg_unavailable', '音频分离服务暂不可用'],
+  ['audio_timeout', '音频分离超时，请重试'],
+  ['audio_busy', '音频分离服务繁忙，请稍后重试'],
+  ['source_missing', '原视频或指定版本已不可用'],
+  ['source_too_large', '原视频超过大小限制'],
+  ['asset_archived', '原视频已归档，无法分离音频'],
+  ['project_not_found', '项目已不存在，无法分离音频'],
+  ['project_archived', '项目已归档，无法分离音频'],
+  ['invalid_request', '音频分离参数无效'],
+]);
 
 type CanvasApiDocument = CanvasDocument;
 type CanvasResponse = { canvas?: CanvasApiDocument; deletedAssetIds?: string[] };
@@ -1095,6 +1123,8 @@ function WorkspaceAppContent({
   const saveRequestRef = useRef<Promise<void> | null>(null);
   const savingSnapshotRef = useRef<CanvasSnapshot | null>(null);
   const pendingCanvasWritesRef = useRef<readonly CanvasDocument[]>([]);
+  const unconfirmedCanvasWritesRef = useRef<readonly CanvasDocument[]>([]);
+  const projectListRequestRef = useRef(0);
   const canvasSyncRequestRef = useRef(0);
   const expectedCanvasRevisionRef = useRef(0);
   const canvasConflictRef = useRef<CanvasApiDocument | null>(null);
@@ -2327,17 +2357,43 @@ function WorkspaceAppContent({
     [permanentlyDeleteAssetIds, setNotice],
   );
 
-  const refreshProjects = useCallback(async (includeArchived = false) => {
-    const query = includeArchived ? '?includeArchived=true' : '';
-    const response = await apiFetch(`${API_BASE_URL}/v1/projects${query}`);
-    const result = (await response.json().catch(() => ({}))) as {
-      projects?: ProjectSummary[];
-      error?: string;
-    };
-    if (!response.ok || !result.projects) throw new Error(result.error ?? '项目列表加载失败');
-    setProjects(result.projects);
-    return result.projects;
-  }, []);
+  const refreshProjects = useCallback(
+    async (includeArchived = false) => {
+      const requestId = ++projectListRequestRef.current;
+      const authGeneration = getAuthSessionGeneration();
+      const isCurrent = () =>
+        requestId === projectListRequestRef.current &&
+        getAuthSessionGeneration() === authGeneration;
+      const query = includeArchived ? '?includeArchived=true' : '';
+      try {
+        const response = await retryNetworkRead(
+          () =>
+            apiFetch(`${API_BASE_URL}/v1/projects${query}`, undefined, {
+              expectedAuthGeneration: authGeneration,
+            }),
+          BACKGROUND_READ_RETRY_DELAYS,
+          isCurrent,
+        );
+        const result = (await response.json().catch(() => ({}))) as {
+          projects?: ProjectSummary[];
+          error?: string;
+        };
+        if (!response.ok || !result.projects) throw new Error(result.error ?? '项目列表加载失败');
+        if (isCurrent()) setProjects(result.projects);
+      } catch (error) {
+        if (!isCurrent()) return;
+        setNotice({
+          kind: 'error',
+          message: isBrowserNetworkError(error)
+            ? '网络连接中断，无法加载项目列表，请稍后重试'
+            : error instanceof Error
+              ? error.message
+              : '项目列表加载失败',
+        });
+      }
+    },
+    [setNotice],
+  );
 
   const renameProject = useCallback(
     async (project: ProjectSummary, name: string) => {
@@ -2424,12 +2480,7 @@ function WorkspaceAppContent({
   const toggleArchivedProjects = useCallback(() => {
     const next = !includeArchivedProjects;
     setIncludeArchivedProjects(next);
-    void refreshProjects(next).catch((error: unknown) =>
-      setNotice({
-        kind: 'error',
-        message: error instanceof Error ? error.message : '项目列表加载失败',
-      }),
-    );
+    void refreshProjects(next);
   }, [includeArchivedProjects, refreshProjects]);
 
   const queueLatestCanvas = useCallback((delay = 300) => {
@@ -2489,6 +2540,9 @@ function WorkspaceAppContent({
       pendingCanvasWritesRef.current = pendingCanvasWritesRef.current.filter(
         (write) => write.revision >= revision,
       );
+      unconfirmedCanvasWritesRef.current = unconfirmedCanvasWritesRef.current.filter((write) =>
+        pendingCanvasWritesRef.current.includes(write),
+      );
       canvasRevisionRef.current = revision;
       setCanvasRevision(revision);
       canvasDirtyRef.current = dirty;
@@ -2518,6 +2572,7 @@ function WorkspaceAppContent({
       setSelectedNodeId((id) => (next.nodes.some((node) => node.id === id) ? id : null));
       setSelectedGroupId((id) => (next.groups.some((group) => group.id === id) ? id : null));
       pendingCanvasWritesRef.current = [];
+      unconfirmedCanvasWritesRef.current = [];
       canvasRevisionRef.current = document.revision;
       setCanvasRevision(document.revision);
       canvasDirtyRef.current = false;
@@ -2637,7 +2692,7 @@ function WorkspaceAppContent({
         }
         if (canvasConflictRef.current) return;
         applyRemoteCanvas(remote, { revealNewNodes: true });
-      } catch {
+      } catch (error) {
         if (
           !lifecycle.active ||
           projectIdRef.current !== projectId ||
@@ -2645,6 +2700,22 @@ function WorkspaceAppContent({
           getAuthSessionGeneration() !== authGeneration
         )
           return;
+        if (
+          isBrowserNetworkError(error) &&
+          !awaitingRemoteCanvasRef.current &&
+          expectedCanvasRevisionRef.current <= canvasRevisionRef.current
+        ) {
+          if (canvasDirtyRef.current && !saveRequestRef.current) {
+            setSaveState(
+              unconfirmedCanvasWritesRef.current.some((write) =>
+                pendingCanvasWritesRef.current.includes(write),
+              )
+                ? CANVAS_SAVE_NETWORK_ERROR
+                : '网络连接中断，有未保存更改',
+            );
+          }
+          return;
+        }
         awaitingRemoteCanvasRef.current = true;
         setSaveState('最新画布同步失败，本地内容已保留，正在自动重试');
         queueLatestCanvas(2000);
@@ -2673,6 +2744,7 @@ function WorkspaceAppContent({
       ++canvasSyncRequestRef.current;
       expectedCanvasRevisionRef.current = 0;
       pendingCanvasWritesRef.current = [];
+      unconfirmedCanvasWritesRef.current = [];
       canvasConflictRef.current = null;
       awaitingRemoteCanvasRef.current = false;
       setUnreadableCanvasDraft(false);
@@ -2878,144 +2950,175 @@ function WorkspaceAppContent({
     if (initializedRef.current) return;
     initializedRef.current = true;
     void loadProjectCanvas(initialProject.id, initialProject);
-    void refreshProjects().catch((error: unknown) =>
-      setNotice({
-        kind: 'error',
-        message: error instanceof Error ? error.message : '项目列表加载失败',
-      }),
-    );
+    void refreshProjects();
   }, [initialProject, loadProjectCanvas, refreshProjects]);
 
-  const saveCanvas = useCallback(async () => {
-    if (!projectId) return;
-    const lifecycle = runPollingLifecycleRef.current;
-    const authGeneration = getAuthSessionGeneration();
-    // 多个等待者唤醒后必须重新检查锁，否则它们会同时 PATCH 同一修订。
-    while (saveRequestRef.current || remoteCanvasLoadRef.current)
-      await (saveRequestRef.current ?? remoteCanvasLoadRef.current);
-    if (
-      !lifecycle.active ||
-      projectIdRef.current !== projectId ||
-      getAuthSessionGeneration() !== authGeneration
-    )
-      return;
-    if (awaitingRemoteCanvasRef.current) {
-      queueLatestCanvas();
-      return;
-    }
-    if (!canvasDirtyRef.current) return;
-    const request = (async () => {
-      const snapshot = persistenceRef.current.capture(currentCanvasSnapshot());
-      savingSnapshotRef.current = snapshot.source;
-      setSaveState('保存中');
-      const body = snapshot.serialize(canvasRevisionRef.current);
-      const write = JSON.parse(body) as CanvasDocument;
-      const previousWrites = pendingCanvasWritesRef.current;
-      // 至多保留上一个未确认提交和本次提交，避免重复网络故障让草稿无限增长。
-      pendingCanvasWritesRef.current = [...previousWrites.slice(-1), write];
-      const response = await apiFetch(`${API_BASE_URL}/v1/projects/${projectId}/canvas`, {
-        method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
-        body,
-      });
-      const result = (await response.json().catch(() => ({}))) as CanvasResponse & {
-        error?: string;
-        revision?: number;
-      };
+  const saveCanvas = useCallback(
+    async (automatic = false) => {
+      if (!projectId) return;
+      const lifecycle = runPollingLifecycleRef.current;
+      const authGeneration = getAuthSessionGeneration();
+      // 多个等待者唤醒后必须重新检查锁，否则它们会同时 PATCH 同一修订。
+      while (saveRequestRef.current || remoteCanvasLoadRef.current)
+        await (saveRequestRef.current ?? remoteCanvasLoadRef.current);
       if (
         !lifecycle.active ||
         projectIdRef.current !== projectId ||
         getAuthSessionGeneration() !== authGeneration
       )
         return;
-      if (response.status === 400) markDeletedAssets(result.deletedAssetIds);
-      if (response.status === 409) {
-        pendingCanvasWritesRef.current = previousWrites;
-        awaitingRemoteCanvasRef.current = true;
-        expectedCanvasRevisionRef.current = Math.max(
-          expectedCanvasRevisionRef.current,
-          result.revision ?? 0,
-        );
-        setSaveState('正在同步最新画布');
-        // 新修订不是覆盖许可。只有远端已经等于冻结提交时，才将本次保存视为完成。
-        try {
-          const latestResponse = await apiFetch(
-            `${API_BASE_URL}/v1/projects/${projectId}/canvas`,
-            { cache: 'no-store' },
-            { expectedAuthGeneration: authGeneration },
-          );
-          const latestResult = (await latestResponse.json().catch(() => ({}))) as CanvasResponse;
-          if (
-            !lifecycle.active ||
-            projectIdRef.current !== projectId ||
-            getAuthSessionGeneration() !== authGeneration
-          )
-            return;
-          if (!latestResponse.ok || !latestResult.canvas) throw new Error('远端画布读取失败');
-          markDeletedAssets(latestResult.deletedAssetIds);
-          if (
-            latestResult.canvas.revision <
-            Math.max(
-              canvasRevisionRef.current,
-              expectedCanvasRevisionRef.current,
-              canvasConflictRef.current?.revision ?? 0,
-            )
-          ) {
-            queueLatestCanvas();
-            return;
-          }
-          const current = currentCanvasSnapshot();
-          if (
-            !remoteCanvasMatches(latestResult.canvas, snapshot.source) &&
-            !matchesPendingCanvasWrite(latestResult.canvas, write.revision, previousWrites)
-          ) {
-            presentCanvasConflict(latestResult.canvas);
-            return;
-          }
-          acknowledgeCanvasSave(
-            latestResult.canvas.revision,
-            !remoteCanvasMatches(latestResult.canvas, current),
-          );
-          canvasConflictRef.current = null;
-          awaitingRemoteCanvasRef.current = false;
-          setSaveState(canvasDirtyRef.current ? '有未保存更改' : '已保存到项目');
-        } catch {
-          if (
-            !lifecycle.active ||
-            projectIdRef.current !== projectId ||
-            getAuthSessionGeneration() !== authGeneration
-          )
-            return;
-          setSaveState('最新画布同步失败，本地内容已保留，正在自动重试');
-          queueLatestCanvas(2000);
-        }
-        return;
-      }
-      if (!response.ok || !result.canvas) throw new Error(result.error ?? '画布保存失败');
-      acknowledgeCanvasSave(result.canvas.revision, !snapshot.matches(currentCanvasSnapshot()));
       if (awaitingRemoteCanvasRef.current) {
         queueLatestCanvas();
         return;
       }
-      setSaveState(canvasDirtyRef.current ? '有未保存更改' : '已保存到项目');
-    })();
-    saveRequestRef.current = request;
-    try {
-      await request;
-    } finally {
-      if (saveRequestRef.current === request) {
-        saveRequestRef.current = null;
-        savingSnapshotRef.current = null;
+      if (!canvasDirtyRef.current) return;
+      const current = currentCanvasSnapshot();
+      // 只抑制同一份断网后未获回执的文档；新编辑仍按原修订校验保存。
+      if (
+        automatic &&
+        unconfirmedCanvasWritesRef.current.some(
+          (write) =>
+            pendingCanvasWritesRef.current.includes(write) && remoteCanvasMatches(write, current),
+        )
+      )
+        return;
+      const request = (async () => {
+        const snapshot = persistenceRef.current.capture(current);
+        savingSnapshotRef.current = snapshot.source;
+        setSaveState('保存中');
+        const body = snapshot.serialize(canvasRevisionRef.current);
+        const write = JSON.parse(body) as CanvasDocument;
+        const previousWrites = pendingCanvasWritesRef.current;
+        // 至多保留上一个未确认提交和本次提交，避免重复网络故障让草稿无限增长。
+        pendingCanvasWritesRef.current = [...previousWrites.slice(-1), write];
+        let response: Response;
+        let result: CanvasResponse & { error?: string; revision?: number };
+        try {
+          response = await apiFetch(`${API_BASE_URL}/v1/projects/${projectId}/canvas`, {
+            method: 'PATCH',
+            headers: { 'content-type': 'application/json' },
+            body,
+          });
+          result = (await response.json().catch((error: unknown) => {
+            if (isBrowserNetworkError(error)) throw error;
+            return {};
+          })) as typeof result;
+        } catch (error) {
+          if (!isBrowserNetworkError(error)) throw error;
+          if (
+            !lifecycle.active ||
+            projectIdRef.current !== projectId ||
+            getAuthSessionGeneration() !== authGeneration
+          )
+            throw error;
+          unconfirmedCanvasWritesRef.current = [
+            ...unconfirmedCanvasWritesRef.current.filter((pending) =>
+              pendingCanvasWritesRef.current.includes(pending),
+            ),
+            write,
+          ];
+          checkpointCanvasDraft();
+          setSaveState(CANVAS_SAVE_NETWORK_ERROR);
+          if (!automatic) throw new Error(CANVAS_SAVE_NETWORK_ERROR);
+          return;
+        }
+        if (
+          !lifecycle.active ||
+          projectIdRef.current !== projectId ||
+          getAuthSessionGeneration() !== authGeneration
+        )
+          return;
+        if (response.status === 400) markDeletedAssets(result.deletedAssetIds);
+        if (response.status === 409) {
+          pendingCanvasWritesRef.current = previousWrites;
+          awaitingRemoteCanvasRef.current = true;
+          expectedCanvasRevisionRef.current = Math.max(
+            expectedCanvasRevisionRef.current,
+            result.revision ?? 0,
+          );
+          setSaveState('正在同步最新画布');
+          // 新修订不是覆盖许可。只有远端已经等于冻结提交时，才将本次保存视为完成。
+          try {
+            const latestResponse = await apiFetch(
+              `${API_BASE_URL}/v1/projects/${projectId}/canvas`,
+              { cache: 'no-store' },
+              { expectedAuthGeneration: authGeneration },
+            );
+            const latestResult = (await latestResponse.json().catch(() => ({}))) as CanvasResponse;
+            if (
+              !lifecycle.active ||
+              projectIdRef.current !== projectId ||
+              getAuthSessionGeneration() !== authGeneration
+            )
+              return;
+            if (!latestResponse.ok || !latestResult.canvas) throw new Error('远端画布读取失败');
+            markDeletedAssets(latestResult.deletedAssetIds);
+            if (
+              latestResult.canvas.revision <
+              Math.max(
+                canvasRevisionRef.current,
+                expectedCanvasRevisionRef.current,
+                canvasConflictRef.current?.revision ?? 0,
+              )
+            ) {
+              queueLatestCanvas();
+              return;
+            }
+            const current = currentCanvasSnapshot();
+            if (
+              !remoteCanvasMatches(latestResult.canvas, snapshot.source) &&
+              !matchesPendingCanvasWrite(latestResult.canvas, write.revision, previousWrites)
+            ) {
+              presentCanvasConflict(latestResult.canvas);
+              return;
+            }
+            acknowledgeCanvasSave(
+              latestResult.canvas.revision,
+              !remoteCanvasMatches(latestResult.canvas, current),
+            );
+            canvasConflictRef.current = null;
+            awaitingRemoteCanvasRef.current = false;
+            setSaveState(canvasDirtyRef.current ? '有未保存更改' : '已保存到项目');
+          } catch {
+            if (
+              !lifecycle.active ||
+              projectIdRef.current !== projectId ||
+              getAuthSessionGeneration() !== authGeneration
+            )
+              return;
+            setSaveState('最新画布同步失败，本地内容已保留，正在自动重试');
+            queueLatestCanvas(2000);
+          }
+          return;
+        }
+        if (!response.ok || !result.canvas) throw new Error(result.error ?? '画布保存失败');
+        acknowledgeCanvasSave(result.canvas.revision, !snapshot.matches(currentCanvasSnapshot()));
+        if (awaitingRemoteCanvasRef.current) {
+          queueLatestCanvas();
+          return;
+        }
+        setSaveState(canvasDirtyRef.current ? '有未保存更改' : '已保存到项目');
+      })();
+      saveRequestRef.current = request;
+      try {
+        await request;
+      } finally {
+        if (saveRequestRef.current === request) {
+          saveRequestRef.current = null;
+          savingSnapshotRef.current = null;
+        }
       }
-    }
-  }, [
-    acknowledgeCanvasSave,
-    projectId,
-    currentCanvasSnapshot,
-    markDeletedAssets,
-    presentCanvasConflict,
-    queueLatestCanvas,
-  ]);
+    },
+    [
+      acknowledgeCanvasSave,
+      checkpointCanvasDraft,
+      projectId,
+      currentCanvasSnapshot,
+      markDeletedAssets,
+      presentCanvasConflict,
+      queueLatestCanvas,
+    ],
+  );
 
   /** 切换远端前保存独立恢复副本；备份失败时不替换页面中的任何内容。 */
   const loadRemoteAfterBackup = useCallback(async () => {
@@ -3300,9 +3403,14 @@ function WorkspaceAppContent({
     if (nodes.some((node) => node.dragging || node.resizing)) return;
     const timer = window.setTimeout(async () => {
       try {
-        await saveCanvas();
+        await saveCanvas(true);
       } catch (error) {
-        if (awaitingRemoteCanvasRef.current) return;
+        if (
+          awaitingRemoteCanvasRef.current ||
+          isBrowserNetworkError(error) ||
+          (error instanceof Error && error.message === CANVAS_SAVE_NETWORK_ERROR)
+        )
+          return;
         setSaveState('项目保存失败，请重试');
         setNotice({
           kind: 'error',
@@ -3988,26 +4096,36 @@ function WorkspaceAppContent({
     [authUser?.id, createNodeForAsset, initialProject.id, rememberHistory, setNodes, upsertAssets],
   );
 
-  /** 按当前视频内容创建独立图片资产，来源变化时停止写入画布。 */
-  const handleCropLastFrame = useCallback(
-    async (sourceNodeId: string, sourceAsset: Asset, requestSignal: AbortSignal) => {
+  /** 从当前视频创建独立媒体节点，来源变化时停止写入画布。 */
+  const handleVideoDerivation = useCallback(
+    async (
+      sourceNodeId: string,
+      sourceAsset: Asset,
+      requestSignal: AbortSignal,
+      selection?: VideoFrameSelection,
+    ) => {
+      const actionLabel = selection ? '截图' : '分离音频';
+      const frameLabel = selection
+        ? { current: '当前帧', first: '首帧', last: '末帧' }[selection.kind]
+        : '';
       const operationProjectId = projectIdRef.current;
-      if (!operationProjectId) throw new Error('项目已变化，请重新裁剪尾帧');
-      if (mediaDerivationsRef.current.has(sourceNodeId)) throw new Error('正在裁剪尾帧，请稍候');
+      if (!operationProjectId) throw new Error(`项目已变化，请重新${actionLabel}`);
+      if (mediaDerivationsRef.current.has(sourceNodeId)) throw new Error('视频正在处理，请稍候');
       const controller = new AbortController();
       mediaDerivationsRef.current.set(sourceNodeId, controller);
       const signal = AbortSignal.any([requestSignal, controller.signal]);
-      const lifecycle = runPollingLifecycleRef.current;
       const authGeneration = getAuthSessionGeneration();
+      const scope = {
+        lifecycle: runPollingLifecycleRef.current,
+        authGeneration,
+        projectId: operationProjectId,
+      };
       const requireCurrentSource = () => {
         signal.throwIfAborted();
         const source = nodesRef.current.find((node) => node.id === sourceNodeId);
         const current = source && resolveNodePreviewAsset(source.data);
         if (
-          projectIdRef.current !== operationProjectId ||
-          !lifecycle.active ||
-          lifecycle !== runPollingLifecycleRef.current ||
-          getAuthSessionGeneration() !== authGeneration ||
+          !isOperationCurrent(scope) ||
           !source ||
           current?.mediaType !== 'video' ||
           current.id !== sourceAsset.id ||
@@ -4015,25 +4133,81 @@ function WorkspaceAppContent({
           current.contentUrl !== sourceAsset.contentUrl ||
           assetsRef.current.some((asset) => asset.id === current.id && asset.status === 'archived')
         ) {
-          throw new Error('原视频或项目已变化，请重新裁剪尾帧');
+          throw new Error(`原视频或项目已变化，请重新${actionLabel}`);
         }
         return source;
       };
 
       try {
-        requireCurrentSource();
-        const png = await captureVideoLastFrame(sourceAsset, signal);
-        const label = requireCurrentSource().data.label + '末帧';
-        const file = new File([png], label + '.png', { type: 'image/png' });
-        const asset = await uploadAsset(
-          file,
-          () => undefined,
-          operationProjectId,
-          authGeneration,
-          signal,
-        );
+        const initialSource = requireCurrentSource();
+        let asset: Asset;
+        let label: string;
+        if (selection) {
+          const png = await captureVideoFrame(sourceAsset, signal, selection);
+          label = requireCurrentSource().data.label + frameLabel;
+          const file = new File([png], label + '.png', { type: 'image/png' });
+          asset = await uploadAsset(
+            file,
+            () => undefined,
+            operationProjectId,
+            authGeneration,
+            signal,
+          );
+        } else {
+          const assetPath = `/v1/assets/${encodeURIComponent(sourceAsset.id)}`;
+          const version = resolveAssetShareVersion(sourceAsset);
+          if (version === undefined) {
+            const legacyPath = `${assetPath}/content`;
+            const legacyUrl = new URL(
+              resolveUploadUrl(legacyPath, API_BASE_URL),
+              window.location.href,
+            );
+            const sourceUrl = sourceAsset.contentUrl?.split(/[?#]/, 1)[0];
+            if (
+              sourceUrl !== legacyPath &&
+              sourceUrl !== legacyUrl.pathname &&
+              sourceUrl !== legacyUrl.href
+            )
+              throw new Error('原视频版本不可用，无法分离音频');
+          }
+          const suffix = '音频.mp3';
+          const base = initialSource.data.label
+            .trim()
+            .slice(0, 240 - suffix.length)
+            .replace(/[\uD800-\uDBFF]$/, '')
+            .trimEnd();
+          const name = base + suffix;
+          const result = await apiFetch(
+            `${API_BASE_URL}${assetPath}/extract-audio`,
+            {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ projectId: operationProjectId, version, name }),
+              signal,
+            },
+            { expectedAuthGeneration: authGeneration },
+          );
+          const body = (await result.json().catch(() => undefined)) as
+            { code?: string; asset?: unknown } | undefined;
+          requireCurrentSource();
+          if (result.status !== 201)
+            throw new Error(audioExtractionErrors.get(body?.code ?? '') ?? '分离音频失败，请重试');
+          const parsed = assetSchema.safeParse(body?.asset);
+          if (
+            !parsed.success ||
+            parsed.data.mediaType !== 'audio' ||
+            !parsed.data.mimeType.startsWith('audio/') ||
+            parsed.data.status !== 'ready' ||
+            !parsed.data.contentUrl ||
+            parsed.data.sizeBytes <= 0
+          ) {
+            throw new Error('分离后的音频资产不可用');
+          }
+          asset = parsed.data;
+          label = base + '音频';
+        }
         const source = requireCurrentSource();
-        const dimensions = getNewNodeDimensions('image');
+        const dimensions = getNewNodeDimensions(selection ? 'image' : 'audio');
         const position = placeCanvasNodeCard({
           ...dimensions,
           existing: nodesRef.current,
@@ -4057,14 +4231,19 @@ function WorkspaceAppContent({
         rememberHistory();
         canvasDirtyRef.current = true;
         appendNodes([node]);
-        setNotice({ kind: 'success', message: '已裁剪尾帧并添加图片节点' });
+        setNotice({
+          kind: 'success',
+          message: selection ? `已截取${frameLabel}并添加图片节点` : '已分离音频并添加音频节点',
+        });
       } finally {
         if (mediaDerivationsRef.current.get(sourceNodeId) === controller)
           mediaDerivationsRef.current.delete(sourceNodeId);
       }
     },
-    [appendNodes, createNodeForAsset, rememberHistory, upsertAssets],
+    [appendNodes, createNodeForAsset, isOperationCurrent, rememberHistory, setNotice, upsertAssets],
   );
+  const handleCaptureFrame: NodeVideoFrameHandler = handleVideoDerivation;
+  const handleExtractAudio: NodeMediaDerivationHandler = handleVideoDerivation;
 
   /** 将手动文件保存为独立资产并替换当前节点引用，失败保留草稿与已上传资源。 */
   const uploadToNode = useCallback(
@@ -5737,7 +5916,8 @@ function WorkspaceAppContent({
         event.preventDefault();
         void saveCanvas().catch((error: unknown) => {
           if (awaitingRemoteCanvasRef.current) return;
-          setSaveState('保存失败');
+          if (!(error instanceof Error && error.message === CANVAS_SAVE_NETWORK_ERROR))
+            setSaveState('保存失败');
           setNotice({
             kind: 'error',
             message: error instanceof Error ? error.message : '画布保存失败',
@@ -6175,10 +6355,12 @@ function WorkspaceAppContent({
     };
     const timer = window.setInterval(refresh, 15_000);
     window.addEventListener('focus', refresh);
+    window.addEventListener('online', refresh);
     document.addEventListener('visibilitychange', refresh);
     return () => {
       clearInterval(timer);
       window.removeEventListener('focus', refresh);
+      window.removeEventListener('online', refresh);
       document.removeEventListener('visibilitychange', refresh);
     };
   }, [isCanvasReady, projectId, synchronizeRemoteCanvas]);
@@ -6305,8 +6487,24 @@ function WorkspaceAppContent({
   // browsers where EventSource is unavailable or the stream reconnects late.
   useEffect(() => {
     if (!projectId || !isCanvasReady) return;
-    let active = true;
-    void apiFetch(`${API_BASE_URL}/v1/projects/${projectId}/runs`)
+    const controller = new AbortController();
+    const authGeneration = getAuthSessionGeneration();
+    const isCurrent = () =>
+      !controller.signal.aborted &&
+      projectIdRef.current === projectId &&
+      getAuthSessionGeneration() === authGeneration;
+    void retryNetworkRead(
+      () =>
+        apiFetch(
+          `${API_BASE_URL}/v1/projects/${projectId}/runs`,
+          { signal: controller.signal },
+          {
+            expectedAuthGeneration: authGeneration,
+          },
+        ),
+      BACKGROUND_READ_RETRY_DELAYS,
+      isCurrent,
+    )
       .then(async (response) => {
         const result = (await response.json().catch(() => ({}))) as {
           runs?: RunRecord[];
@@ -6316,12 +6514,12 @@ function WorkspaceAppContent({
         if (!response.ok || !Array.isArray(result.runs)) {
           throw new Error(result.error ?? '运行记录加载失败');
         }
-        if (!active) return;
+        if (!isCurrent()) return;
         markDeletedAssets(result.deletedAssetIds);
         for (const run of [...result.runs].sort((left, right) =>
           left.createdAt.localeCompare(right.createdAt),
         )) {
-          if (!active) break;
+          if (!isCurrent()) return;
           updateNodeRunState(run.targetNodeId, run, 'restore');
         }
         // 已拿到快照：尚未出现在记录里的节点不再是“待查询”，而是确实没有运行记录。
@@ -6330,23 +6528,35 @@ function WorkspaceAppContent({
         setRunRecords((current) => ({ ...current }));
       })
       .catch((error: unknown) => {
-        if (active) {
+        if (isCurrent()) {
           setNotice({
             kind: 'error',
-            message: error instanceof Error ? error.message : '运行记录加载失败',
+            message: isBrowserNetworkError(error)
+              ? '网络连接中断，无法加载运行记录，请稍后重试'
+              : error instanceof Error
+                ? error.message
+                : '运行记录加载失败',
           });
         }
       });
     return () => {
-      active = false;
+      controller.abort();
     };
-  }, [isCanvasReady, projectId, updateNodeRunState, markDeletedAssets]);
+  }, [authUser?.id, isCanvasReady, projectId, updateNodeRunState, markDeletedAssets, setNotice]);
 
   const pollRun = useCallback(
     async (runId: string, nodeId: string, operation: NodeRunOperation) => {
       // 服务端控制生成超时；队列等待和自定义长任务不能被浏览器固定次数误判失败。
       for (let attempt = 0; isOperationCurrent(operation); attempt += 1) {
-        const run = await fetchRun(runId, nodeId, operation);
+        const run = await retryNetworkRead(
+          () => fetchRun(runId, nodeId, operation),
+          RUN_READ_RETRY_DELAYS,
+          () => isOperationCurrent(operation),
+        ).catch((error: unknown) => {
+          if (isOperationCurrent(operation) && isBrowserNetworkError(error))
+            throw new RunStatusNetworkError();
+          throw error;
+        });
         if (['succeeded', 'failed', 'cancelled'].includes(run.status)) return run;
         // SSE normally delivers updates immediately; this REST fallback backs
         // off gradually so an unavailable stream does not hammer the API.
@@ -6913,7 +7123,11 @@ function WorkspaceAppContent({
             }
           } catch (error) {
             if (!isOperationCurrent(operation)) return;
-            submissionError = error instanceof Error ? error.message : '运行提交失败';
+            submissionError = isBrowserNetworkError(error)
+              ? '网络连接中断，无法确认提交结果，请先核对运行记录'
+              : error instanceof Error
+                ? error.message
+                : '运行提交失败';
             recordOperationLog(authUser?.id, {
               category: 'system',
               action: '运行提交失败',
@@ -6933,16 +7147,18 @@ function WorkspaceAppContent({
         completed.forEach((entry, index) => {
           const submittedRun = submitted[index];
           if (!submittedRun) return;
+          const networkUnknown =
+            entry.status === 'rejected' && entry.reason instanceof RunStatusNetworkError;
           const succeeded = entry.status === 'fulfilled' && entry.value.status === 'succeeded';
           recordOperationLog(authUser?.id, {
             category: succeeded ? 'generation' : 'system',
-            action: succeeded ? '生成完成' : '生成未成功',
+            action: networkUnknown ? '暂无法确认运行状态' : succeeded ? '生成完成' : '生成未成功',
             operationId: operation.id,
             projectId: operation.projectId,
             nodeId: submittedRun.node.id,
             runId: submittedRun.run.id,
             mediaType: submittedRun.node.data.mediaType,
-            outcome: succeeded ? 'success' : 'error',
+            outcome: networkUnknown ? 'pending' : succeeded ? 'success' : 'error',
             ...(entry.status === 'rejected' ? { errorType: 'RUN_STATUS_UNAVAILABLE' } : {}),
           });
         });
@@ -7825,7 +8041,7 @@ function WorkspaceAppContent({
               <LayoutGrid size={15} aria-hidden="true" />
             </UiButton>
             <span className="save-state" role="status" aria-label={saveState} title={saveState}>
-              {saveState.includes('保存') ? <Check size={13} aria-hidden="true" /> : null}
+              {saveState === '已保存到项目' ? <Check size={13} aria-hidden="true" /> : null}
               <span className="save-state-label">{saveState}</span>
             </span>
           </div>
@@ -7959,12 +8175,7 @@ function WorkspaceAppContent({
                       typeof accountActions?.credits === 'number' &&
                       Number.isFinite(accountActions.credits) && (
                         <>
-                          <UserCreditsBadge
-                            credits={accountActions.credits}
-                            refreshing={accountActions.creditsRefreshing}
-                            onRefresh={accountActions.onRefreshCredits}
-                            showTooltip={false}
-                          />
+                          <UserCreditsBadge credits={accountActions.credits} showTooltip={false} />
                           <span className="topbar-cluster-divider" aria-hidden="true" />
                         </>
                       )}
@@ -8489,7 +8700,8 @@ function WorkspaceAppContent({
             onAddGenerateNode={handleAddGenerateNode}
             onEditImage={handleCreateImageEditNode}
             onSplitImage={handleSplitImage}
-            onCropLastFrame={handleCropLastFrame}
+            onCaptureFrame={handleCaptureFrame}
+            onExtractAudio={handleExtractAudio}
             onMidjourneyAction={handleMidjourneyAction}
             onRecreateVideo={handleCreateVideoRecreationNode}
             onVideoRecreationChange={updateVideoRecreation}

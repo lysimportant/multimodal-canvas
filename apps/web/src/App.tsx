@@ -6,12 +6,7 @@ import { X } from 'lucide-react';
 import { PublicAssetSharePage } from './pages/PublicAssetSharePage';
 
 import { API_BASE_URL } from './workspace/contracts';
-import {
-  fetchNewApiAccount,
-  newApiAccountQueryKey,
-  useAutomaticAccountSync,
-  useNewApiAccountQuery,
-} from './query/account-sync';
+import { useAutomaticAccountSync, useNewApiAccountQuery } from './query/account-sync';
 import { AppQueryProvider } from './query/client';
 import { AccountProvider } from './navigation/AccountMenu';
 import {
@@ -23,7 +18,6 @@ import {
 } from './routing';
 import {
   fetchCurrentSession,
-  getAuthSessionGeneration,
   logout as logoutWithApi,
   maintainAuthSession,
   readAuthSession,
@@ -85,12 +79,11 @@ function AppContent() {
   const readyEmbeddedParent = embedStatus === 'ready' ? embeddedParent : undefined;
   const accountIssuer = accountQuery.data?.issuer;
   useEmbeddedShortcuts(readyEmbeddedParent);
-  useAutomaticAccountSync(
+  const handleRefreshCredits = useAutomaticAccountSync(
     authSession?.user.id,
     !authLoading && embedStatus === 'ready',
     setAuthNotice,
   );
-  const [creditsRefreshing, setCreditsRefreshing] = useState(false);
   const authSessionRef = useRef(authSession);
   authSessionRef.current = authSession;
   const pageVisitRef = useRef<{ userId: string; pathname: string } | null>(null);
@@ -251,30 +244,10 @@ function AppContent() {
       });
   }, [navigate, queryClient]);
 
-  const handleRefreshCredits = useCallback(() => {
-    const userId = authSessionRef.current?.user.id;
-    const generation = getAuthSessionGeneration();
-    if (!userId) return;
-    setCreditsRefreshing(true);
-    void fetchNewApiAccount(undefined, { forceRefresh: true })
-      .then((updated) => {
-        if (generation !== getAuthSessionGeneration() || authSessionRef.current?.user.id !== userId)
-          return;
-        queryClient.setQueryData(newApiAccountQueryKey(userId), updated);
-      })
-      .catch(() => {
-        // 静默回退现有缓存积分，不打断用户当前画布或页面操作。
-      })
-      .finally(() => {
-        setCreditsRefreshing(false);
-      });
-  }, [queryClient]);
-
   const accountActions = useMemo(
     () => ({
       user: authSession?.user ?? null,
       credits: accountQuery.data?.credits,
-      creditsRefreshing: creditsRefreshing || accountQuery.isFetching,
       onRefreshCredits: handleRefreshCredits,
       topUpUrl:
         !embeddedParent && accountIssuer
@@ -290,10 +263,8 @@ function AppContent() {
     }),
     [
       accountQuery.data?.credits,
-      accountQuery.isFetching,
       accountIssuer,
       authSession?.user,
-      creditsRefreshing,
       embeddedParent,
       handleLogout,
       handleRefreshCredits,

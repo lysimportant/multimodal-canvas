@@ -174,3 +174,189 @@ describe('页面自动同步模型与分组', () => {
     client.clear();
   });
 });
+
+describe('自动更新积分', () => {
+  const withCredits = (credits: number) => ({ ...account, credits });
+  const creditReads = () =>
+    vi
+      .mocked(apiFetch)
+      .mock.calls.filter(
+        ([url, init]) => String(url).includes('/v1/account/newapi') && init?.method !== 'POST',
+      );
+  const tick = (ms = 0) =>
+    act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(true);
+    vi.mocked(apiFetch).mockImplementation(async () =>
+      Response.json({ account: withCredits(100) }),
+    );
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('前台按照五秒间隔更新，隐藏或离线时停止，恢复时立即读取且不再次同步分组', async () => {
+    const { client, onError, wrapper } = setup();
+    const visible = vi.spyOn(document, 'visibilityState', 'get');
+    const online = vi.spyOn(navigator, 'onLine', 'get');
+    const view = renderHook(() => useAutomaticAccountSync('user-a', true, onError), { wrapper });
+    await tick();
+    expect(syncCalls()).toHaveLength(1);
+    expect(creditReads()).toHaveLength(1);
+    await tick(4_999);
+    expect(creditReads()).toHaveLength(1);
+    vi.mocked(apiFetch).mockResolvedValueOnce(Response.json({ account: withCredits(90) }));
+    await tick(1);
+    expect(creditReads()).toHaveLength(2);
+    expect(String(creditReads().at(-1)?.[0])).toMatch(/\/v1\/account\/newapi$/);
+    expect(client.getQueryData(newApiAccountQueryKey('user-a'))).toEqual(withCredits(90));
+
+    visible.mockReturnValue('hidden');
+    document.dispatchEvent(new Event('visibilitychange'));
+    await tick(20_000);
+    expect(creditReads()).toHaveLength(2);
+
+    visible.mockReturnValue('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    await tick();
+    expect(creditReads()).toHaveLength(3);
+    expect(String(creditReads().at(-1)?.[0])).toMatch(/\?refresh=1$/);
+
+    online.mockReturnValue(false);
+    window.dispatchEvent(new Event('offline'));
+    await tick(20_000);
+    expect(creditReads()).toHaveLength(3);
+    online.mockReturnValue(true);
+    window.dispatchEvent(new Event('online'));
+    await tick();
+    expect(creditReads()).toHaveLength(4);
+    expect(syncCalls()).toHaveLength(1);
+    expect(onError).not.toHaveBeenCalled();
+    view.unmount();
+    await tick(20_000);
+    expect(creditReads()).toHaveLength(4);
+    client.clear();
+  });
+
+  it('支付窗口返回只聚焦也刷新，连续的可见和联网事件合并成一次读取', async () => {
+    const { client, onError, wrapper } = setup();
+    const view = renderHook(() => useAutomaticAccountSync('user-a', true, onError), { wrapper });
+    await tick();
+    let resolveRead!: (response: Response) => void;
+    vi.mocked(apiFetch).mockImplementationOnce(
+      () => new Promise<Response>((resolve) => (resolveRead = resolve)),
+    );
+
+    window.dispatchEvent(new Event('focus'));
+    await tick();
+    expect(creditReads()).toHaveLength(2);
+    expect(String(creditReads().at(-1)?.[0])).toMatch(/\?refresh=1$/);
+    await tick(25);
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('online'));
+    resolveRead(Response.json({ account: withCredits(120) }));
+    await tick();
+    expect(creditReads()).toHaveLength(2);
+    expect(client.getQueryData(newApiAccountQueryKey('user-a'))).toEqual(withCredits(120));
+
+    await tick(1_000);
+    vi.mocked(apiFetch).mockResolvedValueOnce(Response.json({ account: withCredits(150) }));
+    window.dispatchEvent(new Event('focus'));
+    await tick();
+    expect(creditReads()).toHaveLength(3);
+    expect(client.getQueryData(newApiAccountQueryKey('user-a'))).toEqual(withCredits(150));
+    expect(syncCalls()).toHaveLength(1);
+    view.unmount();
+    client.clear();
+  });
+
+  it('在途请求期间合并即时刷新，只在完成后追加一个强制读取', async () => {
+    const { client, onError, wrapper } = setup();
+    const view = renderHook(() => useAutomaticAccountSync('user-a', true, onError), { wrapper });
+    await tick();
+    let resolveRead!: (response: Response) => void;
+    vi.mocked(apiFetch).mockImplementationOnce(
+      () => new Promise<Response>((resolve) => (resolveRead = resolve)),
+    );
+    await tick(5_000);
+    act(() => {
+      view.result.current();
+      view.result.current();
+    });
+    await tick(10_000);
+    expect(creditReads()).toHaveLength(2);
+
+    vi.mocked(apiFetch).mockResolvedValueOnce(Response.json({ account: withCredits(80) }));
+    resolveRead(Response.json({ account: withCredits(90) }));
+    await tick();
+    expect(creditReads()).toHaveLength(3);
+    expect(String(creditReads().at(-1)?.[0])).toMatch(/\?refresh=1$/);
+    expect(client.getQueryData(newApiAccountQueryKey('user-a'))).toEqual(withCredits(80));
+    view.unmount();
+    client.clear();
+  });
+
+  it('瞬态错误保留已验证身份和积分、退避后恢复，明确未授权仍可见', async () => {
+    const { client, onError, wrapper } = setup();
+    const view = renderHook(() => useAutomaticAccountSync('user-a', true, onError), { wrapper });
+    await tick();
+    const key = newApiAccountQueryKey('user-a');
+    vi.mocked(apiFetch).mockResolvedValueOnce(
+      Response.json({ error: '临时不可用' }, { status: 503 }),
+    );
+    await tick(5_000);
+    expect(client.getQueryData(key)).toEqual(withCredits(100));
+    expect(client.getQueryState(key)?.error).toBeNull();
+    await tick(9_999);
+    expect(creditReads()).toHaveLength(2);
+    vi.mocked(apiFetch).mockResolvedValueOnce(Response.json({ account: withCredits(70) }));
+    await tick(1);
+    expect(creditReads()).toHaveLength(3);
+    expect(client.getQueryData(key)).toEqual(withCredits(70));
+
+    vi.mocked(apiFetch).mockResolvedValueOnce(
+      Response.json({ error: '已失去授权' }, { status: 401 }),
+    );
+    await tick(5_000);
+    expect(client.getQueryState(key)?.error).toMatchObject({ status: 401 });
+    expect(onError).not.toHaveBeenCalled();
+    view.unmount();
+    client.clear();
+  });
+
+  it('切换账号期间旧读取的迟到响应不能写入任一账号', async () => {
+    const { client, onError, wrapper } = setup();
+    const view = renderHook(({ userId }) => useAutomaticAccountSync(userId, true, onError), {
+      initialProps: { userId: 'user-a' },
+      wrapper,
+    });
+    await tick();
+    let resolveOld!: (response: Response) => void;
+    vi.mocked(apiFetch).mockImplementationOnce(
+      () => new Promise<Response>((resolve) => (resolveOld = resolve)),
+    );
+    await tick(5_000);
+    act(() => {
+      login('user-b');
+      client.clear();
+    });
+    vi.mocked(apiFetch).mockImplementation(async () => Response.json({ account: withCredits(30) }));
+    view.rerender({ userId: 'user-b' });
+    await tick();
+    resolveOld(Response.json({ account: withCredits(999) }));
+    await tick();
+
+    expect(client.getQueryData(newApiAccountQueryKey('user-a'))).toBeUndefined();
+    expect(client.getQueryData(newApiAccountQueryKey('user-b'))).toEqual(withCredits(30));
+    expect(onError).not.toHaveBeenCalled();
+    view.unmount();
+    client.clear();
+  });
+});

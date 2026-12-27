@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Asset } from '@multimodal-canvas/domain';
 import * as auth from '../auth-client';
 import {
-  captureVideoLastFrame,
+  captureVideoFrame,
   createVideoRecreationFrameBatch,
   initialVideoRecreationPreviews,
   loadFrozenVideo,
@@ -37,15 +37,15 @@ let videoCaches: Map<string, Map<string, Response>>;
 const drawImage = vi.fn();
 
 /** 模拟完成解码的浏览器事件；真实编码和像素由 PC 浏览器烟测另外核验。 */
-function loaded(video: HTMLVideoElement) {
+function loaded(video: HTMLVideoElement, readyState = 2) {
   Object.defineProperties(video, {
     videoWidth: { configurable: true, value: 1920 },
     videoHeight: { configurable: true, value: 1080 },
     duration: { configurable: true, value: 10 },
-    readyState: { configurable: true, value: 2 },
+    readyState: { configurable: true, value: readyState },
     seeking: { configurable: true, value: false },
   });
-  video.dispatchEvent(new Event('loadeddata'));
+  video.dispatchEvent(new Event(readyState === 1 ? 'loadedmetadata' : 'loadeddata'));
 }
 
 /** 模拟 seeked 前后状态，让测试发现未等待解码就绘制的错误。 */
@@ -135,8 +135,8 @@ beforeEach(() => {
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
     drawImage,
   } as unknown as CanvasRenderingContext2D);
-  vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((callback) => {
-    queueMicrotask(() => callback(new Blob(['isolated JPEG fixture'], { type: 'image/jpeg' })));
+  vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((callback, type) => {
+    queueMicrotask(() => callback(new Blob(['isolated frame fixture'], { type })));
   });
 });
 
@@ -152,7 +152,7 @@ afterEach(() => {
   Reflect.deleteProperty(globalThis, 'caches');
 });
 
-describe('裁剪尾帧', () => {
+describe('截取原视频画面', () => {
   const asset: Asset = {
     id: source.assetId,
     name: '示例视频',
@@ -164,7 +164,11 @@ describe('裁剪尾帧', () => {
     tags: [],
   };
 
-  it('等待解码与尾帧定位，再编码原始尺寸 PNG 并释放视频', async () => {
+  it.each([
+    { selection: { kind: 'last' } as const, target: 9.999 },
+    { selection: { kind: 'current', timeSeconds: 10 } as const, target: 9.999 },
+    { selection: { kind: 'current', timeSeconds: 2.75 } as const, target: 2.75 },
+  ])('定位 $selection 后编码原始尺寸 PNG 并释放视频', async ({ selection, target }) => {
     automaticLoad = false;
     automaticSeek = false;
     const encode = vi.mocked(HTMLCanvasElement.prototype.toBlob).mockImplementation(function (
@@ -174,11 +178,11 @@ describe('裁剪尾帧', () => {
       expect([this.width, this.height]).toEqual([1920, 1080]);
       callback(new Blob(['synthetic PNG'], { type: 'image/png' }));
     });
-    const result = captureVideoLastFrame(asset, new AbortController().signal);
+    const result = captureVideoFrame(asset, new AbortController().signal, selection);
     await vi.waitFor(() => expect(videos).toHaveLength(1));
     expect(seekTimes).toEqual([]);
     loaded(videos[0]);
-    await vi.waitFor(() => expect(seekTimes).toEqual([10]));
+    await vi.waitFor(() => expect(seekTimes).toEqual([target]));
     expect(drawImage).not.toHaveBeenCalled();
     seeked(videos[0]);
 
@@ -186,17 +190,70 @@ describe('裁剪尾帧', () => {
     expect(drawImage).toHaveBeenCalledWith(videos[0], 0, 0);
     expect(encode).toHaveBeenCalledWith(expect.any(Function), 'image/png');
     expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:video-1');
+    expect(videos[0].hasAttribute('src')).toBe(false);
+  });
+
+  it.each([{ kind: 'first' } as const, { kind: 'current', timeSeconds: 0 } as const])(
+    '$kind 位于首帧时等待视频数据即可绘制',
+    async (selection) => {
+      automaticLoad = false;
+      automaticSeek = false;
+      const result = captureVideoFrame(asset, new AbortController().signal, selection);
+      await vi.waitFor(() => expect(videos).toHaveLength(1));
+      await Promise.resolve();
+      loaded(videos[0], 1);
+      await Promise.resolve();
+      expect(seekTimes).toEqual([]);
+      expect(drawImage).not.toHaveBeenCalled();
+      loaded(videos[0]);
+      expect((await result).type).toBe('image/png');
+      expect(seekTimes).toEqual([]);
+      expect(drawImage).toHaveBeenCalledWith(videos[0], 0, 0);
+    },
+  );
+
+  it.each([-1, NaN, Infinity])('拒绝无效的时间 %s，且不下载', async (timeSeconds) => {
+    await expect(
+      captureVideoFrame(asset, new AbortController().signal, { kind: 'current', timeSeconds }),
+    ).rejects.toThrow('视频时间点无效');
+    expect(auth.apiFetch).not.toHaveBeenCalled();
+  });
+
+  it('拒绝超出视频时长的时间并释放解码器', async () => {
+    await expect(
+      captureVideoFrame(asset, new AbortController().signal, { kind: 'current', timeSeconds: 11 }),
+    ).rejects.toThrow('画面时间点超出原视频时长');
+    expect(seekTimes).toEqual([]);
+    expect(drawImage).not.toHaveBeenCalled();
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:video-1');
   });
 
   it('取消定位时丢弃迟到的画面并释放视频', async () => {
     automaticSeek = false;
     const controller = new AbortController();
-    const result = captureVideoLastFrame(asset, controller.signal);
-    await vi.waitFor(() => expect(seekTimes).toEqual([10]));
+    const result = captureVideoFrame(asset, controller.signal, { kind: 'last' });
+    await vi.waitFor(() => expect(seekTimes).toEqual([9.999]));
     controller.abort();
     await expect(result).rejects.toMatchObject({ name: 'AbortError' });
     seeked(videos[0]);
     expect(drawImage).not.toHaveBeenCalled();
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:video-1');
+  });
+
+  it('PNG 编码失败时报告错误并释放画布和解码器', async () => {
+    let canvas: HTMLCanvasElement | undefined;
+    vi.mocked(HTMLCanvasElement.prototype.toBlob).mockImplementation(function (
+      this: HTMLCanvasElement,
+      callback,
+    ) {
+      canvas = this;
+      callback(null);
+    });
+    await expect(
+      captureVideoFrame(asset, new AbortController().signal, { kind: 'first' }),
+    ).rejects.toThrow('视频画面编码失败');
+    expect([canvas?.width, canvas?.height]).toEqual([0, 0]);
+    expect(videos[0].hasAttribute('src')).toBe(false);
     expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:video-1');
   });
 });

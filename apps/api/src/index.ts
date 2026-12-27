@@ -15,6 +15,7 @@ import { FileProjectStore, PrismaProjectStore } from './projects';
 import { BullMqRunService, MemoryRunService, redisConnectionFromUrl } from './runs';
 import { PrismaWebhookEventStore } from './webhooks';
 import { FfmpegMediaDerivativeGenerator, FfprobeMediaMetadataExtractor } from './media';
+import { createVideoAudioExtractor } from './video-audio';
 import { DIRECT_UPLOAD_TTL_MS, PrismaUploadSessionStore } from './upload-sessions';
 import { localUploadConfig, LocalUploadVolume } from './local-uploads';
 import { UploadArchiver } from './upload-archiver';
@@ -183,10 +184,10 @@ const mediaMetadataExtractor =
   process.env.FFPROBE_ENABLED === 'true' || process.env.FFPROBE_PATH
     ? new FfprobeMediaMetadataExtractor({ binary: process.env.FFPROBE_PATH })
     : undefined;
-const mediaDerivativeGenerator =
-  process.env.FFMPEG_ENABLED === 'true' || process.env.FFMPEG_PATH
-    ? new FfmpegMediaDerivativeGenerator({ binary: process.env.FFMPEG_PATH })
-    : undefined;
+const ffmpegEnabled = process.env.FFMPEG_ENABLED === 'true' || Boolean(process.env.FFMPEG_PATH);
+const mediaDerivativeGenerator = ffmpegEnabled
+  ? new FfmpegMediaDerivativeGenerator({ binary: process.env.FFMPEG_PATH })
+  : undefined;
 const app = buildApp({
   localFirstUploads: uploadConfig.localFirst,
   localUploadSource: localUploads?.sessionSource.bind(localUploads),
@@ -217,6 +218,14 @@ const app = buildApp({
   ...(uploadSessionStore ? { uploadSessionStore } : {}),
   ...(mediaMetadataExtractor ? { mediaMetadataExtractor } : {}),
   ...(mediaDerivativeGenerator ? { mediaDerivativeGenerator } : {}),
+  ...(ffmpegEnabled
+    ? {
+        videoAudioExtractor: createVideoAudioExtractor(
+          process.env.FFMPEG_PATH,
+          localUploads ? uploadConfig.root : undefined,
+        ),
+      }
+    : {}),
   rateLimiter,
 });
 const uploadArchiver =

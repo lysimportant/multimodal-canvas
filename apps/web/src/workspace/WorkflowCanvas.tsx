@@ -123,7 +123,9 @@ import {
   NodeQuickEditorIdContext,
   nodeTypes,
   type NodeEnabledHandler,
+  type NodeMediaDerivationHandler,
   type NodeResizeHandler,
+  type NodeVideoFrameHandler,
 } from './AssetNode';
 import { CanvasNodeToolbar } from './CanvasNodeToolbar';
 import { useMobileWorkspace } from './MobileWorkspacePanel';
@@ -471,10 +473,12 @@ export type WorkflowCanvasProps = {
    * @param sourceNodeId 被修改图片的来源节点 ID。
    */
   onEditImage?: (sourceNodeId: string) => void;
-  /** 从当前回显视频裁剪尾帧并创建图片节点。 */
-  onCropLastFrame?: (nodeId: string, asset: Asset, signal: AbortSignal) => Promise<void>;
+  /** 从当前回显视频截图并创建图片节点。 */
+  onCaptureFrame?: NodeVideoFrameHandler;
+  /** 从当前回显视频分离音频并创建来源节点。 */
+  onExtractAudio?: NodeMediaDerivationHandler;
   /** 从 Midjourney 当前固定版本拆分四张独立图片。 */
-  onSplitImage?: (nodeId: string, asset: Asset, signal: AbortSignal) => Promise<void>;
+  onSplitImage?: NodeMediaDerivationHandler;
   /** 对 Midjourney 四宫格或拆图后的单图发起 U1-U4 / V1-V4。 */
   onMidjourneyAction?: (input: NodeMidjourneyActionInput) => Promise<void> | void;
   /** 创建视频复刻草稿，仅引用已存在的视频版本。 */
@@ -636,7 +640,8 @@ function WorkflowCanvasSession({
   onAddGenerateNode,
   onEditImage,
   onSplitImage,
-  onCropLastFrame,
+  onCaptureFrame,
+  onExtractAudio,
   onMidjourneyAction,
   onRecreateVideo,
   onVideoRecreationChange,
@@ -2445,8 +2450,12 @@ function WorkflowCanvasSession({
   ]);
 
   const mediaActions = useMemo(
-    () => ({ splitImage: onSplitImage, cropLastFrame: onCropLastFrame }),
-    [onSplitImage, onCropLastFrame],
+    () => ({
+      splitImage: onSplitImage,
+      captureFrame: onCaptureFrame,
+      extractAudio: onExtractAudio,
+    }),
+    [onSplitImage, onCaptureFrame, onExtractAudio],
   );
   return (
     <section

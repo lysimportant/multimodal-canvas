@@ -333,10 +333,19 @@ function waitForVideo(
   });
 }
 
-/** 用独立解码器定位视频结束处，以原始分辨率导出 PNG。 */
-export async function captureVideoLastFrame(asset: Asset, signal: AbortSignal): Promise<Blob> {
-  if (asset.mediaType !== 'video') throw new Error('只能裁剪视频尾帧');
+export type VideoFrameSelection =
+  { kind: 'current'; timeSeconds: number } | { kind: 'first' | 'last' };
+
+/** 用独立解码器定位选定画面，以原始分辨率导出 PNG。 */
+export async function captureVideoFrame(
+  asset: Asset,
+  signal: AbortSignal,
+  selection: VideoFrameSelection,
+): Promise<Blob> {
+  if (asset.mediaType !== 'video') throw new Error('只能截取视频画面');
   signal.throwIfAborted();
+  const time = selection.kind === 'current' ? selection.timeSeconds : 0;
+  if (!Number.isFinite(time) || time < 0) throw new Error('视频时间点无效');
   const reading = AbortSignal.any([signal, AbortSignal.timeout(VIDEO_READ_TIMEOUT_MS)]);
   const { blob } = await withAbort(
     fetchNodeAssetDownload(asset, reading, MAX_CACHED_VIDEO_BYTES),
@@ -362,14 +371,18 @@ export async function captureVideoLastFrame(asset: Asset, signal: AbortSignal): 
     );
     const end = video.duration;
     if (!Number.isFinite(end) || end <= 0) throw new Error('无法读取视频时长');
+    if (time > end) throw new Error('画面时间点超出原视频时长');
+    // 结束时间是播放区间的右边界，向内定位以确保仍有可解码画面。
+    const target =
+      selection.kind === 'last' || time === end ? end - Math.min(0.001, end / 2) : time;
     await waitForVideo(
       video,
       ['seeked', 'loadeddata', 'canplay'],
-      () => !video.seeking && video.readyState >= 2 && Math.abs(video.currentTime - end) < 0.001,
+      () => !video.seeking && video.readyState >= 2,
       signal,
-      '视频尾帧定位超时，请重试',
+      '视频画面定位超时，请重试',
       () => {
-        video.currentTime = end;
+        if (target > 0) video.currentTime = target;
       },
     );
     signal.throwIfAborted();
@@ -383,7 +396,7 @@ export async function captureVideoLastFrame(asset: Asset, signal: AbortSignal): 
       new Promise<Blob>((resolve, reject) => {
         canvas.toBlob((png) => {
           if (png?.size) resolve(png);
-          else reject(new Error('视频尾帧编码失败，请重试'));
+          else reject(new Error('视频画面编码失败，请重试'));
         }, 'image/png');
       }),
       AbortSignal.any([signal, AbortSignal.timeout(FRAME_TIMEOUT_MS)]),

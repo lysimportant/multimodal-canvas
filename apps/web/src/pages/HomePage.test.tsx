@@ -50,17 +50,16 @@ describe('HomePage', () => {
 
   it('renders the studio workbench shell, recent project links, and real credits in积分', () => {
     const account = makeAccountActions();
-    render(
-      <AccountProvider value={account}>
-        <HomePage
-          continueProject={{ id: 'project / 1', name: '雨夜短片' }}
-          projects={[
-            { id: 'project / 1', name: '雨夜短片' },
-            { id: 'project-2', name: '角色定妆库' },
-          ]}
-        />
-      </AccountProvider>,
+    const studio = (
+      <HomePage
+        continueProject={{ id: 'project / 1', name: '雨夜短片' }}
+        projects={[
+          { id: 'project / 1', name: '雨夜短片' },
+          { id: 'project-2', name: '角色定妆库' },
+        ]}
+      />
     );
+    const { rerender } = render(<AccountProvider value={account}>{studio}</AccountProvider>);
 
     expect(screen.getByRole('heading', { level: 1, name: 'LoveTV' })).toBeVisible();
     const brand = screen.getByRole('link', { name: 'LoveTV 主页' });
@@ -77,9 +76,14 @@ describe('HomePage', () => {
       '/projects/project-2',
     );
 
-    const creditsBadge = screen.getByRole('button', { name: /当前积分 4,280 积分/ });
+    const creditsBadge = screen.getByRole('status', { name: '当前积分' });
     expect(creditsBadge).toHaveTextContent('4,280 积分');
     expect(document.body.textContent).not.toContain('$42.80');
+    expect(screen.queryByRole('button', { name: /当前积分|刷新积分/ })).not.toBeInTheDocument();
+
+    rerender(<AccountProvider value={{ ...account, credits: 3_961.2 }}>{studio}</AccountProvider>);
+    expect(creditsBadge).toHaveTextContent('3,961 积分');
+    expect(account.onRefreshCredits).not.toHaveBeenCalled();
   });
 
   it('keeps anonymous visits on public templates without requesting account APIs', () => {

@@ -210,8 +210,7 @@ describe('AppNavigation', () => {
     [0.49, '0'],
     [-0.49, '0'],
     [-1250.5, '-1,250'],
-  ])('上游积分 %s 显示为整数 %s 并支持点击刷新', async (credits, displayed) => {
-    const user = userEvent.setup();
+  ])('上游积分 %s 显示为只读整数 %s', (credits, displayed) => {
     const onRefreshCredits = vi.fn();
     render(
       <AccountProvider
@@ -234,11 +233,12 @@ describe('AppNavigation', () => {
 
     const actions = document.querySelector('.mc-navigation-actions');
     expect(actions?.firstElementChild).toHaveTextContent(`${displayed} 积分`);
-    const creditsButton = screen.getByRole('button', {
-      name: `当前积分 ${displayed} 积分，点击刷新`,
-    });
-    await user.click(creditsButton);
-    expect(onRefreshCredits).toHaveBeenCalledOnce();
+    const badge = screen.getByRole('status', { name: '当前积分' });
+    expect(badge).toHaveTextContent(`${displayed} 积分`);
+    expect(badge.tabIndex).toBe(-1);
+    expect(screen.queryByRole('button', { name: /当前积分|刷新积分/ })).not.toBeInTheDocument();
+    fireEvent.click(badge);
+    expect(onRefreshCredits).not.toHaveBeenCalled();
   });
 
   it('未登录或未提供积分时不展示积分徽章', () => {
@@ -254,6 +254,6 @@ describe('AppNavigation', () => {
         <AppNavigation route={parseAppRoute('/workspace')} />
       </AccountProvider>,
     );
-    expect(screen.queryByRole('button', { name: /当前积分/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('status', { name: '当前积分' })).not.toBeInTheDocument();
   });
 });

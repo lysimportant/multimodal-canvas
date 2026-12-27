@@ -1059,13 +1059,7 @@ export function HomePage({
           </div>
 
           <div className="mc-home-topbar-right">
-            {account?.user && (
-              <UserCreditsBadge
-                credits={account.credits}
-                refreshing={account.creditsRefreshing}
-                onRefresh={account.onRefreshCredits}
-              />
-            )}
+            {account?.user && <UserCreditsBadge credits={account.credits} />}
 
             <Tooltip title="连接与模型设置">
               <AppLink

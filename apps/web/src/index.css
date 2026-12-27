@@ -5238,11 +5238,6 @@ button:focus-visible {
   padding: 0 8px;
 }
 
-.topbar-right-cluster .mc-user-credits-badge:hover:not(:disabled),
-.topbar-right-cluster .mc-user-credits-badge:focus-visible:not(:disabled) {
-  background: var(--mc-surface-muted, #f0f5f2);
-}
-
 .topbar-right-cluster .topbar-topup-button {
   background: color-mix(in srgb, var(--mc-accent, #18794e) 12%, transparent);
   border: 0;

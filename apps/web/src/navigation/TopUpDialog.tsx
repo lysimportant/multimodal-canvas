@@ -1,5 +1,5 @@
 import { Alert, Button, Input, InputNumber, Modal, Spin, Tabs, message } from 'antd';
-import { Coins, CreditCard, ExternalLink, RefreshCw, Ticket } from 'lucide-react';
+import { Coins, CreditCard, ExternalLink, Ticket } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { apiFetch } from '../auth-client';
 import { formatCreditsDisplay } from './UserCreditsBadge';
@@ -31,7 +31,6 @@ type TopUpInfoResponse = {
 export type TopUpDialogProps = {
   open: boolean;
   credits?: number;
-  creditsRefreshing?: boolean;
   onRefreshCredits?: () => void;
   onClose: () => void;
 };
@@ -67,13 +66,7 @@ function submitEpayForm(url: string, params: Record<string, unknown>) {
 }
 
 /** 画布内直连 New API 的充值弹窗：支持在线充值与兑换码即时到账，无需先跳转后台。 */
-export function TopUpDialog({
-  open,
-  credits,
-  creditsRefreshing = false,
-  onRefreshCredits,
-  onClose,
-}: TopUpDialogProps) {
+export function TopUpDialog({ open, credits, onRefreshCredits, onClose }: TopUpDialogProps) {
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [info, setInfo] = useState<TopUpInfoResponse | null>(null);
@@ -382,7 +375,7 @@ export function TopUpDialog({
                   <Alert
                     type="info"
                     showIcon
-                    message="已在新标签页打开收银台，完成支付后点击上方「刷新积分」即可同步余额。"
+                    message="已在新标签页打开收银台，支付到账后余额会自动更新。"
                   />
                 )}
                 <Button
@@ -449,29 +442,22 @@ export function TopUpDialog({
           style={{
             display: 'flex',
             alignItems: 'center',
-            justifyContent: 'space-between',
             padding: '10px 12px',
             borderRadius: 10,
             background: 'var(--mc-surface-muted, #f0f5f2)',
           }}
         >
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
+          <span
+            role="status"
+            aria-atomic="true"
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600 }}
+          >
             <Coins size={16} aria-hidden="true" />
             当前余额：
             {typeof credits === 'number' && Number.isFinite(credits)
               ? `${formatCreditsDisplay(credits)} 积分`
               : '--'}
           </span>
-          {onRefreshCredits && (
-            <Button
-              size="small"
-              icon={<RefreshCw size={13} aria-hidden="true" />}
-              loading={creditsRefreshing}
-              onClick={onRefreshCredits}
-            >
-              刷新积分
-            </Button>
-          )}
         </div>
 
         {loading ? (

@@ -11,7 +11,8 @@ describe('image and video node surface', () => {
 
   beforeEach(() => {
     style = document.createElement('style');
-    style.textContent = assetNodeCss;
+    // :hover is driven by the browser pointer; use an equal-specificity attribute in JSDOM.
+    style.textContent = assetNodeCss.replaceAll(':hover', '[data-test-hover]');
     document.head.append(style);
     fixture = document.createElement('div');
     document.body.append(fixture);
@@ -22,16 +23,28 @@ describe('image and video node surface', () => {
     style.remove();
   });
 
-  function nodeStyles(preview: string, selected = false) {
+  function nodeStyles(
+    preview: string,
+    { theme = 'light', selected = false, hovered = false, focused = false } = {},
+  ) {
     fixture.innerHTML = `
-      <div class="react-flow__node" data-theme="dark">
-        <div class="flow-asset-node ${selected ? 'is-selected' : ''}">
-          <div class="flow-node-preview">${preview}</div>
+      <div data-theme="${theme}">
+        <div class="react-flow__node" tabindex="0">
+          <div class="flow-asset-node ${selected ? 'is-selected' : ''}" ${hovered ? 'data-test-hover' : ''}>
+            <div class="flow-node-external-label">
+              <span class="flow-node-external-label-text">素材名称</span>
+            </div>
+            <div class="flow-node-preview">${preview}</div>
+          </div>
         </div>
       </div>`;
+    const wrapper = fixture.querySelector<HTMLElement>('.react-flow__node')!;
+    if (focused) wrapper.focus();
     return {
+      wrapper: getComputedStyle(wrapper),
       outer: getComputedStyle(fixture.querySelector('.flow-asset-node')!),
       preview: getComputedStyle(fixture.querySelector('.flow-node-preview')!),
+      label: getComputedStyle(fixture.querySelector('.flow-node-external-label-text')!),
     };
   }
 
@@ -39,19 +52,35 @@ describe('image and video node surface', () => {
     '<img src="/synthetic.jpg" alt="">',
     '<video poster="/synthetic.jpg"></video>',
     '<video src="/synthetic.mp4"></video>',
-  ])('移除媒体卡片底、边框颜色与阴影，选中时另有描边 %s', (media) => {
-    for (const selected of [false, true]) {
-      const { outer, preview } = nodeStyles(
-        `<div class="artifact-preview-media-shell">${media}</div>`,
-        selected,
-      );
-      expect(outer.backgroundColor).toBe('rgba(0, 0, 0, 0)');
-      expect(outer.borderTopColor).toBe('rgba(0, 0, 0, 0)');
-      expect(outer.borderTopWidth).toBe('1px');
-      expect(outer.boxShadow).toBe('none');
-      expect(preview.backgroundColor).toBe('rgba(0, 0, 0, 0)');
-      expect(preview.borderRadius).toBe('0');
-      if (selected) expect(outer.outline).toBe('2px solid var(--mc-accent-strong)');
+  ])('媒体在各主题下均无外框，选中与键盘焦点用名称提示 %s', (media) => {
+    for (const theme of ['light', 'dark', 'midnight']) {
+      for (const state of [
+        {},
+        { hovered: true },
+        { selected: true },
+        { selected: true, hovered: true },
+        { focused: true },
+      ]) {
+        const { wrapper, outer, preview, label } = nodeStyles(
+          `<div class="artifact-preview-media-shell">${media}</div>`,
+          { theme, ...state },
+        );
+        expect(outer.backgroundColor).toBe('rgba(0, 0, 0, 0)');
+        expect(outer.borderTopColor).toBe('rgba(0, 0, 0, 0)');
+        expect(outer.borderTopWidth).toBe('1px');
+        expect(outer.borderRadius).toBe('0');
+        expect(outer.boxShadow).toBe('none');
+        expect(outer.outline).toBe('none');
+        expect(preview.backgroundColor).toBe('rgba(0, 0, 0, 0)');
+        expect(preview.borderRadius).toBe('0');
+        if (state.focused) expect(wrapper.outline).toBe('none');
+        if (state.selected || state.focused) {
+          expect(label.color).toBe('var(--mc-accent-strong)');
+          expect(label.textDecoration).toBe('underline');
+        } else {
+          expect(label.textDecoration).not.toBe('underline');
+        }
+      }
     }
   });
 
@@ -120,6 +149,9 @@ describe('asset node floating controls CSS contracts', () => {
       /\.flow-asset-node > \.flow-node-header\.flow-node-floating-controls \{[^}]*bottom: calc\(100% \+ 44px \* var\(--flow-node-inverse-zoom, 1\)\);/,
     );
     expect(normalizedCss).toMatch(/\.flow-node-floating-controls::after \{[^}]*height: 11px;/);
+    expect(normalizedCss).toMatch(
+      /\.flow-node-header\.flow-node-floating-controls:has\(\s*> \[data-node-action='capture-frame'\]\[aria-expanded='true'\]\s*\) \{[^}]*z-index: 8;/,
+    );
   });
 
   it('节点外框创建时就存在，选中只换颜色并贴边加光圈', () => {

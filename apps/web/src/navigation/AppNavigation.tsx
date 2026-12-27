@@ -239,11 +239,7 @@ export function AppNavigation({
 
         <div className="mc-navigation-actions">
           {account?.user && !className.includes('mc-canvas-navigation') && (
-            <UserCreditsBadge
-              credits={account.credits}
-              refreshing={account.creditsRefreshing}
-              onRefresh={account.onRefreshCredits}
-            />
+            <UserCreditsBadge credits={account.credits} />
           )}
           {actions}
           <AppLink

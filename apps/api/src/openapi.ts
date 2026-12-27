@@ -1528,6 +1528,47 @@ export const openApiDocument = {
         },
       },
     },
+    '/v1/assets/{assetId}/extract-audio': {
+      post: {
+        tags: ['assets'],
+        description:
+          'Extract an MP3 from an owned video and save it as a new audio asset in the requested project.',
+        parameters: [{ $ref: '#/components/parameters/AssetId' }],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['projectId', 'name'],
+                additionalProperties: false,
+                properties: {
+                  projectId: { type: 'string', minLength: 1, maxLength: 512 },
+                  version: {
+                    type: 'integer',
+                    minimum: 1,
+                    maximum: 2147483647,
+                    description:
+                      'Exact video version. Legacy clients may omit it to use the current version.',
+                  },
+                  name: { type: 'string', minLength: 1, maxLength: 240 },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          '201': response('MP3 asset metadata', envelope('asset', assetSchema)),
+          '400': response('Invalid request or archived project or asset', errorSchema),
+          '401': response('Authentication required', errorSchema),
+          '404': response('Project, source, or selected version unavailable', errorSchema),
+          '413': response('Source or extracted audio exceeds size limits', errorSchema),
+          '422': response('Invalid video or no audio track (no_audio_track)', errorSchema),
+          '503': response('Audio extraction is unavailable or busy', errorSchema),
+          '504': response('Audio extraction timed out', errorSchema),
+        },
+      },
+    },
     '/v1/assets/{assetId}/content': {
       get: {
         tags: ['assets'],

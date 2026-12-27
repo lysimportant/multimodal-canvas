@@ -18,6 +18,19 @@ async function advanceTime(milliseconds: number) {
 }
 
 describe('useAppNotice', () => {
+  it('翻译重复的裸网络错误为同一条提示，并保留具体业务错误', () => {
+    const { result } = renderHook(useAppNotice, { wrapper: UiProvider });
+
+    act(() => result.current({ kind: 'error', message: 'Failed to fetch' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('网络连接中断，请检查网络后重试');
+    act(() => result.current({ kind: 'error', message: 'Load failed' }));
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    expect(screen.queryByText('Load failed')).not.toBeInTheDocument();
+
+    act(() => result.current({ kind: 'error', message: '您没有查看该项目的权限' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('您没有查看该项目的权限');
+  });
+
   it('使用上下文中的 Ant Design message 展示成功和错误，错误保留手动关闭入口', async () => {
     const { result } = renderHook(useAppNotice, {
       wrapper: ({ children }: { children: ReactNode }) => (

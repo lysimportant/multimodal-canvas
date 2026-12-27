@@ -136,6 +136,7 @@ import {
   type NodeMidjourneyActionContextValue,
   type NodeMediaDerivationHandler,
   type NodePromptHandler,
+  type NodeVideoFrameHandler,
 } from './AssetNode';
 import { AssetRetentionContext } from './asset-retention';
 import {
@@ -205,7 +206,8 @@ function renderNode(
     content?: NodeContentHandlers;
     editImage?: NodeImageEditHandler;
     splitImage?: NodeMediaDerivationHandler;
-    cropLastFrame?: NodeMediaDerivationHandler;
+    captureFrame?: NodeVideoFrameHandler;
+    extractAudio?: NodeMediaDerivationHandler;
     midjourneyActions?: NodeMidjourneyActionContextValue;
     assets?: ReadonlyMap<string, Asset>;
     openPrompt?: NodePromptHandler;
@@ -223,7 +225,11 @@ function renderNode(
     <AssetRetentionContext.Provider value={actions.assets ?? new Map()}>
       <NodeMidjourneyActionContext.Provider value={actions.midjourneyActions ?? null}>
         <NodeMediaDerivationContext.Provider
-          value={{ splitImage: actions.splitImage, cropLastFrame: actions.cropLastFrame }}
+          value={{
+            splitImage: actions.splitImage,
+            captureFrame: actions.captureFrame,
+            extractAudio: actions.extractAudio,
+          }}
         >
           <NodeResizeStartContext.Provider value={onResizeStart ?? null}>
             <NodeLabelChangeContext.Provider value={onLabelChange ?? null}>
@@ -475,7 +481,14 @@ describe('AssetNode result presentation', () => {
       const scene = (data: AssetFlowNode['data']) => (
         <NodeResizeStartContext.Provider value={onResizeStart}>
           <div className="react-flow__node" style={{ width: node.width, height: node.height }}>
-            <AssetNode {...({ id: node.id, data } as NodeProps<AssetFlowNode>)} />
+            <AssetNode
+              {...({
+                id: node.id,
+                data,
+                width: node.width,
+                height: node.height,
+              } as NodeProps<AssetFlowNode>)}
+            />
           </div>
         </NodeResizeStartContext.Provider>
       );
@@ -491,6 +504,11 @@ describe('AssetNode result presentation', () => {
 
       view.rerender(scene({ ...node.data, runStatus: 'succeeded', resultAsset }));
 
+      const surface = view.container.querySelector<HTMLElement>('.flow-asset-node')!;
+      const frameInset = () => surface.style.getPropertyValue('--flow-node-preview-inset-y');
+      const horizontalInset = () => surface.style.getPropertyValue('--flow-node-preview-inset-x');
+      expect(frameInset()).toBe('');
+      expect(horizontalInset()).toBe('');
       const media = view.container.querySelector(`.flow-node-preview ${element}`)!;
       if (element === 'video') {
         expect(media).not.toHaveAttribute('src');
@@ -510,6 +528,11 @@ describe('AssetNode result presentation', () => {
         });
         fireEvent.loadedMetadata(media);
       }
+      expect(Number.parseFloat(frameInset())).toBeCloseTo(20.0625);
+      expect(horizontalInset()).toBe('');
+      expect(surface).not.toHaveAttribute('data-preview-compact-controls');
+      expect(surface.style.width).toBe('');
+      expect(surface.style.height).toBe('');
       expect(screen.getByLabelText('运行成功')).toBeInTheDocument();
       expect(view.container.querySelector('.flow-node-recreation-badge')).toHaveTextContent(
         '短视频复刻',
@@ -522,8 +545,88 @@ describe('AssetNode result presentation', () => {
       expect(onResizeStart).not.toHaveBeenCalled();
       expect(node.data.mediaType).toBe('video');
       expect(node).toMatchObject({ width: 400, height: 266 });
+      view.rerender(
+        scene({
+          ...node.data,
+          runStatus: 'succeeded',
+          resultAsset: {
+            ...resultAsset,
+            version: 4,
+            contentUrl: resultAsset.contentUrl.replace('/versions/3/', '/versions/4/'),
+          },
+        }),
+      );
+      expect(frameInset()).toBe('');
     },
   );
+
+  it('使用已加载的视频封面尺寸贴近画面，无需预载原视频', async () => {
+    viewportMock.zoom = 0.9;
+    const checkPlayback = mockRecreationPlayback();
+    const posterImage = document.createElement('img');
+    Object.defineProperties(posterImage, {
+      naturalWidth: { value: 640 },
+      naturalHeight: { value: 360 },
+    });
+    vi.stubGlobal('Image', function () {
+      return posterImage;
+    });
+    const node = makeNode({
+      mediaType: 'video',
+      videoRecreation: {
+        version: 1,
+        source: { assetId: 'clip', assetVersion: 2, name: '参考视频' },
+        bindings: [],
+      },
+    });
+    const scene = (data: AssetFlowNode['data']) => (
+      <AssetNode
+        {...({ id: node.id, data, width: 400, height: 266 } as NodeProps<AssetFlowNode>)}
+      />
+    );
+    const { container, rerender } = render(scene(node.data));
+    const surface = container.querySelector<HTMLElement>('.flow-asset-node')!;
+    const frameInset = () => surface.style.getPropertyValue('--flow-node-preview-inset-y');
+    const horizontalInset = () => surface.style.getPropertyValue('--flow-node-preview-inset-x');
+    await waitFor(() => expect(posterImage).toHaveAttribute('src', 'blob:node-thumbnail'));
+    expect(frameInset()).toBe('');
+    expect(horizontalInset()).toBe('');
+    fireEvent.load(posterImage);
+    expect(Number.parseFloat(frameInset())).toBeCloseTo(20.0625);
+    expect(horizontalInset()).toBe('');
+    await checkPlayback(container);
+    const video = container.querySelector('video')!;
+    Object.defineProperties(video, {
+      videoWidth: { value: 360 },
+      videoHeight: { value: 640 },
+    });
+    fireEvent.loadedMetadata(video);
+    expect(frameInset()).toBe('');
+    expect(Number.parseFloat(horizontalInset())).toBeCloseTo(124.75);
+    expect(surface).toHaveAttribute('data-preview-compact-controls', 'true');
+    const controls = container.querySelector<HTMLElement>('.node-video-controls')!;
+    expect(within(controls).getByRole('slider', { name: '视频播放进度' })).toBeInTheDocument();
+    expect(within(controls).getByText('0:00 / 0:00')).toBeInTheDocument();
+    expect(within(controls).getByRole('button', { name: /静音/ })).toBeInTheDocument();
+    expect(within(controls).getByRole('button', { name: '切换原画' })).toBeInTheDocument();
+    expect(within(controls).getByRole('button', { name: /预览视频/ })).toBeInTheDocument();
+    expect(surface.style.width).toBe('');
+    expect(surface.style.height).toBe('');
+
+    rerender(
+      scene({
+        ...node.data,
+        videoRecreation: {
+          version: 1,
+          source: { assetId: 'clip', assetVersion: 3, name: '参考视频' },
+          bindings: [],
+        },
+      }),
+    );
+    expect(horizontalInset()).toBe('');
+    expect(frameInset()).toBe('');
+    expect(surface).not.toHaveAttribute('data-preview-compact-controls');
+  });
 
   it('大画布缩放摘要保留场记板标识，不依赖悬浮操作栏挂载', () => {
     viewportMock.zoom = 0.2;
@@ -2636,6 +2739,274 @@ describe('AssetNode result presentation', () => {
   });
 });
 
+describe('视频节点截图', () => {
+  function makeVideoResult(version = 3) {
+    return makeNode({
+      label: '视频节点',
+      mediaType: 'video',
+      runStatus: 'succeeded',
+      resultAsset: { assetId: 'video-result', version, mimeType: 'video/mp4' },
+    });
+  }
+
+  it('未播放时直接截取零秒的当前帧', async () => {
+    const node = makeVideoResult();
+    const captureFrame = vi.fn<NodeVideoFrameHandler>().mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    renderNode(node, undefined, undefined, undefined, true, undefined, undefined, { captureFrame });
+
+    await user.click(screen.getByRole('button', { name: '截图' }));
+    const menu = screen.getByRole('menu', { name: '视频截图' });
+    expect(captureFrame).not.toHaveBeenCalled();
+    await user.click(within(menu).getByRole('menuitem', { name: '当前帧' }));
+
+    expect(captureFrame).toHaveBeenCalledExactlyOnceWith(
+      node.id,
+      expect.objectContaining({ id: 'video-result', latestVersion: 3 }),
+      expect.any(AbortSignal),
+      { kind: 'current', timeSeconds: 0 },
+    );
+    await waitFor(() => expect(screen.queryByRole('menu')).not.toBeInTheDocument());
+  });
+
+  it('手机操作面板可直接截取首帧', async () => {
+    vi.stubGlobal('matchMedia', (media: string) => ({
+      matches: media === '(max-width: 600px)',
+      media,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    const node = makeVideoResult();
+    const captureFrame = vi.fn<NodeVideoFrameHandler>().mockResolvedValue(undefined);
+    const extractAudio = vi.fn<NodeMediaDerivationHandler>().mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    renderNode(node, undefined, undefined, undefined, false, undefined, undefined, {
+      captureFrame,
+      extractAudio,
+    });
+
+    await user.click(screen.getByRole('button', { name: '节点操作：视频节点' }));
+    const panel = await screen.findByRole('dialog', { name: '节点操作：视频节点' });
+    await user.click(within(panel).getByRole('button', { name: '截图' }));
+    await user.click(within(panel).getByRole('menuitem', { name: '首帧' }));
+
+    expect(captureFrame).toHaveBeenCalledExactlyOnceWith(
+      node.id,
+      expect.objectContaining({ id: 'video-result', latestVersion: 3 }),
+      expect.any(AbortSignal),
+      { kind: 'first' },
+    );
+    await user.click(within(panel).getByRole('button', { name: '分离音频' }));
+    expect(extractAudio).toHaveBeenCalledExactlyOnceWith(
+      node.id,
+      expect.objectContaining({ id: 'video-result', latestVersion: 3 }),
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('选择时读取本节点播放器的最新时间，保留播放位置', async () => {
+    mockThumbnail(640, 360);
+    const node = makeVideoResult();
+    const captureFrame = vi.fn<NodeVideoFrameHandler>().mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    const { container } = renderNode(
+      node,
+      undefined,
+      undefined,
+      undefined,
+      true,
+      undefined,
+      undefined,
+      {
+        captureFrame,
+      },
+    );
+    const video = container.querySelector<HTMLVideoElement>('.flow-node-preview video')!;
+    video.currentTime = 1.5;
+    const button = screen.getByRole('button', { name: '截图' });
+    act(() => button.focus());
+
+    await user.keyboard('{Enter}');
+    video.currentTime = 4.25;
+    await user.click(screen.getByRole('menuitem', { name: '当前帧' }));
+
+    expect(captureFrame).toHaveBeenCalledExactlyOnceWith(
+      node.id,
+      expect.objectContaining({ id: 'video-result', latestVersion: 3 }),
+      expect.any(AbortSignal),
+      { kind: 'current', timeSeconds: 4.25 },
+    );
+    expect(video.currentTime).toBe(4.25);
+  });
+
+  it('截图菜单可以用 Escape 关闭，恢复焦点且不提交', async () => {
+    const captureFrame = vi.fn<NodeVideoFrameHandler>().mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    renderNode(makeVideoResult(), undefined, undefined, undefined, true, undefined, undefined, {
+      captureFrame,
+    });
+    const button = screen.getByRole('button', { name: '截图' });
+    await user.click(button);
+
+    const item = screen.getByRole('menuitem', { name: '当前帧' });
+    act(() => item.focus());
+    await user.keyboard('{Escape}');
+
+    expect(button).toHaveFocus();
+    expect(button).toHaveAttribute('aria-expanded', 'false');
+    expect(captureFrame).not.toHaveBeenCalled();
+  });
+
+  it('截取尾帧期间禁用重复提交，失败后恢复并展示错误', async () => {
+    const node = makeVideoResult();
+    const extractAudio = vi.fn<NodeMediaDerivationHandler>().mockResolvedValue(undefined);
+    let rejectCapture!: (reason: Error) => void;
+    const captureFrame = vi.fn<NodeVideoFrameHandler>(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectCapture = reject;
+        }),
+    );
+    const user = userEvent.setup();
+    renderNode(node, undefined, undefined, undefined, true, undefined, undefined, {
+      captureFrame,
+      extractAudio,
+    });
+
+    const button = screen.getByRole('button', { name: '截图' });
+    await user.click(button);
+    await user.click(screen.getByRole('menuitem', { name: '尾帧' }));
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute('aria-busy', 'true');
+    const audioButton = screen.getByRole('button', { name: '分离音频' });
+    expect(audioButton).toBeDisabled();
+    expect(audioButton).toHaveAttribute('aria-busy', 'false');
+    await user.click(audioButton);
+    expect(extractAudio).not.toHaveBeenCalled();
+    await user.click(button);
+    const status = screen.getByRole('status');
+    expect(status).toHaveTextContent('正在截图');
+    expect(status).toHaveClass('flow-node-download-overlay');
+    expect(status.querySelector('.flow-node-download-spinner.spin')).not.toBeNull();
+    expect(captureFrame).toHaveBeenCalledExactlyOnceWith(
+      node.id,
+      expect.objectContaining({
+        id: 'video-result',
+        latestVersion: 3,
+        contentUrl: '/v1/assets/video-result/versions/3/content',
+      }),
+      expect.any(AbortSignal),
+      { kind: 'last' },
+    );
+
+    rejectCapture(new Error('视频尾帧定位超时，请重试'));
+    expect(await screen.findByText('视频尾帧定位超时，请重试')).toBeInTheDocument();
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(button).toBeEnabled();
+    expect(audioButton).toBeEnabled();
+  });
+
+  it('分离固定版本音频期间互斥禁用截图，失败后可重新执行', async () => {
+    const node = makeVideoResult();
+    const captureFrame = vi.fn<NodeVideoFrameHandler>().mockResolvedValue(undefined);
+    let rejectAudio!: (error: Error) => void;
+    const extractAudio = vi
+      .fn<NodeMediaDerivationHandler>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectAudio = reject;
+          }),
+      )
+      .mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    renderNode(node, undefined, undefined, undefined, true, undefined, undefined, {
+      captureFrame,
+      extractAudio,
+    });
+
+    const audioButton = screen.getByRole('button', { name: '分离音频' });
+    const frameButton = screen.getByRole('button', { name: '截图' });
+    await user.click(audioButton);
+    expect(extractAudio).toHaveBeenCalledExactlyOnceWith(
+      node.id,
+      expect.objectContaining({
+        id: 'video-result',
+        latestVersion: 3,
+        contentUrl: '/v1/assets/video-result/versions/3/content',
+      }),
+      expect.any(AbortSignal),
+    );
+    expect(audioButton).toBeDisabled();
+    expect(audioButton).toHaveAttribute('aria-busy', 'true');
+    expect(frameButton).toBeDisabled();
+    expect(frameButton).toHaveAttribute('aria-busy', 'false');
+    expect(screen.getByRole('status')).toHaveTextContent('正在分离音频');
+    await user.click(audioButton);
+    await user.click(frameButton);
+    expect(extractAudio).toHaveBeenCalledOnce();
+    expect(captureFrame).not.toHaveBeenCalled();
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+
+    rejectAudio(new Error('视频不包含可分离音轨'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('视频不包含可分离音轨');
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(audioButton).toBeEnabled();
+    expect(frameButton).toBeEnabled();
+    await user.click(audioButton);
+    expect(extractAudio).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('视频版本变化时取消音频分离并允许对新版本执行', async () => {
+    const node = makeVideoResult();
+    let rejectAudio!: (error: Error) => void;
+    const extractAudio = vi
+      .fn<NodeMediaDerivationHandler>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectAudio = reject;
+          }),
+      )
+      .mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    const renderVideo = (version: number) => (
+      <NodeMediaDerivationContext.Provider value={{ extractAudio }}>
+        <AssetNode
+          {...({
+            id: node.id,
+            selected: true,
+            data: makeVideoResult(version).data,
+          } as NodeProps<AssetFlowNode>)}
+        />
+      </NodeMediaDerivationContext.Provider>
+    );
+    const { rerender } = render(renderVideo(3));
+    const audioButton = screen.getByRole('button', { name: '分离音频' });
+    await user.click(audioButton);
+    const signal = extractAudio.mock.calls[0]![2];
+
+    rerender(renderVideo(4));
+    expect(signal.aborted).toBe(true);
+    expect(screen.getByRole('alert')).toHaveTextContent('原视频已变化，请重新分离音频');
+    expect(audioButton).toBeEnabled();
+
+    await user.click(audioButton);
+    expect(extractAudio).toHaveBeenLastCalledWith(
+      node.id,
+      expect.objectContaining({ id: 'video-result', latestVersion: 4 }),
+      expect.any(AbortSignal),
+    );
+    await act(async () => rejectAudio(new Error('旧请求已取消')));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+});
+
 describe('Midjourney 四宫格拆图', () => {
   function makeMidjourneyResult() {
     return makeNode({
@@ -2650,48 +3021,6 @@ describe('Midjourney 四宫格拆图', () => {
       },
     });
   }
-
-  it('裁剪当前视频版本时禁用重复点击，失败后恢复并展示错误', async () => {
-    const node = makeNode({
-      label: '视频节点',
-      mediaType: 'video',
-      runStatus: 'succeeded',
-      resultAsset: { assetId: 'video-result', version: 3, mimeType: 'video/mp4' },
-    });
-    let rejectCapture!: (reason: Error) => void;
-    const cropLastFrame = vi.fn(
-      () =>
-        new Promise<void>((_resolve, reject) => {
-          rejectCapture = reject;
-        }),
-    );
-    renderNode(node, undefined, undefined, undefined, false, undefined, undefined, {
-      cropLastFrame,
-    });
-
-    const button = screen.getByRole('button', { name: '裁剪尾帧' });
-    await userEvent.click(button);
-    expect(button).toBeDisabled();
-    expect(button).toHaveAttribute('aria-busy', 'true');
-    const status = screen.getByRole('status');
-    expect(status).toHaveTextContent('正在裁剪尾帧');
-    expect(status).toHaveClass('flow-node-download-overlay');
-    expect(status.querySelector('.flow-node-download-spinner.spin')).not.toBeNull();
-    expect(cropLastFrame).toHaveBeenCalledExactlyOnceWith(
-      node.id,
-      expect.objectContaining({
-        id: 'video-result',
-        latestVersion: 3,
-        contentUrl: '/v1/assets/video-result/versions/3/content',
-      }),
-      expect.any(AbortSignal),
-    );
-
-    rejectCapture(new Error('视频尾帧定位超时，请重试'));
-    expect(await screen.findByText('视频尾帧定位超时，请重试')).toBeInTheDocument();
-    expect(screen.queryByRole('status')).toBeNull();
-    expect(button).toBeEnabled();
-  });
 
   it('提供拆图入口并始终传入当前回显的固定版本', async () => {
     mockThumbnail(1024, 1024);

@@ -41,6 +41,36 @@
   width: 100%;
 }
 
+/* 积分占满工具网格一行，账户操作在下方保留独立触控区域。 */
+.mobile-workspace-menu .topbar-actions > .topbar-right-cluster {
+  border-radius: 12px;
+  display: grid;
+  gap: 6px;
+  grid-column: 1 / -1;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-left: 0;
+  min-width: 0;
+  padding: 6px;
+}
+
+.mobile-workspace-menu .topbar-right-cluster > .mc-user-credits-badge {
+  font-size: 13px;
+  grid-column: 1 / -1;
+  justify-content: center;
+}
+
+.mobile-workspace-menu .topbar-right-cluster > .topbar-cluster-divider {
+  display: none;
+}
+
+@media (forced-colors: none) {
+  :root:is([data-theme='dark'], [data-theme='midnight'])
+    .mobile-workspace-menu
+    .mc-user-credits-value {
+    background-image: linear-gradient(105deg, #6ee7b7 0%, #7dd3fc 52%, #c4b5fd 100%);
+  }
+}
+
 .mobile-workspace-panel .topbar-tool-cluster {
   display: contents;
 }

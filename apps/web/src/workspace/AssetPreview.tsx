@@ -1710,6 +1710,18 @@ function MediaArtifactPreview({
   /** 缓存图片可能在 effect 前完成加载，复核元素状态以免重新盖上加载遮罩。 */
   const imageRef = useRef<HTMLImageElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    if (!onNaturalSize || !poster.url.startsWith('blob:')) return;
+    // The thumbnail cache already loaded this Blob. Decode its size without opening the video.
+    const image = new Image();
+    image.onload = () => {
+      if (!videoRef.current?.videoWidth) onNaturalSize(image.naturalWidth, image.naturalHeight);
+    };
+    image.src = poster.url;
+    return () => {
+      image.onload = null;
+    };
+  }, [onNaturalSize, poster.url]);
   const centralPlayButton = useRef<HTMLButtonElement>(null);
   const focusInlinePlayback = useRef(false);
   const requestPlaybackChange = (next: VideoPlaybackMode) => {
