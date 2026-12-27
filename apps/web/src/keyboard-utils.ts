@@ -14,10 +14,39 @@ export function isCanvasShortcutTarget(target: EventTarget | null): boolean {
 
   return Boolean(
     element.closest(
-      'button, a, input, textarea, select, [contenteditable="true"], ' +
+      'button, a, input, textarea, select, [contenteditable]:not([contenteditable="false"]), ' +
         '[role="button"], [role="textbox"], [role="combobox"], ' +
         '[role="menu"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], ' +
         '[role="listbox"], [role="option"], [role="tab"], [role="tablist"], [role="tabpanel"]',
     ),
+  );
+}
+
+/** 让编辑区、弹窗及当前焦点内有效的文字选区保留原生键盘操作。 */
+export function shouldUseNativeTextShortcut(event: KeyboardEvent): boolean {
+  const key = event.key.toLowerCase();
+  if (!(event.ctrlKey || event.metaKey) || (key !== 'a' && key !== 'c' && key !== 'v')) {
+    return false;
+  }
+
+  const target = event.target instanceof Element ? event.target : null;
+  if (
+    event.defaultPrevented ||
+    isCanvasShortcutTarget(target) ||
+    target?.closest('[role="dialog"], .ant-modal')
+  ) {
+    return true;
+  }
+  if (key !== 'c' || target?.matches('.canvas-area, .react-flow__pane')) return false;
+
+  const selection = document.getSelection();
+  if (!selection?.rangeCount || selection.isCollapsed || !selection.toString()) return false;
+  const range = selection.getRangeAt(0);
+  const ancestor = range.commonAncestorContainer;
+  const element = ancestor instanceof Element ? ancestor : ancestor.parentElement;
+  return Boolean(
+    ancestor.isConnected &&
+    !element?.closest('[hidden], [aria-hidden="true"], [inert]') &&
+    (target === document.body || target === document.documentElement || target?.contains(ancestor)),
   );
 }

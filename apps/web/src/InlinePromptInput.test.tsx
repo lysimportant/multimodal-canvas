@@ -247,11 +247,15 @@ describe('InlinePromptInput', () => {
       />,
     );
     const rich = screen.getByRole('textbox', { name: '提示词' });
-    selectInlinePrompt(rich, 1);
-
     const setData = vi.fn();
+    document.getSelection()!.selectAllChildren(rich);
     fireEvent.copy(rich, { clipboardData: { setData } });
-    expect(setData).toHaveBeenCalledWith('text/plain', '');
+    expect(setData).toHaveBeenCalledExactlyOnceWith('text/plain', '@asset-1');
+
+    setData.mockClear();
+    selectInlinePrompt(rich, 1);
+    fireEvent.copy(rich, { clipboardData: { setData } });
+    expect(setData).not.toHaveBeenCalled();
 
     fireEvent.paste(rich, {
       clipboardData: {
@@ -260,6 +264,115 @@ describe('InlinePromptInput', () => {
     });
     expect(onChange).toHaveBeenLastCalledWith(`${INLINE_REFERENCE}你好`, 3, 3, [
       { id: 'asset-1', start: 0 },
+    ]);
+  });
+
+  it('反向跨选时依次复制正文、换行和引用显示名', () => {
+    const onChange = vi.fn();
+    render(
+      <InlinePromptInput
+        value={`开头${INLINE_REFERENCE}\n中${INLINE_REFERENCE}结尾`}
+        atoms={[
+          { ...atom('asset-1', 2), label: '主角' },
+          { ...atom('asset-2', 5), label: '@背景' },
+        ]}
+        onChange={onChange}
+        onSelect={vi.fn()}
+        onKeyDown={vi.fn()}
+        onKeyUp={vi.fn()}
+        ariaLabel="提示词"
+      />,
+    );
+    const rich = screen.getByRole('textbox', { name: '提示词' });
+    document.getSelection()!.setBaseAndExtent(rich.lastChild!, 1, rich.firstChild!, 1);
+    const setData = vi.fn();
+    fireEvent.copy(rich, { clipboardData: { setData } });
+    expect(setData).toHaveBeenCalledExactlyOnceWith('text/plain', '头@主角\n中@背景结');
+    expect(onChange).not.toHaveBeenCalled();
+
+    setData.mockClear();
+    selectInlinePrompt(rich, 6, 8);
+    fireEvent.copy(rich, { clipboardData: { setData } });
+    expect(setData).toHaveBeenCalledExactlyOnceWith('text/plain', '结尾');
+  });
+
+  it('原生编辑尚未同步时按真实 DOM 位置与段间换行复制', () => {
+    render(
+      <InlinePromptInput
+        value={`前${INLINE_REFERENCE}后`}
+        atoms={[{ ...atom('asset-1', 1), label: '主角' }]}
+        onChange={vi.fn()}
+        onSelect={vi.fn()}
+        onKeyDown={vi.fn()}
+        onKeyUp={vi.fn()}
+        ariaLabel="提示词"
+      />,
+    );
+    const rich = screen.getByRole('textbox', { name: '提示词' });
+    const firstLine = document.createElement('div');
+    firstLine.textContent = '第一行';
+    const secondLine = document.createElement('div');
+    secondLine.append(...Array.from(rich.childNodes));
+    rich.append(firstLine, secondLine);
+    document.getSelection()!.setBaseAndExtent(firstLine.firstChild!, 2, secondLine.lastChild!, 1);
+
+    const setData = vi.fn();
+    fireEvent.copy(rich, { clipboardData: { setData } });
+    expect(setData).toHaveBeenCalledExactlyOnceWith('text/plain', '行\n前@主角后');
+  });
+
+  it('普通文本域保留浏览器的原生复制和剪切', () => {
+    const onChange = vi.fn();
+    render(
+      <InlinePromptInput
+        value="正文"
+        atoms={[]}
+        onChange={onChange}
+        onSelect={vi.fn()}
+        onKeyDown={vi.fn()}
+        onKeyUp={vi.fn()}
+        ariaLabel="提示词"
+      />,
+    );
+    const textarea = screen.getByRole('textbox', { name: '提示词' }) as HTMLTextAreaElement;
+    textarea.setSelectionRange(0, 2);
+    const setData = vi.fn();
+    expect(fireEvent.copy(textarea, { clipboardData: { setData } })).toBe(true);
+    expect(fireEvent.cut(textarea, { clipboardData: { setData } })).toBe(true);
+    expect(setData).not.toHaveBeenCalled();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('剪切仅删除本次有效选区，并保留边界上的其他引用', () => {
+    const onChange = vi.fn();
+    render(
+      <InlinePromptInput
+        value={`前${INLINE_REFERENCE}中${INLINE_REFERENCE}后`}
+        atoms={[
+          { ...atom('asset-1', 1), label: '主角' },
+          { ...atom('asset-2', 3), label: '背景' },
+        ]}
+        onChange={onChange}
+        onSelect={vi.fn()}
+        onKeyDown={vi.fn()}
+        onKeyUp={vi.fn()}
+        ariaLabel="提示词"
+      />,
+    );
+    const rich = screen.getByRole('textbox', { name: '提示词' });
+    const setData = vi.fn();
+    selectInlinePrompt(rich, 1, 3);
+    fireEvent.mouseUp(rich);
+    document.getSelection()!.removeAllRanges();
+    fireEvent.cut(rich, { clipboardData: { setData } });
+    expect(setData).not.toHaveBeenCalled();
+    expect(onChange).not.toHaveBeenCalled();
+
+    selectInlinePrompt(rich, 1, 3);
+    fireEvent.cut(rich, { clipboardData: { setData } });
+    expect(setData).toHaveBeenCalledExactlyOnceWith('text/plain', '@主角中');
+    expect(onChange).toHaveBeenCalledExactlyOnceWith(`前${INLINE_REFERENCE}后`, 1, 1, [
+      { id: 'asset-2', start: 1 },
     ]);
   });
 });

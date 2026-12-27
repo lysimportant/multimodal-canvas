@@ -13,12 +13,14 @@ import {
   type FlowEdge,
 } from './canvas-utils';
 
-/** 孤立节点每行最多 5 个；组框超宽时可减少网格列数，连接图按依赖列排列，不受五列上限限制。 */
+/** 网格每行最多 5 个；全画布布局可按组框尺寸减少列数，连接图按依赖列排列。 */
 const MAX_COLUMNS = 5;
 /** 相邻列之间的净间距，单位为画布像素。 */
 const COLUMN_GAP = 60;
 /** 相邻行或区块之间的净间距，单位为画布像素。 */
 const ROW_GAP = 80;
+/** 选区视觉顺序用于将高度接近的节点视作同一行。 */
+const SELECTION_VISUAL_ROW_SIZE = 120;
 
 /** 按持久尺寸、测量尺寸、默认值取有限正数；单位为画布像素，不修改节点。 */
 function nodeDimension(
@@ -33,7 +35,7 @@ function nodeDimension(
 }
 
 /** 计算非空区块的列/行偏移与包围尺寸；列数为 1–5，单位为画布像素，无副作用。 */
-function measureGrid(nodes: readonly AssetFlowNode[], columns: number) {
+function measureGrid(nodes: readonly AssetFlowNode[], columns: number, minRowStride = 0) {
   const columnWidths = Array<number>(columns).fill(0);
   const rowHeights = Array<number>(Math.ceil(nodes.length / columns)).fill(0);
   nodes.forEach((node, index) => {
@@ -57,7 +59,7 @@ function measureGrid(nodes: readonly AssetFlowNode[], columns: number) {
   let height = 0;
   const rowOffsets = rowHeights.map((value, index) => {
     const offset = height;
-    height += value + (index < rowHeights.length - 1 ? ROW_GAP : 0);
+    height += index < rowHeights.length - 1 ? Math.max(value + ROW_GAP, minRowStride) : value;
     return offset;
   });
   return { columnOffsets, rowOffsets, width, height };
@@ -454,10 +456,10 @@ export function arrangeCanvasNodes(
   };
 }
 
-export type SelectionLayoutDirection = 'horizontal' | 'vertical';
+export type SelectionLayoutDirection = 'horizontal' | 'vertical' | 'grid';
 
 /**
- * 从选区原左上角开始，按内部依赖层级排列成一行或一列，同层保持原视觉顺序。
+ * 从选区原左上角开始，按内部依赖层级排列成一行、一列或最多五列的网格，同层保持原视觉顺序。
  * 未选节点及分组归属保持原样，组框扩展到允许的最大尺寸。
  */
 export function arrangeSelectedCanvasNodes(
@@ -481,24 +483,37 @@ export function arrangeSelectedCanvasNodes(
   selectedNodes.sort(
     (a, b) =>
       levels.get(a.id)! - levels.get(b.id)! ||
-      Math.round((a.position.y - anchorY) / 120) - Math.round((b.position.y - anchorY) / 120) ||
+      Math.round((a.position.y - anchorY) / SELECTION_VISUAL_ROW_SIZE) -
+        Math.round((b.position.y - anchorY) / SELECTION_VISUAL_ROW_SIZE) ||
       a.position.x - b.position.x ||
       a.position.y - b.position.y ||
       a.id.localeCompare(b.id),
   );
 
-  const horizontal = direction === 'horizontal';
-  const axis = horizontal ? 'width' : 'height';
-  const gap = horizontal ? COLUMN_GAP : ROW_GAP;
-  const fallback = horizontal ? DEFAULT_FLOW_NODE_WIDTH : DEFAULT_FLOW_NODE_HEIGHT;
   const positions = new Map<string, AssetFlowNode['position']>();
-  let offset = 0;
-  for (const node of selectedNodes) {
-    positions.set(
-      node.id,
-      horizontal ? { x: anchorX + offset, y: anchorY } : { x: anchorX, y: anchorY + offset },
-    );
-    offset += nodeDimension(node[axis], node.measured?.[axis], fallback) + gap;
+  if (direction === 'grid') {
+    const columns = Math.min(MAX_COLUMNS, selectedNodes.length);
+    // 保证极矮节点形成的相邻网格行再次排序时仍处于不同的视觉行。
+    const grid = measureGrid(selectedNodes, columns, SELECTION_VISUAL_ROW_SIZE);
+    selectedNodes.forEach((node, index) => {
+      positions.set(node.id, {
+        x: anchorX + grid.columnOffsets[index % columns],
+        y: anchorY + grid.rowOffsets[Math.floor(index / columns)],
+      });
+    });
+  } else {
+    const horizontal = direction === 'horizontal';
+    const axis = horizontal ? 'width' : 'height';
+    const gap = horizontal ? COLUMN_GAP : ROW_GAP;
+    const fallback = horizontal ? DEFAULT_FLOW_NODE_WIDTH : DEFAULT_FLOW_NODE_HEIGHT;
+    let offset = 0;
+    for (const node of selectedNodes) {
+      positions.set(
+        node.id,
+        horizontal ? { x: anchorX + offset, y: anchorY } : { x: anchorX, y: anchorY + offset },
+      );
+      offset += nodeDimension(node[axis], node.measured?.[axis], fallback) + gap;
+    }
   }
 
   const nextNodes = nodes.map((node) => {

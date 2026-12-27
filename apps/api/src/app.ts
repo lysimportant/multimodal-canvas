@@ -20,6 +20,7 @@ import {
   createAssetAccessToken,
   detectMediaType,
   MemoryAssetStore,
+  uploadDigest,
   verifyAssetAccessToken,
   type AssetScope,
   type AssetContentSource,
@@ -241,6 +242,9 @@ export type BuildAppOptions = {
   mediaMetadataExtractor?: MediaMetadataExtractor;
   mediaDerivativeGenerator?: MediaDerivativeGenerator;
   uploadSessionStore?: UploadSessionStore;
+  /** multipart 手动上传走本地卷；分阶段上传以创建会话时的位置为准。 */
+  localFirstUploads?: boolean;
+  localUploadSource?: (uploadId: string) => string;
   /** Stateful user/session store used by the first-party authentication routes. */
   authStore?: AuthStore;
   /** Injectable authentication service for tests or custom deployments. */
@@ -1377,6 +1381,16 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       });
     }
     const code = isErrorCode(error) ? error.code : undefined;
+    if (request.url.startsWith('/v1/assets/uploads')) {
+      if (code === 'ENOSPC' || code === 'EDQUOT')
+        return reply
+          .code(507)
+          .send({ code: 'upload_storage_full', error: '服务器上传空间不足，请联系管理员' });
+      if (code === 'UPLOAD_CONFLICT')
+        return reply
+          .code(409)
+          .send({ code: 'upload_conflict', error: '上传会话已结束，请刷新资源库' });
+    }
     if (
       code === 'FST_REQ_FILE_TOO_LARGE' ||
       (code === 'FST_ERR_CTP_BODY_TOO_LARGE' &&
@@ -4451,18 +4465,21 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         },
         request.log,
       );
-      const derivatives = await tryGenerateMediaDerivatives(
-        mediaDerivativeGenerator,
-        {
-          content,
-          mimeType: file.mimetype || 'application/octet-stream',
-          mediaType: validation.mediaType,
-        },
-        request.log,
-      );
+      const derivatives = options.localFirstUploads
+        ? undefined
+        : await tryGenerateMediaDerivatives(
+            mediaDerivativeGenerator,
+            {
+              content,
+              mimeType: file.mimetype || 'application/octet-stream',
+              mediaType: validation.mediaType,
+            },
+            request.log,
+          );
 
       const asset = await assetStore.create({
         name: file.filename,
+        ...(options.localFirstUploads ? { localUpload: {} } : {}),
         mediaType: validation.mediaType,
         mimeType: file.mimetype || 'application/octet-stream',
         content,
@@ -4530,7 +4547,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       if (content.byteLength !== upload.sizeBytes) {
         return reply.code(400).send({ error: 'uploaded size does not match initialization' });
       }
-      const actualSha256 = sha256(content);
+      const actualSha256 = (await uploadDigest(content, 'sha256')).toString('hex');
       if (actualSha256 !== upload.sha256) {
         return reply.code(400).send({ error: 'uploaded SHA-256 does not match initialization' });
       }
@@ -4594,23 +4611,33 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     if (
       !validation.ok ||
       content.byteLength !== upload.sizeBytes ||
-      sha256(content) !== upload.sha256
+      (await uploadDigest(content, 'sha256')).toString('hex') !== upload.sha256
     ) {
       await uploadSessionStore.delete(result.data.uploadId, scope);
       return reply.code(400).send({ error: 'uploaded content failed integrity validation' });
     }
     const metadata = await tryExtractMediaMetadata(
       mediaMetadataExtractor,
-      { content, mimeType: upload.mimeType, mediaType: validation.mediaType },
+      {
+        content,
+        mimeType: upload.mimeType,
+        mediaType: validation.mediaType,
+        ...(upload.local ? { localSource: options.localUploadSource?.(upload.uploadId) } : {}),
+      },
       request.log,
     );
-    const derivatives = await tryGenerateMediaDerivatives(
-      mediaDerivativeGenerator,
-      { content, mimeType: upload.mimeType, mediaType: validation.mediaType },
-      request.log,
-    );
+    const derivatives = upload.local
+      ? undefined
+      : await tryGenerateMediaDerivatives(
+          mediaDerivativeGenerator,
+          { content, mimeType: upload.mimeType, mediaType: validation.mediaType },
+          request.log,
+        );
     const asset = await assetStore.create({
       name: upload.name,
+      ...(upload.local
+        ? { localUpload: { uploadId: upload.uploadId, verifiedSha256: upload.sha256 } }
+        : {}),
       mediaType: validation.mediaType,
       mimeType: upload.mimeType,
       content,
@@ -4620,7 +4647,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       ...(metadata ? { metadata } : {}),
       ...ownerInput(requestPrincipals, request),
     });
-    await uploadSessionStore.delete(result.data.uploadId, scope);
+    if (!upload.local) await uploadSessionStore.delete(result.data.uploadId, scope);
     const { content: _content, ...response } = asset;
     return reply.code(201).send({ asset: response });
   });
@@ -5767,10 +5794,6 @@ function validateUploadContent(
   const mediaType = detectMediaType(name, mimeType);
   if (!mediaType) return { ok: false, status: 415, error: 'unsupported media type' };
   return { ok: true, mediaType };
-}
-
-function sha256(content: Buffer): string {
-  return createHash('sha256').update(content).digest('hex');
 }
 
 function isUploadExpired(upload: { expiresAt: number }): boolean {

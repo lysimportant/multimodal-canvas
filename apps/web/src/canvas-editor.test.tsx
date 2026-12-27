@@ -2704,7 +2704,8 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
   it('从图片节点拖线到空白处可创建图生图节点并连上内容口', async () => {
     const { user } = await renderCanvas();
 
-    await user.click(screen.getByRole('button', { name: '新建图片生成节点' }));
+    // 空画布加载时会创建第一个图片节点，拖线创建的才是第二个。
+    await waitFor(() => expect(flowNodes()).toHaveLength(1));
     const source = findNodeByLabel('图片生成节点')!;
     await user.click(handleFor(source, 'output:image'));
     await user.click(screen.getByRole('button', { name: '画布空白' }));
@@ -2715,6 +2716,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const created = await waitFor(() => {
       const node = findNodeByLabel('图片生成节点 2');
       expect(node).toBeTruthy();
+      expect(flowNodes()).toHaveLength(2);
       return node!;
     });
     const edge = screen.getByTestId('flow-edge');
@@ -2844,6 +2846,62 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     ).not.toBeInTheDocument();
   });
 
+  it('分组拖线可连接已有视频节点，重复连接不新增边，一次撤销保留原分组', async () => {
+    const sources = [
+      versionedSourceNode('drag-image', '组内图片', 'image', 7),
+      versionedSourceNode('drag-audio', '组内音频', 'audio', 3),
+    ];
+    const groups = [
+      {
+        id: 'g',
+        name: '组 1',
+        nodeIds: sources.map((node) => node.id),
+        position: { x: 0, y: 0 },
+        width: 900,
+        height: 600,
+      },
+    ];
+    canvas = {
+      revision: 1,
+      nodes: [
+        ...sources,
+        {
+          id: 'video',
+          type: 'video',
+          position: { x: 1200, y: 200 },
+          data: {
+            label: '现有视频',
+            mediaType: 'video',
+            mode: 'generate',
+            videoMode: 'omni_reference',
+            prompt: '保留原提示词',
+          },
+        },
+      ],
+      groups,
+      edges: [],
+    };
+    const { user } = await renderCanvas();
+    for (const label of ['组内音频', '组内图片']) {
+      const source = findNodeByLabel(label)!;
+      await user.click(handleFor(source, label === '组内音频' ? 'output:audio' : 'output:image'));
+      await user.click(handleFor(findNodeByLabel('现有视频')!, 'visual:left'));
+      await waitFor(() => expect(flowEdges()).toHaveLength(2));
+    }
+    await waitFor(() => expect(canvas.edges).toHaveLength(2));
+    expect(
+      canvas.edges.map((edge) => [edge.sourceNodeId, edge.targetNodeId, edge.targetHandle]),
+    ).toEqual([
+      ['drag-image', 'video', 'input:referenceImage'],
+      ['drag-audio', 'video', 'input:audioTrack'],
+    ]);
+    expect(canvas.nodes[2]?.data.prompt).toBe('保留原提示词');
+    await user.click(await nodeTool(user, '画布撤销'));
+    await waitFor(() => expect(canvas.edges).toHaveLength(0));
+    expect(canvas.groups).toEqual(groups);
+    expect(nodeRunRequestCounts.size).toBe(0);
+  });
+
   it('多选拖线创建全能参考视频按选区顺序固定版本连线，且一次撤销全部回滚', async () => {
     const imageSource = versionedSourceNode('drag-image', '拖线图片', 'image', 7);
     const audioSource = versionedSourceNode('drag-audio', '拖线音频', 'audio', 3);
@@ -2915,11 +2973,39 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     expect(canvas.edges).toHaveLength(2);
     expect(nodeRunRequestCounts.size).toBe(0);
 
-    await user.click(await editTool(user, '撤销'));
+    await user.click(await nodeTool(user, '画布撤销'));
     await waitFor(() => {
       expect(flowNodes()).toHaveLength(2);
       expect(flowEdges()).toHaveLength(0);
     });
+  });
+
+  it('多选拖线允许混合尚未生成的节点，只为已有素材写入固定版本', async () => {
+    const original = versionedSourceNode('photo', '原图', 'image', 7);
+    canvas = {
+      revision: 1,
+      nodes: [
+        original,
+        {
+          id: 'upstream',
+          type: 'image',
+          position: { x: 500, y: 80 },
+          data: { label: '待生成', mode: 'generate', mediaType: 'image' },
+        },
+      ],
+      edges: [],
+    };
+    const { user } = await renderCanvas();
+    fireEvent.keyDown(window, { key: 'a', ctrlKey: true });
+    await user.click(handleFor(findNodeByLabel('待生成')!, 'output:image'));
+    await user.click(screen.getByRole('button', { name: '画布空白' }));
+    await user.click(await screen.findByRole('menuitem', { name: '全能参考（2 个来源）' }));
+    await waitFor(() => expect(canvas.edges).toHaveLength(2));
+    expect(canvas.edges.map((edge) => edge.sourceNodeId)).toEqual(['photo', 'upstream']);
+    expect(canvas.nodes[2]?.data.promptDocument?.blocks).toEqual([
+      expect.objectContaining({ type: 'mention', assetId: 'asset-photo', assetVersion: 7 }),
+    ]);
+    expect(nodeRunRequestCounts.size).toBe(0);
   });
 
   it('多选拖线遇到停用来源时明确拒绝且不创建节点或连线', async () => {

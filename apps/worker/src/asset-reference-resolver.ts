@@ -101,6 +101,7 @@ type ParsedAssetUrl = { assetId: string; version?: number };
  */
 export class StoredAssetReferenceResolver implements AssetReferenceResolver {
   private readonly maxBytes?: number;
+  private readonly uploadLocalStore?: FileAssetReferenceBlobStore;
   private readonly providerAssetUrlSigner?: ProviderAssetUrlSigner;
   /** 只检查本次可信签发的地址，不读取用户自带的外部 URL。 */
   private readonly providerAssetPreflight?: ProviderAssetPreflight;
@@ -110,12 +111,18 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
     private readonly blobStore: AssetReferenceBlobStore,
     options: {
       maxBytes?: number;
+      uploadLocalRoot?: string;
       providerAssetUrlSigner?: ProviderAssetUrlSigner;
       providerAssetPreflight?: ProviderAssetPreflight;
     } = {},
   ) {
     this.maxBytes =
       options.maxBytes === undefined ? undefined : positiveByteLimit(options.maxBytes);
+    if (options.uploadLocalRoot) {
+      this.uploadLocalStore = new FileAssetReferenceBlobStore(
+        resolve(options.uploadLocalRoot, 'objects'),
+      );
+    }
     this.providerAssetUrlSigner = options.providerAssetUrlSigner;
     this.providerAssetPreflight = options.providerAssetPreflight;
   }
@@ -502,8 +509,8 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
   ): Promise<string> {
     const policy = providerAssetUrlPolicy(snapshot, consumerNodeId, resolved.mediaType);
     if (policy === 'data') return resolved.contentUrl;
-    const signer = this.blobStore.createProviderGetUrl;
-    // 已有显式 S3 公网配置保持兼容；默认使用本站接口，不公开存储桶或对象 key。
+    // 本站可以代理仍在本地的原件；S3 对象签名只用于已从 S3 读取的素材。
+    const signer = resolved.fromLocalUpload ? undefined : this.blobStore.createProviderGetUrl;
     if (!signer && this.providerAssetUrlSigner) {
       const ownerId = resolved.ownerId;
       if (!ownerId) throw new Error('生成素材访问链接需要已确认的运行账号');
@@ -567,16 +574,23 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
     const mimeType = normalizeMimeType(asset.mimeType);
     const readLimit = Number(expectedSize) + 1;
     signal?.throwIfAborted();
+    const key = selected.contentKey;
+    const localStore = isLocalUploadObjectKey(key) ? this.uploadLocalStore : undefined;
+    const localContent =
+      videoUpload && temporaryFiles
+        ? await localStore?.stageBlob(key, readLimit, mimeType, temporaryFiles, signal)
+        : await localStore?.get(key, readLimit);
     const content =
-      videoUpload && this.blobStore.getBlob
+      localContent ??
+      (videoUpload && this.blobStore.getBlob
         ? await this.blobStore.getBlob(
-            selected.contentKey,
+            key,
             readLimit,
             mimeType,
             signal,
             ...(temporaryFiles ? [temporaryFiles] : []),
           )
-        : await this.blobStore.get(selected.contentKey, readLimit);
+        : await this.blobStore.get(key, readLimit));
     signal?.throwIfAborted();
     if (!content) throw new Error(`asset reference ${assetId} content is missing`);
     const contentSize = BigInt(content instanceof Blob ? content.size : content.byteLength);
@@ -616,7 +630,8 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
       ownerId: userId,
       mediaType: asset.mediaType,
       mimeType,
-      contentKey: selected.contentKey,
+      contentKey: key,
+      fromLocalUpload: localContent !== undefined,
       sizeBytes: Number(expectedSize),
       contentUrl,
       ...((asset.mediaType === 'video' || asset.mediaType === 'audio') &&
@@ -655,6 +670,7 @@ type ResolvedAsset = {
   mediaType: MediaType;
   mimeType: string;
   contentKey: string;
+  fromLocalUpload: boolean;
   /** 当前选中不可变版本的实际字节数，仅用于进程内模型限制复查。 */
   sizeBytes: number;
   contentUrl: string;
@@ -759,6 +775,28 @@ class FileAssetReferenceBlobStore implements AssetReferenceBlobStore {
         }
       }
       throw error;
+    }
+  }
+
+  async stageBlob(
+    key: string,
+    readLimitBytes: number,
+    mimeType: string,
+    temporaryFiles: VideoUpscaleTemporaryFiles,
+    signal?: AbortSignal,
+  ): Promise<Blob | undefined> {
+    const limit = positiveByteLimit(readLimitBytes);
+    signal?.throwIfAborted();
+    const handle = await open(this.pathFor(key), 'r').catch((error: unknown) => {
+      if (isNodeError(error) && error.code === 'ENOENT') return undefined;
+      throw error;
+    });
+    if (!handle) return undefined;
+    try {
+      // 通过已打开的句柄复制，原件在同步后移除也不会使待发送 Blob 失效。
+      return await temporaryFiles.write(handle.createReadStream(), limit - 1, mimeType, signal);
+    } finally {
+      await handle.close();
     }
   }
 
@@ -923,8 +961,9 @@ export function createAssetReferenceResolverFromEnvironment(): {
   const maxBytes =
     configuredMaxBytes === undefined ? undefined : positiveByteLimit(Number(configuredMaxBytes));
   const prisma = new PrismaClient();
-  const blobStore: AssetReferenceBlobStore = process.env.S3_BUCKET
-    ? new S3AssetReferenceBlobStore(process.env.S3_BUCKET, {
+  const bucket = process.env.S3_BUCKET;
+  const blobStore: AssetReferenceBlobStore = bucket
+    ? new S3AssetReferenceBlobStore(bucket, {
         endpoint: process.env.S3_ENDPOINT,
         region: process.env.S3_REGION,
         accessKeyId: process.env.S3_ACCESS_KEY,
@@ -938,6 +977,7 @@ export function createAssetReferenceResolverFromEnvironment(): {
     blobStore,
     {
       maxBytes,
+      uploadLocalRoot: bucket ? process.env.UPLOAD_LOCAL_ROOT?.trim() : undefined,
       providerAssetUrlSigner: createProviderAssetUrlSignerFromEnvironment(),
       ...(process.env.NODE_ENV === 'production'
         ? { providerAssetPreflight: createProviderAssetPreflight() }
@@ -955,6 +995,13 @@ export function createAssetReferenceResolverFromEnvironment(): {
       if (failures.length > 0) throw new AggregateError(failures, 'asset resolver close failed');
     },
   };
+}
+
+function isLocalUploadObjectKey(key: string): boolean {
+  return (
+    !/[\\:\x00-\x1f]/.test(key) &&
+    key.split('/').every((part) => part && part !== '.' && part !== '..')
+  );
 }
 
 function parseRelativeAssetUrl(value: string | undefined): ParsedAssetUrl | undefined {

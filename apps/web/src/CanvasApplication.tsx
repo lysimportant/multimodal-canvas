@@ -14,6 +14,7 @@ import { useAppNotice } from './use-app-notice';
 import { useNodeFocusOffer } from './use-node-focus-offer';
 import { mergeRemoteCanvasRuntime, remoteCanvasMatches } from './canvas-remote-sync';
 import { CanvasHistory } from './canvas-history';
+import { planCanvasConnections, type CanvasConnection } from './canvas-connection-plan';
 import {
   arrangeCanvasNodes,
   arrangeSelectedCanvasNodes,
@@ -66,7 +67,6 @@ import {
   useEdgesState,
   useNodesState,
   useStoreApi,
-  type Connection,
   type OnEdgesChange,
   type OnNodesChange,
 } from '@xyflow/react';
@@ -146,9 +146,12 @@ import {
   assertUploadSize,
   buildUploadCompletePayload,
   buildUploadInitPayload,
+  createCanvasUploadQueue,
+  createUploadInitSequence,
   resolveCompleteUrl,
   resolveUploadUrl,
   sha256Hex,
+  type UploadInitTurn,
   uploadFailureMessage,
   UPLOAD_TIMEOUT_MS,
 } from './upload-utils';
@@ -233,7 +236,7 @@ import {
   validateCanvasConnection,
   type ConnectedGenerateNodeRequest,
 } from './connection-utils';
-import { isCanvasShortcutTarget } from './keyboard-utils';
+import { isCanvasShortcutTarget, shouldUseNativeTextShortcut } from './keyboard-utils';
 import { isImeKeyboardEvent, useImeDraft } from './ime';
 import { downloadProjectExport, fetchProjectExport, type ProjectExportKind } from './export-utils';
 import { ProjectHub } from './ProjectHub';
@@ -710,10 +713,11 @@ async function uploadAsset(
   projectId: string,
   authGeneration: number,
   signal?: AbortSignal,
+  initTurn?: UploadInitTurn,
 ) {
   assertUploadSize(file);
   try {
-    return await performUploadAsset(file, onProgress, projectId, authGeneration, signal);
+    return await performUploadAsset(file, onProgress, projectId, authGeneration, signal, initTurn);
   } catch (error) {
     if (error instanceof Error && error.name === 'TimeoutError') {
       throw new Error(`${file.name} 上传超时，请检查网络后重试`);
@@ -728,10 +732,13 @@ async function performUploadAsset(
   projectId: string,
   authGeneration: number,
   signal?: AbortSignal,
+  initTurn?: UploadInitTurn,
 ) {
   signal?.throwIfAborted();
-  const content = new Uint8Array(await file.arrayBuffer());
-  const sha256 = await sha256Hex(content);
+  const sha256 = await file.arrayBuffer().then((content) => {
+    signal?.throwIfAborted();
+    return sha256Hex(content);
+  });
   signal?.throwIfAborted();
   const uploadSignal = () => {
     const timeout = AbortSignal.timeout(UPLOAD_TIMEOUT_MS);
@@ -741,10 +748,11 @@ async function performUploadAsset(
   const metadata = {
     name: file.name,
     mimeType,
-    sizeBytes: content.byteLength,
+    sizeBytes: file.size,
     sha256,
   };
-  const initResponse = await apiFetch(
+  if (initTurn) await initTurn.wait();
+  const initRequest = apiFetch(
     `${API_BASE_URL}/v1/assets/uploads/init`,
     {
       method: 'POST',
@@ -754,6 +762,8 @@ async function performUploadAsset(
     },
     { expectedAuthGeneration: authGeneration },
   );
+  initTurn?.release();
+  const initResponse = await initRequest;
   const initResult = (await initResponse.json().catch(() => ({}))) as {
     uploadId?: string;
     uploadUrl?: string;
@@ -802,7 +812,7 @@ async function performUploadAsset(
       onProgress(90);
       resolve();
     };
-    request.send(content);
+    request.send(file);
   });
 
   signal?.throwIfAborted();
@@ -897,6 +907,8 @@ function WorkspaceAppContent({
   });
   const assetsRef = useRef(assets);
   assetsRef.current = assets;
+  const deletedAssetIdsRef = useRef(deletedAssetIds);
+  deletedAssetIdsRef.current = deletedAssetIds;
   /** 项目引用搜索独立于左侧资源栏分页，结果纳入已有资源索引以供提及解析。 */
   const handleSearchProjectResources = useCallback(
     async (options: ProjectResourceSearchOptions) => {
@@ -917,6 +929,7 @@ function WorkspaceAppContent({
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const canvasAssetUploadsRef = useRef(new Map<AbortController, number>());
+  const [enqueueCanvasUpload] = useState(createCanvasUploadQueue);
   const setNoticeState = useAppNotice();
   const setNotice: Dispatch<SetStateAction<{ kind: 'error' | 'success'; message: string } | null>> =
     useCallback(
@@ -3623,7 +3636,7 @@ function WorkspaceAppContent({
     [authUser?.id, initialProject.id, setNodes],
   );
 
-  /** 一批来源节点作为一次画布编辑，首个拖入文件保留用户指定的坐标。 */
+  /** 一批来源节点作为一次画布编辑，拖入文件从落点开始寻找空位。 */
   const addUploadedSources = useCallback(
     (uploaded: Asset[], dropPosition?: { x: number; y: number }) => {
       if (uploaded.length === 0) return;
@@ -3639,19 +3652,15 @@ function WorkspaceAppContent({
           ? { left: -x / zoom, top: -y / zoom, width: width / zoom, height: height / zoom }
           : undefined;
       const fallback = canvasCenterPositionRef.current ?? { x: 80, y: 80 };
-      const newNodes = uploaded.map((asset, index) => {
-        const dimensions = getNewNodeDimensions(asset.mediaType);
-        const position =
-          index === 0 && dropPosition
-            ? dropPosition
-            : placeUploadedCanvasNode({
-                dimensions,
-                existing,
-                viewport,
-                fallback,
-                verticalFirst: isMobileWorkspace,
-                dropPosition,
-              });
+      const newNodes = uploaded.map((asset) => {
+        const position = placeUploadedCanvasNode({
+          dimensions: getNewNodeDimensions(asset.mediaType),
+          existing,
+          viewport,
+          fallback,
+          verticalFirst: isMobileWorkspace,
+          dropPosition,
+        });
         const node = createNodeForAsset(asset, position, labels);
         labels.push(node.data.label);
         existing.push(node);
@@ -3674,6 +3683,7 @@ function WorkspaceAppContent({
       projectId,
     };
     const controller = new AbortController();
+    const nextInitTurn = createUploadInitSequence(controller.signal);
     const uploads = canvasAssetUploadsRef.current;
     const isCurrent = () => isOperationCurrent(scope) && !controller.signal.aborted;
     const requireCurrent = () => {
@@ -3690,16 +3700,20 @@ function WorkspaceAppContent({
     return {
       isCurrent,
       requireCurrent,
-      upload: (file: File) => {
-        requireCurrent();
-        updateProgress(0);
-        return uploadAsset(
-          file,
-          updateProgress,
-          projectId,
-          scope.authGeneration,
-          controller.signal,
-        );
+      updateProgress,
+      upload: (file: File, onProgress = updateProgress) => {
+        const initTurn = nextInitTurn();
+        return enqueueCanvasUpload(file, controller.signal, () => {
+          requireCurrent();
+          return uploadAsset(
+            file,
+            onProgress,
+            projectId,
+            scope.authGeneration,
+            controller.signal,
+            initTurn,
+          );
+        }).finally(initTurn.release);
       },
       finish: () => {
         uploads.delete(controller);
@@ -3708,7 +3722,14 @@ function WorkspaceAppContent({
         setUploadProgress(uploads.values().next().value ?? null);
       },
     };
-  }, [initialProject.id, isCanvasReady, isOperationCurrent, isProjectLoading, projectId]);
+  }, [
+    enqueueCanvasUpload,
+    initialProject.id,
+    isCanvasReady,
+    isOperationCurrent,
+    isProjectLoading,
+    projectId,
+  ]);
 
   /** 编辑器继续绑定其参考资料，来源节点加入画布时保留当前选中项。 */
   const uploadProjectAsset = useCallback(
@@ -3739,24 +3760,66 @@ function WorkspaceAppContent({
       if (files.length === 0) return;
       let operation: ReturnType<typeof beginCanvasAssetUpload> | undefined;
       try {
-        operation = beginCanvasAssetUpload();
+        const activeOperation = beginCanvasAssetUpload();
+        operation = activeOperation;
         setNotice(null);
+        const existingNodeIds = new Set(nodesRef.current.map((node) => node.id));
+        const progressByFile = files.map(() => 0);
+        let totalProgress = 0;
+        const updateFileProgress = (index: number, progress: number) => {
+          if (progress <= progressByFile[index]) return;
+          totalProgress += progress - progressByFile[index];
+          progressByFile[index] = progress;
+          activeOperation.updateProgress(Math.floor(totalProgress / files.length));
+        };
+        const results = await Promise.allSettled(
+          files.map(async (file, index) => {
+            try {
+              const asset = await activeOperation.upload(file, (progress) =>
+                updateFileProgress(index, progress),
+              );
+              if (activeOperation.isCurrent()) upsertAssets([asset]);
+              return asset;
+            } finally {
+              updateFileProgress(index, 100);
+            }
+          }),
+        );
+        if (!activeOperation.isCurrent()) return;
+
         const uploaded: Asset[] = [];
         const failures: string[] = [];
-        for (const file of files) {
-          try {
-            uploaded.push(await operation.upload(file));
-          } catch (error) {
-            failures.push(error instanceof Error ? error.message : `${file.name} 上传失败`);
-          }
-          if (!operation.isCurrent()) return;
+        for (const [index, result] of results.entries()) {
+          if (result.status === 'fulfilled') uploaded.push(result.value);
+          else
+            failures.push(
+              result.reason instanceof Error
+                ? result.reason.message
+                : `${files[index].name} 上传失败`,
+            );
         }
+        let sourcesAdded = 0;
         if (uploaded.length) {
-          upsertAssets(uploaded);
-          addUploadedSources(uploaded, position);
+          // 上传先进入资源库；等待中的批次可能已被用户手动添加到画布。
+          const sourceKeys = new Set(
+            nodesRef.current
+              .filter((node) => node.data.mode === 'source' && !existingNodeIds.has(node.id))
+              .map((node) => JSON.stringify([node.data.assetId, node.data.contentUrl])),
+          );
+          const sources = uploaded.filter((asset) => {
+            const key = JSON.stringify([asset.id, asset.contentUrl]);
+            if (sourceKeys.has(key) || deletedAssetIdsRef.current.has(asset.id)) return false;
+            sourceKeys.add(key);
+            return true;
+          });
+          sourcesAdded = sources.length;
+          addUploadedSources(sources, position);
           if (!position) setShowMobileResources(false);
         }
-        const success = `${uploaded.length} 个资源已加入项目并添加到画布`;
+        const success =
+          sourcesAdded === uploaded.length
+            ? `${uploaded.length} 个资源已加入项目并添加到画布`
+            : `${uploaded.length} 个资源已加入项目，${sourcesAdded} 个来源节点已添加到画布`;
         const failure =
           failures.length === 1 && uploaded.length === 0
             ? failures[0]
@@ -4323,7 +4386,7 @@ function WorkspaceAppContent({
           const resolvedSources = options.sourceIds.map((sourceId) =>
             visibleNodesById.get(sourceId),
           );
-          if (resolvedSources.some((source) => !source)) {
+          if (resolvedSources.some((source) => !source || source.connectable === false)) {
             throw new Error('选区中的来源已不存在或不可见，请重新选择后重试');
           }
           selected = resolvedSources as AssetFlowNode[];
@@ -4336,10 +4399,25 @@ function WorkspaceAppContent({
         } else {
           selected = visibleNodes.filter((node) => node.selected);
         }
-        const promptDocument = createSelectedNodesPromptDocument(selected, assets);
+        // 拖线也可以先搭建工作流。尚无产物的生成节点只建依赖边，不虚构素材版本。
+        const references = options?.sourceIds
+          ? selected.filter(
+              ({ data }) =>
+                data.mode === 'source' ||
+                data.manualOutput ||
+                data.assetId ||
+                data.resultAsset ||
+                data.contentUrl,
+            )
+          : selected;
+        const promptDocument =
+          references.length || !options?.sourceIds
+            ? createSelectedNodesPromptDocument(references, assets)
+            : undefined;
         const node = createGenerateNode(mediaType, position, {
-          promptDocument,
-          prompt: renderPromptDocument(promptDocument),
+          ...(promptDocument
+            ? { promptDocument, prompt: renderPromptDocument(promptDocument) }
+            : {}),
           ...(mediaType === 'video' ? { videoMode: 'omni_reference' as const } : {}),
         });
         // 先验证完整图，再一起写入，不能留下缺来源边的半成品节点。
@@ -4393,12 +4471,13 @@ function WorkspaceAppContent({
         setNodes(next);
         setEdges(nextEdges);
         canvasDirtyRef.current = true;
-        const count = promptDocument.blocks.filter((block) => block.type === 'mention').length;
+        const count =
+          promptDocument?.blocks.filter((block) => block.type === 'mention').length ?? 0;
         setNotice({
           kind: nodePreferenceNoticeRef.current ? 'error' : 'success',
           message:
             (options?.sourceIds !== undefined
-              ? `已引用 ${count} 个资源创建全能参考视频并连线，未开始生成`
+              ? `已创建全能参考视频节点，连接 ${selected.length} 个来源，引用 ${count} 个资源，未开始生成`
               : '已引用 ' + count + ' 个资源新建节点并连线，原选区保留，未开始生成') +
             (nodePreferenceNoticeRef.current ? '；' + nodePreferenceNoticeRef.current : ''),
         });
@@ -4420,27 +4499,56 @@ function WorkspaceAppContent({
     ],
   );
 
-  /**
-   * 从悬空连线创建生成节点，并在同一次历史记录里连到拖线起点。
-   * @param request 新建节点位置、媒体类型和连线角色。
-   */
+  /** 连到已有节点或从空白创建下游节点，共用一次图校验与撤销。 */
+  const commitConnection = useCallback(
+    (connection: CanvasConnection, created?: AssetFlowNode) => {
+      const currentNodes = nodesRef.current;
+      const currentEdges = edgesRef.current;
+      let additions: FlowEdge[];
+      try {
+        additions = planCanvasConnections(
+          connection,
+          created ? [...currentNodes, created] : currentNodes,
+          currentEdges,
+        );
+      } catch (error) {
+        setNotice({
+          kind: 'error',
+          message: error instanceof Error ? error.message : '无法完成连线',
+        });
+        return false;
+      }
+      if (additions.length === 0) return false;
+      rememberHistory();
+      if (created) appendNodes([created]);
+      const next = [...currentEdges, ...additions];
+      edgesRef.current = next;
+      setEdges(next);
+      canvasDirtyRef.current = true;
+      return true;
+    },
+    [appendNodes, rememberHistory, setEdges, setNotice],
+  );
+
+  /** 从悬空连线创建生成节点。全能参考同时固定选中素材的版本和提示词顺序。 */
   const handleAddConnectedGenerateNode = useCallback(
     (request: ConnectedGenerateNodeRequest) => {
       if (request.selectedSourceIds !== undefined) {
         if (
-          request.mediaType !== 'video' ||
-          request.videoMode !== 'omni_reference' ||
           request.handleType !== 'source' ||
+          (request.mediaType === 'video' && request.videoMode !== 'omni_reference') ||
           !request.selectedSourceIds.includes(request.existingNodeId)
         ) {
-          setNotice({ kind: 'error', message: '多选全能参考来源无效，请重新选择后重试' });
+          setNotice({ kind: 'error', message: '多选连线来源无效，请重新选择后重试' });
           return;
         }
-        handleAddSelectionGenerateNode('video', request.position, {
-          sourceIds: request.selectedSourceIds,
-          selectCreatedNode: true,
-        });
-        return;
+        if (request.mediaType === 'video') {
+          handleAddSelectionGenerateNode('video', request.position, {
+            sourceIds: request.selectedSourceIds,
+            selectCreatedNode: true,
+          });
+          return;
+        }
       }
       const existing = nodesRef.current.find((node) => node.id === request.existingNodeId);
       if (!existing) return;
@@ -4468,35 +4576,15 @@ function WorkspaceAppContent({
             }
           : request;
       const connection = buildConnectedGenerateNodeConnection(connectionRequest, node.id, existing);
-      const validation = validateCanvasConnection(
-        connection,
-        [...nodesRef.current, node],
-        edgesRef.current,
-      );
-      if (!validation.ok) {
-        if (validation.reason === 'cycle') {
-          setNotice({ kind: 'error', message: '不能创建循环依赖' });
-        }
+      if (!commitConnection({ ...connection, selectedSourceIds: request.selectedSourceIds }, node))
         return;
-      }
-      rememberHistory();
-      appendNodes([node]);
-      setEdges((current) => [
-        ...current,
-        {
-          ...connection,
-          id: `edge_${connection.source}_${connection.target}_${Date.now()}`,
-          animated: true,
-        },
-      ]);
-      canvasDirtyRef.current = true;
       setNotice(
         nodePreferenceNoticeRef.current
           ? { kind: 'error', message: `节点已添加并连线；${nodePreferenceNoticeRef.current}` }
           : { kind: 'success', message: `${request.label}已创建并连线` },
       );
     },
-    [appendNodes, createGenerateNode, handleAddSelectionGenerateNode, rememberHistory, setEdges],
+    [commitConnection, createGenerateNode, handleAddSelectionGenerateNode, setNotice],
   );
 
   /**
@@ -4545,28 +4633,6 @@ function WorkspaceAppContent({
       canvasDirtyRef.current = true;
     },
     [authUser?.id, initialProject.id, rememberHistory, setEdges, setNodes],
-  );
-
-  const handleConnect = useCallback(
-    (connection: Connection) => {
-      const validation = validateResolvedCanvasConnection(connection, nodes, edges);
-      if (!validation.ok && validation.reason === 'cycle') {
-        setNotice({ kind: 'error', message: '不能创建循环依赖' });
-      }
-      if (!validation.ok) return;
-      rememberHistory();
-      const resolvedConnection = validation.connection;
-      setEdges((current) => [
-        ...current,
-        {
-          ...resolvedConnection,
-          id: `edge_${resolvedConnection.source}_${resolvedConnection.target}_${Date.now()}`,
-          animated: true,
-        },
-      ]);
-      canvasDirtyRef.current = true;
-    },
-    [edges, nodes, rememberHistory, setEdges],
   );
 
   const updateNodeDataAndMarkDownstreamStale = useCallback(
@@ -5680,7 +5746,7 @@ function WorkspaceAppContent({
         return;
       }
 
-      if (isCanvasShortcutTarget(event.target)) return;
+      if (isCanvasShortcutTarget(event.target) || shouldUseNativeTextShortcut(event)) return;
 
       if (command && key === 'a') {
         if (nodesRef.current.length === 0) return;
@@ -8382,7 +8448,7 @@ function WorkspaceAppContent({
             runRecords={runRecords}
             onNodesChange={handleNodesChange}
             onEdgesChange={handleEdgesChange}
-            onConnect={handleConnect}
+            onConnect={commitConnection}
             onNodeDragStart={handleNodeDragStart}
             onCanvasDrop={handleCanvasDrop}
             onNodeSelect={(node) => selectCanvasNode(node.id)}

@@ -518,6 +518,12 @@ async function installFixture(
       assetAccesses.push({ assetId: id, version });
       return json(route, { url: '/v1/assets/' + id + '/versions/' + version + '/content' });
     }
+    const posterMatch = path.match(/^\/v1\/assets\/([^/]+)\/derivatives\/poster$/);
+    if (method === 'GET' && posterMatch) {
+      const id = decodeURIComponent(posterMatch[1]);
+      if (catalog.some((entry) => entry.id === id && entry.mediaType === 'video'))
+        return route.fulfill({ contentType: 'image/jpeg', body: poster });
+    }
     const thumbnailMatch = path.match(
       /^\/v1\/assets\/([^/]+)\/versions\/1\/derivatives\/thumbnail$/,
     );
@@ -882,6 +888,131 @@ for (const viewport of [
   { width: 1440, height: 900 },
   { width: 390, height: 844 },
 ]) {
+  test(`${viewport.width} 视频提示词复制保留选区和引用，预览不触发节点快捷键`, async ({
+    page,
+    baseURL,
+  }, testInfo) => {
+    await page.setViewportSize(viewport);
+    const initial = initialCanvas();
+    const target = initial.nodes[0]!;
+    target.type = 'video';
+    target.data.mediaType = 'video';
+    target.data.modelAlias = 'wan3.0-video';
+    target.data.videoMode = 'omni_reference';
+    target.data.promptDocument = {
+      version: 1,
+      blocks: [
+        { type: 'text', text: '开场 ' },
+        {
+          type: 'mention',
+          inline: true,
+          mentionId: 'person',
+          assetId: 'product-image',
+          assetVersion: 1,
+          mediaType: 'image',
+          label: '产品图',
+        },
+        { type: 'text', text: ' 转场\n' },
+        {
+          type: 'mention',
+          inline: true,
+          mentionId: 'clip',
+          assetId: 'product-video',
+          assetVersion: 1,
+          mediaType: 'video',
+          label: '产品视频',
+        },
+        { type: 'text', text: ' 收尾' },
+      ],
+    };
+    const fixture = await installFixture(page, baseURL, initial);
+    await page.goto(`/projects/${project.id}`);
+    // 拦截两种复制路径，不读写本机剪贴板。记录应用处理后的复制事件和右键状态。
+    const audit = await page.evaluateHandle(() => {
+      const state = {
+        available: true,
+        writes: [] as string[],
+        copies: [] as string[],
+        menus: [] as boolean[],
+      };
+      const clipboard = { writeText: async (text: string) => void state.writes.push(text) };
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        get: () => (state.available ? clipboard : undefined),
+      });
+      window.addEventListener('copy', (event) => {
+        state.copies.push(
+          event.defaultPrevented
+            ? (event.clipboardData?.getData('text/plain') ?? '')
+            : String(window.getSelection()),
+        );
+        event.preventDefault();
+      });
+      window.addEventListener('contextmenu', (event) => {
+        state.menus.push(event.defaultPrevented);
+        event.preventDefault();
+      });
+      return state;
+    });
+    const { editor } = await openQuickEditor(page);
+    const input = editor.getByRole('textbox', { name: '提示词', exact: true });
+    await expect(input.locator('[data-inline-reference]')).toHaveCount(2);
+    await input.click({ button: 'right' });
+    await selectReferenceText(input, 3, 4);
+    await page.keyboard.press('Control+c');
+    await page.keyboard.press('Control+a');
+    await page.keyboard.press('Control+c');
+    expect(await audit.evaluate((state) => state.copies)).toEqual([
+      '@产品图',
+      '开场 @产品图 转场\n@产品视频 收尾',
+    ]);
+
+    await editor.getByRole('button', { name: '真提示词', exact: true }).click();
+    const preview = page.getByLabel('真实提示词正文', { exact: true });
+    await expect(preview).toBeVisible();
+    const body = await preview.innerText();
+    expect(body).toBe('开场 图1 转场\n视频1 收尾');
+    await preview.click();
+    await page.keyboard.press('Control+a');
+    await page.keyboard.press('Control+c');
+    await preview.click({ button: 'right' });
+    expect(await audit.evaluate((state) => state.menus)).toEqual([false, false]);
+    expect(await audit.evaluate((state) => state.copies.at(-1))).toBe(body);
+    expect(await audit.evaluate((state) => state.writes)).toEqual([]);
+    const copy = page.getByRole('button', { name: '复制完整提示词', exact: true });
+    await expect(copy).toBeInViewport({ ratio: 1 });
+    await copy.click();
+    expect(await audit.evaluate((state) => state.writes)).toEqual([body]);
+    await page.screenshot({ path: testInfo.outputPath('video-prompt-copy.png') });
+
+    // 模拟浏览器未提供异步剪贴板，手动复制仍应只包含当前预览。
+    await audit.evaluate((state) => {
+      state.available = false;
+    });
+    await copy.click();
+    await expect(preview).toBeFocused();
+    await expect.poll(() => page.evaluate(() => String(window.getSelection()))).toBe(body);
+    await page.keyboard.press('Control+c');
+    expect(await audit.evaluate((state) => state.copies.slice(2))).toEqual([body, body]);
+    await page.getByRole('button', { name: '关闭真实提示词', exact: true }).click();
+    await expect(preview).toBeHidden();
+
+    // 恢复模拟剪贴板。预览选区不应影响回到画布后的节点复制。
+    await audit.evaluate((state) => {
+      state.available = true;
+    });
+    await page.locator('.canvas-area').focus();
+    await page.keyboard.press('Control+c');
+    const writes = await audit.evaluate((state) => state.writes);
+    expect(writes).toHaveLength(2);
+    expect(JSON.parse(writes[1]!)).toMatchObject({
+      format: 'multimodal-canvas/clipboard',
+      nodes: [{ id: target.id }],
+    });
+    expect(fixture.canvas().nodes).toHaveLength(1);
+    expect(fixture.errors).toEqual([]);
+  });
+
   test(`${viewport.width} 视频引用简洁缩略图与媒体类型，旧 @ 不重开搜索`, async ({
     page,
     baseURL,

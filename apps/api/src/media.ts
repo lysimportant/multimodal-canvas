@@ -12,9 +12,28 @@ export type MediaProbeInput = {
   content: Buffer;
   mimeType: string;
   mediaType: MediaType;
+  /** 仅由服务器用受控的会话键或固定版本键构造，绝不接受请求中的路径。 */
+  localSource?: string;
 };
 
 export type MediaProbeMetadata = Record<string, unknown>;
+
+/** 本地会话和归档任务直接读卷上文件，避免在容量有限的 /tmp 再写一整份视频。 */
+async function withMediaSource<T>(
+  input: MediaProbeInput,
+  purpose: 'probe' | 'derivatives',
+  run: (path: string) => Promise<T>,
+): Promise<T> {
+  if (input.localSource) return run(input.localSource);
+  const directory = await mkdtemp(join(tmpdir(), `multimodal-canvas-${purpose}-`));
+  const source = join(directory, `input${extensionForMime(input.mimeType, input.mediaType)}`);
+  try {
+    await writeFile(source, input.content, { flag: 'wx' });
+    return await run(source);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
 
 export interface MediaMetadataExtractor {
   extract(input: MediaProbeInput): Promise<MediaProbeMetadata>;
@@ -84,11 +103,7 @@ export class FfprobeMediaMetadataExtractor implements MediaMetadataExtractor {
   }
 
   async extract(input: MediaProbeInput): Promise<MediaProbeMetadata> {
-    const directory = await mkdtemp(join(tmpdir(), 'multimodal-canvas-probe-'));
-    const extension = extensionForMime(input.mimeType, input.mediaType);
-    const filePath = join(directory, `input${extension}`);
-    try {
-      await writeFile(filePath, input.content, { flag: 'wx' });
+    return withMediaSource(input, 'probe', async (filePath) => {
       const stdout = await this.runner(
         this.binary,
         [
@@ -105,9 +120,7 @@ export class FfprobeMediaMetadataExtractor implements MediaMetadataExtractor {
         this.timeoutMs,
       );
       return normalizeFfprobeOutput(JSON.parse(stdout) as FfprobeResult);
-    } finally {
-      await rm(directory, { recursive: true, force: true });
-    }
+    });
   }
 }
 
@@ -138,11 +151,7 @@ export class FfmpegMediaDerivativeGenerator implements MediaDerivativeGenerator 
 
   async generate(input: MediaProbeInput): Promise<MediaDerivative[]> {
     if (input.mediaType === 'text') return [];
-    const directory = await mkdtemp(join(tmpdir(), 'multimodal-canvas-derivatives-'));
-    const extension = extensionForMime(input.mimeType, input.mediaType);
-    const sourcePath = join(directory, `input${extension}`);
-    try {
-      await writeFile(sourcePath, input.content, { flag: 'wx' });
+    return withMediaSource<MediaDerivative[]>(input, 'derivatives', async (sourcePath) => {
       if (input.mediaType === 'image') {
         return [
           {
@@ -233,9 +242,7 @@ export class FfmpegMediaDerivativeGenerator implements MediaDerivativeGenerator 
         ];
       }
       return [];
-    } finally {
-      await rm(directory, { recursive: true, force: true });
-    }
+    });
   }
 }
 

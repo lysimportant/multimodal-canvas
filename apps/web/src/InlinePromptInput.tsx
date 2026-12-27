@@ -4,6 +4,7 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
+  type ClipboardEvent,
   type KeyboardEvent,
   type ReactNode,
 } from 'react';
@@ -155,6 +156,15 @@ function isAtom(node: Node): node is HTMLElement {
   return node instanceof HTMLElement && node.hasAttribute('data-inline-reference');
 }
 
+function inlineBlockBreak(node: Node, text: string): string {
+  return node instanceof HTMLElement &&
+    ['DIV', 'P'].includes(node.tagName) &&
+    node.nextSibling &&
+    !text.endsWith('\n')
+    ? '\n'
+    : '';
+}
+
 /** 读取浏览器可编辑 DOM；文本化 HTML，不执行或保留粘贴的标签。 */
 export function readInlinePrompt(element: Node): string {
   if (element instanceof HTMLTextAreaElement) return element.value;
@@ -163,10 +173,9 @@ export function readInlinePrompt(element: Node): string {
   if (element.nodeType === Node.TEXT_NODE) return stripImeGuard(element.textContent ?? '');
   if (element instanceof HTMLBRElement) return '\n';
   return Array.from(element.childNodes)
-    .map((node, index, nodes) => {
+    .map((node) => {
       const text = readInlinePrompt(node);
-      const block = node instanceof HTMLElement && ['DIV', 'P'].includes(node.tagName);
-      return block && index < nodes.length - 1 && !text.endsWith('\n') ? text + '\n' : text;
+      return text + inlineBlockBreak(node, text);
     })
     .join('');
 }
@@ -177,7 +186,10 @@ function offsetAt(root: Node, target: Node, offset: number): number {
   let found = false;
   const visit = (node: Node) => {
     if (found) return;
-    if (node === target) {
+    if (isAtom(node) && node.contains(target)) {
+      total += offset > 0 ? 1 : 0;
+      found = true;
+    } else if (node === target) {
       total +=
         node.nodeType === Node.TEXT_NODE
           ? stripImeGuard(
@@ -185,21 +197,23 @@ function offsetAt(root: Node, target: Node, offset: number): number {
             ).length
           : Array.from(node.childNodes)
               .slice(0, offset)
-              .reduce((sum, child) => sum + readInlinePrompt(child).length, 0);
-      found = true;
-    } else if (isAtom(node) && node.contains(target)) {
-      total += offset > 0 ? 1 : 0;
+              .reduce((sum, child) => {
+                const text = readInlinePrompt(child);
+                return sum + text.length + inlineBlockBreak(child, text).length;
+              }, 0);
       found = true;
     } else if (node.contains(target)) {
       Array.from(node.childNodes).forEach(visit);
-    } else total += readInlinePrompt(node).length;
+    } else {
+      const text = readInlinePrompt(node);
+      total += text.length + inlineBlockBreak(node, text).length;
+    }
   };
   visit(root);
   return total;
 }
 
-/** 获取编辑区域内的有序选区；焦点在弹层时返回最后保存的位置。 */
-function readSelection(element: HTMLElement, fallback: [number, number]): [number, number] {
+function readCurrentSelection(element: HTMLElement): [number, number] | undefined {
   if (element instanceof HTMLTextAreaElement) return [element.selectionStart, element.selectionEnd];
   const selection = element.ownerDocument.getSelection();
   if (
@@ -208,7 +222,7 @@ function readSelection(element: HTMLElement, fallback: [number, number]): [numbe
     !element.contains(selection.anchorNode) ||
     !element.contains(selection.focusNode)
   )
-    return fallback;
+    return undefined;
   const anchor = offsetAt(element, selection.anchorNode, selection.anchorOffset);
   const focus = offsetAt(element, selection.focusNode, selection.focusOffset);
   return [Math.min(anchor, focus), Math.max(anchor, focus)];
@@ -362,18 +376,34 @@ function readReferencePositions(element: HTMLElement): InlinePromptPosition[] {
     } else {
       for (const child of node.childNodes) {
         visit(child);
-        if (
-          child instanceof HTMLElement &&
-          ['DIV', 'P'].includes(child.tagName) &&
-          child.nextSibling &&
-          !readInlinePrompt(child).endsWith('\n')
-        )
-          position += 1;
+        if (child instanceof HTMLElement && ['DIV', 'P'].includes(child.tagName)) {
+          position += inlineBlockBreak(child, readInlinePrompt(child)).length;
+        }
       }
     }
   };
   visit(element);
   return references;
+}
+
+function readClipboardText(
+  current: string,
+  start: number,
+  end: number,
+  references: InlinePromptPosition[],
+  atoms: readonly InlinePromptAtom[],
+): string {
+  const labels = new Map(atoms.map(({ id, label }) => [id, label]));
+  let text = '';
+  let from = start;
+  for (const reference of references) {
+    if (reference.start < start || reference.start >= end) continue;
+    const label = labels.get(reference.id);
+    text += current.slice(from, reference.start);
+    if (label) text += label.startsWith('@') ? label : `@${label}`;
+    from = reference.start + 1;
+  }
+  return stripImeGuard(text + current.slice(from, end)).replaceAll(INLINE_REFERENCE, '');
 }
 
 /**
@@ -445,7 +475,8 @@ export const InlinePromptInput = forwardRef<InlinePromptInputHandle, InlinePromp
 
     const selection = (): [number, number] => {
       const element = elementRef.current;
-      if (element) selectionRef.current = readSelection(element, selectionRef.current);
+      // 焦点在弹层时，编辑命令仍可使用最后保存的位置。
+      if (element) selectionRef.current = readCurrentSelection(element) ?? selectionRef.current;
       return selectionRef.current;
     };
     useImperativeHandle(forwardedRef, () => ({
@@ -554,20 +585,39 @@ export const InlinePromptInput = forwardRef<InlinePromptInputHandle, InlinePromp
         }));
       onChange(next, ...selectionRef.current, references);
     };
-    const removeRange = (start: number, end: number) => {
+    const removeRange = (
+      start: number,
+      end: number,
+      positions: readonly InlinePromptPosition[] = atoms,
+    ) => {
       const element = elementRef.current;
       if (!element || start >= end) return;
       const current = readInlinePrompt(element);
       const next = current.slice(0, start) + current.slice(end);
       selectionRef.current = [start, start];
       pendingSelectionRef.current = selectionRef.current;
-      const references = atoms
+      const references = positions
         .filter((atom) => atom.start < start || atom.start >= end)
         .map((atom) => ({
           id: atom.id,
           start: atom.start >= end ? atom.start - (end - start) : atom.start,
         }));
       onChange(next, start, start, references);
+    };
+    const copySelection = (event: ClipboardEvent<HTMLDivElement>, cut = false) => {
+      event.preventDefault();
+      if (!event.clipboardData || (cut && disabled)) return;
+      const element = event.currentTarget;
+      const range = readCurrentSelection(element);
+      if (!range || range[0] === range[1]) return;
+      const [start, end] = range;
+      const current = readInlinePrompt(element);
+      const positions = readReferencePositions(element);
+      event.clipboardData.setData(
+        'text/plain',
+        readClipboardText(current, start, end, positions, atoms),
+      );
+      if (cut) removeRange(start, end, positions);
     };
     // 普通提示词使用组件库文本域；首次插入引用后保持富文本输入，避免删光时切换焦点。
     if (!richRef.current)
@@ -767,27 +817,8 @@ export const InlinePromptInput = forwardRef<InlinePromptInputHandle, InlinePromp
               insertText(next);
             }
           }}
-          onCopy={(event) => {
-            const element = elementRef.current;
-            if (!element) return;
-            const [start, end] = selection();
-            event.preventDefault();
-            event.clipboardData.setData(
-              'text/plain',
-              readInlinePrompt(element).slice(start, end).replaceAll(INLINE_REFERENCE, ''),
-            );
-          }}
-          onCut={(event) => {
-            const element = elementRef.current;
-            if (!element || disabled) return;
-            const [start, end] = selection();
-            event.preventDefault();
-            event.clipboardData.setData(
-              'text/plain',
-              readInlinePrompt(element).slice(start, end).replaceAll(INLINE_REFERENCE, ''),
-            );
-            insertText('');
-          }}
+          onCopy={copySelection}
+          onCut={(event) => copySelection(event, true)}
           onScroll={onScroll}
         />
         {holders.map(({ atom, holder }) => createPortal(atom.content, holder, atom.id))}

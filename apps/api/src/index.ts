@@ -16,6 +16,8 @@ import { BullMqRunService, MemoryRunService, redisConnectionFromUrl } from './ru
 import { PrismaWebhookEventStore } from './webhooks';
 import { FfmpegMediaDerivativeGenerator, FfprobeMediaMetadataExtractor } from './media';
 import { DIRECT_UPLOAD_TTL_MS, PrismaUploadSessionStore } from './upload-sessions';
+import { localUploadConfig, LocalUploadVolume } from './local-uploads';
+import { UploadArchiver } from './upload-archiver';
 import { PrismaRunPersistence } from './run-persistence';
 import { PrismaAuthStore } from './auth-store';
 import { createNewApiRunExecutor } from './newapi-run-executor';
@@ -25,8 +27,9 @@ import { resolveS3DownloadMode, resolveS3UploadMode } from './upload-transport';
 
 assertApiStartupConfiguration();
 
-/** 上传传输方式在客户端初始化前完成校验，proxy 仍使用同一 S3 存储和 TLS 配置。 */
+/** 上传传输方式在客户端初始化前完成校验。 */
 const s3UploadMode = resolveS3UploadMode(process.env.S3_UPLOAD_MODE);
+const uploadConfig = localUploadConfig(process.env, s3UploadMode === 'proxy');
 /** 下载代理仅改用 API 短期签名路径，保留同一 S3 后端及资源授权边界。 */
 const s3DownloadMode = resolveS3DownloadMode(process.env.S3_DOWNLOAD_MODE);
 const prisma = process.env.DATABASE_URL ? new PrismaClient() : undefined;
@@ -136,11 +139,18 @@ const blobStore = prisma
     : localBlobStore
   : undefined;
 const s3KeyPrefix = process.env.S3_KEY_PREFIX?.trim() || undefined;
+// 停止接收新本地上传时，仍需读共享卷、完成进行中的会话并排空待归档原件。
+const localUploads =
+  uploadConfig.root && blobStore instanceof S3BlobStore
+    ? new LocalUploadVolume(uploadConfig.root)
+    : undefined;
+await localUploads?.initialize();
 const assetOrphanPruneEnabled = process.env.ASSET_ORPHAN_PRUNE_ENABLED === 'true';
 const videoMirror = createVideoMirror(process.env);
 const chinaMediaMirror = createChinaMediaMirror(process.env);
 const assetStore = prisma
   ? new PrismaAssetStore(prisma, {
+      localUploads,
       ...(blobStore ? { blobStore } : {}),
       ...(process.env.S3_BUCKET && localBlobStore
         ? {
@@ -157,6 +167,8 @@ const assetStore = prisma
 const uploadSessionStore = prisma
   ? new PrismaUploadSessionStore(prisma, {
       blobStore: blobStore!,
+      localStore: localUploads?.sessions,
+      localFirst: uploadConfig.localFirst,
       ...(blobStore instanceof S3BlobStore && s3UploadMode === 'direct'
         ? {
             uploadUrlForKey: (contentKey) =>
@@ -176,6 +188,8 @@ const mediaDerivativeGenerator =
     ? new FfmpegMediaDerivativeGenerator({ binary: process.env.FFMPEG_PATH })
     : undefined;
 const app = buildApp({
+  localFirstUploads: uploadConfig.localFirst,
+  localUploadSource: localUploads?.sessionSource.bind(localUploads),
   newApiAccount,
   authService,
   promptSkillStore,
@@ -205,6 +219,17 @@ const app = buildApp({
   ...(mediaDerivativeGenerator ? { mediaDerivativeGenerator } : {}),
   rateLimiter,
 });
+const uploadArchiver =
+  localUploads && blobStore instanceof S3BlobStore
+    ? new UploadArchiver({
+        volume: localUploads,
+        prisma,
+        remote: blobStore,
+        generator: mediaDerivativeGenerator,
+        warn: (code) => app.log.warn({ code }, '本地上传后台任务未完成'),
+      })
+    : undefined;
+uploadArchiver?.start();
 /** 只恢复已原子受理的 outbox；失败保留记录，后续按相同任务身份重投。 */
 let dispatching = false;
 const outboxTimer =
@@ -237,6 +262,7 @@ revocationTimer.unref();
 app.addHook('onClose', async () => {
   if (outboxTimer) clearInterval(outboxTimer);
   clearInterval(revocationTimer);
+  await uploadArchiver?.close();
 });
 const port = Number(process.env.API_PORT ?? 3000);
 const host =

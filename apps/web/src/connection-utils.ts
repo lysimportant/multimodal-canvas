@@ -169,6 +169,34 @@ export function resolveCanvasConnectionTargetHandle(
   return { ...connection, sourceHandle, targetHandle: `input:${role}` };
 }
 
+/** 选区中同媒体的来源沿用指定角色，其他来源按节点主体投放规则分配角色。 */
+export function resolveSelectionSourceConnection(
+  source: AssetFlowNode,
+  target: AssetFlowNode,
+  existingSource: AssetFlowNode,
+  selectedRole: PortRole,
+  existingSourceHandle: string | null,
+): Connection | undefined {
+  const connection = resolveCanvasConnectionTargetHandle(
+    {
+      source: source.id,
+      target: target.id,
+      sourceHandle: source.id === existingSource.id ? existingSourceHandle : null,
+      targetHandle:
+        source.data.mediaType === existingSource.data.mediaType ? `input:${selectedRole}` : null,
+    },
+    [source, target],
+  );
+  if (
+    !connection?.sourceHandle ||
+    !connection.targetHandle ||
+    !isPortConnectionAllowed(source, connection.sourceHandle, target, connection.targetHandle)
+  ) {
+    return undefined;
+  }
+  return connection;
+}
+
 /**
  * Normalize a body-drop connection and run the regular graph/port checks in
  * one call. The normalized connection is returned only for valid connections;
@@ -264,7 +292,7 @@ export type ConnectedGenerateNodeRequest = {
   handleType: 'source' | 'target';
   /** 拖线起点句柄 ID；缺失时按媒体类型补齐。 */
   handleId: string | null;
-  /** 全能参考多选时传递的可见选中来源 ID，按画布顺序排列。 */
+  /** 拖出选区或分组创建下游节点时的全部来源 ID，按画布顺序排列。 */
   selectedSourceIds?: readonly string[];
   /** 新连线使用的目标输入角色。 */
   role: PortRole;
@@ -282,7 +310,7 @@ export type ConnectionDropCreateSource = {
   handleType: 'source' | 'target';
   /** 拖线起点句柄 ID。 */
   handleId: string | null;
-  /** 从已选输出端起拖时，按画布顺序快照的可见选中来源。 */
+  /** 从选区或分组的输出端起拖时，按画布顺序快照的来源。 */
   selectedSources?: readonly AssetFlowNode[];
 };
 
@@ -465,7 +493,7 @@ export function getConnectionDropCreateGroups(
 ): ConnectionDropCreateGroup[] {
   const options: ConnectionDropCreateOption[] = [];
   const selectedSources = source.selectedSources ?? [];
-  const hasVisibleMultiSelection =
+  const hasMultipleSources =
     source.handleType === 'source' &&
     selectedSources.length > 1 &&
     selectedSources.some((node) => node.id === source.node.id);
@@ -487,47 +515,46 @@ export function getConnectionDropCreateGroups(
       });
     }
   } else {
+    const sources = hasMultipleSources ? selectedSources : [source.node];
+    const sourceIds = new Set(sources.map((node) => node.id));
+    const canConnectSources = (target: AssetFlowNode, role: PortRole) => {
+      let probeId = target.id;
+      while (sourceIds.has(probeId)) probeId += '_';
+      const probe = { ...target, id: probeId };
+      return sources.every((node) =>
+        resolveSelectionSourceConnection(node, probe, source.node, role, source.handleId),
+      );
+    };
     for (const seed of downstreamDropCreateCatalog[source.node.data.mediaType]) {
-      if (
-        !canConnectMediaToRole(source.node.data.mediaType, portProbeNode(seed.mediaType), seed.role)
-      ) {
-        continue;
-      }
+      if (!canConnectSources(portProbeNode(seed.mediaType), seed.role)) continue;
       options.push({
         id: `downstream:${seed.mediaType}:${seed.role}`,
         ...seed,
+        description: hasMultipleSources
+          ? `${seed.description}。同时连接其余 ${selectedSources.length - 1} 个来源`
+          : seed.description,
       });
     }
 
     const videoTarget = portProbeNode('video');
     videoTarget.data = { ...videoTarget.data, videoMode: 'omni_reference' };
     const videoRole = preferredVideoConnectionRole(source.node.data.mediaType, videoTarget);
-    const canPassSelection = selectedSources.every((node) => {
-      const role = preferredVideoConnectionRole(node.data.mediaType, videoTarget);
-      return role !== undefined && canConnectMediaToRole(node.data.mediaType, videoTarget, role);
-    });
-    if (
-      videoRole !== undefined &&
-      canConnectMediaToRole(source.node.data.mediaType, videoTarget, videoRole) &&
-      (!hasVisibleMultiSelection || canPassSelection)
-    ) {
+    if (videoRole !== undefined && canConnectSources(videoTarget, videoRole)) {
       options.push({
-        id: hasVisibleMultiSelection
+        id: hasMultipleSources
           ? 'downstream:video:omni_reference_selection'
           : `downstream:video:${videoRole}`,
         mediaType: 'video',
         role: videoRole,
-        label: hasVisibleMultiSelection
-          ? `全能参考（${selectedSources.length} 个来源）`
-          : '全能参考',
-        description: hasVisibleMultiSelection
-          ? `创建全能参考视频节点，并传递当前可见选区中的 ${selectedSources.length} 个来源`
+        label: hasMultipleSources ? `全能参考（${selectedSources.length} 个来源）` : '全能参考',
+        description: hasMultipleSources
+          ? `创建全能参考视频节点，并连接全部 ${selectedSources.length} 个来源`
           : `创建全能参考视频节点，并将当前输出作为${portRoleLabels[videoRole]}`,
         videoMode: 'omni_reference',
       });
     }
 
-    if (!hasVisibleMultiSelection) {
+    if (!hasMultipleSources) {
       if (source.node.data.mediaType === 'image') {
         const frameShortcuts: readonly DropCreateSeed[] = [
           {
@@ -548,7 +575,7 @@ export function getConnectionDropCreateGroups(
         for (const seed of frameShortcuts) {
           const target = portProbeNode('video');
           target.data = { ...target.data, videoMode: seed.videoMode };
-          if (!canConnectMediaToRole('image', target, seed.role)) continue;
+          if (!canConnectSources(target, seed.role)) continue;
           options.push({
             id: `downstream:video:${seed.role}`,
             ...seed,
@@ -557,7 +584,7 @@ export function getConnectionDropCreateGroups(
       } else if (source.node.data.mediaType === 'text') {
         const target = portProbeNode('video');
         target.data = { ...target.data, videoMode: 'text_to_video' };
-        if (canConnectMediaToRole('text', target, 'prompt')) {
+        if (canConnectSources(target, 'prompt')) {
           options.push({
             id: 'downstream:video:text_to_video',
             mediaType: 'video',
@@ -571,7 +598,7 @@ export function getConnectionDropCreateGroups(
     }
   }
 
-  const groupOrder = hasVisibleMultiSelection
+  const groupOrder = hasMultipleSources
     ? (['video', ...mediaTypes.filter((mediaType) => mediaType !== 'video')] as MediaType[])
     : mediaTypes;
   return groupOrder.flatMap((mediaType) => {

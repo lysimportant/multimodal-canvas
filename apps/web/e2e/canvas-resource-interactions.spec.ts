@@ -22,6 +22,7 @@ const nodeId = 'reference-editor-target';
 const successNodeId = 'successful-share-target';
 const promptText = '保留这段正文，选择文字只建立选区，明确引用才能插入。';
 const poster = readFileSync(new URL('../public/demo/field-study-poster.jpg', import.meta.url));
+const localReference = { name: 'local-reference.jpg', mimeType: 'image/jpeg', buffer: poster };
 
 /** 生成 Chromium 可解码的静音、轻声、重音、静音四段 WAV，保证音频控件走真实媒体布局。 */
 function dynamicWav() {
@@ -59,7 +60,7 @@ const audioAsset: Asset = {
   contentUrl: '/v1/assets/synthetic-audio/versions/1/content',
   tags: [],
 };
-const images: Asset[] = Array.from({ length: 4 }, (_, index) => ({
+const batchImages: Asset[] = Array.from({ length: 12 }, (_, index) => ({
   id: `reference-image-${index + 1}`,
   name: `项目参考图${index + 1}.jpg`,
   mediaType: 'image',
@@ -70,6 +71,7 @@ const images: Asset[] = Array.from({ length: 4 }, (_, index) => ({
   contentUrl: `/v1/assets/reference-image-${index + 1}/versions/2/content`,
   tags: [],
 }));
+const images = batchImages.slice(0, 4);
 const successAsset: Asset = {
   ...images[0]!,
   id: 'successful-artifact',
@@ -79,7 +81,61 @@ const successAsset: Asset = {
 };
 
 /** 根据交互场景建立最小画布；分享节点固定显示 v3，目录最新版本为 v5。 */
-function initialCanvas(scenario: 'audio' | 'prompt' | 'share'): CanvasDocument {
+type Scenario =
+  'audio' | 'prompt' | 'share' | 'group' | 'selection' | 'large-group' | 'large-selection';
+
+function initialCanvas(scenario: Scenario): CanvasDocument {
+  const large = scenario === 'large-group' || scenario === 'large-selection';
+  if (scenario === 'group' || scenario === 'selection' || large) {
+    const columns = large ? 4 : 3;
+    const sources = (large ? batchImages : images.slice(0, 3)).map((asset, index) => ({
+      id: asset.id,
+      type: 'image',
+      position: { x: 100 + (index % columns) * 400, y: 90 + Math.floor(index / columns) * 320 },
+      width: 320,
+      height: 240,
+      data: {
+        label: asset.name,
+        mediaType: 'image',
+        mode: 'source',
+        assetId: asset.id,
+        mimeType: asset.mimeType,
+        contentUrl: asset.contentUrl,
+      },
+    }));
+    const video = {
+      id: nodeId,
+      type: 'video',
+      position: { x: 520, y: 560 },
+      width: 320,
+      height: 240,
+      data: {
+        label: '目标视频',
+        mediaType: 'video',
+        mode: 'generate',
+        videoMode: 'omni_reference',
+        modelAlias: 'mock-video',
+      },
+    };
+    return canvasDocumentSchema.parse({
+      revision: 1,
+      nodes: scenario === 'group' ? [...sources, video] : sources,
+      edges: [],
+      groups:
+        scenario === 'group' || scenario === 'large-group'
+          ? [
+              {
+                id: 'group-1',
+                name: '组 1',
+                position: { x: 64, y: 46 },
+                width: large ? 1592 : 1192,
+                height: large ? 960 : 320,
+                nodeIds: sources.map((node) => node.id),
+              },
+            ]
+          : [],
+    });
+  }
   const promptNode = {
     id: nodeId,
     type: 'image',
@@ -178,6 +234,7 @@ async function json(route: Route, body: unknown, status = 200) {
 type Upload = {
   id: string;
   metadata: { name: string; mimeType: string; sizeBytes: number; sha256: string };
+  buffer: Buffer;
   stages: string[];
   asset?: Asset;
 };
@@ -186,7 +243,8 @@ type Upload = {
 async function installFixture(
   page: Page,
   baseURL: string | undefined,
-  scenario: 'audio' | 'prompt' | 'share',
+  scenario: Scenario,
+  uploadFiles = [localReference],
 ) {
   if (!baseURL || !['127.0.0.1', 'localhost'].includes(new URL(baseURL).hostname)) {
     throw new Error('PC 资源验收只允许本机隔离 Web');
@@ -196,10 +254,11 @@ async function installFixture(
   const requests: { method: string; path: string; body?: unknown }[] = [];
   const uploads: Upload[] = [];
   let canvas = initialCanvas(scenario);
+  const large = scenario === 'large-group' || scenario === 'large-selection';
   let resultDeleted = false;
   const assets = () => [
     audioAsset,
-    ...images,
+    ...(large ? batchImages : images),
     ...(resultDeleted ? [] : [successAsset]),
     ...uploads.flatMap((u) => u.asset ?? []),
   ];
@@ -296,7 +355,12 @@ async function installFixture(
     }
     if (method === 'GET' && path === '/v1/models') {
       return json(route, {
-        models: ['text', 'image', 'audio'].map((type) => ({
+        models: [
+          'text',
+          'image',
+          'audio',
+          ...(scenario === 'group' || scenario === 'selection' || large ? ['video'] : []),
+        ].map((type) => ({
           id: `mock-${type}`,
           name: `Mock ${type}`,
           mediaTypes: [type],
@@ -324,14 +388,17 @@ async function installFixture(
     }
     if (method === 'POST' && path === '/v1/assets/uploads/init') {
       const metadata = body as Upload['metadata'];
+      const file = uploadFiles.find((entry) => entry.name === metadata.name);
+      expect(file, '只上传测试提供的合成文件').toBeDefined();
+      const { name, mimeType, buffer } = file!;
       expect(metadata).toMatchObject({
-        name: 'local-reference.jpg',
-        mimeType: 'image/jpeg',
-        sizeBytes: poster.length,
+        name,
+        mimeType,
+        sizeBytes: buffer.length,
       });
-      expect(metadata.sha256).toBe(createHash('sha256').update(poster).digest('hex'));
+      expect(metadata.sha256).toBe(createHash('sha256').update(buffer).digest('hex'));
       const id = 'synthetic-upload-' + (uploads.length + 1);
-      uploads.push({ id, metadata, stages: ['init'] });
+      uploads.push({ id, metadata, buffer, stages: ['init'] });
       return json(route, {
         uploadId: id,
         uploadUrl: `/v1/assets/uploads/${id}/bytes`,
@@ -342,7 +409,7 @@ async function installFixture(
     if (method === 'PUT' && bytesMatch) {
       const upload = uploads.find((entry) => entry.id === bytesMatch[1])!;
       expect(upload.stages).toEqual(['init']);
-      expect(request.postDataBuffer()).toEqual(poster);
+      expect(request.postDataBuffer()).toEqual(upload.buffer);
       upload.stages.push('PUT');
       return route.fulfill({ status: 204 });
     }
@@ -354,6 +421,8 @@ async function installFixture(
         ...images[0]!,
         id: upload.id,
         name: upload.metadata.name,
+        mimeType: upload.metadata.mimeType,
+        sizeBytes: upload.metadata.sizeBytes,
         latestVersion: 1,
         contentUrl: `/v1/assets/${upload.id}/versions/1/content`,
       };
@@ -381,6 +450,7 @@ async function installFixture(
     if (['GET', 'HEAD'].includes(method) && content) {
       const asset = assets().find((entry) => entry.id === content[1])!;
       expect(asset).toBeTruthy();
+      const upload = uploads.find((entry) => entry.id === asset.id);
       // 和本地媒体接口一样，允许浏览器定位到音频中间位置。
       const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers().range ?? '');
       if (asset.mediaType === 'audio' && range) {
@@ -401,7 +471,10 @@ async function installFixture(
       return route.fulfill({
         status: 200,
         contentType: asset.mimeType,
-        body: method === 'HEAD' ? undefined : asset.mediaType === 'audio' ? audioBytes : poster,
+        body:
+          method === 'HEAD'
+            ? undefined
+            : (upload?.buffer ?? (asset.mediaType === 'audio' ? audioBytes : poster)),
       });
     }
     if (method === 'GET' && /^\/v1\/assets\/[^/]+\/versions\/\d+\/reverse-prompts$/.test(path))
@@ -491,6 +564,185 @@ async function dragNode(
   expect(after.width).toBeCloseTo(before.width, 2);
   expect(after.height).toBeCloseTo(before.height, 2);
 }
+
+for (const scenario of ['group', 'selection', 'large-group', 'large-selection'] as const) {
+  test(`批量连线 ${scenario} 真实拖动时按顺序写入所有来源并可一次撤销`, async ({
+    page,
+    baseURL,
+  }) => {
+    const large = scenario.startsWith('large');
+    const inputs = large ? batchImages : images.slice(0, 3);
+    const count = inputs.length;
+    await page.setViewportSize(
+      large ? { width: 1728, height: 1200 } : { width: 1440, height: 920 },
+    );
+    const fixture = await installFixture(page, baseURL, scenario);
+    await page.addInitScript(() =>
+      localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done'),
+    );
+    await page.goto(`/projects/${project.id}`);
+    const source = page.locator(`.react-flow__node[data-id="reference-image-${count}"]`);
+    const target = page.locator(`.react-flow__node[data-id="${nodeId}"]`);
+    const image = source.locator('.flow-node-preview img');
+    await expect(image).toBeVisible();
+    await expect
+      .poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth))
+      .toBeGreaterThan(0);
+    for (const layer of [
+      '.flow-asset-node',
+      '.flow-node-preview',
+      '.artifact-preview-media-shell',
+    ]) {
+      await expect(source.locator(layer)).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+    }
+    await expect(source.locator('.flow-asset-node')).toHaveCSS('box-shadow', 'none');
+    await expect(image).toHaveCSS('object-fit', 'contain');
+    if (scenario.endsWith('selection')) {
+      await page.keyboard.press('Control+a');
+      await expect(page.locator('.react-flow__node.selected')).toHaveCount(count);
+    } else if (scenario === 'group') {
+      await expect(target.locator('.flow-asset-node')).not.toHaveCSS(
+        'background-color',
+        'rgba(0, 0, 0, 0)',
+      );
+    }
+    const handle = source.locator('.flow-node-handle--right');
+    await handle.hover();
+    const box = await handle.boundingBox();
+    const end = scenario === 'group' ? await target.boundingBox() : undefined;
+    await page.mouse.down();
+    await page.mouse.move(box!.x + box!.width + 30, box!.y + box!.height / 2, { steps: 4 });
+    await expect(page.locator('.react-flow__connection .canvas-flow-edge-path')).toHaveCount(count);
+    const drop = end
+      ? { x: end.x + end.width / 2, y: end.y + end.height / 2 }
+      : { x: 650, y: large ? 1100 : 740 };
+    if (!end)
+      expect(
+        await page.evaluate(
+          ({ x, y }) =>
+            document
+              .elementsFromPoint(x, y)
+              .some((element) => element.closest('.react-flow__node')),
+          drop,
+        ),
+      ).toBe(false);
+    await page.mouse.move(drop.x, drop.y, { steps: 12 });
+    await expect(page.locator('.react-flow__connection .canvas-flow-edge-path')).toHaveCount(count);
+    if (scenario === 'large-group') {
+      await page.screenshot({ path: test.info().outputPath('twelve-source-preview.png') });
+    }
+    await page.mouse.up();
+    if (scenario === 'selection') await page.getByRole('menuitem', { name: '图生图' }).click();
+    if (large) await page.getByRole('menuitem', { name: '全能参考（12 个来源）' }).click();
+    await expect(page.locator('.react-flow__edge')).toHaveCount(count);
+    await expect.poll(() => fixture.canvas().edges.length).toBe(count);
+    const saved = fixture.canvas();
+    expect(saved.nodes).toHaveLength(count + 1);
+    expect(
+      saved.edges.map((edge) => [edge.sourceNodeId, edge.targetNodeId, edge.targetHandle]),
+    ).toEqual(
+      inputs.map((asset) => [
+        asset.id,
+        scenario === 'group' ? nodeId : saved.nodes[count]!.id,
+        scenario === 'selection' ? 'input:content' : 'input:referenceImage',
+      ]),
+    );
+    if (large) {
+      const output = saved.nodes[count]!;
+      expect(output.data.videoMode).toBe('omni_reference');
+      expect(
+        output.data.promptDocument?.blocks.flatMap((block) =>
+          block.type === 'mention' ? [[block.assetId, block.assetVersion]] : [],
+        ),
+      ).toEqual(inputs.map((asset) => [asset.id, asset.latestVersion]));
+    }
+    if (scenario === 'group') {
+      await page.screenshot({ path: test.info().outputPath('group-connected.png') });
+    }
+    await page.keyboard.press('Control+z');
+    await expect(page.locator('.react-flow__edge')).toHaveCount(0);
+    await expect(page.locator('.react-flow__node')).toHaveCount(
+      scenario === 'group' ? count + 1 : count,
+    );
+    await expect.poll(() => fixture.canvas().edges.length).toBe(0);
+    if (scenario === 'group') {
+      await handle.click();
+      await target.locator('.flow-node-handle--left').click();
+      await expect(page.locator('.react-flow__edge')).toHaveCount(3);
+      await expect.poll(() => fixture.canvas().edges.length).toBe(3);
+    }
+    await expectIsolation(fixture);
+  });
+}
+
+test('手动缩放超过 200% 后刷新仍恢复自选视口', async ({ page, baseURL }) => {
+  const fixture = await installFixture(page, baseURL, 'group');
+  await page.addInitScript(() =>
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done'),
+  );
+  await page.goto(`/projects/${project.id}`);
+  const badge = page.locator('.canvas-zoom-badge');
+  await expect(badge).toBeVisible();
+  await expect(page.locator('.flow-node-preview img').first()).toBeVisible();
+  await page.mouse.move(650, 480);
+  await page.mouse.wheel(0, -1400);
+  await expect.poll(async () => parseInt(await badge.innerText())).toBeGreaterThan(200);
+  const zoom = await badge.innerText();
+  await page.reload();
+  await expect(badge).toHaveText(zoom);
+  await badge.click();
+  await expect(badge).toHaveText('100%');
+  await expectIsolation(fixture);
+});
+
+test('画布批量上传并行完成，来源节点按选择顺序加入', async ({ page, baseURL }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const files = [
+    { ...localReference, name: 'batch-first.jpg' },
+    {
+      name: 'batch-second.webp',
+      mimeType: 'image/webp',
+      buffer: readFileSync(new URL('../public/demo/vista-moon.webp', import.meta.url)),
+    },
+  ];
+  const fixture = await installFixture(page, baseURL, 'prompt', files);
+  await page.addInitScript(() =>
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done'),
+  );
+  const releaseFirst = Promise.withResolvers<void>();
+  await page.route('**/v1/assets/uploads/complete', async (route) => {
+    if (route.request().postDataJSON().name === files[0].name) await releaseFirst.promise;
+    await route.fallback();
+  });
+  await page.goto(`/projects/${project.id}`);
+  await expect(page.locator(`.react-flow__node[data-id="${nodeId}"]`)).toBeVisible();
+  const upload = page
+    .locator('.canvas-node-tools')
+    .getByRole('button', { name: '上传资产', exact: true });
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), upload.click()]);
+
+  try {
+    await chooser.setFiles(files);
+    await expect
+      .poll(() => fixture.uploads.find((entry) => entry.metadata.name === files[1].name)?.stages)
+      .toEqual(['init', 'PUT', 'complete']);
+    await expect
+      .poll(() => fixture.uploads.find((entry) => entry.metadata.name === files[0].name)?.stages)
+      .toEqual(['init', 'PUT']);
+  } finally {
+    releaseFirst.resolve();
+  }
+
+  await expect(page.locator('.react-flow__node')).toHaveCount(3);
+  await expect
+    .poll(() => fixture.canvas().nodes.map(({ data }) => [data.label, data.mode]))
+    .toEqual([['参考资料验收节点', 'generate'], ...files.map(({ name }) => [name, 'source'])]);
+  expect(fixture.uploads.map(({ stages }) => stages)).toEqual([
+    ['init', 'PUT', 'complete'],
+    ['init', 'PUT', 'complete'],
+  ]);
+  await expectIsolation(fixture);
+});
 
 for (const viewport of [
   { width: 1440, height: 900 },
@@ -640,6 +892,9 @@ for (const viewport of [
   }) => {
     await page.setViewportSize(viewport);
     const fixture = await installFixture(page, baseURL, 'prompt');
+    await page.addInitScript(() =>
+      localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done'),
+    );
     await page.goto(`/projects/${project.id}`);
     const node = page.locator(`.react-flow__node[data-id="${nodeId}"]`);
     await expect(node).toBeVisible();
@@ -728,7 +983,7 @@ for (const viewport of [
       page.waitForEvent('filechooser'),
       dialog.getByRole('button', { name: '上传本地文件', exact: true }).click(),
     ]);
-    await chooser.setFiles({ name: 'local-reference.jpg', mimeType: 'image/jpeg', buffer: poster });
+    await chooser.setFiles(localReference);
     await expect
       .poll(() => fixture.uploads.map((upload) => upload.stages))
       .toEqual([['init', 'PUT', 'complete']]);

@@ -5,6 +5,78 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 const assetNodeCss = readFileSync(resolve(process.cwd(), 'src/workspace/asset-node.css'), 'utf8');
 const normalizedCss = assetNodeCss.replace(/\s+/g, ' ');
 
+describe('image and video node surface', () => {
+  let fixture: HTMLDivElement;
+  let style: HTMLStyleElement;
+
+  beforeEach(() => {
+    style = document.createElement('style');
+    style.textContent = assetNodeCss;
+    document.head.append(style);
+    fixture = document.createElement('div');
+    document.body.append(fixture);
+  });
+
+  afterEach(() => {
+    fixture.remove();
+    style.remove();
+  });
+
+  function nodeStyles(preview: string, selected = false) {
+    fixture.innerHTML = `
+      <div class="react-flow__node" data-theme="dark">
+        <div class="flow-asset-node ${selected ? 'is-selected' : ''}">
+          <div class="flow-node-preview">${preview}</div>
+        </div>
+      </div>`;
+    return {
+      outer: getComputedStyle(fixture.querySelector('.flow-asset-node')!),
+      preview: getComputedStyle(fixture.querySelector('.flow-node-preview')!),
+    };
+  }
+
+  it.each([
+    '<img src="/synthetic.jpg" alt="">',
+    '<video poster="/synthetic.jpg"></video>',
+    '<video src="/synthetic.mp4"></video>',
+  ])('移除媒体卡片底、边框颜色与阴影，选中时另有描边 %s', (media) => {
+    for (const selected of [false, true]) {
+      const { outer, preview } = nodeStyles(
+        `<div class="artifact-preview-media-shell">${media}</div>`,
+        selected,
+      );
+      expect(outer.backgroundColor).toBe('rgba(0, 0, 0, 0)');
+      expect(outer.borderTopColor).toBe('rgba(0, 0, 0, 0)');
+      expect(outer.borderTopWidth).toBe('1px');
+      expect(outer.boxShadow).toBe('none');
+      expect(preview.backgroundColor).toBe('rgba(0, 0, 0, 0)');
+      expect(preview.borderRadius).toBe('0');
+      if (selected) expect(outer.outline).toBe('2px solid var(--mc-accent-strong)');
+    }
+  });
+
+  it.each([
+    '<div class="artifact-preview-media-shell"><video></video></div>',
+    '<div class="artifact-preview-state">重新加载</div>',
+    '<div class="artifact-preview-text-content">文字结果</div>',
+    '<div class="artifact-preview-media-shell"><audio src="/synthetic.wav"></audio></div>',
+  ])('素材尚不可见或属于其他类型时继续使用现有规则 %s', (preview) => {
+    const styles = nodeStyles(preview);
+    expect(styles.outer.boxShadow).not.toBe('none');
+    expect(styles.preview.borderRadius).toBe('8px');
+  });
+
+  it('图片和视频按原画幅完整放入预览区域', () => {
+    const previewCss = readFileSync(
+      resolve(process.cwd(), 'src/workspace/artifact-preview.css'),
+      'utf8',
+    ).replace(/\s+/g, ' ');
+    expect(previewCss).toMatch(
+      /\.artifact-preview-media\.asset-preview-image, \.artifact-preview-media\.asset-preview-video \{[^}]*object-fit: contain;/,
+    );
+  });
+});
+
 describe('asset node floating controls CSS contracts', () => {
   it('节点名称位于节点外左上方，不参与节点尺寸并保持缩放可读', () => {
     const labelRule = normalizedCss

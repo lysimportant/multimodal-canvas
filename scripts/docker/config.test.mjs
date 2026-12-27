@@ -27,9 +27,12 @@ import {
 const environment = {
   PATH: process.env.PATH,
   SystemRoot: process.env.SystemRoot,
+  TEMP: process.env.TEMP,
+  TMP: process.env.TMP,
   HOME: process.env.HOME,
   USERPROFILE: process.env.USERPROFILE,
   DOCKER_CONFIG: process.env.DOCKER_CONFIG,
+  DOCKER_HOST: 'unix:///synthetic-canvas-test/nonexistent.sock',
   COMPOSE_DISABLE_ENV_FILE: '1',
   COMPOSE_PROFILES: '',
   S3_ENDPOINT: 'https://synthetic-account.r2.cloudflarestorage.com',
@@ -133,7 +136,10 @@ test('只有 Web 发布回环端口；数据与稳定密钥卷名称保持原部
   }
   for (const name of ['api', 'worker', 'migrate']) {
     assert.equal(configuration.services[name].read_only, true);
-    assert.ok(configuration.services[name].volumes.every(({ read_only }) => read_only));
+    for (const mount of configuration.services[name].volumes) {
+      if (name === 'api' && mount.source === 'local_uploads') continue;
+      assert.equal(mount.read_only, true, `${name} 的 ${mount.source} 挂载应为只读`);
+    }
   }
   const expected = {
     api: 'app_secrets',
@@ -154,6 +160,47 @@ test('只有 Web 发布回环端口；数据与稳定密钥卷名称保持原部
             source === expected[name] && target === '/run/multimodal' && read_only,
         ),
       );
+  }
+});
+
+test('API 和 Worker 共用独立上传卷，关闭本地优先后仍保留挂载', () => {
+  const uploadRoot = '/var/lib/canvas-uploads';
+  for (const [values, localFirst] of [
+    [{}, 'true'],
+    [{ UPLOAD_LOCAL_FIRST: 'false' }, 'false'],
+  ]) {
+    const { services, volumes } = compose({ values });
+    assert.equal(volumes.local_uploads.name, 'multimodal-canvas-app_local_uploads');
+    assert.equal(services.api.environment.UPLOAD_LOCAL_FIRST, localFirst);
+    for (const [name, service] of Object.entries(services)) {
+      if (name !== 'api') assert.equal(service.environment?.UPLOAD_LOCAL_FIRST, undefined);
+      const uploads = (service.volumes ?? []).filter(
+        ({ source, target }) => source === 'local_uploads' || target === uploadRoot,
+      );
+      if (name === 'api' || name === 'worker') {
+        assert.equal(service.environment.UPLOAD_LOCAL_ROOT, uploadRoot);
+        assert.equal(uploads.length, 1);
+        assert.equal(uploads[0].type, 'volume');
+        assert.equal(uploads[0].source, 'local_uploads');
+        assert.equal(uploads[0].target, uploadRoot);
+        assert.equal(uploads[0].read_only ?? false, name === 'worker');
+        assert.equal(uploads[0].volume?.nocopy ?? false, false);
+      } else {
+        assert.equal(service.environment?.UPLOAD_LOCAL_ROOT, undefined);
+        assert.equal(uploads.length, 0);
+      }
+    }
+  }
+});
+
+test('API 和 Worker 镜像提前创建上传目录并以 node 用户运行', async () => {
+  const dockerfile = await readFile(join(root, 'Dockerfile'), 'utf8');
+  const stages = dockerfile.split(/^FROM /m).map((stage) => stage.split(/\r?\n/));
+  const upload = stages.find(([from]) => from === 'base AS upload-runtime');
+  assert.ok(upload?.includes('RUN install -d -m 0700 -o node -g node /var/lib/canvas-uploads'));
+  for (const service of ['api', 'worker']) {
+    const stage = stages.find(([from]) => from === `upload-runtime AS ${service}`);
+    assert.ok(stage?.includes('USER node'));
   }
 });
 

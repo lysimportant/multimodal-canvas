@@ -1650,19 +1650,32 @@ h2 {
   }
 }
 
-@media (max-width: 380px) {
+@media (max-width: 420px) {
+  .canvas-selection-bar-count {
+    flex: none;
+    position: relative;
+    text-overflow: clip;
+  }
+
   .canvas-selection-bar-count > span {
     clip-path: inset(50%);
     height: 1px;
+    inset-inline-start: 0;
     overflow: hidden;
     position: absolute;
     width: 1px;
   }
 }
 
-@media (max-width: 340px) {
+@media (max-width: 360px) {
   .canvas-selection-bar-btn {
+    justify-content: center;
     padding-inline: 4px;
+    width: 36px;
+  }
+
+  .canvas-selection-bar-btn > span {
+    display: none;
   }
 }
 

@@ -1,11 +1,77 @@
-import { useMemo, useState } from 'react';
-import { Eye, X } from 'lucide-react';
+import { useMemo, useRef, useState } from 'react';
+import { Copy, Eye, X } from 'lucide-react';
 import { Button, Dialog, DialogClose, DialogContent, DialogTitle } from '@multimodal-canvas/ui';
 import type { NodeResourceRef, PromptDocument } from '@multimodal-canvas/domain';
 import type { ConnectedPromptAsset } from './connected-prompt-assets';
 import type { VideoPromptReferenceContext } from './video-prompt-reference-labels';
 import { previewVideoPrompt } from './video-prompt-preview';
 import './video-prompt-preview.css';
+
+function selectPromptText(body: HTMLPreElement) {
+  const selection = body.ownerDocument.getSelection();
+  if (!selection) return false;
+  const range = body.ownerDocument.createRange();
+  range.selectNodeContents(body);
+  selection.removeAllRanges();
+  selection.addRange(range);
+  return true;
+}
+
+function PromptPreviewBody({ text }: { text: string }) {
+  const bodyRef = useRef<HTMLPreElement>(null);
+  const copyAttempt = useRef(0);
+  const [feedback, setFeedback] = useState('');
+
+  const copy = async () => {
+    const body = bodyRef.current;
+    if (!body) return;
+    const attempt = ++copyAttempt.current;
+    const isCurrent = () => bodyRef.current === body && copyAttempt.current === attempt;
+    setFeedback('');
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('剪贴板不可用');
+      await navigator.clipboard.writeText(text);
+      if (isCurrent()) setFeedback('已复制完整提示词。');
+    } catch {
+      if (!isCurrent()) return;
+      body.focus({ preventScroll: true });
+      setFeedback(
+        selectPromptText(body)
+          ? '已选中正文，请按 Ctrl+C 或 ⌘C 手动复制。'
+          : '自动复制失败，请选择正文后手动复制。',
+      );
+    }
+  };
+
+  return (
+    <>
+      <div className="video-prompt-preview-actions">
+        <Button type="button" onClick={() => void copy()}>
+          <Copy size={14} aria-hidden="true" />
+          复制完整提示词
+        </Button>
+        <span className="video-prompt-preview-copy-feedback" role="status">
+          {feedback}
+        </span>
+      </div>
+      <pre
+        ref={bodyRef}
+        className="video-prompt-preview-text"
+        tabIndex={0}
+        aria-label="真实提示词正文"
+        onKeyDown={(event) => {
+          if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+          if (event.key.toLowerCase() !== 'a') return;
+          event.preventDefault();
+          event.stopPropagation();
+          selectPromptText(event.currentTarget);
+        }}
+      >
+        {text}
+      </pre>
+    </>
+  );
+}
 
 /** 视频输入框中的只读提交正文预览，始终读取当前本地草稿。 */
 export function VideoPromptPreview({
@@ -63,10 +129,8 @@ export function VideoPromptPreview({
           </p>
           {preview.error ? (
             <p role="alert">{preview.error}</p>
-          ) : preview.text ? (
-            <pre className="video-prompt-preview-text" tabIndex={0} aria-label="真实提示词正文">
-              {preview.text}
-            </pre>
+          ) : preview.text?.trim() ? (
+            <PromptPreviewBody key={preview.text} text={preview.text} />
           ) : (
             <p role="status">输入框中暂无提示词。</p>
           )}

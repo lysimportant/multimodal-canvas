@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest';
 
-import { isCanvasShortcutTarget } from './keyboard-utils';
+import { isCanvasShortcutTarget, shouldUseNativeTextShortcut } from './keyboard-utils';
+
+function usesNativeTextShortcut(target: HTMLElement, key: string, metaKey = false) {
+  let result = false;
+  target.addEventListener('keydown', (event) => (result = shouldUseNativeTextShortcut(event)), {
+    once: true,
+  });
+  target.dispatchEvent(new KeyboardEvent('keydown', { key, metaKey, ctrlKey: !metaKey }));
+  return result;
+}
 
 describe('画布快捷键交互边界', () => {
   it.each(['button', 'a', 'input', 'textarea', 'select'])('忽略原生 %s 控件的键盘事件', (tag) => {
@@ -92,5 +101,52 @@ describe('画布快捷键交互边界', () => {
     expect(isCanvasShortcutTarget(document)).toBe(false);
     expect(isCanvasShortcutTarget(window)).toBe(false);
     expect(isCanvasShortcutTarget(new EventTarget())).toBe(false);
+  });
+});
+
+describe('文字快捷键的原生操作', () => {
+  it.each(['a', 'c', 'v'])('编辑器和弹窗保留 Ctrl/Cmd+%s', (key) => {
+    const dialog = document.createElement('div');
+    const preview = document.createElement('pre');
+    const editor = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    dialog.append(preview);
+    editor.setAttribute('contenteditable', 'plaintext-only');
+
+    expect(usesNativeTextShortcut(preview, key)).toBe(true);
+    expect(usesNativeTextShortcut(editor, key, true)).toBe(true);
+    expect(usesNativeTextShortcut(preview, 's')).toBe(false);
+  });
+
+  it('只有当前区域的有效文字选区优先于复制节点，焦点回到画布后恢复节点快捷键', () => {
+    const text = document.createElement('p');
+    const canvas = document.createElement('div');
+    const node = document.createElement('div');
+    canvas.className = 'canvas-area';
+    canvas.append(node);
+    text.textContent = '所选文本';
+    document.body.append(text, canvas);
+    const selection = document.getSelection()!;
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(text);
+      selection.addRange(range);
+
+      expect(usesNativeTextShortcut(text, 'c')).toBe(true);
+      expect(usesNativeTextShortcut(document.body, 'C', true)).toBe(true);
+      expect(usesNativeTextShortcut(text, 'a')).toBe(false);
+      expect(usesNativeTextShortcut(text, 'v')).toBe(false);
+      expect(usesNativeTextShortcut(canvas, 'c')).toBe(false);
+      expect(usesNativeTextShortcut(node, 'c')).toBe(false);
+      text.hidden = true;
+      expect(usesNativeTextShortcut(document.body, 'c')).toBe(false);
+      text.hidden = false;
+      selection.collapse(text, 0);
+      expect(usesNativeTextShortcut(text, 'c')).toBe(false);
+    } finally {
+      selection.removeAllRanges();
+      text.remove();
+      canvas.remove();
+    }
   });
 });

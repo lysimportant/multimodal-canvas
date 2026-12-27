@@ -1,6 +1,9 @@
+import { mkdir, mkdtemp, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MediaType, RunSnapshot } from '@multimodal-canvas/domain';
 import { NewApiProvider, NewApiVideoProvider } from '@multimodal-canvas/providers';
 import { verifyProviderAssetAccessToken } from '@multimodal-canvas/credential-crypto';
@@ -78,6 +81,135 @@ function createRunWorker(options: Parameters<typeof createAuthorizedTestRunWorke
   }
   return createAuthorizedTestRunWorker(options);
 }
+
+describe('本地上传原件读取', () => {
+  const key = 'uploads/frozen-v2';
+  const content = Buffer.from([0, 127, 255]);
+  const send = vi.fn(async (_command: GetObjectCommand) => ({
+    Body: Object.assign(Readable.from([content]), {
+      transformToByteArray: async () => content,
+    }),
+    ContentLength: content.length,
+  }));
+  let root: string;
+  let objectPath: string;
+  let s3: S3AssetReferenceBlobStore;
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'worker-local-upload-'));
+    await mkdir(join(root, 'objects', 'uploads'), { recursive: true });
+    objectPath = join(root, 'objects', key);
+    await writeFile(objectPath, content);
+    send.mockClear();
+    vi.spyOn(S3Client.prototype, 'send').mockImplementation(send as unknown as S3Client['send']);
+    s3 = new S3AssetReferenceBlobStore('canvas', {
+      endpoint: 'https://account.r2.cloudflarestorage.com',
+      providerEndpoint: 'https://objects.example.com',
+      region: 'auto',
+      accessKeyId: 'synthetic-access-key',
+      secretAccessKey: 'synthetic-secret-key',
+      forcePathStyle: true,
+    });
+  });
+
+  afterEach(async () => {
+    vi.mocked(S3Client.prototype.send).mockRestore();
+    await s3.close();
+    await rm(objectPath, { force: true });
+    await rmdir(join(root, 'objects', 'uploads'));
+    await rmdir(join(root, 'objects'));
+    await rmdir(root);
+  });
+
+  function repositoryFor(assetId: string, mediaType: MediaType, mimeType: string) {
+    return fixtures({
+      assets: [asset(assetId, mediaType, mimeType, content, projectId, userId)],
+      versions: [{ assetId, version: 2, sizeBytes: BigInt(content.length), contentKey: key }],
+    }).repository;
+  }
+
+  it('本地原件优先签本站固定版本链接，原件清理后使用显式 S3 端点', async () => {
+    const snapshot = referenceSnapshot({
+      sourceMediaType: 'image',
+      targetMediaType: 'video',
+      role: 'referenceImage',
+      assetId: imageAssetId,
+      contentUrl: `/v1/assets/${imageAssetId}/versions/2/content`,
+      mimeType: 'image/png',
+      modelAlias: 'sd2-930-fast',
+    });
+    const repository = repositoryFor(imageAssetId, 'image', 'image/png');
+    const resolver = new StoredAssetReferenceResolver(repository, s3, {
+      uploadLocalRoot: root,
+      providerAssetUrlSigner: createProviderAssetUrlSignerFromEnvironment({
+        CANVAS_WEB_URL: 'https://canvas.example.com',
+        API_JWT_SECRET: 'synthetic-site-secret',
+      }),
+    });
+    const local = await resolver.resolve(snapshot, { userId });
+    const localUrl = new URL(local.inputs[0]!.snapshot.data.contentUrl!);
+    expect(localUrl.origin).toBe('https://canvas.example.com');
+    expect(localUrl.pathname).toBe(`/v1/provider-assets/${imageAssetId}/versions/2/content`);
+    expect(send).not.toHaveBeenCalled();
+
+    await writeFile(objectPath, Buffer.concat([content, Buffer.from([1])]));
+    await expect(resolver.resolve(snapshot, { userId })).rejects.toThrow(
+      'content size does not match its metadata',
+    );
+    expect(send).not.toHaveBeenCalled();
+
+    await unlink(objectPath);
+    const remote = await resolver.resolve(snapshot, { userId });
+    const remoteUrl = new URL(remote.inputs[0]!.snapshot.data.contentUrl!);
+    expect(remoteUrl.origin).toBe('https://objects.example.com');
+    expect(remoteUrl.pathname).toBe(`/canvas/${key}`);
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0]?.[0].input).toMatchObject({ Key: key, Range: 'bytes=0-3' });
+  });
+
+  it('视频超分从已打开的原件句柄暂存，清理后仍可读取，后续请求回退 S3 Blob', async () => {
+    const contentUrl = `/v1/assets/${videoAssetId}/versions/2/content`;
+    const snapshot = referenceSnapshot({
+      sourceMediaType: 'video',
+      targetMediaType: 'video',
+      role: 'content',
+      assetId: videoAssetId,
+      contentUrl,
+      mimeType: 'video/mp4',
+      modelAlias: '视频超分',
+    });
+    const resolver = new StoredAssetReferenceResolver(
+      repositoryFor(videoAssetId, 'video', 'video/mp4'),
+      s3,
+      { uploadLocalRoot: root },
+    );
+    const temporaryFiles = new VideoUpscaleTemporaryFiles(root);
+    try {
+      const write = temporaryFiles.write.bind(temporaryFiles);
+      const removeBeforeReading = vi
+        .spyOn(temporaryFiles, 'write')
+        .mockImplementationOnce(async (source, expectedSize, mimeType, signal) => {
+          await unlink(objectPath);
+          return write(source, expectedSize, mimeType, signal);
+        });
+      const upscaleFiles = new Map<string, Blob>();
+      await resolver.resolve(snapshot, { userId, upscaleFiles, temporaryFiles });
+      const localFile = upscaleFiles.get(contentUrl)!;
+      expect(removeBeforeReading).toHaveBeenCalledOnce();
+      expect(localFile.type).toBe('video/mp4');
+      expect(Buffer.from(await localFile.arrayBuffer())).toEqual(content);
+      expect(send).not.toHaveBeenCalled();
+
+      upscaleFiles.clear();
+      await resolver.resolve(snapshot, { userId, upscaleFiles, temporaryFiles });
+      expect(Buffer.from(await upscaleFiles.get(contentUrl)!.arrayBuffer())).toEqual(content);
+      expect(send).toHaveBeenCalledOnce();
+      expect(send.mock.calls[0]?.[0].input).toMatchObject({ Key: key, Range: 'bytes=0-3' });
+    } finally {
+      await temporaryFiles.close();
+    }
+  });
+});
 
 describe('StoredAssetReferenceResolver', () => {
   it('从 S3 冻结对象限流写入文件，不调用全量响应读取方法', async () => {

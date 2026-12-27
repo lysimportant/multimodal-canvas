@@ -141,6 +141,9 @@ test('整理三节点分叉将父节点放在第一列并居中于第二列的�
   const original = fixture.canvas();
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
+  await page.addInitScript(() => {
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
+  });
   await page.goto('/projects/' + project.id);
   await expect(page.locator('.react-flow__node')).toHaveCount(3, { timeout: 60_000 });
   await expect(page.locator('.react-flow__edge')).toHaveCount(2);
@@ -223,3 +226,69 @@ test('多选横竖排列保存全部节点位置，并能撤销回横向排列',
   expect(fixture.counts().blockedRequests).toBe(0);
   expect(fixture.errors).toEqual([]);
 });
+
+for (const viewport of [
+  { width: 1440, height: 900 },
+  { width: 390, height: 844 },
+  { width: 320, height: 640 },
+]) {
+  test(`五宫格排列在 ${viewport.width}px 下将 12 张图排成 5、5、2，支持撤销、重做和刷新`, async ({
+    page,
+    baseURL,
+  }, testInfo) => {
+    await page.setViewportSize(viewport);
+    const fixture = await installFixture(page, baseURL, {
+      nodes: 12,
+      imageNodes: 12,
+      sidebarImages: 0,
+      withEdges: true,
+    });
+    const original = fixture.canvas();
+    const positions = original.nodes.map((_, index) => ({
+      x: 90 + (index % 5) * 280,
+      y: 110 + Math.floor(index / 5) * 240,
+    }));
+    const savedPositions = () => fixture.canvas().nodes.map((node) => node.position);
+    await page.addInitScript(() => {
+      localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
+    });
+    await page.goto('/projects/' + project.id);
+    await expect(page.locator('.react-flow__node')).toHaveCount(12);
+    const canvas = page.locator('.canvas-area');
+    await canvas.focus();
+    await page.keyboard.press('Control+a');
+    const toolbar = page.getByRole('toolbar', { name: '多选节点操作' });
+    const grid = toolbar.getByRole('button', { name: '五宫格排列', exact: true });
+    await expect(toolbar).toBeInViewport({ ratio: 1 });
+    expect(await toolbar.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+    const count = toolbar.locator('.canvas-selection-bar-count');
+    await expect(count).toContainText('已选中 12 个节点');
+    expect(await count.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await grid.click();
+    await expect.poll(savedPositions).toEqual(positions);
+    expect(fixture.canvas().edges).toEqual(original.edges);
+    await page.screenshot({ path: testInfo.outputPath('selection-grid.png') });
+
+    // 重复排列不应增加撤销步骤。
+    await grid.focus();
+    await expect(grid).toBeFocused();
+    await grid.press('Enter');
+    await canvas.focus();
+    await page.keyboard.press('Control+z');
+    await expect.poll(savedPositions).toEqual(original.nodes.map((node) => node.position));
+    await page.keyboard.press('Control+Shift+z');
+    await expect.poll(savedPositions).toEqual(positions);
+    await page.reload();
+    await expect(page.locator('.react-flow__node')).toHaveCount(12);
+    for (const index of [0, 4, 5, 10, 11]) {
+      const { x, y } = positions[index]!;
+      await expect(page.locator(`.react-flow__node[data-id="thumb-node-${index}"]`)).toHaveCSS(
+        'transform',
+        `matrix(1, 0, 0, 1, ${x}, ${y})`,
+      );
+    }
+    expect(fixture.canvas().edges).toEqual(original.edges);
+    expect(fixture.counts().blockedRequests).toBe(0);
+    expect(fixture.errors).toEqual([]);
+  });
+}

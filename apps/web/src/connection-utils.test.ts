@@ -7,6 +7,7 @@ import {
   getConnectionDropNodePosition,
   needsVideoImageRoleChoice,
   resolveCanvasConnectionTargetHandle,
+  resolveSelectionSourceConnection,
   validateCanvasConnection,
   validateResolvedCanvasConnection,
 } from './connection-utils';
@@ -294,6 +295,66 @@ describe('connection drop create options', () => {
         videoMode: 'omni_reference',
       }),
     ]);
+  });
+
+  it('keeps ordinary downstream options that can receive every selected medium', () => {
+    const textSource = node('text-source', 'text');
+    const imageSource = node('probe_image_generate', 'image');
+    const groups = getConnectionDropCreateGroups({
+      node: textSource,
+      handleType: 'source',
+      handleId: 'output:text',
+      selectedSources: [imageSource, textSource],
+    });
+
+    expect(groups.flatMap((group) => group.options.map((option) => option.label))).toEqual([
+      '全能参考（2 个来源）',
+      '文生文',
+      '文生图',
+      '文生音频',
+    ]);
+    expect(groups.find((group) => group.mediaType === 'image')?.options[0]).toMatchObject({
+      role: 'prompt',
+      description: '创建图片节点，并以这段文字作为提示词。同时连接其余 1 个来源',
+    });
+  });
+
+  it('omits a selected workflow when the initiating output cannot connect', () => {
+    const textSource = node('text-source', 'text');
+    expect(
+      getConnectionDropCreateGroups({
+        node: textSource,
+        handleType: 'source',
+        handleId: 'output:image',
+        selectedSources: [textSource, node('image-source', 'image')],
+      }),
+    ).toEqual([]);
+  });
+
+  it('reuses the chosen role for the same media and resolves different media on the body', () => {
+    const start = node('start', 'image');
+    const target = node('target', 'image');
+    expect(
+      resolveSelectionSourceConnection(
+        node('peer', 'image'),
+        target,
+        start,
+        'style',
+        'output:image',
+      ),
+    ).toEqual(connection('peer', 'target', 'input:style', 'output:image'));
+    expect(
+      resolveSelectionSourceConnection(
+        node('text', 'text'),
+        target,
+        start,
+        'style',
+        'output:image',
+      ),
+    ).toEqual(connection('text', 'target', 'input:prompt', 'output:text'));
+    expect(
+      resolveSelectionSourceConnection(start, target, start, 'transcript', 'output:image'),
+    ).toBeUndefined();
   });
 
   it('does not pass a selection when dragging an unselected output', () => {

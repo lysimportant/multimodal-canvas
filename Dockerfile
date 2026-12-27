@@ -49,7 +49,11 @@ COPY scripts/docker/runtime.mjs scripts/docker/run.mjs /workspace/docker/
 ENV NODE_ENV=production
 CMD ["node", "docker/run.mjs", "migrate"]
 
-FROM base AS api
+FROM base AS upload-runtime
+# Docker 从镜像目录初始化空命名卷，首次启动时 node 用户即可访问。
+RUN install -d -m 0700 -o node -g node /var/lib/canvas-uploads
+
+FROM upload-runtime AS api
 ENV NODE_ENV=production
 COPY --from=build --chown=node:node /out/api /app
 COPY --chown=node:node scripts/docker/runtime.mjs scripts/docker/run.mjs scripts/docker/health.mjs scripts/docker/admin.mjs /app/docker/
@@ -57,7 +61,7 @@ USER node
 EXPOSE 3000
 CMD ["node", "docker/run.mjs", "api"]
 
-FROM base AS worker
+FROM upload-runtime AS worker
 ENV NODE_ENV=production
 COPY --from=build --chown=node:node /out/worker /app
 COPY --chown=node:node scripts/docker/runtime.mjs scripts/docker/run.mjs scripts/docker/health.mjs /app/docker/

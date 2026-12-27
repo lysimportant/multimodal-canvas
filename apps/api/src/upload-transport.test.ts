@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { UploadSessionStore } from './upload-sessions';
@@ -13,6 +16,7 @@ const entryMocks = vi.hoisted(() => ({
     vi.fn<
       (options: {
         uploadSessionStore?: UploadSessionStore;
+        localFirstUploads?: boolean;
         s3DownloadMode?: S3DownloadMode;
       }) => unknown
     >(),
@@ -88,6 +92,8 @@ const productionEnvironment = {
   NEW_API_API_KEY: undefined,
   S3_UPLOAD_MODE: undefined,
   S3_DOWNLOAD_MODE: undefined,
+  UPLOAD_LOCAL_FIRST: undefined,
+  UPLOAD_LOCAL_ROOT: undefined,
   API_TRUST_PROXY_HOPS: undefined,
 };
 
@@ -102,6 +108,7 @@ beforeEach(() => {
   });
   entryMocks.prisma.uploadSession.findFirst.mockResolvedValue({
     uploadId: 'upload-test',
+    contentKey: 'uploads/upload-test',
     name: 'sample.png',
     mimeType: 'image/png',
     mediaType: 'IMAGE',
@@ -203,6 +210,30 @@ describe('API entrypoint proxy trust validation', () => {
 });
 
 describe('API entrypoint upload transport', () => {
+  it('routes local proxy sessions to the mounted volume without touching S3', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'entry-upload-'));
+    try {
+      vi.stubEnv('UPLOAD_LOCAL_ROOT', root);
+      vi.stubEnv('UPLOAD_LOCAL_FIRST', 'true');
+      vi.stubEnv('S3_UPLOAD_MODE', 'proxy');
+      const { S3BlobStore } = await import('./assets');
+      const put = vi.spyOn(S3BlobStore.prototype, 'put').mockRejectedValue(new Error('offline'));
+      entryMocks.prisma.uploadSession.findFirst.mockResolvedValue({
+        contentKey: 'local-uploads/upload-test',
+      });
+      await import('./index');
+      const options = entryMocks.buildApp.mock.calls[0]![0];
+      expect(options.localFirstUploads).toBe(true);
+      const store = options.uploadSessionStore!;
+      await store.putContent('upload-test', Buffer.from('fixture'));
+      expect(await store.getContent('upload-test')).toEqual(Buffer.from('fixture'));
+      expect(put).not.toHaveBeenCalled();
+    } finally {
+      for (const close of entryMocks.closeHooks.splice(0)) await close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it.each([undefined, 'direct'])('uses 45-minute S3 signing for mode %s', async (mode) => {
     vi.stubEnv('S3_UPLOAD_MODE', mode);
     const { S3BlobStore } = await import('./assets');

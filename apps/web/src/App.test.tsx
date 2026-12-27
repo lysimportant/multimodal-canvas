@@ -1581,10 +1581,10 @@ describe('App 外部画布同步与草稿保护', () => {
 describe('App 资源抽屉集成', () => {
   const uploadedAsset = { ...asset, id: 'uploaded-asset', name: 'uploaded.png' };
 
-  function canvasUploadFile(name: string) {
+  function canvasUploadFile(name: string, read?: () => Promise<ArrayBuffer>) {
     const bytes = new Uint8Array([1, 2, 3]);
     const file = new File([bytes], name, { type: 'image/png' });
-    Object.defineProperty(file, 'arrayBuffer', { value: async () => bytes.buffer });
+    Object.defineProperty(file, 'arrayBuffer', { value: read ?? (async () => bytes.buffer) });
     return file;
   }
 
@@ -1593,7 +1593,11 @@ describe('App 资源抽屉集成', () => {
     return json({ asset: uploadedAsset });
   }
 
-  function mockCanvasUpload(complete: () => Response | Promise<Response>, failingName?: string) {
+  function mockCanvasUpload(
+    complete: (name: string) => Response | Promise<Response>,
+    failingName?: string,
+    beforeInitResponse?: (name: string) => Promise<unknown> | undefined,
+  ) {
     const api = fetchMock.getMockImplementation()!;
     const initBodies: Record<string, unknown>[] = [];
     const completeBodies: Record<string, unknown>[] = [];
@@ -1605,6 +1609,7 @@ describe('App 资源抽屉集成', () => {
         if (failingName && body.name === failingName) {
           return json({ error: '合成文件上传失败' }, 500);
         }
+        if (beforeInitResponse) await beforeInitResponse(String(body.name));
         return json({
           uploadId: 'test-upload',
           uploadUrl: '/test-upload',
@@ -1612,26 +1617,40 @@ describe('App 资源抽屉集成', () => {
         });
       }
       if (path === '/v1/assets/uploads/complete' && init?.method === 'POST') {
-        completeBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
-        return complete();
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        completeBodies.push(body);
+        return complete(String(body.name));
       }
       return api(input, init);
     });
-    const request = {
-      open: vi.fn(),
-      send: vi.fn(),
-      setRequestHeader: vi.fn(),
-      status: 200,
-      upload: { onprogress: null as ((event: ProgressEvent) => void) | null },
-      onload: null as (() => void) | null,
+    const createRequest = () => {
+      const request = {
+        open: vi.fn(),
+        send: vi.fn<(file: File) => void>(),
+        setRequestHeader: vi.fn(),
+        abort: vi.fn((): void => {
+          request.onabort?.();
+          request.onloadend?.();
+        }),
+        status: 200,
+        upload: { onprogress: null as ((event: ProgressEvent) => void) | null },
+        onload: null as (() => void) | null,
+        onabort: null as (() => void) | null,
+        onloadend: null as (() => void) | null,
+      };
+      return request;
     };
+    const request = createRequest();
+    const requests: (typeof request)[] = [];
     vi.stubGlobal(
       'XMLHttpRequest',
       vi.fn(function () {
-        return request;
+        const next = requests.length ? createRequest() : request;
+        requests.push(next);
+        return next;
       }),
     );
-    return { request, initBodies, completeBodies };
+    return { request, requests, initBodies, completeBodies };
   }
 
   it('50 个资源与已选节点连续 20 次位置更新保持侧栏和编辑回调稳定', async () => {
@@ -2032,6 +2051,169 @@ describe('App 资源抽屉集成', () => {
     await waitFor(() =>
       expect(view.resource!.assets.map((entry) => entry.id)).toEqual([uploadedAsset.id, asset.id]),
     );
+  });
+
+  it.each(['延迟读完', '读取失败'] as const)(
+    '首个文件%s时仍按选择顺序发起上传初始化',
+    async (firstRead) => {
+      let finishRead!: () => void;
+      const read = new Promise<ArrayBuffer>((resolve, reject) => {
+        finishRead = () => {
+          if (firstRead === '读取失败') reject(new Error('合成读取失败'));
+          else resolve(new Uint8Array([1, 2, 3]).buffer);
+        };
+      });
+      const firstInit = pendingResponse();
+      const first = canvasUploadFile('first.png', () => read);
+      const second = canvasUploadFile(uploadedAsset.name);
+      const { requests, initBodies, completeBodies } = mockCanvasUpload(
+        (name) => {
+          if (name === second.name) return completeCanvasUpload();
+          const firstAsset = { ...uploadedAsset, id: 'first-upload', name };
+          resourceAssets = [firstAsset, ...resourceAssets];
+          return json({ asset: firstAsset });
+        },
+        undefined,
+        (name) => (name === first.name ? firstInit.promise : undefined),
+      );
+      const digest = vi.spyOn(crypto.subtle, 'digest').mockResolvedValue(new ArrayBuffer(32));
+      await renderCanvas();
+      act(() => view.resource!.onFilesSelected([first, second]));
+      await act(async () => waitFor(() => expect(digest).toHaveBeenCalledOnce()));
+      expect(initBodies).toHaveLength(0);
+
+      await act(async () => finishRead());
+      try {
+        // 首个 init 尚未收到响应，第二个文件已经可以执行 PUT 和 complete。
+        await waitFor(() => expect(requests[0]?.send).toHaveBeenCalledExactlyOnceWith(second));
+        expect(initBodies.map(({ name }) => name)).toEqual(
+          firstRead === '读取失败' ? [second.name] : [first.name, second.name],
+        );
+        await act(async () => requests[0].onload!());
+        expect(completeBodies.map(({ name }) => name)).toEqual([second.name]);
+      } finally {
+        firstInit.resolve(json({}));
+      }
+      if (firstRead === '延迟读完') {
+        await waitFor(() => expect(requests[1]?.send).toHaveBeenCalledExactlyOnceWith(first));
+        await act(async () => requests[1].onload!());
+      }
+      await waitFor(() => expect(view.resource!.isUploading).toBe(false));
+    },
+  );
+
+  it('批量上传并行完成后即时刷新资源库，来源节点仍按选择顺序一次加入和撤销', async () => {
+    const files = ['first.png', 'second.png', 'third.png'].map((name) => canvasUploadFile(name));
+    const uploaded = files.map((file, index) => ({
+      ...uploadedAsset,
+      id: `upload-${index}`,
+      name: file.name,
+    }));
+    const completions = new Map(files.map((file) => [file.name, pendingResponse()]));
+    const { requests, initBodies, completeBodies } = mockCanvasUpload(
+      (name) => completions.get(name)!.promise,
+    );
+    const sent = (index: number) =>
+      requests.find((request) => request.send.mock.calls[0]?.[0] === files[index]);
+    const complete = async (index: number) => {
+      await act(async () => sent(index)!.onload!());
+      await waitFor(() =>
+        expect(completeBodies).toContainEqual(expect.objectContaining({ name: files[index].name })),
+      );
+      await act(async () => {
+        const ready = uploaded[index];
+        resourceAssets = [ready, ...resourceAssets];
+        completions.get(ready.name)!.resolve(json({ asset: ready }));
+      });
+    };
+
+    await renderCanvas();
+    const position = { x: 700, y: 500 };
+    act(() => view.canvas!.onCanvasDrop(files, undefined, position));
+    await waitFor(() => expect([sent(0), sent(1)].every(Boolean)).toBe(true));
+    expect(initBodies).toHaveLength(2);
+    expect(sent(2)).toBeUndefined();
+    await complete(1);
+    await waitFor(() =>
+      expect(view.resource!.assets.some((item) => item.id === uploaded[1].id)).toBe(true),
+    );
+    expect(view.resource).toMatchObject({ isUploading: true, uploadProgress: 33 });
+    expect(view.canvas!.nodes).toHaveLength(2);
+
+    await waitFor(() => expect(sent(2)).toBeDefined());
+    await complete(2);
+    expect(view.resource).toMatchObject({ isUploading: true, uploadProgress: 66 });
+    expect(view.canvas!.nodes).toHaveLength(2);
+    await complete(0);
+    await waitFor(() =>
+      expect(view.resource).toMatchObject({ isUploading: false, uploadProgress: null }),
+    );
+    const added = view.canvas!.nodes.slice(2);
+    expect(added.map((node) => node.data.assetId)).toEqual(uploaded.map((item) => item.id));
+    expect(added[0].position).toEqual(position);
+    expect(new Set(added.map((node) => JSON.stringify(node.position))).size).toBe(3);
+    act(() => view.canvas!.onUndoCanvas?.());
+    expect(view.canvas!.nodes).toHaveLength(2);
+  });
+
+  it('手动使用批量中已完成的资源后，批次结束不重复添加来源节点', async () => {
+    const laterAsset = { ...uploadedAsset, id: 'later-upload', name: 'later.png' };
+    const files = [uploadedAsset, laterAsset].map(({ name }) => canvasUploadFile(name));
+    const pending = pendingResponse();
+    const { requests } = mockCanvasUpload((name) =>
+      name === laterAsset.name ? pending.promise : completeCanvasUpload(),
+    );
+    await renderCanvas();
+    act(() => view.resource!.onFilesSelected(files));
+    await waitFor(() => expect(requests).toHaveLength(2));
+    await act(async () => {
+      for (const request of requests) request.onload!();
+    });
+    await waitFor(() => expect(view.resource!.assets[0]?.id).toBe(uploadedAsset.id));
+    act(() => view.resource!.onAddAsset(view.resource!.assets[0]));
+
+    await act(async () => {
+      resourceAssets = [laterAsset, ...resourceAssets];
+      pending.resolve(json({ asset: laterAsset }));
+    });
+    await waitFor(() => expect(view.resource!.isUploading).toBe(false));
+    expect(view.canvas!.nodes.slice(2).map((node) => node.data.assetId)).toEqual([
+      uploadedAsset.id,
+      laterAsset.id,
+    ]);
+    act(() => view.canvas!.onUndoCanvas?.());
+    expect(view.canvas!.nodes.slice(2).map((node) => node.data.assetId)).toEqual([
+      uploadedAsset.id,
+    ]);
+  });
+
+  it.each(['切换项目', '退出账号'] as const)('%s 取消批量上传及尚未开始的文件', async (entry) => {
+    const files = ['first.png', 'second.png', 'queued.png'].map((name) => canvasUploadFile(name));
+    const { requests, initBodies, completeBodies } = mockCanvasUpload(completeCanvasUpload);
+    await renderCanvas();
+    act(() => view.resource!.onFilesSelected(files));
+    await waitFor(() => expect(requests).toHaveLength(2));
+
+    act(() => {
+      if (entry === '退出账号') auth.clearAuthSession();
+      else {
+        canvas = { revision: 1, nodes: [emptyNode('second-project-node')], edges: [] };
+        window.history.pushState(null, '', `/projects/${secondProject.id}`);
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      }
+    });
+
+    await waitFor(() => {
+      for (const request of requests) expect(request.abort).toHaveBeenCalledOnce();
+    });
+    expect(initBodies).toHaveLength(2);
+    expect(completeBodies).toHaveLength(0);
+    if (entry === '切换项目') {
+      await waitFor(() =>
+        expect(view.canvas!.nodes.map((node) => node.id)).toEqual(['second-project-node']),
+      );
+      expect(view.resource).toMatchObject({ isUploading: false, uploadProgress: null });
+    }
   });
 
   it('鉴权身份变化重建资源状态，退出后卸载资源库', async () => {

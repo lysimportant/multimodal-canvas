@@ -6,6 +6,8 @@ import type { MediaType } from '@multimodal-canvas/domain';
 import type { BlobStore } from './assets';
 
 export const DIRECT_UPLOAD_TTL_MS = 45 * 60 * 1000;
+/** 位置随会话持久化，开关切换不改变已签出的 PUT 目标。 */
+export const LOCAL_SESSION_PREFIX = 'local-uploads';
 
 export type UploadSessionInput = {
   name: string;
@@ -22,6 +24,7 @@ export type UploadSessionScope = {
 };
 
 export type UploadSession = UploadSessionInput & {
+  local?: boolean;
   uploadId: string;
   createdAt: number;
   expiresAt: number;
@@ -106,6 +109,8 @@ export class MemoryUploadSessionStore implements UploadSessionStore {
 
 export type PrismaUploadSessionStoreOptions = {
   blobStore: BlobStore;
+  localStore?: BlobStore;
+  localFirst?: boolean;
   keyPrefix?: string;
   uploadUrlForKey?: (contentKey: string, session: UploadSession) => Promise<string>;
   now?: () => number;
@@ -120,8 +125,19 @@ export class PrismaUploadSessionStore implements UploadSessionStore {
     private readonly prisma: PrismaClient,
     private readonly options: PrismaUploadSessionStoreOptions,
   ) {
-    this.keyPrefix = trimPrefix(options.keyPrefix ?? 'uploads');
+    if (options.localFirst && (!options.localStore || options.uploadUrlForKey)) {
+      throw new Error('local uploads require a local store and proxy mode');
+    }
+    this.keyPrefix = options.localFirst
+      ? LOCAL_SESSION_PREFIX
+      : trimPrefix(options.keyPrefix ?? 'uploads');
     this.now = options.now ?? Date.now;
+  }
+
+  private store(key: string): BlobStore {
+    if (!key.startsWith(`${LOCAL_SESSION_PREFIX}/`)) return this.options.blobStore;
+    if (!this.options.localStore) throw new Error('local upload volume unavailable');
+    return this.options.localStore;
   }
 
   async create(input: UploadSessionInput): Promise<UploadSession> {
@@ -159,13 +175,12 @@ export class PrismaUploadSessionStore implements UploadSessionStore {
     content: Buffer,
     scope: UploadSessionScope = {},
   ): Promise<void> {
-    const row = await this.prisma.uploadSession.findUnique({
-      where: { uploadId },
+    const row = await this.prisma.uploadSession.findFirst({
+      where: { uploadId, ...scopeWhere(scope) },
       select: { contentKey: true },
     });
-    const session = await this.get(uploadId, scope);
-    if (!row || !session) throw new Error('upload session not found');
-    await this.options.blobStore.put(row.contentKey, content);
+    if (!row) throw new Error('upload session not found');
+    await this.store(row.contentKey).put(row.contentKey, content);
   }
 
   async getContent(uploadId: string, scope: UploadSessionScope = {}): Promise<Buffer | undefined> {
@@ -173,7 +188,7 @@ export class PrismaUploadSessionStore implements UploadSessionStore {
       where: { uploadId, ...scopeWhere(scope) },
       select: { contentKey: true },
     });
-    return row ? this.options.blobStore.get(row.contentKey) : undefined;
+    return row ? this.store(row.contentKey).get(row.contentKey) : undefined;
   }
 
   async delete(uploadId: string, scope: UploadSessionScope = {}): Promise<void> {
@@ -185,7 +200,9 @@ export class PrismaUploadSessionStore implements UploadSessionStore {
     });
     if (!row) return;
     await this.prisma.uploadSession.delete({ where: { uploadId } });
-    await this.options.blobStore.delete(row.contentKey).catch(() => undefined);
+    await this.store(row.contentKey)
+      .delete(row.contentKey)
+      .catch(() => undefined);
   }
 
   async getUploadUrl(
@@ -194,7 +211,7 @@ export class PrismaUploadSessionStore implements UploadSessionStore {
   ): Promise<string | undefined> {
     if (!this.options.uploadUrlForKey) return undefined;
     const session = await this.get(uploadId, scope);
-    if (!session) return undefined;
+    if (!session || session.local) return undefined;
     const row = await this.prisma.uploadSession.findUnique({
       where: { uploadId },
       select: { contentKey: true },
@@ -204,6 +221,7 @@ export class PrismaUploadSessionStore implements UploadSessionStore {
 }
 
 function mapRow(row: {
+  contentKey: string;
   uploadId: string;
   name: string;
   mimeType: string;
@@ -217,6 +235,7 @@ function mapRow(row: {
 }): UploadSession {
   return {
     uploadId: row.uploadId,
+    ...(row.contentKey.startsWith(`${LOCAL_SESSION_PREFIX}/`) ? { local: true } : {}),
     name: row.name,
     mimeType: row.mimeType,
     mediaType: row.mediaType.toLowerCase() as UploadSession['mediaType'],

@@ -146,6 +146,7 @@ import {
   type CanvasContextMenuTarget,
 } from './CanvasContextMenu';
 import { VideoInputRolePicker, type VideoInputRolePickerTarget } from './VideoInputRolePicker';
+import type { CanvasConnection } from '../canvas-connection-plan';
 import {
   NodeQuickEditor,
   type InferenceStrength,
@@ -183,6 +184,14 @@ type ConnectionStartSnapshot = OnConnectStartParams & {
   selectedSourceIds?: readonly string[];
   selectedSources?: readonly AssetFlowNode[];
 };
+
+/** 选区快照只随本次手势传递，避免松手或选择视频角色时丢失。 */
+function withConnectionSources(
+  connection: Connection,
+  selectedSourceIds?: readonly string[],
+): CanvasConnection {
+  return selectedSourceIds ? { ...connection, selectedSourceIds } : connection;
+}
 
 const NATIVE_CONTEXT_MENU_SELECTOR = [
   'textarea',
@@ -224,7 +233,7 @@ const FIT_VIEW_MIN_ZOOM = 0.25;
 
 function isValidCanvasViewport({ x, y, zoom }: Viewport) {
   return (
-    Number.isFinite(x) && Number.isFinite(y) && zoom >= FIT_VIEW_MIN_ZOOM && zoom <= CANVAS_MAX_ZOOM
+    Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(zoom) && zoom >= FIT_VIEW_MIN_ZOOM
   );
 }
 
@@ -272,7 +281,15 @@ const FLOW_PRO_OPTIONS = { hideAttribution: true };
 const canvasEdgeTypes = { default: FlowingCanvasEdge };
 
 function shouldKeepNativeContextMenu(target: EventTarget | null) {
-  return target instanceof Element && Boolean(target.closest(NATIVE_CONTEXT_MENU_SELECTOR));
+  return (
+    target instanceof Element &&
+    Boolean(
+      target.closest(
+        NATIVE_CONTEXT_MENU_SELECTOR +
+          ',[role="textbox"],[role="combobox"],[role="dialog"],.ant-modal',
+      ),
+    )
+  );
 }
 
 /** 读取右键触发时当前选中的文字，供自定义右键菜单提供复制功能。 */
@@ -366,7 +383,7 @@ export type WorkflowCanvasProps = {
   /** 批量结果首节点的展开状态，由 App 负责历史记录和持久化。 */
   onBatchExpandedChange?: (rootNodeId: string, expanded: boolean) => void;
   onEdgesChange: OnEdgesChange<FlowEdge>;
-  onConnect: (connection: Connection) => void;
+  onConnect: (connection: CanvasConnection) => void;
   onNodeDragStart: () => void;
   /** 拖拽中的节点，用于预高亮落点组。 */
   onNodeDrag?: (event: unknown, node: AssetFlowNode) => void;
@@ -497,7 +514,7 @@ export type WorkflowCanvasProps = {
   ) => void;
   /** 整理全部节点，由 App 原子更新布局与历史。 */
   onArrangeNodes?: () => void;
-  /** 按指定方向排列当前多选节点，由 App 原子更新布局与历史。 */
+  /** 按指定方式排列当前多选节点，由 App 原子更新布局与历史。 */
   onArrangeSelection?: (direction: SelectionLayoutDirection) => void;
   /** 装载完成且至少有两个节点时允许整理。 */
   canArrangeNodes?: boolean;
@@ -1031,8 +1048,9 @@ function WorkflowCanvasSession({
     },
     [flowStore, handleSelectionPointerUp, onAddSelectionGenerateNode, screenToFlowPosition],
   );
-  const [videoImageRolePicker, setVideoImageRolePicker] =
-    useState<VideoInputRolePickerTarget | null>(null);
+  const [videoImageRolePicker, setVideoImageRolePicker] = useState<
+    (VideoInputRolePickerTarget & { selectedSourceIds?: readonly string[] }) | null
+  >(null);
   /** 只按拖动成员缓存，避免每一帧都重建隐藏边对象并触发节点的连线订阅。 */
   const draggingNodeIdsKey = JSON.stringify(
     nodes.filter((node) => node.dragging).map((node) => node.id),
@@ -1068,6 +1086,7 @@ function WorkflowCanvasSession({
   const nodeActionsRef = useRef({
     nodes,
     edges,
+    groups,
     onNodeSelect,
     onDeleteNode,
     onOpenRequestPrompt,
@@ -1079,6 +1098,7 @@ function WorkflowCanvasSession({
     nodeActionsRef.current = {
       nodes,
       edges,
+      groups,
       onNodeSelect,
       onDeleteNode,
       onOpenRequestPrompt,
@@ -1089,6 +1109,7 @@ function WorkflowCanvasSession({
   }, [
     nodes,
     edges,
+    groups,
     onNodeSelect,
     onDeleteNode,
     onOpenRequestPrompt,
@@ -1196,23 +1217,30 @@ function WorkflowCanvasSession({
     },
     [onEdgesChange],
   );
-  /** 连线起点只写 ref；已选输出端起拖时冻结画布顺序的可见选区。 */
+  /** 多选优先，否则从组内任一成员起拖都带上全组。组选中时成员本身并不带 selected。 */
   const handleConnectStart = useCallback<OnConnectStart>((_event, params) => {
     clickFocusPress.current = null;
-    const { nodes, batchViews } = nodeActionsRef.current;
-    const selectedSources =
-      params.handleType === 'source'
-        ? nodes.filter((node) => node.selected && !node.hidden && !batchViews.get(node.id)?.hidden)
-        : [];
-    const snapshotSelection =
-      selectedSources.length > 1 && selectedSources.some((node) => node.id === params.nodeId);
-    connectionStartRef.current = snapshotSelection
-      ? {
-          ...params,
-          selectedSourceIds: selectedSources.map((node) => node.id),
-          selectedSources,
-        }
-      : params;
+    connectionStartRef.current = params;
+    const { nodeId } = params;
+    if (params.handleType !== 'source' || !nodeId) return;
+    const { nodes, batchViews, groups } = nodeActionsRef.current;
+    const visible = nodes.filter((node) => !node.hidden && !batchViews.get(node.id)?.hidden);
+    let selectedSources = visible.filter((node) => node.selected);
+    if (selectedSources.length < 2 || !selectedSources.some((node) => node.id === nodeId)) {
+      const group = groups.find((candidate) => candidate.nodeIds.includes(nodeId));
+      if (!group) return;
+      const members = new Set(group.nodeIds);
+      selectedSources = visible.filter((node) => members.has(node.id));
+    }
+    if (selectedSources.length < 2 || !selectedSources.some((node) => node.id === nodeId)) return;
+    connectionStartRef.current = {
+      ...params,
+      selectedSourceIds: selectedSources.map((node) => node.id),
+      selectedSources,
+    };
+  }, []);
+  const handleClickConnectEnd = useCallback(() => {
+    connectionStartRef.current = null;
   }, []);
   /** React Flow 排除平移拖动后才回调；添加模式提示选择去留，普通点击清除节点选择。 */
   const handlePaneClick = useCallback(() => {
@@ -1335,7 +1363,7 @@ function WorkflowCanvasSession({
   );
   /** 预览拒绝图错误后仍复用 App 的通知；多角色只选一个错误候选，不创建连线。 */
   const reportConnectionRejection = useCallback(
-    (connection: Connection) => {
+    (connection: Connection, selectedSourceIds?: readonly string[]) => {
       if (!canConnectFlowNodes(connection)) return;
       const { nodes, edges, onConnect } = nodeActionsRef.current;
       const target = nodes.find((node) => node.id === connection.target);
@@ -1351,7 +1379,7 @@ function WorkflowCanvasSession({
           !validation.ok &&
           (validation.reason === 'cycle' || validation.reason === 'duplicate')
         ) {
-          onConnect(candidate);
+          onConnect(withConnectionSources(candidate, selectedSourceIds));
           return;
         }
       }
@@ -1399,16 +1427,37 @@ function WorkflowCanvasSession({
               fromTarget ? resolved.sourceHandle : resolved.targetHandle,
             )
           : undefined;
-        return (
-          <FlowingConnectionLine
-            {...props}
-            toX={snapped?.x ?? pointer.x}
-            toY={snapped?.y ?? pointer.y}
-            toPosition={snapped?.position ?? props.toPosition}
-            pathStyle={edgePathStyle}
-            effect={edgeEffect}
-          />
-        );
+        const line = {
+          ...props,
+          toX: snapped?.x ?? pointer.x,
+          toY: snapped?.y ?? pointer.y,
+          toPosition: snapped?.position ?? props.toPosition,
+          pathStyle: edgePathStyle,
+          effect: edgeEffect,
+        };
+        const start = connectionStartRef.current;
+        if (fromTarget || start?.nodeId !== props.fromNode.id || !start.selectedSources)
+          return <FlowingConnectionLine {...line} />;
+        // 共享同一个吸附点，每条线从各自已测量的输出圆心出发。
+        return start.selectedSources.map((source) => {
+          if (source.id === props.fromNode.id)
+            return <FlowingConnectionLine key={source.id} {...line} />;
+          if (snapped && source.id === nodeId) return null;
+          const from = getConnectionHandlePoint(
+            nodeLookup.get(source.id),
+            'source',
+            `output:${source.data.mediaType}`,
+          );
+          return from ? (
+            <FlowingConnectionLine
+              key={source.id}
+              {...line}
+              fromX={from.x}
+              fromY={from.y}
+              fromPosition={from.position}
+            />
+          ) : null;
+        });
       },
     [edgePathStyle, edgeEffect, flowStore, resolvePreviewConnection],
   );
@@ -1535,7 +1584,7 @@ function WorkflowCanvasSession({
         focus ? focus.x : bounds.x + bounds.width / 2,
         focus ? focus.y : bounds.y + bounds.height / 2,
         {
-          zoom: Math.min(CANVAS_MAX_ZOOM, targetZoom),
+          zoom: targetZoom,
           duration: 220,
         },
       );
@@ -1578,7 +1627,8 @@ function WorkflowCanvasSession({
   /** 以当前选中可见节点（或全部可见节点）的几何中心执行目标缩放。 */
   const zoomCenteredOnNodes = useCallback(
     (targetZoom: number, duration = 200): boolean => {
-      const clampedZoom = Math.min(CANVAS_MAX_ZOOM, Math.max(FIT_VIEW_MIN_ZOOM, targetZoom));
+      if (!Number.isFinite(targetZoom)) return false;
+      const clampedZoom = Math.max(FIT_VIEW_MIN_ZOOM, targetZoom);
       const targetNodes = resolveZoomTargetNodes(nodeActionsRef.current.nodes);
       if (
         targetNodes.length === 0 ||
@@ -2037,7 +2087,7 @@ function WorkflowCanvasSession({
                 target: state.toHandle.nodeId,
                 targetHandle: state.toHandle.id ?? null,
               };
-        reportConnectionRejection(connection);
+        reportConnectionRejection(connection, start.selectedSourceIds);
         return;
       }
 
@@ -2079,17 +2129,18 @@ function WorkflowCanvasSession({
         if (!canConnectFlowNodes(connection)) return;
         if (needsVideoImageRoleChoice(connection, nodes)) {
           if (!isValidFlowConnection(connection)) {
-            reportConnectionRejection(connection);
+            reportConnectionRejection(connection, start.selectedSourceIds);
             return;
           }
           setVideoImageRolePicker({
             connection,
+            selectedSourceIds: start.selectedSourceIds,
             clientPosition: { x: point.clientX, y: point.clientY },
           });
           return;
         }
         const resolved = resolveFlowConnection(connection);
-        onConnect(resolved ?? connection);
+        onConnect(withConnectionSources(resolved ?? connection, start.selectedSourceIds));
         return;
       }
 
@@ -2135,6 +2186,7 @@ function WorkflowCanvasSession({
 
   const handleFlowConnect = useCallback((connection: Connection) => {
     const { nodes, onConnect } = nodeActionsRef.current;
+    const selectedSourceIds = connectionStartRef.current?.selectedSourceIds;
     if (needsVideoImageRoleChoice(connection, nodes)) {
       const nodeElement = document.querySelector(
         `.react-flow__node[data-id="${CSS.escape(connection.target ?? '')}"]`,
@@ -2142,11 +2194,12 @@ function WorkflowCanvasSession({
       const rect = nodeElement?.getBoundingClientRect();
       setVideoImageRolePicker({
         connection,
+        selectedSourceIds,
         clientPosition: rect ? { x: rect.left, y: rect.top + rect.height / 2 } : { x: 24, y: 24 },
       });
       return;
     }
-    onConnect(connection);
+    onConnect(withConnectionSources(connection, selectedSourceIds));
   }, []);
 
   const handleVideoImageRoleSelect = useCallback(
@@ -2157,7 +2210,12 @@ function WorkflowCanvasSession({
         targetHandle: `input:${role}`,
       };
       if (canConnectFlowNodes(connection))
-        nodeActionsRef.current.onConnect(resolveFlowConnection(connection) ?? connection);
+        nodeActionsRef.current.onConnect(
+          withConnectionSources(
+            resolveFlowConnection(connection) ?? connection,
+            videoImageRolePicker.selectedSourceIds,
+          ),
+        );
       setVideoImageRolePicker(null);
     },
     [canConnectFlowNodes, resolveFlowConnection, videoImageRolePicker],
@@ -2496,6 +2554,16 @@ function WorkflowCanvasSession({
                   <ArrowUpDown size={14} aria-hidden="true" />
                   <span>纵向排列</span>
                 </Button>
+                <Button
+                  type="button"
+                  className="canvas-selection-bar-btn canvas-selection-bar-btn-compact"
+                  aria-label="五宫格排列"
+                  title="每行最多 5 个节点（可撤销）"
+                  onClick={() => onArrangeSelection('grid')}
+                >
+                  <LayoutGrid size={14} aria-hidden="true" />
+                  <span>五宫格排列</span>
+                </Button>
               </>
             )}
             {onCreateGroup && (
@@ -2640,6 +2708,8 @@ function WorkflowCanvasSession({
                                                       isValidConnection={isValidFlowConnection}
                                                       onConnectStart={handleConnectStart}
                                                       onConnectEnd={handleConnectEnd}
+                                                      onClickConnectStart={handleConnectStart}
+                                                      onClickConnectEnd={handleClickConnectEnd}
                                                       onNodeDragStart={handleNodeDragStart}
                                                       onNodeDrag={onNodeDrag}
                                                       onNodeDragStop={handleNodeDragStop}

@@ -1,9 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   assertUploadSize,
   buildUploadCompletePayload,
   buildUploadInitPayload,
+  createCanvasUploadQueue,
+  createUploadInitSequence,
   isApiOriginUrl,
   resolveCompleteUrl,
   resolveUploadUrl,
@@ -40,10 +42,13 @@ describe('upload protocol helpers', () => {
     expect(uploadFailureMessage('a.png', 408)).toContain('上传超时');
     expect(uploadFailureMessage('a.png', 504)).toContain('上传超时');
     expect(uploadFailureMessage('a.png', 401)).toContain('重新登录');
+    expect(uploadFailureMessage('a.png', 507)).toContain('服务器上传空间不足');
     expect(uploadFailureMessage('a.png', 500, '服务器繁忙')).toBe('服务器繁忙');
   });
   it('computes the lowercase SHA-256 digest used for upload deduplication', async () => {
-    expect(await sha256Hex(new TextEncoder().encode('hello'))).toBe(metadata.sha256);
+    const bytes = new TextEncoder().encode('hello');
+    expect(await sha256Hex(bytes)).toBe(metadata.sha256);
+    expect(await sha256Hex(bytes.buffer)).toBe(metadata.sha256);
   });
 
   it('builds matching init and completion payloads from one metadata snapshot', () => {
@@ -100,5 +105,113 @@ describe('upload protocol helpers', () => {
         'http://127.0.0.1:5173/projects/demo',
       ),
     ).toBe(true);
+  });
+});
+
+function pendingUpload() {
+  let resolve!: (result: string) => void;
+  let reject!: (error: Error) => void;
+  const result = new Promise<string>((success, failure) => {
+    resolve = success;
+    reject = failure;
+  });
+  return { upload: vi.fn(() => result), resolve, reject };
+}
+
+describe('canvas upload queue', () => {
+  it('cancels an upload waiting for an earlier init even if an intermediate file already failed', async () => {
+    const controller = new AbortController();
+    const reserve = createUploadInitSequence(controller.signal);
+    const first = reserve();
+    const failed = reserve();
+    const last = reserve();
+    failed.release();
+
+    const ready = vi.fn();
+    const result = last.wait().then(ready);
+    const reason = new DOMException('合成取消', 'AbortError');
+    const canceled = expect(result).rejects.toBe(reason);
+    await first.wait();
+    controller.abort(reason);
+    await canceled;
+    expect(ready).not.toHaveBeenCalled();
+    first.release();
+  });
+
+  it('starts at most two files and releases a slot when either file fails', async () => {
+    const enqueue = createCanvasUploadQueue();
+    const { signal } = new AbortController();
+    const [first, second, third] = [pendingUpload(), pendingUpload(), pendingUpload()];
+    const results = Promise.allSettled(
+      [first, second, third].map(({ upload }, index) =>
+        enqueue({ name: `${index}.png`, size: 1 }, signal, upload),
+      ),
+    );
+
+    await vi.waitFor(() => expect(second.upload).toHaveBeenCalledOnce());
+    expect(first.upload).toHaveBeenCalledOnce();
+    expect(third.upload).not.toHaveBeenCalled();
+    const failure = new Error('合成上传失败');
+    second.reject(failure);
+    await vi.waitFor(() => expect(third.upload).toHaveBeenCalledOnce());
+    third.resolve('third');
+    first.resolve('first');
+    expect(await results).toEqual([
+      { status: 'fulfilled', value: 'first' },
+      { status: 'rejected', reason: failure },
+      { status: 'fulfilled', value: 'third' },
+    ]);
+  });
+
+  it('uploads large files separately without rejecting them', async () => {
+    const enqueue = createCanvasUploadQueue();
+    const { signal } = new AbortController();
+    const first = pendingUpload();
+    const second = pendingUpload();
+    const firstResult = enqueue(
+      { name: 'first.mp4', size: MAX_UPLOAD_SIZE_BYTES },
+      signal,
+      first.upload,
+    );
+    const secondResult = enqueue({ name: 'second.mp4', size: 1 }, signal, second.upload);
+
+    await vi.waitFor(() => expect(first.upload).toHaveBeenCalledOnce());
+    expect(second.upload).not.toHaveBeenCalled();
+    first.resolve('first');
+    await expect(firstResult).resolves.toBe('first');
+    await vi.waitFor(() => expect(second.upload).toHaveBeenCalledOnce());
+    second.resolve('second');
+    await expect(secondResult).resolves.toBe('second');
+  });
+
+  it('rejects queued files on cancellation while retaining active capacity until it is released', async () => {
+    const enqueue = createCanvasUploadQueue();
+    const project = new AbortController();
+    const nextProject = new AbortController();
+    const active = pendingUpload();
+    const canceled = pendingUpload();
+    const next = pendingUpload();
+    const activeResult = enqueue(
+      { name: 'active.mp4', size: MAX_UPLOAD_SIZE_BYTES },
+      project.signal,
+      active.upload,
+    );
+    const canceledResult = enqueue(
+      { name: 'canceled.png', size: 1 },
+      project.signal,
+      canceled.upload,
+    );
+    const nextResult = enqueue({ name: 'next.png', size: 1 }, nextProject.signal, next.upload);
+
+    await vi.waitFor(() => expect(active.upload).toHaveBeenCalledOnce());
+    project.abort();
+    await expect(canceledResult).rejects.toBe(project.signal.reason);
+    expect(canceled.upload).not.toHaveBeenCalled();
+    expect(next.upload).not.toHaveBeenCalled();
+    active.resolve('active');
+    await expect(activeResult).resolves.toBe('active');
+    await vi.waitFor(() => expect(next.upload).toHaveBeenCalledOnce());
+    next.resolve('next');
+    await expect(nextResult).resolves.toBe('next');
   });
 });

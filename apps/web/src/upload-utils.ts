@@ -15,8 +15,91 @@ export function assertUploadSize(file: Pick<File, 'name' | 'size'>) {
   }
 }
 
+export type UploadInitTurn = { wait: () => Promise<void>; release: () => void };
+
+/** 同一批按选择顺序调用初始化接口；读取和传输仍可并行。 */
+export function createUploadInitSequence(signal: AbortSignal) {
+  let previous = Promise.resolve();
+  const canceled = new Promise<void>((resolve) => {
+    signal.addEventListener('abort', () => resolve(), { once: true });
+  });
+
+  return (): UploadInitTurn => {
+    const before = previous;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // 提前失败的文件可以释放自己的位置，后续文件仍要等更早的文件。
+    previous = before.then(() => started);
+    return {
+      wait: async () => {
+        signal.throwIfAborted();
+        await Promise.race([before, canceled]);
+        signal.throwIfAborted();
+      },
+      release,
+    };
+  };
+}
+
+/** 文件按入队顺序开始，每次最多两个，在途文件合计不超过单文件内存预算。 */
+export function createCanvasUploadQueue() {
+  const pending: { size: number; start: () => void }[] = [];
+  let activeCount = 0;
+  let activeBytes = 0;
+
+  const startNext = () => {
+    while (activeCount < 2 && pending.length > 0) {
+      const next = pending[0];
+      if (activeBytes + next.size > MAX_UPLOAD_SIZE_BYTES) return;
+      pending.shift();
+      activeCount++;
+      activeBytes += next.size;
+      next.start();
+    }
+  };
+
+  return async function enqueue<T>(
+    file: Pick<File, 'name' | 'size'>,
+    signal: AbortSignal,
+    upload: () => Promise<T>,
+  ): Promise<T> {
+    assertUploadSize(file);
+    signal.throwIfAborted();
+    return new Promise<T>((resolve, reject) => {
+      const entry = {
+        size: file.size,
+        start: () => {
+          signal.removeEventListener('abort', cancel);
+          void Promise.resolve()
+            .then(() => {
+              signal.throwIfAborted();
+              return upload();
+            })
+            .then(resolve, reject)
+            .finally(() => {
+              activeCount--;
+              activeBytes -= entry.size;
+              startNext();
+            });
+        },
+      };
+      const cancel = () => {
+        pending.splice(pending.indexOf(entry), 1);
+        reject(signal.reason);
+        startNext();
+      };
+      signal.addEventListener('abort', cancel, { once: true });
+      pending.push(entry);
+      startNext();
+    });
+  };
+}
+
 /** 上传会话过期、传输超时和大小限制统一为可执行的中文提醒。 */
 export function uploadFailureMessage(name: string, status: number, error?: string) {
+  if (status === 507) return '服务器上传空间不足，请联系管理员';
   if (status === 413 || error === 'upload_too_large') {
     return `${name} 超过单文件 512 MB 上传上限，请选择更小的文件`;
   }
@@ -28,9 +111,8 @@ export function uploadFailureMessage(name: string, status: number, error?: strin
   return error ?? `${name} 上传失败（${status}）`;
 }
 
-export async function sha256Hex(content: Uint8Array): Promise<string> {
-  const buffer = new ArrayBuffer(content.byteLength);
-  new Uint8Array(buffer).set(content);
+export async function sha256Hex(content: Uint8Array | ArrayBuffer): Promise<string> {
+  const buffer = ArrayBuffer.isView(content) ? new Uint8Array(content).buffer : content;
   const digest = await crypto.subtle.digest('SHA-256', buffer);
   return Array.from(new Uint8Array(digest))
     .map((byte) => byte.toString(16).padStart(2, '0'))

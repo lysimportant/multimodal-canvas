@@ -65,7 +65,7 @@ x-runtime: &runtime
   tmpfs:
     - &runtime-tmpfs /tmp:rw,noexec,nosuid,size=512m
   volumes:
-    - app_secrets:/run/multimodal:ro
+    - &runtime-secrets-volume app_secrets:/run/multimodal:ro
   environment: *runtime-environment
   stop_grace_period: 90s
   logging: *bounded-logging
@@ -136,8 +136,13 @@ services:
 
   api:
     <<: *runtime
+    volumes:
+      - *runtime-secrets-volume
+      - local_uploads:/var/lib/canvas-uploads:rw
     environment:
       <<: *runtime-environment
+      UPLOAD_LOCAL_ROOT: /var/lib/canvas-uploads
+      UPLOAD_LOCAL_FIRST: ${UPLOAD_LOCAL_FIRST:-true}
       OSS_VIDEO_ENABLED: ${OSS_VIDEO_ENABLED:-false}
       OSS_VIDEO_BUCKET: ${OSS_VIDEO_BUCKET:-}
       OSS_VIDEO_READ_KEY: ${OSS_VIDEO_READ_KEY:-}
@@ -165,11 +170,15 @@ services:
 
   worker:
     <<: *runtime
+    volumes:
+      - *runtime-secrets-volume
+      - local_uploads:/var/lib/canvas-uploads:ro
     tmpfs:
       - *runtime-tmpfs
       - /run/video-upscale:rw,noexec,nosuid,nodev,size=640m,uid=1000,gid=1000,mode=0700
     environment:
       <<: *runtime-environment
+      UPLOAD_LOCAL_ROOT: /var/lib/canvas-uploads
       VIDEO_UPSCALE_TEMP_DIR: /run/video-upscale
       OSS_VIDEO_ENABLED: ${OSS_VIDEO_ENABLED:-false}
       OSS_VIDEO_BUCKET: ${OSS_VIDEO_BUCKET:-}
@@ -247,5 +256,6 @@ volumes:
   redis_secrets:
   postgres:
   redis:
+  local_uploads:
   gateway_data:
   gateway_config:

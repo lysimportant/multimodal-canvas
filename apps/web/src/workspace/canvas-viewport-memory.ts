@@ -1,9 +1,8 @@
 type CanvasViewport = { x: number; y: number; zoom: number };
 
 const STORAGE_PREFIX = 'multimodal-canvas:viewport:';
-// 画布手势缩放范围，含画布的 0.25 最小缩放以及 React Flow 的 2 倍最大缩放。
+// 画布手势的最小缩放。
 const MIN_ZOOM = 0.25;
-const MAX_ZOOM = 2;
 
 /** 用户和项目 ID 成对编码，避免分隔符冲突。 */
 export function canvasViewportMemoryKey(
@@ -23,8 +22,7 @@ function validViewport(value: unknown): CanvasViewport | undefined {
     !Number.isFinite(y) ||
     typeof zoom !== 'number' ||
     !Number.isFinite(zoom) ||
-    zoom < MIN_ZOOM ||
-    zoom > MAX_ZOOM
+    zoom < MIN_ZOOM
   ) {
     return undefined;
   }

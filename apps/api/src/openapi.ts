@@ -1416,7 +1416,11 @@ export const openApiDocument = {
           },
         },
         responses: {
-          '201': response('Asset uploaded', envelope('asset', assetSchema)),
+          '201': response(
+            'Asset available. Preview generation and R2 archival may still be pending.',
+            envelope('asset', assetSchema),
+          ),
+          '507': response('Upload volume full (upload_storage_full)', errorSchema),
           '400': response('Invalid upload', errorSchema),
           '413': response('File exceeds the 512 MB upload limit (upload_too_large)', errorSchema),
           '415': response('Unsupported media type', errorSchema),
@@ -1464,6 +1468,7 @@ export const openApiDocument = {
         },
         responses: {
           '204': response('Upload bytes accepted'),
+          '507': response('Upload volume full (upload_storage_full)', errorSchema),
           '400': response('Integrity validation failed', errorSchema),
           '404': response('Upload not found', errorSchema),
           '410': response('Upload session expired; upload again (upload_expired)', errorSchema),
@@ -1481,10 +1486,17 @@ export const openApiDocument = {
           },
         },
         responses: {
-          '201': response('Direct upload completed', envelope('asset', assetSchema)),
+          '201': response(
+            'Asset available. Preview generation and R2 archival may still be pending.',
+            envelope('asset', assetSchema),
+          ),
           '400': response('Integrity validation failed', errorSchema),
           '404': response('Upload not found or project unavailable', errorSchema),
-          '409': response('Upload metadata or content is not ready', errorSchema),
+          '409': response(
+            'Upload metadata mismatch, content unavailable or session already consumed',
+            errorSchema,
+          ),
+          '507': response('Upload volume full (upload_storage_full)', errorSchema),
           '410': response('Upload session expired; upload again (upload_expired)', errorSchema),
           '413': response('File exceeds the 512 MB upload limit (upload_too_large)', errorSchema),
         },

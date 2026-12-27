@@ -235,8 +235,10 @@ export function CanvasContextMenu(props: CanvasContextMenuProps) {
                 existingNodeId: target.sourceNode.id,
                 handleType: target.handleType,
                 handleId: target.handleId,
-                ...(option.id === 'downstream:video:omni_reference_selection' &&
-                target.selectedSourceIds?.length
+                ...(target.handleType === 'source' &&
+                target.selectedSourceIds &&
+                target.selectedSourceIds.length > 1 &&
+                target.selectedSourceIds.includes(target.sourceNode.id)
                   ? { selectedSourceIds: target.selectedSourceIds }
                   : {}),
                 role: option.role,

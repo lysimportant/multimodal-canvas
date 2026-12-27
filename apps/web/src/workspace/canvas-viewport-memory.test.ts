@@ -36,6 +36,12 @@ describe('canvas viewport memory', () => {
     expect(window.localStorage.getItem(key)).toBe('other-feature');
   });
 
+  it('保存并恢复 200% 以上的有限缩放', () => {
+    const enlargedViewport = { x: -600, y: 150, zoom: 3.25 };
+    writeCanvasViewport(key, enlargedViewport);
+    expect(readCanvasViewport(key)).toEqual(enlargedViewport);
+  });
+
   it.each([
     '{',
     'null',
@@ -45,7 +51,7 @@ describe('canvas viewport memory', () => {
     '{"x":1e999,"y":0,"zoom":1}',
     '{"x":0,"y":0,"zoom":0}',
     '{"x":0,"y":0,"zoom":0.2}',
-    '{"x":0,"y":0,"zoom":2.1}',
+    '{"x":0,"y":0,"zoom":1e999}',
   ])('忽略损坏或不合法的存储值 %s', (value) => {
     window.localStorage.setItem(prefix + key, value);
     expect(readCanvasViewport(key)).toBeUndefined();
@@ -56,6 +62,7 @@ describe('canvas viewport memory', () => {
     writeCanvasViewport(key, { ...viewport, x: NaN });
     writeCanvasViewport(key, { ...viewport, y: Infinity });
     writeCanvasViewport(key, { ...viewport, zoom: -1 });
+    writeCanvasViewport(key, { ...viewport, zoom: Infinity });
     writeCanvasViewport('', viewport);
     expect(readCanvasViewport(key)).toEqual(viewport);
     expect(window.localStorage.getItem(prefix)).toBeNull();

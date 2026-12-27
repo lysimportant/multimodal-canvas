@@ -804,6 +804,78 @@ describe('arrangeSelectedCanvasNodes', () => {
     ).toBe(arranged.nodes);
   });
 
+  it('五宫格按选区左上角、依赖和视觉顺序将混合尺寸的 12 个节点排成 5、5、2', () => {
+    const selected = Array.from({ length: 12 }, (_, index) =>
+      node(index, {
+        position: { x: (12 - index) * 35, y: index % 2 ? 28 : 4 },
+        width: index === 4 ? undefined : 160 + (index % 4) * 55,
+        height: index === 4 ? undefined : 10 + (index % 3) * 8,
+        measured: index === 4 ? { width: 380, height: 15 } : undefined,
+      }),
+    );
+    const outside = node(12, { position: { x: -500, y: -400 } });
+    const nodes = [outside, ...selected];
+    const selectedIds = new Set(selected.map(({ id }) => id));
+    const memberIds = [selected[0].id, selected[10].id];
+    const unrelatedGroup = group('outside', [outside.id]);
+    const groups = [group('some-selected', memberIds), unrelatedGroup];
+    const edges = [edge(0, 11)];
+
+    const arranged = arrangeSelectedCanvasNodes(nodes, selectedIds, groups, edges, 'grid');
+    expect(arranged.nodes.map(({ id }) => id)).toEqual(nodes.map(({ id }) => id));
+    expect(arranged.nodes[0]).toBe(outside);
+    expect(arranged.groups[0].nodeIds).toBe(memberIds);
+    expect(arranged.groups[1]).toBe(unrelatedGroup);
+    expectGroupContainsMembers(arranged.groups[0], arranged.nodes);
+
+    const visualOrder = arranged.nodes
+      .slice(1)
+      .sort(
+        (left, right) => left.position.y - right.position.y || left.position.x - right.position.x,
+      );
+    const rowSizes = new Map<number, number>();
+    for (const { position } of visualOrder) {
+      rowSizes.set(position.y, (rowSizes.get(position.y) ?? 0) + 1);
+    }
+    expect([...rowSizes.values()]).toEqual([5, 5, 2]);
+    expect(visualOrder[0].position).toEqual({ x: 35, y: 4 });
+    expect(visualOrder.map(({ id }) => id)).toEqual([
+      ...selected
+        .slice(0, 11)
+        .reverse()
+        .map(({ id }) => id),
+      selected[11].id,
+    ]);
+    expectNoOverlap(
+      visualOrder.map(({ position, width, height, measured }) => ({
+        position,
+        width: width ?? measured?.width ?? DEFAULT_FLOW_NODE_WIDTH,
+        height: height ?? measured?.height ?? DEFAULT_FLOW_NODE_HEIGHT,
+      })),
+    );
+    const repeated = arrangeSelectedCanvasNodes(
+      arranged.nodes,
+      selectedIds,
+      arranged.groups,
+      edges,
+      'grid',
+    );
+    expect(repeated.nodes).toBe(arranged.nodes);
+    expect(repeated.groups).toBe(arranged.groups);
+  });
+
+  it('五宫格为超过分组节点上限的所有选中节点继续换行', () => {
+    const nodes = Array.from({ length: CANVAS_GROUP_NODE_LIMIT + 2 }, (_, index) =>
+      node(index, { position: { x: index, y: 0 } }),
+    );
+    const selectedIds = new Set(nodes.map(({ id }) => id));
+    const arranged = arrangeSelectedCanvasNodes(nodes, selectedIds, [], [], 'grid');
+
+    expect(arranged.nodes.map(({ position }) => position)).toEqual(
+      nodes.map((_, index) => ({ x: (index % 5) * 260, y: Math.floor(index / 5) * 180 })),
+    );
+  });
+
   it.each([
     { direction: 'horizontal', axis: 'x', dimension: 'width', stride: 260 },
     { direction: 'vertical', axis: 'y', dimension: 'height', stride: 180 },

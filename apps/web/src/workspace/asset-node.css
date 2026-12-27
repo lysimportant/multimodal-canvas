@@ -310,6 +310,44 @@
   overflow: hidden;
 }
 
+/* 素材预览保留节点的命中区域与边框占位，按原画幅露出画布。 */
+.react-flow__node
+  .flow-asset-node:has(
+    > .flow-node-preview > .artifact-preview-media-shell > img[src],
+    > .flow-node-preview > .artifact-preview-media-shell > video[poster],
+    > .flow-node-preview > .artifact-preview-media-shell > video[src]
+  ) {
+  background: transparent;
+  border: 1px solid transparent;
+  box-shadow: none;
+}
+
+.flow-asset-node
+  > .flow-node-preview:has(
+    > .artifact-preview-media-shell > img[src],
+    > .artifact-preview-media-shell > video[poster],
+    > .artifact-preview-media-shell > video[src]
+  ) {
+  background: transparent;
+  border-radius: 0;
+}
+
+.react-flow__node
+  .flow-asset-node.is-selected:has(
+    > .flow-node-preview > .artifact-preview-media-shell > img[src],
+    > .flow-node-preview > .artifact-preview-media-shell > video[poster],
+    > .flow-node-preview > .artifact-preview-media-shell > video[src]
+  ),
+.react-flow__node:focus-visible
+  > .flow-asset-node:has(
+    > .flow-node-preview > .artifact-preview-media-shell > img[src],
+    > .flow-node-preview > .artifact-preview-media-shell > video[poster],
+    > .flow-node-preview > .artifact-preview-media-shell > video[src]
+  ) {
+  outline: 2px solid var(--mc-accent-strong);
+  outline-offset: 1px;
+}
+
 /* 柔和渐变作为生成底图，运行信息直接置于其上。 */
 .flow-node-generation-card {
   --generation-gradient: linear-gradient(135deg, #a8e5d3 0%, #d9f2ec 48%, #c7d5f8 100%);

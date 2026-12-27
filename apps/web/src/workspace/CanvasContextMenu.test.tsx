@@ -15,7 +15,7 @@ import { useRef, type ComponentProps, type ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AssetFlowNode } from '../canvas-utils';
-import { getConnectionDropNodePosition } from '../connection-utils';
+import { getConnectionDropCreateGroups, getConnectionDropNodePosition } from '../connection-utils';
 import { CanvasContextMenu } from './CanvasContextMenu';
 import { createNodeRunControlStore } from './node-run-control';
 
@@ -719,6 +719,50 @@ describe('CanvasContextMenu', () => {
       expect(inputs.onClose).toHaveBeenCalledExactlyOnceWith('action');
     },
   );
+
+  it.each([
+    ['图生图', 'image', 'content', undefined],
+    ['全能参考（2 个来源）', 'video', 'referenceImage', 'omni_reference'],
+  ] as const)('创建%s时传递全部来源，保留快照顺序', async (label, mediaType, role, videoMode) => {
+    const user = userEvent.setup();
+    const sourceNode = node();
+    const textNode = { ...node({ mediaType: 'text' }), id: 'text-source' };
+    const selectedSources = [textNode, sourceNode];
+    const flowPosition = { x: 500, y: 300 };
+    const inputs = props({
+      target: {
+        kind: 'connection-drop',
+        sourceNode,
+        handleType: 'source',
+        handleId: 'output:image',
+        flowPosition,
+        clientPosition: { x: 70, y: 90 },
+        returnFocusTo: null,
+        selectedSourceIds: selectedSources.map(({ id }) => id),
+        groups: getConnectionDropCreateGroups({
+          node: sourceNode,
+          handleType: 'source',
+          handleId: 'output:image',
+          selectedSources,
+        }),
+      },
+    });
+
+    render(<CanvasContextMenu {...inputs} />);
+    await user.click(screen.getByRole('menuitem', { name: label }));
+    expect(inputs.onAddConnectedGenerateNode).toHaveBeenCalledExactlyOnceWith({
+      mediaType,
+      position: getConnectionDropNodePosition(flowPosition, mediaType, 'source'),
+      existingNodeId: sourceNode.id,
+      handleType: 'source',
+      handleId: 'output:image',
+      selectedSourceIds: [textNode.id, sourceNode.id],
+      role,
+      label,
+      videoMode,
+    });
+    expect(inputs.onClose).toHaveBeenCalledExactlyOnceWith('action');
+  });
 
   it('Escape 和外部点击使用不同关闭原因，不触发业务动作', async () => {
     const user = userEvent.setup();

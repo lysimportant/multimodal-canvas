@@ -2,6 +2,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto
 import { mkdir, open as openFile, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
+import { setImmediate as yieldToRequests } from 'node:timers/promises';
 import {
   DeleteObjectCommand,
   DeleteObjectsCommand,
@@ -16,6 +17,7 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { PrismaClient, Prisma } from '@prisma/client';
 import type { Asset, AssetStatus, MediaType } from '@multimodal-canvas/domain';
 import type { AssetByteRange } from './asset-shares';
+import type { LocalUploadVolume } from './local-uploads';
 import {
   isGeneratedAsset,
   isGeneratedAssetExpired,
@@ -99,6 +101,17 @@ const ORPHAN_GRACE_MS = 24 * 60 * 60 * 1000;
 /** 存储水位与孤儿回收的分页大小，避免一次把整库资源读进内存。 */
 const EVICTION_PAGE_SIZE = 200;
 
+/** 大视频分块校验，避免单次哈希长时间占用 API 的事件循环。 */
+export async function uploadDigest(content: Buffer, algorithm: 'sha256' | 'md5') {
+  const hash = createHash(algorithm);
+  const chunkSize = 4 * 1024 * 1024;
+  for (let offset = 0; offset < content.length; offset += chunkSize) {
+    if (offset) await yieldToRequests();
+    hash.update(content.subarray(offset, offset + chunkSize));
+  }
+  return hash.digest();
+}
+
 /** S3-compatible object storage adapter (works with R2 in development). */
 export class S3BlobStore implements BlobStore {
   private readonly client: S3Client;
@@ -131,6 +144,34 @@ export class S3BlobStore implements BlobStore {
 
   async put(key: string, content: Buffer) {
     await this.client.send(new PutObjectCommand({ Bucket: this.bucket, Key: key, Body: content }));
+  }
+
+  /** 单次 PUT 由 R2 验证 Content-MD5。中断恢复时先核对同键对象，不重复传输已写完的原件。 */
+  async archiveUpload(key: string, content: Buffer, signal: AbortSignal): Promise<void> {
+    const digest = await uploadDigest(content, 'md5');
+    const target = { Bucket: this.bucket, Key: key };
+    const verified = async () => {
+      try {
+        const result = await this.client.send(new HeadObjectCommand(target), {
+          abortSignal: signal,
+        });
+        if (
+          result.ContentLength !== content.byteLength ||
+          result.ETag?.replaceAll('"', '').toLowerCase() !== digest.toString('hex')
+        )
+          throw new Error('uploaded object verification failed');
+        return true;
+      } catch (error) {
+        if (isS3NotFound(error)) return false;
+        throw error;
+      }
+    };
+    if (await verified()) return;
+    await this.client.send(
+      new PutObjectCommand({ ...target, Body: content, ContentMD5: digest.toString('base64') }),
+      { abortSignal: signal },
+    );
+    if (!(await verified())) throw new Error('uploaded object verification failed');
   }
 
   async get(key: string) {
@@ -410,7 +451,7 @@ export class FileSystemBlobStore implements BlobStore {
     }
   }
 
-  private pathFor(key: string): string {
+  protected pathFor(key: string): string {
     if (!key || isAbsolute(key)) throw new Error('blob key must be a relative path');
     const target = resolve(this.root, key);
     const fromRoot = relative(this.root, target);
@@ -438,6 +479,8 @@ export type ManagementAsset = Asset & {
 export type AssetOwnership = { ownerId: string | null; projectId: string | null };
 
 export type CreateAssetInput = {
+  /** 内部手动上传标志。会话在写入固定版本的同一事务中消费。 */
+  localUpload?: { uploadId?: string; verifiedSha256?: string };
   name: string;
   mediaType: MediaType;
   mimeType: string;
@@ -1265,6 +1308,7 @@ export class MemoryAssetStore implements AssetStore {
 }
 
 export type PrismaAssetStoreOptions = {
+  localUploads?: LocalUploadVolume;
   blobStore?: BlobStore;
   /** 删除资产时一并清理的辅助对象存储（例如配置 R2 时同步删除本地遗留副本）。 */
   secondaryBlobStores?: readonly BlobDeletionStore[];
@@ -1276,6 +1320,7 @@ export type PrismaAssetStoreOptions = {
 
 /** PostgreSQL-backed metadata with bytes stored behind BlobStore. */
 export class PrismaAssetStore implements AssetStore {
+  private readonly localUploads?: LocalUploadVolume;
   private readonly blobStore: BlobStore;
   private readonly secondaryBlobStores: readonly BlobDeletionStore[];
   private readonly projectId?: string;
@@ -1304,8 +1349,13 @@ export class PrismaAssetStore implements AssetStore {
     const options = isBlobStore(optionsOrBlobStore)
       ? { blobStore: optionsOrBlobStore }
       : optionsOrBlobStore;
-    this.blobStore = options.blobStore ?? new MemoryBlobStore();
-    this.secondaryBlobStores = options.secondaryBlobStores ?? [];
+    this.localUploads = options.localUploads;
+    const primary = options.blobStore ?? new MemoryBlobStore();
+    this.blobStore = this.localUploads?.readThrough(primary) ?? primary;
+    this.secondaryBlobStores = [
+      ...(options.secondaryBlobStores ?? []),
+      ...(this.localUploads ? [this.localUploads.objects] : []),
+    ];
     this.projectId = options.projectId;
     this.ownerId = options.ownerId;
     this.keyPrefix = trimPrefix(options.keyPrefix ?? 'assets');
@@ -1427,13 +1477,21 @@ export class PrismaAssetStore implements AssetStore {
   /** 创建源资源、版本和旁路预览；失败时只清理本次新键，不触碰旧布局对象。 */
   async create(input: CreateAssetInput): Promise<StoredAsset> {
     const id = randomUUID();
-    const hash = sha256(input.content);
+    // 分阶段上传的 complete 刚刚完整复核过会话摘要，multipart 则在此计算。
+    const hash =
+      input.localUpload?.verifiedSha256 ??
+      (await uploadDigest(input.content, 'sha256')).toString('hex');
     const contentKey = this.versionKey(id, 1);
     const derivatives = mapDerivativeInputs(id, input.derivatives);
     const derivedMetadata = metadataWithDerivatives(input.metadata, derivatives, id);
     const assetMetadata = withLatestVersionMetadata(derivedMetadata, 1);
     try {
-      await this.blobStore.put(contentKey, input.content);
+      if (input.localUpload) {
+        if (!this.localUploads || derivatives.length) throw new Error('invalid local upload');
+        await this.localUploads.stage(id, contentKey, input.content, input.localUpload.uploadId);
+      } else {
+        await this.blobStore.put(contentKey, input.content);
+      }
       for (const derivative of derivatives) {
         await this.blobStore.put(
           this.derivativeKey(contentKey, derivative.kind),
@@ -1441,6 +1499,20 @@ export class PrismaAssetStore implements AssetStore {
         );
       }
       const row = await this.prisma.$transaction(async (transaction) => {
+        if (input.localUpload?.uploadId) {
+          const consumed = await transaction.uploadSession.deleteMany({
+            where: {
+              uploadId: input.localUpload.uploadId,
+              ownerId: input.ownerId ?? null,
+              sha256: hash,
+            },
+          });
+          if (consumed.count !== 1) {
+            throw Object.assign(new Error('upload session already consumed'), {
+              code: 'UPLOAD_CONFLICT',
+            });
+          }
+        }
         const asset = await transaction.asset.create({
           data: {
             id,
@@ -1470,11 +1542,16 @@ export class PrismaAssetStore implements AssetStore {
         });
         return asset;
       });
+      if (input.localUpload?.uploadId) {
+        await this.localUploads!.releaseSession(input.localUpload.uploadId);
+      }
       return {
         ...mapAsset(row, this.contentUrl, 1),
-        content: Buffer.from(input.content),
+        content: input.localUpload ? input.content : Buffer.from(input.content),
       };
     } catch (error) {
+      // 事务响应丢失时提交状态未知。保留本地文件及任务，由后台复核版本后再处理。
+      if (input.localUpload) throw error;
       // 回滚失败只留下孤儿对象，交给孤儿回收器兜底，但必须留下可诊断的日志。
       const rollback = (key: string) =>
         this.blobStore.delete(key).catch((cleanupError: unknown) => {
@@ -1877,6 +1954,8 @@ export class PrismaAssetStore implements AssetStore {
       content: Buffer.from(input.content),
       ...(input.generator ? { generator: input.generator } : {}),
     };
+    // 即时缩略图已在内存缓存。本地原件的预览由后台统一写回，避免读请求等待 R2。
+    if (await this.localUploads?.objects.exists(row.contentKey)) return undefined;
     await this.blobStore.put(this.derivativeKey(row.contentKey, kind), derivative.content);
     await this.prisma.asset.update({
       where: { id },
@@ -2163,6 +2242,7 @@ export class PrismaAssetStore implements AssetStore {
       key = existingKey;
     }
     if (!Number.isFinite(options.expiresIn) || options.expiresIn < 1) return undefined;
+    if (await this.localUploads?.objects.exists(key)) return undefined;
     return presigner.call(this.blobStore, key, {
       expiresIn: options.expiresIn,
       contentType,
@@ -2652,7 +2732,7 @@ function mapDerivativeInputs(
 }
 
 /** 公开派生描述；generator 仅标记服务端可复用的生成器修订，不是客户端输入。 */
-function derivativeDescriptor(
+export function derivativeDescriptor(
   assetId: string,
   derivative: StoredAssetDerivative,
 ): Record<string, unknown> {

@@ -161,6 +161,7 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     defaultEdgeOptions,
     edgeTypes,
     minZoom,
+    maxZoom,
     fitView,
     defaultViewport,
     fitViewOptions,
@@ -206,6 +207,7 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     connectionLineComponent?: React.ComponentType<ConnectionLineComponentProps>;
     isValidConnection?: IsValidConnection;
     minZoom?: number;
+    maxZoom?: number;
     fitView?: boolean;
     defaultViewport?: Viewport;
     fitViewOptions?: { minZoom?: number };
@@ -213,6 +215,7 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     children?: React.ReactNode;
   }) {
     reactFlowMock.storeProps = {
+      maxZoom,
       onNodesChange,
       onConnect,
       onConnectEnd,
@@ -498,10 +501,10 @@ describe('WorkflowCanvas 视口记忆', () => {
     fireEvent(window, new Event('pagehide'));
     expect(readCanvasViewport(key)).toEqual(hidden);
 
-    const beforeUnmount = { x: 34, y: -54, zoom: 1.2 };
+    const beforeUnmount = { x: 34, y: -54, zoom: 3.5 };
     act(() => reactFlowMock.publishViewport?.(beforeUnmount));
     act(() => reactFlowMock.publishViewport?.({ x: Infinity, y: 0, zoom: 1 }));
-    act(() => reactFlowMock.publishViewport?.({ x: 10, y: 10, zoom: 3 }));
+    act(() => reactFlowMock.publishViewport?.({ x: 10, y: 10, zoom: Infinity }));
     view.unmount();
     expect(readCanvasViewport(key)).toEqual(beforeUnmount);
   });
@@ -558,8 +561,16 @@ describe('WorkflowCanvas 节点点击不自动聚焦与空格键聚焦', () => {
     },
   );
 
-  it('画布滚轮最大缩放限制在 120%', () => {
-    expect(CANVAS_MAX_ZOOM).toBe(1.2);
+  it('画布滚轮不设人为上限，放大按钮可继续放大超过 200% 的视口', async () => {
+    const { user } = setupFocus({ zoom: 2.5, nodes: [generateNode] });
+    expect(CANVAS_MAX_ZOOM).toBe(Infinity);
+    expect(reactFlowMock.storeProps.maxZoom).toBe(Infinity);
+    await user.click(screen.getByRole('button', { name: '放大画布' }));
+    expect(reactFlowMock.setCenter).toHaveBeenLastCalledWith(
+      expect.any(Number),
+      expect.any(Number),
+      { zoom: 3, duration: 200 },
+    );
   });
 
   it('选中节点且提示词框未聚焦时随时按空格自动聚焦，缩放最高不超过 90%', async () => {
@@ -887,14 +898,24 @@ describe('WorkflowCanvas context menu', () => {
     render(<WorkflowCanvas {...createProps()} />);
     expect(screen.getByTestId('react-flow')).toHaveAttribute('data-library-delete-key', 'null');
   });
-  it.each(['textarea', 'select'] as const)(
+  it.each(['textarea', 'select', '真实提示词正文'] as const)(
     'keeps the native context menu for a %s inside a node',
     (tagName) => {
       const props = createProps({ nodes: [generateNode] });
       render(<WorkflowCanvas {...props} />);
       const node = screen.getByTestId(`canvas-node-${generateNode.id}`);
-      const interactiveControl = document.createElement(tagName);
-      node.append(interactiveControl);
+      const interactiveControl = document.createElement(
+        tagName === '真实提示词正文' ? 'pre' : tagName,
+      );
+      if (tagName === '真实提示词正文') {
+        const dialog = document.createElement('div');
+        dialog.setAttribute('role', 'dialog');
+        interactiveControl.className = 'video-prompt-preview-text';
+        dialog.append(interactiveControl);
+        node.append(dialog);
+      } else {
+        node.append(interactiveControl);
+      }
       const contextEvent = new MouseEvent('contextmenu', {
         bubbles: true,
         cancelable: true,
@@ -2739,6 +2760,103 @@ describe('WorkflowCanvas multi-selection connection handles', () => {
 });
 
 describe('WorkflowCanvas connection drop create', () => {
+  const sibling = { ...sourceNode, id: 'sibling' };
+  const group = {
+    id: 'g',
+    name: '组 1',
+    position: { x: 0, y: 0 },
+    width: 820,
+    height: 340,
+    nodeIds: [sibling.id, sourceNode.id],
+  };
+
+  it('已成组时从任一成员拖到空白处新建图片，按画布顺序携带整组', async () => {
+    const user = userEvent.setup();
+    const props = createProps({ nodes: [sourceNode, sibling], groups: [group] });
+    render(<WorkflowCanvas {...props} />);
+    dropConnectionOnPane(sibling);
+    await user.click(await screen.findByRole('menuitem', { name: '图生图' }));
+    expect(props.onAddConnectedGenerateNode).toHaveBeenCalledWith(
+      expect.objectContaining({
+        existingNodeId: sibling.id,
+        selectedSourceIds: [sourceNode.id, sibling.id],
+        role: 'content',
+      }),
+    );
+  });
+
+  it('节点主体投放使用起拖时的多选，优先于起点所在组，忽略隐藏节点', () => {
+    const other = { ...sourceNode, id: 'other', selected: true };
+    const props = createProps({
+      nodes: [
+        { ...sourceNode, selected: true },
+        sibling,
+        other,
+        { ...other, id: 'hidden', hidden: true },
+        { ...generateNode, selected: false },
+      ],
+      groups: [group],
+    });
+    const view = render(<WorkflowCanvas {...props} />);
+    const event = new MouseEvent('mouseup');
+    reactFlowMock.onConnectStart?.(event, {
+      nodeId: sourceNode.id,
+      handleId: 'output:image',
+      handleType: 'source',
+    });
+    view.rerender(
+      <WorkflowCanvas
+        {...props}
+        nodes={props.nodes.map((node) => ({ ...node, selected: false }))}
+      />,
+    );
+    reactFlowMock.onConnectEnd?.(event, { toNode: { id: generateNode.id } });
+    expect(props.onConnect).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        target: generateNode.id,
+        selectedSourceIds: [sourceNode.id, other.id],
+      }),
+    );
+  });
+
+  it('组内起拖放到视频端口，选择角色后仍带上其他成员', async () => {
+    const user = userEvent.setup();
+    const video: AssetFlowNode = {
+      ...generateNode,
+      type: 'video',
+      selected: false,
+      data: { ...generateNode.data, mediaType: 'video', videoMode: 'first_last_frame' },
+    };
+    const props = createProps({ nodes: [sourceNode, sibling, video], groups: [group] });
+    render(<WorkflowCanvas {...props} />);
+    const event = new MouseEvent('mouseup');
+    act(() => {
+      reactFlowMock.onConnectStart?.(event, {
+        nodeId: sibling.id,
+        handleId: 'output:image',
+        handleType: 'source',
+      });
+      (reactFlowMock.storeProps.onConnect as WorkflowCanvasProps['onConnect'])({
+        source: sibling.id,
+        sourceHandle: 'output:image',
+        target: video.id,
+        targetHandle: 'visual:left',
+      });
+      reactFlowMock.onConnectEnd?.(event, {
+        toHandle: { nodeId: video.id, id: 'visual:left', type: 'target' },
+        isValid: true,
+      });
+    });
+    expect(props.onConnect).not.toHaveBeenCalled();
+    await user.click(await screen.findByRole('menuitem', { name: /尾帧/ }));
+    expect(props.onConnect).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        targetHandle: 'input:lastFrame',
+        selectedSourceIds: [sourceNode.id, sibling.id],
+      }),
+    );
+  });
+
   function dropConnectionOnPane(
     node: AssetFlowNode,
     client = { x: 320, y: 210 },
@@ -4387,7 +4505,7 @@ describe('WorkflowCanvas 拖动左侧 x 与底部 y 全屏对齐虚线', () => {
     });
   });
 
-  it('多选操作条分别按横向和纵向触发排列', async () => {
+  it('多选操作条依次提供横向、纵向和五宫格排列，五宫格支持键盘触发', async () => {
     const user = userEvent.setup();
     const onArrangeSelection = vi.fn();
     const nodes = [
@@ -4404,11 +4522,22 @@ describe('WorkflowCanvas 拖动左侧 x 与底部 y 全屏对齐虚线', () => {
     );
 
     const toolbar = screen.getByRole('toolbar', { name: '多选节点操作' });
-    await user.click(within(toolbar).getByRole('button', { name: '横向排列' }));
-    await user.click(within(toolbar).getByRole('button', { name: '纵向排列' }));
-    expect(onArrangeSelection).toHaveBeenCalledTimes(2);
+    const buttons = within(toolbar);
+    const horizontal = buttons.getByRole('button', { name: '横向排列' });
+    const vertical = buttons.getByRole('button', { name: '纵向排列' });
+    const grid = buttons.getByRole('button', { name: '五宫格排列' });
+    expect(buttons.getAllByRole('button')).toEqual([horizontal, vertical, grid]);
+    expect(grid).toHaveAccessibleDescription('每行最多 5 个节点（可撤销）');
+    expect(grid.querySelector('svg')).toHaveAttribute('aria-hidden', 'true');
+
+    await user.click(horizontal);
+    await user.click(vertical);
+    grid.focus();
+    await user.keyboard('{Enter}');
+    expect(onArrangeSelection).toHaveBeenCalledTimes(3);
     expect(onArrangeSelection).toHaveBeenNthCalledWith(1, 'horizontal');
     expect(onArrangeSelection).toHaveBeenNthCalledWith(2, 'vertical');
+    expect(onArrangeSelection).toHaveBeenNthCalledWith(3, 'grid');
   });
 
   it('手动适配多选节点时按工具条底边预留顶部空间', async () => {

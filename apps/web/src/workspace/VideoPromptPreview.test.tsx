@@ -8,6 +8,7 @@ import { useState } from 'react';
 import type { ConnectedPromptAsset } from './connected-prompt-assets';
 import { NodeQuickEditor, type NodeQuickEditorProps } from './NodeQuickEditor';
 import type { VideoPromptReferenceContext } from './video-prompt-reference-labels';
+import { VideoPromptPreview } from './VideoPromptPreview';
 import { readInlinePrompt, selectInlinePrompt } from '../InlinePromptInput';
 
 function PreviewEditor({
@@ -216,6 +217,7 @@ describe('视频真实提示词入口', () => {
     expect(screen.getByText('0 字')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '真提示词' }));
     expect(screen.getByRole('status')).toHaveTextContent('输入框中暂无提示词');
+    expect(screen.queryByRole('button', { name: '复制完整提示词' })).not.toBeInTheDocument();
     rerender(<PreviewEditor nodeId="image" value="图片提示词" />);
     expect(screen.queryByRole('button', { name: '真提示词' })).not.toBeInTheDocument();
     expect(screen.getByText('5 字')).toBeInTheDocument();
@@ -245,6 +247,86 @@ describe('视频真实提示词入口', () => {
     fireEvent.click(screen.getByRole('button', { name: '真提示词' }));
     expect(screen.getByRole('alert')).toHaveTextContent('版本尚未确定');
     expect(screen.queryByLabelText('真实提示词正文')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '复制完整提示词' })).not.toBeInTheDocument();
+  });
+});
+
+describe('复制完整提示词', () => {
+  const draft: PromptDocument = {
+    version: 1,
+    blocks: [
+      { type: 'text', text: '镜头一\n\n' },
+      {
+        type: 'mention',
+        mentionId: 'hero',
+        assetId: 'hero',
+        assetVersion: 1,
+        mediaType: 'image',
+        label: 'hero',
+        inline: true,
+      },
+      { type: 'text', text: '转身\n镜头二' },
+    ],
+  };
+  const expected = '镜头一\n\n图1转身\n镜头二';
+
+  function openPreview(clipboard?: Clipboard['writeText']) {
+    vi.stubGlobal(
+      'navigator',
+      new Proxy(window.navigator, {
+        get(target, key) {
+          if (key === 'clipboard') return clipboard ? { writeText: clipboard } : undefined;
+          return Reflect.get(target, key, target);
+        },
+      }),
+    );
+    render(
+      <ConfigProvider theme={{ token: { motion: false } }}>
+        <VideoPromptPreview document={draft} context={{ modelAlias: 'wan3.0-video' }} />
+      </ConfigProvider>,
+    );
+    const trigger = screen.getByRole('button', { name: '真提示词' });
+    fireEvent.click(trigger);
+    const dialog = within(screen.getByRole('dialog', { name: '真实提示词' }));
+    const body = dialog.getByLabelText('真实提示词正文');
+    expect(body.textContent).toBe(expected);
+    return { trigger, dialog, body };
+  }
+
+  it('精确复制多行正文和引用编号，关闭后清除反馈', async () => {
+    const clipboard = vi.fn<Clipboard['writeText']>().mockResolvedValue();
+    const { trigger, dialog } = openPreview(clipboard);
+    fireEvent.click(dialog.getByRole('button', { name: '复制完整提示词' }));
+    expect(clipboard).toHaveBeenCalledExactlyOnceWith(expected);
+    expect(await dialog.findByText('已复制完整提示词。')).toBeInTheDocument();
+
+    fireEvent.click(dialog.getByRole('button', { name: '关闭真实提示词' }));
+    fireEvent.click(trigger);
+    const reopened = within(screen.getByRole('dialog', { name: '真实提示词' }));
+    expect(reopened.queryByText('已复制完整提示词。')).not.toBeInTheDocument();
+    expect(reopened.getByLabelText('真实提示词正文').textContent).toBe(expected);
+  });
+
+  it.each(['不可用', '拒绝'] as const)('剪贴板%s时选中正文并提示手动复制', async (state) => {
+    const clipboard =
+      state === '拒绝'
+        ? vi.fn<Clipboard['writeText']>().mockRejectedValue(new Error('剪贴板权限被拒绝'))
+        : undefined;
+    const { dialog, body } = openPreview(clipboard);
+    fireEvent.click(dialog.getByRole('button', { name: '复制完整提示词' }));
+    expect(await dialog.findByText(/已选中正文.*手动复制/)).toBeInTheDocument();
+    expect(dialog.queryByText('已复制完整提示词。')).not.toBeInTheDocument();
+    expect(body).toHaveFocus();
+    expect(window.getSelection()?.toString()).toBe(expected);
+  });
+
+  it.each([{ ctrlKey: true }, { metaKey: true }])('正文聚焦时全选仅包含正文 %o', (modifiers) => {
+    const { body } = openPreview();
+    body.focus();
+    expect(fireEvent.keyDown(body, { key: 'a', ...modifiers })).toBe(false);
+    const selection = window.getSelection()!;
+    expect(selection.toString()).toBe(expected);
+    expect(selection.getRangeAt(0).commonAncestorContainer).toBe(body);
   });
 });
 
