@@ -180,6 +180,8 @@ import {
   hydrateMissingReferenceAssetVersions,
 } from './workspace/reference-asset-versions';
 import { pruneDeletedAssets } from './workspace/deleted-assets';
+import type { ResourceMentionSelection } from './ResourceMentionEditor';
+import { connectSelectedMention } from './workspace/mention-connection';
 import { projectGenerationBatches } from './workspace/generation-batch-view';
 import {
   addNodeResourceReference,
@@ -5399,29 +5401,30 @@ function WorkspaceAppContent({
 
   /** 保存结构化提示词，并同步维护旧节点仍读取的纯文本派生字段。 */
   const updateSelectedPromptDocument = useCallback(
-    (document: PromptDocument, nodeId?: string) => {
+    (document: PromptDocument, nodeId?: string, selection?: ResourceMentionSelection) => {
       const targetNodeId = nodeId ?? effectiveSelectedNodeId;
       if (!targetNodeId) return;
+      const current = nodesRef.current.find((node) => node.id === targetNodeId);
+      if (!current || (selection && isNodeBusy(targetNodeId))) return;
       rememberHistory();
       canvasDirtyRef.current = true;
       const prompt = renderPromptDocument(document);
-      const current = nodesRef.current.find((node) => node.id === targetNodeId);
       const connectedAssets = collectConnectedPromptAssets(
         targetNodeId,
         nodesRef.current,
         edgesRef.current,
-        assets,
+        assetsRef.current,
       );
       /** 恢复已有连线或编辑既有提及不会增加输入，不因此切换模式或剪掉原有连线。 */
       const attachedIdentities = new Set(
-        (current?.data.resourceRefs ?? [])
+        (current.data.resourceRefs ?? [])
           .filter((reference) => reference.attached)
           .map((reference) => JSON.stringify([reference.assetId, reference.assetVersion])),
       );
       const hasNewResource = document.blocks.some(
         (block) =>
           block.type === 'mention' &&
-          !current?.data.promptDocument?.blocks.some(
+          !current.data.promptDocument?.blocks.some(
             (existing) =>
               existing.type === 'mention' &&
               existing.assetId === block.assetId &&
@@ -5433,31 +5436,70 @@ function WorkspaceAppContent({
           !attachedIdentities.has(JSON.stringify([block.assetId, block.assetVersion])),
       );
       const promoteOmni =
-        current?.data.mediaType === 'video' &&
+        current.data.mediaType === 'video' &&
         current.data.mode !== 'source' &&
+        (!selection || !current.data.videoMode) &&
         hasNewResource &&
         !['omni_reference', 'video_edit', 'video_extend'].includes(current.data.videoMode ?? '');
-      updateNodeDataAndMarkDownstreamStale(targetNodeId, (data) => ({
-        ...data,
+      const nextData = {
+        ...current.data,
         prompt: prompt || undefined,
         promptDocument: document,
-        resourceRefs: retainNodeResourceReferences(data, document, connectedAssets),
+        resourceRefs: retainNodeResourceReferences(current.data, document, connectedAssets),
         ...(promoteOmni ? { videoMode: 'omni_reference' as const } : {}),
-      }));
-      if (promoteOmni && current) {
-        pruneIncompatibleTargetEdges(targetNodeId, {
-          ...current.data,
-          prompt: prompt || undefined,
-          promptDocument: document,
-          videoMode: 'omni_reference',
-        });
+      };
+      // 只有用户在 @ 菜单里确认了具体资源才建线。普通编辑和旧文档回显不会补建节点。
+      if (
+        selection &&
+        current.data.mode !== 'source' &&
+        !current.data.imageEditSource &&
+        !connectedAssets.some(
+          (input) =>
+            input.id === selection.mention.assetId &&
+            input.assetVersion === selection.mention.assetVersion &&
+            input.mediaType === selection.mention.mediaType,
+        )
+      ) {
+        try {
+          if (deletedAssetIdsRef.current.has(selection.mention.assetId))
+            throw new Error('该资源已被删除');
+          const linked = connectSelectedMention(
+            { ...current, data: nextData },
+            nodesRef.current,
+            edgesRef.current,
+            assetsRef.current,
+            selection,
+            createNodeForAsset,
+          );
+          nodesRef.current = linked.nodes;
+          edgesRef.current = linked.edges;
+          setNodes(linked.nodes);
+          setEdges(linked.edges);
+          return;
+        } catch (error) {
+          // 保留刚编辑的正文，禁止在建线失败时留下孤立来源或改接其他版本。
+          setNotice({
+            kind: 'error',
+            message:
+              '已保留引用，无法自动连线：' +
+              (error instanceof Error && error.name === 'Error'
+                ? error.message
+                : '请检查资源和连线后重试'),
+          });
+        }
       }
+      updateNodeDataAndMarkDownstreamStale(targetNodeId, () => nextData);
+      if (promoteOmni) pruneIncompatibleTargetEdges(targetNodeId, nextData);
     },
     [
-      assets,
+      createNodeForAsset,
+      isNodeBusy,
       pruneIncompatibleTargetEdges,
       rememberHistory,
       effectiveSelectedNodeId,
+      setEdges,
+      setNodes,
+      setNotice,
       updateNodeDataAndMarkDownstreamStale,
     ],
   );

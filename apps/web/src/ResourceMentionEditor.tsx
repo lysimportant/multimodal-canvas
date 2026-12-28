@@ -86,6 +86,13 @@ import './resource-mention-hover.css';
 import './resource-mention-controls.css';
 import type { ProjectResourceSearch, ProjectResourceSearchPage } from './project-resource-search';
 
+/** 正文资源选择的具体版本及来源，随同一次文档变更提交。 */
+export type ResourceMentionSelection = {
+  mention: PromptMention;
+  sourceNodeId?: string;
+  projectAsset?: Asset;
+};
+
 /** 编辑器可接收的资源提及文档变更。 */
 export type ResourceMentionEditorProps = {
   /** 只读草稿观察，不触发持久化，供同一工具栏的提交正文预览使用。 */
@@ -126,7 +133,7 @@ export type ResourceMentionEditorProps = {
   /** 纯文本兼容回调；始终接收当前文档渲染后的文字。 */
   onChange?: (value: string) => void;
   /** 结构化文档回调；新引用能力应优先使用此回调持久化。 */
-  onDocumentChange?: (document: PromptDocument) => void;
+  onDocumentChange?: (document: PromptDocument, selection?: ResourceMentionSelection) => void;
   /** 资料选择窗口请求本地文件后，把文件收成可引用资源。 */
   onUploadResource?: (file: File) => Promise<Asset>;
   /** 上传或选择项目资源后独立保存参考资料；缺省时仅留在本地资料池，不插入正文。 */
@@ -169,6 +176,9 @@ type SearchEntry = {
   key: string;
   asset: ConnectedPromptAsset & Partial<Pick<Asset, 'metadata'>>;
   assetVersion?: number;
+  /** 保留目录原始记录，展示副本可能已经改写为固定版本地址。 */
+  projectAsset?: Asset;
+  sourceNodeId?: string;
   /** 节点范围优先展示目标引用别名；项目范围展示资源名称。 */
   name: string;
   aliases: string[];
@@ -336,7 +346,11 @@ export function ResourceMentionEditor({
     (
       nextText: string,
       nextRanges: MentionRange[],
-      options?: { recordHistory?: boolean; capturePool?: boolean },
+      options?: {
+        recordHistory?: boolean;
+        capturePool?: boolean;
+        selection?: ResourceMentionSelection;
+      },
     ) => {
       const normalizedRanges = normalizeRanges(nextText, nextRanges);
       const previous = {
@@ -360,7 +374,8 @@ export function ResourceMentionEditor({
       pendingLocalSignatureRef.current = documentSignature(document, nextText);
       setRetainedMentions((current) => retainMentionPool(current, normalizedRanges));
       onChange?.(renderPromptDocument(document));
-      onDocumentChange?.(document);
+      if (options?.selection) onDocumentChange?.(document, options.selection);
+      else onDocumentChange?.(document);
     },
     [onChange, onDocumentChange],
   );
@@ -915,9 +930,17 @@ export function ResourceMentionEditor({
   }, [activeIndex, query, mediaFilter, projectPageNumber]);
 
   const selectMention = useCallback(
-    (entry: SearchEntry) => {
+    (entry: SearchEntry, explicitSelection = false) => {
       if (disabled || entry.unavailableReason) return;
       const { asset, assetVersion } = entry;
+      const selectionFor = (mention: PromptMention) =>
+        explicitSelection && pendingDropAssetId === null
+          ? {
+              mention,
+              ...(entry.sourceNodeId ? { sourceNodeId: entry.sourceNodeId } : {}),
+              ...(entry.projectAsset ? { projectAsset: entry.projectAsset } : {}),
+            }
+          : undefined;
       const replacing = replaceMentionId
         ? rangesRef.current.find((range) => range.mention.mentionId === replaceMentionId)
         : undefined;
@@ -968,7 +991,7 @@ export function ResourceMentionEditor({
         caretRef.current = replacing.start + nextToken.length;
         const expectedText = nextText;
         const expectedCaret = caretRef.current;
-        commitState(nextText, nextRanges);
+        commitState(nextText, nextRanges, { selection: selectionFor(nextMentionNamed) });
         setReplaceMentionId(null);
         setPendingDropAssetId(null);
         setTrigger(null);
@@ -1022,7 +1045,7 @@ export function ResourceMentionEditor({
       caretRef.current = nextStart + token.length;
       const expectedText = nextText;
       const expectedCaret = caretRef.current;
-      commitState(nextText, nextRanges);
+      commitState(nextText, nextRanges, { selection: selectionFor(mention) });
       setTrigger(null);
       setPendingDropAssetId(null);
       setActiveIndex(0);
@@ -1033,7 +1056,7 @@ export function ResourceMentionEditor({
         control.setSelectionRange(expectedCaret, expectedCaret);
       });
     },
-    [commitState, replaceMentionId, trigger, nodeSearchEntries, connectedAssets, disabled],
+    [commitState, replaceMentionId, trigger, nodeSearchEntries, pendingDropAssetId, disabled],
   );
 
   /** 上传和项目目录选择共用冻结版本的资料保存，不改变正文或引用原子。 */
@@ -1361,7 +1384,7 @@ export function ResourceMentionEditor({
       }
       if (event.key === 'Enter' && !event.shiftKey && searchEntries.length > 0) {
         event.preventDefault();
-        selectMention(searchEntries[activeIndex % searchEntries.length]);
+        selectMention(searchEntries[activeIndex % searchEntries.length], true);
       }
     },
     [
@@ -1395,7 +1418,7 @@ export function ResourceMentionEditor({
         event.preventDefault();
         event.stopPropagation();
         const entry = searchEntries[activeIndex];
-        if (entry) selectMention(entry);
+        if (entry) selectMention(entry, true);
       }
     },
     [activeIndex, searchEntries, selectMention],
@@ -1698,7 +1721,7 @@ export function ResourceMentionEditor({
       key={entry.key}
       disabled={Boolean(entry.unavailableReason)}
       onMouseDown={(event) => event.preventDefault()}
-      onClick={() => selectMention(entry)}
+      onClick={() => selectMention(entry, true)}
     >
       {entry.unavailableReason ? (
         <MentionMediaIcon mediaType={entry.asset.mediaType} />
@@ -2678,6 +2701,7 @@ function collectCanvasSearchEntries(
           : {}),
       },
       assetVersion: item.assetVersion,
+      sourceNodeId: item.sourceNodeId,
       name,
       aliases: [...new Set([name, item.name])],
       ...(item.versionUnavailable ? { unavailableReason: '版本不可用' } : {}),
@@ -2693,6 +2717,7 @@ function projectSearchEntry(asset: Asset): SearchEntry {
     key: resourceIdentity(asset.id, assetVersion),
     asset: versionedPreviewAsset(asset, assetVersion),
     assetVersion,
+    projectAsset: asset,
     name: asset.name,
     aliases: [asset.name],
   };
@@ -2730,6 +2755,7 @@ function collectNodeSearchEntries(
     const previous = entries.get(entry.key);
     entries.set(entry.key, {
       ...(previous ?? entry),
+      sourceNodeId: previous?.sourceNodeId ?? entry.sourceNodeId,
       name: refs[0]?.name ?? previous?.name ?? entry.name,
       aliases: [
         ...new Set([
@@ -2783,6 +2809,7 @@ function collectNodeSearchEntries(
         tags: [...new Set([...(catalog?.tags ?? []), ...(connected?.tags ?? [])])],
       },
       assetVersion: mention.assetVersion,
+      sourceNodeId: connected?.sourceNodeId,
       name: connected?.referenceName ?? mentionDisplayName(mention),
       aliases: [mention.label, mentionDisplayName(mention), connected?.referenceName ?? ''],
       unavailableReason: connected?.versionUnavailable
@@ -2806,6 +2833,7 @@ function collectNodeSearchEntries(
           : {}),
       },
       assetVersion: connected.assetVersion,
+      sourceNodeId: connected.sourceNodeId,
       name,
       aliases: [name, connected.name],
       unavailableReason: connected.versionUnavailable

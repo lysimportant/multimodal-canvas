@@ -1225,14 +1225,10 @@ export function AssetNode({
   /** 选区模式和隐藏悬浮栏保持固定视口快照，不因 hover、focus 或 selected 以外的状态恢复逐帧测量。 */
   const controlsVisible =
     !selectionMode &&
-    (mobile ? renderDetail === 'full' : Boolean(focusWithin || selected)) &&
+    (mobile ? renderDetail === 'full' : Boolean(hovered || focusWithin || selected)) &&
     !batchView?.hidden;
   const mjHoverZoomActive =
-    !selectionMode &&
-    !mobile &&
-    !batchView?.hidden &&
-    data.mediaType === 'image' &&
-    Boolean(hovered || mjCardMenuOpen);
+    !selectionMode && !mobile && !batchView?.hidden && data.mediaType === 'image' && mjCardMenuOpen;
   useEffect(() => {
     if (!controlsVisible && mjMenuOpen) setMjMenuOpen(false);
   }, [controlsVisible, mjMenuOpen]);
@@ -2158,6 +2154,7 @@ export function AssetNode({
       data-batch-root={batchView?.rootNodeId}
       data-render-detail={renderDetail}
       data-selection-mode={selectionMode}
+      data-toolbar-hovered={(hovered && !mobile && controlsVisible) || undefined}
       data-preview-fitted={horizontallyFitted || verticallyFitted || undefined}
       data-preview-compact-controls={compactVideoControls || undefined}
       style={
@@ -2658,9 +2655,15 @@ export function AssetNode({
                   className="flow-node-action-button nodrag nopan nowheel"
                   data-node-action="trim-audio"
                   disabled={!trimAsset || writingDisabled || presentationState !== 'preview'}
-                  aria-label="裁剪音频"
+                  aria-label={activeTrim ? '退出裁剪' : '裁剪音频'}
                   aria-expanded={Boolean(activeTrim)}
-                  title={trimAsset ? '试听并将选段保存为新音频节点' : '暂无可裁剪的音频版本'}
+                  title={
+                    activeTrim
+                      ? '关闭音频裁剪'
+                      : trimAsset
+                        ? '试听并将选段保存为新音频节点'
+                        : '暂无可裁剪的音频版本'
+                  }
                   onPointerDown={(event) => event.stopPropagation()}
                   onClick={(event) => {
                     event.stopPropagation();
@@ -2673,7 +2676,9 @@ export function AssetNode({
                   }}
                 >
                   <Scissors size={18} aria-hidden="true" />
-                  <NodeFloatingActionLabel>裁剪音频</NodeFloatingActionLabel>
+                  <NodeFloatingActionLabel>
+                    {activeTrim ? '退出裁剪' : '裁剪音频'}
+                  </NodeFloatingActionLabel>
                 </NodeFloatingActionButton>
               )}
               {splitAsset && splitImage && (
@@ -3493,22 +3498,13 @@ export function AssetNode({
               : undefined
           }
         >
-          {activeTrim && (
-            <div className="audio-trim-header">
-              <strong>裁剪音频</strong>
-              <Button
-                type="button"
-                size="icon"
-                variant="ghost"
-                aria-label="关闭音频裁剪"
-                onClick={closeTrim}
-              >
-                <X size={16} aria-hidden="true" />
-              </Button>
-            </div>
-          )}
+          {/* 已固定版本的音频沿用原播放器，避免补写 latestVersion 导致重新挂载和重置进度。 */}
           <AssetPreview
-            asset={activeTrim ?? previewAsset}
+            asset={
+              activeTrim && activeTrim.contentUrl !== previewAsset.contentUrl
+                ? activeTrim
+                : previewAsset
+            }
             downloadNode={downloadNode}
             inlineVideoControls={data.mediaType === 'video'}
             preferOriginalVideo={

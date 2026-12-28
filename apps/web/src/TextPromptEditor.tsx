@@ -51,7 +51,7 @@ type TextPromptEditorProps = {
   /** 父层原子保存连线别名和正文引用，不重命名源资源。 */
   onConnectedResourceRename?: (assetId: string, name: string, assetVersion?: number) => void;
   /** 结构化文档保存回调。 */
-  onDocumentChange?: (document: PromptDocument) => void;
+  onDocumentChange?: ResourceMentionEditorProps['onDocumentChange'];
   /** 提示词资源条点击上传后，把本地文件收成项目资源。 */
   onUploadResource?: (file: File) => Promise<Asset>;
   /** 上传完成只添加独立资料，不把资源原子或名称写入正文。 */

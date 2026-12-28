@@ -382,6 +382,40 @@ describe('ResourcePanel search input', () => {
     expect(screen.queryByRole('heading', { name: '项目资源' })).not.toBeInTheDocument();
   });
 
+  it('快捷分类按全部、图片、视频、音频、文字排列，仅由父级筛选状态决定按下项', async () => {
+    const user = userEvent.setup();
+    const props = panelProps({
+      activeFilter: 'video',
+      query: '参考',
+      pagination: paginationProps({ page: 2, total: 61 }),
+    });
+    const { rerender } = render(<ResourcePanel {...props} />);
+    const filters = within(screen.getByRole('group', { name: '资源分类' }));
+    expect(filters.getAllByRole('button')).toEqual(
+      ['全部', '图片', '视频', '音频', '文字'].map((name) => filters.getByRole('button', { name })),
+    );
+    expect(filters.getAllByRole('button', { pressed: true })).toEqual([
+      filters.getByRole('button', { name: '视频' }),
+    ]);
+
+    await user.click(filters.getByRole('button', { name: '视频' }));
+    expect(props.onFilterChange).not.toHaveBeenCalled();
+    await user.tab();
+    expect(filters.getByRole('button', { name: '音频' })).toHaveFocus();
+    await user.keyboard(' ');
+    expect(props.onFilterChange).toHaveBeenCalledExactlyOnceWith('audio');
+    expect(filters.getByRole('button', { name: '视频', pressed: true })).toBeInTheDocument();
+    expect(filters.getByRole('button', { name: '音频', pressed: false })).toBeInTheDocument();
+    expect(screen.getByRole('searchbox')).toHaveValue('参考');
+    expect(props.onQueryChange).not.toHaveBeenCalled();
+    expect(props.pagination?.onPageChange).not.toHaveBeenCalled();
+
+    rerender(<ResourcePanel {...props} activeFilter="audio" />);
+    expect(filters.getAllByRole('button', { pressed: true })).toEqual([
+      filters.getByRole('button', { name: '音频' }),
+    ]);
+  });
+
   it('无边框分类入口仍可通过键盘打开、切换并返回焦点', async () => {
     const user = userEvent.setup();
     render(<ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed />);
@@ -461,9 +495,18 @@ describe('ResourcePanel search input', () => {
 
     await user.click(screen.getByRole('combobox', { name: '资源类型' }));
     await user.click(screen.getByRole('option', { name: '图片（1）' }));
+    const filters = within(screen.getByRole('group', { name: '资源分类' }));
+    expect(filters.getByRole('button', { name: '图片', pressed: true })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '预览 图片参考' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '预览 中文参考素材' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '归档 图片参考' })).not.toBeInTheDocument();
+
+    await user.click(filters.getByRole('button', { name: '文字' }));
+    expect(filters.getByRole('button', { name: '文字', pressed: true })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '预览 中文参考素材' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '预览 图片参考' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('combobox', { name: '资源类型' }));
+    expect(screen.getByRole('option', { name: '文字（2）', selected: true })).toBeInTheDocument();
   });
 });
 
@@ -482,6 +525,9 @@ describe('ResourcePanel 自动收起抽屉', () => {
     expect(screen.getByRole('button', { name: '上传资源' })).toBeEnabled();
     expect(screen.getByRole('button', { name: '查看已归档资源' })).toBeInTheDocument();
     expect(screen.getByPlaceholderText('搜索资源')).toBeInTheDocument();
+    expect(
+      within(screen.getByRole('group', { name: '资源分类' })).getAllByRole('button'),
+    ).toHaveLength(5);
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(toggle).toHaveAttribute('aria-pressed', 'false');
     expect(toggle.querySelector('.lucide-chevron-down')).toBeInTheDocument();

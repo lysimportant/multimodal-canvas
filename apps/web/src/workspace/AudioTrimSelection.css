@@ -1,60 +1,14 @@
-.react-flow__node-audio:has(> .flow-asset-node[data-media-type='audio'] > .audio-trim-active) {
-  height: auto !important;
-}
-
-.flow-asset-node[data-media-type='audio']:has(> .audio-trim-active) {
-  height: auto;
-  min-height: 0;
-}
-
-.flow-asset-node[data-media-type='audio'] .audio-trim-active {
-  contain: none;
-  display: grid;
-  flex: 0 0 auto;
-  gap: 2px;
-  min-width: 0;
+.audio-trim-active {
   outline: none;
 }
 
-.audio-trim-header,
-.audio-trim-preview-actions,
-.audio-trim-footer {
-  align-items: center;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.audio-trim-header {
-  color: var(--mc-text-strong);
-  font-size: 13px;
-  justify-content: space-between;
-  padding-inline: 4px;
-}
-
-.audio-trim-header > button.ant-btn {
-  height: 24px;
-  min-width: 24px;
-  width: 24px;
+/* 波形外层保留普通播放时的排布，为下方浮动操作条开放裁切区域。 */
+.artifact-preview-audio-shell:has(.audio-waveform.is-trimming) {
+  overflow: visible;
 }
 
 .audio-waveform.is-trimming {
-  display: grid;
-  grid-template-columns: 34px minmax(0, 1fr);
-  height: auto;
-  padding: 8px 12px;
-}
-
-.audio-waveform.is-trimming .audio-waveform-body {
-  height: 34px;
-  margin-bottom: 13px;
-  margin-inline: 7px;
-  min-width: 0;
-}
-
-.audio-waveform.is-trimming .artifact-preview-playback-error {
-  grid-column: 1 / -1;
-  position: static;
+  position: relative;
 }
 
 .audio-trim-range {
@@ -118,14 +72,22 @@
 }
 
 .audio-trim-selection {
-  border-top: 1px solid var(--mc-border);
+  background: var(--mc-surface);
+  border: 1px solid var(--mc-border);
+  border-radius: 10px;
+  box-shadow: 0 4px 12px var(--mc-shadow);
+  box-sizing: border-box;
   color: var(--mc-text);
   display: grid;
   font-size: 12px;
   gap: 4px;
-  grid-column: 1 / -1;
+  inset-block-start: 100%;
+  inset-inline: -1px;
   min-width: 0;
-  padding-top: 5px;
+  padding: 6px;
+  pointer-events: auto;
+  position: absolute;
+  z-index: 4;
 }
 
 .audio-trim-selection p {
@@ -138,9 +100,10 @@
 }
 
 .audio-trim-time-fields {
+  align-items: start;
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
+  gap: 4px;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
 }
 
 .audio-trim-time-fields > label {
@@ -149,22 +112,35 @@
   min-width: 0;
 }
 
+.audio-trim-loading {
+  grid-column: 1 / 3;
+  min-width: 0;
+}
+
 .audio-trim-time-fields input.ant-input,
 .audio-trim-selection button.ant-btn {
   font-size: 12px;
-  height: 28px;
-  padding-inline: 7px;
+  height: 24px;
+  max-width: 100%;
+  min-width: 0;
+  padding-inline: 6px;
+}
+
+.audio-trim-selection button.ant-btn-icon-only {
+  flex: 0 0 24px;
+  padding: 0;
+  width: 24px;
 }
 
 .audio-trim-length,
-.audio-trim-footer [role='status'] {
+.audio-trim-selection [role='status'] {
   color: var(--mc-text-muted);
 }
 
 .audio-trim-footer {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
   justify-content: flex-end;
-}
-
-.audio-trim-footer [role='status'] {
-  margin-inline-end: auto;
 }

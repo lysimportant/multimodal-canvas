@@ -1,4 +1,4 @@
-import { Pause, Play } from 'lucide-react';
+import { Pause, Play, RotateCcw, X } from 'lucide-react';
 import { useLayoutEffect, useRef, useState, type PointerEvent, type RefObject } from 'react';
 import { Button, Input } from '@multimodal-canvas/ui';
 import './AudioTrimSelection.css';
@@ -284,10 +284,10 @@ export function useAudioTrimSelection(
   );
 
   const fields = controls && (
-    <div className="audio-trim-selection">
-      {ready ? (
-        <>
-          <div className="audio-trim-time-fields">
+    <div className="audio-trim-selection nodrag nopan nowheel">
+      <div className="audio-trim-time-fields">
+        {ready ? (
+          <>
             <label>
               开始（秒）
               <Input
@@ -316,14 +316,46 @@ export function useAudioTrimSelection(
                 onChange={(event) => editRange(startText, event.currentTarget.value)}
               />
             </label>
+          </>
+        ) : metadataLoaded ? (
+          <div className="audio-trim-loading">
+            <p role="alert">无法读取有效的音频时长，请检查素材后重试。</p>
+            <Button type="button" onClick={onRetry}>
+              重新加载
+            </Button>
           </div>
-          <p className="audio-trim-length">
-            选段时长 {range ? `${seconds(range.endMs - range.startMs)} 秒` : '—'}
+        ) : (
+          <p className="audio-trim-loading" role="status">
+            正在加载音频…
           </p>
-          {rangeError && <p role="alert">{rangeError}</p>}
-          <div className="audio-trim-preview-actions">
+        )}
+        <Button
+          type="button"
+          size="icon"
+          variant="ghost"
+          aria-label="关闭音频裁剪"
+          title="关闭音频裁剪"
+          onClick={controls.onCancel}
+        >
+          <X size={15} aria-hidden="true" />
+        </Button>
+      </div>
+      {ready && (
+        <p className="audio-trim-length">
+          选段时长 {range ? `${seconds(range.endMs - range.startMs)} 秒` : '—'}
+        </p>
+      )}
+      {rangeError && <p role="alert">{rangeError}</p>}
+      {actionError && <p role="alert">{actionError}</p>}
+      {saving && <p role="status">正在保存音频选段…</p>}
+      <footer className="audio-trim-footer">
+        {ready && (
+          <>
             <Button
               type="button"
+              size="icon"
+              aria-label={playing ? '停止试听' : '试听选段'}
+              title={playing ? '停止试听' : '试听选段'}
               disabled={!range || saving}
               onClick={() => range && void togglePreview(range)}
             >
@@ -332,31 +364,20 @@ export function useAudioTrimSelection(
               ) : (
                 <Play size={15} aria-hidden="true" />
               )}
-              {playing ? '停止试听' : '试听选段'}
             </Button>
             <Button
               type="button"
+              size="icon"
               variant="ghost"
+              aria-label="重置"
+              title="重置"
               disabled={saving}
               onClick={() => selectRange(0, durationMs)}
             >
-              重置
+              <RotateCcw size={15} aria-hidden="true" />
             </Button>
-          </div>
-        </>
-      ) : metadataLoaded ? (
-        <div className="audio-trim-preview-actions">
-          <p role="alert">无法读取有效的音频时长，请检查素材后重试。</p>
-          <Button type="button" onClick={onRetry}>
-            重新加载
-          </Button>
-        </div>
-      ) : (
-        <p role="status">正在加载音频…</p>
-      )}
-      {actionError && <p role="alert">{actionError}</p>}
-      <footer className="audio-trim-footer">
-        {saving && <span role="status">正在保存音频选段…</span>}
+          </>
+        )}
         <Button type="button" onClick={controls.onCancel}>
           取消
         </Button>

@@ -35,43 +35,9 @@ body:has(.artifact-preview-viewer-backdrop)
   animation-play-state: paused;
 }
 
-/* 拖动、平移、窗口切后台或打开大图预览弹窗期间，同步暂停卡片波浪和加载旋转动画，节省 GPU 合成开销。 */
-.canvas-area:is(.is-node-dragging, .is-viewport-moving, .is-window-inactive)
-  :is(
-    .flow-node-runtime-state:not(.is-error),
-    .artifact-preview-loading,
-    .artifact-preview-text-pending,
-    .artifact-preview-file-pending,
-    .artifact-preview-image-state
-  )::before,
-.canvas-area:is(.is-node-dragging, .is-viewport-moving, .is-window-inactive)
-  :is(
-    .flow-node-runtime-state:not(.is-error),
-    .artifact-preview-loading,
-    .artifact-preview-text-pending,
-    .artifact-preview-file-pending,
-    .artifact-preview-image-state
-  )::after,
+/* 拖动、平移、窗口切后台或打开大图预览弹窗期间暂停画布内的加载动画。 */
 .canvas-area:is(.is-node-dragging, .is-viewport-moving, .is-window-inactive)
   :is(.spin, .node-duration-spinner),
-body:has(.artifact-preview-viewer-backdrop)
-  .canvas-area
-  :is(
-    .flow-node-runtime-state:not(.is-error),
-    .artifact-preview-loading,
-    .artifact-preview-text-pending,
-    .artifact-preview-file-pending,
-    .artifact-preview-image-state
-  )::before,
-body:has(.artifact-preview-viewer-backdrop)
-  .canvas-area
-  :is(
-    .flow-node-runtime-state:not(.is-error),
-    .artifact-preview-loading,
-    .artifact-preview-text-pending,
-    .artifact-preview-file-pending,
-    .artifact-preview-image-state
-  )::after,
 body:has(.artifact-preview-viewer-backdrop) .canvas-area :is(.spin, .node-duration-spinner) {
   animation-play-state: paused;
 }

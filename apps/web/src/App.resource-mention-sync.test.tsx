@@ -52,7 +52,9 @@ vi.mock('./workspace/WorkflowCanvas', () => ({
         referencePickActive={referencePickActive}
         onReferencePickToggle={() => setReferencePickActive((active) => !active)}
         onUploadResource={props.onUploadResource}
-        onDocumentChange={(document) => props.onPromptDocumentChange?.(document, target.id)}
+        onDocumentChange={(document, selection) =>
+          props.onPromptDocumentChange?.(document, target.id, selection)
+        }
         ariaLabel="提示词"
       />
     ) : null;
@@ -1142,6 +1144,113 @@ describe('选区资源新建节点', () => {
     act(() => view.canvas!.onAddGenerateNode('text', { x: 760, y: 0 }));
     expect(view.canvas!.nodes.filter((node) => node.selected)).toEqual([view.canvas!.nodes.at(-1)]);
     expect(view.canvas!.nodes.at(-1)?.data.promptDocument).toBeUndefined();
+  });
+});
+
+describe('在提示词中直接 @ 资源', () => {
+  const picked: PromptMention = {
+    type: 'mention',
+    mentionId: 'picked-image',
+    label: image.name,
+    assetId: image.id,
+    assetVersion: 9,
+    mediaType: 'image',
+  };
+  const prompt: PromptDocument = { version: 1, blocks: [picked] };
+
+  it('项目资源补建固定版本来源，连线、引用和正文一起撤销重做，原首尾帧保持不变', async () => {
+    restoreLegacyCanvas();
+    await openLegacyEditor();
+    const before = structuredClone(view.canvas!.nodes[2].data);
+    const edges = structuredClone(view.canvas!.edges);
+    act(() =>
+      view.canvas!.onPromptDocumentChange!(prompt, 'video-target', {
+        mention: picked,
+        projectAsset: image,
+      }),
+    );
+    const source = view.canvas!.nodes[3];
+    expect(source.data).toMatchObject({
+      mode: 'source',
+      assetId: image.id,
+      contentUrl: image.contentUrl,
+    });
+    expect(view.canvas!.edges).toEqual([
+      ...edges,
+      expect.objectContaining({
+        source: source.id,
+        target: 'video-target',
+        targetHandle: 'input:referenceImage',
+      }),
+    ]);
+    const after = view.canvas!.nodes[2].data;
+    expect(after.videoMode).toBe('first_last_frame');
+    expect(after.promptDocument).toEqual(prompt);
+    expect(after.resourceRefs).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ assetId: image.id, assetVersion: 1 }),
+        expect.objectContaining({
+          id: createConnectedResourceReferenceId(source.id, image.id),
+          assetId: image.id,
+          assetVersion: 9,
+          attached: true,
+        }),
+      ]),
+    );
+    act(() => view.canvas!.onUndoCanvas!());
+    expect(view.canvas!.nodes).toHaveLength(3);
+    expect(view.canvas!.nodes[2].data).toEqual(before);
+    expect(view.canvas!.edges).toEqual(edges);
+    act(() => view.canvas!.onRedoCanvas!());
+    expect(view.canvas!.nodes[3].id).toBe(source.id);
+    expect(view.canvas!.nodes[2].data).toEqual(after);
+    await waitFor(() => expect(canvas.edges).toHaveLength(3));
+    expect(canvas.nodes[2].data.promptDocument).toEqual(prompt);
+    expect(canvas.edges[2].sourceNodeId).toBe(source.id);
+  });
+
+  it('选择生成结果按画布的 v1 复用，目录 v9 不能改变来源，同次重选不重复建线', async () => {
+    restoreLegacyCanvas();
+    canvas.edges = [];
+    canvas.nodes[2].data = initialCanvas().nodes[2].data;
+    await openLegacyEditor();
+    const mention = { ...picked, assetVersion: 1 };
+    const change = view.canvas!.onPromptDocumentChange!;
+    const selection = { mention, sourceNodeId: 'image-node-six' };
+    act(() => {
+      change({ version: 1, blocks: [mention] }, 'video-target', selection);
+      const repeated = { ...mention, mentionId: 'repeat' };
+      change({ version: 1, blocks: [mention, repeated] }, 'video-target', {
+        ...selection,
+        mention: repeated,
+      });
+    });
+    expect(view.canvas!.nodes).toHaveLength(3);
+    expect(view.canvas!.edges).toEqual([
+      expect.objectContaining({ source: 'image-node-six', target: 'video-target' }),
+    ]);
+    const references = view.canvas!.nodes[2].data.resourceRefs!;
+    expect(references.filter((item) => item.assetId === image.id)).toEqual([
+      expect.objectContaining({ assetVersion: 1, attached: true }),
+    ]);
+    await waitFor(() => expect(canvas.edges).toHaveLength(1));
+    expect(canvas.nodes[2].data.promptDocument?.blocks).toHaveLength(2);
+  });
+
+  it('来源已换版本时只保留所选正文，不误接新版或留下孤立节点', async () => {
+    restoreLegacyCanvas();
+    await openLegacyEditor();
+    const edges = structuredClone(view.canvas!.edges);
+    act(() =>
+      view.canvas!.onPromptDocumentChange!(prompt, 'video-target', {
+        mention: picked,
+        sourceNodeId: 'image-node-six',
+      }),
+    );
+    expect(view.canvas!.nodes).toHaveLength(3);
+    expect(view.canvas!.edges).toEqual(edges);
+    expect(view.canvas!.nodes[2].data.promptDocument).toEqual(prompt);
+    expect(screen.getByText(/已保留引用，无法自动连线.*所选来源已变化/)).toBeInTheDocument();
   });
 });
 

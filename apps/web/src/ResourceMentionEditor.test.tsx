@@ -14,6 +14,7 @@ import { Dialog, DialogContent, DialogTitle, Button } from '@multimodal-canvas/u
 
 import { ResourceMentionEditor } from './ResourceMentionEditor';
 import { INLINE_REFERENCE, readInlinePrompt, selectInlinePrompt } from './InlinePromptInput';
+import type { ProjectResourceSearch } from './project-resource-search';
 import { ASSET_DRAG_TYPE } from './workspace/contracts';
 
 type PromptEditorElement = HTMLElement;
@@ -287,6 +288,7 @@ describe('ResourceMentionEditor', () => {
             referenceName: '画布图片',
             mediaType: 'image',
             assetVersion: 4,
+            sourceNodeId: 'canvas-source-v4',
           },
         ]}
         assets={[imageAsset, audioAsset]}
@@ -308,6 +310,23 @@ describe('ResourceMentionEditor', () => {
       type: 'mention',
       assetId: imageAsset.id,
       assetVersion: 3,
+    });
+    await user.clear(currentPromptEditor());
+    await user.type(currentPromptEditor(), '@');
+    // 已选项目图会进入节点资料池，第二次打开时按名称选中画布来源，不依赖旧排序。
+    await user.type(screen.getByRole('searchbox', { name: '搜索资源' }), '画布图片');
+    expect(screen.getAllByRole('option')).toHaveLength(1);
+    expect(screen.getByRole('option', { name: /画布图片.*v4/ })).toBeInTheDocument();
+    onDocumentChange.mockClear();
+    await user.keyboard('{Enter}');
+    expect(onDocumentChange.mock.lastCall?.[0].blocks[0]).toMatchObject({
+      type: 'mention',
+      assetId: 'canvas-img',
+      assetVersion: 4,
+    });
+    expect(onDocumentChange).toHaveBeenCalledExactlyOnceWith(onDocumentChange.mock.lastCall?.[0], {
+      mention: onDocumentChange.mock.lastCall?.[0].blocks[0],
+      sourceNodeId: 'canvas-source-v4',
     });
     await user.clear(currentPromptEditor());
     await user.type(currentPromptEditor(), '@');
@@ -833,6 +852,8 @@ describe('ResourceMentionEditor', () => {
     const search = screen.getByRole('searchbox', { name: '搜索资源' });
     search.focus();
     expect(screen.getByRole('option', { name: /产品图/ })).toBeInTheDocument();
+    expect(onDocumentChange.mock.calls.every((call) => call.length === 1)).toBe(true);
+    onDocumentChange.mockClear();
     await user.keyboard('{Enter}');
 
     const currentEditor = currentPromptEditor();
@@ -849,7 +870,54 @@ describe('ResourceMentionEditor', () => {
         assetVersion: 3,
       }),
     ]);
+    expect(onDocumentChange).toHaveBeenCalledExactlyOnceWith(document, {
+      mention: document.blocks[1],
+      projectAsset: imageAsset,
+    });
     expect(onChange).toHaveBeenLastCalledWith('生成 ');
+  });
+
+  it('显式选择服务端后续页资源时回传目录原始记录和冻结版本', async () => {
+    const user = userEvent.setup();
+    const onDocumentChange = vi.fn();
+    const remote = {
+      ...imageAsset,
+      id: 'remote-image',
+      name: '页外参考图',
+      contentUrl: '/v1/assets/remote-image/content',
+      latestVersion: 7,
+    } satisfies Asset;
+    const search = vi.fn<ProjectResourceSearch>(async ({ page }) => ({
+      assets: page === 2 ? [remote] : [imageAsset],
+      total: 2,
+      page,
+      pageSize: 1,
+    }));
+    render(
+      <ResourceMentionEditor
+        nodeId="remote-search"
+        assets={[imageAsset]}
+        onSearchProjectResources={search}
+        onDocumentChange={onDocumentChange}
+        ariaLabel="提示词"
+      />,
+    );
+
+    await user.type(screen.getByRole('textbox', { name: '提示词' }), '@');
+    await user.type(screen.getByRole('searchbox', { name: '搜索资源' }), '参考');
+    await user.click(await screen.findByRole('button', { name: '下一页项目资源' }));
+    const option = await screen.findByRole('option', { name: /页外参考图.*v7/ });
+    expect(search).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2 }));
+    onDocumentChange.mockClear();
+    await user.click(option);
+
+    const document = onDocumentChange.mock.lastCall?.[0] as PromptDocument;
+    expect(document.blocks[0]).toMatchObject({ assetId: remote.id, assetVersion: 7 });
+    expect(onDocumentChange).toHaveBeenCalledExactlyOnceWith(document, {
+      mention: document.blocks[0],
+      projectAsset: remote,
+    });
+    expect(onDocumentChange.mock.lastCall?.[1].projectAsset).toBe(remote);
   });
 
   it('优先使用资源索引的 latestVersion，并兼容旧 metadata.version', async () => {
@@ -1851,6 +1919,7 @@ describe('ResourceMentionEditor', () => {
 
     await user.click(screen.getByRole('option', { name: /产品图/ }));
     expectEditorValue(currentPromptEditor(), `海报 ${INLINE_REFERENCE}`);
+    expect(onDocumentChange.mock.lastCall).toHaveLength(1);
     expect(screen.getByRole('article')).toBeInTheDocument();
     expect(onDocumentChange.mock.lastCall?.[0].blocks[1]).toMatchObject({
       type: 'mention',
@@ -1881,10 +1950,12 @@ describe('ResourceMentionEditor', () => {
 
     fireEvent.keyDown(currentPromptEditor(), { key: 'z', ctrlKey: true });
     expectEditorValue(currentPromptEditor(), '@');
+    expect(onDocumentChange.mock.lastCall).toHaveLength(1);
     expect(screen.getByRole('article')).toBeInTheDocument();
 
     fireEvent.keyDown(currentPromptEditor(), { key: 'y', ctrlKey: true });
     expectEditorValue(currentPromptEditor(), INLINE_REFERENCE);
+    expect(onDocumentChange.mock.lastCall).toHaveLength(1);
     expect(screen.getByRole('article')).toBeInTheDocument();
     expect(onDocumentChange.mock.lastCall?.[0].blocks[0]).toEqual(insertedMention);
   });
@@ -1945,6 +2016,7 @@ describe('ResourceMentionEditor', () => {
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '预览并命名 旧资源' }));
     await user.click(screen.getByRole('button', { name: '更换资源' }));
+    onDocumentChange.mockClear();
     await user.click(screen.getByRole('option', { name: /产品图/ }));
 
     const mention = onDocumentChange.mock.lastCall?.[0].blocks.find(
@@ -1960,6 +2032,10 @@ describe('ResourceMentionEditor', () => {
     });
     expect(mention).not.toHaveProperty('placeholder');
     expect(mention).not.toHaveProperty('placeholderReason');
+    expect(onDocumentChange).toHaveBeenCalledExactlyOnceWith(onDocumentChange.mock.lastCall?.[0], {
+      mention,
+      projectAsset: imageAsset,
+    });
     expect(
       screen.getAllByRole('article').some((article) => !article.classList.contains('is-missing')),
     ).toBe(true);
@@ -2287,21 +2363,24 @@ describe('ResourceMentionEditor', () => {
     await user.type(screen.getByRole('searchbox', { name: '搜索资源' }), '产品');
     await user.click(screen.getByRole('option', { name: /产品图/ }));
     expectEditorValue(currentPromptEditor(), `让主角 ${INLINE_REFERENCE}站在窗边，主角回头`);
-    expect(onDocumentChange).toHaveBeenLastCalledWith({
-      version: 1,
-      blocks: [
-        { type: 'text', text: '让主角 ' },
-        expect.objectContaining({
-          type: 'mention',
-          assetId: imageAsset.id,
-          label: imageAsset.name,
-          entityName: '产品图',
-          assetVersion: 3,
-          inline: true,
-        }),
-        { type: 'text', text: '站在窗边，主角回头' },
-      ],
-    });
+    expect(onDocumentChange).toHaveBeenLastCalledWith(
+      {
+        version: 1,
+        blocks: [
+          { type: 'text', text: '让主角 ' },
+          expect.objectContaining({
+            type: 'mention',
+            assetId: imageAsset.id,
+            label: imageAsset.name,
+            entityName: '产品图',
+            assetVersion: 3,
+            inline: true,
+          }),
+          { type: 'text', text: '站在窗边，主角回头' },
+        ],
+      },
+      { mention: onDocumentChange.mock.lastCall?.[0].blocks[1], projectAsset: imageAsset },
+    );
     expect(screen.getByRole('button', { name: '预览并命名 产品图' })).toBeVisible();
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
     await user.click(currentPromptEditor());
@@ -2341,20 +2420,23 @@ describe('ResourceMentionEditor', () => {
           currentPromptEditor(),
           `${value.slice(0, name.length + 4)}${INLINE_REFERENCE}${value.slice(name.length + 4)}`,
         );
-        expect(onDocumentChange).toHaveBeenLastCalledWith({
-          version: 1,
-          blocks: [
-            { type: 'text', text: '  ' + name + '  ' },
-            expect.objectContaining({
-              type: 'mention',
-              assetId: asset.id,
-              mediaType: asset.mediaType,
-              entityName: asset.name,
-              inline: true,
-            }),
-            { type: 'text', text: '走过窗边；' + name + '回头。\n' },
-          ],
-        });
+        expect(onDocumentChange).toHaveBeenLastCalledWith(
+          {
+            version: 1,
+            blocks: [
+              { type: 'text', text: '  ' + name + '  ' },
+              expect.objectContaining({
+                type: 'mention',
+                assetId: asset.id,
+                mediaType: asset.mediaType,
+                entityName: asset.name,
+                inline: true,
+              }),
+              { type: 'text', text: '走过窗边；' + name + '回头。\n' },
+            ],
+          },
+          { mention: onDocumentChange.mock.lastCall?.[0].blocks[1], projectAsset: asset },
+        );
 
         await user.click(screen.getByRole('button', { name: '删除 ' + asset.name }));
         expectEditorVisibleValue(currentPromptEditor(), value);

@@ -45,6 +45,8 @@ import './ResourcePanel.css';
 
 type UploadProgressStore = StoreApi<number | null>;
 
+const quickResourceFilters = ['all', 'image', 'video', 'audio', 'text'] as const;
+
 /** 只有这一小块订阅百分比，上传时不重新创建资源卡片和媒体预览。 */
 function UploadProgress({ progress }: { progress: UploadProgressStore }) {
   const value = useStore(progress);
@@ -428,6 +430,22 @@ export const ResourcePanel = memo(function ResourcePanel({
           </Button>
         )}
       </label>
+      <div className="resource-quick-filters" role="group" aria-label="资源分类">
+        {quickResourceFilters.map((filter) => (
+          <Button
+            key={filter}
+            type="button"
+            size="sm"
+            className="resource-quick-filter"
+            aria-pressed={activeFilter === filter}
+            onClick={() => {
+              if (filter !== activeFilter) onFilterChange(filter);
+            }}
+          >
+            {filter === 'all' ? '全部' : mediaLabels[filter]}
+          </Button>
+        ))}
+      </div>
       {onToggleProjectOnly ? (
         <div className="resource-scope-toolbar">
           <Checkbox

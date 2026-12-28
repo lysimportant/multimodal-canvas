@@ -367,16 +367,12 @@ button.flow-node-external-label-text:focus-visible {
   background: transparent;
 }
 
-/* 按 contain 后的实际画面裁圆角。外框、端口和播放器工具保持各自的命中区域。 */
+/* 媒体元素已按实际画面定宽高，圆角直接应用于该元素。 */
 .flow-asset-node
   > .flow-node-preview
   > .artifact-preview-media-shell
   > :is(img[src], video[poster], video[src]) {
   border-radius: var(--flow-node-corner-radius, 14px);
-  clip-path: inset(
-    var(--flow-node-preview-inset-y, 0px) var(--flow-node-preview-inset-x, 0px) round
-      var(--flow-node-corner-radius, 14px)
-  );
 }
 
 .react-flow__node:focus-visible:has(
@@ -711,6 +707,11 @@ button.flow-node-external-label-text:focus-visible {
   width: 100%;
 }
 
+/* 只有从节点移向操作卡时才接通间隙。卡片避让视口顶部时，命中区同步缩短。 */
+.flow-asset-node[data-toolbar-hovered='true'] > .flow-node-floating-controls::after {
+  height: clamp(0px, 45px - var(--flow-node-toolbar-shift-y, 0px), 45px);
+}
+
 .flow-node-floating-duration .node-duration-badge {
   font-size: 13px;
   font-variant-numeric: tabular-nums;
@@ -725,6 +726,7 @@ button.flow-node-external-label-text:focus-visible {
 }
 
 /* 右上快捷按钮的鼠标焦点不展开节点操作栏，保留键盘导航与已选中状态。 */
+.flow-asset-node[data-toolbar-hovered='true'] > .flow-node-floating-controls,
 .flow-asset-node.is-selected > .flow-node-floating-controls,
 .flow-asset-node:focus-within:not(:has(.flow-node-side-controls :focus:not(:focus-visible)))
   > .flow-node-floating-controls,

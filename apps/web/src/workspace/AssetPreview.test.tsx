@@ -330,6 +330,7 @@ describe('AssetPreview', () => {
 
     expect(onLoadStateChange).toHaveBeenLastCalledWith('loading');
     expect(screen.getByText('正在加载图片…')).toHaveAttribute('aria-live', 'polite');
+    expect(screen.getByText('正在加载图片…').querySelector('svg.spin')).toBeVisible();
     expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
 
     fireEvent.load(screen.getByRole('img'));
@@ -337,7 +338,7 @@ describe('AssetPreview', () => {
     expect(screen.queryByText('正在加载图片…')).not.toBeInTheDocument();
   });
 
-  it('引用预览保留文字读取状态语义，不将装饰细条作为进度条', async () => {
+  it('引用预览保留文字读取状态语义，加载图标不表示确定进度', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('合成文字结果')));
     render(
       <div className="resource-mention-dialog-preview is-text">
@@ -346,6 +347,7 @@ describe('AssetPreview', () => {
     );
 
     expect(screen.getByRole('status')).toHaveTextContent('正在读取文字结果…');
+    expect(screen.getByRole('status').querySelector('svg.spin')).toBeVisible();
     expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
     expect(await screen.findByText('合成文字结果')).toBeInTheDocument();
     expect(screen.queryByText('正在读取文字结果…')).not.toBeInTheDocument();

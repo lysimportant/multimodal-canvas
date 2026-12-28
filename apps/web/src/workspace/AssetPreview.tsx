@@ -1157,6 +1157,7 @@ function ViewerImageContent({
           className="artifact-preview-image-placeholder"
         />
         <div className="artifact-preview-image-state has-placeholder" role="status">
+          <LoaderCircle className="spin" size={16} aria-hidden="true" />
           正在读取产物…
         </div>
       </div>
@@ -1828,13 +1829,18 @@ function MediaArtifactPreview({
   const [selectedPlayback, setSelectedPlayback] = useState<VideoPlaybackMode>(() =>
     preferOriginalVideo ? 'original' : 'preview',
   );
-  const [previewAvailable, setPreviewAvailable] = useState(false);
+  const [hadPreview, setHadPreview] = useState(false);
   const [switchingPlayback, setSwitchingPlayback] = useState(false);
   const [playbackTransition, setPlaybackTransition] = useState<PlaybackTransition>();
   const [activeStream, setActiveStream] = useState<{ url: string; playback: VideoPlaybackMode }>();
   const [visible, setVisible] = useState(() => typeof IntersectionObserver === 'undefined');
+  // 首次进入视口后，封面跟随当前资产预览的生命周期，避免尺寸变化导致反复卸载。
+  const [posterSeen, setPosterSeen] = useState(() => typeof IntersectionObserver === 'undefined');
   const videoRequested = kind === 'video' && (!deferVideo || requested);
-  const poster = useImageThumbnail(deferVideo && visible ? getVideoPosterSource(asset) : null, 0);
+  const poster = useImageThumbnail(
+    deferVideo && posterSeen ? getVideoPosterSource(asset) : null,
+    0,
+  );
   const cached = useCachedVideoPreview(
     asset,
     videoRequested && !preferOriginalVideo && selectedPlayback === 'original',
@@ -1848,10 +1854,14 @@ function MediaArtifactPreview({
     selectedPlayback,
     switchingPlayback,
   );
+  // 轻量流与画质按钮同帧就绪，切回原画后仍保留切换入口。
+  const streamHasPreview = stream.playback === 'preview' || stream.previewAvailable === true;
+  const previewAvailable = streamHasPreview || hadPreview;
   const intent = useVideoIntent(
     asset,
     kind === 'video' && preferOriginalVideo && deferVideo && visible && !videoRequested,
   );
+  const { stop: stopVideoIntent } = intent;
   useEffect(() => {
     if (cached.url) {
       setActiveStream({ url: cached.url, playback: 'original' });
@@ -1889,6 +1899,7 @@ function MediaArtifactPreview({
   /** 缓存图片可能在 effect 前完成加载，复核元素状态以免重新盖上加载遮罩。 */
   const imageRef = useRef<HTMLImageElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const mediaShellRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!onNaturalSize || !poster.url.startsWith('blob:')) return;
     // The thumbnail cache already loaded this Blob. Decode its size without opening the video.
@@ -1918,7 +1929,7 @@ function MediaArtifactPreview({
     setSelectedPlayback(next);
   };
   useEffect(() => {
-    if (stream.playback === 'preview' || stream.previewAvailable) setPreviewAvailable(true);
+    if (streamHasPreview) setHadPreview(true);
     if (switchingPlayback && stream.error && streamUrl && actualPlayback !== selectedPlayback) {
       setPlaybackError(`视频画质切换失败：${stream.error}`);
       setSelectedPlayback(actualPlayback);
@@ -1929,38 +1940,46 @@ function MediaArtifactPreview({
     actualPlayback,
     selectedPlayback,
     stream.error,
-    stream.playback,
-    stream.previewAvailable,
+    streamHasPreview,
     streamUrl,
     switchingPlayback,
   ]);
   useEffect(() => {
     const video = videoRef.current;
+    const shell = mediaShellRef.current;
     if (!video || kind !== 'video') return;
     const pause = () => {
       pendingPlay.current = false;
+      stopVideoIntent();
       clickedAt.current = undefined;
       setVideoWaiting(false);
+      setPlaybackTransition((transition) =>
+        transition?.wasPlaying ? { ...transition, wasPlaying: false } : transition,
+      );
       video.pause();
     };
     const pauseIfHidden = () => {
       if (document.hidden) pause();
     };
+    let active = true;
     const observer =
-      !deferVideo || viewerOpen || typeof IntersectionObserver === 'undefined'
+      !shell || !deferVideo || viewerOpen || typeof IntersectionObserver === 'undefined'
         ? null
-        : new IntersectionObserver(([entry]) => {
-            if (!entry) return;
+        : new IntersectionObserver((entries) => {
+            const entry = entries.at(-1);
+            if (!active || !entry) return;
             setVisible(entry.isIntersecting);
-            if (!entry.isIntersecting) pause();
+            if (entry.isIntersecting) setPosterSeen(true);
+            else pause();
           });
-    observer?.observe(video);
+    if (shell) observer?.observe(shell);
     document.addEventListener('visibilitychange', pauseIfHidden);
     return () => {
+      active = false;
       observer?.disconnect();
       document.removeEventListener('visibilitychange', pauseIfHidden);
     };
-  }, [viewerOpen, kind, deferVideo, failedInline]);
+  }, [viewerOpen, kind, deferVideo, failedInline, stopVideoIntent]);
   /** 记录按下时是否已打开节点编辑器，避免选中节点的同步更新吞掉第一次点击。 */
   const previewPress = useRef<PreviewPress | null>(null);
   /** 播放策略或解码器拒绝播放时保留原因，并允许用户再次尝试。 */
@@ -2357,6 +2376,7 @@ function MediaArtifactPreview({
   const capturePointer = kind !== 'audio' && (showInlineControls || useNativeVideoControls);
   return (
     <div
+      ref={mediaShellRef}
       className={`artifact-preview-media-shell artifact-preview-${kind}-shell ${className}${capturePointer ? ' nodrag nopan nowheel' : ''}`}
     >
       {media}

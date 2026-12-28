@@ -1,4 +1,5 @@
 import type { ProjectResourceSearch } from '../project-resource-search';
+import type { ResourceMentionSelection } from '../ResourceMentionEditor';
 import { AssetRetentionContext } from './asset-retention';
 import { CanvasUploadPreviews, type PendingCanvasUpload } from './CanvasUploadPreviews';
 import { CanvasBackgroundImage } from './CanvasBackgroundImage';
@@ -413,7 +414,11 @@ export type WorkflowCanvasProps = {
   /** 失败/超时后查询原上游任务，不重新创建生成请求。 */
   onRecoverNode?: (nodeId: string) => void | Promise<void>;
   onPromptChange?: (value: string, nodeId?: string) => void;
-  onPromptDocumentChange?: (document: PromptDocument, nodeId?: string) => void;
+  onPromptDocumentChange?: (
+    document: PromptDocument,
+    nodeId?: string,
+    selection?: ResourceMentionSelection,
+  ) => void;
   /** 自动匹配命中画布节点后，原子关联来源节点连线并保存更新后的文档。 */
   onApplyAutoMatchReferences?: (
     document: PromptDocument,
@@ -1300,7 +1305,7 @@ function WorkflowCanvasSession({
       suppressClickTimerRef.current = null;
     }
     alignmentGuideStore.set(null);
-    // 拖动开始首帧同步挂上样式类，不等 React 重渲染即可冻结连线与波浪装饰动画。
+    // 拖动开始首帧同步挂上样式类，不等 React 重渲染即可冻结连线与加载动画。
     canvasAreaRef.current?.classList.add('is-node-dragging');
     onNodeDragStart();
   }, [alignmentGuideStore, onNodeDragStart]);
@@ -2283,7 +2288,10 @@ function WorkflowCanvasSession({
         }
         onPromptDocumentChange={
           onPromptDocumentChange
-            ? (document) => onPromptDocumentChange(document, editorNode.id)
+            ? (document, selection) =>
+                selection
+                  ? onPromptDocumentChange(document, editorNode.id, selection)
+                  : onPromptDocumentChange(document, editorNode.id)
             : undefined
         }
         onApplyAutoMatchReferences={

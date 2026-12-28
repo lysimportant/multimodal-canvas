@@ -2,6 +2,7 @@ import { Alert, Button as AntdButton } from 'antd';
 import {
   Expand,
   FlipHorizontal2,
+  LoaderCircle,
   Maximize2,
   Minus,
   Minimize2,
@@ -561,6 +562,7 @@ export function ImagePreviewStage({
               className={`artifact-preview-image-state${placeholderSrc ? ' has-placeholder' : ''}`}
               role="status"
             >
+              <LoaderCircle className="spin" size={16} aria-hidden="true" />
               正在加载原图…
             </div>
           </>

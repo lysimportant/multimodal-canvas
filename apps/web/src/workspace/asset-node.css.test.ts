@@ -8,6 +8,17 @@ const uploadPreviewCss = readFileSync(
   resolve(process.cwd(), 'src/workspace/canvas-upload-previews.css'),
   'utf8',
 );
+const artifactPreviewCss = readFileSync(
+  resolve(process.cwd(), 'src/workspace/artifact-preview.css'),
+  'utf8',
+);
+// jsdom cannot load the unrelated nested CSS rules near the end of the stylesheet.
+const previewRules = Array.from(
+  artifactPreviewCss.matchAll(
+    /^(?:\.artifact-preview-media-shell(?=\s*[,\{])|\.artifact-preview-media\.asset-preview-image(?=,)|\.artifact-preview-media\.artifact-preview-node-media(?=:is))[^{}]*\{[^{}]*\}/gm,
+  ),
+  ([rule]) => rule,
+);
 const nodeRadius = 'var(--flow-node-corner-radius, 14px)';
 
 describe('节点边角', () => {
@@ -97,9 +108,6 @@ describe('节点边角', () => {
         expect(preview.backgroundColor).toBe('rgba(0, 0, 0, 0)');
         expect(preview.borderRadius).toBe(nodeRadius);
         expect(renderedMedia?.borderRadius).toBe(nodeRadius);
-        expect(renderedMedia?.clipPath.replace(/\s+/g, ' ')).toMatch(
-          /^inset\(\s*var\(--flow-node-preview-inset-y, 0px\) var\(--flow-node-preview-inset-x, 0px\) round var\(--flow-node-corner-radius, 14px\)\s*\)$/,
-        );
         expect(['', 'none']).toContain(outer.clipPath);
         if (state.focused) expect(wrapper.outline).toBe('none');
         if (state.selected || state.focused) {
@@ -154,15 +162,57 @@ describe('节点边角', () => {
     expect(getComputedStyle(pending.querySelector('span')!).borderRadius).toBe('6px');
   });
 
-  it('图片和视频按原画幅完整放入预览区域', () => {
-    const previewCss = readFileSync(
-      resolve(process.cwd(), 'src/workspace/artifact-preview.css'),
-      'utf8',
-    ).replace(/\s+/g, ' ');
-    expect(previewCss).toMatch(
-      /\.artifact-preview-media\.asset-preview-image, \.artifact-preview-media\.asset-preview-video \{[^}]*object-fit: contain;/,
-    );
-  });
+  it.each([
+    ['img', 'image', 'src', '48px', '0px'],
+    ['video', 'video', 'poster', '0px', '36px'],
+    ['video', 'video', 'src', '48px', '0px'],
+  ])(
+    '%s %s 的 %s 按画幅只扣一次留白，圆角应用在实际媒体上',
+    (tag, mediaType, sourceAttr, insetX, insetY) => {
+      expect(previewRules).toHaveLength(4);
+      style.textContent += `\n${previewRules.join('\n')}`;
+      const fittedRule = Array.from(style.sheet!.cssRules).find(
+        (rule): rule is CSSStyleRule =>
+          rule instanceof CSSStyleRule &&
+          rule.selectorText ===
+            '.artifact-preview-media.artifact-preview-node-media:is(img, video)',
+      );
+      // CSSOM preserves the real declarations. jsdom doesn't compute inset-based calc dimensions.
+      expect(fittedRule?.style.getPropertyValue('width')).toBe(
+        'calc(100% - 2 * var(--flow-node-preview-inset-x, 0px))',
+      );
+      expect(fittedRule?.style.getPropertyValue('height')).toBe(
+        'calc(100% - 2 * var(--flow-node-preview-inset-y, 0px))',
+      );
+      for (const square of [false, true]) {
+        nodeStyles(
+          `<div class="artifact-preview-media-shell"><${tag} class="artifact-preview-media artifact-preview-node-media asset-preview-${mediaType}" ${sourceAttr}="/synthetic">${tag === 'video' ? '</video>' : ''}</div>`,
+          { mediaType, square },
+        );
+        const node = fixture.querySelector<HTMLElement>('.flow-asset-node')!;
+        node.setAttribute('data-preview-fitted', 'true');
+        node.style.setProperty('--flow-node-preview-inset-x', insetX);
+        node.style.setProperty('--flow-node-preview-inset-y', insetY);
+        const media = node.querySelector('.artifact-preview-node-media')!;
+        expect(media.matches(fittedRule!.selectorText)).toBe(true);
+        const mediaStyles = getComputedStyle(media);
+        const shellStyles = getComputedStyle(media.parentElement!);
+        expect(mediaStyles.objectFit).toBe('contain');
+        expect(mediaStyles.maxWidth).toBe('100%');
+        expect(mediaStyles.maxHeight).toBe('100%');
+        expect(mediaStyles.borderRadius).toBe(nodeRadius);
+        expect(
+          getComputedStyle(fixture.firstElementChild!).getPropertyValue(
+            '--flow-node-corner-radius',
+          ),
+        ).toBe(square ? '0px' : '');
+        expect(['', 'none']).toContain(mediaStyles.clipPath);
+        expect(['', 'none']).toContain(shellStyles.clipPath);
+        expect(shellStyles.width).toBe('100%');
+        expect(shellStyles.height).toBe('100%');
+      }
+    },
+  );
 });
 
 describe('asset node floating controls CSS contracts', () => {
@@ -211,6 +261,9 @@ describe('asset node floating controls CSS contracts', () => {
       /\.flow-asset-node > \.flow-node-header\.flow-node-floating-controls \{[^}]*bottom: calc\(100% \+ 44px \* var\(--flow-node-inverse-zoom, 1\)\);/,
     );
     expect(normalizedCss).toMatch(/\.flow-node-floating-controls::after \{[^}]*height: 11px;/);
+    expect(normalizedCss).toContain(
+      ".flow-asset-node[data-toolbar-hovered='true'] > .flow-node-floating-controls::after { height: clamp(0px, 45px - var(--flow-node-toolbar-shift-y, 0px), 45px);",
+    );
     expect(normalizedCss).toMatch(
       /\.flow-node-header\.flow-node-floating-controls:has\(\s*> \[data-node-action='capture-frame'\]\[aria-expanded='true'\]\s*\) \{[^}]*z-index: 8;/,
     );

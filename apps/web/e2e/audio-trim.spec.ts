@@ -8,9 +8,14 @@ frame.set([0xff, 0xfb, 0x94, 0x00]);
 const source = Buffer.concat(Array(100).fill(frame));
 const clip = source.subarray(0, 32 * frame.length);
 
+async function visibleBox(locator: Locator) {
+  const box = await locator.boundingBox();
+  if (!box) throw new Error(`元素不可见：${locator}`);
+  return box;
+}
+
 async function dragHandle(page: Page, handle: Locator, deltaX: number, touch?: CDPSession) {
-  const box = await handle.boundingBox();
-  if (!box) throw new Error('裁剪括号不可见');
+  const box = await visibleBox(handle);
   const x = box.x + box.width / 2;
   const y = box.y + box.height / 2;
   if (touch) {
@@ -35,7 +40,8 @@ for (const width of [1440, 390]) {
     page,
     baseURL,
   }, info) => {
-    await page.setViewportSize({ width, height: 860 });
+    const viewport = { width, height: 860 };
+    await page.setViewportSize(viewport);
     const fixture = await installFixture(page, baseURL, {
       nodes: 0,
       imageNodes: 0,
@@ -119,6 +125,42 @@ for (const width of [1440, 390]) {
     await page.goto(`/projects/${project.id}`);
     const node = page.locator('.react-flow__node[data-id="audio-node"]');
     await expect(node).toBeVisible();
+    const waveform = node.locator('.audio-waveform');
+    const track = waveform.locator('.audio-waveform-body');
+    const player = waveform.locator('audio');
+    await expect(waveform).toBeVisible();
+    await expect
+      .poll(() => player.evaluate((element) => (element as HTMLAudioElement).readyState))
+      .toBeGreaterThanOrEqual(1);
+    const originalPlayer = await player.elementHandle();
+    const originalTransform = await node.evaluate((el) => el.style.transform);
+    const originalPosition = { ...canvas.nodes[0]!.position };
+    const originalGeometry = await Promise.all(
+      [
+        node,
+        waveform,
+        track,
+        waveform.locator('.audio-waveform-play'),
+        node.locator('.flow-node-handle--left'),
+        node.locator('.flow-node-handle--right'),
+      ].map(async (locator) => ({ locator, box: await visibleBox(locator) })),
+    );
+    const expectOriginalGeometry = async (stage: string) => {
+      for (const { locator, box } of originalGeometry) {
+        const current = await visibleBox(locator);
+        for (const dimension of ['x', 'y', 'width', 'height'] as const) {
+          expect(current[dimension], `${stage}后 ${locator} 的 ${dimension}`).toBeCloseTo(
+            box[dimension],
+            0,
+          );
+        }
+      }
+      expect(
+        await player.evaluate((current, original) => current === original, originalPlayer),
+        `${stage}后继续使用原音频元素`,
+      ).toBe(true);
+      await expect.poll(() => node.evaluate((el) => el.style.transform)).toBe(originalTransform);
+    };
     const actions = async () => {
       if (width === 390) {
         await node.getByRole('button', { name: '节点操作：片头音频' }).click();
@@ -132,20 +174,64 @@ for (const width of [1440, 390]) {
     const end = trim.getByLabel('结束（秒）');
     const startHandle = trim.getByRole('slider', { name: '选段开始' });
     const endHandle = trim.getByRole('slider', { name: '选段结束' });
+    const toolbar = trim.locator('.audio-trim-selection');
+    const closeTrim = trim.getByRole('button', { name: '关闭音频裁剪', exact: true });
     const openTrim = async () => {
       await (await actions()).getByRole('button', { name: '裁剪音频', exact: true }).click();
       await expect(start).toBeVisible();
       await expect(page.getByRole('dialog', { name: '裁剪音频', exact: true })).toHaveCount(0);
       await expect(trim).toBeInViewport();
       expect(await trim.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+      await expect(toolbar).toBeVisible();
+      expect(await toolbar.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+      const [toolbarBox, waveformBox, trackBox] = await Promise.all([
+        visibleBox(toolbar),
+        visibleBox(waveform),
+        visibleBox(track),
+      ]);
+      expect(toolbarBox.x, '工具条左边界').toBeGreaterThanOrEqual(0);
+      expect(toolbarBox.y, '工具条上边界').toBeGreaterThanOrEqual(0);
+      expect(toolbarBox.x + toolbarBox.width, '工具条右边界').toBeLessThanOrEqual(viewport.width);
+      expect(toolbarBox.y + toolbarBox.height, '工具条下边界').toBeLessThanOrEqual(viewport.height);
+      const missedPoints = await toolbar.evaluate((element, { x, y, width, height }) => {
+        const inset = 8;
+        const left = x + inset;
+        const right = x + width - inset;
+        const top = y + inset;
+        const bottom = y + height - inset;
+        const points = [
+          { name: '左上', x: left, y: top },
+          { name: '右上', x: right, y: top },
+          { name: '左下', x: left, y: bottom },
+          { name: '右下', x: right, y: bottom },
+          { name: '中心', x: x + width / 2, y: y + height / 2 },
+        ];
+        return points.filter(
+          (point) => !element.contains(document.elementFromPoint(point.x, point.y)),
+        );
+      }, toolbarBox);
+      expect(missedPoints, '工具条四角内侧及中心均可命中').toEqual([]);
+      expect(toolbarBox.y).toBeGreaterThanOrEqual(waveformBox.y + waveformBox.height - 1);
+      expect(toolbarBox.x).toBeCloseTo(waveformBox.x, 0);
+      expect(toolbarBox.width).toBeCloseTo(waveformBox.width, 0);
+      for (const handle of [startHandle, endHandle]) {
+        const box = await visibleBox(handle);
+        const centerX = box.x + box.width / 2;
+        const centerY = box.y + box.height / 2;
+        expect(centerX).toBeGreaterThanOrEqual(trackBox.x - 1);
+        expect(centerX).toBeLessThanOrEqual(trackBox.x + trackBox.width + 1);
+        expect(centerY).toBeGreaterThanOrEqual(trackBox.y);
+        expect(centerY).toBeLessThanOrEqual(trackBox.y + trackBox.height);
+      }
+      await closeTrim.click({ trial: true });
     };
+    await page.screenshot({ path: info.outputPath('waveform-before.png'), animations: 'disabled' });
     await openTrim();
+    await expectOriginalGeometry('首次打开裁剪');
     await expect(startHandle).toHaveAttribute('aria-valuenow', '0');
     const originalEnd = Number(await endHandle.getAttribute('aria-valuenow'));
     expect(originalEnd).toBeGreaterThan(1200);
-    const originalTransform = await node.evaluate((el) => el.style.transform);
-    const originalPosition = { ...canvas.nodes[0]!.position };
-    const rangeWidth = (await endHandle.boundingBox())!.x - (await startHandle.boundingBox())!.x;
+    const rangeWidth = (await visibleBox(endHandle)).x - (await visibleBox(startHandle)).x;
     expect(rangeWidth).toBeGreaterThan(0);
     const touch = width === 390 ? await page.context().newCDPSession(page) : undefined;
     if (touch) await touch.send('Emulation.setTouchEmulationEnabled', { enabled: true });
@@ -154,21 +240,24 @@ for (const width of [1440, 390]) {
       .poll(async () => Number(await startHandle.getAttribute('aria-valuenow')))
       .toBeGreaterThan(0);
     await expect(endHandle).toHaveAttribute('aria-valuenow', String(originalEnd));
+    await expectOriginalGeometry('拖动开始括号');
     await dragHandle(page, endHandle, -rangeWidth / 5, touch);
     await expect
       .poll(async () => Number(await endHandle.getAttribute('aria-valuenow')))
       .toBeLessThan(originalEnd);
-    await expect.poll(() => node.evaluate((el) => el.style.transform)).toBe(originalTransform);
+    await expectOriginalGeometry('拖动结束括号');
     await page.screenshot({ path: info.outputPath('waveform-range.png'), animations: 'disabled' });
     await touch?.detach();
 
-    await trim.getByRole('button', { name: '关闭音频裁剪', exact: true }).click();
+    await closeTrim.click();
     await expect(trim).toHaveCount(0);
     await expect(page.locator('.react-flow__node')).toHaveCount(1);
+    await expectOriginalGeometry('关闭裁剪');
     expect(submissions).toEqual([]);
     expect(canvas.nodes[0]!.position).toEqual(originalPosition);
 
     await openTrim();
+    await expectOriginalGeometry('重新打开裁剪');
     await expect(startHandle).toHaveAttribute('aria-valuenow', '0');
     await expect(endHandle).toHaveAttribute('aria-valuenow', String(originalEnd));
     await startHandle.press('ArrowRight');

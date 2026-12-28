@@ -487,6 +487,76 @@ describe('视频节点按需播放', () => {
     expect(screen.queryByRole('status')).toBeNull();
   });
 
+  it('视口边缘反复通知不卸载或重取封面，版本和账号变化时重新等待可见', async () => {
+    type Notify = (entries: Partial<IntersectionObserverEntry>[]) => void;
+    const observers: Array<{ notify: Notify; target?: Element }> = [];
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        private readonly descriptor: (typeof observers)[number];
+        constructor(notify: Notify) {
+          this.descriptor = { notify };
+          observers.push(this.descriptor);
+        }
+        observe(target: Element) {
+          this.descriptor.target = target;
+        }
+        disconnect() {}
+      },
+    );
+    const fetcher = vi.fn(
+      async (_input: RequestInfo | URL) =>
+        new Response('synthetic poster', { headers: { 'content-type': 'image/jpeg' } }),
+    );
+    vi.stubGlobal('fetch', fetcher);
+    const asset = videoAsset('viewport-edge');
+    const { container, rerender } = render(<AssetPreview asset={asset} thumbnail interactive />);
+    const video = () => container.querySelector('video')!;
+    const first = observers[0];
+    expect(first.target).toBe(video().closest('.artifact-preview-video-shell'));
+    expect(fetcher).not.toHaveBeenCalled();
+    await act(async () => first.notify([{ isIntersecting: false, intersectionRatio: 0 }]));
+    expect(fetcher).not.toHaveBeenCalled();
+
+    await act(async () => first.notify([{ isIntersecting: true, intersectionRatio: 0.01 }]));
+    await waitFor(() => expect(video()).toHaveAttribute('poster', 'blob:cached-preview-video'));
+    for (const isIntersecting of [false, true, false, true]) {
+      await act(async () =>
+        first.notify([{ isIntersecting, intersectionRatio: isIntersecting ? 0.01 : 0 }]),
+      );
+      expect(video()).toHaveAttribute('poster', 'blob:cached-preview-video');
+    }
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(video()).not.toHaveAttribute('src');
+
+    rerender(
+      <AssetPreview
+        asset={{
+          ...asset,
+          contentUrl: '/v1/assets/viewport-edge/versions/5/content',
+          latestVersion: 5,
+        }}
+        thumbnail
+        interactive
+      />,
+    );
+    expect(video()).not.toHaveAttribute('poster');
+    await act(async () => first.notify([{ isIntersecting: true }]));
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await act(async () => observers[1].notify([{ isIntersecting: true }]));
+    await waitFor(() => expect(video()).toHaveAttribute('poster', 'blob:cached-preview-video'));
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(String(fetcher.mock.calls[1][0])).toMatch(/derivatives\/poster\?version=5$/);
+
+    await act(async () =>
+      persistAuthSession({
+        user: { id: 'other-preview-user', role: 'user', createdAt: '2026-01-01T00:00:00Z' },
+      }),
+    );
+    expect(video()).not.toHaveAttribute('poster');
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
   it('离屏不读取封面，封面缺失仍可播放，授权迟到不在后台播放', async () => {
     let notify!: (entries: Partial<IntersectionObserverEntry>[]) => void;
     vi.stubGlobal(

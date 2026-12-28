@@ -11,12 +11,25 @@ const dragPerformanceCss = readFileSync(
   resolve(process.cwd(), 'src/workspace/canvas-drag-performance.css'),
   'utf8',
 );
+const assetPreviewTsx = readFileSync(
+  resolve(process.cwd(), 'src/workspace/AssetPreview.tsx'),
+  'utf8',
+);
 
 const normalizedIndexCss = indexCss.replace(/\s+/g, ' ');
 const normalizedPreviewCss = artifactPreviewCss.replace(/\s+/g, ' ');
 const normalizedDragCss = dragPerformanceCss.replace(/\s+/g, ' ');
 
-describe('节点加载、占位居中与波浪动效样式契约', () => {
+const loadStateClasses = [
+  'artifact-preview-loading',
+  'artifact-preview-text-pending',
+  'artifact-preview-file-pending',
+  'artifact-preview-state-loading',
+  'artifact-preview-image-state',
+  'artifact-video-wait',
+];
+
+describe('节点加载、占位居中与旋转图标', () => {
   it('节点资源回显加载保持水平与垂直居中，仅在出现失败恢复浮层时避让到顶部', () => {
     expect(normalizedIndexCss).not.toMatch(
       /\.flow-node-preview \.artifact-preview-loading \{[^}]*align-items:\s*flex-start;/,
@@ -44,36 +57,59 @@ describe('节点加载、占位居中与波浪动效样式契约', () => {
     );
   });
 
-  it('请求中与加载中启用从底到顶的双层波浪动效，迷你缩略图与减少动态模式关闭波浪', () => {
+  it('加载复用小号旋转图标，缩略图尺寸和图标布局保持可用', () => {
+    expect(normalizedIndexCss).toMatch(/\.spin \{[^}]*animation:\s*spin 900ms linear infinite;/);
     expect(normalizedPreviewCss).toMatch(
-      /:is\(\s*\.flow-node-runtime-state:not\(\.is-error\),\s*\.artifact-preview-loading,\s*\.artifact-preview-text-pending,\s*\.artifact-preview-file-pending,\s*\.artifact-preview-image-state\s*\)::before,/,
+      /\.artifact-preview-media-shell\.asset-card-preview \{[^}]*height:\s*40px;[^}]*width:\s*40px;/,
     );
-    expect(normalizedPreviewCss).toMatch(/z-index:\s*-1;/);
-    expect(normalizedPreviewCss).toMatch(
-      /@keyframes canvas-loading-wave-rise \{ 0% \{[^}]*translate3d\([^)]*100%, 0\);[\s\S]*?100% \{[^}]*translate3d\([^)]*-100%, 0\);/,
+    const iconRule = normalizedPreviewCss.match(
+      /:is\(([^{}]*)\) > \.spin \{[^}]*flex-shrink:\s*0;/,
     );
-    expect(normalizedPreviewCss).toMatch(
-      /@keyframes canvas-loading-wave-rise-secondary \{ 0% \{[^}]*translate3d\([^)]*100%, 0\);[\s\S]*?100% \{[^}]*translate3d\([^)]*-100%, 0\);/,
+    expect(iconRule?.[1]?.split(',').map((selector) => selector.trim())).toEqual(
+      loadStateClasses.map((className) => `.${className}`),
     );
-    expect(normalizedPreviewCss).toMatch(
-      /\.artifact-preview-media-shell\.asset-card-preview \.artifact-preview-loading::before,[^}]*\.resource-mention-preview \.artifact-preview-loading::before,[^}]*display:\s*none;/,
+    for (const className of loadStateClasses) {
+      const renderedClass =
+        className === 'artifact-preview-state-loading'
+          ? String.raw`artifact-preview-state-\$\{state\}`
+          : className;
+      expect(assetPreviewTsx).toMatch(
+        new RegExp(
+          `${renderedClass}[^\\n]*(?:\\s+role="status")?\\s*>\\s*<LoaderCircle className="spin" size=\\{(?:15|16|18)\\} aria-hidden="true"`,
+        ),
+      );
+    }
+  });
+
+  it('减少动态时只停止资源加载图标的旋转，图标仍可见', () => {
+    const rule = normalizedPreviewCss.match(
+      /@media \(prefers-reduced-motion:\s*reduce\) \{ :is\(([^{}]*)\) > \.spin \{([^}]*)\}/,
     );
-    expect(normalizedPreviewCss).toMatch(
-      /@media \(prefers-reduced-motion:\s*reduce\) \{[^}]*animation:\s*none;\s*opacity:\s*0;/,
+    expect(rule?.[1]?.split(',').map((selector) => selector.trim())).toEqual(
+      loadStateClasses.map((className) => `.${className}`),
     );
-    expect(normalizedPreviewCss).toContain('mask-image: url("data:image/svg+xml,');
-    expect(normalizedPreviewCss).toContain('mask-repeat: repeat-x;');
-    expect(normalizedPreviewCss).toContain(
-      'color-mix(in srgb, var(--mc-accent-strong, #115e3b) 56%, transparent) 0%',
-    );
+    expect(rule?.[2]).toMatch(/animation:\s*none;/);
+    expect(rule?.[2]).not.toMatch(/display:\s*none|visibility:\s*hidden|opacity:\s*0\s*;/);
+  });
+
+  it('拖动画布、调整视口、切后台或打开大图时暂停图标旋转', () => {
     expect(normalizedDragCss).toMatch(
-      /\.canvas-area:is\(\.is-node-dragging, \.is-viewport-moving, \.is-window-inactive\) :is\( \.flow-node-runtime-state:not\(\.is-error\),[\s\S]*?animation-play-state:\s*paused;/,
+      /\.canvas-area:is\(\.is-node-dragging, \.is-viewport-moving, \.is-window-inactive\) :is\(\.spin, \.node-duration-spinner\), body:has\(\.artifact-preview-viewer-backdrop\) \.canvas-area :is\(\.spin, \.node-duration-spinner\) \{[^}]*animation-play-state:\s*paused;/,
     );
-    expect(normalizedDragCss).toContain('body:has(.artifact-preview-viewer-backdrop) .canvas-area');
+  });
+
+  it('资源加载没有波浪关键帧、遮罩或额外装饰层', () => {
+    expect(normalizedPreviewCss).not.toMatch(
+      /canvas-loading-wave|mention-preview-loading-(?:pulse|sweep)|(?:-webkit-)?mask(?:-[\w-]+)?:/,
+    );
+    expect(normalizedDragCss).not.toMatch(/canvas-loading-wave|\.artifact-preview-loading/);
+    expect(normalizedPreviewCss).not.toMatch(
+      /(?:\.flow-node-runtime-state:not\(\.is-error\)|\.artifact-preview-(?:loading|text-pending|file-pending|image-state|state-loading))[^{}]*::(?:before|after)/,
+    );
   });
 });
 
-it('仅引用行弹窗用主题渐变、圆点和细条替换波浪，并默认保持静止', () => {
+it('引用弹窗加载保留图标和文字，使用主题表面且没有额外扫光', () => {
   const rule = artifactPreviewCss.match(
     /^\.resource-mention-dialog-preview\s+:is\(([^)]*)\)\s*\{([\s\S]*?)^\}/m,
   );
@@ -84,16 +120,14 @@ it('仅引用行弹窗用主题渐变、圆点和细条替换波浪，并默认�
     '.artifact-preview-state.artifact-preview-state-loading',
   ]);
   const body = rule?.[2]?.replace(/\s+/g, ' ');
-  expect(body).toMatch(/background: linear-gradient\([^}]*var\(--mc-surface,/);
+  expect(body).toContain('background: var(--mc-surface, #fff);');
   expect(body).toContain('color: var(--mc-text-strong,');
-  expect(body).toContain('grid-template-columns: auto minmax(0, auto);');
+  expect(body).toContain('flex-direction: row;');
   expect(body).toContain('overflow-wrap: anywhere;');
-  expect(body).toMatch(/& > \.spin\[aria-hidden='true'\] \{ display: none; \}/);
-  expect(body).toMatch(
-    /&::before, &::after \{[^}]*animation: none;[^}]*mask: none;[^}]*opacity: 1;/,
+  expect(body).not.toMatch(
+    /::(?:before|after)|linear-gradient|display:\s*none|visibility:\s*hidden|opacity:\s*0\s*;/,
   );
-  expect(body).toContain('width: min(100%, 7rem);');
-  expect(body).toMatch(
-    /@media \(prefers-reduced-motion: no-preference\) \{ &::before \{ animation: mention-preview-loading-pulse[^}]*\} &::after \{ animation: mention-preview-loading-sweep/,
+  expect(normalizedPreviewCss).not.toMatch(
+    /\.resource-mention-dialog-preview[^{}]*\.spin[^{}]*\{[^}]*(?:display:\s*none|visibility:\s*hidden|opacity:\s*0\s*;)/,
   );
 });

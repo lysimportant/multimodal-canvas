@@ -1,4 +1,5 @@
 import type { ProjectResourceSearch } from '../project-resource-search';
+import type { ResourceMentionSelection } from '../ResourceMentionEditor';
 import {
   ChevronDown,
   Expand,
@@ -161,7 +162,7 @@ export type NodeQuickEditorProps = {
   /** 旧纯文本提示词回调；有结构化回调时可省略。 */
   onPromptChange?: (value: string) => void;
   /** 保存节点的结构化提示词文档。 */
-  onPromptDocumentChange?: (document: PromptDocument) => void;
+  onPromptDocumentChange?: (document: PromptDocument, selection?: ResourceMentionSelection) => void;
   /** 自动匹配命中画布其他节点时，原子关联来源节点连线并保存更新后的文档。 */
   onApplyAutoMatchReferences?: (document: PromptDocument, sourceNodeIds: readonly string[]) => void;
   /** 自动匹配遇到页外缺版本的画布来源节点时，按需读取并补齐其最新版本。 */
@@ -478,9 +479,10 @@ export function NodeQuickEditor({
     }
   }, []);
   const commitPromptDocument = useCallback(
-    (document: PromptDocument) => {
+    (document: PromptDocument, selection?: ResourceMentionSelection) => {
       invalidateAutoMatchForDraft(document);
-      onPromptDocumentChange?.(document);
+      if (selection) onPromptDocumentChange?.(document, selection);
+      else onPromptDocumentChange?.(document);
     },
     [invalidateAutoMatchForDraft, onPromptDocumentChange],
   );

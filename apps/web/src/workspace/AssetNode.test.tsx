@@ -1161,7 +1161,7 @@ describe('AssetNode result presentation', () => {
     expect(screen.getByRole('button', { name: '重试生成' })).toBeInTheDocument();
   });
 
-  it('未展示的运行节点不订阅执行时钟，悬浮不启动，聚焦后开始并在失焦后释放', () => {
+  it('运行节点仅在悬停或聚焦显示操作卡时订阅执行时钟，隐藏后及时释放', () => {
     const interval = vi.spyOn(window, 'setInterval');
     const clearInterval = vi.spyOn(window, 'clearInterval');
     const { container } = renderNode(
@@ -1173,14 +1173,15 @@ describe('AssetNode result presentation', () => {
     const asset = container.querySelector('.flow-asset-node')!;
     expect(interval).not.toHaveBeenCalled();
     fireEvent.mouseEnter(asset);
-    expect(interval).not.toHaveBeenCalled();
-    fireEvent.mouseLeave(asset);
-    fireEvent.focus(screen.getByRole('button', { name: '查看节点信息' }));
     expect(interval).toHaveBeenCalledTimes(1);
+    fireEvent.mouseLeave(asset);
+    expect(clearInterval).toHaveBeenCalledTimes(1);
+    fireEvent.focus(screen.getByRole('button', { name: '查看节点信息' }));
+    expect(interval).toHaveBeenCalledTimes(2);
     fireEvent.blur(screen.getByRole('button', { name: '查看节点信息' }), {
       relatedTarget: document.body,
     });
-    expect(clearInterval).toHaveBeenCalledTimes(1);
+    expect(clearInterval).toHaveBeenCalledTimes(2);
     interval.mockRestore();
     clearInterval.mockRestore();
   });
@@ -1452,7 +1453,7 @@ describe('AssetNode result presentation', () => {
     expect(toolbar?.style.getPropertyValue('--flow-node-inverse-zoom')).toBe('4');
   });
 
-  it('仅悬浮卡片本身不触发悬浮栏测量，聚焦或选中后才随视口平移重新约束并在失焦后停止订阅', () => {
+  it('悬停未选中节点时显示操作卡并随视口平移重新约束，移出后停止测量', () => {
     const node = makeNode();
     const view = render(
       <div className="react-flow">
@@ -1468,10 +1469,18 @@ describe('AssetNode result presentation', () => {
     const measure = vi
       .spyOn(toolbar, 'getBoundingClientRect')
       .mockImplementation(() => toolbarRect(toolbar, 300, 80));
+    expect(asset).not.toHaveAttribute('data-toolbar-hovered');
     fireEvent.mouseEnter(asset);
+    expect(asset).toHaveAttribute('data-toolbar-hovered', 'true');
+    expect(measure).toHaveBeenCalled();
+    measure.mockClear();
     updateViewport({ x: -180, y: -50 });
-    expect(measure).not.toHaveBeenCalled();
+    expect(measure).toHaveBeenCalled();
     fireEvent.mouseLeave(asset);
+    expect(asset).not.toHaveAttribute('data-toolbar-hovered');
+    measure.mockClear();
+    updateViewport({ x: -200, y: -60 });
+    expect(measure).not.toHaveBeenCalled();
   });
 
   it.each(['focusWithin', 'selected'] as const)(
@@ -1631,18 +1640,28 @@ describe('AssetNode result presentation', () => {
     );
     const action = screen.getByRole('button', { name: '裁剪音频' });
     expect(action).toHaveAttribute('aria-expanded', 'false');
+    const originalAudio = container.querySelector('audio')!;
+    const originalWave = container.querySelector('.audio-waveform-body')!;
+    Object.defineProperty(originalAudio, 'duration', { value: 12.345, configurable: true });
+    fireEvent.loadedMetadata(originalAudio);
+    originalAudio.currentTime = 2;
+    fireEvent.timeUpdate(originalAudio);
     fireEvent.click(action);
     const group = screen.getByRole('group', { name: '裁剪音频' });
     expect(container.querySelector('.flow-asset-node')).toContainElement(group);
     expect(group).toHaveClass('nodrag', 'nopan', 'nowheel');
     expect(group).toHaveFocus();
     expect(action).toHaveAttribute('aria-expanded', 'true');
+    expect(action).toHaveAccessibleName('退出裁剪');
     expect(screen.queryByRole('dialog', { name: '裁剪音频' })).not.toBeInTheDocument();
 
     const audio = group.querySelector('audio')!;
     expect(audio.src).toMatch(/\/source_audio\/versions\/3\/content$/);
-    Object.defineProperty(audio, 'duration', { value: 12.345, configurable: true });
-    fireEvent.loadedMetadata(audio);
+    expect(audio).toBe(originalAudio);
+    expect(audio.currentTime).toBe(2);
+    expect(group.querySelector('.audio-waveform-body')).toBe(originalWave);
+    expect(group.querySelector('.audio-trim-header')).toBeNull();
+    expect(within(group).getByRole('button', { name: '关闭音频裁剪' })).toBeEnabled();
     const wave = within(group.querySelector<HTMLElement>('.audio-waveform-body')!);
     const start = wave.getByRole('slider', { name: '选段开始' });
     expect(wave.getByRole('slider', { name: '选段结束' })).toBeInTheDocument();
@@ -1670,6 +1689,9 @@ describe('AssetNode result presentation', () => {
       { startMs: 1234, endMs: 3567 },
     );
     await waitFor(() => expect(group).not.toHaveAttribute('aria-label', '裁剪音频'));
+    expect(action).toHaveAccessibleName('裁剪音频');
+    expect(container.querySelector('audio')).toBe(originalAudio);
+    expect(container.querySelector('.audio-waveform-body')).toBe(originalWave);
     expect(screen.getByRole('button', { name: '播放音频' })).toBeEnabled();
   });
 
@@ -3432,8 +3454,9 @@ describe('画布选区模式', () => {
       );
       expect(thumbnails.acquireImageThumbnail).toHaveBeenCalledTimes(1);
       expect(shell).toHaveAttribute('data-render-detail', 'full');
-      expect(screen.queryByRole('button', { name: '查看节点信息' })).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '查看节点信息' })).toBeVisible();
       fireEvent.focus(shell);
+      fireEvent.mouseLeave(shell);
       expect(screen.getByRole('button', { name: '查看节点信息' })).toBeInTheDocument();
     },
   );
@@ -3714,12 +3737,13 @@ describe('大画布按需显示', () => {
     expect(onRender).not.toHaveBeenCalled();
     fireEvent.mouseEnter(shell);
     expect(shell).toHaveAttribute('data-render-detail', 'full');
-    expect(screen.queryByRole('button', { name: '查看节点信息' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '查看节点信息' })).toBeVisible();
     fireEvent.focus(shell);
+    fireEvent.mouseLeave(shell);
     expect(screen.getByRole('button', { name: '查看节点信息' })).toBeVisible();
     fireEvent.blur(shell, { relatedTarget: document.body });
-    fireEvent.mouseLeave(shell);
     expect(shell).toHaveAttribute('data-render-detail', 'compact');
+    expect(screen.queryByRole('button', { name: '查看节点信息' })).not.toBeInTheDocument();
   });
 });
 

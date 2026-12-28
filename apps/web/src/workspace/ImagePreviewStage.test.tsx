@@ -150,7 +150,9 @@ describe('ImagePreviewStage', () => {
     expect(image).toHaveAttribute('draggable', 'false');
     expect(content).toHaveStyle({ visibility: 'hidden' });
     expect(screen.getByLabelText('图片缩放比例')).toHaveTextContent('—');
-    expect(screen.getByText('正在加载原图…')).toBeInTheDocument();
+    const loading = screen.getByText('正在加载原图…');
+    expect(loading).toBeInTheDocument();
+    expect(loading.querySelector('svg.spin[aria-hidden="true"]')).toBeVisible();
     for (const name of [
       '缩小预览',
       '放大预览',
@@ -592,6 +594,7 @@ describe('ImagePreviewStage', () => {
     expect(placeholder).not.toBeNull();
     expect(placeholder).toHaveAttribute('src', 'blob:https://assets.example/thumb-1');
     expect(screen.getByText('正在加载原图…')).toHaveClass('has-placeholder');
+    expect(screen.getByText('正在加载原图…').querySelector('svg.spin')).toBeVisible();
 
     loadImage(image);
     expect(stage.querySelector('.artifact-preview-image-placeholder')).toBeNull();

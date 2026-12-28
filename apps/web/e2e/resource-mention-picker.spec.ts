@@ -1571,6 +1571,54 @@ async function expectPlainResourceFilter(field: Locator) {
     );
 }
 
+for (const width of [1440, 320]) {
+  test(`${width} 左栏分类按钮保持单行，与下拉和搜索同步`, async ({ page, baseURL }) => {
+    await page.setViewportSize({ width, height: 850 });
+    const fixture = await installFixture(page, baseURL, initialCanvas(), assets);
+    await page.goto('/projects/' + project.id);
+    if (width < 600) await page.getByRole('button', { name: '打开全部资源' }).click();
+    const panel = page.getByRole('complementary', { name: '项目资源' });
+    const group = panel.getByRole('group', { name: '资源分类' });
+    const buttons = group.getByRole('button');
+    await expect(buttons).toHaveText(['全部', '图片', '视频', '音频', '文字']);
+    await expect(group.getByRole('button', { name: '全部', pressed: true })).toBeVisible();
+    await expect
+      .poll(() =>
+        group.evaluate((element) => {
+          const items = Array.from(element.querySelectorAll('button'));
+          return items.every((button) => {
+            const box = button.getBoundingClientRect();
+            return (
+              box.left >= 0 &&
+              box.right <= window.innerWidth &&
+              box.top === items[0].getBoundingClientRect().top &&
+              button.scrollWidth <= button.clientWidth
+            );
+          });
+        }),
+      )
+      .toBe(true);
+    const search = panel.getByPlaceholder('搜索资源');
+    await search.fill('产品');
+    const video = group.getByRole('button', { name: '视频', exact: true });
+    await video.press('Enter');
+    await expect(video).toHaveAttribute('aria-pressed', 'true');
+    await expect(search).toHaveValue('产品');
+    await expect(panel.locator('.resource-filter-field .ant-select-content')).toHaveText('视频');
+    await expect
+      .poll(() => fixture.assetQueries.at(-1))
+      .toMatchObject({ mediaType: 'video', query: '产品' });
+    await expect(panel.getByRole('button', { name: '预览 产品视频', exact: true })).toBeVisible();
+    await expect(panel.getByRole('button', { name: '预览 产品图', exact: true })).toHaveCount(0);
+    await panel.getByRole('combobox', { name: '资源类型' }).click();
+    await panel.getByRole('option', { name: '图片', exact: true }).click();
+    await expect(group.getByRole('button', { name: '图片', pressed: true })).toBeVisible();
+    await expect(panel.getByRole('button', { name: '预览 产品图', exact: true })).toBeVisible();
+    await expect(panel.getByRole('button', { name: '预览 产品视频', exact: true })).toHaveCount(0);
+    expect(fixture.errors).toEqual([]);
+  });
+}
+
 test('资源分类在五种主题下没有叠加底色和点击边框，键盘与筛选仍可用', async ({
   page,
   baseURL,
@@ -3006,6 +3054,91 @@ async function openReferenceCameraEditor(page: Page) {
   const editor = page.locator('.node-quick-editor');
   await expect(editor).toBeVisible();
   return { node, editor };
+}
+
+for (const sourceLocation of ['已有画布来源', '仅在项目资源库'] as const) {
+  test(`PC 直接 @ ${sourceLocation}自动连线并保留固定版本，重选不重复连线`, async ({
+    page,
+    baseURL,
+  }) => {
+    await page.setViewportSize({ width: 1600, height: 1000 });
+    const { canvas, reference } = referenceCameraCanvas('video');
+    const targetId = canvas.nodes[0]!.id;
+    const existingSource = sourceLocation === '已有画布来源' ? canvas.nodes[1] : undefined;
+    if (!existingSource) canvas.nodes = canvas.nodes.slice(0, 1);
+    const fixture = await installFixture(page, baseURL, canvas, [reference]);
+
+    await page.goto(`/projects/${project.id}`);
+    const { editor } = await openQuickEditor(page);
+    const prompt = editor.getByRole('textbox', { name: '提示词' });
+    const picker = page.locator('.resource-mention-picker');
+    const pickFromPrompt = async () => {
+      await prompt.press('Control+End');
+      await prompt.pressSequentially(' @');
+      await expect(picker).toBeVisible();
+      await picker.getByRole('option').filter({ hasText: reference.name }).click();
+      await expect(picker).toHaveCount(0);
+    };
+    const savedTarget = () => fixture.canvas().nodes.find((node) => node.id === targetId)!;
+    const mentions = () =>
+      savedTarget()
+        .data.promptDocument?.blocks.filter((block) => block.type === 'mention')
+        .map((block) => ({
+          assetId: block.assetId,
+          assetVersion: block.assetVersion,
+          mediaType: block.mediaType,
+        }));
+    const identity = { assetId: reference.id, assetVersion: 1, mediaType: 'image' };
+
+    expect(fixture.canvas().edges).toEqual([]);
+    await pickFromPrompt();
+    await expect.poll(mentions).toEqual([identity]);
+    await expect.poll(() => fixture.canvas().edges.length).toBe(1);
+    const paths = page.locator('.react-flow__edge .react-flow__edge-path');
+    await expect(paths).toHaveCount(1);
+    await expect
+      .poll(() => paths.evaluate((path: SVGPathElement) => path.getTotalLength()))
+      .toBeGreaterThan(0);
+    const saved = fixture.canvas();
+    const sources = saved.nodes.filter((node) => node.data.assetId === reference.id);
+    expect(sources).toHaveLength(1);
+    expect(saved.nodes).toHaveLength(2);
+    const [source] = sources;
+    if (existingSource) expect(source.id).toBe(existingSource.id);
+    expect(source).toMatchObject({
+      type: 'image',
+      data: { mode: 'source', assetId: reference.id, contentUrl: reference.contentUrl },
+    });
+    expect(saved.edges).toEqual([
+      expect.objectContaining({
+        sourceNodeId: source.id,
+        sourceHandle: 'output:image',
+        targetNodeId: targetId,
+        targetHandle: 'input:referenceImage',
+        order: 0,
+      }),
+    ]);
+
+    await pickFromPrompt();
+    // 正文可以出现两次引用，资料池和执行输入仍只有一个来源。
+    await expect.poll(mentions).toEqual([identity, identity]);
+    expect(savedTarget().data.resourceRefs).toEqual([expect.objectContaining(identity)]);
+    expect(fixture.canvas().edges).toEqual(saved.edges);
+    await expect(paths).toHaveCount(1);
+    expect(
+      fixture
+        .canvas()
+        .nodes.map((node) => node.id)
+        .sort(),
+    ).toEqual([targetId, source.id].sort());
+    expect(
+      fixture.apiRequests.filter(
+        ({ method, path }) =>
+          method === 'POST' && /\/(?:uploads|runs|generations)(?:\/|$)/.test(path),
+      ),
+    ).toEqual([]);
+    expect(fixture.errors).toEqual([]);
+  });
 }
 
 /** 获取当前页面合成相机的可序列化审计；重载前必须先检查轨道已释放。 */

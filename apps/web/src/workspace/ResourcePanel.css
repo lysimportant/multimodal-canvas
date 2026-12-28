@@ -36,10 +36,48 @@
 }
 
 .resource-drawer > .search-field,
+.resource-drawer > .resource-quick-filters,
 .resource-drawer > .resource-scope-toolbar,
 .resource-drawer > .resource-selection-toolbar,
 .resource-drawer > .upload-progress {
   flex: 0 0 auto;
+}
+
+.resource-quick-filters {
+  display: grid;
+  gap: 4px;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  margin-top: 8px;
+  min-width: 0;
+}
+
+.resource-quick-filters .resource-quick-filter.ant-btn {
+  background: var(--mc-surface-soft);
+  border-color: var(--mc-border);
+  border-radius: 6px;
+  color: var(--mc-text);
+  font-size: 12px;
+  height: 28px;
+  min-width: 0;
+  padding-inline: 0;
+}
+
+.resource-quick-filters .resource-quick-filter.ant-btn:hover {
+  background: var(--mc-surface-muted);
+  border-color: var(--mc-border-strong);
+  color: var(--mc-text-strong);
+}
+
+.resource-quick-filters .resource-quick-filter.ant-btn[aria-pressed='true'] {
+  background: var(--mc-accent-soft);
+  border-color: var(--mc-accent);
+  color: var(--mc-accent-strong);
+  font-weight: 600;
+}
+
+.resource-quick-filters .resource-quick-filter.ant-btn:focus-visible {
+  outline: 2px solid var(--mc-accent);
+  outline-offset: 1px;
 }
 
 .resource-scope-toolbar {

@@ -1081,7 +1081,11 @@
   position: absolute;
   text-align: center;
 }
-/* 已有缩略图占位时把加载提示收成底部轻胶囊，不遮挡预览画面且不再叠波浪。 */
+.artifact-preview-image-state[role='status'] {
+  flex-direction: row;
+  gap: 6px;
+}
+/* 已有缩略图占位时把加载提示收成底部轻胶囊，不遮挡预览画面。 */
 .artifact-preview-image-state.has-placeholder {
   background: rgb(15 23 32 / 72%);
   border: 1px solid rgb(241 245 249 / 18%);
@@ -1092,10 +1096,6 @@
   padding: 6px 14px;
   pointer-events: none;
   transform: translateX(-50%);
-}
-.artifact-preview-image-state.has-placeholder::before,
-.artifact-preview-image-state.has-placeholder::after {
-  display: none;
 }
 .artifact-preview-image-info {
   color: var(--mc-text-muted, #687386);
@@ -1151,199 +1151,7 @@
   grid-row: 3;
 }
 
-/* 素材加载时的双层波浪。生成卡片在下方单独排除，不绘制遮罩或分界线。 */
-:is(
-  .flow-node-runtime-state:not(.is-error),
-  .artifact-preview-loading,
-  .artifact-preview-text-pending,
-  .artifact-preview-file-pending,
-  .artifact-preview-image-state
-)::before,
-:is(
-  .flow-node-runtime-state:not(.is-error),
-  .artifact-preview-loading,
-  .artifact-preview-text-pending,
-  .artifact-preview-file-pending,
-  .artifact-preview-image-state
-)::after {
-  bottom: 0;
-  content: '';
-  pointer-events: none;
-  position: absolute;
-  z-index: -1;
-}
-
-:is(
-  .flow-node-runtime-state:not(.is-error),
-  .artifact-preview-loading,
-  .artifact-preview-text-pending,
-  .artifact-preview-file-pending,
-  .artifact-preview-image-state
-)::before {
-  animation: canvas-loading-wave-rise 2.8s cubic-bezier(0.37, 0, 0.63, 1) infinite;
-  background: linear-gradient(
-    to top,
-    color-mix(in srgb, var(--mc-accent-strong, #115e3b) 56%, transparent) 0%,
-    color-mix(in srgb, var(--mc-accent, #18794e) 38%, transparent) 44%,
-    color-mix(in srgb, var(--mc-accent, #18794e) 22%, transparent) 82%,
-    color-mix(in srgb, var(--mc-accent, #18794e) 12%, transparent) 100%
-  );
-  height: 126%;
-  left: -24%;
-  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 240 200' preserveAspectRatio='none'%3E%3Cpath fill='%23000' d='M0,26 Q30,0 60,26 T120,26 Q150,2 180,26 T240,26 L240,200 L0,200 Z'/%3E%3C/svg%3E");
-  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 240 200' preserveAspectRatio='none'%3E%3Cpath fill='%23000' d='M0,26 Q30,0 60,26 T120,26 Q150,2 180,26 T240,26 L240,200 L0,200 Z'/%3E%3C/svg%3E");
-  mask-position: 0 0;
-  -webkit-mask-position: 0 0;
-  mask-repeat: repeat-x;
-  -webkit-mask-repeat: repeat-x;
-  mask-size: 210px 100%;
-  -webkit-mask-size: 210px 100%;
-  right: -24%;
-}
-
-:is(
-  .flow-node-runtime-state:not(.is-error),
-  .artifact-preview-loading,
-  .artifact-preview-text-pending,
-  .artifact-preview-file-pending,
-  .artifact-preview-image-state
-)::after {
-  animation: canvas-loading-wave-rise-secondary 2.8s cubic-bezier(0.37, 0, 0.63, 1) -1.4s infinite;
-  background: linear-gradient(
-    to top,
-    color-mix(in srgb, var(--mc-accent-strong, #115e3b) 38%, transparent) 0%,
-    color-mix(in srgb, var(--mc-accent, #18794e) 24%, transparent) 48%,
-    color-mix(in srgb, var(--mc-accent, #18794e) 10%, transparent) 100%
-  );
-  height: 118%;
-  left: -24%;
-  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 240 200' preserveAspectRatio='none'%3E%3Cpath fill='%23000' d='M0,28 Q60,0 120,28 T240,28 L240,200 L0,200 Z'/%3E%3C/svg%3E");
-  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 240 200' preserveAspectRatio='none'%3E%3Cpath fill='%23000' d='M0,28 Q60,0 120,28 T240,28 L240,200 L0,200 Z'/%3E%3C/svg%3E");
-  mask-position: 0 0;
-  -webkit-mask-position: 0 0;
-  mask-repeat: repeat-x;
-  -webkit-mask-repeat: repeat-x;
-  mask-size: 260px 100%;
-  -webkit-mask-size: 260px 100%;
-  right: -24%;
-}
-
-:is([data-theme='dark'], [data-theme='midnight'])
-  :is(
-    .flow-node-runtime-state:not(.is-error),
-    .artifact-preview-loading,
-    .artifact-preview-text-pending,
-    .artifact-preview-file-pending,
-    .artifact-preview-image-state
-  )::before {
-  background: linear-gradient(
-    to top,
-    color-mix(in srgb, var(--mc-accent-strong, #239b66) 68%, transparent) 0%,
-    color-mix(in srgb, var(--mc-accent, #18794e) 44%, transparent) 44%,
-    color-mix(in srgb, var(--mc-accent, #18794e) 24%, transparent) 84%,
-    color-mix(in srgb, var(--mc-accent, #18794e) 14%, transparent) 100%
-  );
-}
-
-:is([data-theme='dark'], [data-theme='midnight'])
-  :is(
-    .flow-node-runtime-state:not(.is-error),
-    .artifact-preview-loading,
-    .artifact-preview-text-pending,
-    .artifact-preview-file-pending,
-    .artifact-preview-image-state
-  )::after {
-  background: linear-gradient(
-    to top,
-    color-mix(in srgb, var(--mc-accent-strong, #239b66) 46%, transparent) 0%,
-    color-mix(in srgb, var(--mc-accent, #18794e) 28%, transparent) 50%,
-    color-mix(in srgb, var(--mc-accent, #18794e) 12%, transparent) 100%
-  );
-}
-
-.flow-node-runtime-state.flow-node-generation-card::before,
-.flow-node-runtime-state.flow-node-generation-card::after {
-  animation: none;
-  content: none;
-}
-
-/* 迷你缩略图仅保留居中旋转图标，不叠加波浪以免遮挡视野。 */
-.artifact-preview-media-shell.asset-card-preview .artifact-preview-loading::before,
-.artifact-preview-media-shell.asset-card-preview .artifact-preview-loading::after,
-.resource-mention-preview .artifact-preview-loading::before,
-.resource-mention-preview .artifact-preview-loading::after,
-.node-quick-editor-image-edit-source
-  .node-quick-editor-image-edit-thumb
-  .artifact-preview-loading::before,
-.node-quick-editor-image-edit-source
-  .node-quick-editor-image-edit-thumb
-  .artifact-preview-loading::after {
-  display: none;
-}
-
-@keyframes canvas-loading-wave-rise {
-  0% {
-    opacity: 0;
-    transform: translate3d(-16%, 100%, 0);
-  }
-  16% {
-    opacity: 0.98;
-  }
-  52% {
-    opacity: 1;
-    transform: translate3d(10%, 4%, 0);
-  }
-  86% {
-    opacity: 0.78;
-  }
-  100% {
-    opacity: 0;
-    transform: translate3d(-12%, -100%, 0);
-  }
-}
-
-@keyframes canvas-loading-wave-rise-secondary {
-  0% {
-    opacity: 0;
-    transform: translate3d(16%, 100%, 0);
-  }
-  18% {
-    opacity: 0.92;
-  }
-  52% {
-    opacity: 0.96;
-    transform: translate3d(-10%, 8%, 0);
-  }
-  86% {
-    opacity: 0.68;
-  }
-  100% {
-    opacity: 0;
-    transform: translate3d(12%, -100%, 0);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  :is(
-    .flow-node-runtime-state:not(.is-error),
-    .artifact-preview-loading,
-    .artifact-preview-text-pending,
-    .artifact-preview-file-pending,
-    .artifact-preview-image-state
-  )::before,
-  :is(
-    .flow-node-runtime-state:not(.is-error),
-    .artifact-preview-loading,
-    .artifact-preview-text-pending,
-    .artifact-preview-file-pending,
-    .artifact-preview-image-state
-  )::after {
-    animation: none;
-    opacity: 0;
-  }
-}
-
-/* 仅引用行弹窗：用无进度含义的圆点和细条替换波浪，复用真实加载提示。 */
+/* 引用弹窗沿用资源本身的加载图标和状态文字，不另加装饰层。 */
 .resource-mention-dialog-preview
   :is(
     .artifact-preview-loading,
@@ -1351,78 +1159,38 @@
     .artifact-preview-file-pending,
     .artifact-preview-state.artifact-preview-state-loading
   ) {
-  --mention-preview-accent: var(--mc-accent, #18794e);
-  align-content: center;
-  background: linear-gradient(
-    135deg,
-    color-mix(in srgb, var(--mention-preview-accent) 14%, var(--mc-surface, #fff)),
-    var(--mc-surface, #fff) 50%,
-    color-mix(in srgb, #7688d8 17%, var(--mc-surface, #fff))
-  );
+  background: var(--mc-surface, #fff);
   border-radius: 8px;
   box-sizing: border-box;
   color: var(--mc-text-strong, #172033);
-  display: grid;
-  gap: 7px 8px;
-  grid-template-columns: auto minmax(0, auto);
+  flex-direction: row;
+  min-height: 0;
   overflow-wrap: anywhere;
   padding: 8px;
+}
 
-  & > .spin[aria-hidden='true'] {
-    display: none;
-  }
+:is(
+    .artifact-preview-loading,
+    .artifact-preview-text-pending,
+    .artifact-preview-file-pending,
+    .artifact-preview-state-loading,
+    .artifact-preview-image-state,
+    .artifact-video-wait
+  )
+  > .spin {
+  flex-shrink: 0;
+}
 
-  &::before,
-  &::after {
+@media (prefers-reduced-motion: reduce) {
+  :is(
+      .artifact-preview-loading,
+      .artifact-preview-text-pending,
+      .artifact-preview-file-pending,
+      .artifact-preview-state-loading,
+      .artifact-preview-image-state,
+      .artifact-video-wait
+    )
+    > .spin {
     animation: none;
-    border-radius: 999px;
-    content: '';
-    -webkit-mask: none;
-    mask: none;
-    opacity: 1;
-    position: static;
-    z-index: auto;
-  }
-
-  &::before {
-    background: var(--mention-preview-accent);
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--mention-preview-accent) 14%, transparent);
-    height: 6px;
-    width: 6px;
-  }
-
-  &::after {
-    background: linear-gradient(90deg, transparent, var(--mention-preview-accent), transparent)
-      center / 48% 100% no-repeat color-mix(in srgb, currentColor 12%, transparent);
-    grid-column: 1 / -1;
-    grid-row: 2;
-    height: 3px;
-    justify-self: center;
-    width: min(100%, 7rem);
-  }
-
-  @media (prefers-reduced-motion: no-preference) {
-    &::before {
-      animation: mention-preview-loading-pulse 1.8s ease-in-out infinite;
-    }
-
-    &::after {
-      animation: mention-preview-loading-sweep 1.6s ease-in-out infinite;
-    }
-  }
-}
-
-@keyframes mention-preview-loading-pulse {
-  50% {
-    opacity: 0.55;
-  }
-}
-
-@keyframes mention-preview-loading-sweep {
-  from {
-    background-position: -100% 0;
-  }
-  to {
-    background-position: 200% 0;
   }
 }
