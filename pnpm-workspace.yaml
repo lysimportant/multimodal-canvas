@@ -8,6 +8,7 @@ allowBuilds:
   esbuild: true
   msgpackr-extract: true
   prisma: true
+  protobufjs: false
 
 minimumReleaseAgeExclude:
   - '@agentclientprotocol/sdk@2.2.0'
