@@ -1,6 +1,13 @@
 import { ViewportPortal } from '@xyflow/react';
 import { memo, useEffect, useState } from 'react';
-import { MAX_UPLOAD_SIZE_BYTES } from '../upload-utils';
+import { getAuthSessionGeneration } from '../auth-client';
+import type { UploadImagePreview } from './upload-image-preview-codec';
+import {
+  canPreviewUploadImage,
+  prepareUploadImage,
+  releasePreparedUploadImage,
+} from './upload-image-preview';
+import { useThumbnailVisibility } from './use-thumbnail-visibility';
 import './canvas-upload-previews.css';
 
 export type PendingCanvasUpload = {
@@ -15,22 +22,39 @@ export type PendingCanvasUpload = {
 const UploadPreview = memo(function UploadPreview({ slot }: { slot: PendingCanvasUpload }) {
   const { file, position, width, height } = slot;
   const [url, setUrl] = useState<string>();
+  const eligible = canPreviewUploadImage(file);
+  const { pending, placeholder } = useThumbnailVisibility(eligible ? slot.id : undefined);
   useEffect(() => {
-    if (!/^image\/(png|jpe?g|webp|gif|avif|bmp)$/i.test(file.type)) return;
-    if (!file.size || file.size > MAX_UPLOAD_SIZE_BYTES || !URL.createObjectURL) return;
-    let preview: string;
-    try {
-      preview = URL.createObjectURL(file);
-    } catch {
-      return;
-    }
-    setUrl(preview);
-    return () => URL.revokeObjectURL(preview);
-  }, [file]);
+    if (!eligible || pending || !URL.createObjectURL) return;
+    const abort = new AbortController();
+    const generation = getAuthSessionGeneration();
+    let objectUrl: string | undefined;
+    let prepared: UploadImagePreview | undefined;
+    void prepareUploadImage(file, generation, abort.signal)
+      .then((image) => {
+        if (!image) return;
+        if (abort.signal.aborted || generation !== getAuthSessionGeneration()) {
+          releasePreparedUploadImage(file, image);
+          return;
+        }
+        prepared = image;
+        objectUrl = URL.createObjectURL(image.blob);
+        setUrl(objectUrl);
+      })
+      .catch(() => {
+        // 尚未生成预览时保留文件名和上传状态。
+      });
+    return () => {
+      abort.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      if (prepared) releasePreparedUploadImage(file, prepared);
+    };
+  }, [eligible, file, pending]);
 
   return (
     <div
       className="canvas-upload-preview"
+      ref={placeholder}
       style={{ left: position.x, top: position.y, width, height }}
     >
       {url && (

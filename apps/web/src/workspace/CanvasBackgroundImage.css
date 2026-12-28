@@ -1,0 +1,58 @@
+.canvas-background-image {
+  height: 100%;
+  inset: 0;
+  object-fit: cover;
+  pointer-events: none;
+  position: absolute;
+  user-select: none;
+  width: 100%;
+  z-index: 0;
+}
+
+.canvas-background-image-control {
+  border-top: 1px solid var(--mc-border);
+  color: var(--mc-text);
+  display: grid;
+  font-size: 12px;
+  gap: 6px;
+  grid-column: 1 / -1;
+  margin-top: 10px;
+  min-width: 0;
+  padding-top: 8px;
+}
+
+.canvas-background-image-actions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.canvas-background-image-actions button[aria-pressed='true'] {
+  background: var(--mc-accent-soft);
+  color: var(--mc-accent-strong);
+}
+
+.canvas-background-image-actions button.ant-btn:only-child {
+  width: 100%;
+  border: 1px dashed var(--mc-border-strong);
+  color: var(--mc-accent-strong);
+}
+
+.canvas-background-image-control [role='alert'] {
+  color: var(--mc-danger, #b45353);
+}
+
+.canvas-background-image-input-host {
+  display: contents;
+}
+
+.canvas-background-image-input {
+  height: 1px;
+  left: 0;
+  opacity: 0;
+  pointer-events: none;
+  position: fixed;
+  top: 0;
+  width: 1px;
+}

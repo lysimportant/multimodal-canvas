@@ -4,15 +4,20 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 const assetNodeCss = readFileSync(resolve(process.cwd(), 'src/workspace/asset-node.css'), 'utf8');
 const normalizedCss = assetNodeCss.replace(/\s+/g, ' ');
+const uploadPreviewCss = readFileSync(
+  resolve(process.cwd(), 'src/workspace/canvas-upload-previews.css'),
+  'utf8',
+);
+const nodeRadius = 'var(--flow-node-corner-radius, 14px)';
 
-describe('image and video node surface', () => {
+describe('节点边角', () => {
   let fixture: HTMLDivElement;
   let style: HTMLStyleElement;
 
   beforeEach(() => {
     style = document.createElement('style');
     // :hover is driven by the browser pointer; use an equal-specificity attribute in JSDOM.
-    style.textContent = assetNodeCss.replaceAll(':hover', '[data-test-hover]');
+    style.textContent = assetNodeCss.replaceAll(':hover', '[data-test-hover]') + uploadPreviewCss;
     document.head.append(style);
     fixture = document.createElement('div');
     document.body.append(fixture);
@@ -25,26 +30,38 @@ describe('image and video node surface', () => {
 
   function nodeStyles(
     preview: string,
-    { theme = 'light', selected = false, hovered = false, focused = false } = {},
+    {
+      theme = 'light',
+      selected = false,
+      hovered = false,
+      focused = false,
+      mediaType = 'image',
+      placeholder = false,
+      square = false,
+    } = {},
   ) {
     fixture.innerHTML = `
-      <div data-theme="${theme}">
+      <div data-theme="${theme}" ${square ? 'data-node-corners="square"' : ''}>
         <div class="react-flow__node" tabindex="0">
-          <div class="flow-asset-node ${selected ? 'is-selected' : ''}" ${hovered ? 'data-test-hover' : ''}>
+          <div class="flow-asset-node ${selected ? 'is-selected' : ''}" data-media-type="${mediaType}" ${hovered ? 'data-test-hover' : ''}>
             <div class="flow-node-external-label">
               <span class="flow-node-external-label-text">素材名称</span>
             </div>
-            <div class="flow-node-preview">${preview}</div>
+            <div class="${placeholder ? 'flow-node-placeholder' : 'flow-node-preview'}">${preview}</div>
           </div>
         </div>
       </div>`;
     const wrapper = fixture.querySelector<HTMLElement>('.react-flow__node')!;
+    const media = fixture.querySelector('.artifact-preview-media-shell > :is(img, video, audio)');
     if (focused) wrapper.focus();
     return {
       wrapper: getComputedStyle(wrapper),
       outer: getComputedStyle(fixture.querySelector('.flow-asset-node')!),
-      preview: getComputedStyle(fixture.querySelector('.flow-node-preview')!),
+      preview: getComputedStyle(
+        fixture.querySelector('.flow-node-preview, .flow-node-placeholder')!,
+      ),
       label: getComputedStyle(fixture.querySelector('.flow-node-external-label-text')!),
+      ...(media && { media: getComputedStyle(media) }),
     };
   }
 
@@ -61,18 +78,29 @@ describe('image and video node surface', () => {
         { selected: true, hovered: true },
         { focused: true },
       ]) {
-        const { wrapper, outer, preview, label } = nodeStyles(
-          `<div class="artifact-preview-media-shell">${media}</div>`,
-          { theme, ...state },
-        );
+        const {
+          wrapper,
+          outer,
+          preview,
+          label,
+          media: renderedMedia,
+        } = nodeStyles(`<div class="artifact-preview-media-shell">${media}</div>`, {
+          theme,
+          ...state,
+        });
         expect(outer.backgroundColor).toBe('rgba(0, 0, 0, 0)');
         expect(outer.borderTopColor).toBe('rgba(0, 0, 0, 0)');
         expect(outer.borderTopWidth).toBe('1px');
-        expect(outer.borderRadius).toBe('0');
+        expect(outer.borderRadius).toBe(nodeRadius);
         expect(outer.boxShadow).toBe('none');
         expect(outer.outline).toBe('none');
         expect(preview.backgroundColor).toBe('rgba(0, 0, 0, 0)');
-        expect(preview.borderRadius).toBe('0');
+        expect(preview.borderRadius).toBe(nodeRadius);
+        expect(renderedMedia?.borderRadius).toBe(nodeRadius);
+        expect(renderedMedia?.clipPath.replace(/\s+/g, ' ')).toMatch(
+          /^inset\(\s*var\(--flow-node-preview-inset-y, 0px\) var\(--flow-node-preview-inset-x, 0px\) round var\(--flow-node-corner-radius, 14px\)\s*\)$/,
+        );
+        expect(['', 'none']).toContain(outer.clipPath);
         if (state.focused) expect(wrapper.outline).toBe('none');
         if (state.selected || state.focused) {
           expect(label.color).toBe('var(--mc-accent-strong)');
@@ -89,10 +117,41 @@ describe('image and video node surface', () => {
     '<div class="artifact-preview-state">重新加载</div>',
     '<div class="artifact-preview-text-content">文字结果</div>',
     '<div class="artifact-preview-media-shell"><audio src="/synthetic.wav"></audio></div>',
-  ])('素材尚不可见或属于其他类型时继续使用现有规则 %s', (preview) => {
+  ])('未回显、错误、文字及裸音频预览继承相同边角 %s', (preview) => {
     const styles = nodeStyles(preview);
     expect(styles.outer.boxShadow).not.toBe('none');
-    expect(styles.preview.borderRadius).toBe('8px');
+    expect(styles.outer.borderRadius).toBe(nodeRadius);
+    expect(styles.preview.borderRadius).toBe(nodeRadius);
+  });
+
+  it.each(['text', 'image', 'audio', 'video'])('%s 的占位继承直角主题变量', (mediaType) => {
+    const styles = nodeStyles('上传素材', { mediaType, placeholder: true, square: true });
+    expect(
+      getComputedStyle(fixture.firstElementChild!).getPropertyValue('--flow-node-corner-radius'),
+    ).toBe('0px');
+    expect(styles.outer.borderRadius).toBe(nodeRadius);
+    expect(styles.preview.borderRadius).toBe(nodeRadius);
+    expect(['', 'none']).toContain(styles.wrapper.clipPath);
+  });
+
+  it('音频波形、生成中背景和上传占位沿用节点边角', () => {
+    nodeStyles('<div class="audio-waveform"></div>', { mediaType: 'audio', square: true });
+    expect(getComputedStyle(fixture.querySelector('.audio-waveform')!).borderRadius).toBe(
+      nodeRadius,
+    );
+    const generation = fixture.querySelector('.flow-node-preview')!;
+    generation.className =
+      'flow-node-placeholder flow-node-runtime-state flow-node-generation-card';
+    expect(getComputedStyle(generation).borderRadius).toBe('inherit');
+
+    const pending = document.createElement('div');
+    pending.className = 'canvas-upload-preview';
+    pending.innerHTML = '<img src="/synthetic.jpg" alt=""><span>正在上传</span>';
+    fixture.firstElementChild!.append(pending);
+    expect(getComputedStyle(pending).overflow).toBe('hidden');
+    expect(getComputedStyle(pending).borderRadius).toBe(nodeRadius);
+    expect(getComputedStyle(pending.querySelector('img')!).borderRadius).toBe('inherit');
+    expect(getComputedStyle(pending.querySelector('span')!).borderRadius).toBe('6px');
   });
 
   it('图片和视频按原画幅完整放入预览区域', () => {

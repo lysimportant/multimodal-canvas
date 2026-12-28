@@ -3,6 +3,8 @@ import { apiFetch, getAuthSessionGeneration, subscribeAuthSession } from '../aut
 import { isApiOriginUrl, resolveUploadUrl } from '../upload-utils';
 import { API_BASE_URL } from './contracts';
 import { withAssetReadTimeout } from './asset-read-timeout';
+import { UPLOAD_PREVIEW_FAST_BYTES } from './upload-image-preview-codec';
+import { getPreparedUploadImage } from './upload-image-preview';
 
 /** 小预览源；版本路径可长期复用，未标明版本的旧资源只作短期缓存。 */
 export type ImageThumbnailSource = { url: string; immutable: boolean };
@@ -265,7 +267,7 @@ function readImageDimension(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
-/** 上传确认后用同版本本地文件预热小图。资源地址、尺寸和版本仍以服务端元数据为准。 */
+/** 上传确认后复用当前文件预览；已知尺寸很小的原图仍可直接预热。 */
 export function primeUploadedImageThumbnail(
   asset: Asset,
   file: File,
@@ -275,7 +277,6 @@ export function primeUploadedImageThumbnail(
     authGeneration !== getAuthSessionGeneration() ||
     asset.status !== 'ready' ||
     file.size === 0 ||
-    file.size > MAX_THUMBNAIL_BYTES ||
     file.size !== asset.sizeBytes ||
     !UPLOAD_PREVIEW_TYPES.has(file.type) ||
     file.type !== asset.mimeType.toLowerCase() ||
@@ -294,9 +295,19 @@ export function primeUploadedImageThumbnail(
   const key = `${source.url}:0`;
   if (cache.has(key)) return;
 
+  const local = getPreparedUploadImage(file, authGeneration);
+  const originalWidth = readImageDimension(asset.metadata?.width) ?? local?.originalWidth;
+  const originalHeight = readImageDimension(asset.metadata?.height) ?? local?.originalHeight;
+  const smallOriginal =
+    originalWidth && originalHeight
+      ? Math.max(originalWidth, originalHeight) <= 2048 &&
+        originalWidth * originalHeight <= 2_500_000
+      : typeof createImageBitmap !== 'function' && file.size <= UPLOAD_PREVIEW_FAST_BYTES;
+  const blob = local?.blob ?? (smallOriginal ? file : undefined);
+  if (!blob || blob.size > MAX_THUMBNAIL_BYTES) return;
   let objectUrl: string;
   try {
-    objectUrl = URL.createObjectURL(file);
+    objectUrl = URL.createObjectURL(blob);
   } catch {
     // 上传已完成。对象 URL 不可用时，组件照常请求服务端缩略图。
     return;
@@ -307,12 +318,12 @@ export function primeUploadedImageThumbnail(
     key,
     promise: Promise.resolve({
       url: objectUrl,
-      originalWidth: readImageDimension(asset.metadata?.width),
-      originalHeight: readImageDimension(asset.metadata?.height),
+      originalWidth,
+      originalHeight,
     }),
     abort: new AbortController(),
     refs: 0,
-    bytes: file.size,
+    bytes: blob.size,
     objectUrl,
     expiresAt: now + IMMUTABLE_TTL_MS,
     usedAt: now,

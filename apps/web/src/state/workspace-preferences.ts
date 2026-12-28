@@ -2,6 +2,8 @@ import { create } from 'zustand';
 import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
 import { DEFAULT_GENERATION_COUNT, isValidGenerationCount } from '@multimodal-canvas/domain';
 
+import { parseCanvasBackground } from '../app-contract-utils';
+import { readStoredAuthSession, subscribeAuthSession } from '../auth-client';
 import type { CanvasBackground } from '../workspace/contracts';
 import type { CanvasPriceUnit } from '../workspace/canvas-price-display';
 import type { CanvasEdgeEffect, CanvasEdgePathStyle } from '../workspace/canvas-edge-appearance';
@@ -10,6 +12,7 @@ export const CANVAS_BACKGROUND_KEY = 'multimodal-canvas:background';
 export const CANVAS_THEME_KEY = 'multimodal-canvas:theme';
 export const CANVAS_EXPOSURE_KEY = 'multimodal-canvas:exposure';
 export const CANVAS_PRICE_UNIT_KEY = 'multimodal-canvas:price-unit';
+export const NODE_CORNERS_KEY = 'multimodal-canvas:node-corners';
 export const CANVAS_EXPOSURE_LIMIT = 15;
 /**
  * 旧的单一连线偏好键。只用于迁移读取：新版本不再写入，
@@ -33,12 +36,14 @@ export const AUTO_FOCUS_NEW_NODES_KEY = 'multimodal-canvas:auto-focus-new-nodes'
 const PERSISTENCE_KEY = 'multimodal-canvas:workspace-preferences';
 
 export type CanvasTheme = 'eye-care' | 'light' | 'dark' | 'sepia' | 'contrast';
+export type NodeCorners = 'rounded' | 'square';
 
 type PreferenceValues = {
   canvasBackground: CanvasBackground;
   canvasTheme: CanvasTheme;
   canvasExposure: number;
   canvasPriceUnit: CanvasPriceUnit;
+  nodeCorners: NodeCorners;
   /** 连接线路径形态；与 `canvasEdgeEffect` 互相独立。 */
   canvasEdgePathStyle: CanvasEdgePathStyle;
   /** 连接线动态特效；切换特效不会改变路径几何。 */
@@ -60,6 +65,7 @@ export type WorkspacePreferencesState = PreferenceValues & {
   setCanvasTheme: (theme: CanvasTheme) => void;
   setCanvasExposure: (exposure: number) => void;
   setCanvasPriceUnit: (unit: CanvasPriceUnit) => void;
+  setNodeCorners: (corners: NodeCorners) => void;
   setCanvasEdgePathStyle: (pathStyle: CanvasEdgePathStyle) => void;
   setCanvasEdgeEffect: (effect: CanvasEdgeEffect) => void;
   setResourcePanelCollapsed: (collapsed: ValueUpdater<boolean>) => void;
@@ -74,6 +80,7 @@ export const workspacePreferenceDefaults: PreferenceValues = {
   canvasTheme: 'dark',
   canvasExposure: 0,
   canvasPriceUnit: 'yuan',
+  nodeCorners: 'rounded',
   canvasEdgePathStyle: 'bezier',
   canvasEdgeEffect: 'meteor',
   isResourcePanelCollapsed: true,
@@ -82,7 +89,6 @@ export const workspacePreferenceDefaults: PreferenceValues = {
   autoFocusNewNodes: true,
 };
 
-const canvasBackgrounds: CanvasBackground[] = ['dots', 'lines', 'cross', 'blank'];
 const canvasThemes: CanvasTheme[] = ['eye-care', 'light', 'dark', 'sepia', 'contrast'];
 const canvasEdgePathStyles: CanvasEdgePathStyle[] = ['bezier', 'smoothstep', 'straight'];
 const canvasEdgeEffects: CanvasEdgeEffect[] = ['meteor', 'marching', 'breathe', 'none'];
@@ -116,11 +122,27 @@ function validExposure(value: number) {
   return Number.isInteger(value) && Math.abs(value) <= CANVAS_EXPOSURE_LIMIT ? value : 0;
 }
 
+function parseNodeCorners(value: string | null): NodeCorners {
+  return value === 'square' ? 'square' : 'rounded';
+}
+
+function canvasBackgroundKey(userId?: string): string {
+  return userId ? `${CANVAS_BACKGROUND_KEY}:${userId}` : CANVAS_BACKGROUND_KEY;
+}
+
+function readCanvasBackground(storage: Storage, userId = readStoredAuthSession()?.user.id) {
+  const scoped = storage.getItem(canvasBackgroundKey(userId));
+  if (userId && scoped !== null) return scoped;
+  const legacy = userId ? storage.getItem(CANVAS_BACKGROUND_KEY) : scoped;
+  return legacy === 'image' ? null : legacy;
+}
+
 function parsePreferences(storage: Storage): PreferenceValues | null {
-  const rawBackground = storage.getItem(CANVAS_BACKGROUND_KEY);
+  const rawBackground = readCanvasBackground(storage);
   const rawTheme = storage.getItem(CANVAS_THEME_KEY);
   const rawExposure = storage.getItem(CANVAS_EXPOSURE_KEY);
   const rawPriceUnit = storage.getItem(CANVAS_PRICE_UNIT_KEY);
+  const rawNodeCorners = storage.getItem(NODE_CORNERS_KEY);
   const rawPathStyle = storage.getItem(CANVAS_EDGE_PATH_STYLE_KEY);
   const rawEffect = storage.getItem(CANVAS_EDGE_EFFECT_KEY);
   const rawLegacyEdgeStyle = storage.getItem(CANVAS_EDGE_STYLE_KEY);
@@ -135,6 +157,7 @@ function parsePreferences(storage: Storage): PreferenceValues | null {
     rawTheme === null &&
     rawExposure === null &&
     rawPriceUnit === null &&
+    rawNodeCorners === null &&
     rawPathStyle === null &&
     rawEffect === null &&
     rawLegacyEdgeStyle === null &&
@@ -150,14 +173,13 @@ function parsePreferences(storage: Storage): PreferenceValues | null {
     rawLegacyEdgeStyle === null ? undefined : canvasEdgeStyleMigration[rawLegacyEdgeStyle];
 
   return {
-    canvasBackground: canvasBackgrounds.includes(rawBackground as CanvasBackground)
-      ? (rawBackground as CanvasBackground)
-      : workspacePreferenceDefaults.canvasBackground,
+    canvasBackground: parseCanvasBackground(rawBackground),
     canvasTheme: canvasThemes.includes(rawTheme as CanvasTheme)
       ? (rawTheme as CanvasTheme)
       : workspacePreferenceDefaults.canvasTheme,
     canvasExposure: validExposure(Number(rawExposure)),
     canvasPriceUnit: rawPriceUnit === 'credits' ? 'credits' : 'yuan',
+    nodeCorners: parseNodeCorners(rawNodeCorners),
     canvasEdgePathStyle: canvasEdgePathStyles.includes(rawPathStyle as CanvasEdgePathStyle)
       ? (rawPathStyle as CanvasEdgePathStyle)
       : (migrated?.canvasEdgePathStyle ?? workspacePreferenceDefaults.canvasEdgePathStyle),
@@ -186,10 +208,16 @@ const preferenceStorage: StateStorage = {
     try {
       const stored = JSON.parse(value) as { state?: Partial<PreferenceValues> };
       const state = { ...workspacePreferenceDefaults, ...stored.state };
-      storage.setItem(CANVAS_BACKGROUND_KEY, state.canvasBackground);
+      const userId = readStoredAuthSession()?.user.id;
+      if (userId) storage.setItem(canvasBackgroundKey(userId), state.canvasBackground);
+      // 旧版入口仍读取通用键；图片模式只写当前账户的键。
+      if (state.canvasBackground !== 'image') {
+        storage.setItem(CANVAS_BACKGROUND_KEY, state.canvasBackground);
+      }
       storage.setItem(CANVAS_THEME_KEY, state.canvasTheme);
       storage.setItem(CANVAS_EXPOSURE_KEY, String(state.canvasExposure));
       storage.setItem(CANVAS_PRICE_UNIT_KEY, state.canvasPriceUnit);
+      storage.setItem(NODE_CORNERS_KEY, state.nodeCorners);
       storage.setItem(CANVAS_EDGE_PATH_STYLE_KEY, state.canvasEdgePathStyle);
       storage.setItem(CANVAS_EDGE_EFFECT_KEY, state.canvasEdgeEffect);
       storage.removeItem(CANVAS_EDGE_STYLE_KEY);
@@ -205,10 +233,12 @@ const preferenceStorage: StateStorage = {
   },
   removeItem: () => {
     const storage = browserStorage();
+    storage?.removeItem(canvasBackgroundKey(readStoredAuthSession()?.user.id));
     storage?.removeItem(CANVAS_BACKGROUND_KEY);
     storage?.removeItem(CANVAS_THEME_KEY);
     storage?.removeItem(CANVAS_EXPOSURE_KEY);
     storage?.removeItem(CANVAS_PRICE_UNIT_KEY);
+    storage?.removeItem(NODE_CORNERS_KEY);
     storage?.removeItem(CANVAS_EDGE_PATH_STYLE_KEY);
     storage?.removeItem(CANVAS_EDGE_EFFECT_KEY);
     storage?.removeItem(CANVAS_EDGE_STYLE_KEY);
@@ -310,6 +340,7 @@ export const useWorkspacePreferences = create<WorkspacePreferencesState>()(
       setCanvasTheme: (canvasTheme) => set({ canvasTheme }),
       setCanvasExposure: (value) => set({ canvasExposure: validExposure(value) }),
       setCanvasPriceUnit: (canvasPriceUnit) => set({ canvasPriceUnit }),
+      setNodeCorners: (value) => set({ nodeCorners: parseNodeCorners(value) }),
       setCanvasEdgePathStyle: (canvasEdgePathStyle) => set({ canvasEdgePathStyle }),
       setCanvasEdgeEffect: (canvasEdgeEffect) => set({ canvasEdgeEffect }),
       setResourcePanelCollapsed: (collapsed) =>
@@ -342,6 +373,7 @@ export const useWorkspacePreferences = create<WorkspacePreferencesState>()(
         canvasTheme,
         canvasExposure,
         canvasPriceUnit,
+        nodeCorners,
         canvasEdgePathStyle,
         canvasEdgeEffect,
         isResourcePanelCollapsed,
@@ -353,6 +385,7 @@ export const useWorkspacePreferences = create<WorkspacePreferencesState>()(
         canvasTheme,
         canvasExposure,
         canvasPriceUnit,
+        nodeCorners,
         canvasEdgePathStyle,
         canvasEdgeEffect,
         isResourcePanelCollapsed,
@@ -363,3 +396,22 @@ export const useWorkspacePreferences = create<WorkspacePreferencesState>()(
     },
   ),
 );
+
+if (typeof window !== 'undefined') {
+  let backgroundUserId = readStoredAuthSession()?.user.id;
+  subscribeAuthSession((session) => {
+    const userId = session?.user.id;
+    if (userId === backgroundUserId) return;
+    backgroundUserId = userId;
+    let canvasBackground = workspacePreferenceDefaults.canvasBackground;
+    try {
+      const storage = browserStorage();
+      if (storage) canvasBackground = parseCanvasBackground(readCanvasBackground(storage, userId));
+    } catch {
+      // 无法读取本机偏好时恢复默认背景。
+    }
+    if (canvasBackground !== useWorkspacePreferences.getState().canvasBackground) {
+      useWorkspacePreferences.setState({ canvasBackground });
+    }
+  });
+}

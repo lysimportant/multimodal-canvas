@@ -1,6 +1,8 @@
 import { Button, Input, FilePicker, type FilePickerHandle } from '@multimodal-canvas/ui';
 import { Alert, Button as AntdButton, Checkbox, Modal, Select } from 'antd';
+import { useStore, type StoreApi } from 'zustand';
 import {
+  Archive,
   Clock3,
   LoaderCircle,
   History,
@@ -41,6 +43,25 @@ import { mediaLabels, type AssetFilter } from './contracts';
 import './CompactSelect.css';
 import './ResourcePanel.css';
 
+type UploadProgressStore = StoreApi<number | null>;
+
+/** 只有这一小块订阅百分比，上传时不重新创建资源卡片和媒体预览。 */
+function UploadProgress({ progress }: { progress: UploadProgressStore }) {
+  const value = useStore(progress);
+  if (value === null) return null;
+  return (
+    <div className="upload-progress" role="status">
+      <div className="upload-progress-label">
+        <span>上传中</span>
+        <span>{value}%</span>
+      </div>
+      <div className="upload-progress-track">
+        <span style={{ width: `${value}%` }} />
+      </div>
+    </div>
+  );
+}
+
 /**
  * 项目资源抽屉：保留工具和搜索区域，悬停或聚焦时临时展开，点击箭头固定/收起。
  * 仅显式固定操作通知父级保存偏好；弹层交互期间保持展开，拖出资源时保留拖拽源 DOM。
@@ -55,7 +76,6 @@ export const ResourcePanel = memo(function ResourcePanel({
   activeFilter,
   query,
   projectOnly = false,
-  isUploading,
   uploadProgress,
   onToggleArchived,
   onToggleProjectOnly,
@@ -85,8 +105,7 @@ export const ResourcePanel = memo(function ResourcePanel({
   query: string;
   /** 为 true 时仅展示当前项目资源（不含跨项目个人资源）。 */
   projectOnly?: boolean;
-  isUploading: boolean;
-  uploadProgress: number | null;
+  uploadProgress: UploadProgressStore;
   onToggleArchived: () => void;
   onToggleProjectOnly?: () => void;
   onFilterChange: (filter: AssetFilter) => void;
@@ -96,12 +115,13 @@ export const ResourcePanel = memo(function ResourcePanel({
   onAddAsset: (asset: Asset) => void;
   onRenameAsset: (asset: Asset) => void;
   onArchiveAsset: (asset: Asset) => void;
-  onDeleteAsset?: (asset: Asset) => void;
+  onDeleteAsset?: (asset: Asset) => void | Promise<void>;
   onDeleteAssets?: (assets: Asset[]) => Promise<void>;
   onDrop: (event: DragEvent) => void;
   onToggleCollapsed: () => void;
   uploadInputRef?: RefObject<FilePickerHandle | null>;
 }) {
+  const isUploading = useStore(uploadProgress, (progress) => progress !== null);
   const panelRef = useRef<HTMLElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const collapseButtonRef = useRef<HTMLButtonElement>(null);
@@ -365,7 +385,7 @@ export const ResourcePanel = memo(function ResourcePanel({
           title={showArchived ? '查看可用资源' : '查看已归档资源'}
           onClick={onToggleArchived}
         >
-          <Trash2 size={18} aria-hidden="true" />
+          <Archive size={18} aria-hidden="true" />
         </Button>
         <Button
           ref={collapseButtonRef}
@@ -463,17 +483,7 @@ export const ResourcePanel = memo(function ResourcePanel({
           永久删除所选（{selectedAssets.length}）
         </Button>
       </div>
-      {isUploading && uploadProgress !== null && (
-        <div className="upload-progress" role="status">
-          <div className="upload-progress-label">
-            <span>上传中</span>
-            <span>{uploadProgress}%</span>
-          </div>
-          <div className="upload-progress-track">
-            <span style={{ width: `${uploadProgress}%` }} />
-          </div>
-        </div>
-      )}
+      <UploadProgress progress={uploadProgress} />
       <div
         id={listId}
         ref={listRef}
@@ -584,7 +594,16 @@ export const ResourcePanel = memo(function ResourcePanel({
                 >
                   {asset.status === 'archived' ? <RotateCcw size={15} /> : <SquarePlus size={16} />}
                 </Button>
-                {asset.status === 'archived' && (
+                <Button
+                  type="button"
+                  className="asset-add-button"
+                  aria-label={`重命名 ${asset.name}`}
+                  title="重命名"
+                  onClick={() => onRenameAsset(asset)}
+                >
+                  <Pencil size={14} />
+                </Button>
+                {onDeleteAsset && (
                   <Button
                     type="button"
                     className="asset-add-button asset-delete-button"
@@ -600,38 +619,13 @@ export const ResourcePanel = memo(function ResourcePanel({
                         cancelText: '取消',
                         okButtonProps: { danger: true },
                         focusable: { autoFocusButton: 'cancel' },
-                        onOk: () => onDeleteAsset?.(asset),
-                      });
-                    }}
-                  >
-                    <Trash2 size={14} />
-                  </Button>
-                )}
-                <Button
-                  type="button"
-                  className="asset-add-button"
-                  aria-label={`重命名 ${asset.name}`}
-                  title="重命名"
-                  onClick={() => onRenameAsset(asset)}
-                >
-                  <Pencil size={14} />
-                </Button>
-                {asset.status !== 'archived' && (
-                  <Button
-                    type="button"
-                    className="asset-add-button asset-archive-button"
-                    aria-label={`删除 ${asset.name}`}
-                    title="删除资源（归档）"
-                    onClick={() => {
-                      setConfirmationOpen(true);
-                      modal.confirm({
-                        title: '归档资源',
-                        afterClose: () => setConfirmationOpen(false),
-                        content: `将“${asset.name}”移入已归档？可在已归档列表恢复。`,
-                        okText: '移入已归档',
-                        cancelText: '取消',
-                        focusable: { autoFocusButton: 'cancel' },
-                        onOk: () => onArchiveAsset(asset),
+                        onOk: async () => {
+                          try {
+                            await onDeleteAsset(asset);
+                          } catch {
+                            // 父级已提示失败，保留原卡片，重试时重新确认目标。
+                          }
+                        },
                       });
                     }}
                   >

@@ -1,11 +1,18 @@
-import { Check, Palette } from 'lucide-react';
+import { Check, Palette, Wallpaper } from 'lucide-react';
 import { Popover, Tabs } from 'antd';
 import { Button } from '@multimodal-canvas/ui';
-import { useState, type PointerEvent as ReactPointerEvent } from 'react';
+import {
+  useState,
+  type KeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from 'react';
 
 import './AppearancePicker.css';
 
 import type { CanvasBackground } from '../app-contract-utils';
+import type { AccountMenuAction } from '../navigation/AccountMenu';
+import { CanvasBackgroundImageControl } from './CanvasBackgroundImage';
 import {
   CANVAS_EXPOSURE_LIMIT,
   useWorkspacePreferences,
@@ -21,14 +28,13 @@ import {
 import { CanvasEdgeEffectOverlay } from './CanvasEdgeEffectOverlay';
 
 /** 界面主题选项，顶栏与底部胶囊共用。 */
-export const appearanceThemeOptions: Array<{ value: CanvasTheme; label: string; swatch: string }> =
-  [
-    { value: 'eye-care', label: '护眼', swatch: 'theme-swatch-eye-care' },
-    { value: 'light', label: '明亮', swatch: 'theme-swatch-light' },
-    { value: 'dark', label: '深色', swatch: 'theme-swatch-dark' },
-    { value: 'sepia', label: '暖白', swatch: 'theme-swatch-sepia' },
-    { value: 'contrast', label: '高对比', swatch: 'theme-swatch-contrast' },
-  ];
+export const appearanceThemeOptions: Array<{ value: CanvasTheme; label: string }> = [
+  { value: 'eye-care', label: '护眼' },
+  { value: 'light', label: '明亮' },
+  { value: 'dark', label: '深色' },
+  { value: 'sepia', label: '暖白' },
+  { value: 'contrast', label: '高对比' },
+];
 
 /** 画布背景选项，顶栏与底部胶囊共用。 */
 export const appearanceBackgroundOptions: Array<{ value: CanvasBackground; label: string }> = [
@@ -126,11 +132,14 @@ export function ThemeExposureControl() {
 }
 
 /** 外观设置的受控值与回调；关闭面板不会重置设置。 */
-type AppearancePickerProps = {
+type AppearanceValues = {
   canvasTheme: CanvasTheme;
   onThemeChange: (theme: CanvasTheme) => void;
   canvasBackground: CanvasBackground;
   onBackgroundChange: (background: CanvasBackground) => void;
+};
+
+type AppearancePickerProps = AppearanceValues & {
   canvasEdgePathStyle?: CanvasEdgePathStyle;
   onEdgePathStyleChange?: (pathStyle: CanvasEdgePathStyle) => void;
   canvasEdgeEffect?: CanvasEdgeEffect;
@@ -140,6 +149,162 @@ type AppearancePickerProps = {
   /** 底部胶囊使用圆形工具按钮。 */
   compact?: boolean;
 };
+
+/** 用目标主题的真实画布、节点、文字和连线色做缩略图，不修改当前主题。 */
+function ThemeSample({ theme }: { theme: CanvasTheme }) {
+  return (
+    <svg
+      className="appearance-theme-sample"
+      data-theme={theme}
+      viewBox="0 0 68 32"
+      aria-hidden="true"
+    >
+      <path d="M27 11C36 11 32 21 41 21" stroke="var(--mc-accent)" strokeWidth="2" fill="none" />
+      <rect
+        x="5"
+        y="5"
+        width="22"
+        height="13"
+        rx="3"
+        fill="var(--mc-surface)"
+        stroke="var(--mc-border-strong)"
+      />
+      <path d="M10 10h12m-12 4h7" stroke="var(--mc-text)" strokeLinecap="round" strokeWidth="1.5" />
+      <rect x="41" y="14" width="22" height="13" rx="3" fill="var(--mc-accent)" />
+    </svg>
+  );
+}
+
+type AppearanceSection = 'theme' | 'background';
+
+function choicesFor(section: AppearanceSection, props: AppearanceValues, inMenu: boolean) {
+  function choice<T extends CanvasTheme | CanvasBackground>(
+    value: T,
+    label: string,
+    sample: ReactNode,
+    current: T,
+    select: (value: T) => void,
+  ) {
+    const checked = value === current;
+    return {
+      key: value,
+      checked,
+      label: (
+        <span className="appearance-choice">
+          {sample}
+          <span>{label}</span>
+          {checked && <Check size={16} strokeWidth={2.5} aria-hidden="true" />}
+        </span>
+      ),
+      onSelect: () => select(value),
+    };
+  }
+  return section === 'theme'
+    ? appearanceThemeOptions.map(({ value, label }) =>
+        choice(value, label, <ThemeSample theme={value} />, props.canvasTheme, props.onThemeChange),
+      )
+    : appearanceBackgroundOptions.map(({ value, label }) =>
+        choice(
+          value,
+          inMenu && value === 'blank' ? '纯色' : label,
+          <span className={`appearance-pattern is-${value}`} aria-hidden="true" />,
+          props.canvasBackground,
+          props.onBackgroundChange,
+        ),
+      );
+}
+
+/** 账户下拉默认会在 Tab 时关闭。允许先进入曝光或图片控件，再离开菜单。 */
+function handleCardKey(event: KeyboardEvent<HTMLElement>) {
+  const card = event.currentTarget;
+  const target = event.target as HTMLElement;
+  if (event.key === 'Tab') {
+    const controls = Array.from(
+      card.querySelectorAll<HTMLElement>('button:enabled, input[type="range"]:enabled'),
+    );
+    const index = controls.indexOf(target);
+    const next = event.shiftKey
+      ? index === 0
+        ? (card.querySelector<HTMLElement>('[aria-checked="true"]') ??
+          card.querySelector<HTMLElement>('[role="menuitemradio"]'))
+        : controls[index - 1]
+      : controls[index + 1];
+    if (next) {
+      event.preventDefault();
+      event.stopPropagation();
+      next.focus();
+    }
+  } else if (event.key !== 'Escape' && target.closest('.appearance-card-footer')) {
+    event.stopPropagation();
+  }
+}
+
+function AppearanceSectionCard({
+  section,
+  values,
+  children,
+}: {
+  section: AppearanceSection;
+  values: AppearanceValues;
+  children?: ReactNode;
+}) {
+  const title = section === 'theme' ? '界面主题' : '画布背景';
+  return (
+    <section
+      role="group"
+      aria-label={title}
+      className={`appearance-choices is-${section}${children ? ' is-flyout' : ''}`}
+      onKeyDown={children ? handleCardKey : undefined}
+    >
+      {children && <h3>{title}</h3>}
+      {children ?? (
+        <div className="appearance-choice-list">
+          {choicesFor(section, values, false).map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              aria-pressed={item.checked}
+              onClick={item.onSelect}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="appearance-card-footer">
+        {section === 'theme' ? (
+          <ThemeExposureControl />
+        ) : (
+          <CanvasBackgroundImageControl
+            canvasBackground={values.canvasBackground}
+            onBackgroundChange={values.onBackgroundChange}
+          />
+        )}
+      </div>
+    </section>
+  );
+}
+
+export function appearanceMenuActions(values: AppearanceValues): AccountMenuAction[] {
+  return (['theme', 'background'] as const).map((section) => ({
+    key: section,
+    label: section === 'theme' ? '切换主题' : '画布背景',
+    icon:
+      section === 'theme' ? (
+        <Palette size={15} aria-hidden="true" />
+      ) : (
+        <Wallpaper size={15} aria-hidden="true" />
+      ),
+    choices: {
+      items: choicesFor(section, values, true),
+      render: (list) => (
+        <AppearanceSectionCard section={section} values={values}>
+          {list}
+        </AppearanceSectionCard>
+      ),
+    },
+  }));
+}
 
 /**
  * 主题、画布背景和连接线样式的合并入口。悬停或点击后弹出卡片，三组内容用 Tab 切换。
@@ -161,8 +326,10 @@ export function AppearancePicker({
   const themeLabel =
     appearanceThemeOptions.find((option) => option.value === canvasTheme)?.label ?? '主题';
   const backgroundLabel =
-    appearanceBackgroundOptions.find((option) => option.value === canvasBackground)?.label ??
-    '背景';
+    canvasBackground === 'image'
+      ? '图片'
+      : (appearanceBackgroundOptions.find((option) => option.value === canvasBackground)?.label ??
+        '背景');
 
   const stopCanvasEvent = (event: ReactPointerEvent<HTMLElement>) => {
     event.stopPropagation();
@@ -170,60 +337,12 @@ export function AppearancePicker({
 
   const content = (
     <>
-      {activeTab === 'theme' ? (
-        <section className="appearance-card-group" role="group" aria-label="界面主题">
-          <h3 className="appearance-card-label">主题</h3>
-          <div className="appearance-card-options">
-            {appearanceThemeOptions.map((option) => (
-              <Button
-                variant="ghost"
-                type="button"
-                className="theme-option"
-                key={option.value}
-                aria-pressed={canvasTheme === option.value}
-                onPointerDown={stopCanvasEvent}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onThemeChange(option.value);
-                }}
-              >
-                <span className={`theme-swatch ${option.swatch}`} aria-hidden="true" />
-                {option.label}
-                {canvasTheme === option.value ? <Check size={14} aria-hidden="true" /> : null}
-              </Button>
-            ))}
-          </div>
-          <ThemeExposureControl />
-        </section>
-      ) : null}
-      {activeTab === 'background' ? (
-        <section className="appearance-card-group" role="group" aria-label="画布背景">
-          <h3 className="appearance-card-label">背景</h3>
-          <div className="appearance-card-options">
-            {appearanceBackgroundOptions.map((option) => (
-              <Button
-                variant="ghost"
-                type="button"
-                className="background-option"
-                key={option.value}
-                aria-pressed={canvasBackground === option.value}
-                onPointerDown={stopCanvasEvent}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onBackgroundChange(option.value);
-                }}
-              >
-                <span
-                  className={`background-swatch background-swatch-${option.value}`}
-                  aria-hidden="true"
-                />
-                <span>{option.label}</span>
-                {canvasBackground === option.value ? <Check size={14} aria-hidden="true" /> : null}
-              </Button>
-            ))}
-          </div>
-        </section>
-      ) : null}
+      {activeTab !== 'edge' && (
+        <AppearanceSectionCard
+          section={activeTab}
+          values={{ canvasTheme, onThemeChange, canvasBackground, onBackgroundChange }}
+        />
+      )}
       {activeTab === 'edge' ? (
         <section className="appearance-edge-tab">
           <section className="appearance-card-group" role="group" aria-label="连接线路径">

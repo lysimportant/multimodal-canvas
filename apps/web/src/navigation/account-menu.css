@@ -2,6 +2,12 @@
   width: min(256px, calc(100vw - 24px));
 }
 
+.mc-account-dropdown > .ant-dropdown-menu {
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
 .mc-account-identity {
   display: grid;
   gap: 5px;

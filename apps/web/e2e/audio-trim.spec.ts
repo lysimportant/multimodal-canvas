@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type CDPSession, type Locator, type Page } from '@playwright/test';
 import { canvasDocumentSchema, type CanvasDocument } from '@multimodal-canvas/domain';
 import { installFixture, inspectDownload, project } from './image-thumbnail-cache.helpers';
 
@@ -8,11 +8,33 @@ frame.set([0xff, 0xfb, 0x94, 0x00]);
 const source = Buffer.concat(Array(100).fill(frame));
 const clip = source.subarray(0, 32 * frame.length);
 
+async function dragHandle(page: Page, handle: Locator, deltaX: number, touch?: CDPSession) {
+  const box = await handle.boundingBox();
+  if (!box) throw new Error('裁剪括号不可见');
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  if (touch) {
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+    for (const fraction of [0.25, 0.5, 0.75, 1]) {
+      await touch.send('Input.dispatchTouchEvent', {
+        type: 'touchMove',
+        touchPoints: [{ x: x + deltaX * fraction, y }],
+      });
+    }
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    return;
+  }
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + deltaX, y, { steps: 6 });
+  await page.mouse.up();
+}
+
 for (const width of [1440, 390]) {
-  test(`分离的音频可试听、裁剪、独立保存和按节点名下载（${width}px）`, async ({
+  test(`分离的音频可在节点内拖动裁剪、试听、独立保存和按节点名下载（${width}px）`, async ({
     page,
     baseURL,
-  }) => {
+  }, info) => {
     await page.setViewportSize({ width, height: 860 });
     const fixture = await installFixture(page, baseURL, {
       nodes: 0,
@@ -105,24 +127,68 @@ for (const width of [1440, 390]) {
       await node.click({ position: { x: 18, y: 22 } });
       return node;
     };
-    await (await actions()).getByRole('button', { name: '裁剪音频', exact: true }).click();
-    const dialog = page.getByRole('dialog', { name: '裁剪音频' });
-    const start = dialog.getByLabel('开始（秒）');
-    await expect(start).toBeVisible();
-    expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
-    await dialog.getByRole('slider', { name: '选段开始' }).press('ArrowRight');
+    const trim = node.getByRole('group', { name: '裁剪音频', exact: true });
+    const start = trim.getByLabel('开始（秒）');
+    const end = trim.getByLabel('结束（秒）');
+    const startHandle = trim.getByRole('slider', { name: '选段开始' });
+    const endHandle = trim.getByRole('slider', { name: '选段结束' });
+    const openTrim = async () => {
+      await (await actions()).getByRole('button', { name: '裁剪音频', exact: true }).click();
+      await expect(start).toBeVisible();
+      await expect(page.getByRole('dialog', { name: '裁剪音频', exact: true })).toHaveCount(0);
+      await expect(trim).toBeInViewport();
+      expect(await trim.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+    };
+    await openTrim();
+    await expect(startHandle).toHaveAttribute('aria-valuenow', '0');
+    const originalEnd = Number(await endHandle.getAttribute('aria-valuenow'));
+    expect(originalEnd).toBeGreaterThan(1200);
+    const originalTransform = await node.evaluate((el) => el.style.transform);
+    const originalPosition = { ...canvas.nodes[0]!.position };
+    const rangeWidth = (await endHandle.boundingBox())!.x - (await startHandle.boundingBox())!.x;
+    expect(rangeWidth).toBeGreaterThan(0);
+    const touch = width === 390 ? await page.context().newCDPSession(page) : undefined;
+    if (touch) await touch.send('Emulation.setTouchEmulationEnabled', { enabled: true });
+    await dragHandle(page, startHandle, rangeWidth / 5, touch);
+    await expect
+      .poll(async () => Number(await startHandle.getAttribute('aria-valuenow')))
+      .toBeGreaterThan(0);
+    await expect(endHandle).toHaveAttribute('aria-valuenow', String(originalEnd));
+    await dragHandle(page, endHandle, -rangeWidth / 5, touch);
+    await expect
+      .poll(async () => Number(await endHandle.getAttribute('aria-valuenow')))
+      .toBeLessThan(originalEnd);
+    await expect.poll(() => node.evaluate((el) => el.style.transform)).toBe(originalTransform);
+    await page.screenshot({ path: info.outputPath('waveform-range.png'), animations: 'disabled' });
+    await touch?.detach();
+
+    await trim.getByRole('button', { name: '关闭音频裁剪', exact: true }).click();
+    await expect(trim).toHaveCount(0);
+    await expect(page.locator('.react-flow__node')).toHaveCount(1);
+    expect(submissions).toEqual([]);
+    expect(canvas.nodes[0]!.position).toEqual(originalPosition);
+
+    await openTrim();
+    await expect(startHandle).toHaveAttribute('aria-valuenow', '0');
+    await expect(endHandle).toHaveAttribute('aria-valuenow', String(originalEnd));
+    await startHandle.press('ArrowRight');
     await expect(start).toHaveValue('0.001');
+    await endHandle.press('ArrowLeft');
+    await expect(endHandle).toHaveAttribute('aria-valuenow', String(originalEnd - 1));
     await start.fill('0.432');
-    await dialog.getByLabel('结束（秒）').fill('1.2');
-    await dialog.getByRole('button', { name: '试听选段' }).click();
-    await expect(dialog.getByRole('button', { name: '停止试听' })).toBeVisible();
-    await expect(dialog.getByRole('button', { name: '试听选段' })).toBeVisible();
-    await dialog.getByRole('button', { name: '保存为新节点' }).click();
-    await expect(dialog).toHaveCount(0);
+    await end.fill('1.2');
+    await expect(startHandle).toHaveAttribute('aria-valuenow', '432');
+    await expect(endHandle).toHaveAttribute('aria-valuenow', '1200');
+    await trim.getByRole('button', { name: '试听选段' }).click();
+    await expect(trim.getByRole('button', { name: '停止试听' })).toBeVisible();
+    await expect(trim.getByRole('button', { name: '试听选段' })).toBeVisible();
+    await trim.getByRole('button', { name: '保存为新节点' }).click();
+    await expect(trim).toHaveCount(0);
     expect(submissions).toEqual([
       { projectId: project.id, version: 3, name: trimmed.name, startMs: 432, endMs: 1200 },
     ]);
     await expect.poll(() => canvas.nodes.length).toBe(2);
+    expect(canvas.nodes[0]!.position).toEqual(originalPosition);
     expect(canvas.nodes[0].data).toMatchObject({ assetId: audio.id, contentUrl: audio.contentUrl });
     expect(canvas.nodes[1].data).toMatchObject({
       label: '片头音频选段',

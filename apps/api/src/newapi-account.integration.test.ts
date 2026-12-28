@@ -10,7 +10,7 @@ import { PrismaExecutionService } from '@multimodal-canvas/execution';
 import { AuthService } from './auth-service';
 import { PrismaAuthStore } from './auth-store';
 import { NewApiAccountClient, NewApiAccountError } from './newapi-account-client';
-import { NewApiAccountService, authority } from './newapi-account-service';
+import { AUTH_SYNC_INTERVAL_MS, NewApiAccountService, authority } from './newapi-account-service';
 import { NewApiAccountSettings, newApiRequestUser } from './newapi-account-settings';
 import { buildApp } from './fixtures/test-app';
 import { PrismaProjectStore } from './projects';
@@ -41,9 +41,11 @@ describe.skipIf(!databaseUrl)('New API 本人身份与分组隔离', () => {
   const prismaSchema = fileURLToPath(new URL('../../../prisma/schema.prisma', import.meta.url));
   const execFileAsync = promisify(execFile);
   const keyring = new CredentialEncryptionKeyring({ currentSecret: 'synthetic-account-keyring' });
+  const jwtSecret = 'synthetic-account-jwt';
+  const authStore = new PrismaAuthStore(prisma);
   const auth = new AuthService({
-    store: new PrismaAuthStore(prisma),
-    jwtSecret: 'synthetic-account-jwt',
+    store: authStore,
+    jwtSecret,
     maxSessionTtlSeconds: 30 * 86400,
   });
   let selectedUser = 'account-a';
@@ -255,6 +257,18 @@ describe.skipIf(!databaseUrl)('New API 本人身份与分组隔离', () => {
     return service.callback(state, 'synthetic-code', started.browser);
   }
 
+  /** Cookie 路由使用与登录签发方相同的密钥和持久会话存储。 */
+  function buildSessionApp() {
+    vi.stubEnv('API_JWT_SECRET', jwtSecret);
+    return buildApp({
+      logger: false,
+      newApiAccount: service,
+      authService: auth,
+      authStore,
+      projectStore: new PrismaProjectStore(prisma),
+    });
+  }
+
   it('登录入口只转发显式换号提示，非法和重复 prompt 不创建事务', async () => {
     const app = buildApp({
       logger: false,
@@ -345,16 +359,24 @@ describe.skipIf(!databaseUrl)('New API 本人身份与分组隔离', () => {
 
   it('访问令牌过期后主动退出仍清 Cookie、撤销旧会话', async () => {
     const result = await login();
-    const app = buildApp({ logger: false, newApiAccount: service, authService: auth });
+    const app = buildSessionApp();
     const cookie = `canvas_session=${result.accessToken}`;
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 16 * 60000);
     try {
+      await expect(auth.verifyAccessToken(result.accessToken)).rejects.toMatchObject({
+        code: 'access_token_expired',
+      });
       const crossSite = await app.inject({
         method: 'POST',
         url: '/v1/auth/logout',
         headers: { cookie, origin: 'https://other.example.test' },
       });
       expect(crossSite.statusCode).toBe(403);
+      expect(crossSite.json()).toMatchObject({ code: 'origin_rejected' });
+      expect(crossSite.headers['set-cookie']).toBeUndefined();
+      await expect(auth.verifySessionForRefresh(result.accessToken)).resolves.toMatchObject({
+        user: { id: result.user.id },
+      });
       const response = await app.inject({
         method: 'POST',
         url: '/v1/auth/logout',
@@ -362,12 +384,16 @@ describe.skipIf(!databaseUrl)('New API 本人身份与分组隔离', () => {
       });
       expect(response.statusCode).toBe(200);
       expect(response.headers['set-cookie']).toContain('Max-Age=0');
-      expect(
-        (await app.inject({ method: 'POST', url: '/v1/auth/refresh', headers: { cookie } }))
-          .statusCode,
-      ).toBe(401);
+      const replay = await app.inject({
+        method: 'POST',
+        url: '/v1/auth/refresh',
+        headers: { cookie },
+      });
+      expect(replay.statusCode).toBe(401);
+      expect(replay.json()).toMatchObject({ code: 'session_revoked' });
     } finally {
       clock.mockRestore();
+      vi.unstubAllEnvs();
       await app.close();
     }
   });
@@ -376,10 +402,9 @@ describe.skipIf(!databaseUrl)('New API 本人身份与分组隔离', () => {
     grantLifetimeMs = 25 * 86400000;
     const result = await login();
     expect(Date.parse(result.refreshExpiresAt) - Date.now()).toBeGreaterThan(24 * 86400000);
-    const store = new PrismaAuthStore(prisma);
-    const user = await store.findUserById(result.user.id);
+    const user = await authStore.findUserById(result.user.id);
     const legacy = await auth.issueToken(user!, new Date(Date.now() + 7 * 86400000));
-    const app = buildApp({ logger: false, newApiAccount: service, authService: auth });
+    const app = buildSessionApp();
     const cookie = `canvas_session=${legacy.accessToken}`;
     try {
       const response = await app.inject({
@@ -392,14 +417,19 @@ describe.skipIf(!databaseUrl)('New API 本人身份与分组隔离', () => {
       const maxAge = Number(String(response.headers['set-cookie']).match(/Max-Age=(\d+)/)?.[1]);
       expect(maxAge).toBeGreaterThan(7 * 86400);
       const renewed = String(response.headers['set-cookie']).split(';')[0]!;
+      expect(renewed).not.toBe(cookie);
       const session = (await auth.verifyAccessToken(decodeURIComponent(renewed.split('=')[1]!)))
         .session;
       expect(session?.absoluteExpiresAt?.toISOString()).toBe(result.refreshExpiresAt);
-      expect(
-        (await app.inject({ method: 'POST', url: '/v1/auth/refresh', headers: { cookie } }))
-          .statusCode,
-      ).toBe(401);
+      const replay = await app.inject({
+        method: 'POST',
+        url: '/v1/auth/refresh',
+        headers: { cookie },
+      });
+      expect(replay.statusCode).toBe(401);
+      expect(replay.json()).toMatchObject({ code: 'session_revoked' });
     } finally {
+      vi.unstubAllEnvs();
       await app.close();
     }
   });
@@ -1336,7 +1366,7 @@ describe.skipIf(!databaseUrl)('New API 本人身份与分组隔离', () => {
     expect(await projects.get(project.id, { ownerId: recreated.user.id })).toBeUndefined();
   });
 
-  it('持久化回读保留显式视频模式和完成动作，缺尾帧仍在发送前拒绝', async () => {
+  it('持久化回读保留显式视频模式、完成动作与首帧，上游判定缺尾帧的请求', async () => {
     const session = await login();
     const store = new PrismaProjectStore(prisma);
     const owner = { ownerId: session.user.id };
@@ -1398,15 +1428,29 @@ describe.skipIf(!databaseUrl)('New API 本人身份与分组隔离', () => {
       modelAlias: videoData.modelAlias,
     });
     const target = snapshot.nodes.find((node) => node.id === 'video')!;
+    expect(target.data).toMatchObject({
+      videoMode: videoData.videoMode,
+      completionAction: videoData.completionAction,
+      completionTargetNodeId: videoData.completionTargetNodeId,
+    });
+    expect(snapshot.inputs).toEqual([
+      expect.objectContaining({
+        nodeId: 'first',
+        role: 'firstFrame',
+        sortOrder: 0,
+        snapshot: expect.objectContaining({
+          data: expect.objectContaining({ contentUrl: 'https://assets.example.test/first.png' }),
+        }),
+      }),
+    ]);
     const precheck = precheckVideoGenerationInputs(snapshot.inputs, {
       modelAlias: target.data.modelAlias,
       videoMode: target.data.videoMode,
     });
-    expect(precheck.issues).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ message: '首尾帧模式需要同时连接首帧和尾帧' }),
-      ]),
-    );
+    expect(precheck.operation).toBe('first_last_frame');
+    expect(precheck.inputSet.firstFrame).toEqual(snapshot.inputs[0]);
+    expect(precheck.inputSet.lastFrame).toBeUndefined();
+    expect(precheck.issues).toEqual([]);
   });
 
   it('上游已建 Key 但回包丢失时刷新复用原操作，不增加成功组令牌', async () => {
@@ -1544,13 +1588,12 @@ describe.skipIf(!databaseUrl)('New API 本人身份与分组隔离', () => {
   it.each(['/v1/auth/me', '/v1/auth/refresh'])('%s 登录检查自动恢复删除的 Key', async (path) => {
     const account = await login();
     missingGroup = 'default';
-    const app = buildApp({
-      logger: false,
-      newApiAccount: service,
-      authService: auth,
-      authStore: new PrismaAuthStore(prisma),
-      projectStore: new PrismaProjectStore(prisma),
+    // 登录会立即同步。构造超过全量同步间隔的目录状态，保持 Cookie 与 grant 有效。
+    await prisma.newApiIdentity.update({
+      where: { userId: account.user.id },
+      data: { syncedAt: new Date(Date.now() - AUTH_SYNC_INTERVAL_MS - 1) },
     });
+    const app = buildSessionApp();
     try {
       const response = await app.inject({
         method: path.endsWith('/me') ? 'GET' : 'POST',
@@ -1567,6 +1610,7 @@ describe.skipIf(!databaseUrl)('New API 本人身份与分组隔离', () => {
       ).toMatchObject({ status: 'active', credentialVersion: 2 });
       expect(repairRequests).toHaveLength(1);
     } finally {
+      vi.unstubAllEnvs();
       await app.close();
     }
   });

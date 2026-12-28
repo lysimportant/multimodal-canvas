@@ -5,7 +5,7 @@ import type { AssetFlowNode } from './canvas-utils';
 export const DEFAULT_PROJECT_NAME = '未命名项目';
 export const SUCCESS_NOTICE_DISMISS_MS = 3200;
 
-export const canvasBackgroundValues = ['dots', 'lines', 'cross', 'blank'] as const;
+export const canvasBackgroundValues = ['dots', 'lines', 'cross', 'blank', 'image'] as const;
 export type CanvasBackground = (typeof canvasBackgroundValues)[number];
 
 export type ProjectSummary = {

@@ -81,6 +81,7 @@ import { useImageThumbnail } from './use-image-thumbnail';
 import { withAssetReadTimeout } from './asset-read-timeout';
 import { useThumbnailVisibility } from './use-thumbnail-visibility';
 import { AudioWaveform } from './AudioWaveform';
+import type { AudioTrimControls } from './AudioTrimSelection';
 import './artifact-preview.css';
 import './video-playback-quality.css';
 
@@ -106,6 +107,7 @@ export type AssetPreviewProps = {
   thumbnail?: boolean;
   /** 仅画布音频节点启用；资源库和弹窗仍使用原生播放器。 */
   audioWaveform?: boolean;
+  audioTrim?: AudioTrimControls;
   /** 画布节点在输入编辑器打开后启用画面预览。 */
   mediaClickPreviewEnabled?: boolean;
   /** 覆盖默认点开行为；紧凑缩略图也可打开大图预览。 */
@@ -591,6 +593,7 @@ export function AssetPreview({
   mode,
   thumbnail = false,
   audioWaveform = false,
+  audioTrim,
   mediaClickPreviewEnabled = true,
   allowOpen,
   onLoadStateChange,
@@ -717,6 +720,7 @@ export function AssetPreview({
       isThumbnail={!!thumbnailSource}
       deferVideo={deferVideo}
       audioWaveform={audioWaveform}
+      audioTrim={audioTrim}
       className={className}
       controls={interactive || previewMode === 'content'}
       allowOpen={allowOpen ?? previewMode === 'content'}
@@ -1780,6 +1784,7 @@ function MediaArtifactPreview({
   isThumbnail = false,
   deferVideo,
   audioWaveform,
+  audioTrim,
   className,
   controls,
   allowOpen,
@@ -1800,6 +1805,7 @@ function MediaArtifactPreview({
   isThumbnail?: boolean;
   deferVideo: boolean;
   audioWaveform?: boolean;
+  audioTrim?: AudioTrimControls;
   className: string;
   controls: boolean;
   allowOpen: boolean;
@@ -2262,10 +2268,12 @@ function MediaArtifactPreview({
         key={`${src}:${attempt}`}
         asset={asset}
         src={src}
+        trim={audioTrim}
         playing={videoPlaying}
         onPlayingChange={setVideoPlaying}
         onReady={markReady}
         onError={markError}
+        onRetry={onRetry}
       />
     ) : (
       <audio

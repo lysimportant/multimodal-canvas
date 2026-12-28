@@ -6,9 +6,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 const scrollbarCss = readFileSync(resolve(process.cwd(), 'src/native-scrollbars.css'), 'utf8');
 /** 现有主题令牌是配色合同的唯一来源，不在测试里复制颜色值。 */
 const themeCss = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
-/** 仅加载主题变量块，避免把应用布局及构建期 CSS 指令引入合同测试。 */
+/** 加载原始主题变量和曝光派生变量，避免把布局及构建期 CSS 指令引入合同测试。 */
 const themeTokenRules = themeCss.match(
-  /(?:^|\n)(?::root|\[data-theme=)[^{}]*\{[^{}]*--mc-text-muted:[^{}]*\}/g,
+  /(?:^|\n)(?::root|\[data-theme=)[^{}]*\{[^{}]*--mc-(?:text-muted|surface-muted):[^{}]*\}/g,
 );
 /** 当前主题及兼容别名；只有深色组使用深色原生控件。 */
 const themes = [
@@ -37,6 +37,25 @@ function luminance(color: string): number {
     return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
   });
   return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
+}
+
+function expectDefaultScrollbarContrast(css: CSSStyleDeclaration): void {
+  const thumb = luminance(css.getPropertyValue('--mc-text-muted').trim());
+  // jsdom 保留自定义属性中的 var() 和 color-mix()。默认曝光的色调权重为零，轨道等于主题原色。
+  const mix = css
+    .getPropertyValue('--mc-surface-muted')
+    .trim()
+    .match(
+      /^color-mix\(\s*in srgb\s*,\s*var\(\s*(--[\w-]+)\s*\)\s*,\s*var\(\s*--mc-exposure-tint\s*,\s*([^()]+)\)\s*\)$/i,
+    );
+  expect(mix).not.toBeNull();
+  const [, baseToken, fallback] = mix!;
+  const tint = css.getPropertyValue('--mc-exposure-tint').trim() || fallback.trim();
+  expect(tint).toMatch(/^(?:white|black|#[\da-f]{6})\s+0%$/i);
+  const track = luminance(css.getPropertyValue(baseToken).trim());
+  expect((Math.max(thumb, track) + 0.05) / (Math.min(thumb, track) + 0.05)).toBeGreaterThanOrEqual(
+    3,
+  );
 }
 
 describe('原生滚动条主题合同', () => {
@@ -72,8 +91,7 @@ describe('原生滚动条主题合同', () => {
     expect(css.getPropertyValue('scrollbar-color')).toBe(
       'var(--mc-text-muted) var(--mc-surface-muted)',
     );
-    expect(css.getPropertyValue('--mc-text-muted')).not.toBe('');
-    expect(css.getPropertyValue('--mc-surface-muted')).not.toBe('');
+    expectDefaultScrollbarContrast(css);
   });
 
   for (const target of ['root', 'shell'] as const) {
@@ -87,11 +105,7 @@ describe('原生滚动条主题合同', () => {
       expect(css.getPropertyValue('scrollbar-color')).toBe(
         'var(--mc-text-muted) var(--mc-surface-muted)',
       );
-      const thumb = luminance(css.getPropertyValue('--mc-text-muted').trim());
-      const track = luminance(css.getPropertyValue('--mc-surface-muted').trim());
-      expect(
-        (Math.max(thumb, track) + 0.05) / (Math.min(thumb, track) + 0.05),
-      ).toBeGreaterThanOrEqual(3);
+      expectDefaultScrollbarContrast(css);
     });
   }
 

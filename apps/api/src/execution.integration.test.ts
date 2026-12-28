@@ -112,6 +112,7 @@ integrationDescribe('中性执行授权与 outbox（隔离 PostgreSQL + Redis）
     queue = new Queue(queueName, { connection });
     execution = new PrismaExecutionService(prisma);
     service = new BullMqRunService({
+      execution,
       connection,
       queueName,
       providerName: 'newapi',

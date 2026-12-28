@@ -133,6 +133,7 @@ import {
   NodeSelectionContext,
   type NodeContentHandlers,
   type NodeImageEditHandler,
+  type NodeAudioTrimHandler,
   type NodeMidjourneyActionContextValue,
   type NodeMediaDerivationHandler,
   type NodePromptHandler,
@@ -208,6 +209,7 @@ function renderNode(
     splitImage?: NodeMediaDerivationHandler;
     captureFrame?: NodeVideoFrameHandler;
     extractAudio?: NodeMediaDerivationHandler;
+    trimAudio?: NodeAudioTrimHandler;
     midjourneyActions?: NodeMidjourneyActionContextValue;
     assets?: ReadonlyMap<string, Asset>;
     openPrompt?: NodePromptHandler;
@@ -229,6 +231,7 @@ function renderNode(
             splitImage: actions.splitImage,
             captureFrame: actions.captureFrame,
             extractAudio: actions.extractAudio,
+            trimAudio: actions.trimAudio,
           }}
         >
           <NodeResizeStartContext.Provider value={onResizeStart ?? null}>
@@ -1603,6 +1606,71 @@ describe('AssetNode result presentation', () => {
     } finally {
       parent.removeEventListener('pointerdown', pointerDown);
     }
+  });
+
+  it('在音频节点波形内裁剪冻结版本，操作隔离画布且保存为新节点', async () => {
+    const trimAudio = vi.fn<NodeAudioTrimHandler>().mockResolvedValue(undefined);
+    const node = makeNode({
+      mediaType: 'audio',
+      mode: 'source',
+      mimeType: 'audio/mpeg',
+      assetId: 'source_audio',
+      contentUrl: '/v1/assets/source_audio/versions/3/content',
+    });
+    const { container } = renderNode(
+      node,
+      undefined,
+      undefined,
+      undefined,
+      true,
+      undefined,
+      undefined,
+      {
+        trimAudio,
+      },
+    );
+    const action = screen.getByRole('button', { name: '裁剪音频' });
+    expect(action).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(action);
+    const group = screen.getByRole('group', { name: '裁剪音频' });
+    expect(container.querySelector('.flow-asset-node')).toContainElement(group);
+    expect(group).toHaveClass('nodrag', 'nopan', 'nowheel');
+    expect(group).toHaveFocus();
+    expect(action).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.queryByRole('dialog', { name: '裁剪音频' })).not.toBeInTheDocument();
+
+    const audio = group.querySelector('audio')!;
+    expect(audio.src).toMatch(/\/source_audio\/versions\/3\/content$/);
+    Object.defineProperty(audio, 'duration', { value: 12.345, configurable: true });
+    fireEvent.loadedMetadata(audio);
+    const wave = within(group.querySelector<HTMLElement>('.audio-waveform-body')!);
+    const start = wave.getByRole('slider', { name: '选段开始' });
+    expect(wave.getByRole('slider', { name: '选段结束' })).toBeInTheDocument();
+    const pointerDown = vi.fn();
+    const parent = container.parentElement!;
+    parent.addEventListener('pointerdown', pointerDown);
+    try {
+      fireEvent.pointerDown(start);
+      expect(pointerDown).not.toHaveBeenCalled();
+    } finally {
+      parent.removeEventListener('pointerdown', pointerDown);
+    }
+
+    fireEvent.change(within(group).getByRole('spinbutton', { name: '开始（秒）' }), {
+      target: { value: '1.234' },
+    });
+    fireEvent.change(within(group).getByRole('spinbutton', { name: '结束（秒）' }), {
+      target: { value: '3.567' },
+    });
+    fireEvent.click(within(group).getByRole('button', { name: '保存为新节点' }));
+    expect(trimAudio).toHaveBeenCalledExactlyOnceWith(
+      node.id,
+      expect.objectContaining({ id: 'source_audio', latestVersion: 3 }),
+      expect.any(AbortSignal),
+      { startMs: 1234, endMs: 3567 },
+    );
+    await waitFor(() => expect(group).not.toHaveAttribute('aria-label', '裁剪音频'));
+    expect(screen.getByRole('button', { name: '播放音频' })).toBeEnabled();
   });
 
   it('成功产物在悬浮栏提供无密码分享，点击才创建当前冻结版本', async () => {

@@ -89,7 +89,6 @@ import type { AssetFlowNode } from '../canvas-utils';
 import { isImeKeyboardEvent } from '../ime';
 import { NodeHandles, videoInputRoleLabel } from '../NodeHandles';
 import { AssetPreview, type AssetPreviewLoadState } from './AssetPreview';
-import { AudioTrimDialog } from './AudioTrimDialog';
 import { AssetShareButton, resolveAssetShareVersion } from './AssetShareButton';
 import { resolveOriginalImageAsset } from './image-thumbnail-cache';
 import { summarizeConnectedVideoInputs } from './video-input-summary';
@@ -869,6 +868,7 @@ function NodeActionsContainer({
   label,
   controlsRef,
   style,
+  inlineEditing,
   children,
 }: {
   mobile: boolean;
@@ -877,6 +877,7 @@ function NodeActionsContainer({
   label: string;
   controlsRef: RefObject<HTMLDivElement | null>;
   style: CSSProperties;
+  inlineEditing?: boolean;
   children: ReactNode;
 }) {
   const panelId = useId();
@@ -928,40 +929,42 @@ function NodeActionsContainer({
           onOpenChange(true);
         }}
       />
-      <MobileWorkspacePanel
-        mobile
-        open={open}
-        title={`节点操作：${label}`}
-        id={panelId}
-        kind="menu"
-        onClose={() => {
-          restoreFocus.current = true;
-          onOpenChange(false);
-        }}
-        restoreFocusRef={restoreFocus.current ? triggerRef : undefined}
-      >
-        <MobileNodeActionsContext.Provider value>
-          <div
-            className="flow-node-floating-controls flow-node-mobile-actions"
-            role="group"
-            aria-label={`节点操作：${label}`}
-            onClickCapture={(event) => {
-              // 进入画布编辑或外部对话框前收起抽屉；分享和信息仍在当前层级操作。
-              if (
-                (event.target as Element).closest(
-                  '.flow-node-prompt-button, .flow-node-edit-image-button, .flow-node-recreate-video-button, .flow-node-delete-button',
-                ) &&
-                !(event.target as Element).closest('button:disabled')
-              ) {
-                restoreFocus.current = false;
-                onOpenChange(false);
-              }
-            }}
-          >
-            {children}
-          </div>
-        </MobileNodeActionsContext.Provider>
-      </MobileWorkspacePanel>
+      {(!inlineEditing || open) && (
+        <MobileWorkspacePanel
+          mobile
+          open={open}
+          title={`节点操作：${label}`}
+          id={panelId}
+          kind="menu"
+          onClose={() => {
+            restoreFocus.current = true;
+            onOpenChange(false);
+          }}
+          restoreFocusRef={restoreFocus.current ? triggerRef : undefined}
+        >
+          <MobileNodeActionsContext.Provider value>
+            <div
+              className="flow-node-floating-controls flow-node-mobile-actions"
+              role="group"
+              aria-label={`节点操作：${label}`}
+              onClickCapture={(event) => {
+                // 进入画布编辑或外部对话框前收起抽屉；分享和信息仍在当前层级操作。
+                if (
+                  (event.target as Element).closest(
+                    '.flow-node-prompt-button, .flow-node-edit-image-button, .flow-node-recreate-video-button, .flow-node-delete-button',
+                  ) &&
+                  !(event.target as Element).closest('button:disabled')
+                ) {
+                  restoreFocus.current = false;
+                  onOpenChange(false);
+                }
+              }}
+            >
+              {children}
+            </div>
+          </MobileNodeActionsContext.Provider>
+        </MobileWorkspacePanel>
+      )}
     </div>
   );
 }
@@ -1500,14 +1503,27 @@ export function AssetNode({
   const trimCurrent =
     trimSource &&
     !writingDisabled &&
+    presentationState === 'preview' &&
     trimSource.id === trimAsset?.id &&
     trimSource.latestVersion === trimAsset.latestVersion;
+  const activeTrim = trimSource && trimCurrent && trimAudio ? trimSource : undefined;
+  const closeTrim = () => {
+    setTrimSource(undefined);
+    requestAnimationFrame(() => {
+      inlinePreviewRef.current
+        ?.querySelector<HTMLButtonElement>('.audio-waveform-play')
+        ?.focus({ preventScroll: true });
+    });
+  };
   useEffect(() => {
     if (trimSource && !trimCurrent) {
       setTrimSource(undefined);
       setMediaActionError('原音频或版本已变化，请重新裁剪');
     }
   }, [trimCurrent, trimSource]);
+  useEffect(() => {
+    if (activeTrim) inlinePreviewRef.current?.focus({ preventScroll: true });
+  }, [activeTrim]);
   /** 只分享已就绪的明确版本；新任务的排队、运行或失败不沿用旧结果入口。 */
   const shareableAsset =
     previewAsset?.status === 'ready' &&
@@ -2177,7 +2193,7 @@ export function AssetNode({
             '.flow-node-floating-controls, .flow-node-side-controls, .flow-node-mobile-controls, .flow-node-mj-floating-dock',
           ) ||
           target.closest(
-            '.flow-node-batch-toggle, .flow-node-external-label, .audio-waveform .nodrag, .artifact-preview-video-shell .nodrag, .artifact-preview-video-player',
+            '.flow-node-batch-toggle, .flow-node-external-label, .audio-trim-active, .audio-waveform .nodrag, .artifact-preview-video-shell .nodrag, .artifact-preview-video-player',
           )
         )
           return;
@@ -2321,6 +2337,7 @@ export function AssetNode({
           label={data.label}
           controlsRef={floatingControlsRef}
           style={floatingControlStyle}
+          inlineEditing={Boolean(activeTrim)}
         >
           {floatingControls ? (
             <>
@@ -2640,13 +2657,16 @@ export function AssetNode({
                   type="button"
                   className="flow-node-action-button nodrag nopan nowheel"
                   data-node-action="trim-audio"
-                  disabled={!trimAsset || writingDisabled}
+                  disabled={!trimAsset || writingDisabled || presentationState !== 'preview'}
                   aria-label="裁剪音频"
+                  aria-expanded={Boolean(activeTrim)}
                   title={trimAsset ? '试听并将选段保存为新音频节点' : '暂无可裁剪的音频版本'}
                   onPointerDown={(event) => event.stopPropagation()}
                   onClick={(event) => {
                     event.stopPropagation();
-                    inlinePreviewRef.current?.querySelector('audio')?.pause();
+                    if (activeTrim) return closeTrim();
+                    const player = inlinePreviewRef.current?.querySelector('audio');
+                    if (player && !player.paused) player.pause();
                     setMediaActionError(null);
                     setMobileActionsOpen(false);
                     setTrimSource(trimAsset);
@@ -3137,13 +3157,6 @@ export function AssetNode({
           ) : null}
         </div>
       ) : null}
-      {trimSource && trimCurrent && trimAudio && (
-        <AudioTrimDialog
-          asset={trimSource}
-          onCancel={() => setTrimSource(undefined)}
-          onConfirm={(range, signal) => trimAudio(id, trimSource, signal, range)}
-        />
-      )}
       {mjActions &&
       midjourneyActions &&
       !selectionMode &&
@@ -3452,15 +3465,64 @@ export function AssetNode({
           </span>
         </div>
       ) : presentationState === 'preview' && previewAsset ? (
-        <div className="flow-node-preview" ref={inlinePreviewRef}>
+        <div
+          className={
+            activeTrim
+              ? 'flow-node-preview audio-trim-active nodrag nopan nowheel'
+              : 'flow-node-preview'
+          }
+          ref={inlinePreviewRef}
+          role={activeTrim ? 'group' : undefined}
+          aria-label={activeTrim ? '裁剪音频' : undefined}
+          tabIndex={activeTrim ? -1 : undefined}
+          onPointerDown={activeTrim ? (event) => event.stopPropagation() : undefined}
+          onClick={activeTrim ? (event) => event.stopPropagation() : undefined}
+          onKeyDown={
+            activeTrim
+              ? (event) => {
+                  event.stopPropagation();
+                  if (isImeKeyboardEvent(event)) return;
+                  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+                    event.preventDefault();
+                  }
+                  if (event.key === 'Escape') {
+                    event.preventDefault();
+                    closeTrim();
+                  }
+                }
+              : undefined
+          }
+        >
+          {activeTrim && (
+            <div className="audio-trim-header">
+              <strong>裁剪音频</strong>
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                aria-label="关闭音频裁剪"
+                onClick={closeTrim}
+              >
+                <X size={16} aria-hidden="true" />
+              </Button>
+            </div>
+          )}
           <AssetPreview
-            asset={previewAsset}
+            asset={activeTrim ?? previewAsset}
             downloadNode={downloadNode}
             inlineVideoControls={data.mediaType === 'video'}
             preferOriginalVideo={
               Boolean(displayedResultAsset) || retentionMetadata?.generated === true
             }
             audioWaveform={data.mediaType === 'audio'}
+            audioTrim={
+              activeTrim && trimAudio
+                ? {
+                    onCancel: closeTrim,
+                    onConfirm: (range, signal) => trimAudio(id, activeTrim, signal, range),
+                  }
+                : undefined
+            }
             thumbnail
             className="flow-node-preview-content"
             mode="content"

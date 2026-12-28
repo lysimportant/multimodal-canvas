@@ -64,7 +64,28 @@ for (const viewport of [
       const switchUnit = tools.getByRole('button', { name: /余额 .*切换为/ });
       await expect(switchUnit).toHaveText('99,999,993,404.11 元');
       await expect(switchUnit).toBeInViewport({ ratio: 1 });
+      if (!mobile) {
+        const topup = tools.getByRole('button', { name: '积分充值' });
+        const layout = () =>
+          topup.evaluate((button) => {
+            const cluster = button.closest('.topbar-right-cluster')!;
+            return [button, cluster, ...cluster.children].map((el) => {
+              const { x, y, width, height } = el.getBoundingClientRect();
+              return { x, y, width, height, border: getComputedStyle(el).borderWidth };
+            });
+          });
+        const before = await layout();
+        expect(before[0].border).toBe('0px');
+        await topup.hover();
+        await expect(page.getByRole('menu', { name: '账户操作' })).toBeVisible();
+        await topup.evaluate((el) => Promise.allSettled(el.getAnimations().map((a) => a.finished)));
+        expect(await layout()).toEqual(before);
+        await page.mouse.move(600, 390);
+        await expect(page.getByRole('menu', { name: '账户操作' })).toHaveCount(0);
+        expect(await layout()).toEqual(before);
+      }
       await switchUnit.click();
+      if (mobile) await expect(page.getByRole('menu', { name: '账户操作' })).toHaveCount(0);
       const badge = tools.getByRole('status', { name: '当前积分', exact: true });
       await expect(badge).toBeVisible();
       await expect(badge).toHaveText('9,999,999,340,411 积分');
@@ -120,6 +141,16 @@ for (const viewport of [
       expect(updatedBalanceReads).toBeGreaterThan(0);
       await switchUnit.press('Enter');
       await expect(switchUnit).toHaveText('5.32 元');
+      if (mobile) {
+        const account = tools.getByRole('button', { name: '账户菜单' });
+        const menu = page.getByRole('menu', { name: '账户操作' });
+        await expect(menu).toHaveCount(0);
+        await account.click();
+        await expect(menu).toBeVisible();
+        await page.keyboard.press('Escape');
+        await expect(menu).toHaveCount(0);
+        await expect(tools).toBeVisible();
+      }
       expect(fixture.errors).toEqual([]);
       expect(fixture.counts().blockedRequests).toBe(0);
     });

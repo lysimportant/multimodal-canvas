@@ -8,6 +8,138 @@
   max-width: calc(100% - 32px);
 }
 
+/* 二级菜单由 Ant Design 定位。把标题、预览和独立操作合成一张可滚动的卡片。 */
+.appearance-choices.is-flyout {
+  box-sizing: border-box;
+  width: min(304px, calc(100vw - 280px));
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px;
+  background: var(--mc-surface);
+  color: var(--mc-text);
+  border: 1px solid var(--mc-border);
+  border-radius: 14px;
+  box-shadow:
+    0 10px 36px var(--mc-shadow),
+    0 2px 6px var(--mc-shadow);
+}
+
+.appearance-choices.is-flyout h3 {
+  color: var(--mc-text-strong);
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 22px;
+  margin: 0 0 10px 4px;
+}
+
+.appearance-choices:is(.is-flyout, .is-theme, .is-background)
+  > :is(.ant-dropdown-menu, .appearance-choice-list) {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  padding: 0;
+  margin: 0;
+  background: none;
+  box-shadow: none;
+}
+
+.appearance-choices.is-background > :is(.ant-dropdown-menu, .appearance-choice-list) {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.appearance-choices
+  :is(.ant-dropdown-menu, .appearance-choice-list)
+  > :is(.ant-dropdown-menu-item, button) {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--mc-border);
+  color: var(--mc-text);
+  background: var(--mc-surface);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.appearance-choices
+  :is(.ant-dropdown-menu, .appearance-choice-list)
+  > :is(.ant-dropdown-menu-item, button):is(
+    :hover,
+    :focus-visible,
+    .ant-dropdown-menu-item-active
+  ) {
+  color: var(--mc-accent-strong);
+  background: var(--mc-surface-soft);
+  border-color: var(--mc-accent);
+}
+
+.appearance-choices
+  :is(.ant-dropdown-menu, .appearance-choice-list)
+  > :is([aria-pressed='true'], [aria-checked='true']) {
+  color: var(--mc-accent-strong);
+  background: var(--mc-accent-soft);
+  border-color: var(--mc-accent);
+  font-weight: 650;
+}
+
+.appearance-choice {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  text-align: start;
+  line-height: 22px;
+}
+
+.appearance-choice > .lucide-check {
+  margin-inline-start: auto;
+}
+
+.appearance-theme-sample,
+.appearance-pattern {
+  background-color: var(--mc-canvas);
+  border: 1px solid var(--mc-border-strong);
+  border-radius: 5px;
+}
+
+.appearance-theme-sample {
+  width: 68px;
+  height: 32px;
+}
+
+.is-background .appearance-choice {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 16px;
+  gap: 5px;
+  padding-block: 3px 0;
+}
+
+.appearance-pattern {
+  grid-column: 1 / -1;
+  height: 46px;
+  background-position: center;
+  background-size: 12px 12px;
+}
+
+.appearance-pattern.is-dots {
+  background-image: radial-gradient(circle, var(--mc-text-faint) 1.3px, transparent 1.5px);
+}
+
+.appearance-pattern.is-lines {
+  background-image:
+    linear-gradient(var(--mc-border-strong) 1px, transparent 1px),
+    linear-gradient(90deg, var(--mc-border-strong) 1px, transparent 1px);
+}
+
+.appearance-pattern.is-cross {
+  background-size: 15px 15px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 15 15'%3E%3Cpath d='M4 7.5h7M7.5 4v7' stroke='%23848e9c'/%3E%3C/svg%3E");
+}
+
 .theme-exposure,
 .theme-exposure label {
   display: flex;

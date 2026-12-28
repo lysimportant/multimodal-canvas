@@ -1,6 +1,7 @@
 import { Pause, Play } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { Asset } from '@multimodal-canvas/domain';
+import { useAudioTrimSelection, type AudioTrimControls } from './AudioTrimSelection';
 import { fetchNodeAssetDownload } from './node-asset-download';
 import './audio-waveform.css';
 
@@ -43,28 +44,34 @@ export function AudioWaveform({
   asset,
   src,
   waveformSrc,
+  trim,
   playing,
   onPlayingChange,
   onReady,
   onError,
+  onRetry,
 }: {
   asset: Asset;
   src: string;
   /** null 表示正在等待衍生图授权；undefined 表示直接解码当前播放源。 */
   waveformSrc?: string | null;
+  trim?: AudioTrimControls;
   playing: boolean;
   onPlayingChange: (playing: boolean) => void;
   onReady: () => void;
   onError: (code?: number) => void;
+  onRetry: () => void;
 }) {
   const audio = useRef<HTMLAudioElement>(null);
   const [duration, setDuration] = useState(0);
+  const [metadataLoaded, setMetadataLoaded] = useState(false);
   const [time, setTime] = useState(0);
   const [playFailed, setPlayFailed] = useState(false);
   const [imageFailed, setImageFailed] = useState(false);
   const [path, setPath] = useState('');
   const image = imageFailed ? undefined : waveformSrc;
   const progress = duration > 0 ? Math.min(100, (time / duration) * 100) : 0;
+  const selection = useAudioTrimSelection(trim, audio, duration, metadataLoaded, setTime, onRetry);
 
   useEffect(() => {
     if (
@@ -98,6 +105,7 @@ export function AudioWaveform({
   const togglePlayback = async () => {
     const player = audio.current;
     if (!player) return;
+    if (selection.playing) return selection.stopPreview();
     if (!player.paused) return player.pause();
     setPlayFailed(false);
     try {
@@ -123,24 +131,35 @@ export function AudioWaveform({
     <span className="audio-waveform-track" />
   );
   return (
-    <div className="audio-waveform">
+    <div className={trim ? 'audio-waveform is-trimming' : 'audio-waveform'}>
       <audio
         ref={audio}
         src={src}
         preload="metadata"
         onLoadedMetadata={(event) => {
           updateDuration(event.currentTarget.duration);
+          setMetadataLoaded(true);
           onReady();
         }}
         onDurationChange={(event) => updateDuration(event.currentTarget.duration)}
-        onTimeUpdate={(event) => setTime(event.currentTarget.currentTime)}
+        onTimeUpdate={(event) => {
+          selection.checkPreviewEnd(event.currentTarget);
+          setTime(event.currentTarget.currentTime);
+        }}
         onPlay={() => {
           setPlayFailed(false);
           onPlayingChange(true);
         }}
-        onPause={() => onPlayingChange(false)}
-        onEnded={() => onPlayingChange(false)}
+        onPause={(event) => {
+          if (event.currentTarget.paused) selection.stopPreview(false);
+          onPlayingChange(false);
+        }}
+        onEnded={() => {
+          selection.stopPreview(false);
+          onPlayingChange(false);
+        }}
         onError={(event) => {
+          selection.stopPreview(false);
           onPlayingChange(false);
           onError(event.currentTarget.error?.code);
         }}
@@ -185,16 +204,19 @@ export function AudioWaveform({
           onClick={(event) => event.stopPropagation()}
           onChange={(event) => {
             if (!audio.current || !duration) return;
+            selection.stopPreview();
             const next = event.currentTarget.valueAsNumber;
             audio.current.currentTime = next;
             setTime(next);
           }}
         />
+        {selection.overlay}
         <div className="audio-waveform-time" aria-hidden="true">
           <span>{clock(time)}</span>
           <span>{duration ? clock(duration) : '–:––'}</span>
         </div>
       </div>
+      {selection.fields}
       {playFailed && (
         <span className="artifact-preview-playback-error" role="alert">
           播放失败，请点击播放按钮重试

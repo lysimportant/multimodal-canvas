@@ -66,6 +66,8 @@ export type AccountMenuProps = AccountActions & {
   actions?: AccountMenuAction[];
   /** 可选：将账户触发器与相邻顶栏控件包进同一容器，使悬停整个容器都能展开账户下拉菜单。 */
   renderContainer?: (trigger: ReactNode, closeMenu: () => void) => ReactNode;
+  /** 手机抽屉内只点账户按钮打开菜单，操作余额或充值时不展开。 */
+  clickOnly?: boolean;
 };
 
 /** 账户弹出菜单中的可选页面动作。 */
@@ -76,7 +78,11 @@ export type AccountMenuAction = {
   title?: string;
   disabled?: boolean;
   onSelect?: () => void;
-  children?: AccountMenuAction[];
+  /** 使用原生二级菜单处理悬停与方向键，附加控件放在选项列表外。 */
+  choices?: {
+    items: { key: string; label: ReactNode; checked: boolean; onSelect: () => void }[];
+    render: (list: ReactNode) => ReactNode;
+  };
 };
 
 /** 显示账户资料中的头像；加载失败时保留可识别的默认账户图标。 */
@@ -107,6 +113,7 @@ export function AccountMenu({
   triggerRef,
   actions = [],
   renderContainer,
+  clickOnly = false,
 }: AccountMenuProps) {
   const [open, setOpen] = useState(false);
   const [logoutConfirmationOpen, setLogoutConfirmationOpen] = useState(false);
@@ -170,118 +177,125 @@ export function AccountMenu({
       aria-haspopup="menu"
       aria-expanded={open}
       aria-controls={open ? menuId : undefined}
-      onClick={renderContainer ? () => setOpen((current) => !current) : undefined}
+      onClick={renderContainer && !clickOnly ? () => setOpen((current) => !current) : undefined}
     >
       <AccountAvatar key={user.avatarUrl ?? 'fallback'} avatarUrl={user.avatarUrl} />
     </Button>
   );
 
-  return (
-    <>
-      <Dropdown
-        open={open}
-        onOpenChange={setOpen}
-        trigger={renderContainer ? ['hover'] : ['hover', 'click']}
-        mouseLeaveDelay={0.14}
-        placement="bottomRight"
-        autoFocus
-        destroyOnHidden
-        classNames={{ root: 'mc-account-dropdown' }}
-        menu={{
-          id: menuId,
-          'aria-label': '账户操作',
-          items: [
-            {
-              type: 'group',
-              key: 'account',
-              label: (
-                <div className="mc-account-identity">
-                  <strong>{user.displayName || '我的账户'}</strong>
-                  <span>{user.email}</span>
-                  <small>{user.role === 'admin' ? '管理员' : '普通用户'}</small>
-                </div>
-              ),
-              children: [
-                ...actions.map((action): NonNullable<MenuProps['items']>[number] =>
-                  action.children?.length
-                    ? {
-                        key: `action:${action.key}`,
-                        icon: action.icon,
-                        label: action.label,
-                        disabled: action.disabled,
-                        children: action.children.map((child) => ({
-                          key: `action:${child.key}`,
-                          icon: child.icon,
-                          label: child.label,
-                          title: child.title,
-                          disabled: child.disabled,
-                          onClick: () => {
-                            setOpen(false);
-                            child.onSelect?.();
-                          },
-                        })),
-                      }
-                    : {
-                        key: `action:${action.key}`,
-                        icon: action.icon,
-                        label: action.label,
-                        title: action.title,
-                        disabled: action.disabled,
+  const dropdown = (
+    <Dropdown
+      open={open}
+      onOpenChange={setOpen}
+      trigger={clickOnly ? ['click'] : renderContainer ? ['hover'] : ['hover', 'click']}
+      // 父菜单缩放入场会使鼠标下的行移动，快速悬停背景时可能误切回主题。
+      transitionName={actions.some((action) => action.choices) ? '' : undefined}
+      mouseLeaveDelay={0.22}
+      placement="bottomRight"
+      autoFocus
+      destroyOnHidden
+      classNames={{ root: 'mc-account-dropdown' }}
+      menu={{
+        id: menuId,
+        'aria-label': '账户操作',
+        subMenuOpenDelay: 0.06,
+        subMenuCloseDelay: 0.22,
+        items: [
+          {
+            type: 'group',
+            key: 'account',
+            label: (
+              <div className="mc-account-identity">
+                <strong>{user.displayName || '我的账户'}</strong>
+                <span>{user.email}</span>
+                <small>{user.role === 'admin' ? '管理员' : '普通用户'}</small>
+              </div>
+            ),
+            children: [
+              ...actions.map((action): NonNullable<MenuProps['items']>[number] =>
+                action.choices
+                  ? {
+                      key: `action:${action.key}`,
+                      icon: action.icon,
+                      label: action.label,
+                      disabled: action.disabled,
+                      popupRender: action.choices.render,
+                      children: action.choices.items.map((child) => ({
+                        key: `action:${action.key}:${child.key}`,
+                        role: 'menuitemradio',
+                        'aria-checked': child.checked,
+                        label: child.label,
                         onClick: () => {
                           setOpen(false);
-                          action.onSelect?.();
+                          child.onSelect();
                         },
-                      },
-                ),
-                ...(actions.length > 0
-                  ? [{ type: 'divider' as const, key: 'actions-divider' }]
-                  : []),
-                ...links.map(({ href, label, icon: Icon }) => ({
-                  key: href,
-                  icon: <Icon size={16} aria-hidden="true" />,
-                  onClick: ({ domEvent }: Parameters<NonNullable<MenuProps['onClick']>>[0]) => {
-                    // 库菜单聚焦 li；键盘激活仍经由原链接执行保存回调和新标签跳转。
-                    if (domEvent.type === 'keydown') {
-                      domEvent.currentTarget.querySelector<HTMLAnchorElement>('a[href]')?.click();
+                      })),
                     }
-                  },
-                  label: (
-                    <AppLink
-                      to={appPaths.withProject(href, projectId)}
-                      target="_blank"
-                      rel="noreferrer"
-                      onClick={(event) => {
-                        const targetHref = appPaths.withProject(href, projectId);
-                        // 普通点击交给画布先保存；修饰键继续采用浏览器的新标签行为。
-                        if (shouldInterceptAppLink(event, targetHref, undefined, undefined)) {
-                          onNavigate?.(targetHref, event);
-                        }
-                      }}
-                    >
-                      {label}
-                    </AppLink>
-                  ),
-                })),
-                { type: 'divider', key: 'logout-divider' },
-                {
-                  key: 'logout',
-                  label: '退出登录',
-                  icon: <LogOut size={16} aria-hidden="true" />,
-                  danger: true,
-                  onClick: () => {
-                    if (logoutConfirmationOpenRef.current) return;
-                    setOpen(false);
-                    logoutConfirmationOpenRef.current = true;
-                    setLogoutConfirmationOpen(true);
-                  },
+                  : {
+                      key: `action:${action.key}`,
+                      icon: action.icon,
+                      label: action.label,
+                      title: action.title,
+                      disabled: action.disabled,
+                      onClick: () => {
+                        setOpen(false);
+                        action.onSelect?.();
+                      },
+                    },
+              ),
+              ...(actions.length > 0 ? [{ type: 'divider' as const, key: 'actions-divider' }] : []),
+              ...links.map(({ href, label, icon: Icon }) => ({
+                key: href,
+                icon: <Icon size={16} aria-hidden="true" />,
+                onClick: ({ domEvent }: Parameters<NonNullable<MenuProps['onClick']>>[0]) => {
+                  // 库菜单聚焦 li；键盘激活仍经由原链接执行保存回调和新标签跳转。
+                  if (domEvent.type === 'keydown') {
+                    domEvent.currentTarget.querySelector<HTMLAnchorElement>('a[href]')?.click();
+                  }
                 },
-              ],
-            },
-          ],
-        }}
-      >
-        {renderContainer ? renderContainer(accountTrigger, () => setOpen(false)) : accountTrigger}
-      </Dropdown>
+                label: (
+                  <AppLink
+                    to={appPaths.withProject(href, projectId)}
+                    target="_blank"
+                    rel="noreferrer"
+                    onClick={(event) => {
+                      const targetHref = appPaths.withProject(href, projectId);
+                      // 普通点击交给画布先保存；修饰键继续采用浏览器的新标签行为。
+                      if (shouldInterceptAppLink(event, targetHref, undefined, undefined)) {
+                        onNavigate?.(targetHref, event);
+                      }
+                    }}
+                  >
+                    {label}
+                  </AppLink>
+                ),
+              })),
+              { type: 'divider', key: 'logout-divider' },
+              {
+                key: 'logout',
+                label: '退出登录',
+                icon: <LogOut size={16} aria-hidden="true" />,
+                danger: true,
+                onClick: () => {
+                  if (logoutConfirmationOpenRef.current) return;
+                  setOpen(false);
+                  logoutConfirmationOpenRef.current = true;
+                  setLogoutConfirmationOpen(true);
+                },
+              },
+            ],
+          },
+        ],
+      }}
+    >
+      {renderContainer && !clickOnly
+        ? renderContainer(accountTrigger, () => setOpen(false))
+        : accountTrigger}
+    </Dropdown>
+  );
+  return (
+    <>
+      {renderContainer && clickOnly ? renderContainer(dropdown, () => setOpen(false)) : dropdown}
       <Modal
         open={logoutConfirmationOpen}
         title="退出登录？"

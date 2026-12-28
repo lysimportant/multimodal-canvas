@@ -88,6 +88,7 @@ describe('project and canvas UI contracts', () => {
 
   it('parses known backgrounds and falls back for stale local storage', () => {
     expect(parseCanvasBackground('cross')).toBe('cross');
+    expect(parseCanvasBackground('image')).toBe('image');
     expect(parseCanvasBackground(null)).toBe('dots');
     expect(parseCanvasBackground('unknown')).toBe('dots');
   });

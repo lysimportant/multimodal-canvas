@@ -375,6 +375,10 @@ async function installFixture(
         })),
       });
     }
+    if (scenario === 'share' && method === 'DELETE' && path === `/v1/assets/${successAsset.id}`) {
+      resultDeleted = true;
+      return route.fulfill({ status: 204 });
+    }
     if (scenario === 'share' && method === 'POST' && path === '/v1/assets/batch-delete') {
       expect(body).toEqual({ assetIds: [successAsset.id] });
       resultDeleted = true;
@@ -699,6 +703,51 @@ test('手动缩放超过 200% 后刷新仍恢复自选视口', async ({ page, ba
   await expectIsolation(fixture);
 });
 
+/** Server completion stays blocked while two real pointer moves verify the viewport and preview. */
+async function panDuringUpload(page: Page, preview: Locator) {
+  const viewport = page.locator('.react-flow__viewport');
+  const pane = page.locator('.react-flow__pane');
+  const start = await pane.evaluate((element) => {
+    const bounds = element.getBoundingClientRect();
+    for (const row of [0.68, 0.44, 0.24, 0.8]) {
+      for (const column of [0.68, 0.48, 0.28, 0.78]) {
+        const x = bounds.left + bounds.width * column;
+        const y = bounds.top + bounds.height * row;
+        if (document.elementFromPoint(x, y) === element) return { x, y };
+      }
+    }
+    throw new Error('找不到可拖动的画布留白');
+  });
+  const viewportState = () =>
+    viewport.evaluate((element) => {
+      const matrix = new DOMMatrixReadOnly(getComputedStyle(element).transform);
+      return { x: matrix.e, y: matrix.f, zoom: matrix.a };
+    });
+  const before = await viewportState();
+  const previewBefore = (await preview.boundingBox())!;
+  const delta = previewBefore.x >= page.viewportSize()!.width / 2 ? -48 : 48;
+
+  await page.mouse.move(start.x, start.y);
+  await page.mouse.down();
+  try {
+    for (const distance of [delta / 2, delta]) {
+      await page.mouse.move(start.x + distance, start.y, { steps: 4 });
+      await expect
+        .poll(async () => Math.abs((await viewportState()).x - before.x - distance))
+        .toBeLessThan(2);
+      await expect
+        .poll(async () => Math.abs((await preview.boundingBox())!.x - previewBefore.x - distance))
+        .toBeLessThan(2);
+      expect(await viewportState()).toMatchObject({ y: before.y, zoom: before.zoom });
+      await expect(preview).toBeVisible();
+    }
+  } finally {
+    await page.mouse.up();
+  }
+  const dragged = await viewportState();
+  return async () => expect(await viewportState()).toEqual(dragged);
+}
+
 for (const width of [1440, 390]) {
   test(`${width} 项目图片单次上传，等待服务器时可见，确认后复用本地预览`, async ({
     page,
@@ -706,6 +755,21 @@ for (const width of [1440, 390]) {
   }) => {
     await page.setViewportSize({ width, height: 844 });
     const file = { ...localReference, name: '本地参考.jpg' };
+    const workers: string[] = [];
+    if (width === 1440) {
+      // 4K 纯色图压缩后体积很小，仍然需要按像素尺寸缩图。
+      const jpeg = await page.evaluate(() => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 3840;
+        canvas.height = 2160;
+        const context = canvas.getContext('2d')!;
+        context.fillStyle = '#18794e';
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        return canvas.toDataURL('image/jpeg').split(',')[1];
+      });
+      file.buffer = Buffer.from(jpeg, 'base64');
+      page.on('worker', (worker) => workers.push(worker.url()));
+    }
     const fixture = await installFixture(page, baseURL, 'prompt', [file], true);
     await page.addInitScript(() =>
       localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done'),
@@ -738,8 +802,11 @@ for (const width of [1440, 390]) {
       );
     });
     await page.goto(`/projects/${project.id}`);
-    await expect(page.locator(`.react-flow__node[data-id="${nodeId}"]`)).toBeVisible();
+    const original = page.locator(`.react-flow__node[data-id="${nodeId}"]`);
+    await expect(original).toBeVisible();
+    const originalPosition = { ...fixture.canvas().nodes[0]!.position };
     const input = page.locator('input[type=file][multiple][accept*="text/"]').first();
+    let expectViewportPreserved: (() => Promise<void>) | undefined;
     try {
       await input.setInputFiles(file);
       const preview = page.locator('.canvas-upload-preview');
@@ -751,6 +818,12 @@ for (const width of [1440, 390]) {
       await expect.poll(() => uploads).toBe(1);
       await expect(page.locator('.react-flow__node')).toHaveCount(1);
       expect(fixture.canvas().nodes).toHaveLength(1);
+      if (width === 1440) {
+        expect(workers.some((url) => url.includes('upload-image-preview.worker'))).toBe(true);
+        await expect(preview.locator('img')).toHaveJSProperty('naturalWidth', 640);
+        await expect(preview.locator('img')).toHaveJSProperty('naturalHeight', 360);
+        expectViewportPreserved = await panDuringUpload(page, preview);
+      }
     } finally {
       release.resolve();
     }
@@ -758,9 +831,18 @@ for (const width of [1440, 390]) {
     const node = page.locator(`.react-flow__node[data-id^="node_${assetId}_"]`);
     await expect(node).toBeVisible();
     await expect(node.locator('.flow-node-preview img').first()).toHaveAttribute('src', /^blob:/);
+    if (width === 1440)
+      await expect(node.locator('.flow-node-preview img').first()).toHaveJSProperty(
+        'naturalWidth',
+        640,
+      );
     await expect
       .poll(() => fixture.canvas().nodes[1]?.data.contentUrl)
       .toBe(`/v1/assets/${assetId}/versions/1/content`);
+    await expect(page.locator('.react-flow__node')).toHaveCount(2);
+    await expect(original).toBeAttached();
+    expect(fixture.canvas().nodes[0]).toMatchObject({ id: nodeId, position: originalPosition });
+    await expectViewportPreserved?.();
     expect(JSON.stringify(fixture.canvas())).not.toContain('blob:');
     expect(
       fixture.requests.filter(
@@ -795,12 +877,15 @@ test('画布批量上传并行完成，来源节点按选择顺序加入', async
     await route.fallback();
   });
   await page.goto(`/projects/${project.id}`);
-  await expect(page.locator(`.react-flow__node[data-id="${nodeId}"]`)).toBeVisible();
+  const original = page.locator(`.react-flow__node[data-id="${nodeId}"]`);
+  await expect(original).toBeVisible();
+  const originalPosition = { ...fixture.canvas().nodes[0]!.position };
   const upload = page
     .locator('.canvas-node-tools')
     .getByRole('button', { name: '上传资产', exact: true });
   const [chooser] = await Promise.all([page.waitForEvent('filechooser'), upload.click()]);
 
+  let expectViewportPreserved: (() => Promise<void>) | undefined;
   try {
     await chooser.setFiles(files);
     await expect
@@ -809,9 +894,11 @@ test('画布批量上传并行完成，来源节点按选择顺序加入', async
     await expect
       .poll(() => fixture.uploads.find((entry) => entry.metadata.name === files[0].name)?.stages)
       .toEqual(['init', 'PUT']);
-    await expect(page.locator('.canvas-upload-preview')).toContainText(files[0].name);
+    const preview = page.locator('.canvas-upload-preview');
+    await expect(preview).toContainText(files[0].name);
     await expect(page.locator('.react-flow__node')).toHaveCount(2);
     await expect.poll(() => fixture.canvas().nodes[1]?.data.label).toBe(files[1].name);
+    expectViewportPreserved = await panDuringUpload(page, preview);
   } finally {
     releaseFirst.resolve();
   }
@@ -820,6 +907,10 @@ test('画布批量上传并行完成，来源节点按选择顺序加入', async
   await expect
     .poll(() => fixture.canvas().nodes.map(({ data }) => [data.label, data.mode]))
     .toEqual([['参考资料验收节点', 'generate'], ...files.map(({ name }) => [name, 'source'])]);
+  await expect(page.locator('.canvas-upload-preview')).toHaveCount(0);
+  await expect(original).toBeAttached();
+  expect(fixture.canvas().nodes[0]).toMatchObject({ id: nodeId, position: originalPosition });
+  await expectViewportPreserved?.();
   expect(fixture.uploads.map(({ stages }) => stages)).toEqual([
     ['init', 'PUT', 'complete'],
     ['init', 'PUT', 'complete'],
@@ -831,6 +922,46 @@ for (const viewport of [
   { width: 1440, height: 900 },
   { width: 390, height: 844 },
 ]) {
+  test(`${viewport.width} 左栏单个文件取消后仍可用，确认后直接永久删除并保存`, async ({
+    page,
+    baseURL,
+  }) => {
+    await page.setViewportSize(viewport);
+    const fixture = await installFixture(page, baseURL, 'share');
+    await page.addInitScript(() =>
+      localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done'),
+    );
+    await page.goto(`/projects/${project.id}`);
+    const success = page.locator(`.react-flow__node[data-id="${successNodeId}"]`);
+    await expect(success).toBeAttached();
+    if (viewport.width < 600) await page.getByRole('button', { name: '打开全部资源' }).click();
+    const card = page.getByRole('checkbox', { name: `选择 ${successAsset.name}` });
+    const open = page.getByRole('button', { name: `永久删除 ${successAsset.name}`, exact: true });
+    const confirm = page.getByRole('dialog', { name: '永久删除资源', exact: true });
+    const deletes = () => fixture.requests.filter(({ method }) => method === 'DELETE');
+    for (const cancel of [true, false]) {
+      if (viewport.width >= 600) await page.locator('.resource-panel').hover();
+      await card.hover();
+      await open.click();
+      await expect(confirm).toContainText(successAsset.name);
+      await expect(confirm).toContainText('删除后无法找回');
+      if (cancel) {
+        await confirm.getByRole('button', { name: /^取\s*消$/ }).click();
+        await expect(confirm).toBeHidden();
+        await expect(success).toBeAttached();
+        expect(deletes()).toEqual([]);
+      } else {
+        await confirm.getByRole('button', { name: '永久删除', exact: true }).click();
+      }
+    }
+    await expect(confirm).toBeHidden();
+    await expect(card).toHaveCount(0);
+    await expect(success).toHaveCount(0);
+    await expect.poll(() => fixture.canvas().nodes.map((node) => node.id)).toEqual([nodeId]);
+    expect(deletes().map(({ path }) => path)).toEqual([`/v1/assets/${successAsset.id}`]);
+    await expectIsolation(fixture);
+  });
+
   test(`${viewport.width} 永久删除资源同步移除当前结果节点并保存`, async ({ page, baseURL }) => {
     await page.setViewportSize(viewport);
     const fixture = await installFixture(page, baseURL, 'share');

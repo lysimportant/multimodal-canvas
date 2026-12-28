@@ -35,7 +35,6 @@ import {
   useCustomApiGroupsStore,
   getCustomApiVisibleForUsers,
   setCustomApiVisibleForUsers,
-  type CanvasTheme,
 } from '../state/workspace-preferences';
 import { isImeKeyboardEvent } from '../ime';
 import { GenerationConcurrencySettings } from './GenerationConcurrencySettings';
@@ -43,15 +42,17 @@ import { getDiskVideoCacheStats } from './video-disk-cache';
 import { clearVideoCache } from './video-replay';
 import { formatAssetFileSize } from './asset-file-size';
 import {
+  appearanceBackgroundOptions,
   appearanceEdgeEffectOptions,
   appearanceEdgePathOptions,
+  appearanceThemeOptions,
   ThemeExposureControl,
 } from './AppearancePicker';
+import { CanvasBackgroundImageControl } from './CanvasBackgroundImage';
 import {
   API_BASE_URL,
   mediaLabels,
   type AiSettings,
-  type CanvasBackground,
   type ModelDefaults,
   type ModelEntry,
 } from './contracts';
@@ -147,21 +148,6 @@ function VideoCacheSettings() {
     </section>
   );
 }
-
-const themeOptions: Array<{ value: CanvasTheme; label: string }> = [
-  { value: 'eye-care', label: '护眼' },
-  { value: 'light', label: '明亮' },
-  { value: 'dark', label: '深色' },
-  { value: 'sepia', label: '暖白' },
-  { value: 'contrast', label: '高对比' },
-];
-
-const backgroundOptions: Array<{ value: CanvasBackground; label: string }> = [
-  { value: 'dots', label: '点' },
-  { value: 'lines', label: '线条' },
-  { value: 'cross', label: '十字' },
-  { value: 'blank', label: '空白' },
-];
 
 /** 将服务端默认值转换成完整模型身份；旧字符串没有分组身份时保持失效提示。 */
 function readSelection(value: string | ModelSelection | undefined): ModelSelection | undefined {
@@ -569,6 +555,8 @@ export function SettingsPanel({
   const setPriceUnit = useWorkspacePreferences((state) => state.setCanvasPriceUnit);
   const canvasBackground = useWorkspacePreferences((state) => state.canvasBackground);
   const setCanvasBackground = useWorkspacePreferences((state) => state.setCanvasBackground);
+  const nodeCorners = useWorkspacePreferences((state) => state.nodeCorners);
+  const setNodeCorners = useWorkspacePreferences((state) => state.setNodeCorners);
   const canvasEdgePathStyle = useWorkspacePreferences((state) => state.canvasEdgePathStyle);
   const setCanvasEdgePathStyle = useWorkspacePreferences((state) => state.setCanvasEdgePathStyle);
   const canvasEdgeEffect = useWorkspacePreferences((state) => state.canvasEdgeEffect);
@@ -816,7 +804,7 @@ export function SettingsPanel({
               )}
               {busy === 'sync' ? '正在同步' : '同步分组与模型'}
             </Button>
-            {account?.links.models && (
+            {account?.links?.models && (
               <a
                 className="button button-secondary"
                 href={account.links.models}
@@ -978,7 +966,7 @@ export function SettingsPanel({
                 aria-label={'主题'}
                 value={canvasTheme}
                 onChange={(value) => setCanvasTheme(value)}
-                options={themeOptions}
+                options={appearanceThemeOptions}
                 virtual={false}
                 styles={{ popup: { root: { pointerEvents: 'auto' } } }}
                 getPopupContainer={(trigger: HTMLElement) =>
@@ -992,7 +980,8 @@ export function SettingsPanel({
                 aria-label={'画布背景'}
                 value={canvasBackground}
                 onChange={(value) => setCanvasBackground(value)}
-                options={backgroundOptions}
+                options={appearanceBackgroundOptions}
+                labelRender={({ value, label }) => (value === 'image' ? '图片背景' : label)}
                 virtual={false}
                 styles={{ popup: { root: { pointerEvents: 'auto' } } }}
                 getPopupContainer={(trigger: HTMLElement) =>
@@ -1001,6 +990,27 @@ export function SettingsPanel({
               />
             </label>
             <ThemeExposureControl />
+            <CanvasBackgroundImageControl
+              canvasBackground={canvasBackground}
+              onBackgroundChange={setCanvasBackground}
+            />
+            <label className="settings-field">
+              <span>节点形状</span>
+              <Select
+                aria-label="节点形状"
+                value={nodeCorners}
+                onChange={setNodeCorners}
+                options={[
+                  { value: 'rounded', label: '圆角' },
+                  { value: 'square', label: '直角' },
+                ]}
+                virtual={false}
+                styles={{ popup: { root: { pointerEvents: 'auto' } } }}
+                getPopupContainer={(trigger: HTMLElement) =>
+                  trigger.closest<HTMLElement>('[role="dialog"]') ?? document.body
+                }
+              />
+            </label>
             <label className="settings-field">
               <span>画布价格单位</span>
               <Select

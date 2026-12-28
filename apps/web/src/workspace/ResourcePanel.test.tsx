@@ -1,6 +1,7 @@
 import '@testing-library/jest-dom/vitest';
 
 import {
+  act,
   cleanup,
   createEvent,
   fireEvent,
@@ -12,6 +13,7 @@ import {
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Profiler, useState, type ComponentProps } from 'react';
+import { createStore } from 'zustand';
 
 import type { Asset } from '@multimodal-canvas/domain';
 import type { ProjectAssetPagination } from '../use-project-assets';
@@ -43,8 +45,7 @@ function panelProps(
     showArchived: false,
     activeFilter: 'all',
     query: '',
-    isUploading: false,
-    uploadProgress: null,
+    uploadProgress: createStore<number | null>(() => null),
     onToggleArchived: vi.fn(),
     onFilterChange: vi.fn(),
     onQueryChange: vi.fn(),
@@ -126,7 +127,7 @@ function ResourcePanelHarness({
 }: {
   onQueryCommit: (value: string) => void;
   onArchive?: (asset: Asset) => void;
-  onDelete?: (asset: Asset) => void;
+  onDelete?: (asset: Asset) => void | Promise<void>;
   showArchived?: boolean;
   initiallyCollapsed?: boolean;
   isRenameDialogOpen?: boolean;
@@ -159,8 +160,7 @@ function ResourcePanelHarness({
         showArchived={showArchived}
         activeFilter={activeFilter}
         query={query}
-        isUploading={uploading}
-        uploadProgress={uploading ? 35 : null}
+        uploadProgress={createStore<number | null>(() => (uploading ? 35 : null))}
         onToggleArchived={vi.fn()}
         onFilterChange={setActiveFilter}
         onQueryChange={(value) => {
@@ -240,15 +240,14 @@ describe('ResourcePanel 受控更新', () => {
     expect(screen.getAllByRole('article')).toHaveLength(1);
     expect(screen.getByRole('button', { name: '恢复 归档图片' })).toBeInTheDocument();
 
-    props = { ...props, isUploading: true, uploadProgress: 0 };
-    view.rerender(<ResourcePanel {...props} />);
+    act(() => props.uploadProgress.setState(0));
     expect(screen.getByRole('button', { name: '上传资源' })).toBeEnabled();
     expect(screen.getByRole('status')).toHaveTextContent('0%');
-    props = { ...props, uploadProgress: 68 };
-    view.rerender(<ResourcePanel {...props} />);
+    previewProfiler.onRender.mockClear();
+    act(() => props.uploadProgress.setState(68));
     expect(screen.getByRole('status')).toHaveTextContent('68%');
-    props = { ...props, isUploading: false, uploadProgress: null };
-    view.rerender(<ResourcePanel {...props} />);
+    expect(previewProfiler.onRender).not.toHaveBeenCalled();
+    act(() => props.uploadProgress.setState(null));
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '上传资源' })).toBeEnabled();
   });
@@ -302,54 +301,51 @@ describe('ResourcePanel search input', () => {
     },
   );
 
-  it('删除需确认，已归档资源显示恢复和永久删除', async () => {
-    const archive = vi.fn();
-    const remove = vi.fn();
-    const user = userEvent.setup();
-    const nativeConfirm = vi.spyOn(window, 'confirm');
-    const view = render(
-      <ResourcePanelHarness onQueryCommit={vi.fn()} onArchive={archive} onDelete={remove} />,
-    );
-    await user.click(screen.getByRole('button', { name: '删除 中文参考素材' }));
-    let confirmation = await screen.findByRole('dialog', { name: '归档资源' });
-    expect(confirmation).toHaveTextContent('可在已归档列表恢复');
-    expect(archive).not.toHaveBeenCalled();
-    await user.click(within(confirmation).getByRole('button', { name: /^取\s*消$/ }));
-    await waitFor(() => expect(confirmation).not.toBeInTheDocument());
-    expect(archive).not.toHaveBeenCalled();
-    await user.click(screen.getByRole('button', { name: '删除 中文参考素材' }));
-    confirmation = await screen.findByRole('dialog', { name: '归档资源' });
-    await user.click(within(confirmation).getByRole('button', { name: '移入已归档' }));
-    await waitFor(() => expect(confirmation).not.toBeInTheDocument());
-    expect(archive).toHaveBeenCalledExactlyOnceWith(assets[0]);
-    view.rerender(
-      <ResourcePanelHarness
-        onQueryCommit={vi.fn()}
-        onArchive={archive}
-        onDelete={remove}
-        showArchived
-      />,
-    );
-    expect(screen.queryByRole('button', { name: /^删除 / })).toBeNull();
-    expect(screen.getByRole('button', { name: '永久删除 中文参考素材' })).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '恢复 中文参考素材' }));
-    expect(archive).toHaveBeenLastCalledWith({ ...assets[0], status: 'archived' });
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '永久删除 中文参考素材' }));
-    confirmation = await screen.findByRole('dialog', { name: '永久删除资源' });
-    expect(confirmation).toHaveTextContent('删除后无法找回');
-    expect(confirmation).toHaveTextContent('以该资源为当前内容的画布节点及其连线也会移除');
-    expect(remove).not.toHaveBeenCalled();
-    await user.click(within(confirmation).getByRole('button', { name: /^取\s*消$/ }));
-    await waitFor(() => expect(confirmation).not.toBeInTheDocument());
-    expect(remove).not.toHaveBeenCalled();
-    await user.click(screen.getByRole('button', { name: '永久删除 中文参考素材' }));
-    confirmation = await screen.findByRole('dialog', { name: '永久删除资源' });
-    await user.click(within(confirmation).getByRole('button', { name: '永久删除' }));
-    await waitFor(() => expect(confirmation).not.toBeInTheDocument());
-    expect(remove).toHaveBeenCalledExactlyOnceWith({ ...assets[0], status: 'archived' });
-    expect(nativeConfirm).not.toHaveBeenCalled();
-  });
+  it.each([false, true])(
+    '单个资源的永久删除等待确认，取消不提交（归档：%s）',
+    async (showArchived) => {
+      const archive = vi.fn();
+      let finishDeletion!: () => void;
+      const deletion = new Promise<void>((resolve) => {
+        finishDeletion = resolve;
+      });
+      const remove = vi.fn(() => deletion);
+      const user = userEvent.setup();
+      const nativeConfirm = vi.spyOn(window, 'confirm');
+      render(
+        <ResourcePanelHarness
+          onQueryCommit={vi.fn()}
+          onArchive={archive}
+          onDelete={remove}
+          showArchived={showArchived}
+        />,
+      );
+      const deleteButton = screen.getByRole('button', { name: '永久删除 中文参考素材' });
+      await user.click(deleteButton);
+      let confirmation = await screen.findByRole('dialog', { name: '永久删除资源' });
+      expect(confirmation).toHaveTextContent('删除后无法找回');
+      expect(confirmation).toHaveTextContent('以该资源为当前内容的画布节点及其连线也会移除');
+      expect(remove).not.toHaveBeenCalled();
+      await user.click(within(confirmation).getByRole('button', { name: /^取\s*消$/ }));
+      await waitFor(() => expect(confirmation).not.toBeInTheDocument());
+      expect(remove).not.toHaveBeenCalled();
+      expect(archive).not.toHaveBeenCalled();
+
+      await user.click(deleteButton);
+      confirmation = await screen.findByRole('dialog', { name: '永久删除资源' });
+      const confirmButton = within(confirmation).getByRole('button', { name: '永久删除' });
+      await user.click(confirmButton);
+      await user.click(confirmButton);
+      const target = showArchived ? { ...assets[0], status: 'archived' } : assets[0];
+      expect(remove).toHaveBeenCalledExactlyOnceWith(target);
+      expect(confirmation).toBeVisible();
+      await act(async () => finishDeletion());
+      await waitFor(() => expect(confirmation).not.toBeInTheDocument());
+      expect(archive).not.toHaveBeenCalled();
+      expect(screen.queryByRole('dialog', { name: '归档资源' })).not.toBeInTheDocument();
+      expect(nativeConfirm).not.toHaveBeenCalled();
+    },
+  );
 
   it('点击卡片预览打开对话框，添加和删除按钮不会打开', async () => {
     const user = userEvent.setup();
@@ -632,10 +628,8 @@ describe('ResourcePanel 自动收起抽屉', () => {
 
   it('预览和确认弹窗在 portal 中交互时保持列表及其返回焦点', async () => {
     const user = userEvent.setup();
-    const onArchive = vi.fn();
-    render(
-      <ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed onArchive={onArchive} />,
-    );
+    const onDelete = vi.fn();
+    render(<ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed onDelete={onDelete} />);
     const panel = screen.getByRole('complementary');
     await user.hover(panel);
     const preview = screen.getByRole('button', { name: '预览 图片参考' });
@@ -648,13 +642,13 @@ describe('ResourcePanel 自动收起抽屉', () => {
     await user.click(screen.getByRole('button', { name: '关闭预览' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     await user.hover(panel);
-    await user.click(screen.getByRole('button', { name: '删除 图片参考' }));
-    const confirm = await screen.findByRole('dialog', { name: '归档资源' });
-    await user.hover(within(confirm).getByRole('button', { name: '移入已归档' }));
+    await user.click(screen.getByRole('button', { name: '永久删除 图片参考' }));
+    const confirm = await screen.findByRole('dialog', { name: '永久删除资源' });
+    await user.hover(within(confirm).getByRole('button', { name: '永久删除' }));
     expect(panel).toHaveClass('is-expanded');
     await user.click(within(confirm).getByRole('button', { name: /^取\s*消$/ }));
     await waitFor(() => expect(confirm).not.toBeInTheDocument());
-    expect(onArchive).not.toHaveBeenCalled();
+    expect(onDelete).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: '触发父级重渲染' }));
     expect(panel).toHaveClass('is-collapsed');
   });

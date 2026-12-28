@@ -269,6 +269,13 @@ describe('SettingsPanel Ant Design 迁移', () => {
     expect(screen.getAllByRole('option')).toHaveLength(4);
     await user.click(screen.getByRole('option', { name: '空白' }));
     expect(useWorkspacePreferences.getState().canvasBackground).toBe('blank');
+    expect(useWorkspacePreferences.getState().nodeCorners).toBe('rounded');
+    await user.click(screen.getByRole('combobox', { name: '节点形状' }));
+    await user.click(screen.getByRole('option', { name: '直角' }));
+    expect(useWorkspacePreferences.getState().nodeCorners).toBe('square');
+    await user.click(screen.getByRole('combobox', { name: '节点形状' }));
+    await user.click(screen.getByRole('option', { name: '圆角' }));
+    expect(useWorkspacePreferences.getState().nodeCorners).toBe('rounded');
     await user.click(screen.getByRole('combobox', { name: '图片修改来源图' }));
     expect(screen.getAllByRole('option')).toHaveLength(2);
     await user.click(screen.getByRole('option', { name: '隐藏' }));

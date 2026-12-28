@@ -8,10 +8,18 @@ const tableCss = source.slice(
   source.indexOf('.settings-models-table-wrap {'),
   source.indexOf('/* 宽版设置：'),
 );
+const themeCss = source.slice(
+  source.indexOf('/* Theme tokens.'),
+  source.indexOf('/* Surfaces and text inherit theme tokens'),
+);
+const tableBaseSurfaces = {
+  '--mc-surface': '--mc-base-surface',
+  '--mc-surface-soft': '--mc-base-soft',
+} as const;
 const style = document.createElement('style');
 
 beforeAll(() => {
-  style.textContent = tableCss;
+  style.textContent = tableCss + themeCss;
   document.head.append(style);
 });
 
@@ -74,8 +82,19 @@ describe('设置分组表格共享主题', () => {
     expect(header.getPropertyValue('top')).toBe('0');
   });
 
+  it('表格底色由所选主题调节曝光，默认混合比例为零', () => {
+    const exposure = declarations(':root, [data-theme]');
+    for (const [surface, base] of Object.entries(tableBaseSurfaces)) {
+      expect(exposure.getPropertyValue(surface).trim()).toBe(
+        `color-mix(in srgb, var(${base}), var(--mc-exposure-tint, white 0%))`,
+      );
+    }
+    expect(exposure.getPropertyValue('--mc-text')).toBe('');
+    expect(exposure.getPropertyValue('--mc-text-muted')).toBe('');
+  });
+
   it.each(['eye-care', 'light', 'dark', 'sepia', 'contrast'])(
-    '%s 主题的表头、正文和代码配色满足 4.5:1 文字对比度',
+    '%s 主题在默认曝光下的表头、正文和代码配色满足 4.5:1 文字对比度',
     (theme) => {
       const start = source.indexOf(`[data-theme='${theme}']`);
       expect(start).toBeGreaterThanOrEqual(0);
@@ -89,9 +108,10 @@ describe('设置分组表格共享主题', () => {
       for (const [foreground, background] of [
         ['--mc-text-muted', '--mc-surface-soft'],
         ['--mc-text', '--mc-surface'],
-      ]) {
-        const text = luminance(tokens[foreground!]!);
-        const surface = luminance(tokens[background!]!);
+      ] as const) {
+        const text = luminance(tokens[foreground]!);
+        // 上一用例确认默认 tint 为 0%，此时混合结果就是实际主题底色。
+        const surface = luminance(tokens[tableBaseSurfaces[background]]!);
         expect(
           (Math.max(text, surface) + 0.05) / (Math.min(text, surface) + 0.05),
         ).toBeGreaterThanOrEqual(4.5);

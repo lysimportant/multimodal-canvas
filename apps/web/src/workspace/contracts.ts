@@ -83,7 +83,7 @@ export type ModelSelection = {
   credentialId?: string;
 };
 
-export type CanvasBackground = 'dots' | 'lines' | 'cross' | 'blank';
+export type { CanvasBackground } from '../app-contract-utils';
 
 export function formatBytes(bytes: number) {
   if (bytes < 1024) return `${bytes} B`;

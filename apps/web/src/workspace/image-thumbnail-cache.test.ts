@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Asset } from '@multimodal-canvas/domain';
 import * as auth from '../auth-client';
+import * as uploadPreview from './upload-image-preview';
 import {
   acquireImageThumbnail,
   clearImageThumbnailCache,
@@ -78,6 +79,37 @@ describe('已确认上传图片的本地预览', () => {
     node.release();
     expect(URL.revokeObjectURL).not.toHaveBeenCalled();
     resource.release();
+  });
+
+  it('大图确认后复用有界本机缩图，不将缩图尺寸当作原图尺寸', async () => {
+    const large = new File([new Uint8Array(8 * 1024 * 1024 + 1)], '大图.png', { type: file.type });
+    const reduced = new Blob(['synthetic preview'], { type: 'image/webp' });
+    const confirmed = { ...fixed, sizeBytes: large.size, metadata: undefined };
+    const generation = auth.getAuthSessionGeneration();
+    vi.spyOn(uploadPreview, 'getPreparedUploadImage').mockReturnValue({
+      blob: reduced,
+      originalWidth: 4000,
+      originalHeight: 3000,
+    });
+
+    primeUploadedImageThumbnail(confirmed, large, generation);
+    const lease = acquireImageThumbnail(getImageThumbnailSource(confirmed)!);
+    expect(await lease.promise).toMatchObject({ originalWidth: 4000, originalHeight: 3000 });
+    expect(uploadPreview.getPreparedUploadImage).toHaveBeenCalledExactlyOnceWith(large, generation);
+    expect(URL.createObjectURL).toHaveBeenCalledExactlyOnceWith(reduced);
+    expect(auth.apiFetch).not.toHaveBeenCalled();
+    lease.release();
+  });
+
+  it('未就绪的大像素原图使用服务端缩图', async () => {
+    const large = { ...fixed, metadata: { width: 4000, height: 3000 } };
+    primeUploadedImageThumbnail(large, file, auth.getAuthSessionGeneration());
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+    const source = getImageThumbnailSource(large)!;
+    const lease = acquireImageThumbnail(source);
+    await expect(lease.promise).resolves.toMatchObject({ originalWidth: 3840 });
+    expect(auth.apiFetch).toHaveBeenCalledExactlyOnceWith(source.url, expect.any(Object));
+    lease.release();
   });
 
   it('相邻版本和显式重试仍从服务端请求，缺失或无效的本地尺寸保持未知', async () => {

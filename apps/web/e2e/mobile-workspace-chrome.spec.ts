@@ -40,6 +40,7 @@ const test = base.extend<{ workspace: WorkspaceFixture; resourceCollapsed: boole
       });
       await page.addInitScript(
         ({ key, collapsed }) => {
+          localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
           localStorage.setItem(key, String(collapsed));
           localStorage.setItem('multimodal-canvas:resource-panel-drawer-version', '1');
         },
@@ -220,10 +221,17 @@ for (const viewport of phoneViewports) {
         exportMenu.getByRole('menuitem', { name: '导出结果 ZIP', exact: true }),
       ).toBeVisible();
       await screenshot(page, testInfo, 'phone-nested-export');
+      // 导出文件名由品牌、访问域名、原名和浏览器本地时间组成。
+      await page.clock.setFixedTime(
+        await page.evaluate(() => new Date(2026, 11, 28, 10, 20).getTime()),
+      );
       const downloading = page.waitForEvent('download');
       await exportMenu.getByRole('menuitem', { name: '导出工作流 JSON', exact: true }).click();
       const download = await downloading;
-      expect(download.suggestedFilename()).toBe('mobile-workspace.workflow.json');
+      const host = new URL(baseURL!).host.replace(':', '_');
+      expect(download.suggestedFilename()).toBe(
+        `LoveTV漫剧画布_${host}_mobile-workspace.workflow_20261228-1020.json`,
+      );
       const downloadPath = await download.path();
       expect(downloadPath).not.toBeNull();
       expect(JSON.parse(await readFile(downloadPath!, 'utf8'))).toEqual(exportedWorkflow);

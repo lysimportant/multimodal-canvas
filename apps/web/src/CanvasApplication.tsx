@@ -44,7 +44,6 @@ import {
   FileText,
   FolderOpen,
   HelpCircle,
-  Image as ImageIcon,
   LayoutGrid,
   LoaderCircle,
   Menu,
@@ -76,6 +75,7 @@ import {
   type OnNodesChange,
 } from '@xyflow/react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { createStore } from 'zustand';
 import { SkillWorkbench } from './workspace/SkillWorkbench';
 import { fetchSkillLibrary } from './skill-library';
 import {
@@ -279,7 +279,11 @@ import { ResourcePanel } from './workspace/ResourcePanel';
 import { canvasAssetSeeds, useProjectAssets } from './use-project-assets';
 import { SettingsPanel } from './workspace/SettingsPanel';
 import { TopbarEditTools } from './workspace/CanvasToolFlyout';
-import { AppearancePicker } from './workspace/AppearancePicker';
+import {
+  AppearancePicker,
+  appearanceMenuActions,
+  appearanceThemeOptions,
+} from './workspace/AppearancePicker';
 import { WorkflowCanvas } from './workspace/WorkflowCanvas';
 import { canvasViewportMemoryKey } from './workspace/canvas-viewport-memory';
 import {
@@ -307,7 +311,7 @@ import {
   shouldClearNodeStale,
   type RunUpdate,
 } from './run-update-utils';
-import { useWorkspacePreferences, type CanvasTheme } from './state/workspace-preferences';
+import { useWorkspacePreferences } from './state/workspace-preferences';
 import { readNodeModelPreference, writeNodeModelPreference } from './state/node-model-preferences';
 import {
   API_BASE_URL,
@@ -756,14 +760,6 @@ function buildEmptyNodeRuntimeState(input: {
   };
 }
 
-const themeOptions: Array<{ value: CanvasTheme; label: string; swatch: string }> = [
-  { value: 'eye-care', label: '护眼', swatch: 'theme-swatch-eye-care' },
-  { value: 'light', label: '明亮', swatch: 'theme-swatch-light' },
-  { value: 'dark', label: '深色', swatch: 'theme-swatch-dark' },
-  { value: 'sepia', label: '暖白', swatch: 'theme-swatch-sepia' },
-  { value: 'contrast', label: '高对比', swatch: 'theme-swatch-contrast' },
-];
-
 async function uploadAsset(
   file: File,
   onProgress: (progress: number) => void,
@@ -1028,8 +1024,8 @@ function WorkspaceAppContent({
     }),
     [authUser?.id, initialProject.id, assets, handleSearchProjectResources],
   );
-  const [isUploading, setIsUploading] = useState(false);
-  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  // 进度只交给资源栏订阅，不让每个网络事件重新渲染画布和全部节点。
+  const [uploadProgress] = useState(() => createStore<number | null>(() => null));
   const multipartProjectRef = useRef<string | null>(null);
   const [pendingCanvasUploads, setPendingCanvasUploads] = useState<PendingCanvasUpload[]>([]);
   const pendingCanvasUploadsRef = useRef<PendingCanvasUpload[]>([]);
@@ -1149,6 +1145,7 @@ function WorkspaceAppContent({
   const [projectCreateError, setProjectCreateError] = useState('');
   const [isProjectLoading, setIsProjectLoading] = useState(false);
   const canvasBackground = useWorkspacePreferences((state) => state.canvasBackground);
+  const nodeCorners = useWorkspacePreferences((state) => state.nodeCorners);
   const setCanvasBackground = useWorkspacePreferences((state) => state.setCanvasBackground);
   const canvasTheme = useWorkspacePreferences((state) => state.canvasTheme);
   const setCanvasTheme = useWorkspacePreferences((state) => state.setCanvasTheme);
@@ -1357,8 +1354,7 @@ function WorkspaceAppContent({
     const lifecycle: RunPollingLifecycle = { active: true };
     runPollingLifecycleRef.current = lifecycle;
     const uploads = canvasAssetUploadsRef.current;
-    setIsUploading(false);
-    setUploadProgress(null);
+    uploadProgress.setState(null);
     pendingCanvasUploadsRef.current = [];
     setPendingCanvasUploads([]);
     activeUploadSourcesRef.current.clear();
@@ -1381,7 +1377,7 @@ function WorkspaceAppContent({
         nodeRunLocksRef.current.clear();
       }
     };
-  }, [authUser?.id, nodeRunControlStore, projectId, syncNodeLocks]);
+  }, [authUser?.id, nodeRunControlStore, projectId, syncNodeLocks, uploadProgress]);
 
   /** 仅接纳仍属于当前账号、项目和画布生命周期的操作。 */
   const isOperationCurrent = useCallback(
@@ -2421,9 +2417,13 @@ function WorkspaceAppContent({
   );
   const deleteAsset = useCallback(
     async (asset: Asset) => {
-      const response = await apiFetch(`${API_BASE_URL}/v1/assets/${asset.id}`, {
-        method: 'DELETE',
-      });
+      const authGeneration = getAuthSessionGeneration();
+      const response = await apiFetch(
+        `${API_BASE_URL}/v1/assets/${encodeURIComponent(asset.id)}`,
+        { method: 'DELETE' },
+        { expectedAuthGeneration: authGeneration },
+      );
+      if (authGeneration !== getAuthSessionGeneration()) throw new AuthSessionChangedError();
       if (response.status !== 204) throw new Error('资源永久删除失败');
       removeAsset(asset.id);
       evictImageThumbnailAsset(asset.id);
@@ -3977,10 +3977,9 @@ function WorkspaceAppContent({
     const updateProgress = (progress: number) => {
       if (!isCurrent()) return;
       uploads.set(controller, progress);
-      setUploadProgress(uploads.values().next().value ?? null);
+      uploadProgress.setState(uploads.values().next().value ?? null);
     };
     requireCurrent();
-    setIsUploading(true);
     updateProgress(0);
     return {
       isCurrent,
@@ -4004,8 +4003,7 @@ function WorkspaceAppContent({
       finish: () => {
         uploads.delete(controller);
         if (!isCurrent()) return;
-        setIsUploading(uploads.size > 0);
-        setUploadProgress(uploads.values().next().value ?? null);
+        uploadProgress.setState(uploads.values().next().value ?? null);
       },
     };
   }, [
@@ -4015,6 +4013,7 @@ function WorkspaceAppContent({
     isOperationCurrent,
     isProjectLoading,
     projectId,
+    uploadProgress,
   ]);
 
   /** 编辑器继续绑定其参考资料，来源节点加入画布时保留当前选中项。 */
@@ -4674,10 +4673,14 @@ function WorkspaceAppContent({
   );
 
   const handleDeleteAsset = useCallback(
-    (asset: Asset) => {
-      void deleteAsset(asset).catch(() => {
+    async (asset: Asset) => {
+      try {
+        await deleteAsset(asset);
+        setNotice({ kind: 'success', message: '资源已永久删除' });
+      } catch (error) {
         setNotice({ kind: 'error', message: '资源永久删除失败，已保留画布节点' });
-      });
+        throw error;
+      }
     },
     [deleteAsset, setNotice],
   );
@@ -8099,7 +8102,7 @@ function WorkspaceAppContent({
       });
     });
 
-    themeOptions.forEach((option) => {
+    appearanceThemeOptions.forEach((option) => {
       commands.push({
         id: `theme-${option.value}`,
         label: `切换到${option.label}主题`,
@@ -8183,7 +8186,7 @@ function WorkspaceAppContent({
         onClose={() => setRenamingAsset(null)}
         onSubmit={submitAssetRename}
       />
-      <main className="app-shell" data-theme={canvasTheme}>
+      <main className="app-shell" data-theme={canvasTheme} data-node-corners={nodeCorners}>
         <AppNavigation
           route={route}
           projectId={projectId}
@@ -8413,6 +8416,7 @@ function WorkspaceAppContent({
                 </TopbarEditTools>
               )}
               <AccountMenu
+                clickOnly={isMobileWorkspace}
                 projectId={projectId}
                 user={authUser}
                 onRequestLogin={onRequestLogin}
@@ -8436,6 +8440,7 @@ function WorkspaceAppContent({
                       <>
                         <UiButton
                           type="button"
+                          variant="ghost"
                           className="topbar-topup-button"
                           aria-label="积分充值"
                           title="前往 New API 钱包充值"
@@ -8522,26 +8527,12 @@ function WorkspaceAppContent({
                             handleOpenSkillWorkbench();
                           },
                         },
-                        {
-                          key: 'theme',
-                          label: '切换主题',
-                          icon: <Palette size={15} aria-hidden="true" />,
-                          title: '切换界面主题',
-                          children: themeOptions.map((option) => ({
-                            key: `theme:${option.value}`,
-                            label: option.label,
-                            icon:
-                              canvasTheme === option.value ? (
-                                <Check size={14} aria-hidden="true" />
-                              ) : (
-                                <span
-                                  className={`theme-swatch ${option.swatch}`}
-                                  aria-hidden="true"
-                                />
-                              ),
-                            onSelect: () => setCanvasTheme(option.value),
-                          })),
-                        },
+                        ...appearanceMenuActions({
+                          canvasTheme,
+                          onThemeChange: setCanvasTheme,
+                          canvasBackground,
+                          onBackgroundChange: setCanvasBackground,
+                        }),
                         {
                           key: 'settings',
                           label: '设置',
@@ -8858,7 +8849,6 @@ function WorkspaceAppContent({
               activeFilter={activeFilter}
               query={query}
               projectOnly={projectOnlyAssets}
-              isUploading={isUploading}
               uploadProgress={uploadProgress}
               onToggleArchived={handleToggleArchived}
               onToggleProjectOnly={handleToggleProjectOnly}

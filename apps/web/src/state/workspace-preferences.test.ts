@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import { clearAuthSession, persistAuthSession } from '../auth-client';
 import {
   AUTO_FOCUS_NEW_NODES_KEY,
   AUTO_REVERSE_PROMPT_KEY,
@@ -12,6 +13,7 @@ import {
   CANVAS_THEME_KEY,
   DEFAULT_GENERATION_COUNT_KEY,
   IMAGE_EDIT_SOURCE_CARD_KEY,
+  NODE_CORNERS_KEY,
   RESOURCE_PANEL_COLLAPSED_KEY,
   RESOURCE_PANEL_DRAWER_VERSION_KEY,
   canvasEdgeStyleMigration,
@@ -34,14 +36,62 @@ describe('workspace preferences store', () => {
   });
 
   afterEach(() => {
+    clearAuthSession();
     useWorkspacePreferences.setState(workspacePreferenceDefaults);
     window.localStorage.clear();
+  });
+
+  it('保留旧版背景并按账户恢复各自的选择', async () => {
+    localStorage.setItem(CANVAS_BACKGROUND_KEY, 'lines');
+    const signIn = (id: string) =>
+      persistAuthSession({ user: { id, role: 'user', createdAt: '2026-12-01T00:00:00Z' } });
+    signIn('background-user-a');
+    const store = useWorkspacePreferences;
+    expect(store.getState().canvasBackground).toBe('lines');
+    store.getState().setCanvasBackground('image');
+    expect(localStorage.getItem(CANVAS_BACKGROUND_KEY)).toBe('lines');
+    await store.persist.rehydrate();
+    expect(store.getState().canvasBackground).toBe('image');
+
+    signIn('background-user-b');
+    expect(store.getState().canvasBackground).toBe('lines');
+    store.getState().setCanvasBackground('cross');
+    signIn('background-user-a');
+    expect(store.getState().canvasBackground).toBe('image');
+    clearAuthSession();
+    expect(store.getState().canvasBackground).toBe('cross');
   });
 
   it('资源栏默认紧凑，首次加载没有持久偏好也不会固定展开', async () => {
     expect(workspacePreferenceDefaults.isResourcePanelCollapsed).toBe(true);
     await useWorkspacePreferences.persist.rehydrate();
     expect(useWorkspacePreferences.getState().isResourcePanelCollapsed).toBe(true);
+  });
+
+  it('节点形状默认圆角，可通过独立键恢复和清除', async () => {
+    const store = useWorkspacePreferences;
+    expect(store.getState().nodeCorners).toBe('rounded');
+    localStorage.setItem(NODE_CORNERS_KEY, 'square');
+    await store.persist.rehydrate();
+    expect(store.getState().nodeCorners).toBe('square');
+
+    store.getState().setNodeCorners('rounded');
+    expect(localStorage.getItem(NODE_CORNERS_KEY)).toBe('rounded');
+    store.getState().setNodeCorners('square');
+    expect(localStorage.getItem(NODE_CORNERS_KEY)).toBe('square');
+    await store.persist.clearStorage();
+    expect(localStorage.getItem(NODE_CORNERS_KEY)).toBeNull();
+  });
+
+  it.each([null, 'circle'])('节点形状缺失或无效（%s）时回落到圆角', async (value) => {
+    const store = useWorkspacePreferences;
+    store.getState().setCanvasBackground('cross');
+    store.getState().setNodeCorners('square');
+    if (value === null) localStorage.removeItem(NODE_CORNERS_KEY);
+    else localStorage.setItem(NODE_CORNERS_KEY, value);
+
+    await store.persist.rehydrate();
+    expect(store.getState()).toMatchObject({ canvasBackground: 'cross', nodeCorners: 'rounded' });
   });
 
   it('曝光和画布价格单位独立持久化，缺少或非法配置使用原色和元', async () => {

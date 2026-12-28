@@ -5259,7 +5259,15 @@ button:focus-visible {
   line-height: 1;
   min-width: auto;
   padding: 0 10px;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease;
   white-space: nowrap;
+}
+
+.topbar-right-cluster .topbar-topup-button.ant-btn:is(:hover, :focus, :active):not(:disabled) {
+  border: 0;
+  box-shadow: none;
 }
 
 .topbar-right-cluster .topbar-topup-button:hover:not(:disabled) {

@@ -2156,8 +2156,34 @@ describe('App 资源抽屉集成', () => {
     act(() => view.canvas!.onCanvasCenterChange!({ x: 900, y: 600 }));
     act(() => addAtCenter(view.resource!.assets[0]));
     expect(view.canvas!.nodes.at(-1)!.position).toEqual({ x: 900, y: 600 });
-    act(() => actions.onDeleteAsset!(view.resource!.assets[0]));
+    await act(async () => actions.onDeleteAsset!(view.resource!.assets[0]));
     await waitFor(() => expect(view.resource!.assets).toHaveLength(0));
+  });
+
+  it('左栏删除失败不归档，不移除文件或节点，允许用户重新确认', async () => {
+    const api = fetchMock.getMockImplementation()!;
+    const writes: string[] = [];
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), 'http://localhost:3000').pathname;
+      if (
+        path.startsWith('/v1/assets/' + asset.id) &&
+        ['POST', 'DELETE'].includes(init?.method ?? '')
+      ) {
+        writes.push(`${init?.method} ${path}`);
+        return json({ error: 'synthetic failure' }, 503);
+      }
+      return api(input, init);
+    });
+    await renderCanvas();
+    const before = view.canvas!.nodes;
+    const target = view.resource!.assets[0]!;
+    await act(async () => {
+      await expect(view.resource!.onDeleteAsset!(target)).rejects.toThrow('资源永久删除失败');
+    });
+    expect(writes).toEqual(['DELETE /v1/assets/' + target.id]);
+    expect(view.resource!.assets).toContainEqual(target);
+    expect(view.canvas!.nodes).toEqual(before);
+    expect(await screen.findByText('资源永久删除失败，已保留画布节点')).toBeVisible();
   });
 
   it('超过 512 MB 在读取文件和发起上传前提示用户', async () => {
@@ -2167,7 +2193,7 @@ describe('App 资源抽屉集成', () => {
     Object.defineProperty(file, 'size', { value: 512 * 1024 * 1024 + 1 });
     Object.defineProperty(file, 'arrayBuffer', { value: readFile });
     act(() => view.resource!.onFilesSelected([file]));
-    await waitFor(() => expect(view.resource!.isUploading).toBe(false));
+    await waitFor(() => expect(view.resource!.uploadProgress.getState()).toBeNull());
     expect(await screen.findByText(/超过单文件 512 MB 上传上限/)).toBeVisible();
     expect(readFile).not.toHaveBeenCalled();
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/uploads/'))).toBe(false);
@@ -2201,6 +2227,7 @@ describe('App 资源抽屉集成', () => {
     await waitFor(() => expect(screen.getByRole('menu', { name: '账户操作' })).toBeVisible());
     expect(screen.getByRole('menuitem', { name: '技能工作台' })).toBeVisible();
     expect(screen.getByRole('menuitem', { name: /切换主题/ })).toBeVisible();
+    expect(screen.getByRole('menuitem', { name: /画布背景/ })).toBeVisible();
     expect(screen.getByRole('menuitem', { name: '设置' })).toBeVisible();
     expect(screen.getByRole('menuitem', { name: '导出工作流 JSON' })).toBeVisible();
     expect(screen.getByRole('menuitem', { name: '导出结果 ZIP' })).toBeVisible();
@@ -2221,7 +2248,7 @@ describe('App 资源抽屉集成', () => {
     const file = canvasUploadFile('retry.png');
     act(() => view.resource!.onFilesSelected([file]));
     expect(await screen.findByText(new RegExp(message))).toBeVisible();
-    expect(view.resource!.isUploading).toBe(false);
+    expect(view.resource!.uploadProgress.getState()).toBeNull();
   });
 
   it.each(['选择文件', '拖入文件'] as const)(
@@ -2241,8 +2268,9 @@ describe('App 资源抽屉集成', () => {
             dataTransfer: { files: [file] },
           } as unknown as DragEvent);
       });
-      expect(view.resource).toMatchObject({ isUploading: true, uploadProgress: 0 });
+      expect(view.resource!.uploadProgress.getState()).toBe(0);
       await waitFor(() => expect(request.send).toHaveBeenCalledTimes(1));
+      const beforeProgress = view.canvas;
       act(() =>
         request.upload.onprogress!({
           lengthComputable: true,
@@ -2250,9 +2278,10 @@ describe('App 资源抽屉集成', () => {
           total: 2,
         } as ProgressEvent),
       );
-      expect(view.resource!.uploadProgress).toBe(45);
+      expect(view.resource!.uploadProgress.getState()).toBe(45);
+      expect(view.canvas).toBe(beforeProgress);
       await act(async () => request.onload!());
-      expect(view.resource).toMatchObject({ isUploading: true, uploadProgress: 90 });
+      expect(view.resource!.uploadProgress.getState()).toBe(90);
       expect(initBodies).toEqual([expect.objectContaining({ name: file.name })]);
       expect(initBodies[0]).not.toHaveProperty('projectId');
       expect(completeBodies).toEqual([
@@ -2263,9 +2292,7 @@ describe('App 资源抽屉集成', () => {
         }),
       ]);
       await act(async () => complete.resolve(completeCanvasUpload()));
-      await waitFor(() =>
-        expect(view.resource).toMatchObject({ isUploading: false, uploadProgress: null }),
-      );
+      await waitFor(() => expect(view.resource!.uploadProgress.getState()).toBeNull());
       expect(view.resource!.assets.map((entry) => entry.id)).toEqual([uploadedAsset.id, asset.id]);
       expect(view.canvas!.nodes).toHaveLength(3);
       expect(view.canvas!.nodes[2]).toMatchObject({
@@ -2286,7 +2313,7 @@ describe('App 资源抽屉集成', () => {
     const file = canvasUploadFile(uploadedAsset.name);
     const position = { x: 420, y: 260 };
     act(() => view.canvas!.onCanvasDrop([file], undefined, position));
-    await waitFor(() => expect(view.resource!.isUploading).toBe(false));
+    await waitFor(() => expect(view.resource!.uploadProgress.getState()).toBeNull());
     expect(initBodies).toHaveLength(1);
     expect(initBodies[0]).not.toHaveProperty('projectId');
     expect(completeBodies).toEqual([expect.objectContaining({ projectId: project.id })]);
@@ -2334,7 +2361,7 @@ describe('App 资源抽屉集成', () => {
     await renderCanvas();
     const file = canvasUploadFile(uploadedAsset.name);
     act(() => view.resource!.onFilesSelected([file, failingFile]));
-    await waitFor(() => expect(view.resource!.isUploading).toBe(false));
+    await waitFor(() => expect(view.resource!.uploadProgress.getState()).toBeNull());
     expect(upload.initBodies.map((body) => body.name)).toEqual([file.name, failingFile.name]);
     expect(upload.request.send).toHaveBeenCalledTimes(1);
     expect(upload.completeBodies).toHaveLength(1);
@@ -2392,7 +2419,7 @@ describe('App 资源抽屉集成', () => {
         await waitFor(() => expect(requests[1]?.send).toHaveBeenCalledExactlyOnceWith(first));
         await act(async () => requests[1].onload!());
       }
-      await waitFor(() => expect(view.resource!.isUploading).toBe(false));
+      await waitFor(() => expect(view.resource!.uploadProgress.getState()).toBeNull());
     },
   );
 
@@ -2423,7 +2450,7 @@ describe('App 资源抽屉集成', () => {
     act(() =>
       request.upload.onprogress!({ lengthComputable: true, loaded: 1, total: 1 } as ProgressEvent),
     );
-    expect(view.resource!.uploadProgress).toBe(95);
+    expect(view.resource!.uploadProgress.getState()).toBe(95);
     request.status = 201;
     request.responseText = JSON.stringify({
       asset: {
@@ -2435,7 +2462,7 @@ describe('App 资源抽屉集成', () => {
       },
     });
     await act(async () => request.onload!());
-    await waitFor(() => expect(view.resource!.isUploading).toBe(false));
+    await waitFor(() => expect(view.resource!.uploadProgress.getState()).toBeNull());
     expect(requests).toHaveLength(1);
     expect(initBodies).toHaveLength(0);
     expect(completeBodies).toHaveLength(0);
@@ -2506,23 +2533,21 @@ describe('App 资源抽屉集成', () => {
     await waitFor(() =>
       expect(view.resource!.assets.some((item) => item.id === uploaded[1].id)).toBe(true),
     );
-    expect(view.resource).toMatchObject({ isUploading: true, uploadProgress: 33 });
+    expect(view.resource!.uploadProgress.getState()).toBe(33);
     expect(view.canvas!.nodes.slice(2).map((node) => node.data.assetId)).toEqual([uploaded[1].id]);
     expect(view.canvas!.pendingUploads?.map((item) => item.file)).toEqual([files[0], files[2]]);
     const secondPosition = view.canvas!.nodes[2].position;
 
     await waitFor(() => expect(sent(2)).toBeDefined());
     await complete(2);
-    expect(view.resource).toMatchObject({ isUploading: true, uploadProgress: 66 });
+    expect(view.resource!.uploadProgress.getState()).toBe(66);
     expect(view.canvas!.nodes.slice(2).map((node) => node.data.assetId)).toEqual([
       uploaded[1].id,
       uploaded[2].id,
     ]);
     expect(view.canvas!.pendingUploads?.map((item) => item.file)).toEqual([files[0]]);
     await complete(0);
-    await waitFor(() =>
-      expect(view.resource).toMatchObject({ isUploading: false, uploadProgress: null }),
-    );
+    await waitFor(() => expect(view.resource!.uploadProgress.getState()).toBeNull());
     const added = view.canvas!.nodes.slice(2);
     expect(added.map((node) => node.data.assetId)).toEqual(uploaded.map((item) => item.id));
     expect(added[0].position).toEqual(position);
@@ -2553,7 +2578,7 @@ describe('App 资源抽屉集成', () => {
       resourceAssets = [laterAsset, ...resourceAssets];
       pending.resolve(json({ asset: laterAsset }));
     });
-    await waitFor(() => expect(view.resource!.isUploading).toBe(false));
+    await waitFor(() => expect(view.resource!.uploadProgress.getState()).toBeNull());
     expect(view.canvas!.nodes.slice(2).map((node) => node.data.assetId)).toEqual([
       uploadedAsset.id,
       laterAsset.id,
@@ -2589,7 +2614,7 @@ describe('App 资源抽屉集成', () => {
       await waitFor(() =>
         expect(view.canvas!.nodes.map((node) => node.id)).toEqual(['second-project-node']),
       );
-      expect(view.resource).toMatchObject({ isUploading: false, uploadProgress: null });
+      expect(view.resource!.uploadProgress.getState()).toBeNull();
       expect(view.canvas!.pendingUploads).toEqual([]);
     }
   });

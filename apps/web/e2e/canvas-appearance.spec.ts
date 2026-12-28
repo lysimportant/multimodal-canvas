@@ -3,6 +3,129 @@ import { installFixture, project } from './image-thumbnail-cache.helpers';
 
 test.use({ serviceWorkers: 'block' });
 
+test('节点形状默认圆角，可切换直角并在刷新后还原选择', async ({ page, baseURL }, info) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const fixture = await installFixture(page, baseURL, {
+    nodes: 2,
+    imageNodes: 1,
+    sidebarImages: 1,
+  });
+  await page.addInitScript(() =>
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done'),
+  );
+  await page.goto('/projects/' + project.id);
+  const nodes = page.locator('.react-flow__node .flow-asset-node');
+  const media = nodes.locator('.flow-node-preview img').first();
+  const expectCorners = async (radius: string) => {
+    await expect(nodes).toHaveCount(2);
+    for (const node of await nodes.all()) await expect(node).toHaveCSS('border-radius', radius);
+    await expect(media).toHaveCSS('border-radius', radius);
+  };
+  const setShape = async (name: string) => {
+    await page.getByRole('button', { name: '账户菜单' }).hover();
+    await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+    const settings = page
+      .getByRole('dialog')
+      .filter({ has: page.getByRole('tab', { name: '画布外观' }) });
+    await settings.getByRole('tab', { name: '画布外观' }).click();
+    await settings.getByRole('combobox', { name: '节点形状' }).click();
+    await settings.getByRole('option', { name, exact: true }).click();
+    await settings.getByRole('button', { name: '关闭设置' }).click();
+    await expect(settings).toBeHidden();
+  };
+  await expectCorners('14px');
+  await page.screenshot({ path: info.outputPath('nodes-rounded.png'), animations: 'disabled' });
+  await setShape('直角');
+  await expectCorners('0px');
+  await page.reload();
+  await expectCorners('0px');
+  await setShape('圆角');
+  await expectCorners('14px');
+  expect(fixture.counts()).toEqual({ canvasWrites: 0, blockedRequests: 0 });
+  expect(fixture.errors).toEqual([]);
+});
+
+test('账户二级卡片可悬停进入，背景图片只留本机，刷新和移除后状态正确', async ({
+  page,
+  baseURL,
+}, info) => {
+  await page.setViewportSize({ width: 1280, height: 740 });
+  const fixture = await installFixture(page, baseURL, {
+    nodes: 1,
+    imageNodes: 0,
+    sidebarImages: 0,
+  });
+  await page.addInitScript(() =>
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done'),
+  );
+  await page.goto('/projects/' + project.id);
+  const avatar = page.getByRole('button', { name: '账户菜单' });
+  const theme = page.getByRole('menuitem', { name: '切换主题' });
+  const background = page.getByRole('menuitem', { name: '画布背景' });
+  const card = page.locator('.appearance-choices.is-flyout:visible');
+  const choice = (name: string) => card.getByRole('menuitemradio', { name, exact: true });
+  const openBackground = async () => {
+    await avatar.hover();
+    await background.hover();
+    await expect(card.getByRole('heading', { name: '画布背景' })).toBeVisible();
+    await expect(card).toHaveCount(1);
+    await expect(card).toBeInViewport({ ratio: 1 });
+  };
+  await avatar.hover();
+  await theme.hover();
+  await expect(card.getByRole('heading', { name: '界面主题' })).toBeVisible();
+  await expect(card).toBeInViewport({ ratio: 1 });
+  await expect(choice('深色')).toHaveAttribute('aria-checked', 'true');
+  await choice('明亮').hover();
+  expect((await card.boundingBox())!.width).toBeGreaterThanOrEqual(280);
+  await page.screenshot({ path: info.outputPath('theme-flyout.png'), animations: 'disabled' });
+  await card.getByRole('slider', { name: '主题曝光' }).press('ArrowRight');
+  await expect(card.getByRole('slider')).toHaveValue('1');
+  await choice('明亮').click();
+  await expect(card).toHaveCount(0);
+  await expect(page.locator('.app-shell')).toHaveAttribute('data-theme', 'light');
+  await openBackground();
+  await expect(choice('点')).toHaveAttribute('aria-checked', 'true');
+  await choice('纯色').click();
+  await expect(card).toHaveCount(0);
+  await expect(page.locator('.react-flow__background')).toHaveCount(0);
+  await openBackground();
+  await expect(choice('纯色')).toHaveAttribute('aria-checked', 'true');
+  await page.screenshot({ path: info.outputPath('background-flyout.png'), animations: 'disabled' });
+  const chooser = page.waitForEvent('filechooser');
+  await card.getByRole('button', { name: '选择图片' }).click();
+  const picker = await chooser;
+  await page.mouse.move(10, 530);
+  await expect(card).toHaveCount(0);
+  await picker.setFiles({
+    name: 'scene.png',
+    mimeType: 'image/png',
+    buffer: fixture.images[0]!.original,
+  });
+  const image = page.getByTestId('canvas-background-image');
+  await expect(image).toBeVisible();
+  await expect(image).toHaveCSS('pointer-events', 'none');
+  await expect.poll(() => image.evaluate((el) => (el as HTMLImageElement).naturalWidth)).toBe(2560);
+  await page.reload();
+  await expect(image).toBeVisible();
+  await expect(page.locator('.react-flow__background')).toHaveCount(0);
+  await openBackground();
+  await expect(card.getByRole('button', { name: '图片背景' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await page.screenshot({ path: info.outputPath('image-background.png'), animations: 'disabled' });
+  await card.getByRole('button', { name: '移除图片' }).click();
+  await expect(image).toHaveCount(0);
+  await expect(page.locator('.react-flow__background-pattern.dots')).toHaveCount(1);
+  await page.reload();
+  await openBackground();
+  await expect(card.getByRole('button', { name: '选择图片' })).toBeVisible();
+  await expect(image).toHaveCount(0);
+  expect(fixture.counts()).toEqual({ canvasWrites: 0, blockedRequests: 0 });
+  expect(fixture.errors).toEqual([]);
+});
+
 for (const viewport of [
   { width: 1440, height: 900 },
   { width: 320, height: 640 },

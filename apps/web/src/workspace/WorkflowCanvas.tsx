@@ -1,6 +1,7 @@
 import type { ProjectResourceSearch } from '../project-resource-search';
 import { AssetRetentionContext } from './asset-retention';
 import { CanvasUploadPreviews, type PendingCanvasUpload } from './CanvasUploadPreviews';
+import { CanvasBackgroundImage } from './CanvasBackgroundImage';
 import './canvas-drag-performance.css';
 import './canvas-alignment-guide.css';
 import './node-reference-pick.css';
@@ -2519,6 +2520,7 @@ function WorkflowCanvasSession({
         if (!shouldKeepNativeContextMenu(event.target)) event.preventDefault();
       }}
     >
+      {background === 'image' && <CanvasBackgroundImage />}
       {referenceMessageHolder}
       {referenceTargetId && <div className="node-reference-pick-backdrop" aria-hidden="true" />}
       {referenceTargetId && (
@@ -2769,20 +2771,21 @@ function WorkflowCanvasSession({
                                                           slots={pendingUploads}
                                                         />
                                                       )}
-                                                      {background !== 'blank' && (
-                                                        <Background
-                                                          color="color-mix(in srgb, var(--mc-text-faint) 45%, transparent)"
-                                                          gap={background === 'lines' ? 28 : 24}
-                                                          size={background === 'cross' ? 7 : 1.2}
-                                                          variant={
-                                                            background === 'lines'
-                                                              ? BackgroundVariant.Lines
-                                                              : background === 'cross'
-                                                                ? BackgroundVariant.Cross
-                                                                : BackgroundVariant.Dots
-                                                          }
-                                                        />
-                                                      )}
+                                                      {background !== 'blank' &&
+                                                        background !== 'image' && (
+                                                          <Background
+                                                            color="color-mix(in srgb, var(--mc-text-faint) 45%, transparent)"
+                                                            gap={background === 'lines' ? 28 : 24}
+                                                            size={background === 'cross' ? 7 : 1.2}
+                                                            variant={
+                                                              background === 'lines'
+                                                                ? BackgroundVariant.Lines
+                                                                : background === 'cross'
+                                                                  ? BackgroundVariant.Cross
+                                                                  : BackgroundVariant.Dots
+                                                            }
+                                                          />
+                                                        )}
                                                       <Controls
                                                         showInteractive={false}
                                                         showZoom={false}

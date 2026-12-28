@@ -55,13 +55,17 @@
   }
 }
 
+[data-node-corners='square'] {
+  --flow-node-corner-radius: 0px;
+}
+
 /* 来源与生成节点共用轻量外壳；内容不参与节点外框的宽高计算。
    外框在节点创建时就存在，选中只换颜色并贴边加光圈，因此聚焦不会突然多出一条边框。 */
 .react-flow__node .flow-asset-node {
   background: var(--mc-surface);
   position: relative;
   border: 1px solid var(--mc-border-strong);
-  border-radius: 8px;
+  border-radius: var(--flow-node-corner-radius, 14px);
   box-sizing: border-box;
   box-shadow: 0 1px 2px color-mix(in srgb, var(--mc-shadow) 35%, transparent);
   min-height: 0;
@@ -325,12 +329,19 @@ button.flow-node-external-label-text:focus-visible {
 .flow-asset-node > .flow-node-placeholder,
 .flow-asset-node > .flow-node-preview {
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--flow-node-corner-radius, 14px);
   contain: layout paint;
   flex: 1 1 0;
   margin: 0;
   min-height: 0;
   overflow: hidden;
+}
+
+.flow-asset-node[data-media-type='audio'] .audio-waveform,
+.react-flow__node
+  .flow-asset-node[data-media-type='audio']
+  > .flow-node-placeholder:not(.is-error) {
+  border-radius: var(--flow-node-corner-radius, 14px);
 }
 
 /* 素材预览保留节点的命中区域与边框占位，状态由外部名称提示。 */
@@ -342,7 +353,6 @@ button.flow-node-external-label-text:focus-visible {
   ) {
   background: transparent;
   border: 1px solid transparent;
-  border-radius: 0;
   box-shadow: none;
   outline: none;
   transition: none;
@@ -355,7 +365,18 @@ button.flow-node-external-label-text:focus-visible {
     > .artifact-preview-media-shell > video[src]
   ) {
   background: transparent;
-  border-radius: 0;
+}
+
+/* 按 contain 后的实际画面裁圆角。外框、端口和播放器工具保持各自的命中区域。 */
+.flow-asset-node
+  > .flow-node-preview
+  > .artifact-preview-media-shell
+  > :is(img[src], video[poster], video[src]) {
+  border-radius: var(--flow-node-corner-radius, 14px);
+  clip-path: inset(
+    var(--flow-node-preview-inset-y, 0px) var(--flow-node-preview-inset-x, 0px) round
+      var(--flow-node-corner-radius, 14px)
+  );
 }
 
 .react-flow__node:focus-visible:has(
@@ -1001,7 +1022,7 @@ button.flow-node-external-label-text:focus-visible {
   white-space: nowrap;
 }
 
-.asset-card-actions > .asset-archive-button:hover {
+.asset-card-actions > .asset-delete-button:hover {
   color: #bf4237;
 }
 
