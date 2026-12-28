@@ -147,6 +147,7 @@
 }
 
 .appearance-pattern.is-lines {
+  background-size: 24px 24px;
   background-image:
     linear-gradient(var(--mc-border-strong) 1px, transparent 1px),
     linear-gradient(90deg, var(--mc-border-strong) 1px, transparent 1px);

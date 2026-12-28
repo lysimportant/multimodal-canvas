@@ -18,6 +18,7 @@ const themes = [
   ['eyecare', 'light'],
   ['green', 'light'],
   ['dark', 'dark'],
+  ['gray', 'dark'],
   ['midnight', 'dark'],
   ['sepia', 'light'],
   ['warm', 'light'],

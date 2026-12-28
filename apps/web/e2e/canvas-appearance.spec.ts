@@ -179,6 +179,15 @@ for (const viewport of [
     await expect(page.locator('.app-shell')).toHaveAttribute('data-theme', 'gray');
     const initial = await color();
     await expect(slider).toHaveValue('0');
+    expect(
+      await canvas.evaluate((el) => {
+        const ctx = document.createElement('canvas').getContext('2d')!;
+        ctx.fillStyle = getComputedStyle(el).backgroundColor;
+        ctx.fillRect(0, 0, 1, 1);
+        return Array.from(ctx.getImageData(0, 0, 1, 1).data);
+      }),
+    ).toEqual([66, 69, 76, 255]);
+    await expect(canvas).toHaveCSS('color-scheme', 'dark');
     await slider.press('ArrowRight');
     await expect(slider).toHaveValue('1');
     await slider.press('End');
@@ -204,6 +213,12 @@ for (const viewport of [
           1,
         );
         await expect(background).toHaveCSS('pointer-events', 'none');
+        const gridSpacing = await background.locator('pattern').evaluate((pattern) => {
+          const viewport = document.querySelector('.react-flow__viewport')!;
+          const zoom = new DOMMatrixReadOnly(getComputedStyle(viewport).transform).a;
+          return Number(pattern.getAttribute('width')) / zoom;
+        });
+        expect(gridSpacing).toBeCloseTo(variant === 'lines' ? 56 : 24, 1);
       }
       // 比较同一块空画布的实际像素，避免 SVG 已挂载却被底色盖住。
       if (!mobile) {
@@ -237,8 +252,8 @@ for (const viewport of [
       await page.reload();
       await expect(page.locator('html')).toHaveAttribute('data-theme', 'gray');
       const startup = page.locator('#app-startup');
-      await expect(startup).toHaveCSS('background-color', 'rgb(214, 214, 214)');
-      await expect(startup).toHaveCSS('color', 'rgb(34, 34, 34)');
+      await expect(startup).toHaveCSS('background-color', 'rgb(66, 69, 76)');
+      await expect(startup).toHaveCSS('color', 'rgb(232, 234, 240)');
     }
     expect(fixture.counts()).toEqual({ canvasWrites: 0, blockedRequests: 0 });
     expect(fixture.errors).toEqual([]);

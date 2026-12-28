@@ -862,6 +862,10 @@
   overflow-wrap: anywhere;
 }
 
+[data-theme='gray'] .artifact-preview-state,
+[data-theme='gray'] .flow-node-runtime-state.is-error,
+[data-theme='gray'] .flow-node-status.is-error,
+[data-theme='gray'] .flow-node-retry-error,
 [data-theme='dark'] .artifact-preview-state,
 [data-theme='midnight'] .artifact-preview-state,
 [data-theme='dark'] .flow-node-runtime-state.is-error,

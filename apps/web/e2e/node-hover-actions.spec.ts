@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { installFixture, project } from './image-thumbnail-cache.helpers';
 
-test('桌面未选中节点悬停显示操作卡，跨过间隙仍可查看信息', async ({ page, baseURL }) => {
+test('桌面未选中节点悬停显示操作卡，跨过间隙仍可查看信息', async ({ page, baseURL }, testInfo) => {
   const viewport = { width: 1440, height: 900 };
   await page.setViewportSize(viewport);
   const fixture = await installFixture(page, baseURL, {
@@ -11,6 +11,8 @@ test('桌面未选中节点悬停显示操作卡，跨过间隙仍可查看信�
   });
   const originalCanvas = fixture.canvas();
   await page.addInitScript((projectId) => {
+    localStorage.setItem('multimodal-canvas:theme', 'gray');
+    localStorage.setItem('multimodal-canvas:background', 'lines');
     localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
     localStorage.setItem('multimodal-canvas:resource-panel-collapsed', 'true');
     localStorage.setItem('multimodal-canvas:resource-panel-drawer-version', '1');
@@ -37,6 +39,8 @@ test('桌面未选中节点悬停显示操作卡，跨过间隙仍可查看信�
   );
   await page.mouse.move(blank.x, blank.y);
   await expect(controls).toBeHidden();
+  await expect(body.locator('.flow-node-side-controls')).toHaveCount(0);
+  await page.screenshot({ path: testInfo.outputPath('gray-idle.png'), animations: 'disabled' });
   const nodeBox = await node.boundingBox();
   if (!nodeBox) throw new Error('无法读取节点的初始位置和尺寸');
 
@@ -85,6 +89,9 @@ test('桌面未选中节点悬停显示操作卡，跨过间隙仍可查看信�
   };
 
   await hoverThroughGap();
+  await expect(controls.getByRole('button', { name: '停用节点' })).toBeEnabled();
+  await expect(body.locator('.flow-node-side-controls')).toHaveCount(0);
+  await page.screenshot({ path: testInfo.outputPath('gray-hover.png'), animations: 'disabled' });
   await page.mouse.move(blank.x, blank.y, { steps: 6 });
   await expect(controls).toBeHidden();
   await expectUnchanged();

@@ -13,6 +13,7 @@ const test = base.extend<{ workspace: WorkspaceFixture }>({
         sidebarImages: 1,
       });
       await page.addInitScript(() => {
+        localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
         localStorage.setItem('multimodal-canvas:resource-panel-collapsed', 'true');
         localStorage.setItem('multimodal-canvas:resource-panel-drawer-version', '1');
       });
@@ -49,10 +50,21 @@ for (const width of [320, 390, 600]) {
     await page.setViewportSize({ width, height: 844 });
     const node = page.locator('.react-flow__node[data-id="thumb-node-0"]');
     const trigger = node.getByRole('button', { name: '节点操作：图片 00', exact: true });
-    await expect(trigger).toBeInViewport({ ratio: 1 });
+    // 反向缩放导致 Chromium 对完全可见的元素也可能报告 0.99999982。逐边验证无裁切。
+    await expect(trigger).toBeVisible();
+    await expect
+      .poll(() =>
+        trigger.evaluate((el) => {
+          const { left, right, top, bottom } = el.getBoundingClientRect();
+          return left >= 0 && top >= 0 && right <= innerWidth && bottom <= innerHeight;
+        }),
+      )
+      .toBe(true);
     await expect(node.locator('.flow-node-header')).toHaveCount(0);
     await expect(node.locator('.flow-node-mobile-controls button')).toHaveCount(1);
     const triggerSize = await trigger.boundingBox();
+    const label = await node.locator('.flow-node-external-label').boundingBox();
+    expect(triggerSize!.y + triggerSize!.height).toBeLessThanOrEqual(label!.y);
     expect(triggerSize!.width).toBeGreaterThanOrEqual(43);
     expect(triggerSize!.height).toBeGreaterThanOrEqual(43);
     await trigger.tap();
@@ -108,7 +120,7 @@ test('手机面板支持键盘关闭，桌面悬停和选中显示对应操作�
   await expect(page.locator('.flow-node-mobile-trigger')).toHaveCount(0);
 
   const preview = node.locator('.flow-node-preview');
-  const shortcuts = node.getByRole('group', { name: '节点快捷操作：图片 00', exact: true });
+  const shortcuts = node.locator('.flow-node-side-controls');
   const toolbar = node.getByRole('group', {
     name: '节点操作：图片 00',
     exact: true,
@@ -116,30 +128,28 @@ test('手机面板支持键盘关闭，桌面悬停和选中显示对应操作�
   });
   await preview.hover();
   await expect(node).not.toHaveClass(/\bselected\b/);
-  await expect(shortcuts).toBeVisible();
-  const infoShortcut = shortcuts.getByRole('button', { name: '右上快捷操作：信息', exact: true });
-  await expect(infoShortcut).toBeVisible();
-  await infoShortcut.hover();
-  await expect(toolbar).toBeHidden();
+  await expect(shortcuts).toHaveCount(0);
+  await expect(toolbar).toBeVisible();
+  await expect(toolbar.getByRole('button', { name: '查看节点信息' })).toBeEnabled();
 
   await preview.click();
   await expect(node).toHaveClass(/\bselected\b/);
   await expect(toolbar).toBeVisible();
+  await expect(shortcuts).toHaveCount(0);
   for (const name of [
-    '重命名节点：图片 00',
     '查看节点信息',
-    '查看生成提示词：图片 00',
     '停用节点',
     '上传到节点：图片 00',
     '下载图片',
-    '修改图片：图片 00',
+    '分享当前版本',
     '删除节点：图片 00',
   ]) {
     await expect(toolbar.getByRole('button', { name, exact: true })).toBeVisible();
   }
-  const dragHandle = toolbar.getByRole('button', { name: '拖动移动节点', exact: true });
-  await expect(dragHandle).toBeVisible();
-  await expect(dragHandle).toBeEnabled();
+  await expect(node.getByRole('button', { name: '重命名：图片 00', exact: true })).toBeVisible();
+  for (const name of ['拖动移动节点', '查看生成提示词：图片 00', '修改图片：图片 00']) {
+    await expect(toolbar.getByRole('button', { name, exact: true })).toHaveCount(0);
+  }
 
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(trigger).toHaveAttribute('aria-expanded', 'false');

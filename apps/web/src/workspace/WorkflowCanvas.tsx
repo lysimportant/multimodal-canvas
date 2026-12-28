@@ -2783,7 +2783,7 @@ function WorkflowCanvasSession({
                                                         background !== 'image' && (
                                                           <Background
                                                             color="color-mix(in srgb, var(--mc-text-faint) 45%, transparent)"
-                                                            gap={background === 'lines' ? 28 : 24}
+                                                            gap={background === 'lines' ? 56 : 24}
                                                             size={background === 'cross' ? 7 : 1.2}
                                                             variant={
                                                               background === 'lines'

@@ -43,6 +43,7 @@
   outline-offset: 1px;
 }
 
+.app-shell[data-theme='gray'] .mc-user-credits-value,
 .app-shell[data-theme='dark'] .mc-user-credits-value {
   background-image: linear-gradient(105deg, #6ee7b7 0%, #7dd3fc 52%, #c4b5fd 100%);
 }

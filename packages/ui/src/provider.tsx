@@ -7,7 +7,7 @@ function readTheme(): ThemeConfig {
   const element = document.documentElement;
   const css = getComputedStyle(element);
   const color = (name: string, fallback: string) => css.getPropertyValue(name).trim() || fallback;
-  const dark = ['dark', 'midnight'].includes(element.dataset.theme ?? '');
+  const dark = ['dark', 'gray', 'midnight'].includes(element.dataset.theme ?? '');
   return {
     algorithm: dark ? theme.darkAlgorithm : theme.defaultAlgorithm,
     cssVar: { key: 'canvas' },

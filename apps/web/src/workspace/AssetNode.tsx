@@ -18,7 +18,6 @@ import {
   Power,
   RefreshCw,
   Scissors,
-  Share2,
   Square,
   Trash2,
   Upload,
@@ -1034,42 +1033,6 @@ function NodeFloatingActionButton({ title, ...props }: ButtonProps & { title: st
   );
 }
 
-/** 顶部右侧图标栏只转发到真实工具栏控件，避免重复创建分享或弹窗状态。 */
-function NodeSideActionButton({
-  action,
-  label,
-  title,
-  icon,
-  disabled,
-  onActivate,
-}: {
-  action: string;
-  label: string;
-  title: string;
-  icon: ReactElement;
-  disabled?: boolean;
-  onActivate: (action: string) => void;
-}) {
-  return (
-    <Button
-      type="button"
-      variant="ghost"
-      className="flow-node-action-button nodrag nopan nowheel"
-      aria-label={`右上快捷操作：${label}`}
-      title={title}
-      disabled={disabled}
-      onPointerDown={(event) => event.stopPropagation()}
-      onClick={(event) => {
-        event.stopPropagation();
-        onActivate(action);
-      }}
-    >
-      {icon}
-      <NodeFloatingActionLabel>{label}</NodeFloatingActionLabel>
-    </Button>
-  );
-}
-
 /**
  * 节点是否处于进行中的运行状态。
  *
@@ -1313,20 +1276,6 @@ export function AssetNode({
   const enabled = data.enabled !== false;
   /** 全部节点共用悬浮操作栏，保持内容区域固定尺寸。 */
   const floatingControls = true;
-  const activateFloatingAction = (action: string) => {
-    if (action === 'download') {
-      void handleDownload();
-      return;
-    }
-    if (action === 'enabled') {
-      setNodeEnabled?.(id, !enabled);
-      return;
-    }
-    const selector =
-      action === 'share' ? '.flow-node-share-button' : `[data-node-action="${action}"]`;
-    const trigger = floatingControlsRef.current?.querySelector<HTMLButtonElement>(selector);
-    if (trigger && !trigger.disabled) trigger.click();
-  };
   /**
    * 服务端受理新运行后旧结果即解绑：只有成功运行或尚未记录运行状态时，resultAsset/resultTiming
    * 才能当作节点当前输出。失败、取消、进行中都不再回显旧成功结果；旧资产版本仍可在资产库与
@@ -2188,7 +2137,7 @@ export function AssetNode({
         }
         if (
           target.closest(
-            '.flow-node-floating-controls, .flow-node-side-controls, .flow-node-mobile-controls, .flow-node-mj-floating-dock',
+            '.flow-node-floating-controls, .flow-node-mobile-controls, .flow-node-mj-floating-dock',
           ) ||
           target.closest(
             '.flow-node-batch-toggle, .flow-node-external-label, .audio-trim-active, .audio-waveform .nodrag, .artifact-preview-video-shell .nodrag, .artifact-preview-video-player, .archive-video-layer',
@@ -2436,7 +2385,7 @@ export function AssetNode({
                   </span>
                 </NodeFloatingHint>
               ) : null}
-              {mobile && setNodeEnabled ? (
+              {setNodeEnabled ? (
                 <NodeFloatingActionButton
                   type="button"
                   className="flow-node-action-button flow-node-enabled-toggle nodrag nopan nowheel"
@@ -3077,92 +3026,6 @@ export function AssetNode({
           )}
         </NodeActionsContainer>
       )}
-      {!mobile && !selectionMode && !batchView?.hidden ? (
-        <div
-          className="flow-node-side-controls"
-          role="group"
-          aria-label={`节点快捷操作：${data.label}`}
-          onClick={(event) => event.stopPropagation()}
-          onDoubleClick={(event) => event.stopPropagation()}
-        >
-          <NodeSideActionButton
-            action="info"
-            label="信息"
-            title={
-              data.stale
-                ? '节点信息；上游内容已变更，节点待更新'
-                : '查看节点类型、运行状态与资源信息'
-            }
-            icon={<Info size={18} aria-hidden="true" />}
-            onActivate={activateFloatingAction}
-          />
-          {setNodeEnabled ? (
-            <NodeSideActionButton
-              action="enabled"
-              label={enabled ? '禁用' : '启用'}
-              title={enabled ? '禁用后不参与生成，保留已有内容' : '重新启用此节点参与生成'}
-              icon={<Power size={18} strokeWidth={2.2} aria-hidden="true" />}
-              onActivate={activateFloatingAction}
-            />
-          ) : null}
-          {contentHandlers ? (
-            <NodeSideActionButton
-              action="upload"
-              label={uploadProgress === null ? '上传' : '上传中'}
-              title={
-                writingDisabled
-                  ? '节点正在运行或保存，请稍后再上传'
-                  : '上传本地文件并替换当前节点内容'
-              }
-              icon={
-                uploadProgress === null ? (
-                  <Upload size={18} aria-hidden="true" />
-                ) : (
-                  <LoaderCircle className="spin" size={18} aria-hidden="true" />
-                )
-              }
-              disabled={writingDisabled}
-              onActivate={activateFloatingAction}
-            />
-          ) : null}
-          {shareableAsset ? (
-            <NodeSideActionButton
-              action="share"
-              label="分享"
-              title="创建当前版本的只读分享链接"
-              icon={<Share2 size={18} aria-hidden="true" />}
-              onActivate={activateFloatingAction}
-            />
-          ) : null}
-          {deleteNode ? (
-            <NodeSideActionButton
-              action="delete"
-              label="删除"
-              title="删除当前节点及关联连线（支持撤销）"
-              icon={<Trash2 size={18} strokeWidth={2.2} aria-hidden="true" />}
-              onActivate={activateFloatingAction}
-            />
-          ) : null}
-          {previewAsset?.contentUrl && presentationState === 'preview' ? (
-            <NodeSideActionButton
-              action="download"
-              label={isDownloading ? '下载中' : '下载'}
-              title={
-                isDownloading ? '正在准备下载' : `下载当前回显的${mediaLabels[data.mediaType]}文件`
-              }
-              icon={
-                isDownloading ? (
-                  <LoaderCircle className="spin" size={18} aria-hidden="true" />
-                ) : (
-                  <Download size={18} aria-hidden="true" />
-                )
-              }
-              disabled={isDownloading}
-              onActivate={activateFloatingAction}
-            />
-          ) : null}
-        </div>
-      ) : null}
       {mjActions &&
       midjourneyActions &&
       !selectionMode &&

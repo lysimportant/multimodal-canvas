@@ -81,7 +81,7 @@ describe('节点边角', () => {
     '<video poster="/synthetic.jpg"></video>',
     '<video src="/synthetic.mp4"></video>',
   ])('媒体在各主题下均无外框，选中与键盘焦点用名称提示 %s', (media) => {
-    for (const theme of ['light', 'dark', 'midnight']) {
+    for (const theme of ['light', 'dark', 'gray', 'midnight']) {
       for (const state of [
         {},
         { hovered: true },
@@ -323,46 +323,11 @@ describe('asset node floating controls CSS contracts', () => {
     expect(normalizedCss).toMatch(/\.flow-node-action-label \{[^}]*display: inline;/);
   });
 
-  it('节点顶部左右控件垂直居中，右侧图标栏紧凑贴右且不超出卡片', () => {
-    const labelRule = normalizedCss
-      .slice(normalizedCss.indexOf('.flow-node-external-label {'))
-      .split('}')[0];
-    const sideRule = normalizedCss
-      .slice(normalizedCss.indexOf('.flow-node-side-controls {'))
-      .split('}')[0];
-    expect(sideRule).toContain('position: absolute;');
-    expect(sideRule).toContain('right: 0;');
-    expect(sideRule).toContain('top: calc(-28px * var(--flow-node-inverse-zoom, 1));');
-    expect(sideRule).toContain('display: flex;');
-    expect(sideRule).toContain('justify-content: flex-end;');
-    expect(sideRule).toContain('max-width: 50%;');
-    expect(sideRule).toContain('overflow: hidden;');
-    expect(sideRule).toContain('width: max-content;');
-    expect(sideRule).toContain('gap: 1px;');
-    expect(sideRule).toContain('opacity: 1;');
-    expect(sideRule).toContain('pointer-events: auto;');
-    expect(sideRule).toContain('visibility: visible;');
-    expect(labelRule).toContain('top: calc(-25px * var(--flow-node-inverse-zoom, 1));');
-    expect(sideRule).toContain('top: calc(-28px * var(--flow-node-inverse-zoom, 1));');
-    expect(sideRule).not.toContain('left: calc(100% +');
-    expect(normalizedCss).not.toContain('.flow-node-side-controls.is-visible');
-    expect(sideRule).toContain('transform: scale(var(--flow-node-inverse-zoom, 1));');
-    expect(sideRule).toContain('transform-origin: top right;');
-    expect(normalizedCss).toContain('.is-generation-batch-hidden .flow-node-side-controls');
-    expect(normalizedCss).toMatch(
-      /\.flow-node-side-controls \.flow-node-action-label \{[^}]*display: none;/,
-    );
-
-    const actionRule = normalizedCss
-      .slice(normalizedCss.indexOf('.flow-node-side-controls .flow-node-action-button,'))
-      .split('}')[0];
-    expect(actionRule).toContain('flex: 0 1 26px;');
-    expect(actionRule).toContain('height: 26px;');
-    expect(actionRule).toContain('min-width: 0;');
-    expect(actionRule).toContain('width: 26px;');
-    expect(normalizedCss).toMatch(
-      /\.flow-node-side-controls \.flow-node-action-button svg \{[^}]*max-width: 100%;/,
-    );
+  it('移除右上常驻栏及焦点例外，保留名称和悬浮栏的批次隐藏规则', () => {
+    expect(normalizedCss).not.toContain('.flow-node-side-controls');
+    expect(normalizedCss).toContain('.is-generation-batch-hidden .flow-node-floating-controls');
+    expect(normalizedCss).toContain('.is-generation-batch-hidden .flow-node-external-label');
+    expect(normalizedCss).toContain('.flow-asset-node:focus-within > .flow-node-floating-controls');
   });
 });
 

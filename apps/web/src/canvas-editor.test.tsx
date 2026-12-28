@@ -1485,10 +1485,10 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const node = findNodeByLabel('图片生成节点');
     expect(node).toBeTruthy();
 
-    await user.click(within(node!).getByRole('button', { name: '右上快捷操作：禁用' }));
+    await user.click(within(node!).getByRole('button', { name: '停用节点' }));
     expect(node!.querySelector('.flow-asset-node')).toHaveClass('is-disabled');
     await waitFor(() => expect(canvas.nodes[0]?.data.enabled).toBe(false));
-    await user.click(within(node!).getByRole('button', { name: '右上快捷操作：启用' }));
+    await user.click(within(node!).getByRole('button', { name: '启用节点' }));
     expect(node!.querySelector('.flow-asset-node')).not.toHaveClass('is-disabled');
   });
 

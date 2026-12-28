@@ -4461,21 +4461,25 @@ button:focus-visible {
 }
 
 [data-theme='gray'] {
-  --mc-base-canvas: #d6d6d6;
-  --mc-base-surface: #efefef;
-  --mc-base-soft: #e7e7e7;
-  --mc-base-muted: #dcdcdc;
-  --mc-border: #bdbdbd;
-  --mc-border-strong: #929292;
-  --mc-text: #222222;
-  --mc-text-strong: #171717;
-  --mc-text-muted: #3d3d3d;
-  --mc-text-faint: #484848;
-  --mc-accent: #424242;
-  --mc-accent-strong: #292929;
-  --mc-accent-soft: #dedede;
-  --mc-focus: rgb(66 66 66 / 28%);
-  --mc-shadow: rgb(0 0 0 / 18%);
+  --mc-base-canvas: #42454c;
+  --mc-base-surface: #292b31;
+  --mc-base-soft: #32353c;
+  --mc-base-muted: #393c43;
+  --mc-border: #50545e;
+  --mc-border-strong: #707582;
+  --mc-text: #e8eaf0;
+  --mc-text-strong: #f5f6f9;
+  --mc-text-muted: #c7ccd6;
+  --mc-text-faint: #acb1bd;
+  --mc-accent: #aabce4;
+  --mc-accent-strong: #d0dcfa;
+  --mc-accent-soft: #384359;
+  --mc-focus: rgb(170 188 228 / 30%);
+  --mc-shadow: rgb(0 0 0 / 32%);
+  --mc-danger: #ff9994;
+  --mc-danger-soft: rgb(239 68 68 / 16%);
+  --mc-danger-border: rgb(248 113 113 / 36%);
+  --mc-warning-text: #ffd382;
 }
 
 [data-theme='sepia'],

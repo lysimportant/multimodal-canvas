@@ -33,7 +33,7 @@ describe('桌面节点输入区高度', () => {
       ".flow-asset-node[data-toolbar-hovered='true'] > .flow-node-floating-controls, .flow-asset-node.is-selected > .flow-node-floating-controls",
     );
     expect(nodeCss).toMatch(
-      /\.flow-asset-node\.is-selected > \.flow-node-floating-controls, \.flow-asset-node:focus-within:not\(:has\(\.flow-node-side-controls :focus:not\(:focus-visible\)\)\) > \.flow-node-floating-controls, \.react-flow__node:focus > \.flow-asset-node > \.flow-node-floating-controls \{[^}]*content-visibility: visible;[^}]*visibility: visible;/,
+      /\.flow-asset-node\.is-selected > \.flow-node-floating-controls, \.flow-asset-node:focus-within > \.flow-node-floating-controls, \.react-flow__node:focus > \.flow-asset-node > \.flow-node-floating-controls \{[^}]*content-visibility: visible;[^}]*visibility: visible;/,
     );
     expect(nodeCss).not.toMatch(/\.react-flow__node \{[^}]*content-visibility:/);
   });

@@ -702,13 +702,13 @@ describe('AssetNode result presentation', () => {
       '重命名节点：产品图',
       '拖动移动节点',
       '查看生成提示词：产品图',
-      '停用节点',
       '修改图片：产品图',
     ]) {
       expect(within(toolbar).queryByRole('button', { name: removedName })).toBeNull();
     }
     for (const [name, hint] of [
       ['查看节点信息', '查看节点类型、运行状态与资源信息'],
+      ['停用节点', '停用后不参与生成，保留已有内容'],
       ['上传到节点：产品图', '上传本地文件并替换当前节点内容'],
       ['下载图片', '下载当前回显的图片文件'],
       ['删除节点：产品图', '删除当前节点及关联连线（支持撤销）'],
@@ -757,49 +757,47 @@ describe('AssetNode result presentation', () => {
     expect(duration).toHaveFocus();
   });
 
-  it.each([false, true])(
-    '顶部快捷操作和悬浮栏只执行按钮动作，不聚焦节点（大画布=%s）',
-    async (largeCanvas) => {
-      const user = userEvent.setup();
-      const node = makeNode();
-      const select = vi.fn();
-      const wrapperClick = vi.fn();
-      const toggle = vi.fn();
-      const { container } = render(
-        <div onClick={wrapperClick}>
-          <CanvasPerformanceContext.Provider value={largeCanvas}>
-            <NodeSelectionContext.Provider value={select}>
-              <NodeEnabledContext.Provider value={toggle}>
-                <NodeContentContext.Provider value={{ upload: vi.fn(), saveText: vi.fn() }}>
-                  <AssetNode
-                    {...({
-                      id: node.id,
-                      data: node.data,
-                      selected: false,
-                    } as NodeProps<AssetFlowNode>)}
-                  />
-                </NodeContentContext.Provider>
-              </NodeEnabledContext.Provider>
-            </NodeSelectionContext.Provider>
-          </CanvasPerformanceContext.Provider>
-        </div>,
-      );
+  it.each([false, true])('悬浮栏只执行按钮动作，不聚焦节点（大画布=%s）', async (largeCanvas) => {
+    const user = userEvent.setup();
+    const node = makeNode();
+    const select = vi.fn();
+    const wrapperClick = vi.fn();
+    const toggle = vi.fn();
+    const { container } = render(
+      <div onClick={wrapperClick}>
+        <CanvasPerformanceContext.Provider value={largeCanvas}>
+          <NodeSelectionContext.Provider value={select}>
+            <NodeEnabledContext.Provider value={toggle}>
+              <NodeContentContext.Provider value={{ upload: vi.fn(), saveText: vi.fn() }}>
+                <AssetNode
+                  {...({
+                    id: node.id,
+                    data: node.data,
+                    selected: false,
+                  } as NodeProps<AssetFlowNode>)}
+                />
+              </NodeContentContext.Provider>
+            </NodeEnabledContext.Provider>
+          </NodeSelectionContext.Provider>
+        </CanvasPerformanceContext.Provider>
+      </div>,
+    );
 
-      const shortcut = screen.getByRole('button', { name: '右上快捷操作：禁用' });
-      await user.click(shortcut.querySelector('svg')!);
-      expect(toggle).toHaveBeenCalledExactlyOnceWith(node.id, false);
-      const toolbar = within(screen.getByRole('group', { name: '节点操作：文案生成' }));
-      expect(toolbar.queryByText('停用')).toBeNull();
-      expect(toolbar.queryByText('移动')).toBeNull();
-      await user.click(toolbar.getByText('上传'));
-      expect(select).not.toHaveBeenCalled();
-      expect(wrapperClick).not.toHaveBeenCalled();
+    fireEvent.mouseEnter(container.querySelector('.flow-asset-node')!);
+    const toolbar = within(screen.getByRole('group', { name: '节点操作：文案生成' }));
+    const toggleButton = toolbar.getByRole('button', { name: '停用节点' });
+    expect(toggleButton).toHaveTextContent('停用');
+    await user.click(toggleButton.querySelector('svg')!);
+    expect(toggle).toHaveBeenCalledExactlyOnceWith(node.id, false);
+    expect(toolbar.queryByText('移动')).toBeNull();
+    await user.click(toolbar.getByText('上传'));
+    expect(select).not.toHaveBeenCalled();
+    expect(wrapperClick).not.toHaveBeenCalled();
 
-      await user.click(container.querySelector('.flow-asset-node')!);
-      expect(select).toHaveBeenCalledOnce();
-      expect(wrapperClick).toHaveBeenCalledOnce();
-    },
-  );
+    await user.click(container.querySelector('.flow-asset-node')!);
+    expect(select).toHaveBeenCalledOnce();
+    expect(wrapperClick).toHaveBeenCalledOnce();
+  });
 
   it('桌面端去掉顶部移动按钮后直接通过节点卡片冒泡拖动，工具栏按钮仍阻止节点拖动', () => {
     const { container } = renderNode(makeNode());
@@ -2182,7 +2180,7 @@ describe('AssetNode result presentation', () => {
     expect(toolbar.querySelector('.flow-node-actions')).toBeNull();
     expect(within(toolbar).queryByRole('button', { name: '重命名节点：文案生成' })).toBeNull();
     expect(within(toolbar).queryByRole('button', { name: '拖动移动节点' })).toBeNull();
-    expect(within(toolbar).queryByRole('button', { name: '停用节点' })).toBeNull();
+    expect(within(toolbar).getByRole('button', { name: '停用节点' })).toBeEnabled();
     expect(toolbar).toContainElement(screen.getByRole('button', { name: '查看节点信息' }));
     expect(screen.getByRole('button', { name: '查看节点信息' })).toHaveTextContent('信息');
     expect(screen.getByRole('button', { name: '删除节点：文案生成' })).toHaveTextContent('删除');
@@ -2338,7 +2336,7 @@ describe('AssetNode result presentation', () => {
     expect(screen.getByRole('textbox', { name: '编辑节点名称' })).toHaveValue(nodeLabel);
   });
 
-  it('节点顶部右侧常显六个图标，并复用信息和下载操作', async () => {
+  it('节点外不重复显示快捷按钮，六项操作均保留在悬浮栏并支持信息与下载', async () => {
     const user = userEvent.setup();
     const download = { blob: new Blob(['video-bytes']), filename: '文案生成结果.mp4' };
     vi.mocked(fetchNodeAssetDownload).mockResolvedValueOnce(download);
@@ -2367,32 +2365,26 @@ describe('AssetNode result presentation', () => {
       { content },
     );
 
-    const sideControls = container.querySelector<HTMLDivElement>('.flow-node-side-controls')!;
-    expect(sideControls).not.toHaveClass('is-visible');
-    expect(sideControls).toHaveAccessibleName('节点快捷操作：文案生成');
-    expect(
-      within(sideControls)
-        .getAllByRole('button')
-        .map((button) => button.getAttribute('aria-label')),
-    ).toEqual([
-      '右上快捷操作：信息',
-      '右上快捷操作：禁用',
-      '右上快捷操作：上传',
-      '右上快捷操作：分享',
-      '右上快捷操作：删除',
-      '右上快捷操作：下载',
-    ]);
-    expect(
-      within(sideControls).queryByRole('button', { name: '右上快捷操作：放大预览' }),
-    ).not.toBeInTheDocument();
-    expect(sideControls.querySelector('.flow-node-action-label')).toBeInTheDocument();
-
-    await user.click(within(sideControls).getByRole('button', { name: '右上快捷操作：信息' }));
+    expect(container.querySelector('.flow-node-side-controls')).toBeNull();
+    await user.hover(container.querySelector('.flow-asset-node')!);
+    const toolbar = within(screen.getByRole('group', { name: '节点操作：文案生成' }));
+    for (const name of [
+      '查看节点信息',
+      '停用节点',
+      '上传到节点：文案生成',
+      '分享当前版本',
+      '删除节点：文案生成',
+      '下载视频',
+    ]) {
+      expect(toolbar.getByRole('button', { name })).toBeEnabled();
+    }
+    expect(toolbar.queryByRole('button', { name: '放大预览' })).not.toBeInTheDocument();
+    await user.click(toolbar.getByRole('button', { name: '查看节点信息' }));
     expect(await screen.findByRole('dialog', { name: '节点信息' })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '关闭节点信息' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 
-    await user.click(within(sideControls).getByRole('button', { name: '右上快捷操作：下载' }));
+    await user.click(toolbar.getByRole('button', { name: '下载视频' }));
     await waitFor(() =>
       expect(downloadProjectExport).toHaveBeenCalledWith({
         ...download,
@@ -2562,8 +2554,8 @@ describe('AssetNode result presentation', () => {
     const user = userEvent.setup();
     renderNode(makeNode(), undefined, onEnabled);
 
-    expect(screen.queryByRole('button', { name: '停用节点' })).toBeNull();
-    const toggle = screen.getByRole('button', { name: '右上快捷操作：禁用' });
+    const toggle = screen.getByRole('button', { name: '停用节点' });
+    expect(toggle).toHaveAttribute('aria-pressed', 'true');
     await user.click(toggle);
     expect(onEnabled).toHaveBeenCalledWith('node_1', false);
   });
@@ -2571,7 +2563,10 @@ describe('AssetNode result presentation', () => {
   it('labels an already disabled node as ready to enable', () => {
     renderNode(makeNode({ enabled: false }), undefined, vi.fn());
 
-    expect(screen.getByRole('button', { name: '右上快捷操作：启用' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '启用节点' })).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
   });
 
   it('renders a real text result inside a succeeded node', async () => {

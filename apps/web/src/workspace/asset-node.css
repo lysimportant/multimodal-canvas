@@ -14,7 +14,6 @@
 
 .is-generation-batch-hidden .flow-node-floating-controls,
 .is-generation-batch-hidden .flow-node-mobile-controls,
-.is-generation-batch-hidden .flow-node-side-controls,
 .is-generation-batch-hidden .react-flow__handle,
 .is-generation-batch-hidden .react-flow__resize-control,
 .is-generation-batch-hidden .flow-node-external-label,
@@ -416,7 +415,7 @@ button.flow-node-external-label-text:focus-visible {
   --generation-stop-hover-text: #8e3025;
 }
 
-:is([data-theme='dark'], [data-theme='midnight']) .flow-node-generation-card {
+:is([data-theme='dark'], [data-theme='gray'], [data-theme='midnight']) .flow-node-generation-card {
   --generation-gradient: linear-gradient(135deg, #174e4a 0%, #1a343d 48%, #34395f 100%);
   --generation-stop-text: #ffd1c8;
   --generation-stop-icon: #ff9e91;
@@ -774,11 +773,9 @@ button.flow-node-external-label-text:focus-visible {
   width: 18px;
 }
 
-/* 右上快捷按钮的鼠标焦点不展开节点操作栏，保留键盘导航与已选中状态。 */
 .flow-asset-node[data-toolbar-hovered='true'] > .flow-node-floating-controls,
 .flow-asset-node.is-selected > .flow-node-floating-controls,
-.flow-asset-node:focus-within:not(:has(.flow-node-side-controls :focus:not(:focus-visible)))
-  > .flow-node-floating-controls,
+.flow-asset-node:focus-within > .flow-node-floating-controls,
 .react-flow__node:focus > .flow-asset-node > .flow-node-floating-controls {
   content-visibility: visible;
   opacity: 1;
@@ -800,77 +797,6 @@ button.flow-node-external-label-text:focus-visible {
   pointer-events: none;
   transition: none;
   visibility: hidden;
-}
-
-.flow-node-side-controls {
-  align-items: center;
-  box-sizing: border-box;
-  display: flex;
-  gap: 1px;
-  justify-content: flex-end;
-  left: auto;
-  max-width: 50%;
-  opacity: 1;
-  overflow: hidden;
-  pointer-events: auto;
-  position: absolute;
-  right: 0;
-  top: calc(-28px * var(--flow-node-inverse-zoom, 1));
-  transform: scale(var(--flow-node-inverse-zoom, 1));
-  transform-origin: top right;
-  visibility: visible;
-  width: max-content;
-  z-index: 7;
-}
-
-.flow-node-side-controls .flow-node-action-label {
-  display: none;
-}
-
-.flow-node-side-controls .flow-node-action-button,
-.flow-node-side-controls .flow-node-action-button.ant-btn {
-  align-items: center;
-  background: transparent;
-  border: 0;
-  border-radius: 6px;
-  color: var(--mc-text-muted);
-  display: inline-flex;
-  flex: 0 1 26px;
-  height: 26px;
-  justify-content: center;
-  margin: 0;
-  max-width: 26px;
-  min-width: 0;
-  padding: 0;
-  width: 26px;
-}
-
-.flow-node-side-controls .flow-node-action-button svg {
-  max-width: 100%;
-}
-
-.flow-node-side-controls
-  .flow-node-action-button:not(:disabled):not(.ant-btn-disabled):is(
-    :hover,
-    :active,
-    :focus-visible
-  ) {
-  background-color: var(--mc-accent-soft);
-  border: 0;
-  box-shadow: none;
-  color: var(--mc-accent-strong);
-  outline: none;
-}
-
-.flow-node-side-controls .flow-node-delete-button:is(:hover, :focus-visible) {
-  background: var(--mc-surface-muted);
-  color: #bf4237;
-}
-
-.flow-node-side-controls .flow-node-action-button:disabled,
-.flow-node-side-controls .flow-node-action-button.ant-btn-disabled {
-  cursor: not-allowed;
-  opacity: 0.45;
 }
 
 .flow-node-label > .flow-node-label-button {
@@ -1147,7 +1073,7 @@ button.flow-node-external-label-text:focus-visible {
   color: #bf4237;
 }
 
-/* 合并入口放在卡片上方，避免遮挡回显；反向缩放维持 44px 触控面积。 */
+/* 手机入口位于节点名称上方，反向缩放维持 44px 触控面积。 */
 .flow-node-mobile-controls {
   display: contents;
 }
@@ -1160,7 +1086,9 @@ button.flow-node-external-label-text:focus-visible {
   left: 0;
   padding: 0;
   position: absolute;
-  bottom: calc(100% + 8px * var(--flow-node-inverse-zoom, 1));
+  bottom: calc(
+    100% + 32px * var(--flow-node-inverse-zoom, 1) - var(--flow-node-preview-inset-y, 0px)
+  );
   transform: scale(var(--flow-node-inverse-zoom, 1));
   transform-origin: bottom left;
   width: 44px;
@@ -1508,19 +1436,9 @@ button.flow-node-external-label-text:focus-visible {
   top: calc(var(--flow-node-preview-inset-y, 0px) - 25px * var(--flow-node-inverse-zoom, 1));
 }
 
-.flow-asset-node[data-preview-fitted] > .flow-node-side-controls {
-  top: calc(var(--flow-node-preview-inset-y, 0px) - 28px * var(--flow-node-inverse-zoom, 1));
-}
-
 .flow-asset-node[data-preview-fitted] > .flow-node-header.flow-node-floating-controls {
   bottom: calc(
     100% + 44px * var(--flow-node-inverse-zoom, 1) - var(--flow-node-preview-inset-y, 0px)
-  );
-}
-
-.flow-asset-node[data-preview-fitted] .flow-node-mobile-trigger.ant-btn {
-  bottom: calc(
-    100% + 8px * var(--flow-node-inverse-zoom, 1) - var(--flow-node-preview-inset-y, 0px)
   );
 }
 
