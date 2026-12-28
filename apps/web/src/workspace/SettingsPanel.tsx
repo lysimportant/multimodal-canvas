@@ -39,7 +39,14 @@ import {
 } from '../state/workspace-preferences';
 import { isImeKeyboardEvent } from '../ime';
 import { GenerationConcurrencySettings } from './GenerationConcurrencySettings';
-import { appearanceEdgeEffectOptions, appearanceEdgePathOptions } from './AppearancePicker';
+import { getDiskVideoCacheStats } from './video-disk-cache';
+import { clearVideoCache } from './video-replay';
+import { formatAssetFileSize } from './asset-file-size';
+import {
+  appearanceEdgeEffectOptions,
+  appearanceEdgePathOptions,
+  ThemeExposureControl,
+} from './AppearancePicker';
 import {
   API_BASE_URL,
   mediaLabels,
@@ -56,14 +63,90 @@ const MIN_PROVIDER_TIMEOUT_MS = 1_000;
 const MAX_PROVIDER_TIMEOUT_MS = 2_147_483_647;
 const mediaOrder: MediaType[] = ['text', 'image', 'audio', 'video'];
 
-type SettingsCategory = 'overview' | 'defaults' | 'generation' | 'appearance' | 'custom-api';
+type SettingsCategory =
+  'overview' | 'defaults' | 'generation' | 'appearance' | 'video-cache' | 'custom-api';
 const settingsCategories: Array<{ id: SettingsCategory; label: string }> = [
   { id: 'overview', label: 'New API 账号' },
   { id: 'defaults', label: '节点默认' },
   { id: 'generation', label: '生成并发' },
   { id: 'appearance', label: '画布外观' },
+  { id: 'video-cache', label: '视频缓存' },
   { id: 'custom-api', label: '自定义 API' },
 ];
+
+function VideoCacheSettings() {
+  const [state, setState] = useState<'idle' | 'confirm' | 'busy' | 'success' | 'error'>('idle');
+  const { data, refetch, isPending } = useQuery({
+    queryKey: ['local-video-cache'],
+    queryFn: async () => (await getDiskVideoCacheStats()) ?? null,
+    gcTime: 0,
+    retry: false,
+    networkMode: 'always',
+  });
+  const clear = async () => {
+    setState('busy');
+    const ok = await clearVideoCache().catch(() => false);
+    await refetch();
+    setState(ok ? 'success' : 'error');
+  };
+  const size = (bytes: number) => (bytes ? formatAssetFileSize(bytes) : '0 B');
+  const status = {
+    idle: data ? '' : '当前浏览器无法读取缓存用量。',
+    busy: '正在清理…',
+    confirm: '确定清理此浏览器的视频缓存？画布和云端原件会保留，下次播放可能需要重新下载。',
+    success: '已清理本机视频缓存。',
+    error: '清理未完成，请稍后重试。',
+  };
+  return (
+    <section className="settings-section video-cache-settings" aria-labelledby="video-cache-title">
+      <div className="settings-section-heading">
+        <h2 id="video-cache-title">本机视频缓存</h2>
+        <p className="settings-status">
+          完整原画保存在此浏览器，重播和下载时可复用。空间不足时优先清理最久未使用的视频。
+        </p>
+      </div>
+      {data && (
+        <div className="video-cache-usage">
+          <div>
+            已使用 {size(data.bytes)} · 当前上限 {size(data.limit)}
+          </div>
+          <progress
+            aria-label="视频缓存占用"
+            value={Math.min(data.bytes, data.limit)}
+            max={data.limit || 1}
+          />
+          <p className="settings-status">
+            上限随浏览器可用空间调整。退出登录或切换账号会清理缓存。
+          </p>
+        </div>
+      )}
+      <div role="status" className="settings-status">
+        {isPending ? '正在读取缓存用量…' : status[state]}
+      </div>
+      <div className="settings-actions">
+        {state === 'confirm' ? (
+          <>
+            <Button type="button" variant="secondary" onClick={() => setState('idle')}>
+              取消
+            </Button>
+            <Button type="button" onClick={() => void clear()}>
+              确认清理
+            </Button>
+          </>
+        ) : (
+          <Button
+            type="button"
+            variant="secondary"
+            disabled={state === 'busy' || isPending}
+            onClick={() => setState('confirm')}
+          >
+            {state === 'busy' ? '正在清理…' : '清理视频缓存'}
+          </Button>
+        )}
+      </div>
+    </section>
+  );
+}
 
 const themeOptions: Array<{ value: CanvasTheme; label: string }> = [
   { value: 'eye-care', label: '护眼' },
@@ -482,6 +565,8 @@ export function SettingsPanel({
 
   const canvasTheme = useWorkspacePreferences((state) => state.canvasTheme);
   const setCanvasTheme = useWorkspacePreferences((state) => state.setCanvasTheme);
+  const priceUnit = useWorkspacePreferences((state) => state.canvasPriceUnit);
+  const setPriceUnit = useWorkspacePreferences((state) => state.setCanvasPriceUnit);
   const canvasBackground = useWorkspacePreferences((state) => state.canvasBackground);
   const setCanvasBackground = useWorkspacePreferences((state) => state.setCanvasBackground);
   const canvasEdgePathStyle = useWorkspacePreferences((state) => state.canvasEdgePathStyle);
@@ -879,6 +964,7 @@ export function SettingsPanel({
         </section>
       )}
       {category === 'generation' && <GenerationConcurrencySettings onNotice={onNotice} />}
+      {category === 'video-cache' && <VideoCacheSettings />}
       {category === 'custom-api' && <CustomApiSection />}
       {!loading && category === 'appearance' && (
         <section className="settings-section" aria-labelledby="appearance-title">
@@ -907,6 +993,24 @@ export function SettingsPanel({
                 value={canvasBackground}
                 onChange={(value) => setCanvasBackground(value)}
                 options={backgroundOptions}
+                virtual={false}
+                styles={{ popup: { root: { pointerEvents: 'auto' } } }}
+                getPopupContainer={(trigger: HTMLElement) =>
+                  trigger.closest<HTMLElement>('[role="dialog"]') ?? document.body
+                }
+              />
+            </label>
+            <ThemeExposureControl />
+            <label className="settings-field">
+              <span>画布价格单位</span>
+              <Select
+                aria-label="画布价格单位"
+                value={priceUnit}
+                onChange={setPriceUnit}
+                options={[
+                  { value: 'yuan', label: '元' },
+                  { value: 'credits', label: '积分' },
+                ]}
                 virtual={false}
                 styles={{ popup: { root: { pointerEvents: 'auto' } } }}
                 getPopupContainer={(trigger: HTMLElement) =>
@@ -1021,7 +1125,7 @@ export function SettingsPanel({
         <Button type="button" variant="secondary" onClick={onClose} disabled={Boolean(busy)}>
           关闭
         </Button>
-        {category !== 'generation' && (
+        {category !== 'generation' && category !== 'video-cache' && (
           <Button type="button" onClick={() => void save()} disabled={Boolean(busy)}>
             {busy === 'save' && <LoaderCircle className="spin" size={15} />}
             {busy === 'save' ? '正在保存' : '保存'}

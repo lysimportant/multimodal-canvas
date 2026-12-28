@@ -142,10 +142,44 @@ async function openProject(page: Page, scenario: ConnectedScenario) {
   return waitForConnectedCanvas(page, scenario);
 }
 
-test('节点和预览下载使用相同的节点名称、站点、模型和原图', async ({ page, scenario, baseURL }) => {
+test('图片慢加载时可单独刷新预览，无需重新生成', async ({ page, scenario }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  let requests = 0;
+  let release!: () => void;
+  const stalled = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(
+    `**/v1/assets/${connectedIds.asset}/versions/2/derivatives/thumbnail`,
+    async (route) => {
+      if (++requests === 1) {
+        await stalled;
+        return route.abort();
+      }
+      return route.fallback();
+    },
+  );
+  try {
+    await page.goto(`/projects/${connectedIds.project}`);
+    const source = page.locator(`.react-flow__node[data-id="${connectedIds.source}"]`);
+    await expect(source.getByText('正在读取产物…')).toBeVisible();
+    const retry = source.getByRole('button', { name: '重新加载预览' });
+    await expect(retry).toBeVisible({ timeout: 12_000 });
+    expect(requests).toBe(1);
+    await retry.click();
+    await expect(source.locator('img').first()).toHaveAttribute('src', /^blob:/);
+    expect(requests).toBe(2);
+    expect(scenario.submissions).toEqual([]);
+    expect(scenario.writes).toEqual([]);
+  } finally {
+    release();
+  }
+});
+
+test('节点和预览下载使用相同的节点名称与原图', async ({ page, scenario }) => {
   await page.setViewportSize({ width: 1600, height: 1100 });
   const { source } = await openProject(page, scenario);
-  const expectedName = `${connectedLabels.source}_${new URL(baseURL!).hostname}_synthetic-connected-image_默认_TV.jpg`;
+  const expectedName = `${connectedLabels.source}.jpg`;
   const original = readFileSync(new URL('../public/demo/field-study-poster.jpg', import.meta.url));
   const download = async (button: Locator) => {
     const pending = page.waitForEvent('download');

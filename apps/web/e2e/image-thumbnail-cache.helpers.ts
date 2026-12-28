@@ -340,7 +340,9 @@ export async function openScenario(page: Page) {
     )
     .toBe(82);
   // 基线的节点层可遮住右下角控件；使用其原生键盘行为完成准备，不修改层叠样式。
-  const fit = page.getByRole('button', { name: '自动适配缩放', exact: true });
+  const fit = page
+    .getByTestId('rf__controls')
+    .getByRole('button', { name: '自动适配缩放', exact: true });
   await fit.focus();
   await fit.press('Enter');
   await expect

@@ -139,10 +139,13 @@ services:
     volumes:
       - *runtime-secrets-volume
       - local_uploads:/var/lib/canvas-uploads:rw
+      - result_media_cache:/var/lib/canvas-results:ro
     environment:
       <<: *runtime-environment
       UPLOAD_LOCAL_ROOT: /var/lib/canvas-uploads
       UPLOAD_LOCAL_FIRST: ${UPLOAD_LOCAL_FIRST:-true}
+      RESULT_MEDIA_CACHE_ROOT: /var/lib/canvas-results
+      RESULT_CDN_HOSTS: ${RESULT_CDN_HOSTS:-}
       OSS_VIDEO_ENABLED: ${OSS_VIDEO_ENABLED:-false}
       OSS_VIDEO_BUCKET: ${OSS_VIDEO_BUCKET:-}
       OSS_VIDEO_READ_KEY: ${OSS_VIDEO_READ_KEY:-}
@@ -173,6 +176,7 @@ services:
     volumes:
       - *runtime-secrets-volume
       - local_uploads:/var/lib/canvas-uploads:ro
+      - result_media_cache:/var/lib/canvas-results:rw
     tmpfs:
       - *runtime-tmpfs
       - /run/video-upscale:rw,noexec,nosuid,nodev,size=640m,uid=1000,gid=1000,mode=0700
@@ -180,6 +184,8 @@ services:
       <<: *runtime-environment
       UPLOAD_LOCAL_ROOT: /var/lib/canvas-uploads
       VIDEO_UPSCALE_TEMP_DIR: /run/video-upscale
+      RESULT_MEDIA_CACHE_ROOT: /var/lib/canvas-results
+      RESULT_CDN_HOSTS: ${RESULT_CDN_HOSTS:-}
       OSS_VIDEO_ENABLED: ${OSS_VIDEO_ENABLED:-false}
       OSS_VIDEO_BUCKET: ${OSS_VIDEO_BUCKET:-}
       OSS_VIDEO_WRITE_KEY: ${OSS_VIDEO_WRITE_KEY:-}
@@ -257,5 +263,6 @@ volumes:
   postgres:
   redis:
   local_uploads:
+  result_media_cache:
   gateway_data:
   gateway_config:

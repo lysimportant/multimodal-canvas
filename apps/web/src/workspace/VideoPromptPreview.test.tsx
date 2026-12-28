@@ -1,9 +1,9 @@
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ConfigProvider } from 'antd';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { PromptDocument } from '@multimodal-canvas/domain';
+import type { Asset, PromptDocument } from '@multimodal-canvas/domain';
 import { useState } from 'react';
 import type { ConnectedPromptAsset } from './connected-prompt-assets';
 import { NodeQuickEditor, type NodeQuickEditorProps } from './NodeQuickEditor';
@@ -331,6 +331,66 @@ describe('复制完整提示词', () => {
 });
 
 describe('视频自动引用入口', () => {
+  function openPendingAutoMatch() {
+    let resolveVersions!: (assets: readonly Asset[]) => void;
+    const versions = new Promise<readonly Asset[]>((resolve) => {
+      resolveVersions = resolve;
+    });
+    const onResolveCanvasAssetVersions = vi.fn(() => versions);
+    const onDocumentChange = vi.fn<(document: PromptDocument) => void>();
+    const onApplyAutoMatchReferences = vi.fn();
+    const editor = render(
+      <PreviewEditor
+        nodeId="video"
+        value=""
+        promptDocument={{ version: 1, blocks: [{ type: 'text', text: '镜头切到玄关。' }] }}
+        canvasAssets={[
+          {
+            id: 'hall-asset',
+            sourceNodeId: 'node-hall',
+            name: 'hall.png',
+            referenceName: '玄关',
+            mediaType: 'image',
+            status: 'ready',
+          },
+        ]}
+        connectedAssets={[
+          {
+            id: 'overhead-asset',
+            name: '俯拍参考',
+            mediaType: 'image',
+            assetVersion: 7,
+            status: 'ready',
+          },
+        ]}
+        videoReferenceContext={{ modelAlias: 'wan3.0-video', videoMode: 'omni_reference' }}
+        onDocumentChange={onDocumentChange}
+        onApplyAutoMatchReferences={onApplyAutoMatchReferences}
+        onResolveCanvasAssetVersions={onResolveCanvasAssetVersions}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '自动引用' }));
+    expect(onResolveCanvasAssetVersions).toHaveBeenCalledExactlyOnceWith(['node-hall']);
+    async function finishVersionLookup() {
+      await act(async () =>
+        resolveVersions([
+          {
+            id: 'hall-asset',
+            name: 'hall.png',
+            mediaType: 'image',
+            mimeType: 'image/png',
+            sizeBytes: 128,
+            status: 'ready',
+            tags: [],
+            contentUrl: '/v1/assets/hall-asset/content',
+            latestVersion: 2,
+          },
+        ]),
+      );
+    }
+    return { ...editor, onDocumentChange, onApplyAutoMatchReferences, finishVersionLookup };
+  }
+
   it('仅在视频节点显示自动引用，并提示匹配提示词与关联画布节点的用途', async () => {
     const user = userEvent.setup();
     const { rerender } = render(
@@ -509,5 +569,41 @@ describe('视频自动引用入口', () => {
     expect(onApplyAutoMatchReferences).toHaveBeenCalledTimes(1);
     expect(onApplyAutoMatchReferences.mock.calls[0]?.[1]).toEqual(['node-hall']);
     expect(onDocumentChange).not.toHaveBeenCalled();
+  });
+
+  it('等待自动引用版本时同一节点改写正文并插入固定版本图片，迟到响应保留本地编辑', async () => {
+    const user = userEvent.setup();
+    const { onDocumentChange, onApplyAutoMatchReferences, finishVersionLookup } =
+      openPendingAutoMatch();
+    const input = screen.getByRole('textbox', { name: '提示词' });
+    input.focus();
+    selectInlinePrompt(input, 0, readInlinePrompt(input).length);
+    await user.keyboard('镜头改为俯拍 @');
+    await user.click(screen.getByRole('option', { name: /俯拍参考.*v7/ }));
+    expect(onDocumentChange.mock.lastCall?.[0].blocks).toEqual([
+      { type: 'text', text: '镜头改为俯拍 ' },
+      expect.objectContaining({ type: 'mention', assetId: 'overhead-asset', assetVersion: 7 }),
+    ]);
+    const editedInput = readInlinePrompt(input);
+    const edits = onDocumentChange.mock.calls.length;
+
+    await finishVersionLookup();
+
+    expect(onApplyAutoMatchReferences).not.toHaveBeenCalled();
+    expect(onDocumentChange).toHaveBeenCalledTimes(edits);
+    expect(readInlinePrompt(input)).toBe(editedInput);
+    fireEvent.click(screen.getByRole('button', { name: '真提示词' }));
+    expect(screen.getByLabelText('真实提示词正文')).toHaveTextContent(/镜头改为俯拍\s*图1/);
+  });
+
+  it('编辑器卸载后丢弃迟到的自动引用版本响应', async () => {
+    const { unmount, onDocumentChange, onApplyAutoMatchReferences, finishVersionLookup } =
+      openPendingAutoMatch();
+    unmount();
+
+    await finishVersionLookup();
+
+    expect(onDocumentChange).not.toHaveBeenCalled();
+    expect(onApplyAutoMatchReferences).not.toHaveBeenCalled();
   });
 });

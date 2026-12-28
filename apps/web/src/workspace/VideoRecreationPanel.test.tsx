@@ -308,6 +308,15 @@ describe('短视频复刻面板', () => {
   });
 
   it('来源播放器读取冻结版本，不随资源最新版本变化，分析和替换保持分栏', async () => {
+    persistAuthSession({
+      user: { id: 'source-preview-user', role: 'user', createdAt: '2026-10-12T00:00:00.000Z' },
+    });
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(
+        Response.json({ url: '/v1/assets/video-a/versions/4/content?access_token=synthetic' }),
+      );
+    vi.stubGlobal('fetch', fetcher);
     const save = vi.fn();
     render(
       <Harness
@@ -324,10 +333,18 @@ describe('短视频复刻面板', () => {
     const source = screen.getByRole('region', { name: '原视频与分析' });
     const resources = screen.getByRole('region', { name: '替换资源' });
     const video = source.querySelector('video');
-    expect(video).toHaveAttribute(
-      'src',
-      'http://localhost:3000/v1/assets/video-a/versions/4/content',
+    await waitFor(() =>
+      expect(video).toHaveAttribute(
+        'src',
+        'http://localhost:3000/v1/assets/video-a/versions/4/content?access_token=synthetic',
+      ),
     );
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(fetcher.mock.calls[0]![0]).toBe('http://localhost:3000/v1/assets/video-a/access-url');
+    expect(JSON.parse(String(fetcher.mock.calls[0]![1]?.body))).toEqual({
+      version: 4,
+      playback: 'preview',
+    });
     expect(video).toHaveAttribute('controls');
     expect(within(source).getByLabelText('来源信息')).toHaveTextContent('来源：v4');
     expect(within(source).getByLabelText('分析模型')).toBeVisible();
@@ -478,6 +495,7 @@ describe('短视频复刻面板', () => {
   });
 
   it('冻结视频鉴权携带原版本，显示加载、解码错误及明确重试', async () => {
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
     persistAuthSession({
       user: { id: 'frozen-preview-user', role: 'user', createdAt: '2026-10-12T00:00:00.000Z' },
     });
@@ -492,17 +510,29 @@ describe('短视频复刻面板', () => {
     render(<Harness assets={[{ ...assets[0]!, latestVersion: 9 }, ...assets.slice(1)]} />);
 
     const source = screen.getByRole('region', { name: '原视频与分析' });
-    expect(within(source).getByText('正在读取产物…')).toBeVisible();
+    // 地址授权尚未返回时保持播放器无源，避免把未授权的旧地址继续播放。
+    const playButton = within(source).getByRole('button', { name: '播放视频' });
+    fireEvent.click(playButton);
+    expect(playButton).toHaveAttribute('aria-busy', 'true');
+    expect(within(source).getByText('正在加载视频…')).toBeVisible();
+    expect(source.querySelector('video')).not.toHaveAttribute('src');
+    expect(play).not.toHaveBeenCalled();
     await waitFor(() => expect(fetcher).toHaveBeenCalledOnce());
     expect(fetcher.mock.calls[0]![0]).toBe('http://localhost:3000/v1/assets/video-a/access-url');
-    expect(JSON.parse(fetcher.mock.calls[0]![1]!.body as string)).toEqual({ version: 4 });
+    expect(JSON.parse(fetcher.mock.calls[0]![1]!.body as string)).toEqual({
+      version: 4,
+      playback: 'preview',
+    });
     expect(fetcher.mock.calls[0]![1]?.credentials).toBe('include');
     await act(async () => {
       gate.resolve(new Response(JSON.stringify({ url: 'https://media.example/frozen-video.mp4' })));
     });
     const video = source.querySelector('video')!;
     expect(video).toHaveAttribute('src', 'https://media.example/frozen-video.mp4');
+    expect(play).toHaveBeenCalledOnce();
     fireEvent.loadedMetadata(video);
+    fireEvent.playing(video);
+    expect(within(source).queryByText('正在加载视频…')).not.toBeInTheDocument();
     Object.defineProperty(video, 'error', { value: { code: 3 }, configurable: true });
     fireEvent.error(video);
     expect(within(source).getByText('视频加载失败')).toBeVisible();
@@ -515,7 +545,10 @@ describe('短视频复刻面板', () => {
       ),
     );
     expect(fetcher).toHaveBeenCalledTimes(2);
-    expect(JSON.parse(fetcher.mock.calls[1]![1]!.body as string)).toEqual({ version: 4 });
+    expect(JSON.parse(fetcher.mock.calls[1]![1]!.body as string)).toEqual({
+      version: 4,
+      playback: 'preview',
+    });
     expect(submitVideoRecreation).not.toHaveBeenCalled();
   });
 

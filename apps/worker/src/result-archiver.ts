@@ -13,13 +13,15 @@ import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import { promisify } from 'node:util';
 import { DeleteObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { PrismaClient, type Prisma } from '@prisma/client';
-import type {
-  MediaType,
-  ProviderJob,
-  RunResult,
-  RunResultAsset,
-  RunResultFinalFrame,
-  RunSnapshot,
+import {
+  GENERATED_ASSET_RETENTION_HOURS,
+  GENERATED_ASSET_RETENTION_MS,
+  type MediaType,
+  type ProviderJob,
+  type RunResult,
+  type RunResultAsset,
+  type RunResultFinalFrame,
+  type RunSnapshot,
 } from '@multimodal-canvas/domain';
 import { applyVideoFinalFrame, type FinalFrameExtractor } from './final-frame.js';
 import {
@@ -36,6 +38,7 @@ import {
 } from './internal-newapi-url.js';
 import type { ResultAssetArchiver } from './index';
 import type { ResultAssetArchiveInput, ProviderOutput } from './result-output';
+import { createResultMediaCacheFromEnvironment, type ResultMediaCache } from './result-media-cache';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 /** 下载阶段的空闲超时：只有长时间没有任何进展才中止，正常的大文件传输不会被总时长截断。 */
@@ -221,6 +224,7 @@ type DownloadedResultFile = {
   sizeBytes: number;
   sha256: string;
   mimeType?: string;
+  cdnCandidate?: ReturnType<ResultMediaCache['cdnCandidate']>;
 };
 
 /** 归档来源：内存内容（小结果）或已流式下载到本地文件（视频）。 */
@@ -229,6 +233,8 @@ type ResolvedResultSource = {
   mimeType?: string;
   downloaded?: DownloadedResultFile;
 };
+
+type CachedDerivative = { key: string; content: Buffer };
 
 /** Worker-local ffprobe adapter used after a provider video has been downloaded. */
 export class WorkerFfprobeMediaMetadataExtractor implements ResultMediaMetadataExtractor {
@@ -524,6 +530,7 @@ function sanitizeArchiveDetail(value: string, limit = 200): string {
 
 export type PrismaResultAssetArchiverOptions = {
   blobStore: ResultBlobStore;
+  resultMediaCache?: ResultMediaCache;
   videoMirror?: ResultBlobStore;
   mediaMirror?: ResultBlobStore;
   keyPrefix?: string;
@@ -584,6 +591,7 @@ export class ResultUrlUnavailableError extends Error {
  */
 export class PrismaResultAssetArchiver {
   private readonly blobStore: ResultBlobStore;
+  private readonly resultMediaCache?: ResultMediaCache;
   private readonly videoMirror?: ResultBlobStore;
   private readonly mediaMirror?: ResultBlobStore;
   private readonly keyPrefix: string;
@@ -611,6 +619,7 @@ export class PrismaResultAssetArchiver {
     options: PrismaResultAssetArchiverOptions,
   ) {
     this.blobStore = options.blobStore;
+    this.resultMediaCache = options.resultMediaCache;
     this.videoMirror = options.videoMirror;
     this.mediaMirror = options.mediaMirror;
     this.keyPrefix = trimPrefix(options.keyPrefix ?? 'assets');
@@ -659,6 +668,15 @@ export class PrismaResultAssetArchiver {
     while (this.backgroundTasks.size > 0) {
       await Promise.allSettled([...this.backgroundTasks]);
     }
+  }
+
+  private trackBackgroundTask(task: Promise<void>): void {
+    const pending = task
+      .catch(() => undefined)
+      .finally(() => {
+        this.backgroundTasks.delete(pending);
+      });
+    this.backgroundTasks.add(pending);
   }
 
   async archive(input: ResultArchiveRequest): Promise<ArchiveResult> {
@@ -808,6 +826,9 @@ export class PrismaResultAssetArchiver {
     );
     const shouldDeferPostProcess =
       this.backgroundVideoPostProcess && (hasPreviewWork || mirror !== undefined);
+    const cachedDerivatives: CachedDerivative[] | undefined = this.resultMediaCache
+      ? []
+      : undefined;
     try {
       // 主文件上传与封面/缩略图生成并行执行，缩短视频完成到可用的等待时间。
       const writeTasks: Array<Promise<unknown>> = [
@@ -830,6 +851,7 @@ export class PrismaResultAssetArchiver {
             contentKey,
             assetId,
             storedKeys,
+            cachedDerivatives,
           ),
         );
       }
@@ -854,6 +876,7 @@ export class PrismaResultAssetArchiver {
             },
             contentKey,
             storedKeys,
+            cachedDerivatives,
           );
           if (preview) {
             metadata.derivatives = {
@@ -878,7 +901,7 @@ export class PrismaResultAssetArchiver {
       await this.prisma.$transaction(async (transaction) => {
         throwIfCancelled(input.signal);
         const generatedAt = new Date();
-        // 管理员生成的资源不过期、由管理员手动删除；非管理员生成资源保留 72 小时自动清除。
+        // 管理员生成的资源不过期，其他生成资源保留 21 天后进入自动清理。
         const userDelegate = (
           transaction as unknown as {
             user?: {
@@ -903,8 +926,10 @@ export class PrismaResultAssetArchiver {
           ...(ownerIsAdmin
             ? {}
             : {
-                expiresAt: new Date(generatedAt.getTime() + 72 * 60 * 60 * 1000).toISOString(),
-                retentionHours: 72,
+                expiresAt: new Date(
+                  generatedAt.getTime() + GENERATED_ASSET_RETENTION_MS,
+                ).toISOString(),
+                retentionHours: GENERATED_ASSET_RETENTION_HOURS,
               }),
         });
         await transaction.asset.create({
@@ -988,6 +1013,18 @@ export class PrismaResultAssetArchiver {
       enrichedArchiveInput.mimeType,
       contentKey,
     );
+    const mediaCache = this.resultMediaCache;
+    const cacheableMedia = archiveInput.mediaType === 'video' || archiveInput.mediaType === 'image';
+    let cacheCopy: Promise<void> | undefined;
+    if (mediaCache && cacheableMedia) {
+      this.cacheDerivatives(cachedDerivatives);
+      const candidate = source.downloaded?.cdnCandidate;
+      if (candidate)
+        this.trackBackgroundTask(mediaCache.writeCdnTicket(assetId, digest, candidate));
+      if (content) cacheCopy = mediaCache.writeMedia({ key: contentKey, content });
+      else if (filePath)
+        cacheCopy = mediaCache.writeMedia({ key: contentKey, filePath, sizeBytes });
+    }
     if (shouldDeferPostProcess) {
       if (source.downloaded?.directory) retainDownloadedDirectory?.();
       this.scheduleBackgroundMediaPostProcess({
@@ -1001,9 +1038,24 @@ export class PrismaResultAssetArchiver {
         videoPreviewProbe,
         hasPreviewWork,
         mirror,
+        cacheCopy,
       });
+    } else if (cacheCopy) {
+      const directory = source.downloaded?.directory;
+      if (directory) {
+        retainDownloadedDirectory?.();
+        cacheCopy = cacheCopy.finally(() => rm(directory, { recursive: true, force: true }));
+      }
+      this.trackBackgroundTask(cacheCopy);
     }
     return finalArchived;
+  }
+
+  private cacheDerivatives(derivatives: CachedDerivative[] | undefined): void {
+    if (!this.resultMediaCache || !derivatives) return;
+    for (const derivative of derivatives) {
+      this.trackBackgroundTask(this.resultMediaCache.writeMedia(derivative));
+    }
   }
 
   private resolveMirror(
@@ -1041,9 +1093,13 @@ export class PrismaResultAssetArchiver {
     videoPreviewProbe?: TrustedVideoPreviewProbe;
     hasPreviewWork: boolean;
     mirror?: ResultMirrorTarget;
+    cacheCopy?: Promise<void>;
   }): void {
     const run = async (): Promise<void> => {
       const previewStoredKeys: string[] = [];
+      const cachedDerivatives: CachedDerivative[] | undefined = this.resultMediaCache
+        ? []
+        : undefined;
       let preview: { mimeType: string; sizeBytes: number; sha256: string } | undefined;
       let mirrorWritten = false;
       try {
@@ -1060,6 +1116,7 @@ export class PrismaResultAssetArchiver {
               },
               task.contentKey,
               previewStoredKeys,
+              cachedDerivatives,
             ).then((generated) => {
               preview = generated;
             }),
@@ -1145,17 +1202,17 @@ export class PrismaResultAssetArchiver {
             await this.blobStore.delete(key).catch(() => undefined);
           }
           if (mirror && mirrorWritten) await mirror.store.delete(mirror.key).catch(() => undefined);
+        } else {
+          this.cacheDerivatives(cachedDerivatives);
         }
       } finally {
+        await task.cacheCopy?.catch(() => undefined);
         if (task.tempDirectory) {
           await rm(task.tempDirectory, { recursive: true, force: true }).catch(() => undefined);
         }
       }
     };
-    const promise = run().finally(() => {
-      this.backgroundTasks.delete(promise);
-    });
-    this.backgroundTasks.add(promise);
+    this.trackBackgroundTask(run());
   }
 
   private assertWithinLimit(sizeBytes: number): void {
@@ -1226,6 +1283,7 @@ export class PrismaResultAssetArchiver {
     contentKey: string,
     assetId: string,
     storedKeys: string[],
+    cachedDerivatives?: CachedDerivative[],
   ): Promise<Record<string, unknown>> {
     try {
       const derivatives = await this.derivativeGenerator!.generate(input);
@@ -1249,6 +1307,8 @@ export class PrismaResultAssetArchiver {
         const key = `${contentKey}.derivatives/${derivative.kind}`;
         storedKeys.push(key);
         await this.blobStore.put(key, derivative.content, derivative.mimeType);
+        if (derivative.kind !== 'waveform')
+          cachedDerivatives?.push({ key, content: derivative.content });
         descriptor[derivative.kind] = {
           mimeType: derivative.mimeType,
           sizeBytes: derivative.content.byteLength,
@@ -1267,6 +1327,7 @@ export class PrismaResultAssetArchiver {
     input: VideoPreviewInput,
     contentKey: string,
     storedKeys: string[],
+    cachedDerivatives?: CachedDerivative[],
   ): Promise<{ mimeType: string; sizeBytes: number; sha256: string } | undefined> {
     const key = `${contentKey}.derivatives/preview`;
     try {
@@ -1287,6 +1348,7 @@ export class PrismaResultAssetArchiver {
         return undefined;
       }
       storedKeys.push(key);
+      cachedDerivatives?.push({ key, content: preview.content });
       return {
         mimeType: 'video/mp4',
         sizeBytes: preview.content.byteLength,
@@ -1530,6 +1592,16 @@ export class PrismaResultAssetArchiver {
         throw new Error('provider result download media type mismatch');
       }
       const rawLength = response.headers.get('content-length');
+      const cdnCandidate =
+        mediaType === 'video' &&
+        this.strictDns &&
+        !trustedInternal &&
+        !requiresHttpsCandidate &&
+        headers === undefined &&
+        response.status === 200 &&
+        !response.redirected
+          ? this.resultMediaCache?.cdnCandidate(parsed)
+          : undefined;
       const contentEncoding = response.headers.get('content-encoding')?.trim().toLowerCase();
       const declaredLength = rawLength && /^\d+$/.test(rawLength) ? Number(rawLength) : undefined;
       // fetch 可能解压响应体，线上的压缩长度无法用于校验解码后的文件。
@@ -1569,6 +1641,7 @@ export class PrismaResultAssetArchiver {
           sizeBytes: bytes.byteLength,
           sha256: sha256Hex(bytes),
           mimeType,
+          cdnCandidate,
         };
       }
       reader = response.body.getReader();
@@ -1620,7 +1693,14 @@ export class PrismaResultAssetArchiver {
         throw new Error('provider returned an empty result payload');
       }
       throwIfCancelled(cancellationSignal);
-      return { directory, filePath, sizeBytes: position, sha256: hash.digest('hex'), mimeType };
+      return {
+        directory,
+        filePath,
+        sizeBytes: position,
+        sha256: hash.digest('hex'),
+        mimeType,
+        cdnCandidate,
+      };
     } catch (error) {
       if (directory) await rm(directory, { recursive: true, force: true }).catch(() => undefined);
       if (!requiresHttpsCandidate || error instanceof ResultUrlUnavailableError) throw error;
@@ -2038,8 +2118,10 @@ export function createResultAssetArchiverFromEnvironment(): {
     : new WorkerFileBlobStore(process.env.ASSET_STORAGE_ROOT ?? '.data/assets');
   const s3KeyPrefix = process.env.S3_KEY_PREFIX?.trim() || undefined;
   const mediaMirror = createWorkerCnMediaMirror(process.env);
+  const resultMediaCache = createResultMediaCacheFromEnvironment(process.env);
   const archiver = new PrismaResultAssetArchiver(prisma, {
     blobStore,
+    resultMediaCache,
     archiveDirectory: process.env.RESULT_ASSET_ARCHIVE_DIR,
     mediaMirror,
     videoMirror: mediaMirror ? undefined : createWorkerVideoMirror(process.env),
@@ -2077,6 +2159,7 @@ export function createResultAssetArchiverFromEnvironment(): {
   return {
     resultArchiver: (input) => archiver.archive(input),
     close: async () => {
+      resultMediaCache?.stopMaintenance();
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([

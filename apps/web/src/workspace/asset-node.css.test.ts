@@ -131,11 +131,14 @@ describe('asset node floating controls CSS contracts', () => {
     const textRule = normalizedCss
       .slice(normalizedCss.indexOf('.flow-node-external-label-text {'))
       .split('}')[0];
-    expect(textRule).toContain('cursor: copy;');
     expect(textRule).toContain('min-width: 0;');
     expect(textRule).toContain('overflow: hidden;');
     expect(textRule).toContain('text-overflow: ellipsis;');
     expect(textRule).toContain('white-space: nowrap;');
+    expect(normalizedCss).toMatch(/button\.flow-node-external-label-text \{[^}]*cursor: pointer;/);
+    expect(normalizedCss).toContain(
+      '.flow-node-external-label:has(> span.flow-node-external-label-text) { cursor: copy; }',
+    );
 
     const inputRule = normalizedCss
       .slice(normalizedCss.indexOf('.flow-node-external-label-input {'))
@@ -336,7 +339,7 @@ describe('asset node action item CSS', () => {
 });
 
 describe('artifact preview expand button CSS contract', () => {
-  it('右下角放大按钮默认隐藏，悬停或聚焦时显示', () => {
+  it('非画布预览的右下角放大按钮默认隐藏，预览自身悬停或聚焦时显示', () => {
     const previewCss = readFileSync(
       resolve(process.cwd(), 'src/workspace/artifact-preview.css'),
       'utf8',
@@ -355,15 +358,20 @@ describe('artifact preview expand button CSS contract', () => {
       )
       .split('}')[0];
     expect(revealRule).toContain('.artifact-preview-media-shell:focus-within');
-    expect(revealRule).toContain('.flow-asset-node:hover');
-    expect(revealRule).toContain('.flow-asset-node:focus-within');
-    expect(revealRule).toContain('.react-flow__node:focus-within');
+    expect(revealRule).not.toMatch(/\.flow-asset-node|\.react-flow__node/);
     expect(revealRule).toContain('.artifact-preview-open-button.ant-btn:focus-visible');
     expect(revealRule).toContain('opacity: 1;');
     expect(revealRule).toContain('pointer-events: auto;');
   });
 
-  it('节点下载中显示覆盖卡片的半透明背景与居中加载胶囊，不与右下角放大按钮重叠', () => {
+  it('画质按钮跟随画面留白偏移，画布节点不再使用角落放大按钮的定位', () => {
+    expect(normalizedCss).toMatch(
+      /\.flow-asset-node\[data-preview-fitted\] > \.flow-node-preview > \.artifact-preview-media-shell > \.artifact-preview-quality-button\.ant-btn \{[^}]*translate: calc\(-1 \* var\(--flow-node-preview-inset-x, 0px\)\) calc\(-1 \* var\(--flow-node-preview-inset-y, 0px\)\);/,
+    );
+    expect(normalizedCss).not.toContain('.artifact-preview-open-button');
+  });
+
+  it('节点下载时以半透明背景覆盖卡片并居中显示加载胶囊', () => {
     const overlayRule = normalizedCss
       .slice(normalizedCss.indexOf('.flow-node-download-overlay {'))
       .split('}')[0];
@@ -399,6 +407,12 @@ describe('node edge handle hit area and audio compact frameless contracts', () =
     );
     expect(normalizedCss).toContain(
       ".flow-asset-node .flow-node-handle--right:not([aria-disabled='true'])::before { inset: -4px -5px -4px -19px; }",
+    );
+  });
+
+  it('禁用输入的悬停范围跟随画面左侧留白', () => {
+    expect(normalizedCss).toMatch(
+      /\.flow-asset-node:has\(> \.flow-node-handle--left\[aria-disabled='true'\]\)::before \{[^}]*left: calc\(var\(--flow-node-preview-inset-x, 0px\) - 33px\);[^}]*width: 33px;/,
     );
   });
 

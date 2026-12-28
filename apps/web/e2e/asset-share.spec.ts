@@ -2,6 +2,7 @@ import { expect, test, type Page, type Route } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 
 import type { CanvasDocument, MediaType } from '@multimodal-canvas/domain';
+import { openNodeMedia } from './node-media.helpers';
 
 test.use({ serviceWorkers: 'block' });
 
@@ -376,8 +377,8 @@ for (const viewport of [
       const errors = captureErrors(page);
       await installPrivateFixture(page, [], 'image', undefined, {
         generatedAt: '2099-10-23T00:00:00Z',
-        expiresAt: '2099-10-26T00:00:00Z',
-        retentionHours: 72,
+        expiresAt: '2099-11-13T00:00:00Z',
+        retentionHours: 504,
       });
       await page.goto('/projects/' + project.id);
       const node = page.locator('.react-flow__node[data-id="share-image-node"]');
@@ -391,12 +392,12 @@ for (const viewport of [
 
       const popover = page.getByRole('tooltip').filter({ hasText: '资源过期时间' });
       await expect(popover).toBeVisible();
-      await expect(popover.getByText(/非管理员生成资源将在 72 小时后自动清除/)).toBeVisible();
+      await expect(popover.getByText(/非管理员生成资源将在 21 天后自动清除/)).toBeVisible();
       const expiration = popover
         .getByText('自动清除', { exact: true })
         .locator('..')
         .locator('time');
-      await expect(expiration).toHaveAttribute('datetime', '2099-10-26T00:00:00.000Z');
+      await expect(expiration).toHaveAttribute('datetime', '2099-11-13T00:00:00.000Z');
       await expect
         .poll(async () => {
           const box = await popover.boundingBox();
@@ -435,7 +436,7 @@ test('Dialog 自定义分享密码，匿名解锁后查看图片，刷新重新�
   const node = page.locator('.react-flow__node[data-id="share-image-node"]');
   await expect(node).toBeVisible({ timeout: 15_000 });
   await node.hover();
-  await node.getByRole('button', { name: /^预览图片：/ }).click();
+  await openNodeMedia(node);
   const viewer = page.getByRole('dialog').filter({
     has: page.getByRole('button', { name: '分享当前版本', exact: true }),
   });
@@ -594,7 +595,7 @@ test('1440x900 从私有预览创建并复制固定版本，匿名上下文打�
   const node = page.locator('.react-flow__node[data-id="share-image-node"]');
   await expect(node).toBeVisible({ timeout: 15_000 });
   await node.hover();
-  await node.getByRole('button', { name: /^预览图片：/ }).click();
+  await openNodeMedia(node);
   const viewer = page
     .getByRole('dialog')
     .filter({ has: page.getByRole('button', { name: '分享当前版本', exact: true }) });
@@ -745,7 +746,7 @@ test('1280x480 视频 Dialog 播放操作完整且关闭后停止，不撑大节
   await expect(node).toBeVisible({ timeout: 15_000 });
   const before = await node.boundingBox();
   await node.hover();
-  await node.getByRole('button', { name: /^预览视频：/ }).click();
+  await openNodeMedia(node);
   const viewer = page
     .getByRole('dialog')
     .filter({ has: page.getByRole('button', { name: '分享当前版本', exact: true }) });

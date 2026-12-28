@@ -30,7 +30,7 @@ describe('桌面节点输入区高度', () => {
     );
     expect(nodeCss).not.toContain('.flow-asset-node:hover > .flow-node-floating-controls');
     expect(nodeCss).toMatch(
-      /\.flow-asset-node\.is-selected > \.flow-node-floating-controls, \.flow-asset-node:focus-within > \.flow-node-floating-controls, \.react-flow__node:focus-within \.flow-node-floating-controls \{[^}]*content-visibility: visible;[^}]*visibility: visible;/,
+      /\.flow-asset-node\.is-selected > \.flow-node-floating-controls, \.flow-asset-node:focus-within:not\(:has\(\.flow-node-side-controls :focus:not\(:focus-visible\)\)\) > \.flow-node-floating-controls, \.react-flow__node:focus > \.flow-asset-node > \.flow-node-floating-controls \{[^}]*content-visibility: visible;[^}]*visibility: visible;/,
     );
     expect(nodeCss).not.toMatch(/\.react-flow__node \{[^}]*content-visibility:/);
   });
@@ -48,14 +48,17 @@ describe('桌面节点输入区高度', () => {
     expect(suppression).toContain('pointer-events: none;');
     expect(suppression).toContain('transition: none;');
     expect(nodeCss.indexOf(parentSelector)).toBeGreaterThan(
-      nodeCss.indexOf('.react-flow__node:focus-within .flow-node-floating-controls'),
+      nodeCss.indexOf('.react-flow__node:focus > .flow-asset-node > .flow-node-floating-controls'),
     );
     const modeRules = nodeCss
       .replace(/\/\*[\s\S]*?\*\//g, '')
       .split('}')
       .filter((rule) => /is-selection-mode|data-selection-mode/.test(rule));
-    expect(modeRules).toHaveLength(1);
-    expect(modeRules[0]?.split('{')[0].trim()).toBe(parentSelector + ', ' + isolatedSelector);
+    expect(modeRules).toHaveLength(2);
+    expect(modeRules[0]?.trim()).toBe(
+      '.canvas-area.is-selection-mode .react-flow__viewport { z-index: 4;',
+    );
+    expect(modeRules[1]?.split('{')[0].trim()).toBe(parentSelector + ', ' + isolatedSelector);
     expect(suppression).not.toMatch(/(?:display|width|height):/);
   });
 

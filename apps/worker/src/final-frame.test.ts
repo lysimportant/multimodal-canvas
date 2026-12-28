@@ -54,7 +54,7 @@ function blobStore(): ResultBlobStore & { puts: string[] } {
 }
 
 describe('applyVideoFinalFrame', () => {
-  it('assigns 72 hours to a new final-frame image and preserves its deadline on retry', async () => {
+  it('records the final-frame generation time for API retention and reuses the asset on retry', async () => {
     const rows: Record<string, unknown>[] = [];
     let saved: Record<string, unknown> | undefined;
     const prisma = {
@@ -103,7 +103,6 @@ describe('applyVideoFinalFrame', () => {
     expect(rows[0].contentKey).toMatch(/^custom\/env\//);
     expect(rows[1].contentKey).toBe(rows[0].contentKey);
     const metadata = rows[0].metadata as Record<string, unknown>;
-    // 生成时只打「生成资源」标记，保留期改由用户存储水位触发。
     expect(metadata).toMatchObject({ generated: true });
     expect(metadata.retentionHours).toBeUndefined();
     expect(metadata.expiresAt).toBeUndefined();

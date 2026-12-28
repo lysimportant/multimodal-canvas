@@ -129,6 +129,7 @@ const thumbnailPaths = new Set([
   `/v1/assets/${image.id}/versions/2/derivatives/thumbnail`,
   `/v1/assets/${image.id}/versions/9/derivatives/thumbnail`,
   `/v1/assets/${mansui.assetId}/versions/4/derivatives/thumbnail`,
+  `/v1/assets/${jar.assetId}/versions/${jar.assetVersion}/derivatives/thumbnail`,
 ]);
 
 /** 构造两张上游图片；节点 6 的标题始终不改名。 */

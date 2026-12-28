@@ -25,6 +25,10 @@ import {
   useState,
   useSyncExternalStore,
   type ComponentProps,
+  type FocusEvent as ReactFocusEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react';
 
@@ -51,6 +55,13 @@ import {
 import { isApiOriginUrl, resolveUploadUrl } from '../upload-utils';
 import { API_BASE_URL } from './contracts';
 import { fetchNodeAssetDownload } from './node-asset-download';
+import {
+  prepareVideoReplay,
+  upstreamUnavailable,
+  videoReplayUrl,
+  warmVideoReplay,
+} from './video-replay';
+import { useDownloadProgress } from './use-download-progress';
 import { AssetShareButton } from './AssetShareButton';
 import { AssetCompression } from './AssetCompression';
 import { formatAssetFileSize } from './asset-file-size';
@@ -67,6 +78,7 @@ import {
 } from './image-thumbnail-cache';
 import { prefetchOriginalImage, useCachedOriginalImage } from './image-original-cache';
 import { useImageThumbnail } from './use-image-thumbnail';
+import { withAssetReadTimeout } from './asset-read-timeout';
 import { useThumbnailVisibility } from './use-thumbnail-visibility';
 import { AudioWaveform } from './AudioWaveform';
 import './artifact-preview.css';
@@ -81,8 +93,12 @@ export type AssetPreviewLoadState = 'loading' | 'ready' | 'error' | 'missing';
 export type AssetPreviewProps = {
   asset: Asset;
   downloadNode?: NodeDownloadContext;
+  /** 画布图片和视频在画面上直接打开预览。 */
+  canvasNode?: boolean;
   /** 视频节点首次播放后显示画布内播放栏。 */
   inlineVideoControls?: boolean;
+  /** 运行结果即使省略了元数据，也按生成视频原画播放。 */
+  preferOriginalVideo?: boolean;
   className?: string;
   interactive?: boolean;
   mode?: AssetPreviewMode;
@@ -90,7 +106,7 @@ export type AssetPreviewProps = {
   thumbnail?: boolean;
   /** 仅画布音频节点启用；资源库和弹窗仍使用原生播放器。 */
   audioWaveform?: boolean;
-  /** 是否允许直接点击图片打开预览；节点应在输入编辑器打开后启用，展开按钮始终可用。 */
+  /** 画布节点在输入编辑器打开后启用画面预览。 */
   mediaClickPreviewEnabled?: boolean;
   /** 覆盖默认点开行为；紧凑缩略图也可打开大图预览。 */
   allowOpen?: boolean;
@@ -108,7 +124,12 @@ type PlaybackTransition = { source: string; currentTime: number; wasPlaying: boo
 
 /** 已授权地址的共享结果；只保存短期签名，不读取或缓存资源内容。 */
 type AssetPlayback = 'preview' | 'original';
-type AssetAccessUrl = { url: string; playback: AssetPlayback; expiresAt?: number };
+type AssetAccessUrl = {
+  url: string;
+  playback: AssetPlayback;
+  expiresAt?: number;
+  previewAvailable?: boolean;
+};
 /** 共享签名请求及其当前消费者；无消费者的未完成请求会被取消。 */
 type AssetAccessUrlEntry = {
   promise: Promise<AssetAccessUrl>;
@@ -122,6 +143,9 @@ type AssetAccessUrlEntry = {
 const ASSET_ACCESS_URL_CACHE_TTL_MS = 30_000;
 const ASSET_ACCESS_URL_EXPIRY_SKEW_MS = 5_000;
 const MAX_ASSET_ACCESS_URL_ENTRIES = 64;
+const ASSET_ACCESS_TIMEOUT_MS = 45_000;
+const VIDEO_ACCESS_TIMEOUT_MS = 12_000;
+const SLOW_IMAGE_PREVIEW_MS = 8_000;
 const assetAccessUrlCache = new Map<string, AssetAccessUrlEntry>();
 let assetAccessUrlGeneration = getAuthSessionGeneration();
 let unsubscribeAssetAccessUrlAuth: (() => void) | undefined;
@@ -223,24 +247,64 @@ function acquireAssetAccessUrl(
       usedAt: now,
       promise: Promise.resolve({ url: '', playback: 'original' }),
     };
-    next.promise = apiFetch(
-      `${API_BASE_URL}/v1/assets/${encodeURIComponent(asset.id)}/access-url`,
-      {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(request.body),
-        signal: next.abort.signal,
-      },
-    )
-      .then(async (response) => {
-        const result = (await response.json().catch(() => ({}))) as {
-          url?: string;
-          expiresAt?: string;
-          playback?: AssetPlayback;
+    next.promise = withAssetReadTimeout(
+      next.abort,
+      asset.mediaType === 'video' ? VIDEO_ACCESS_TIMEOUT_MS : ASSET_ACCESS_TIMEOUT_MS,
+      '产物访问授权超时，请重新加载',
+      async (signal) => {
+        const version = Number(request.body.version);
+        const replayReady =
+          asset.mediaType === 'video' && request.reusable ? prepareVideoReplay() : undefined;
+        const grant = async (body: Record<string, unknown>) => {
+          const response = await apiFetch(
+            `${API_BASE_URL}/v1/assets/${encodeURIComponent(asset.id)}/access-url`,
+            {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(body),
+              signal,
+            },
+          );
+          const result = (await response.json().catch(() => ({}))) as {
+            url?: string;
+            expiresAt?: string;
+            playback?: AssetPlayback;
+            previewAvailable?: boolean;
+            source?: string;
+          };
+          signal.throwIfAborted();
+          if (!response.ok || !result.url)
+            throw new Error(`产物访问授权失败（${response.status}）`);
+          if (generation !== getAuthSessionGeneration())
+            throw new DOMException('产物访问授权已取消', 'AbortError');
+          return { ...result, url: result.url };
         };
-        if (!response.ok || !result.url) throw new Error(`产物访问授权失败（${response.status}）`);
-        if (generation !== getAuthSessionGeneration())
-          throw new DOMException('产物访问授权已取消', 'AbortError');
+        let result = await grant(request.body);
+        // 已失效的同一上游地址不再让播放器经历一次失败，仍为本地复用取得同版授权。
+        if (result.source === 'upstream' && !request.body.mode && upstreamUnavailable(result.url)) {
+          result = await grant({ ...request.body, mode: 'proxy' });
+          if (result.source === 'upstream') throw new Error('无法获得视频代理地址');
+        }
+        let replayUrl: string | undefined;
+        if (replayReady && (await replayReady)) {
+          signal.throwIfAborted();
+          if (generation !== getAuthSessionGeneration())
+            throw new DOMException('产物访问授权已取消', 'AbortError');
+          replayUrl = videoReplayUrl({
+            assetId: asset.id,
+            version,
+            quality: result.playback === 'preview' ? 'preview' : 'original',
+            url: resolveUploadUrl(result.url, API_BASE_URL),
+            expiresAt: Date.parse(result.expiresAt ?? ''),
+            upstream: result.source === 'upstream',
+            sizeBytes: asset.latestVersion && asset.latestVersion !== version ? 0 : asset.sizeBytes,
+          });
+        }
+        // 浏览器不支持隔离转发时，不能把需匿名请求的上游地址直接放进 video 标签。
+        if (result.source === 'upstream' && !replayUrl) {
+          if (!request.body.mode) result = await grant({ ...request.body, mode: 'proxy' });
+          if (result.source === 'upstream') throw new Error('无法获得视频代理地址');
+        }
         const serverExpiresAt = result.expiresAt ? Date.parse(result.expiresAt) : NaN;
         const reusableUntil =
           request.reusable && Number.isFinite(serverExpiresAt)
@@ -251,11 +315,13 @@ function acquireAssetAccessUrl(
             : Date.now();
         next.reusableUntil = reusableUntil;
         return {
-          url: resolveUploadUrl(result.url, API_BASE_URL),
+          url: replayUrl ?? resolveUploadUrl(result.url, API_BASE_URL),
           playback: (result.playback === 'preview' ? 'preview' : 'original') as AssetPlayback,
+          previewAvailable: result.previewAvailable === true,
           ...(Number.isFinite(serverExpiresAt) ? { expiresAt: serverExpiresAt } : {}),
         };
-      })
+      },
+    )
       .catch((error: unknown) => {
         if (assetAccessUrlCache.get(request.key) === next) assetAccessUrlCache.delete(request.key);
         throw error;
@@ -307,6 +373,48 @@ function requiresAssetAuthorization(asset: Asset): boolean {
   return Boolean(readAuthSession()) && isApiAsset(asset);
 }
 
+/** 在播放或预览入口显示交互意图时提前申请同版原画授权。点击前不获取媒体正文。 */
+function useVideoIntent(asset: Asset, enabled: boolean) {
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const lease = useRef<ReturnType<typeof acquireAssetAccessUrl> | undefined>(undefined);
+  const stop = useCallback(() => {
+    clearTimeout(timer.current);
+    timer.current = undefined;
+    lease.current?.release();
+    lease.current = undefined;
+  }, []);
+  useEffect(() => {
+    if (enabled && requiresAssetAuthorization(asset)) warmVideoReplay();
+    return stop;
+  }, [enabled, asset.id, asset.contentUrl, stop]);
+
+  const schedule = () => {
+    if (!enabled || timer.current || lease.current || document.hidden) return;
+    const generation = getAuthSessionGeneration();
+    timer.current = setTimeout(() => {
+      timer.current = undefined;
+      if (
+        document.hidden ||
+        generation !== getAuthSessionGeneration() ||
+        !requiresAssetAuthorization(asset)
+      )
+        return;
+      const request = assetAccessUrlRequest(asset);
+      if (!request.reusable) return;
+      const pending = acquireAssetAccessUrl(asset, request);
+      lease.current = pending;
+      // 等待中真正点击会接管同一请求，游移离开或未点击时释放预备请求。
+      timer.current = setTimeout(stop, 3500);
+      void pending.promise
+        .catch(() => undefined)
+        .finally(() => {
+          if (lease.current === pending) stop();
+        });
+    }, 180);
+  };
+  return { schedule, stop };
+}
+
 /**
  * 申请受保护产物的签名地址；相对签名按 API 地址解析，失败不降级成未鉴权请求。
  * @param asset 需要展示或链接的资源。
@@ -323,6 +431,7 @@ function useAuthenticatedAssetUrl(
 ): {
   url: string;
   playback: AssetPlayback;
+  previewAvailable?: boolean;
   loading: boolean;
   error?: string;
   recover: (mediaErrorCode?: number) => boolean;
@@ -411,15 +520,16 @@ function useAuthenticatedAssetUrl(
   ]);
 
   const current = resolved?.identity === identity ? resolved : undefined;
-  const isExpired = Boolean(
-    protectedAsset &&
-    current?.expiresAt &&
-    current.expiresAt - Date.now() <= ASSET_ACCESS_URL_EXPIRY_SKEW_MS,
-  );
+  const isExpired = () =>
+    Boolean(
+      protectedAsset &&
+      current?.expiresAt &&
+      current.expiresAt - Date.now() <= ASSET_ACCESS_URL_EXPIRY_SKEW_MS,
+    );
 
   /** 若签名已过期或临近过期，废弃旧授权并重新签发；未过期时不做任何网络请求。 */
   const refreshIfExpired = (): boolean => {
-    if (!isExpired) return false;
+    if (!isExpired()) return false;
     invalidateAssetAccessUrl(request.key);
     setRefreshNonce((value) => value + 1);
     return true;
@@ -428,7 +538,7 @@ function useAuthenticatedAssetUrl(
   /** 签名已过期时允许反复续签；未过期错误仍沿用单次代理回退策略。 */
   const recover = (mediaErrorCode?: number): boolean => {
     if (!protectedAsset || mediaErrorCode === 1 || mediaErrorCode === 3) return false;
-    if (isExpired) {
+    if (isExpired()) {
       invalidateAssetAccessUrl(request.key);
       setRefreshNonce((value) => value + 1);
       return true;
@@ -473,7 +583,9 @@ function useAuthenticatedAssetUrl(
 export function AssetPreview({
   asset,
   downloadNode,
+  canvasNode = false,
   inlineVideoControls = false,
+  preferOriginalVideo = false,
   className = '',
   interactive = false,
   mode,
@@ -529,9 +641,11 @@ export function AssetPreview({
   if (access.loading || ('error' in access && access.error)) {
     return (
       <ArtifactState
+        key={`${asset.id}:${asset.contentUrl}:${asset.latestVersion}:${reloadKey}`}
         className={className}
         state={access.loading ? 'loading' : 'error'}
         message={access.loading ? '正在读取产物…' : access.error!}
+        onSlowImageRetry={kind === 'image' && previewMode === 'content' ? retry : undefined}
         {...(!access.loading && previewMode === 'content'
           ? { actionLabel: '重新加载', onAction: retry }
           : {})}
@@ -595,7 +709,9 @@ export function AssetPreview({
       key={`${asset.id}:${kind === 'video' ? asset.contentUrl : src}:${asset.latestVersion}:${reloadKey}:${kind === 'video' ? getAuthSessionGeneration() : 0}`}
       asset={asset}
       downloadNode={downloadNode}
+      canvasNode={canvasNode}
       inlineVideoControls={inlineVideoControls}
+      preferOriginalVideo={preferOriginalVideo || asset.metadata?.generated === true}
       kind={kind}
       src={src}
       isThumbnail={!!thumbnailSource}
@@ -998,6 +1114,7 @@ export type AssetViewerDialogProps = {
   downloadNode?: NodeDownloadContext;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onCloseAutoFocus?: ComponentProps<typeof DialogContent>['onCloseAutoFocus'];
   /** 原图尺寸就绪通知；不能用展示缩略图的尺寸代替。 */
   onNaturalSize?: (width: number, height: number) => void;
   /** 已解析的原文件地址；不得传入展示缩略图。 */
@@ -1155,6 +1272,7 @@ export function AssetViewerDialog({
   downloadNode,
   open,
   onOpenChange,
+  onCloseAutoFocus,
   src,
   placeholderSrc,
   sharedVideo,
@@ -1172,14 +1290,26 @@ export function AssetViewerDialog({
   const kind = resolveArtifactKind(asset);
   const [reloadKey, setReloadKey] = useState(0);
   const borrowedVideo = open && !reloadKey ? sharedVideo : undefined;
-  const [localPlayback, setLocalPlayback] = useState<VideoPlaybackMode>('preview');
-  const [localPreviewAvailable, setLocalPreviewAvailable] = useState(false);
+  const generated = asset.mediaType === 'video' && asset.metadata?.generated === true;
+  const videoIdentity =
+    kind === 'video' && isApiAsset(asset)
+      ? JSON.stringify([
+          asset.id,
+          asset.latestVersion,
+          asset.contentUrl,
+          getAuthSessionGeneration(),
+        ])
+      : '';
+  const [choice, setChoice] = useState<{ identity: string; playback: VideoPlaybackMode }>();
+  const localPlayback =
+    choice?.identity === videoIdentity ? choice.playback : generated ? 'original' : 'preview';
+  const [previewIdentity, setPreviewIdentity] = useState<string>();
   const [localSwitchingPlayback, setLocalSwitchingPlayback] = useState(false);
   const selectedPlayback = onPlaybackChange ? (controlledPlayback ?? 'preview') : localPlayback;
   const [activeAccess, setActiveAccess] = useState<{ url: string; playback: VideoPlaybackMode }>();
   const cachedVideo = useCachedVideoPreview(
     asset,
-    open && !borrowedVideo && kind === 'video' && selectedPlayback === 'original',
+    open && !borrowedVideo && !generated && kind === 'video' && selectedPlayback === 'original',
     reloadKey,
   );
   const cachedImage = useCachedOriginalImage(asset, open && kind === 'image', reloadKey);
@@ -1235,7 +1365,9 @@ export function AssetViewerDialog({
       : activeAccess?.url === resolvedSrc
         ? activeAccess.playback
         : access.playback;
-  const canSwitchPlayback = onPlaybackChange ? controlledCanSwitchPlayback : localPreviewAvailable;
+  const canSwitchPlayback = onPlaybackChange
+    ? controlledCanSwitchPlayback
+    : previewIdentity === videoIdentity;
   const playbackSwitchPending = onPlaybackChange
     ? controlledPlaybackPending
     : access.loading || cachedVideo.loading;
@@ -1243,23 +1375,26 @@ export function AssetViewerDialog({
     if (onPlaybackChange) onPlaybackChange(next);
     else {
       setLocalSwitchingPlayback(true);
-      setLocalPlayback(next);
+      setChoice({ identity: videoIdentity, playback: next });
     }
   };
   useEffect(() => {
-    if (!onPlaybackChange && access.playback === 'preview') setLocalPreviewAvailable(true);
+    if (!onPlaybackChange && (access.playback === 'preview' || access.previewAvailable))
+      setPreviewIdentity(videoIdentity);
     if (!onPlaybackChange && access.error && resolvedSrc && actualPlayback !== selectedPlayback)
-      setLocalPlayback(actualPlayback);
+      setChoice({ identity: videoIdentity, playback: actualPlayback });
   }, [
     access.error,
     access.loading,
     access.playback,
+    access.previewAvailable,
     actualPlayback,
     cachedVideo.url,
     onPlaybackChange,
     open,
     resolvedSrc,
     selectedPlayback,
+    videoIdentity,
   ]);
   const retry = () => setReloadKey((current) => current + 1);
   const viewerTitleId = useId();
@@ -1269,6 +1404,7 @@ export function AssetViewerDialog({
   /** 请求按原文件版本隔离，不随预览签名地址刷新而重新下载。 */
   const downloadAbort = useRef<AbortController | null>(null);
   const [isDownloading, setIsDownloading] = useState(false);
+  const downloadProgress = useDownloadProgress();
   const [downloadError, setDownloadError] = useState<string | null>(null);
   /** 图片铺满仅改变对话框，不触发节点尺寸或资源数据更新。 */
   const [imageExpanded, setImageExpanded] = useState(false);
@@ -1329,7 +1465,15 @@ export function AssetViewerDialog({
     setIsDownloading(true);
     setDownloadError(null);
     try {
-      const download = await fetchNodeAssetDownload(asset, abort.signal);
+      const download =
+        asset.mediaType === 'video'
+          ? await fetchNodeAssetDownload(
+              asset,
+              abort.signal,
+              undefined,
+              downloadProgress.start(abort.signal),
+            )
+          : await fetchNodeAssetDownload(asset, abort.signal);
       if (!abort.signal.aborted) {
         downloadProjectExport(downloadNode ? { ...download, node: downloadNode } : download);
       }
@@ -1376,6 +1520,7 @@ export function AssetViewerDialog({
             padding: '12px 12px 16px',
           }}
           aria-labelledby={viewerTitleId}
+          onCloseAutoFocus={onCloseAutoFocus}
           onKeyDown={(event) => {
             if (borrowedVideo && event.key === 'Escape' && !document.fullscreenElement) {
               event.preventDefault();
@@ -1437,7 +1582,7 @@ export function AssetViewerDialog({
                     <Download size={16} aria-hidden="true" />
                   )}
                   <span role={isDownloading ? 'status' : undefined}>
-                    {isDownloading ? '下载中…' : '下载原文件'}
+                    {isDownloading ? (downloadProgress.label ?? '下载中…') : '下载原文件'}
                   </span>
                 </Button>
               )}
@@ -1608,10 +1753,28 @@ export function AssetViewerDialog({
  * 节点内图片/视频默认可拖拽；预览改为页内 Dialog，不再打开新标签页。
  * 音频只在播放控件上隔离拖动，外围留白仍可移动节点。
  */
+type PreviewMediaElement = HTMLImageElement | HTMLVideoElement;
+type PreviewPress = {
+  enabled: boolean;
+  released: boolean;
+  pointerId: number;
+  x: number;
+  y: number;
+};
+const MEDIA_PREVIEW_MOVE_TOLERANCE = 4;
+
+function hasPreviewModifier(
+  event: Pick<ReactMouseEvent, 'altKey' | 'ctrlKey' | 'metaKey' | 'shiftKey'>,
+) {
+  return event.altKey || event.ctrlKey || event.metaKey || event.shiftKey;
+}
+
 function MediaArtifactPreview({
   asset,
   downloadNode,
+  canvasNode,
   inlineVideoControls,
+  preferOriginalVideo,
   kind,
   src,
   isThumbnail = false,
@@ -1629,7 +1792,9 @@ function MediaArtifactPreview({
 }: {
   asset: Asset;
   downloadNode?: NodeDownloadContext;
+  canvasNode: boolean;
   inlineVideoControls: boolean;
+  preferOriginalVideo: boolean;
   kind: 'image' | 'video' | 'audio';
   src: string;
   isThumbnail?: boolean;
@@ -1651,8 +1816,12 @@ function MediaArtifactPreview({
   const [viewerOpen, setViewerOpen] = useState(false);
   const [videoPlaying, setVideoPlaying] = useState(false);
   const [videoStarted, setVideoStarted] = useState(false);
+  const [videoWaiting, setVideoWaiting] = useState(false);
+  const clickedAt = useRef<number | undefined>(undefined);
   const [requested, setRequested] = useState(false);
-  const [selectedPlayback, setSelectedPlayback] = useState<VideoPlaybackMode>('preview');
+  const [selectedPlayback, setSelectedPlayback] = useState<VideoPlaybackMode>(() =>
+    preferOriginalVideo ? 'original' : 'preview',
+  );
   const [previewAvailable, setPreviewAvailable] = useState(false);
   const [switchingPlayback, setSwitchingPlayback] = useState(false);
   const [playbackTransition, setPlaybackTransition] = useState<PlaybackTransition>();
@@ -1662,7 +1831,7 @@ function MediaArtifactPreview({
   const poster = useImageThumbnail(deferVideo && visible ? getVideoPosterSource(asset) : null, 0);
   const cached = useCachedVideoPreview(
     asset,
-    videoRequested && selectedPlayback === 'original',
+    videoRequested && !preferOriginalVideo && selectedPlayback === 'original',
     attempt,
   );
   const streamEnabled = videoRequested && !cached.loading && !cached.url;
@@ -1672,6 +1841,10 @@ function MediaArtifactPreview({
     streamEnabled,
     selectedPlayback,
     switchingPlayback,
+  );
+  const intent = useVideoIntent(
+    asset,
+    kind === 'video' && preferOriginalVideo && deferVideo && visible && !videoRequested,
   );
   useEffect(() => {
     if (cached.url) {
@@ -1739,7 +1912,7 @@ function MediaArtifactPreview({
     setSelectedPlayback(next);
   };
   useEffect(() => {
-    if (stream.playback === 'preview') setPreviewAvailable(true);
+    if (stream.playback === 'preview' || stream.previewAvailable) setPreviewAvailable(true);
     if (switchingPlayback && stream.error && streamUrl && actualPlayback !== selectedPlayback) {
       setPlaybackError(`视频画质切换失败：${stream.error}`);
       setSelectedPlayback(actualPlayback);
@@ -1751,6 +1924,7 @@ function MediaArtifactPreview({
     selectedPlayback,
     stream.error,
     stream.playback,
+    stream.previewAvailable,
     streamUrl,
     switchingPlayback,
   ]);
@@ -1759,6 +1933,8 @@ function MediaArtifactPreview({
     if (!video || kind !== 'video') return;
     const pause = () => {
       pendingPlay.current = false;
+      clickedAt.current = undefined;
+      setVideoWaiting(false);
       video.pause();
     };
     const pauseIfHidden = () => {
@@ -1780,7 +1956,7 @@ function MediaArtifactPreview({
     };
   }, [viewerOpen, kind, deferVideo, failedInline]);
   /** 记录按下时是否已打开节点编辑器，避免选中节点的同步更新吞掉第一次点击。 */
-  const previewGestureEnabled = useRef<boolean | null>(null);
+  const previewPress = useRef<PreviewPress | null>(null);
   /** 播放策略或解码器拒绝播放时保留原因，并允许用户再次尝试。 */
   const [playbackError, setPlaybackError] = useState<string>();
 
@@ -1801,19 +1977,39 @@ function MediaArtifactPreview({
   useReportLoadState(streamError ? 'error' : loadState, onLoadStateChange);
 
   const canPreviewInDialog = allowOpen && (kind === 'image' || kind === 'video');
+  const canvasMedia = canvasNode && (kind === 'image' || kind === 'video');
+  const canActivateMedia = canPreviewInDialog && !viewerOpen && (canvasMedia || kind === 'image');
+  const keyboardPreview = canvasMedia && canActivateMedia && mediaClickPreviewEnabled;
+  const previewName = `预览${mediaKindLabel(kind)}：${asset.name}`;
   const showInlineControls = controls && !canPreviewInDialog;
   /** 节点内视频用自定义播放按钮，避免原生控件挡住拖拽。 */
   const useNativeVideoControls = kind === 'video' && controls && !canPreviewInDialog;
-  const mediaClassName = `asset-preview-${kind} artifact-preview-media ${className}`;
+  const mediaClassName = `asset-preview-${kind} artifact-preview-media ${className}${canvasMedia ? ' artifact-preview-node-media' : ''}`;
   const markReady = () => setLoadState('ready');
   const markError = (mediaErrorCode?: number) => {
     const recovering = (kind === 'video' ? stream.recover : onMediaError)?.(mediaErrorCode);
-    if (!recovering) setLoadState('error');
-    else if (kind === 'video' && (!deferVideo || visible) && !document.hidden)
-      pendingPlay.current = requested;
+    if (!recovering) {
+      setLoadState('error');
+      setVideoWaiting(false);
+    } else if (kind === 'video' && (!deferVideo || visible) && !document.hidden) {
+      const current = videoRef.current;
+      if (current && current.currentTime > 0 && !current.ended) {
+        setPlaybackTransition({
+          source: current.getAttribute('src') ?? '',
+          currentTime: current.currentTime,
+          wasPlaying: false,
+        });
+      }
+      // 已暂停的视频只恢复位置。首帧之前失败时仍保留首次点击的播放意图。
+      pendingPlay.current =
+        requested && (videoPlaying || videoWaiting || clickedAt.current !== undefined);
+      setVideoWaiting(pendingPlay.current);
+    }
   };
   const retryVideo = () => {
     pendingPlay.current = !viewerOpen;
+    setVideoWaiting(!viewerOpen);
+    clickedAt.current = performance.now();
     setRequested(true);
     setLoadState('ready');
     setPlaybackTransition(undefined);
@@ -1824,6 +2020,9 @@ function MediaArtifactPreview({
     const video = videoRef.current;
     if (!video) return;
     if (!streamUrl) {
+      if (pendingPlay.current) return;
+      clickedAt.current = performance.now();
+      setVideoWaiting(true);
       pendingPlay.current = true;
       setRequested(true);
       return;
@@ -1831,7 +2030,13 @@ function MediaArtifactPreview({
     setRequested(true);
     const replay = inlineVideoControls && video.ended;
     if (video.paused || replay) {
+      clickedAt.current ??= performance.now();
+      setVideoWaiting(video.readyState < 3 || replay);
       setPlaybackError(undefined);
+      if (replay && stream.refreshIfExpired()) {
+        pendingPlay.current = true;
+        return;
+      }
       if (replay) {
         try {
           video.currentTime = 0;
@@ -1849,6 +2054,8 @@ function MediaArtifactPreview({
         )
           return;
         const detail = reason instanceof Error ? reason.message : '浏览器未能开始播放';
+        clickedAt.current = undefined;
+        setVideoWaiting(false);
         setPlaybackError(`视频播放失败：${detail}。请点击播放按钮重试。`);
       });
     } else {
@@ -1860,18 +2067,103 @@ function MediaArtifactPreview({
     pendingPlay.current = false;
     if (!document.hidden) toggleVideoPlayback();
   }, [streamUrl, viewerOpen]);
-  useEffect(() => {
-    if (kind !== 'image' || !mediaClickPreviewEnabled) return;
-    prefetchOriginalImage(resolveOriginalImageAsset(asset));
-  }, [asset, kind, mediaClickPreviewEnabled]);
   const openViewer = (event: { preventDefault(): void; stopPropagation(): void }) => {
     event.preventDefault();
     event.stopPropagation();
     pendingPlay.current = false;
+    setVideoWaiting(false);
+    clickedAt.current = undefined;
     focusInlinePlayback.current = false;
     if (kind === 'video') setRequested(true);
     setViewerOpen(true);
   };
+  const trackMediaPress = (event: ReactPointerEvent<PreviewMediaElement>) => {
+    const press = previewPress.current;
+    if (!press || press.released) return;
+    if (
+      event.pointerId !== press.pointerId ||
+      hasPreviewModifier(event) ||
+      Math.hypot(event.clientX - press.x, event.clientY - press.y) > MEDIA_PREVIEW_MOVE_TOLERANCE
+    ) {
+      press.enabled = false;
+    }
+    if (event.type === 'pointerup') press.released = true;
+  };
+  const cancelMediaPress = () => {
+    if (previewPress.current) previewPress.current.enabled = false;
+  };
+  const prefetchMedia = () => {
+    if (!mediaClickPreviewEnabled) return;
+    if (kind === 'image' && isThumbnail) prefetchOriginalImage(resolveOriginalImageAsset(asset));
+    intent.schedule();
+  };
+  const mediaPreviewProps = canActivateMedia
+    ? {
+        ...(keyboardPreview
+          ? {
+              role: 'button',
+              tabIndex: 0,
+              'aria-haspopup': 'dialog' as const,
+              'aria-label': previewName,
+              onKeyDown: (event: ReactKeyboardEvent<PreviewMediaElement>) => {
+                if (
+                  !event.repeat &&
+                  !hasPreviewModifier(event) &&
+                  (event.key === 'Enter' || event.key === ' ')
+                ) {
+                  openViewer(event);
+                }
+              },
+              onFocus: (event: ReactFocusEvent<PreviewMediaElement>) => {
+                if (event.currentTarget.matches(':focus-visible')) prefetchMedia();
+              },
+              onBlur: intent.stop,
+            }
+          : {}),
+        onPointerDown: (event: ReactPointerEvent<PreviewMediaElement>) => {
+          previewPress.current = {
+            enabled:
+              mediaClickPreviewEnabled &&
+              (!canvasMedia ||
+                (event.button === 0 && event.isPrimary !== false && !hasPreviewModifier(event))),
+            released: false,
+            pointerId: event.pointerId,
+            x: event.clientX,
+            y: event.clientY,
+          };
+        },
+        onPointerCancel: () => {
+          if (canvasMedia) cancelMediaPress();
+          else previewPress.current = null;
+        },
+        onPointerMove: canvasMedia ? trackMediaPress : undefined,
+        onPointerUp: canvasMedia ? trackMediaPress : undefined,
+        onPointerEnter: canvasMedia
+          ? (event: ReactPointerEvent<PreviewMediaElement>) => {
+              if (event.pointerType === 'mouse') prefetchMedia();
+            }
+          : undefined,
+        onPointerLeave: canvasMedia
+          ? () => {
+              // 触屏先抬起并离开画面，随后才触发 click。
+              if (!previewPress.current?.released) cancelMediaPress();
+              intent.stop();
+            }
+          : undefined,
+        onClick: (event: ReactMouseEvent<PreviewMediaElement>) => {
+          const press = previewPress.current;
+          previewPress.current = null;
+          const enabled = press?.enabled ?? mediaClickPreviewEnabled;
+          if (!enabled) return;
+          if (
+            canvasMedia &&
+            (!mediaClickPreviewEnabled || hasPreviewModifier(event) || (!press && event.detail > 0))
+          )
+            return;
+          openViewer(event);
+        },
+      }
+    : undefined;
   const media =
     kind === 'image' ? (
       <img
@@ -1888,21 +2180,7 @@ function MediaArtifactPreview({
             onNaturalSize?.(event.currentTarget.naturalWidth, event.currentTarget.naturalHeight);
         }}
         onError={() => markError()}
-        onPointerDown={() => {
-          previewGestureEnabled.current = mediaClickPreviewEnabled;
-        }}
-        onPointerCancel={() => {
-          previewGestureEnabled.current = null;
-        }}
-        onClick={
-          canPreviewInDialog
-            ? (event) => {
-                const enabled = previewGestureEnabled.current ?? mediaClickPreviewEnabled;
-                previewGestureEnabled.current = null;
-                if (enabled) openViewer(event);
-              }
-            : undefined
-        }
+        {...mediaPreviewProps}
       />
     ) : kind === 'video' ? (
       <video
@@ -1915,6 +2193,7 @@ function MediaArtifactPreview({
         controls={useNativeVideoControls && Boolean(streamUrl)}
         draggable={false}
         playsInline
+        {...mediaPreviewProps}
         onLoadedMetadata={(event) => {
           markReady();
           const transition = playbackTransition;
@@ -1942,6 +2221,21 @@ function MediaArtifactPreview({
         onError={(event) => {
           if (!viewerOpen && streamUrl) markError(event.currentTarget.error?.code);
         }}
+        onWaiting={(event) => {
+          if (!viewerOpen && !event.currentTarget.paused) setVideoWaiting(true);
+        }}
+        onPlaying={() => {
+          setVideoWaiting(false);
+          const start = clickedAt.current;
+          clickedAt.current = undefined;
+          if (start === undefined) return;
+          try {
+            performance.clearMeasures('canvas.video.click-to-playing');
+            performance.measure('canvas.video.click-to-playing', { start });
+          } catch {
+            // 性能面板不可用时不影响播放。
+          }
+        }}
         onPlay={() => {
           setRequested(true);
           setVideoPlaying(true);
@@ -1951,8 +2245,17 @@ function MediaArtifactPreview({
             setVideoStarted(true);
           }
         }}
-        onPause={() => setVideoPlaying(false)}
-        onEnded={() => setVideoPlaying(false)}
+        onPause={() => {
+          setVideoPlaying(false);
+          if (!pendingPlay.current) {
+            setVideoWaiting(false);
+            clickedAt.current = undefined;
+          }
+        }}
+        onEnded={() => {
+          setVideoPlaying(false);
+          setVideoWaiting(false);
+        }}
       />
     ) : audioWaveform ? (
       <CanvasAudioPlayer
@@ -2000,6 +2303,7 @@ function MediaArtifactPreview({
 
   const showNodeVideoControls =
     kind === 'video' && inlineVideoControls && videoStarted && !viewerOpen && loadState === 'ready';
+  const showVideoWait = kind === 'video' && !viewerOpen && videoWaiting && !playbackError;
   const qualityButton = kind === 'video' && previewAvailable && !viewerOpen && (
     <Button
       type="button"
@@ -2019,15 +2323,22 @@ function MediaArtifactPreview({
           : '轻量'}
     </Button>
   );
-  const expandButton = canPreviewInDialog && (
+  const expandButton = canPreviewInDialog && !canvasMedia && (
     <Button
       type="button"
       className="artifact-preview-open-button nodrag nopan nowheel"
-      aria-label={`预览${mediaKindLabel(kind)}：${asset.name}`}
+      aria-label={previewName}
       title={`预览${mediaKindLabel(kind)}`}
-      onPointerEnter={() => {
-        if (kind === 'image') prefetchOriginalImage(resolveOriginalImageAsset(asset));
+      onPointerEnter={(event) => {
+        if (kind === 'image' && isThumbnail)
+          prefetchOriginalImage(resolveOriginalImageAsset(asset));
+        if (event.pointerType === 'mouse') intent.schedule();
       }}
+      onPointerLeave={intent.stop}
+      onFocus={(event) => {
+        if (event.currentTarget.matches(':focus-visible')) intent.schedule();
+      }}
+      onBlur={intent.stop}
       onPointerDown={(event) => event.stopPropagation()}
       onClick={openViewer}
     >
@@ -2057,10 +2368,19 @@ function MediaArtifactPreview({
             className="artifact-preview-play-button nodrag nopan nowheel"
             aria-label="播放视频"
             title="播放视频"
+            aria-busy={showVideoWait}
+            onPointerEnter={(event) => {
+              if (event.pointerType === 'mouse') intent.schedule();
+            }}
+            onPointerLeave={intent.stop}
+            onFocus={(event) => {
+              if (event.currentTarget.matches(':focus-visible')) intent.schedule();
+            }}
+            onBlur={intent.stop}
             onPointerDown={(event) => event.stopPropagation()}
             onClick={(event) => {
               event.stopPropagation();
-              toggleVideoPlayback();
+              if (!showVideoWait) toggleVideoPlayback();
             }}
           >
             <span aria-hidden="true" className="artifact-preview-play-icon" />
@@ -2093,6 +2413,16 @@ function MediaArtifactPreview({
             if (!open && kind === 'video' && videoRef.current?.error) setLoadState('error');
             setViewerOpen(open);
           }}
+          onCloseAutoFocus={
+            canvasMedia && mediaClickPreviewEnabled
+              ? (event) => {
+                  const media = kind === 'image' ? imageRef.current : videoRef.current;
+                  if (!media?.isConnected) return;
+                  event.preventDefault();
+                  media.focus({ preventScroll: true });
+                }
+              : undefined
+          }
           onSharedVideoRetry={retryVideo}
           onSharedVideoError={stream.recover}
           onSharedVideoRefreshExpired={stream.refreshIfExpired}
@@ -2107,7 +2437,13 @@ function MediaArtifactPreview({
           onNaturalSize={onNaturalSize}
         />
       )}
-      {(loadState === 'loading' || (!viewerOpen && videoRequested && !streamUrl)) && (
+      {showVideoWait && (
+        <span className="artifact-video-wait" role="status" aria-live="polite">
+          <LoaderCircle className="spin" size={15} aria-hidden="true" />
+          <span>{videoStarted ? '正在缓冲…' : '正在加载视频…'}</span>
+        </span>
+      )}
+      {loadState === 'loading' && kind !== 'video' && (
         <span className="artifact-preview-loading" aria-live="polite">
           <LoaderCircle className="spin" size={16} aria-hidden="true" />
           正在加载{mediaKindLabel(kind)}…
@@ -2203,6 +2539,7 @@ function ArtifactState({
   message,
   actionLabel,
   onAction,
+  onSlowImageRetry,
   onLoadStateChange,
 }: {
   className?: string;
@@ -2210,9 +2547,17 @@ function ArtifactState({
   message: string;
   actionLabel?: string;
   onAction?: () => void;
+  onSlowImageRetry?: () => void;
   onLoadStateChange?: (state: AssetPreviewLoadState) => void;
 }) {
   useReportLoadState(state, onLoadStateChange);
+  const [slow, setSlow] = useState(false);
+  const watchImage = state === 'loading' && Boolean(onSlowImageRetry);
+  useEffect(() => {
+    if (!watchImage) return;
+    const timer = setTimeout(() => setSlow(true), SLOW_IMAGE_PREVIEW_MS);
+    return () => clearTimeout(timer);
+  }, [watchImage]);
   if (state === 'loading') {
     return (
       <div
@@ -2220,7 +2565,23 @@ function ArtifactState({
         role="status"
       >
         <LoaderCircle className="spin" size={18} aria-hidden="true" />
-        <span>{message}</span>
+        {slow && onSlowImageRetry ? (
+          <>
+            <span>图片仍在加载，可继续等待或下载原图</span>
+            <AntdButton
+              className="artifact-preview-retry nodrag nopan"
+              icon={<RefreshCw size={14} aria-hidden="true" />}
+              onClick={(event) => {
+                event.stopPropagation();
+                onSlowImageRetry();
+              }}
+            >
+              重新加载预览
+            </AntdButton>
+          </>
+        ) : (
+          <span>{message}</span>
+        )}
       </div>
     );
   }

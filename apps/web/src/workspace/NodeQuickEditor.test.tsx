@@ -65,6 +65,23 @@ function render(...args: Parameters<typeof renderRaw>) {
   };
 }
 
+/** 只切换画布的手机断点，保留其他组件的媒体查询。 */
+function setMobileViewport(mobile: boolean) {
+  const matchMedia = window.matchMedia?.bind(window);
+  vi.stubGlobal('matchMedia', (media: string) =>
+    media !== '(max-width: 600px)' && matchMedia
+      ? matchMedia(media)
+      : {
+          matches: mobile && media === '(max-width: 600px)',
+          media,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+        },
+  );
+}
+
 /** 真实 Select 把选项放入 portal；按 aria-controls 查询与字段关联的列表。 */
 function selectPopup(group: HTMLElement) {
   const trigger = within(group).getByRole('combobox');
@@ -353,8 +370,8 @@ describe('NodeQuickEditor', () => {
           : document.body;
       const stop = within(root).getByRole('button', { name: '停止生成' });
       expect(stop).toBeEnabled();
-      expect(stop).toHaveAttribute(
-        'title',
+      await user.hover(stop);
+      expect(await screen.findByRole('tooltip')).toHaveTextContent(
         '仅在请求尚未发送到上游时停止；已受理的视频会继续等待终态',
       );
       await user.click(stop);
@@ -439,8 +456,10 @@ describe('NodeQuickEditor', () => {
   });
 
   it.each(['快捷', '完整'] as const)(
-    '%s编辑器引用行空白不代点按钮，三个入口保持独立',
+    '手机端%s编辑器引用行空白不代点按钮，三个入口保持独立',
     async (presentation) => {
+      setMobileViewport(true);
+      vi.stubGlobal('isSecureContext', false);
       const user = userEvent.setup();
       const inputs = makeProps({
         onUploadResource: vi.fn(),
@@ -463,7 +482,7 @@ describe('NodeQuickEditor', () => {
         await user.click(prompt);
         expect(openFile).not.toHaveBeenCalled();
         expect(inputs.onReferencePickToggle).not.toHaveBeenCalled();
-        expect(screen.queryByRole('dialog', { name: '拍照' })).not.toBeInTheDocument();
+        expect(screen.queryByRole('dialog', { name: '相机权限提示' })).not.toBeInTheDocument();
         await waitFor(() =>
           expect(within(prompt).getByRole('textbox', { name: '提示词' })).toBeVisible(),
         );
@@ -475,9 +494,12 @@ describe('NodeQuickEditor', () => {
         await user.click(within(resources).getByRole('button', { name: '上传本地文件' }));
         expect(openFile).toHaveBeenCalledOnce();
         expect(inputs.onReferencePickToggle).not.toHaveBeenCalled();
-        expect(screen.queryByRole('dialog', { name: '拍照' })).not.toBeInTheDocument();
+        expect(screen.queryByRole('dialog', { name: '相机权限提示' })).not.toBeInTheDocument();
         await user.click(within(resources).getByRole('button', { name: '关闭参考资料选择' }));
         await user.click(within(strip).getByRole('button', { name: '拍照引用' }));
+        const permission = await screen.findByRole('dialog', { name: '相机权限提示' });
+        expect(screen.queryByRole('dialog', { name: '拍照' })).not.toBeInTheDocument();
+        await user.click(within(permission).getByRole('button', { name: '确认打开' }));
         const camera = await screen.findByRole('dialog', { name: '拍照' });
         expect(openFile).toHaveBeenCalledOnce();
         expect(inputs.onReferencePickToggle).not.toHaveBeenCalled();
@@ -494,28 +516,38 @@ describe('NodeQuickEditor', () => {
   );
 
   it.each(['text', 'image', 'audio', 'video'] as const)(
-    '%s 的素材节点和生成节点在快捷与完整编辑器内都显示资料及拍照入口',
+    '%s 的素材和生成节点在快捷与完整编辑器内都提供资料入口，仅手机显示拍照入口',
     async (mediaType) => {
-      for (const mode of ['source', 'generate'] as const) {
-        const node: AssetFlowNode = {
-          ...imageNode,
-          type: mediaType,
-          data: { ...imageNode.data, mediaType, mode },
-        };
-        const props = makeProps({
-          node,
-          onUploadResource: vi.fn(),
-          onReferencePickToggle: vi.fn(),
-        });
-        const view = renderRaw(<NodeQuickEditor {...props} />);
-        expect(screen.getByRole('button', { name: '添加参考资料' })).toBeEnabled();
-        expect(screen.getByRole('button', { name: '拍照引用' })).toBeEnabled();
-        fireEvent.click(screen.getByRole('button', { name: '打开完整编辑器' }));
-        const dialog = await screen.findByRole('dialog', { name: node.data.label + ' · 编辑设置' });
-        expect(within(dialog).getByRole('button', { name: '拍照引用' })).toBeEnabled();
-        fireEvent.click(within(dialog).getByRole('button', { name: '添加参考资料' }));
-        expect(props.onReferencePickToggle).toHaveBeenCalledOnce();
-        view.unmount();
+      for (const mobile of [true, false]) {
+        setMobileViewport(mobile);
+        for (const mode of ['source', 'generate'] as const) {
+          const node: AssetFlowNode = {
+            ...imageNode,
+            type: mediaType,
+            data: { ...imageNode.data, mediaType, mode },
+          };
+          const props = makeProps({
+            node,
+            onUploadResource: vi.fn(),
+            onReferencePickToggle: vi.fn(),
+          });
+          const view = renderRaw(<NodeQuickEditor {...props} />);
+          const expectReferenceActions = (root: HTMLElement) => {
+            expect(within(root).getByRole('button', { name: '添加参考资料' })).toBeEnabled();
+            const camera = within(root).queryByRole('button', { name: '拍照引用' });
+            if (mobile) expect(camera).toBeEnabled();
+            else expect(camera).not.toBeInTheDocument();
+          };
+          expectReferenceActions(view.container);
+          fireEvent.click(screen.getByRole('button', { name: '打开完整编辑器' }));
+          const dialog = await screen.findByRole('dialog', {
+            name: node.data.label + ' · 编辑设置',
+          });
+          expectReferenceActions(dialog);
+          fireEvent.click(within(dialog).getByRole('button', { name: '添加参考资料' }));
+          expect(props.onReferencePickToggle).toHaveBeenCalledOnce();
+          view.unmount();
+        }
       }
     },
   );
@@ -1144,11 +1176,11 @@ describe('NodeQuickEditor', () => {
     const dialog = screen.getByRole('dialog', { name: '短视频复刻' });
     expect(within(dialog).queryByRole('button', { name: 'Skill 配置' })).not.toBeInTheDocument();
     expect(within(dialog).queryByRole('combobox', { name: /^生成数量/ })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '生成' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: '生成' })).toHaveAttribute(
-      'title',
-      '请先分析整条参考视频',
-    );
+    const run = screen.getByRole('button', { name: '生成' });
+    expect(run).toBeDisabled();
+    await user.hover(run);
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('请先分析整条参考视频');
+    await user.unhover(run);
     expect(within(dialog).getByRole('button', { name: '整理为中文分镜' })).toBeDisabled();
     expect(within(dialog).getByRole('status')).toHaveTextContent('请先分析整条参考视频');
     const group = screen.getByText('视频生成模型').parentElement as HTMLElement;
@@ -1483,8 +1515,18 @@ describe('NodeQuickEditor', () => {
     });
   });
 
-  it('复刻冻结来源无匹配元数据时采用播放器实际尺寸，保留用户时长且不自动生成', () => {
-    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response('{}'));
+  it('复刻冻结来源无匹配元数据时采用播放器实际尺寸，保留用户时长且不自动生成', async () => {
+    persistAuthSession({
+      user: { id: 'frozen-editor-user', role: 'user', createdAt: '2026-01-01' },
+    });
+    const signedUrl = 'https://media.example.test/frozen-video-v1.mp4';
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async (url) =>
+        String(url).endsWith('/access-url')
+          ? Response.json({ url: signedUrl, playback: 'preview' })
+          : Response.json({}),
+      );
     vi.stubGlobal('fetch', fetcher);
     const inputs = makeProps({
       projectId: 'project-a',
@@ -1519,10 +1561,17 @@ describe('NodeQuickEditor', () => {
     });
     renderRaw(<NodeQuickEditor {...inputs} recreationDialogOpen />);
     const video = screen.getByRole('region', { name: '原视频与分析' }).querySelector('video')!;
-    expect(video).toHaveAttribute(
-      'src',
-      'http://localhost:3000/v1/assets/source-video/versions/1/content',
-    );
+    expect(video).not.toHaveAttribute('src');
+    await waitFor(() => expect(video).toHaveAttribute('src', signedUrl));
+    expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith('/access-url'))).toEqual([
+      [
+        'http://localhost:3000/v1/assets/source-video/access-url',
+        expect.objectContaining({
+          credentials: 'include',
+          body: JSON.stringify({ version: 1, playback: 'preview' }),
+        }),
+      ],
+    ]);
     expect(inputs.onParametersChange).not.toHaveBeenCalled();
     Object.defineProperties(video, {
       videoWidth: { value: 960, configurable: true },
@@ -1552,7 +1601,7 @@ describe('NodeQuickEditor', () => {
     expect(props.onGenerationCountChange).not.toHaveBeenCalled();
   });
 
-  it('生成按钮积分按图片模型分组、档位和份数更新，保留星光图标和生成操作', async () => {
+  it('生成按钮按图片模型分组、档位和份数更新价格，切换单位保留生成操作', async () => {
     const user = userEvent.setup();
     const props = makeProps({
       node: {
@@ -1591,6 +1640,8 @@ describe('NodeQuickEditor', () => {
     const { rerender } = renderRaw(<NodeQuickEditor {...props} />);
     const run = screen.getByRole('button', { name: '生成' });
     expect(run.querySelector('svg.lucide-sparkles')).toHaveAttribute('aria-hidden', 'true');
+    expect(within(run).getByText('0.06 元')).toHaveClass('node-quick-editor-run-price');
+    act(() => useWorkspacePreferences.getState().setCanvasPriceUnit('credits'));
     expect(within(run).getByText('6 积分')).toHaveClass('node-quick-editor-run-price');
 
     rerender(
@@ -1603,6 +1654,9 @@ describe('NodeQuickEditor', () => {
       />,
     );
     expect(within(run).getByText('8 积分')).toHaveClass('node-quick-editor-run-price');
+    act(() => useWorkspacePreferences.getState().setCanvasPriceUnit('yuan'));
+    expect(within(run).getByText('0.08 元')).toHaveClass('node-quick-editor-run-price');
+    expect(props.onRun).not.toHaveBeenCalled();
     await user.click(run);
     expect(props.onRun).toHaveBeenCalledOnce();
   });
@@ -2519,8 +2573,14 @@ describe('NodeQuickEditor', () => {
     const panel = screen.getByRole('region', { name: '生成参数' });
     await waitFor(() => expect(panel).toBeVisible());
     expectDuration('10 秒');
-    expect(screen.getByRole('button', { name: '生成' })).toBeEnabled();
-    expect(screen.getByRole('button', { name: '生成' })).toHaveAttribute('title', '生成');
+    const run = screen.getByRole('button', { name: '生成' });
+    expect(run).toBeEnabled();
+    const user = userEvent.setup();
+    await user.hover(run);
+    await waitFor(() =>
+      expect(screen.getByRole('tooltip', { name: '立即开始生成当前节点' })).toBeVisible(),
+    );
+    await user.unhover(run);
     expectVideoResolution('480p');
     const resolution = parameterChoices('视频清晰度').getByRole('button', {
       name: '480p',
@@ -4542,6 +4602,8 @@ describe('NodeQuickEditor', () => {
       expect(screen.queryByRole('button', { name: '媒体参数' })).not.toBeInTheDocument();
       expect(screen.getByText('画面尺寸放大 2 倍，保留原音轨。')).toBeVisible();
       expect(screen.getByRole('button', { name: '预览并命名 样例片段' })).toBeVisible();
+      expect(screen.getByRole('button', { name: '生成' })).toHaveTextContent('0.05 元/秒');
+      act(() => useWorkspacePreferences.getState().setCanvasPriceUnit('credits'));
       expect(screen.getByRole('button', { name: '生成' })).toHaveTextContent('5 积分/秒');
       await user.click(screen.getByRole('button', { name: '生成' }));
       expect(onRun).toHaveBeenCalledOnce();
@@ -5049,7 +5111,7 @@ describe('NodeQuickEditor', () => {
         value,
       })),
     ),
-  )('非法历史视频 $field=$value 保留原校验，不会静默修正或删除', ({ field, value }) => {
+  )('非法历史视频 $field=$value 保留原校验，不会静默修正或删除', async ({ field, value }) => {
     const onParametersChange = vi.fn();
     const props = makeProps({ onParametersChange });
     render(
@@ -5065,12 +5127,13 @@ describe('NodeQuickEditor', () => {
     );
     expect(screen.queryByRole('spinbutton', { name: '宽度（像素）' })).not.toBeInTheDocument();
     expect(screen.queryByRole('spinbutton', { name: '高度（像素）' })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '生成' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: '生成' })).toHaveAttribute(
-      'title',
+    const run = screen.getByRole('button', { name: '生成' });
+    expect(run).toBeDisabled();
+    await userEvent.hover(run);
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(
       '视频宽高必须为正整数像素，且不能超过安全整数范围',
     );
-    fireEvent.click(screen.getByRole('button', { name: '生成' }));
+    fireEvent.click(run);
     expect(props.onRun).not.toHaveBeenCalled();
     expect(onParametersChange).not.toHaveBeenCalled();
   });
@@ -5185,7 +5248,7 @@ describe('NodeQuickEditor', () => {
     expect(screen.getByRole('button', { name: '新节点' })).toBeVisible();
   });
 
-  it('无提示词时新节点禁用', () => {
+  it('无提示词时新节点禁用', async () => {
     render(
       <NodeQuickEditor
         {...makeProps({
@@ -5202,10 +5265,11 @@ describe('NodeQuickEditor', () => {
         })}
       />,
     );
-    expect(screen.getByRole('button', { name: '新节点' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: '新节点' })).toHaveAttribute(
-      'title',
-      '请先填写提示词',
+    const fork = screen.getByRole('button', { name: '新节点' });
+    expect(fork).toBeDisabled();
+    await userEvent.hover(fork);
+    await waitFor(() =>
+      expect(screen.getByRole('tooltip', { name: '请先填写提示词' })).toBeVisible(),
     );
   });
 

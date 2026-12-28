@@ -1,5 +1,7 @@
 import { buildApp } from './app';
+import { isAbsolute } from 'node:path';
 import { createChinaMediaMirror, createVideoMirror } from './video-mirror';
+import { ResultMediaCache } from './result-media-cache';
 import { FilePromptSkillStore, PrismaPromptSkillStore } from './prompt-skill-store';
 import { PrismaClient } from '@prisma/client';
 import { PrismaExecutionService } from '@multimodal-canvas/execution';
@@ -56,10 +58,11 @@ const authService = new AuthService({
   jwtSecret: process.env.API_JWT_SECRET,
   maxSessionTtlSeconds: PERSISTENT_SESSION_TTL_SECONDS,
 });
+const credentialKeyring = createCredentialEncryptionKeyringFromEnvironment();
 const newApiAccount = new NewApiAccountService({
   prisma,
   auth: authService,
-  keyring: createCredentialEncryptionKeyringFromEnvironment(),
+  keyring: credentialKeyring,
   client: new NewApiAccountClient({
     issuer: process.env.NEW_API_ISSUER,
     clientId: process.env.NEW_API_CLIENT_ID,
@@ -149,9 +152,18 @@ await localUploads?.initialize();
 const assetOrphanPruneEnabled = process.env.ASSET_ORPHAN_PRUNE_ENABLED === 'true';
 const videoMirror = createVideoMirror(process.env);
 const chinaMediaMirror = createChinaMediaMirror(process.env);
+const resultMediaCacheRoot = process.env.RESULT_MEDIA_CACHE_ROOT?.trim();
+const resultMediaCache =
+  resultMediaCacheRoot && isAbsolute(resultMediaCacheRoot)
+    ? new ResultMediaCache(resultMediaCacheRoot, {
+        keyring: credentialKeyring,
+        environment: process.env,
+      })
+    : undefined;
 const assetStore = prisma
   ? new PrismaAssetStore(prisma, {
       localUploads,
+      resultMediaCache,
       ...(blobStore ? { blobStore } : {}),
       ...(process.env.S3_BUCKET && localBlobStore
         ? {
@@ -197,6 +209,7 @@ const app = buildApp({
   s3DownloadMode,
   videoMirror,
   chinaMediaMirror,
+  resultMediaCache,
   runService,
   ...(runService instanceof BullMqRunService
     ? { generationConcurrencyStore: runService.generationConcurrency }

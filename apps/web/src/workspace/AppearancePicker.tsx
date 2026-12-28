@@ -6,7 +6,11 @@ import { useState, type PointerEvent as ReactPointerEvent } from 'react';
 import './AppearancePicker.css';
 
 import type { CanvasBackground } from '../app-contract-utils';
-import type { CanvasTheme } from '../state/workspace-preferences';
+import {
+  CANVAS_EXPOSURE_LIMIT,
+  useWorkspacePreferences,
+  type CanvasTheme,
+} from '../state/workspace-preferences';
 import {
   CANVAS_EDGE_PREVIEW_VIEW_BOX,
   canvasEdgeAppearanceDefaults,
@@ -90,6 +94,37 @@ function CanvasEdgePreview({
   );
 }
 
+/** 主题与设置面板共用的界面曝光调节，0 为原始配色。 */
+export function ThemeExposureControl() {
+  const exposure = useWorkspacePreferences((state) => state.canvasExposure);
+  const setExposure = useWorkspacePreferences((state) => state.setCanvasExposure);
+  const display = `${exposure > 0 ? '+' : ''}${exposure}%`;
+  return (
+    <div className="theme-exposure">
+      <label>
+        <span>主题曝光</span>
+        <input
+          type="range"
+          min={-CANVAS_EXPOSURE_LIMIT}
+          max={CANVAS_EXPOSURE_LIMIT}
+          value={exposure}
+          aria-valuetext={display}
+          onChange={(event) => setExposure(event.currentTarget.valueAsNumber)}
+        />
+      </label>
+      <span>{display}</span>
+      <button
+        type="button"
+        aria-label="重置主题曝光"
+        disabled={exposure === 0}
+        onClick={() => setExposure(0)}
+      >
+        重置
+      </button>
+    </div>
+  );
+}
+
 /** 外观设置的受控值与回调；关闭面板不会重置设置。 */
 type AppearancePickerProps = {
   canvasTheme: CanvasTheme;
@@ -158,6 +193,7 @@ export function AppearancePicker({
               </Button>
             ))}
           </div>
+          <ThemeExposureControl />
         </section>
       ) : null}
       {activeTab === 'background' ? (
@@ -286,7 +322,7 @@ export function AppearancePicker({
             <Tabs
               activeKey={activeTab}
               onChange={(key) => setActiveTab(key as typeof activeTab)}
-              tabPlacement={placement === 'top' ? 'top' : 'bottom'}
+              tabPlacement="top"
               aria-label="画布外观设置"
               size="small"
               items={[

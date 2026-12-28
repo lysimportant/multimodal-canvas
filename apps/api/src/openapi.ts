@@ -1122,7 +1122,15 @@ export const openApiDocument = {
         responses: {
           '200': response('Canvas document', {
             ...envelope('canvas', canvasSchema),
-            properties: { canvas: canvasSchema, deletedAssetIds: deletedAssetIdsSchema },
+            properties: {
+              canvas: canvasSchema,
+              deletedAssetIds: deletedAssetIdsSchema,
+              imageUploadMode: {
+                type: 'string',
+                enum: ['project-multipart'],
+                description: '仅启用本地优先上传时返回，表示可单次上传项目图片。',
+              },
+            },
           }),
           '404': response('Not found', errorSchema),
         },
@@ -1427,6 +1435,43 @@ export const openApiDocument = {
         },
       },
     },
+    '/v1/assets/uploads/project/{projectId}': {
+      post: {
+        tags: ['assets'],
+        description:
+          '本地优先上传启用时，向本人项目上传单个非空图片。原件立即可读，预览和远端归档随后执行。',
+        parameters: [{ $ref: '#/components/parameters/ProjectId' }],
+        requestBody: {
+          required: true,
+          content: {
+            'multipart/form-data': {
+              schema: {
+                type: 'object',
+                required: ['file'],
+                properties: {
+                  file: {
+                    type: 'string',
+                    format: 'binary',
+                    description: '文件名为 1–240 个字符，文件上限为 512 MB（536870912 字节）。',
+                  },
+                },
+                additionalProperties: false,
+              },
+              encoding: { file: { contentType: 'image/*' } },
+            },
+          },
+        },
+        responses: {
+          '201': response('Project image available', envelope('asset', assetSchema)),
+          '400': response('Invalid multipart upload', errorSchema),
+          '401': response('Authentication required', errorSchema),
+          '404': response('Project not found or local-first uploads disabled', errorSchema),
+          '413': response('File exceeds the 512 MB upload limit (upload_too_large)', errorSchema),
+          '415': response('Only multipart image uploads are supported', errorSchema),
+          '507': response('Upload volume full (upload_storage_full)', errorSchema),
+        },
+      },
+    },
     '/v1/assets/uploads/init': {
       post: {
         tags: ['assets'],
@@ -1645,6 +1690,16 @@ export const openApiDocument = {
                 type: 'string',
                 enum: ['preview', 'original'],
                 description: '仅 playback 请求返回实际选择的播放源。',
+              },
+              source: {
+                type: 'string',
+                enum: ['upstream'],
+                description:
+                  '仅合格的生成视频首版原画返回，客户端须匿名读取上游并在失败时重新申请本站代理。',
+              },
+              previewAvailable: {
+                type: 'boolean',
+                description: '原画同一固定版本已有轻量视频描述时返回 true，可按需请求轻量预览。',
               },
               expiresAt: { type: 'string', format: 'date-time' },
             },

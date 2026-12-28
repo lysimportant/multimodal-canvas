@@ -11,6 +11,7 @@ export type ProjectExportDownload = {
   blob: Blob;
   filename: string;
   node?: NodeDownloadContext;
+  mimeType?: string;
 };
 
 export type ExportFetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
@@ -78,7 +79,12 @@ export function downloadProjectExport(
     const anchor = documentRef.createElement('a');
     anchor.href = objectUrl;
     anchor.download = download.node
-      ? nodeDownloadFilename(download.filename, download.blob.type, download.node)
+      ? nodeDownloadFilename(
+          download.filename,
+          download.blob.type,
+          download.node,
+          download.mimeType,
+        )
       : brandDownloadFilename(sanitizeDownloadFilename(download.filename, 'export'));
     anchor.rel = 'noopener';
     anchor.style.display = 'none';
@@ -122,60 +128,78 @@ const extensionsByMime = new Map<string, readonly string[]>([
   ['video/quicktime', ['mov']],
   ['video/webm', ['webm']],
   ['video/x-matroska', ['mkv']],
+  ['video/mpeg', ['mpeg', 'mpg']],
   ['audio/aac', ['aac']],
+  ['audio/x-aac', ['aac']],
   ['audio/mp4', ['m4a', 'mp4']],
+  ['audio/x-m4a', ['m4a', 'mp4']],
   ['audio/mpeg', ['mp3']],
+  ['audio/mp3', ['mp3']],
   ['audio/ogg', ['ogg', 'oga', 'opus']],
+  ['audio/opus', ['opus', 'ogg', 'oga']],
   ['audio/wav', ['wav']],
+  ['audio/wave', ['wav']],
+  ['audio/vnd.wave', ['wav']],
   ['audio/webm', ['webm']],
   ['audio/x-wav', ['wav']],
   ['audio/flac', ['flac']],
+  ['audio/x-flac', ['flac']],
   ['text/plain', ['txt', 'md', 'markdown', 'csv', 'tsv', 'log', 'srt', 'vtt']],
   ['text/markdown', ['md', 'markdown']],
+  ['text/x-markdown', ['md', 'markdown']],
+  ['text/csv', ['csv']],
+  ['text/tab-separated-values', ['tsv']],
+  ['text/html', ['html', 'htm']],
+  ['text/vtt', ['vtt']],
   ['application/json', ['json']],
+  ['application/ogg', ['ogg', 'oga', 'opus']],
   ['application/pdf', ['pdf']],
   ['application/zip', ['zip']],
 ]);
 
+const knownExtensions = new Set(['bin', ...Array.from(extensionsByMime.values()).flat()]);
+const fileExtension = /\.([a-z\d]{1,10})$/i;
+const windowsReservedName =
+  /^(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i;
 const nodeFilenameMaxBytes = 180;
 const filenameEncoder = new TextEncoder();
 
-/** 按当前节点名和结果参数生成文件名，只读取已知的媒体设置。 */
+/** 按当前节点名生成文件名，响应 MIME 优先于素材元数据及附件后缀。 */
 export function nodeDownloadFilename(
   filename: string,
   mime: string,
   node: NodeDownloadContext,
+  fallbackMime?: string,
 ): string {
-  const originalExtension = /\.([a-z\d]{1,10})$/i.exec(filename.trim())?.[1];
-  const knownExtensions = extensionsByMime.get(mime.split(';')[0]!.trim().toLowerCase());
-  const extension =
-    originalExtension &&
-    (!knownExtensions || knownExtensions.includes(originalExtension.toLowerCase()))
-      ? originalExtension
-      : (knownExtensions?.[0] ?? 'bin');
-  const hostname = typeof window === 'undefined' ? '' : window.location?.hostname;
-  const label = cleanNodeFilenamePart(node.label, '节点').replace(
-    /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *\./i,
-    '_$&',
-  );
-  const host = cleanNodeFilenamePart(hostname, '未知站点');
-  const model = cleanNodeFilenamePart(node.modelAlias, '未知模型');
-  const parameters = nodeFilenameParameters(node.parameters);
-  const suffix = `_${parameters}${node.losslessCopy ? '-无损压缩' : ''}_TV.${extension}`;
-  const fullName = `${label}_${host}_${model}${suffix}`;
-  if (filenameEncoder.encode(fullName).length <= nodeFilenameMaxBytes) return fullName;
-
-  const tail = `_${truncateFilenamePart(host, 48)}_${truncateFilenamePart(model, 48)}${suffix}`;
-  const availableLabelBytes = nodeFilenameMaxBytes - filenameEncoder.encode(tail).length;
-  return `${truncateFilenamePart(label, availableLabelBytes)}${tail}`;
-}
-
-function cleanNodeFilenamePart(value: string | undefined, fallback: string): string {
-  const cleaned = value
-    ?.replace(/[\\/:*?"<>|\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, ' ')
+  const label = node.label
+    .replace(/[\\/:*?"<>|\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, ' ')
+    .replace(/[\ud800-\udfff]/gu, '')
     .replace(/\s+/g, ' ')
     .replace(/^[ .]+|[ .]+$/g, '');
-  return cleaned || fallback;
+  const labelSuffix = fileExtension.exec(label);
+  const originalExtension = fileExtension.exec(filename.trim())?.[1];
+  const compatibleExtensions = extensionsByMime.get(mime.split(';')[0]!.trim().toLowerCase()) ??
+    extensionsByMime.get(fallbackMime?.split(';')[0]?.trim().toLowerCase() ?? '') ?? [
+      originalExtension?.toLowerCase() ?? 'bin',
+    ];
+  const labelExtension = labelSuffix?.[1] ?? '';
+  const extension =
+    [labelExtension, originalExtension].find(
+      (candidate) => candidate && compatibleExtensions.includes(candidate.toLowerCase()),
+    ) ??
+    compatibleExtensions[0] ??
+    'bin';
+  const stem =
+    labelSuffix &&
+    (labelExtension === extension || knownExtensions.has(labelExtension.toLowerCase()))
+      ? label.slice(0, labelSuffix.index)
+      : label;
+  const availableBytes = nodeFilenameMaxBytes - extension.length - 1;
+  const cleanStem = truncateFilenamePart(stem, availableBytes) || '节点';
+  const safeStem = windowsReservedName.test(cleanStem)
+    ? `_${truncateFilenamePart(cleanStem, availableBytes - 1)}`
+    : cleanStem;
+  return `${safeStem}.${extension}`;
 }
 
 function truncateFilenamePart(value: string, maxBytes: number): string {
@@ -187,54 +211,6 @@ function truncateFilenamePart(value: string, maxBytes: number): string {
     offset += character.length;
   }
   return value.slice(0, offset).replace(/[ .]+$/g, '');
-}
-
-function nodeFilenameParameters(parameters: NodeDownloadContext['parameters']): string {
-  if (!parameters) return '默认';
-
-  const read = (aliases: readonly string[], pattern: RegExp): RegExpExecArray | undefined => {
-    for (const alias of aliases) {
-      if (!Object.hasOwn(parameters, alias)) continue;
-      const value = parameters[alias];
-      if (typeof value !== 'string' && typeof value !== 'number') continue;
-      const match = pattern.exec(String(value).trim());
-      if (match) return match;
-    }
-    return undefined;
-  };
-
-  const resolution = read(
-    ['resolution', 'video_resolution', 'videoResolution', 'size', 'image_size', 'imageSize'],
-    /^(?:([1-9]\d{1,3}p|[1-9]\d?k|uhd|fhd|hd|sd)|([1-9]\d{0,4})\s*[x×]\s*([1-9]\d{0,4}))$/i,
-  );
-  const ratio = read(
-    ['aspectRatio', 'aspect_ratio', 'ratio'],
-    /^(\d{1,4}(?:\.\d{1,4})?)\s*[:x×/]\s*(\d{1,4}(?:\.\d{1,4})?)$/i,
-  );
-  const duration = read(
-    ['duration', 'seconds', 'durationSeconds', 'duration_seconds'],
-    /^(\d{1,6}(?:\.\d{1,6})?)\s*(?:s|秒)?$/i,
-  );
-  const parts: string[] = [];
-  if (resolution) {
-    const preset = resolution[1]?.toLowerCase();
-    parts.push(
-      preset
-        ? preset.endsWith('k')
-          ? preset.toUpperCase()
-          : preset
-        : `${resolution[2]}x${resolution[3]}`,
-    );
-  } else {
-    const width = read(['width'], /^[1-9]\d{0,4}$/)?.[0];
-    const height = read(['height'], /^[1-9]\d{0,4}$/)?.[0];
-    if (width && height) parts.push(`${width}x${height}`);
-  }
-  if (ratio && Number(ratio[1]) > 0 && Number(ratio[2]) > 0) {
-    parts.push(`${Number(ratio[1])}x${Number(ratio[2])}`);
-  }
-  if (duration && Number(duration[1]) > 0) parts.push(`${Number(duration[1])}s`);
-  return parts.join('-') || '默认';
 }
 
 /** 为浏览器下载文件名附带站点品牌、当前域名与下载时间，格式：LoveTV漫剧画布_域名_文件名_下载时间.后缀。 */

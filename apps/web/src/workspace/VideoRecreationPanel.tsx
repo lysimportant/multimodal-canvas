@@ -869,6 +869,7 @@ export function VideoRecreationPanel(props: VideoRecreationPanelProps) {
           <div className="video-recreation-model-select">
             <Select
               aria-label="分析模型"
+              classNames={{ popup: { root: 'node-model-options' } }}
               disabled={locked}
               value={videoRecreationModelKey(model)}
               virtual={false}

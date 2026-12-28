@@ -380,9 +380,11 @@
   max-height: min(720px, 82dvh, calc(100dvh - 40px));
 }
 
-.node-video-parameter-overlay .node-quick-editor-parameter-popover {
+.node-quick-editor-parameter-overlay.node-video-parameter-overlay
+  .node-quick-editor-parameter-popover {
   width: min(468px, calc(100vw - 32px));
-  padding: 14px;
+  max-height: min(460px, 72dvh, calc(100dvh - 40px));
+  padding: 12px;
   overflow-wrap: anywhere;
 }
 
@@ -393,6 +395,23 @@
 
 .node-video-parameter-overlay .node-quick-editor-media-settings {
   row-gap: 8px;
+}
+
+.node-video-parameter-overlay .node-parameter-ratio-buttons > button {
+  min-height: 48px;
+}
+
+.node-video-parameter-overlay .node-quick-editor-media-settings .node-parameter-choice-buttons {
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.node-video-parameter-overlay
+  .node-quick-editor-media-settings
+  .node-parameter-choice-buttons
+  > button {
+  min-height: 36px;
+  padding: 6px 8px;
 }
 
 .node-quick-editor-advanced-section {
@@ -597,6 +616,24 @@
 
 .node-parameter-options {
   max-width: min(480px, calc(100vw - 32px));
+}
+
+.node-model-options .ant-select-dropdown-list-holder {
+  position: relative;
+}
+
+.node-model-options.ant-select-dropdown
+  .ant-select-item-option.ant-select-item-option-selected[aria-selected='true'] {
+  background-color: var(--mc-accent-soft);
+  color: var(--mc-accent-strong);
+  box-shadow: inset 0 0 0 1px var(--mc-accent);
+}
+
+.node-model-options
+  .ant-select-item-option[aria-selected='true']
+  .node-parameter-option-title
+  > strong {
+  color: inherit;
 }
 
 .node-parameter-options .node-parameter-grid {

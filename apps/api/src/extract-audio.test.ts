@@ -80,10 +80,15 @@ async function fixture(
   const stream = legacyBufferReader ? undefined : vi.spyOn(assetStore, 'getVersionContentSource');
   const buffer = vi.spyOn(assetStore, 'getVersionContent');
   const payload = { projectId: project.id, version: 1, name: 'source.mp3' };
-  const post = (assetId = source.id, body: object = payload, token = owner.accessToken) =>
+  const post = (
+    assetId = source.id,
+    body: object = payload,
+    token = owner.accessToken,
+    operation: 'extract-audio' | 'trim-audio' = 'extract-audio',
+  ) =>
     app.inject({
       method: 'POST',
-      url: '/v1/assets/' + assetId + '/extract-audio',
+      url: `/v1/assets/${assetId}/${operation}`,
       headers: { authorization: 'Bearer ' + token },
       payload: body,
     });
@@ -270,6 +275,134 @@ describe('POST /v1/assets/:assetId/extract-audio', () => {
     expect(response.statusCode).toBe(503);
     expect(response.json()).toMatchObject({ code: 'ffmpeg_unavailable' });
     expect(f.stream).not.toHaveBeenCalled();
+    expect(f.create).not.toHaveBeenCalled();
+  });
+});
+
+describe('POST /v1/assets/:assetId/trim-audio', () => {
+  const firstAudio = Buffer.from('synthetic audio version one');
+  const nextAudio = Buffer.from('synthetic audio version two');
+
+  async function trimFixture() {
+    const f = await fixture();
+    const source = await f.assetStore.create({
+      name: 'original.wav',
+      mediaType: 'audio',
+      mimeType: 'audio/wav',
+      content: firstAudio,
+      metadata: { durationSeconds: 3 },
+      projectId: f.project.id,
+      ownerId: f.ownerId,
+    });
+    await f.assetStore.createVersion(
+      source.id,
+      { content: nextAudio, metadata: { durationSeconds: 0.5 } },
+      { ownerId: f.ownerId },
+    );
+    f.create.mockClear();
+    const trimPayload = { ...f.payload, name: 'trimmed.mp3', startMs: 1250, endMs: 3000 };
+    const trim = (body: object = trimPayload, assetId = source.id, token?: string) =>
+      f.post(assetId, body, token, 'trim-audio');
+    return { ...f, sourceAudio: source, trimPayload, trim };
+  }
+
+  it('trims exactly the fixed audio version and saves a separate project asset', async () => {
+    const f = await trimFixture();
+    f.extract.mockImplementation(async (source, signal, range) => {
+      expect(signal.aborted).toBe(false);
+      expect(range).toEqual({ startMs: 1250, endMs: 3000 });
+      if (Buffer.isBuffer(source)) throw new Error('expected an authorized audio stream');
+      const chunks: Buffer[] = [];
+      for await (const chunk of (await source.open())!) chunks.push(chunk);
+      expect(Buffer.concat(chunks)).toEqual(firstAudio);
+      return audio;
+    });
+
+    const result = await f.trim();
+    expect(result.statusCode).toBe(201);
+    const { asset: saved } = result.json();
+    expect(saved).toMatchObject({
+      name: 'trimmed.mp3',
+      mediaType: 'audio',
+      mimeType: 'audio/mpeg',
+    });
+    expect(saved.id).not.toBe(f.sourceAudio.id);
+    expect(saved).not.toHaveProperty('content');
+    expect(f.stream).toHaveBeenCalledExactlyOnceWith(f.sourceAudio.id, 1, {
+      ownerId: f.ownerId,
+      projectId: f.project.id,
+    });
+    expect(f.create).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ ownerId: f.ownerId, projectId: f.project.id, content: audio }),
+    );
+    expect(await f.assetStore.getVersionContent(f.sourceAudio.id, 1)).toEqual(firstAudio);
+    expect(await f.assetStore.getVersionContent(f.sourceAudio.id, 2)).toEqual(nextAudio);
+  });
+
+  it('rejects invalid ranges and requires a fixed numeric version and a strict body', async () => {
+    const f = await trimFixture();
+    const { version: _version, ...noVersion } = f.trimPayload;
+    for (const body of [
+      noVersion,
+      { ...f.trimPayload, version: '1' },
+      { ...f.trimPayload, startMs: -1 },
+      { ...f.trimPayload, startMs: 0.5 },
+      { ...f.trimPayload, endMs: 1250 },
+      { ...f.trimPayload, endMs: Number.MAX_SAFE_INTEGER + 1 },
+      { ...f.trimPayload, endMs: 3001 },
+      { ...f.trimPayload, version: 2, startMs: 0, endMs: 501 },
+      { ...f.trimPayload, sourceUrl: '/private/audio' },
+    ]) {
+      const result = await f.trim(body);
+      expect(result.statusCode).toBe(400);
+      expect(result.json()).toMatchObject({ code: 'invalid_request' });
+    }
+    expect(f.stream).not.toHaveBeenCalled();
+    expect(f.extract).not.toHaveBeenCalled();
+    expect(f.create).not.toHaveBeenCalled();
+  });
+
+  it('rejects unauthorized assets and projects, absent versions and video input without saving', async () => {
+    const f = await trimFixture();
+    const results = [
+      await f.trim(f.trimPayload, f.sourceAudio.id, f.other.accessToken),
+      await f.trim({ ...f.trimPayload, projectId: f.privateProject.id }),
+      await f.trim(f.trimPayload, f.otherProjectSource.id),
+      await f.trim({ ...f.trimPayload, version: 17 }),
+      await f.trim(f.trimPayload, f.source.id),
+    ];
+    expect(results.map(({ statusCode }) => statusCode)).toEqual([404, 404, 404, 404, 422]);
+    expect(results.at(-1)!.json()).toMatchObject({
+      code: 'invalid_video',
+      error: expect.stringContaining('源音频'),
+    });
+    expect(f.extract).not.toHaveBeenCalled();
+    expect(f.create).not.toHaveBeenCalled();
+  });
+
+  it('leaves the source and project unchanged when the audio tool fails', async () => {
+    const f = await trimFixture();
+    f.extract.mockRejectedValue(new VideoAudioError('audio_timeout'));
+    const result = await f.trim();
+    expect(result.statusCode).toBe(504);
+    expect(result.json()).toMatchObject({
+      code: 'audio_timeout',
+      error: expect.stringContaining('音频裁剪'),
+    });
+    expect(f.probe).not.toHaveBeenCalled();
+    expect(f.create).not.toHaveBeenCalled();
+    expect(await f.assetStore.getVersionContent(f.sourceAudio.id, 1)).toEqual(firstAudio);
+  });
+
+  it('does not save the result when the source is archived during audio trimming', async () => {
+    const f = await trimFixture();
+    f.extract.mockImplementation(async () => {
+      await f.assetStore.setArchived(f.sourceAudio.id, true, { ownerId: f.ownerId });
+      return audio;
+    });
+    const result = await f.trim();
+    expect(result.statusCode).toBe(400);
+    expect(result.json()).toMatchObject({ code: 'asset_archived' });
     expect(f.create).not.toHaveBeenCalled();
   });
 });

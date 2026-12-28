@@ -3,10 +3,14 @@ import { createJSONStorage, persist, type StateStorage } from 'zustand/middlewar
 import { DEFAULT_GENERATION_COUNT, isValidGenerationCount } from '@multimodal-canvas/domain';
 
 import type { CanvasBackground } from '../workspace/contracts';
+import type { CanvasPriceUnit } from '../workspace/canvas-price-display';
 import type { CanvasEdgeEffect, CanvasEdgePathStyle } from '../workspace/canvas-edge-appearance';
 
 export const CANVAS_BACKGROUND_KEY = 'multimodal-canvas:background';
 export const CANVAS_THEME_KEY = 'multimodal-canvas:theme';
+export const CANVAS_EXPOSURE_KEY = 'multimodal-canvas:exposure';
+export const CANVAS_PRICE_UNIT_KEY = 'multimodal-canvas:price-unit';
+export const CANVAS_EXPOSURE_LIMIT = 15;
 /**
  * 旧的单一连线偏好键。只用于迁移读取：新版本不再写入，
  * 但升级后仍按 `canvasEdgeStyleMigration` 映射出 `canvasEdgePathStyle` 与 `canvasEdgeEffect`。
@@ -33,6 +37,8 @@ export type CanvasTheme = 'eye-care' | 'light' | 'dark' | 'sepia' | 'contrast';
 type PreferenceValues = {
   canvasBackground: CanvasBackground;
   canvasTheme: CanvasTheme;
+  canvasExposure: number;
+  canvasPriceUnit: CanvasPriceUnit;
   /** 连接线路径形态；与 `canvasEdgeEffect` 互相独立。 */
   canvasEdgePathStyle: CanvasEdgePathStyle;
   /** 连接线动态特效；切换特效不会改变路径几何。 */
@@ -52,6 +58,8 @@ type ValueUpdater<T> = T | ((current: T) => T);
 export type WorkspacePreferencesState = PreferenceValues & {
   setCanvasBackground: (background: CanvasBackground) => void;
   setCanvasTheme: (theme: CanvasTheme) => void;
+  setCanvasExposure: (exposure: number) => void;
+  setCanvasPriceUnit: (unit: CanvasPriceUnit) => void;
   setCanvasEdgePathStyle: (pathStyle: CanvasEdgePathStyle) => void;
   setCanvasEdgeEffect: (effect: CanvasEdgeEffect) => void;
   setResourcePanelCollapsed: (collapsed: ValueUpdater<boolean>) => void;
@@ -64,6 +72,8 @@ export type WorkspacePreferencesState = PreferenceValues & {
 export const workspacePreferenceDefaults: PreferenceValues = {
   canvasBackground: 'dots',
   canvasTheme: 'dark',
+  canvasExposure: 0,
+  canvasPriceUnit: 'yuan',
   canvasEdgePathStyle: 'bezier',
   canvasEdgeEffect: 'meteor',
   isResourcePanelCollapsed: true,
@@ -102,9 +112,15 @@ function browserStorage(): Storage | undefined {
   }
 }
 
+function validExposure(value: number) {
+  return Number.isInteger(value) && Math.abs(value) <= CANVAS_EXPOSURE_LIMIT ? value : 0;
+}
+
 function parsePreferences(storage: Storage): PreferenceValues | null {
   const rawBackground = storage.getItem(CANVAS_BACKGROUND_KEY);
   const rawTheme = storage.getItem(CANVAS_THEME_KEY);
+  const rawExposure = storage.getItem(CANVAS_EXPOSURE_KEY);
+  const rawPriceUnit = storage.getItem(CANVAS_PRICE_UNIT_KEY);
   const rawPathStyle = storage.getItem(CANVAS_EDGE_PATH_STYLE_KEY);
   const rawEffect = storage.getItem(CANVAS_EDGE_EFFECT_KEY);
   const rawLegacyEdgeStyle = storage.getItem(CANVAS_EDGE_STYLE_KEY);
@@ -117,6 +133,8 @@ function parsePreferences(storage: Storage): PreferenceValues | null {
   if (
     rawBackground === null &&
     rawTheme === null &&
+    rawExposure === null &&
+    rawPriceUnit === null &&
     rawPathStyle === null &&
     rawEffect === null &&
     rawLegacyEdgeStyle === null &&
@@ -138,6 +156,8 @@ function parsePreferences(storage: Storage): PreferenceValues | null {
     canvasTheme: canvasThemes.includes(rawTheme as CanvasTheme)
       ? (rawTheme as CanvasTheme)
       : workspacePreferenceDefaults.canvasTheme,
+    canvasExposure: validExposure(Number(rawExposure)),
+    canvasPriceUnit: rawPriceUnit === 'credits' ? 'credits' : 'yuan',
     canvasEdgePathStyle: canvasEdgePathStyles.includes(rawPathStyle as CanvasEdgePathStyle)
       ? (rawPathStyle as CanvasEdgePathStyle)
       : (migrated?.canvasEdgePathStyle ?? workspacePreferenceDefaults.canvasEdgePathStyle),
@@ -168,6 +188,8 @@ const preferenceStorage: StateStorage = {
       const state = { ...workspacePreferenceDefaults, ...stored.state };
       storage.setItem(CANVAS_BACKGROUND_KEY, state.canvasBackground);
       storage.setItem(CANVAS_THEME_KEY, state.canvasTheme);
+      storage.setItem(CANVAS_EXPOSURE_KEY, String(state.canvasExposure));
+      storage.setItem(CANVAS_PRICE_UNIT_KEY, state.canvasPriceUnit);
       storage.setItem(CANVAS_EDGE_PATH_STYLE_KEY, state.canvasEdgePathStyle);
       storage.setItem(CANVAS_EDGE_EFFECT_KEY, state.canvasEdgeEffect);
       storage.removeItem(CANVAS_EDGE_STYLE_KEY);
@@ -185,6 +207,8 @@ const preferenceStorage: StateStorage = {
     const storage = browserStorage();
     storage?.removeItem(CANVAS_BACKGROUND_KEY);
     storage?.removeItem(CANVAS_THEME_KEY);
+    storage?.removeItem(CANVAS_EXPOSURE_KEY);
+    storage?.removeItem(CANVAS_PRICE_UNIT_KEY);
     storage?.removeItem(CANVAS_EDGE_PATH_STYLE_KEY);
     storage?.removeItem(CANVAS_EDGE_EFFECT_KEY);
     storage?.removeItem(CANVAS_EDGE_STYLE_KEY);
@@ -284,6 +308,8 @@ export const useWorkspacePreferences = create<WorkspacePreferencesState>()(
       ...workspacePreferenceDefaults,
       setCanvasBackground: (canvasBackground) => set({ canvasBackground }),
       setCanvasTheme: (canvasTheme) => set({ canvasTheme }),
+      setCanvasExposure: (value) => set({ canvasExposure: validExposure(value) }),
+      setCanvasPriceUnit: (canvasPriceUnit) => set({ canvasPriceUnit }),
       setCanvasEdgePathStyle: (canvasEdgePathStyle) => set({ canvasEdgePathStyle }),
       setCanvasEdgeEffect: (canvasEdgeEffect) => set({ canvasEdgeEffect }),
       setResourcePanelCollapsed: (collapsed) =>
@@ -314,6 +340,8 @@ export const useWorkspacePreferences = create<WorkspacePreferencesState>()(
       partialize: ({
         canvasBackground,
         canvasTheme,
+        canvasExposure,
+        canvasPriceUnit,
         canvasEdgePathStyle,
         canvasEdgeEffect,
         isResourcePanelCollapsed,
@@ -323,6 +351,8 @@ export const useWorkspacePreferences = create<WorkspacePreferencesState>()(
       }) => ({
         canvasBackground,
         canvasTheme,
+        canvasExposure,
+        canvasPriceUnit,
         canvasEdgePathStyle,
         canvasEdgeEffect,
         isResourcePanelCollapsed,

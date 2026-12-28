@@ -7,6 +7,7 @@ import type {
   RunRecord,
   RunResultAsset,
 } from '@multimodal-canvas/domain';
+import { openNodeMedia } from './node-media.helpers';
 
 test.use({ serviceWorkers: 'block' });
 
@@ -204,6 +205,7 @@ async function mockApi(
     generatedContent.set(contentUrl, { contentType: output.contentType, body: output.body });
     const resultAsset: BrowserAsset = {
       id: resultAssetId,
+      latestVersion: 1,
       name: `generated-${mediaType}.${output.extension}`,
       mediaType,
       mimeType: output.contentType.split(';')[0]!,
@@ -1277,7 +1279,7 @@ for (const mediaType of ['image', 'video'] as const) {
       await expect
         .poll(() => node.locator('video').evaluate((video: HTMLVideoElement) => video.paused))
         .toBe(false);
-      await node.getByRole('button', { name: /^预览视频/ }).click();
+      await openNodeMedia(node);
       const dialog = page.getByRole('dialog');
       const video = dialog.locator('video');
       await expect
@@ -3715,7 +3717,10 @@ test('系统剪贴板是非法文本时回退到内存剪贴板', async ({ page 
  * 安装“修改图片”验收夹具：一个已有回显的图片节点，以及一个正好占住其右侧
  * 首选位置的空图片节点，用于验证碰撞定位不会重叠。
  */
-async function installImageEditFixture(page: Page) {
+async function installImageEditFixture(page: Page, prompt = '换成夜景') {
+  await page.addInitScript(() =>
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done'),
+  );
   const mimeType = 'image/png';
   const asset: Asset = {
     id: 'image-edit-source-asset',
@@ -3744,7 +3749,7 @@ async function installImageEditFixture(page: Page) {
     label: '原始图片',
     mediaType: 'image',
     mode: 'generate',
-    prompt: '换成夜景',
+    prompt,
     assetId: asset.id,
     contentUrl: asset.contentUrl,
     mimeType,
@@ -3792,24 +3797,52 @@ async function installImageEditFixture(page: Page) {
     if (route.request().method() === 'GET') await json(route, { canvas });
     else await route.fallback();
   });
-  await page.route('**/v1/assets', async (route) => json(route, { assets: [asset, blockerAsset] }));
-  await page.route('**/v1/assets/image-edit-source-asset/content**', async (route) => {
-    await route.fulfill({ contentType: mimeType, body: validPng });
-  });
-  await page.route('**/v1/assets/image-edit-blocker-asset/content**', async (route) => {
-    await route.fulfill({ contentType: mimeType, body: validPng });
-  });
+  const assets = [asset, blockerAsset];
+  await page.route(/\/v1\/assets(?:\?.*)?$/, (route) =>
+    json(route, { assets, total: assets.length, page: 1, pageSize: 48 }),
+  );
+  for (const item of assets) {
+    const path = `/v1/assets/${item.id}`;
+    await page.route(`**${path}/versions`, (route) =>
+      json(route, {
+        versions: [
+          {
+            id: `${item.id}-1`,
+            assetId: item.id,
+            version: 1,
+            contentUrl: `${path}/versions/1/content`,
+            createdAt: project.createdAt,
+            sizeBytes: item.sizeBytes,
+          },
+        ],
+      }),
+    );
+    for (const suffix of [
+      'content',
+      'derivatives/thumbnail',
+      'versions/1/content',
+      'versions/1/derivatives/thumbnail',
+    ]) {
+      await page.route(`**${path}/${suffix}**`, (route) =>
+        route.fulfill({ contentType: mimeType, body: validPng }),
+      );
+    }
+  }
   return { asset, blockerAsset, canvas };
 }
 
 for (const viewport of [
-  { width: 1600, height: 900, name: '桌面宽屏' },
-  { width: 1100, height: 1100, name: '方形画布' },
+  { width: 1600, height: 900, name: '桌面宽屏', prompt: '' },
+  { width: 1100, height: 1100, name: '方形画布', prompt: '换成夜景' },
 ]) {
   test(`修改图片：${viewport.name}新建节点并只把结果写入新节点`, async ({ page }, testInfo) => {
     const errors: string[] = [];
     const runRequests: string[] = [];
+    const thumbnails: string[] = [];
     page.on('request', (request) => {
+      const path = new URL(request.url()).pathname;
+      if (request.method() === 'GET' && path.endsWith('/derivatives/thumbnail'))
+        thumbnails.push(path);
       if (request.method() === 'POST' && /\/v1\/nodes\/[^/]+\/runs$/.test(request.url())) {
         runRequests.push(request.url());
       }
@@ -3818,19 +3851,26 @@ for (const viewport of [
     page.on('console', (message) => {
       if (message.type() === 'error') errors.push(message.text());
     });
-    await installImageEditFixture(page);
+    await installImageEditFixture(page, viewport.prompt);
     await page.setViewportSize({ width: viewport.width, height: viewport.height });
     await page.goto(projectPath);
 
     const sourceNode = page.locator('.react-flow__node[data-id="node-image-source"]');
     const blockerNode = page.locator('.react-flow__node[data-id="node-image-blocker"]');
     await expect(sourceNode).toBeVisible();
+    const original = sourceNode.locator('.flow-node-preview img').first();
+    await expect(original).toHaveJSProperty('naturalWidth', 1);
+    expect(thumbnails).toContain('/v1/assets/image-edit-source-asset/derivatives/thumbnail');
+    const originalUrl = await original.getAttribute('src');
+    expect(originalUrl).toMatch(/^blob:/);
     const sourceBoxBefore = await sourceNode.boundingBox();
     const blockerBoxBefore = await blockerNode.boundingBox();
 
-    await sourceNode.hover();
-    await expect(sourceNode.getByRole('button', { name: '修改图片：原始图片' })).toBeVisible();
-    await sourceNode.getByRole('button', { name: '修改图片：原始图片' }).click();
+    await sourceNode.click({ button: 'right' });
+    const edit = page.getByRole('menuitem', { name: '修改图片' });
+    await expect(edit).toBeVisible();
+    await expect(edit).toBeEnabled();
+    await edit.click();
 
     // 新节点使用全新 ID，画布节点数与显式来源边各增加一项。
     const editNode = page.locator('.react-flow__node[data-id^="node_image_generate"]');
@@ -3874,11 +3914,14 @@ for (const viewport of [
     await editor.getByRole('button', { name: '生成', exact: true }).click();
     await expect(page.getByText('修改 原始图片 已完成')).toBeVisible();
     expect(runRequests).toHaveLength(1);
-    await expect(editNode.locator('img').first()).toHaveAttribute('src', /\/v1\/assets\/result-/);
-    await expect(sourceNode.locator('img').first()).toHaveAttribute(
-      'src',
-      /\/v1\/assets\/image-edit-source-asset\/content/,
-    );
+    const result = editNode.locator('.flow-node-preview img').first();
+    await expect(result).toHaveJSProperty('naturalWidth', 1);
+    const editId = await editNode.getAttribute('data-id');
+    expect(new URL(runRequests[0]!).pathname).toBe(`/v1/nodes/${editId}/runs`);
+    expect(thumbnails).toContain(`/v1/assets/result-${editId}/versions/1/derivatives/thumbnail`);
+    await expect(result).toHaveAttribute('src', /^blob:/);
+    expect(await result.getAttribute('src')).not.toBe(originalUrl);
+    await expect(original).toHaveAttribute('src', originalUrl!);
     expect(await sourceNode.boundingBox()).toEqual(sourceBoxBefore);
 
     await page.screenshot({ path: testInfo.outputPath(`image-edit-${viewport.name}.png`) });

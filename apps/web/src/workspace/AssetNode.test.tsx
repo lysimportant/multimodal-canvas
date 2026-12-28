@@ -320,7 +320,9 @@ function mockRecreationPlayback() {
 describe('非管理员生成资源过期时间展示', () => {
   it('结果携带 expiresAt 时在节点底部展示倒计时并在悬浮卡片与信息弹窗显示过期时间', async () => {
     const user = userEvent.setup();
-    const expiresAt = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString();
+    const now = Date.now();
+    const dayMs = 24 * 60 * 60 * 1000;
+    const expiresAt = new Date(now + 2 * dayMs).toISOString();
     renderNode(
       makeNode({
         mediaType: 'image',
@@ -331,17 +333,18 @@ describe('非管理员生成资源过期时间展示', () => {
           mimeType: 'image/png',
           metadata: {
             generated: true,
-            generatedAt: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
+            generatedAt: new Date(now - 19 * dayMs).toISOString(),
             expiresAt,
-            retentionHours: 72,
+            retentionHours: 504,
           },
         },
       }),
     );
     const expiryButton = screen.getByRole('button', { name: /资源过期时间：/ });
-    expect(expiryButton).toBeInTheDocument();
+    expect(expiryButton).toHaveTextContent('2天后过期');
+    expect(expiryButton.querySelector('time')).toHaveAttribute('datetime', expiresAt);
     await user.hover(expiryButton);
-    expect(await screen.findByText(/非管理员生成资源将在 72 小时后自动清除/)).toBeInTheDocument();
+    expect(await screen.findByText(/非管理员生成资源将在 21 天后自动清除/)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: '查看节点信息' }));
     expect(await screen.findByText('过期时间')).toBeInTheDocument();
@@ -594,6 +597,7 @@ describe('AssetNode result presentation', () => {
     fireEvent.load(posterImage);
     expect(Number.parseFloat(frameInset())).toBeCloseTo(20.0625);
     expect(horizontalInset()).toBe('');
+    expect(updateNodeInternalsMock).not.toHaveBeenCalled();
     await checkPlayback(container);
     const video = container.querySelector('video')!;
     Object.defineProperties(video, {
@@ -603,13 +607,16 @@ describe('AssetNode result presentation', () => {
     fireEvent.loadedMetadata(video);
     expect(frameInset()).toBe('');
     expect(Number.parseFloat(horizontalInset())).toBeCloseTo(124.75);
+    expect(updateNodeInternalsMock).toHaveBeenCalledExactlyOnceWith(node.id);
+    fireEvent.loadedMetadata(video);
+    expect(updateNodeInternalsMock).toHaveBeenCalledTimes(1);
     expect(surface).toHaveAttribute('data-preview-compact-controls', 'true');
     const controls = container.querySelector<HTMLElement>('.node-video-controls')!;
     expect(within(controls).getByRole('slider', { name: '视频播放进度' })).toBeInTheDocument();
     expect(within(controls).getByText('0:00 / 0:00')).toBeInTheDocument();
     expect(within(controls).getByRole('button', { name: /静音/ })).toBeInTheDocument();
     expect(within(controls).getByRole('button', { name: '切换原画' })).toBeInTheDocument();
-    expect(within(controls).getByRole('button', { name: /预览视频/ })).toBeInTheDocument();
+    expect(surface.querySelector('.artifact-preview-open-button')).toBeNull();
     expect(surface.style.width).toBe('');
     expect(surface.style.height).toBe('');
 
@@ -625,6 +632,7 @@ describe('AssetNode result presentation', () => {
     );
     expect(horizontalInset()).toBe('');
     expect(frameInset()).toBe('');
+    expect(updateNodeInternalsMock).toHaveBeenCalledTimes(2);
     expect(surface).not.toHaveAttribute('data-preview-compact-controls');
   });
 
@@ -720,6 +728,8 @@ describe('AssetNode result presentation', () => {
     const user = userEvent.setup();
     const onLabelChange = vi.fn();
     renderNode(makeNode(), undefined, undefined, undefined, false, onLabelChange);
+    await user.tab();
+    expect(screen.getByRole('button', { name: '重命名：文案生成' })).toHaveFocus();
     await user.tab();
     expect(screen.getByRole('button', { name: '编辑节点名称：文案生成' })).toHaveFocus();
     await user.tab();
@@ -1532,23 +1542,21 @@ describe('AssetNode result presentation', () => {
     expect(screen.getByRole('button', { name: '删除节点：文案生成' })).toHaveTextContent('删除');
   });
 
-  it.each(['image', 'video'] as const)('没有内容的 %s 节点禁用下载按钮', async (mediaType) => {
+  it.each([
+    ['image', '下载图片'],
+    ['video', '下载视频'],
+    ['text', '下载文字'],
+    ['audio', '下载音频'],
+  ] as const)('没有内容的 %s 节点禁用下载按钮', async (mediaType, name) => {
     const user = userEvent.setup();
     renderNode(makeNode({ mediaType }));
-    const button = screen.getByRole('button', {
-      name: mediaType === 'image' ? '下载图片' : '下载视频',
-    });
+    const button = screen.getByRole('button', { name });
     expect(button).toBeDisabled();
     await user.hover(button);
     expect(await screen.findByRole('tooltip')).toHaveTextContent('暂无可下载内容');
     expect(button).toHaveAccessibleDescription('暂无可下载内容');
     await user.click(button);
     expect(fetchNodeAssetDownload).not.toHaveBeenCalled();
-  });
-
-  it.each(['text', 'audio'] as const)('%s 节点不增加下载按钮', (mediaType) => {
-    renderNode(makeNode({ mediaType }));
-    expect(screen.queryByRole('button', { name: /^下载/ })).not.toBeInTheDocument();
   });
 
   it('视频回显后节点预览不拦截拖拽', () => {
@@ -1726,7 +1734,8 @@ describe('AssetNode result presentation', () => {
         />
       </NodeQuickEditorIdContext.Provider>,
     );
-    await userEvent.click(screen.getByRole('img'));
+    expect(view.container.querySelector('.artifact-preview-open-button')).toBeNull();
+    await userEvent.click(view.container.querySelector('img')!);
     expect(await screen.findByRole('dialog', { name: '文案生成' })).toBeInTheDocument();
   });
 
@@ -1772,23 +1781,40 @@ describe('AssetNode result presentation', () => {
         />
       </NodeQuickEditorIdContext.Provider>,
     );
-    await userEvent.click(screen.getByRole('img'));
+    await userEvent.click(view.container.querySelector('img')!);
     expect(await screen.findByRole('dialog', { name: '文案生成' })).toBeInTheDocument();
   });
 
-  it('来源视频仍保持直接点击预览', async () => {
+  it('来源视频首击选中，编辑器打开后再点画面预览，播放按钮独立工作', async () => {
     vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
     vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
-    renderNode(
-      makeNode({
-        mediaType: 'video',
-        mode: 'source',
-        assetId: 'video',
-        mimeType: 'video/mp4',
-        contentUrl: 'https://assets.example/video.mp4',
-      }),
+    const node = makeNode({
+      mediaType: 'video',
+      mode: 'source',
+      assetId: 'video',
+      mimeType: 'video/mp4',
+      contentUrl: 'https://assets.example/video.mp4',
+    });
+    const select = vi.fn();
+    const scene = (editorId: string | null) => (
+      <NodeSelectionContext.Provider value={select}>
+        <NodeQuickEditorIdContext.Provider value={editorId}>
+          <AssetNode {...({ id: node.id, data: node.data } as NodeProps<AssetFlowNode>)} />
+        </NodeQuickEditorIdContext.Provider>
+      </NodeSelectionContext.Provider>
     );
-    await userEvent.click(screen.getByRole('button', { name: '预览视频：文案生成' }));
+    const view = render(scene(null));
+    const video = view.container.querySelector('video')!;
+    expect(view.container.querySelector('.artifact-preview-open-button')).toBeNull();
+    await userEvent.click(video);
+    expect(select).toHaveBeenCalledOnce();
+    expect(video).not.toHaveAttribute('src');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    view.rerender(scene(node.id));
+    await userEvent.click(screen.getByRole('button', { name: '播放视频' }));
+    expect(select).toHaveBeenCalledOnce();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    await userEvent.click(video);
     expect(await screen.findByRole('dialog', { name: '文案生成' })).toBeInTheDocument();
   });
 
@@ -1816,6 +1842,29 @@ describe('AssetNode result presentation', () => {
       buttonName: '下载视频',
     },
     {
+      label: '文字来源',
+      data: {
+        mode: 'source' as const,
+        mediaType: 'text' as const,
+        mimeType: 'text/plain',
+        assetId: 'source-text',
+        contentUrl: '/v1/assets/source-text/content',
+      },
+      assetId: 'source-text',
+      url: '/v1/assets/source-text/content',
+      buttonName: '下载文字',
+    },
+    {
+      label: '固定版本音频结果',
+      data: {
+        mediaType: 'audio' as const,
+        resultAsset: { assetId: 'result-audio', version: 4, mimeType: 'audio/mpeg' },
+      },
+      assetId: 'result-audio',
+      url: '/v1/assets/result-audio/versions/4/content',
+      buttonName: '下载音频',
+    },
+    {
       label: '手动替换内容',
       data: {
         mediaType: 'image' as const,
@@ -1829,7 +1878,7 @@ describe('AssetNode result presentation', () => {
       buttonName: '下载图片',
     },
   ])('下载 $label 与当前回显使用相同资产地址', async ({ data, assetId, url, buttonName }) => {
-    const download = { blob: new Blob(['media']), filename: '下载.png' };
+    const download = { blob: new Blob(['media']), filename: '原文件' };
     vi.mocked(fetchNodeAssetDownload).mockResolvedValueOnce(download);
     const node = makeNode(data);
     renderNode(node);
@@ -1844,10 +1893,11 @@ describe('AssetNode result presentation', () => {
     expect(fetchNodeAssetDownload).toHaveBeenCalledWith(
       expect.objectContaining({ id: assetId, contentUrl: url }),
       expect.any(AbortSignal),
+      ...(data.mediaType === 'video' ? [undefined, expect.any(Function)] : []),
     );
   });
 
-  it('节点改名后快捷下载和预览下载都使用新名称及实际视频版本的运行设置', async () => {
+  it('节点改名后快捷下载和预览下载都使用新名称和固定版本原件', async () => {
     const user = userEvent.setup();
     vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
     vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
@@ -1861,24 +1911,13 @@ describe('AssetNode result presentation', () => {
       mediaType: 'video',
       runStatus: 'succeeded',
       resultAsset: result,
-      stale: true,
-      modelAlias: 'next-model',
-      parameters: { resolution: '720p', duration: 5 },
     });
-    const parameters = { resolution: '1080p', duration: 10 };
-    const run = {
-      status: 'succeeded',
-      modelAlias: 'result-model',
-      snapshot: { modelAlias: 'result-model', parameters },
-      result: { asset: result },
-    } as unknown as RunRecord;
-    const runs = { [node.id]: run };
     const scene = (label: string) => (
-      <NodeRunContext.Provider value={runs}>
+      <NodeQuickEditorIdContext.Provider value={node.id}>
         <AssetNode
           {...({ id: node.id, data: { ...node.data, label } } as NodeProps<AssetFlowNode>)}
         />
-      </NodeRunContext.Provider>
+      </NodeQuickEditorIdContext.Provider>
     );
     const download = { blob: new Blob(['media']), filename: '原文件.mp4' };
     vi.mocked(fetchNodeAssetDownload)
@@ -1888,13 +1927,13 @@ describe('AssetNode result presentation', () => {
     view.rerender(scene('当前名称'));
 
     await user.click(screen.getByRole('button', { name: '下载视频' }));
-    await user.click(screen.getByRole('button', { name: '预览视频：当前名称结果' }));
+    await user.click(view.container.querySelector('video')!);
     const viewer = await screen.findByRole('dialog', { name: '当前名称结果' });
     await user.click(within(viewer).getByRole('button', { name: '下载原文件' }));
 
     const expected = {
       ...download,
-      node: { label: '当前名称', modelAlias: 'result-model', parameters },
+      node: { label: '当前名称' },
     };
     await waitFor(() => expect(downloadProjectExport).toHaveBeenCalledTimes(2));
     expect(downloadProjectExport).toHaveBeenNthCalledWith(1, expected);
@@ -1906,55 +1945,53 @@ describe('AssetNode result presentation', () => {
 
   it.each([
     { label: '不同版本', history: { assetId: 'result-image', version: 1 } },
-    { label: '缺少版本的旧记录', history: { assetId: 'result-image' }, useNodeSettings: true },
-    { label: '无运行记录的旧结果', history: undefined, useNodeSettings: true },
+    { label: '缺少版本的旧记录', history: { assetId: 'result-image' } },
+    { label: '无运行记录的旧结果', history: undefined },
     { label: '待更新的结果', history: undefined, stale: true },
     { label: '手动替换内容', history: { assetId: 'result-image', version: 3 }, manualOutput: true },
-  ])(
-    '下载 $label 时只使用归属明确的配置',
-    async ({ history, useNodeSettings, stale, manualOutput }) => {
-      const modelAlias = 'node-model';
-      const parameters = { size: '2K' };
-      const node = makeNode({
-        mediaType: 'image',
-        mimeType: 'image/png',
-        runStatus: 'succeeded',
-        resultAsset: { assetId: 'result-image', version: 3, mimeType: 'image/png' },
-        modelAlias,
-        parameters,
-        stale,
-        ...(manualOutput && {
-          manualOutput,
-          assetId: 'result-image',
-          contentUrl: '/v1/assets/result-image/versions/3/content',
-        }),
-      });
-      const run = history
-        ? ({
-            status: 'succeeded',
-            modelAlias: 'old-model',
-            snapshot: { modelAlias: 'old-model', parameters: { size: '4K' } },
-            result: { asset: history },
-          } as unknown as RunRecord)
-        : undefined;
-      mockThumbnail(640, 360);
-      const download = { blob: new Blob(['media']), filename: '原文件.png' };
-      vi.mocked(fetchNodeAssetDownload).mockResolvedValueOnce(download);
-      render(
-        <NodeRunContext.Provider value={run ? { [node.id]: run } : null}>
-          <AssetNode {...({ id: node.id, data: node.data } as NodeProps<AssetFlowNode>)} />
-        </NodeRunContext.Provider>,
-      );
+  ])('下载 $label 时使用当前节点名和回显版本', async ({ history, stale, manualOutput }) => {
+    const node = makeNode({
+      mediaType: 'image',
+      mimeType: 'image/png',
+      runStatus: 'succeeded',
+      resultAsset: { assetId: 'result-image', version: 3, mimeType: 'image/png' },
+      stale,
+      ...(manualOutput && {
+        manualOutput,
+        assetId: 'result-image',
+        contentUrl: '/v1/assets/result-image/versions/3/content',
+      }),
+    });
+    const run = history
+      ? ({
+          status: 'succeeded',
+          result: { asset: history },
+        } as unknown as RunRecord)
+      : undefined;
+    mockThumbnail(640, 360);
+    const download = { blob: new Blob(['media']), filename: '原文件.png' };
+    vi.mocked(fetchNodeAssetDownload).mockResolvedValueOnce(download);
+    render(
+      <NodeRunContext.Provider value={run ? { [node.id]: run } : null}>
+        <AssetNode {...({ id: node.id, data: node.data } as NodeProps<AssetFlowNode>)} />
+      </NodeRunContext.Provider>,
+    );
 
-      await userEvent.click(screen.getByRole('button', { name: '下载图片' }));
-      await waitFor(() =>
-        expect(downloadProjectExport).toHaveBeenCalledWith({
-          ...download,
-          node: { label: node.data.label, ...(useNodeSettings && { modelAlias, parameters }) },
-        }),
-      );
-    },
-  );
+    await userEvent.click(screen.getByRole('button', { name: '下载图片' }));
+    await waitFor(() =>
+      expect(downloadProjectExport).toHaveBeenCalledWith({
+        ...download,
+        node: { label: node.data.label },
+      }),
+    );
+    expect(fetchNodeAssetDownload).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        id: 'result-image',
+        contentUrl: '/v1/assets/result-image/versions/3/content',
+      }),
+      expect.any(AbortSignal),
+    );
+  });
 
   it('下载失败显示错误并允许重试', async () => {
     vi.mocked(fetchNodeAssetDownload).mockRejectedValueOnce(new Error('下载失败（403），请重试'));
@@ -2085,7 +2122,7 @@ describe('AssetNode result presentation', () => {
     expect(onLabelChange).toHaveBeenCalledWith('node_1', '新的节点名称');
   });
 
-  it('在节点外左上显示名称，并通过后置铅笔图标重命名', async () => {
+  it('单击节点名称和后置铅笔都在左上角进入同一个重命名输入框', async () => {
     const onLabelChange = vi.fn();
     const user = userEvent.setup();
     const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
@@ -2100,17 +2137,16 @@ describe('AssetNode result presentation', () => {
 
     const label = container.querySelector<HTMLDivElement>('.flow-node-external-label')!;
     expect(label.parentElement).toHaveClass('flow-asset-node');
+    expect(label).toHaveClass('nodrag', 'nopan', 'nokey');
+    expect(label).toHaveAttribute('title', '点击重命名：文案生成');
     expect(label).toHaveTextContent('文案生成');
-    expect(label.querySelector('.flow-node-external-label-text')).toHaveTextContent('文案生成');
+    const name = within(label).getByRole('button', { name: '重命名：文案生成' });
+    expect(name).toHaveTextContent('文案生成');
     expect(label.children[1]).toHaveClass('flow-node-external-label-edit');
     expect(label.children[1].querySelector('svg')).toBeInTheDocument();
 
-    await user.click(label.querySelector('.flow-node-external-label-text')!);
-    expect(writeText).toHaveBeenCalledWith('文案生成');
-
-    expect(label.querySelector('button')).toHaveAccessibleName('编辑节点名称：文案生成');
-    await user.click(label.querySelector('button')!);
-    expect(writeText).toHaveBeenCalledExactlyOnceWith('文案生成');
+    await user.click(name);
+    expect(writeText).not.toHaveBeenCalled();
     // 左上角编辑直接在名称位置替换为行内输入框，不再弹出重命名对话框。
     expect(screen.queryByRole('dialog', { name: '重命名节点' })).not.toBeInTheDocument();
     const inlineInput = screen.getByRole('textbox', { name: '编辑节点名称' });
@@ -2126,7 +2162,7 @@ describe('AssetNode result presentation', () => {
     expect(screen.queryByRole('textbox', { name: '编辑节点名称' })).not.toBeInTheDocument();
 
     // 再次点击编辑并按 Enter 原地保存。
-    await user.click(label.querySelector('button')!);
+    await user.click(within(label).getByRole('button', { name: '编辑节点名称：文案生成' }));
     const nextInput = screen.getByRole('textbox', { name: '编辑节点名称' });
     await user.clear(nextInput);
     await user.type(nextInput, '行内保存名称{Enter}');
@@ -2134,7 +2170,7 @@ describe('AssetNode result presentation', () => {
     expect(screen.queryByRole('textbox', { name: '编辑节点名称' })).not.toBeInTheDocument();
   });
 
-  it('左上角行内重命名支持失焦自动保存与双击名称进入编辑', async () => {
+  it('名称支持键盘进入和失焦保存，名称与铅笔均隔离卡片操作', async () => {
     const user = userEvent.setup();
     const onLabelChange = vi.fn();
     const onSelect = vi.fn();
@@ -2156,15 +2192,17 @@ describe('AssetNode result presentation', () => {
       </div>,
     );
     const label = container.querySelector<HTMLDivElement>('.flow-node-external-label')!;
-    // 点击左上角铅笔按钮或输入节点名称，不应触发节点选中或冒泡到画布弹出提示词编辑器。
-    await user.click(label.querySelector('button')!);
+    // 标题是第一个可聚焦控件，Enter 会在原地打开编辑框。
+    await user.tab();
+    expect(within(label).getByRole('button', { name: '重命名：文案生成' })).toHaveFocus();
+    await user.keyboard('{Enter}');
     const editInput = screen.getByRole('textbox', { name: '编辑节点名称' });
     await user.click(editInput);
     expect(onSelect).not.toHaveBeenCalled();
     expect(onWrapperClick).not.toHaveBeenCalled();
     await user.keyboard('{Escape}');
 
-    await user.dblClick(label.querySelector('.flow-node-external-label-text')!);
+    await user.click(within(label).getByRole('button', { name: '编辑节点名称：文案生成' }));
     const input = screen.getByRole('textbox', { name: '编辑节点名称' });
     expect(label).toContainElement(input);
     expect(screen.queryByRole('dialog', { name: '重命名节点' })).not.toBeInTheDocument();
@@ -2179,7 +2217,7 @@ describe('AssetNode result presentation', () => {
   });
 
   it.each(['SC001-梨园公示栏与土渠', 'PROP001-EP001关键道具参考板'])(
-    '长节点名“%s”保持完整复制，并为视觉省略保留完整标题',
+    '只读节点的长名称“%s”保持完整复制，并为视觉省略保留完整标题',
     async (nodeLabel) => {
       const user = userEvent.setup();
       const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
@@ -2188,10 +2226,27 @@ describe('AssetNode result presentation', () => {
 
       expect(label).toHaveAttribute('title', `点击复制节点名称：${nodeLabel}`);
       expect(label.querySelector('.flow-node-external-label-text')).toHaveTextContent(nodeLabel);
+      expect(within(label).queryByRole('button')).not.toBeInTheDocument();
       await user.click(label.querySelector('.flow-node-external-label-text')!);
       expect(writeText).toHaveBeenCalledExactlyOnceWith(nodeLabel);
     },
   );
+
+  it('为可重命名节点保留完整长标题和编辑初值', async () => {
+    const nodeLabel = 'PROP001-EP001关键道具参考板';
+    const { container } = renderNode(
+      makeNode({ label: nodeLabel }),
+      undefined,
+      undefined,
+      undefined,
+      false,
+      vi.fn(),
+    );
+    const label = container.querySelector<HTMLDivElement>('.flow-node-external-label')!;
+    expect(label).toHaveAttribute('title', `点击重命名：${nodeLabel}`);
+    await userEvent.click(within(label).getByRole('button', { name: `重命名：${nodeLabel}` }));
+    expect(screen.getByRole('textbox', { name: '编辑节点名称' })).toHaveValue(nodeLabel);
+  });
 
   it('节点顶部右侧常显六个图标，并复用信息和下载操作', async () => {
     const user = userEvent.setup();
@@ -2261,6 +2316,8 @@ describe('AssetNode result presentation', () => {
         contentUrl: 'https://assets.example/versions/1/content',
       }),
       expect.any(AbortSignal),
+      undefined,
+      expect.any(Function),
     );
   });
 
@@ -2280,6 +2337,36 @@ describe('AssetNode result presentation', () => {
     const dialog = await screen.findByRole('dialog', { name: '节点信息' });
     expect(dialog).toHaveTextContent('当前设置2K');
     expect(dialog).not.toHaveTextContent('未达到所选');
+  });
+
+  it('缺少原图尺寸时按竖版缩略图定位端口，信息面板仍标明原图尺寸未知', async () => {
+    vi.spyOn(thumbnails, 'acquireImageThumbnail').mockReturnValue({
+      promise: Promise.resolve({ url: 'blob:portrait' }),
+      release: vi.fn(),
+    });
+    const node = makeNode({
+      mediaType: 'image',
+      resultAsset: { assetId: 'portrait', version: 1, mimeType: 'image/png' },
+      runStatus: 'succeeded',
+    });
+    const { container } = render(
+      <AssetNode
+        {...({ id: node.id, data: node.data, width: 400, height: 266 } as NodeProps<AssetFlowNode>)}
+      />,
+    );
+    const image = await screen.findByRole('img');
+    Object.defineProperties(image, {
+      naturalWidth: { value: 360 },
+      naturalHeight: { value: 640 },
+    });
+    fireEvent.load(image);
+    const surface = container.querySelector<HTMLElement>('.flow-asset-node')!;
+    expect(surface.style.getPropertyValue('--flow-node-preview-inset-x')).toBe('124.75px');
+    expect(updateNodeInternalsMock).toHaveBeenCalledExactlyOnceWith(node.id);
+    await userEvent.click(screen.getByRole('button', { name: '查看节点信息' }));
+    expect(await screen.findByRole('dialog', { name: '节点信息' })).toHaveTextContent(
+      '实际像素原图尺寸待获取',
+    );
   });
 
   it('图片显示实际像素，低于所选尺寸时提示但仍下载原文件', async () => {
@@ -2313,11 +2400,7 @@ describe('AssetNode result presentation', () => {
     await waitFor(() =>
       expect(downloadProjectExport).toHaveBeenCalledWith({
         ...download,
-        node: {
-          label: '文案生成',
-          modelAlias: 'gpt-image-2.5-sunburst',
-          parameters: { resolution: '4k', aspectRatio: '16:9' },
-        },
+        node: { label: '文案生成' },
       }),
     );
   });

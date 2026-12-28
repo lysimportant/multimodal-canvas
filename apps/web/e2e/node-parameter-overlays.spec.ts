@@ -1,5 +1,6 @@
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
 import { canvasDocumentSchema } from '@multimodal-canvas/domain';
+import type { ModelEntry } from '../src/workspace/contracts';
 
 /** 参数回归仅操作内存项目；登录、目录和画布接口全部由浏览器拦截。 */
 const project = {
@@ -22,6 +23,8 @@ async function json(route: Route, body: unknown) {
  * 提供有效 Cookie 会话和合成参数目录；PATCH 只更新本用例的内存画布。
  * modelAlias 选择视频合同或合成图片模型；mediaType 决定节点与模型目录类型，不请求供应商。
  * initialParameters 可覆盖初始参数，用于区分未设置占位与已保存选择。
+ * modelMenu 可用独立长目录和预选凭据覆盖默认模型夹具。
+ * referenceCount 用于为视频节点填充合成素材登记表。
  * @returns 错误、请求及当前参数读取器，用于核实交互没有产生任何生成请求。
  */
 async function installFixture(
@@ -30,6 +33,8 @@ async function installFixture(
   modelAlias = 'wan3.0-video',
   mediaType: 'image' | 'video' = 'video',
   initialParameters?: Record<string, unknown>,
+  modelMenu?: { models: ModelEntry[]; credentialId: string },
+  referenceCount = 0,
 ) {
   if (!baseURL) throw new Error('缺少隔离的 Playwright baseURL');
   const webUrl = new URL(baseURL);
@@ -48,6 +53,17 @@ async function installFixture(
     role: 'user',
     createdAt: project.createdAt,
   };
+  const references = Array.from({ length: referenceCount }, (_, index) => ({
+    id: `synthetic-reference-${index + 1}`,
+    name: `合成参考 ${index + 1}`,
+    mediaType: 'image' as const,
+    mimeType: 'image/png',
+    sizeBytes: 68,
+    status: 'ready' as const,
+    latestVersion: 1,
+    contentUrl: `/v1/assets/synthetic-reference-${index + 1}/versions/1/content`,
+    tags: [],
+  }));
   let canvas = canvasDocumentSchema.parse({
     revision: 1,
     nodes: [
@@ -61,11 +77,23 @@ async function installFixture(
           label: '参数浮层验收节点',
           mediaType,
           mode: 'generate',
-          ...(mediaType === 'video' ? { videoMode: 'text_to_video' } : {}),
+          ...(mediaType === 'video'
+            ? { videoMode: referenceCount ? 'omni_reference' : 'text_to_video' }
+            : {}),
           enabled: true,
           modelAlias,
-          credentialId: 'synthetic-parameter-credential',
+          credentialId: modelMenu?.credentialId ?? 'synthetic-parameter-credential',
           prompt: 'A quiet room with soft daylight.',
+          ...(referenceCount > 0 && {
+            resourceRefs: references.map((reference) => ({
+              id: `attached-${reference.id}`,
+              assetId: reference.id,
+              assetVersion: reference.latestVersion,
+              mediaType: reference.mediaType,
+              name: reference.name,
+              attached: true,
+            })),
+          }),
           parameters: initialParameters ?? {
             resolution:
               mediaType === 'image' ? '1k' : modelAlias === 'minimax-h3' ? '768p' : '720p',
@@ -83,6 +111,7 @@ async function installFixture(
   });
   await page.addInitScript((user) => {
     localStorage.setItem('multimodal-canvas:auth-session', JSON.stringify({ user }));
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
   }, user);
   await page.context().routeWebSocket('**/*', (socket) => {
     const url = new URL(socket.url());
@@ -137,10 +166,24 @@ async function installFixture(
     if (method === 'GET' && path === '/v1/settings/ai')
       return json(route, { settings: { defaultModels: {}, timeoutMs: 900_000 } });
     if (method === 'GET' && path === '/v1/prompt-skills') return json(route, { skills: [] });
-    if (method === 'GET' && path === '/v1/assets') return json(route, { assets: [] });
+    if (method === 'GET' && path === '/v1/assets') return json(route, { assets: references });
+    if (
+      method === 'GET' &&
+      references.some(
+        ({ contentUrl }) =>
+          path === contentUrl || path === contentUrl.replace('/content', '/derivatives/thumbnail'),
+      )
+    )
+      return route.fulfill({
+        contentType: 'image/png',
+        body: Buffer.from(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jL1sAAAAASUVORK5CYII=',
+          'base64',
+        ),
+      });
     if (method === 'GET' && path === '/v1/models')
       return json(route, {
-        models: [
+        models: modelMenu?.models ?? [
           {
             id: modelAlias,
             name: '参数回归模型',
@@ -189,7 +232,7 @@ async function selectParameterNode(page: Page) {
         .locator('.react-flow__viewport')
         .evaluate((element) => new DOMMatrix(getComputedStyle(element).transform).a),
     )
-    .toBeCloseTo(1.1, 3);
+    .toBeCloseTo(0.9, 3);
   const box = (await node.boundingBox())!;
   await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
   await expect(page.locator('.quick-editor-overlay')).toBeVisible();
@@ -327,6 +370,12 @@ for (const presentation of ['快捷', '完整'] as const) {
     await expect(slider).toHaveAttribute('aria-valuemax', '45');
     await expect(slider).toHaveAttribute('aria-orientation', 'horizontal');
     await expect(slider).toHaveAttribute('aria-valuenow', '5');
+    await expect(card).toBeInViewport({ ratio: 1 });
+    for (const seconds of [12, 15, 30, 45]) {
+      const mark = card.getByRole('button', { name: `选择 ${seconds} 秒`, exact: true });
+      await expect(mark).toHaveText(String(seconds));
+      await expect(mark).toBeInViewport({ ratio: 1 });
+    }
     for (const control of [slider, input, automatic, clear]) await expectUnobstructed(control);
     await page.screenshot({ path: testInfo.outputPath('duration-open.png'), fullPage: true });
     await slider.press('End');
@@ -524,6 +573,194 @@ for (const presentation of ['快捷', '完整'] as const) {
     await expect(trigger).toHaveAttribute('aria-label', `模型：${longModelName} · synthetic`);
     expect(fixture.errors).toEqual([]);
     expect(fixture.requests.filter((request) => request.method === 'POST')).toEqual([]);
+  });
+}
+
+for (const { presentation, viewport } of [
+  { presentation: '快捷', viewport: { width: 1366, height: 768 } },
+  { presentation: '完整', viewport: { width: 1024, height: 600 } },
+] as const) {
+  test(`${presentation}视频参数页在视口内滚动至素材登记表，Escape 归还焦点`, async ({
+    page,
+    baseURL,
+  }) => {
+    await page.setViewportSize(viewport);
+    const fixture = await installFixture(
+      page,
+      baseURL,
+      'wan3.0-video',
+      'video',
+      undefined,
+      undefined,
+      8,
+    );
+    const panel = await openParameters(page, presentation);
+    const scrollMetrics = () =>
+      panel.evaluate((element) => ({
+        top: element.scrollTop,
+        max: element.scrollHeight - element.clientHeight,
+        height: element.getBoundingClientRect().height,
+      }));
+    await expect(panel).toBeInViewport({ ratio: 1 });
+    expect((await scrollMetrics()).height).toBeLessThanOrEqual(
+      Math.min(460, viewport.height * 0.72),
+    );
+    expect((await scrollMetrics()).top).toBe(0);
+
+    const moreSettings = panel.getByRole('button', { name: /更多设置/, expanded: false });
+    await moreSettings.press('Enter');
+    await expect(panel.getByRole('button', { name: /更多设置/, expanded: true })).toBeFocused();
+    await expect(panel.getByRole('group', { name: '素材编号语法' })).toBeAttached();
+
+    const registry = panel.locator('[aria-label="素材登记表"]');
+    await expect(registry.getByRole('listitem')).toHaveCount(8);
+    const lastReference = registry.getByText('合成参考 8', { exact: true });
+    await expect(lastReference).not.toBeInViewport();
+    expect((await scrollMetrics()).max).toBeGreaterThan(0);
+    await panel.press('End');
+    await expect
+      .poll(async () => {
+        const { top, max } = await scrollMetrics();
+        return Math.abs(max - top);
+      })
+      .toBeLessThanOrEqual(1);
+    await expect(lastReference).toBeInViewport({ ratio: 1 });
+    await expect(panel).toBeInViewport({ ratio: 1 });
+
+    await panel.press('Escape');
+    await expect(panel).toBeHidden();
+    await expect(page.getByRole('button', { name: '媒体参数', exact: true })).toBeFocused();
+    expect(fixture.requests.filter((request) => request.method === 'POST')).toEqual([]);
+    expect(fixture.errors).toEqual([]);
+  });
+}
+
+/** 浮层的选中行可能已挂载但被滚动容器裁切，直接比较当前绘制边界。 */
+async function modelOptionInScrollport(option: Locator) {
+  return option.evaluate((element) => {
+    const scrollport = element.closest('.ant-select-dropdown-list-holder');
+    if (!scrollport) throw new Error('缺少模型滚动容器');
+    const row = element.getBoundingClientRect();
+    const bounds = scrollport.getBoundingClientRect();
+    return (
+      row.top >= bounds.top - 1 &&
+      row.bottom <= bounds.bottom + 1 &&
+      row.left >= bounds.left - 1 &&
+      row.right <= bounds.right + 1
+    );
+  });
+}
+
+for (const presentation of ['桌面快捷', '窄屏完整'] as const) {
+  test(`${presentation}当前模型定位使用分组凭据并保留手动滚动`, async ({ page, baseURL }) => {
+    const theme = presentation === '桌面快捷' ? 'dark' : 'light';
+    await page.addInitScript(
+      (theme) => localStorage.setItem('multimodal-canvas:theme', theme),
+      theme,
+    );
+    const modelAlias = 'synthetic-shared-model';
+    const commonName = '同名合成模型';
+    const groups = ['合成甲组', '合成中间组', '合成乙组'];
+    const credentials = ['synthetic-first', 'synthetic-middle', 'synthetic-last'];
+    const models = groups.flatMap((group, groupIndex) =>
+      Array.from({ length: 24 }, (_, index): ModelEntry => {
+        const duplicate = (groupIndex === 0 && index === 16) || (groupIndex === 2 && index === 5);
+        return {
+          id: duplicate ? modelAlias : `synthetic-${groupIndex}-${index}`,
+          name: duplicate ? commonName : `${group}模型 ${index + 1}`,
+          group,
+          credentialId: credentials[groupIndex],
+          ...(groupIndex === 0 ? { recommended: true, recommendedOrder: index } : {}),
+          mediaTypes: ['video'],
+          available: true,
+        };
+      }),
+    );
+    const fixture = await installFixture(
+      page,
+      baseURL,
+      modelAlias,
+      'video',
+      {},
+      {
+        models,
+        credentialId: credentials[2]!,
+      },
+    );
+    if (presentation === '窄屏完整') {
+      await page.getByRole('button', { name: '打开完整编辑器' }).click();
+      await page.setViewportSize({ width: 390, height: 844 });
+    }
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+
+    const trigger = page.getByRole('combobox', { name: /^模型：/ });
+    const list = page.getByRole('listbox', { name: '模型选项', exact: true });
+    const scrollport = page
+      .locator('.node-parameter-popup-shell')
+      .filter({ has: list })
+      .locator('.ant-select-dropdown-list-holder');
+    const earlier = list.getByRole('option', { name: `${commonName} ${groups[0]}` });
+    const later = list.getByRole('option', { name: `${commonName} ${groups[2]}`, exact: true });
+    const scrollTop = () => scrollport.evaluate((element) => element.scrollTop);
+    const expectLocated = async (selected: Locator, unselected: Locator) => {
+      await expect(selected).toHaveAttribute('aria-selected', 'true');
+      await expect(unselected).toHaveAttribute('aria-selected', 'false');
+      await expect(list.getByRole('option', { selected: true })).toHaveCount(1);
+      await expect.poll(() => modelOptionInScrollport(selected)).toBe(true);
+      await expectUnobstructed(selected);
+      const unselectedBackground = await unselected.evaluate(
+        (element) => getComputedStyle(element).backgroundColor,
+      );
+      const unselectedNameColor = await unselected
+        .locator('strong')
+        .evaluate((element) => getComputedStyle(element).color);
+      await expect(selected).not.toHaveCSS('background-color', unselectedBackground);
+      await expect(selected.locator('strong')).not.toHaveCSS('color', unselectedNameColor);
+      await expect(selected.locator('strong')).toHaveCSS(
+        'color',
+        await selected.evaluate((element) => getComputedStyle(element).color),
+      );
+    };
+
+    await expect(trigger).toHaveAttribute('aria-label', `模型：${commonName} · ${groups[2]}`);
+    await trigger.click();
+    await expect(list.getByRole('option')).toHaveCount(models.length);
+    expect(await scrollport.evaluate((element) => element.scrollHeight)).toBeGreaterThan(
+      await scrollport.evaluate((element) => element.clientHeight),
+    );
+    await expectLocated(later, earlier);
+    const laterScroll = await scrollTop();
+    expect(laterScroll).toBeGreaterThan(0);
+
+    await scrollport.hover();
+    await page.mouse.wheel(0, -10_000);
+    await expect.poll(scrollTop).toBe(0);
+    await page.getByRole('textbox', { name: '搜索模型', exact: true }).focus();
+    await expect.poll(() => modelOptionInScrollport(later)).toBe(false);
+    expect(await scrollTop()).toBe(0);
+    await expect(later).toHaveAttribute('aria-selected', 'true');
+    await page.keyboard.press('Escape');
+    await expect(list).toBeHidden();
+
+    await trigger.click();
+    await expectLocated(later, earlier);
+    await earlier.click();
+    await expect(list).toBeHidden();
+    await expect(trigger).toHaveAttribute('aria-label', `模型：${commonName} · ${groups[0]}`);
+    await expect
+      .poll(() => fixture.node().data)
+      .toMatchObject({
+        modelAlias,
+        credentialId: credentials[0],
+      });
+
+    await trigger.press('Enter');
+    await expectLocated(earlier, later);
+    await expect(earlier.getByText('优先推荐')).toBeVisible();
+    expect(await scrollTop()).toBeGreaterThan(0);
+    expect(await scrollTop()).toBeLessThan(laterScroll);
+    expect(fixture.requests.filter((request) => request.method === 'POST')).toEqual([]);
+    expect(fixture.errors).toEqual([]);
   });
 }
 

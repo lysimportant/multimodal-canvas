@@ -120,6 +120,19 @@ const instructionExpectations: Readonly<Record<string, readonly string[]>> = {
     '回收状态',
   ],
   'visual-effects': ['触发、蓄势、释放、环境交互与消散', '不虚构能力'],
+  'midjourney-flagship-prompt': [
+    'Midjourney V7/V8 的英文提示词',
+    '风格化三维国漫游戏 CG 插画开头',
+    '逐字保留每个素材占位符及其顺序',
+    '通体德化白瓷与白玉般的肤质',
+    '柔圆鹅蛋脸或柔和瓜子脸',
+    '锐利下颌线与细长凤眼',
+    '明亮高调白光',
+    '单概念 --no',
+    '500 至 900 个字符',
+    '不编造 --p 或 --sref 代码',
+    '不声称已经生成或检查图片',
+  ],
   'soft-anime-atmosphere': [
     '少量人物、场景词',
     '一段完整提示词，不生图、不写故事',
@@ -297,18 +310,38 @@ describe('Skill 指令中文说明', () => {
     );
   });
 
-  it('当前目录包含十七项 1.1.0 和十七项 1.0.0，新版本保留末尾 ID 与既有顺序', () => {
-    expect(PROMPT_SKILLS).toHaveLength(34);
-    expect(PROMPT_SKILLS.filter((skill) => skill.version === '1.1.0')).toHaveLength(17);
-    expect(PROMPT_SKILLS.filter((skill) => skill.version === '1.0.0')).toHaveLength(17);
-    for (const id of ['xianxia-dress-character', 'skill-authoring'])
-      expect(PROMPT_SKILLS.find((skill) => skill.id === id)?.version).toBe('1.0.0');
-    expect(PROMPT_SKILLS.at(-1)).toMatchObject({
-      id: 'soft-anime-atmosphere',
-      name: '柔光日系氛围插画',
-      category: '人物与场景',
-      version: '1.1.0',
+  it('当前目录保留全部 35 项及各自版本，独立预设按追加顺序排在末尾', () => {
+    expect(PROMPT_SKILLS).toHaveLength(35);
+    const versionCounts = new Map<string, number>();
+    for (const { version } of PROMPT_SKILLS) {
+      versionCounts.set(version, (versionCounts.get(version) ?? 0) + 1);
+    }
+    expect(Object.fromEntries(versionCounts)).toEqual({
+      '1.0.0': 12,
+      '1.0.1': 5,
+      '1.1.0': 12,
+      '1.1.1': 3,
+      '1.2.1': 3,
     });
+    expect(PROMPT_SKILLS.find((skill) => skill.id === 'xianxia-dress-character')?.version).toBe(
+      '1.2.1',
+    );
+    expect(PROMPT_SKILLS.find((skill) => skill.id === 'skill-authoring')?.version).toBe('1.0.0');
+    expect(PROMPT_SKILLS.slice(32)).toMatchObject([
+      { id: 'manju-director', version: '1.0.1' },
+      {
+        id: 'soft-anime-atmosphere',
+        name: '柔光日系氛围插画',
+        category: '人物与场景',
+        version: '1.1.0',
+      },
+      {
+        id: 'midjourney-flagship-prompt',
+        name: '旗舰版国漫提示词',
+        category: '画面与质感',
+        version: '1.0.0',
+      },
+    ]);
   });
 
   it.each(PROMPT_SKILLS)(
@@ -333,7 +366,7 @@ describe('Skill 指令中文说明', () => {
   );
 
   describe.each([
-    ['storyboard-15s', '1.0.0', '1.1.0'],
+    ['storyboard-15s', '1.0.1', '1.0.0'],
     ['soft-anime-atmosphere', '1.1.0', '1.0.0'],
   ] as const)('%s 新增内置技能', (id, version, mismatchedVersion) => {
     it.each([

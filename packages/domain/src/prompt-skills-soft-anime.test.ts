@@ -50,9 +50,9 @@ const source: PromptDocument = {
 };
 
 describe('柔光日系氛围插画', () => {
-  it('保持末尾稳定 ID 与目录数量，只升级当前定义到 1.1.0', () => {
-    expect(PROMPT_SKILLS).toHaveLength(34);
-    expect(PROMPT_SKILLS.at(-1)).toMatchObject({
+  it('在目录追加新预设后仍保留柔光日系技能的位置、ID 和 1.1.0 版本', () => {
+    expect(PROMPT_SKILLS).toHaveLength(35);
+    expect(PROMPT_SKILLS[33]).toMatchObject({
       id: skillId,
       name: '柔光日系氛围插画',
       category: '人物与场景',

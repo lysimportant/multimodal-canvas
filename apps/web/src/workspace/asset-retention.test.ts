@@ -1,7 +1,27 @@
 import { describe, expect, it } from 'vitest';
-import { formatRetentionCountdown, getAssetRetention } from './asset-retention';
+import {
+  formatRetentionCountdown,
+  formatRetentionDuration,
+  getAssetRetention,
+} from './asset-retention';
 
 describe('asset-retention helpers', () => {
+  it('extends legacy generated snapshots without changing an explicit custom deadline', () => {
+    const legacy = {
+      generated: true,
+      generatedAt: '2026-10-23T00:00:00.000Z',
+      expiresAt: '2026-10-26T00:00:00.000Z',
+      retentionHours: 72,
+    };
+    expect(getAssetRetention(legacy)).toMatchObject({
+      expiresAt: { dateTime: '2026-11-13T00:00:00.000Z' },
+      retentionHours: 504,
+    });
+    const custom = { ...legacy, expiresAt: '2026-10-27T00:00:00.000Z', retentionHours: 96 };
+    expect(getAssetRetention(custom)?.expiresAt.dateTime).toBe(custom.expiresAt);
+    expect(legacy.expiresAt).toBe('2026-10-26T00:00:00.000Z');
+  });
+
   it('parses valid expiration metadata and ignores missing or invalid values', () => {
     expect(getAssetRetention(undefined)).toBeUndefined();
     expect(getAssetRetention({ generated: true })).toBeUndefined();
@@ -15,6 +35,15 @@ describe('asset-retention helpers', () => {
     expect(parsed?.expiresAt.dateTime).toBe('2026-10-26T00:00:00.000Z');
     expect(parsed?.generatedAt?.dateTime).toBe('2026-10-23T00:00:00.000Z');
     expect(parsed?.retentionHours).toBe(72);
+  });
+
+  it.each([
+    [undefined, '21 天'],
+    [504, '21 天'],
+    [72, '72 小时'],
+    [36.5, '36.5 小时'],
+  ])('formats a retention period of %s hours as %s', (hours, label) => {
+    expect(formatRetentionDuration(hours)).toBe(label);
   });
 
   it('formats countdown text cleanly across days, hours, minutes, and expiration', () => {

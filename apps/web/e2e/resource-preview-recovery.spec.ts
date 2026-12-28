@@ -2,6 +2,7 @@ import { expect, test, type Locator, type Page, type Route } from '@playwright/t
 import { readFileSync } from 'node:fs';
 
 import type { Asset, CanvasDocument } from '@multimodal-canvas/domain';
+import { openNodeMedia } from './node-media.helpers';
 
 test.use({ serviceWorkers: 'block', viewport: { width: 1440, height: 900 } });
 test.setTimeout(60_000);
@@ -130,7 +131,10 @@ async function installFixture(
   failedAttempts: number[],
   withPreview = false,
   nodeWidth = 360,
+  upstream = false,
+  videoPoster = poster,
 ): Promise<PreviewFixture> {
+  const frozenVersion = upstream ? 1 : 2;
   const asset: Asset = {
     id: `recovery-${kind}`,
     name: `冻结版本${kind === 'image' ? '图片' : kind === 'video' ? '视频' : '音频'}`,
@@ -164,6 +168,18 @@ async function installFixture(
           assetId: asset.id,
           mimeType: asset.mimeType,
           contentUrl: asset.contentUrl,
+          ...(upstream
+            ? {
+                runStatus: 'succeeded' as const,
+                resultAsset: {
+                  assetId: asset.id,
+                  version: frozenVersion,
+                  contentUrl: asset.contentUrl,
+                  sizeBytes: asset.sizeBytes,
+                  mimeType: asset.mimeType,
+                },
+              }
+            : {}),
         },
       },
     ],
@@ -268,7 +284,14 @@ async function installFixture(
       const attempt = fixture.authorizations.length;
       const source = record.body?.mode === 'proxy' ? '' : directOrigin;
       const playbackPath = record.body?.playback === 'preview' ? previewPath : undefined;
-      const signedUrl = `${source}${playbackPath ?? asset.contentUrl}?attempt=${attempt}&token=synthetic-preview-signature`;
+      if (upstream && source && !playbackPath)
+        return json({
+          source: 'upstream',
+          ...(withPreview ? { previewAvailable: true } : {}),
+          url: 'https://media.example.com/preview.mp4',
+          expiresAt: new Date((await page.evaluate(() => Date.now())) + 60_000).toISOString(),
+        });
+      const signedUrl = `${source}${playbackPath ?? asset.contentUrl}?attempt=${attempt}&${upstream ? 'access_token' : 'token'}=synthetic-preview-signature`;
       issuedMediaUrls.set(new URL(signedUrl, apiOrigin).href, attempt);
       return json({
         url: signedUrl,
@@ -283,7 +306,7 @@ async function installFixture(
       record.method === 'GET'
     ) {
       expect(url.searchParams.get('version')).toBe(String(frozenVersion));
-      return route.fulfill({ contentType: 'image/jpeg', headers: cors, body: poster });
+      return route.fulfill({ contentType: 'image/jpeg', headers: cors, body: videoPoster });
     }
     if (record.path === '/v1/account/newapi' || record.path === '/v1/account/newapi/sync')
       return json({
@@ -295,6 +318,16 @@ async function installFixture(
           links: {},
         },
       });
+    // 模拟固定版本原图的会话读取失败，让后续两个签名地址分别走直连和代理失败路径。
+    if (
+      kind === 'image' &&
+      record.path === asset.contentUrl &&
+      !url.search &&
+      record.method === 'GET'
+    ) {
+      failedUrls.add(record.url);
+      return route.fulfill({ status: 503, headers: cors, body: 'fixture original unavailable' });
+    }
     if (
       (record.path === asset.contentUrl || record.path === previewPath) &&
       ['GET', 'HEAD'].includes(record.method)
@@ -398,6 +431,426 @@ function expectIsolated(fixture: PreviewFixture): void {
 }
 
 for (const width of [1440, 390]) {
+  test(`视频缓存设置可查看长期原画并单独清理（${width}）`, async ({ page }, info) => {
+    await page.setViewportSize({ width, height: 844 });
+    const fixture = await installFixture(page, 'video', [], true, 360, true);
+    await page.addInitScript((mobile) => {
+      // 固定浏览器预算，验证设备上限，不依赖测试机器的真实磁盘空间。
+      Object.defineProperty(navigator, 'userAgentData', { value: { mobile }, configurable: true });
+      Object.defineProperty(navigator.storage, 'estimate', {
+        value: async () => ({ quota: 32 * 1024 ** 3, usage: 0 }),
+        configurable: true,
+      });
+    }, width === 390);
+    await page.goto('/settings');
+    const cacheTab = page.getByRole('tab', { name: '视频缓存' });
+    await expect(cacheTab).toBeVisible({ timeout: 30_000 });
+    await page.evaluate(async () => {
+      const cache = await import('/src/workspace/video-disk-cache.ts');
+      const signal = new AbortController().signal;
+      const blob = new Blob([new Uint8Array(1024 * 1024)], { type: 'video/mp4' });
+      await cache.writeDiskVideo('synthetic-video', blob, signal);
+      localStorage.setItem('synthetic-draft', 'retained');
+    });
+    await page.reload();
+    const size = await page.evaluate(async () => {
+      const cache = await import('/src/workspace/video-disk-cache.ts');
+      const now = Date.now;
+      try {
+        Date.now = () => now() + 30 * 86400_000;
+        return (await cache.readDiskVideo('synthetic-video', new AbortController().signal))?.size;
+      } finally {
+        Date.now = now;
+      }
+    });
+    expect(size).toBe(1024 * 1024);
+    await cacheTab.click();
+    const section = page.getByRole('region', { name: '本机视频缓存' });
+    await expect(section).toContainText(`已使用 1 MB · 当前上限 ${width === 390 ? 2 : 10} GB`);
+    await section.getByRole('button', { name: '清理视频缓存' }).click();
+    await expect(section.getByRole('button', { name: '确认清理' })).toBeVisible();
+    await page.screenshot({ path: info.outputPath('video-cache.png') });
+    expect(
+      await section.evaluate((element) => element.scrollWidth <= element.clientWidth + 1),
+    ).toBe(true);
+    await section.getByRole('button', { name: '取消' }).click();
+    const clear = section.getByRole('button', { name: '清理视频缓存' });
+    await clear.focus();
+    await clear.press('Enter');
+    await section.getByRole('button', { name: '确认清理' }).press('Enter');
+    await expect(section).toContainText('已清理本机视频缓存');
+    await expect(section).toContainText('已使用 0 B');
+    expect(await page.evaluate(() => localStorage.getItem('synthetic-draft'))).toBe('retained');
+    expect(fixture.authorizations).toHaveLength(0);
+    expect(fixture.errors).toEqual([]);
+  });
+}
+
+test('单击节点名称和铅笔均原地编辑，不选择节点或打开预览', async ({ page }) => {
+  const fixture = await installFixture(page, 'video', []);
+  await page.goto(`/projects/${project.id}`);
+  const node = page.locator('.react-flow__node[data-id="recovery-node"]');
+  await expect(node).toBeVisible({ timeout: 30_000 });
+  for (const selector of ['.flow-node-external-label-text', '.flow-node-external-label-edit']) {
+    await node.locator(selector).click();
+    const input = node.getByRole('textbox', { name: '编辑节点名称' });
+    await expect(input).toBeFocused();
+    await expect(input).toHaveValue(fixture.asset.name);
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expect(page.locator('.quick-editor-overlay')).toHaveCount(0);
+    await input.press('Escape');
+    await expect(input).toHaveCount(0);
+  }
+  expect(fixture.authorizations).toHaveLength(0);
+  expectIsolated(fixture);
+});
+
+test('竖屏封面两侧端口贴近画面，首击选择、再点放大且不提前加载视频', async ({ page }, info) => {
+  const portrait = await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 360;
+    canvas.height = 640;
+    const ctx = canvas.getContext('2d')!;
+    ctx.fillStyle = '#53798a';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg').split(',')[1]!;
+  });
+  const fixture = await installFixture(
+    page,
+    'video',
+    [],
+    true,
+    400,
+    false,
+    Buffer.from(portrait, 'base64'),
+  );
+  const projectPath = `/projects/${project.id}`;
+  await Promise.all([
+    page.waitForResponse(
+      (response) =>
+        response.ok() && new URL(response.url()).pathname === `/v1${projectPath}/canvas`,
+    ),
+    page.goto(projectPath),
+  ]);
+  const node = page.locator('.react-flow__node[data-id="recovery-node"]');
+  const media = node.locator('video');
+  await expect(media).toHaveAttribute('poster', /^blob:/);
+  await expect(node.locator('.flow-asset-node')).toHaveAttribute('data-preview-fitted', 'true');
+  await media.hover({ position: { x: 20, y: 30 } });
+  await expect(node.locator('.artifact-preview-open-button')).toHaveCount(0);
+  const box = (await media.boundingBox())!;
+  const before = (await node.boundingBox())!;
+  expect(box.width / box.height).toBeCloseTo(9 / 16, 2);
+  const zoom = before.width / 400;
+  for (const side of ['left', 'right'] as const) {
+    const handle = (await node.locator(`.flow-node-handle--${side}`).boundingBox())!;
+    const x = handle.x + handle.width / 2;
+    const gap = side === 'left' ? box.x - x : x - (box.x + box.width);
+    expect(gap / zoom).toBeCloseTo(22, 0);
+    expect(handle.y + handle.height / 2).toBeCloseTo(box.y + box.height / 2, 0);
+  }
+  await node.screenshot({ path: info.outputPath('portrait-node.png'), animations: 'disabled' });
+  await media.click({ position: { x: 20, y: 30 } });
+  await expect(node.locator('.is-selected')).toBeVisible();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(media).not.toHaveAttribute('src');
+  expect(fixture.authorizations).toHaveLength(0);
+  await media.click({ position: { x: 20, y: 30 } });
+  const viewer = page.getByRole('dialog', { name: fixture.asset.name, exact: true });
+  await expectDecodedMedia(viewer.locator('video'), 'video');
+  await viewer.getByRole('button', { name: '关闭预览' }).click();
+  await expect(media).toBeVisible();
+  expect(await node.boundingBox()).toEqual(before);
+  expect(fixture.authorizations).toHaveLength(1);
+  expectIsolated(fixture);
+});
+
+test.describe('生成视频上游直连', () => {
+  test.use({ serviceWorkers: 'allow' });
+  test('悬停只预授权，点击后立即反馈，实际开始播放才撤下提示', async ({ page }, info) => {
+    const fixture = await installFixture(page, 'video', [], true, 240, true);
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reads = 0;
+    await page.route('https://media.example.com/preview.mp4', async (route) => {
+      reads++;
+      await hold;
+      const request = route.request();
+      await fulfillMedia(
+        route,
+        fixture.asset,
+        video,
+        {
+          method: request.method(),
+          path: '/preview.mp4',
+          url: request.url(),
+          range: request.headers().range,
+        },
+        {
+          'access-control-allow-origin': '*',
+          'access-control-expose-headers': 'Content-Range',
+        },
+      );
+    });
+    await page.goto(`/projects/${project.id}`);
+    const node = page.locator('.react-flow__node[data-id="recovery-node"]');
+    const media = node.locator('video');
+    const play = node.getByRole('button', { name: '播放视频', exact: true });
+    const status = node.locator('.artifact-video-wait[role="status"]');
+    await expect(node).toBeVisible({ timeout: 30_000 });
+    await expect(media).toHaveAttribute('poster', /^blob:/);
+    expect(fixture.authorizations).toHaveLength(0);
+    await play.hover();
+    await expect.poll(() => fixture.authorizations.length).toBe(1);
+    await expect(media).not.toHaveAttribute('src');
+    expect(reads).toBe(0);
+    await play.evaluate((button) => {
+      button.addEventListener(
+        'click',
+        () => {
+          const start = performance.now();
+          const observer = new MutationObserver(() => {
+            if (!document.querySelector('.artifact-video-wait')) return;
+            performance.measure('test.click-to-feedback', { start });
+            observer.disconnect();
+          });
+          observer.observe(document.body, { childList: true, subtree: true });
+        },
+        { once: true },
+      );
+    });
+    try {
+      await play.click();
+      await expect(status).toBeVisible();
+      await expect.poll(() => reads).toBe(1);
+      await expect(media).toHaveAttribute('src', /^\/_canvas-video\//);
+      await expect(status).toBeVisible();
+      const controls = node.locator('.node-video-controls');
+      await expect(controls).toBeVisible();
+      const tip = await status.boundingBox();
+      expect(tip!.y + tip!.height).toBeLessThanOrEqual((await controls.boundingBox())!.y);
+      expect(fixture.authorizations.map(({ body }) => body)).toEqual([{ version: 1 }]);
+      await node.screenshot({ path: info.outputPath('loading-video.png') });
+    } finally {
+      release();
+    }
+    await expect
+      .poll(() => media.evaluate((player: HTMLVideoElement) => player.currentTime))
+      .toBeGreaterThan(0);
+    await expect(status).toHaveCount(0);
+    const timing = await page.evaluate(() => ({
+      feedback: performance.getEntriesByName('test.click-to-feedback')[0]?.duration,
+      playing: performance.getEntriesByName('canvas.video.click-to-playing')[0]?.duration,
+    }));
+    expect(timing.feedback).toBeLessThan(timing.playing);
+    console.log('视频点击至提示和实际播放耗时（毫秒，含夹具等待）', timing);
+    expect(reads).toBe(1);
+    expect(fixture.requests.filter(({ path }) => path === fixture.asset.contentUrl)).toHaveLength(
+      0,
+    );
+    expect(fixture.errors).toEqual([]);
+  });
+
+  for (const stall of ['响应头', '首个数据块']) {
+    test(`上游迟迟不返回${stall}时先取消原请求，再回退到同版代理继续播放`, async ({ page }) => {
+      const fixture = await installFixture(page, 'video', [], false, 360, true);
+      let reads = 0;
+      const cdn = 'https://media.example.com/preview.mp4';
+      await page.route(cdn, async (route) => {
+        reads++;
+        if (stall === '响应头') return;
+        await route.fulfill({
+          status: 200,
+          contentType: 'video/mp4',
+          headers: { 'access-control-allow-origin': '*' },
+          body: '',
+        });
+      });
+      // 拦截模拟 CDN 的正文，保留正常的跨域请求与所有本站请求。
+      await page.addInitScript(
+        ({ cdn, stall }) => {
+          const fetch = window.fetch.bind(window);
+          window.fetch = async (input, init) => {
+            if (input !== cdn) return fetch(input, init);
+            const signal = init!.signal!;
+            const start = performance.now();
+            signal.addEventListener(
+              'abort',
+              () => performance.measure('test.cdn-cancel', { start }),
+              { once: true },
+            );
+            const response = await fetch(input, init);
+            if (stall !== '首个数据块') return response;
+            await new Promise((resolve) => setTimeout(resolve, 1200));
+            return new Response(
+              new ReadableStream({
+                start(sink) {
+                  signal.addEventListener('abort', () => sink.error(signal.reason), { once: true });
+                },
+              }),
+              { headers: { 'content-type': response.headers.get('content-type')! } },
+            );
+          };
+        },
+        { cdn, stall },
+      );
+      await page.goto(`/projects/${project.id}`);
+      const node = page.locator('.react-flow__node[data-id="recovery-node"]');
+      const media = node.locator('video');
+      await expect(node).toBeVisible({ timeout: 30_000 });
+      await expect(media).toHaveAttribute('poster', /^blob:/);
+      await node.getByRole('button', { name: '播放视频', exact: true }).click();
+      await expect(node.locator('.artifact-video-wait')).toBeVisible();
+      await expect
+        .poll(() => media.evaluate((player: HTMLVideoElement) => player.currentTime))
+        .toBeGreaterThan(0);
+      await expect(node.locator('.artifact-video-wait')).toHaveCount(0);
+      expect(reads).toBe(1);
+      const cancel = await page.evaluate(() =>
+        performance.getEntriesByName('test.cdn-cancel').map((entry) => entry.duration),
+      );
+      expect(cancel).toHaveLength(1);
+      expect(cancel[0]).toBeGreaterThan(2200);
+      expect(cancel[0]).toBeLessThan(3500);
+      expect(fixture.authorizations.map(({ body }) => body)).toEqual([
+        { version: 1 },
+        { version: 1, mode: 'proxy' },
+      ]);
+      expect(
+        fixture.requests.filter(
+          ({ path, status }) => path === fixture.asset.contentUrl && status === 206,
+        ),
+      ).toHaveLength(1);
+      expect(
+        fixture.errors.filter(
+          (message) =>
+            !/^console: Failed to load resource: the server responded with a status of 502\b/.test(
+              message,
+            ),
+        ),
+      ).toEqual([]);
+    });
+  }
+
+  test('画布播完后授权过期，重新点击播放只续签、不重传视频', async ({ page }) => {
+    const fixture = await installFixture(page, 'video', [], true, 360, true);
+    const reads: RequestRecord[] = [];
+    await page.route('https://media.example.com/preview.mp4', async (route) => {
+      const request = route.request();
+      const record = {
+        method: request.method(),
+        path: '/preview.mp4',
+        url: request.url(),
+        range: request.headers().range,
+      };
+      reads.push(record);
+      await fulfillMedia(route, fixture.asset, video, record, {
+        'access-control-allow-origin': '*',
+        'access-control-expose-headers': 'Content-Range',
+      });
+    });
+    await page.goto(`/projects/${project.id}`);
+    const node = page.locator('.react-flow__node[data-id="recovery-node"]');
+    const media = node.locator('video');
+    const play = node.getByRole('button', { name: '播放视频', exact: true });
+    await expect(node).toBeVisible({ timeout: 30_000 });
+    await expect(media).toHaveAttribute('poster', /^blob:/);
+    expect(reads).toHaveLength(0);
+    await play.click();
+    await expectDecodedMedia(media, 'video');
+    await expect(node.getByRole('button', { name: '切换轻量预览' })).toBeVisible();
+    await expect(media).toHaveJSProperty('ended', true, { timeout: 20_000 });
+    const firstPath = await media.getAttribute('src');
+    expect(firstPath).toMatch(/^\/_canvas-video\//);
+    expect(reads).toHaveLength(1);
+    expect(fixture.authorizations).toHaveLength(1);
+    // 只快进授权使用的墙上时间，保留浏览器原生 performance 时间线来验证命中。
+    await page.evaluate(() => {
+      const now = Date.now;
+      Date.now = () => now() + 65_000;
+    });
+    await play.click();
+    await expect(media).toHaveJSProperty('paused', false);
+    await expect
+      .poll(() => media.evaluate((player: HTMLVideoElement) => player.currentTime))
+      .toBeGreaterThan(0);
+    expect(await media.getAttribute('src')).not.toEqual(firstPath);
+    expect(fixture.authorizations.map(({ body }) => body)).toEqual([
+      { version: 1 },
+      { version: 1 },
+    ]);
+    expect(reads).toHaveLength(1);
+    expect(fixture.requests.filter(({ path }) => path === fixture.asset.contentUrl)).toHaveLength(
+      0,
+    );
+    expect(
+      await page.evaluate(() => performance.getEntriesByName('canvas.video.memory').length),
+    ).toBe(1);
+    // 新文档没有原来的播放器和内存缓存，仍应先向 API 申请同版授权，再从 IndexedDB 读取。
+    await page.reload();
+    await expect(node).toBeVisible({ timeout: 30_000 });
+    await expect(media).toHaveAttribute('poster', /^blob:/);
+    await play.click();
+    await expectDecodedMedia(media, 'video');
+    await expect(media).toHaveJSProperty('paused', false);
+    expect(fixture.authorizations).toHaveLength(3);
+    expect(fixture.authorizations[2].body).toEqual({ version: 1 });
+    expect(reads).toHaveLength(1);
+    expect(
+      await page.evaluate(() => performance.getEntriesByName('canvas.video.disk').length),
+    ).toBe(1);
+    await node.getByRole('button', { name: '切换轻量预览' }).click();
+    await expect(node.getByRole('button', { name: '切换原画' })).toBeVisible();
+    await expectDecodedMedia(media, 'video');
+    expect(fixture.authorizations[3].body).toEqual({ version: 1, playback: 'preview' });
+    expect(fixture.requests.some(({ path }) => path.endsWith('/preview'))).toBe(true);
+    expect(reads).toHaveLength(1);
+    expect(fixture.errors).toEqual([]);
+  });
+
+  test('上游提前失效时节点只申请一次同版代理并恢复实际播放', async ({ page }) => {
+    const fixture = await installFixture(page, 'video', [], false, 360, true);
+    let attempts = 0;
+    await page.route('https://media.example.com/preview.mp4', async (route) => {
+      attempts++;
+      const request = route.request();
+      for (const key of ['cookie', 'authorization', 'referer'])
+        expect(await request.headerValue(key)).toBeNull();
+      await route.fulfill({ status: 403, headers: { 'access-control-allow-origin': '*' } });
+    });
+    await page.goto(`/projects/${project.id}`);
+    const node = page.locator('.react-flow__node[data-id="recovery-node"]');
+    await expect(node).toBeVisible({ timeout: 30_000 });
+    await expect(node.locator('video')).toHaveAttribute('poster', /^blob:/);
+    await node.getByRole('button', { name: '播放视频', exact: true }).click();
+    await expectDecodedMedia(node.locator('video'), 'video');
+    await expect
+      .poll(() => node.locator('video').evaluate((video) => video.currentTime))
+      .toBeGreaterThan(0);
+    expect(attempts).toBe(1);
+    expect(fixture.authorizations.map(({ body }) => body)).toEqual([
+      { version: 1 },
+      { version: 1, mode: 'proxy' },
+    ]);
+    expect(
+      fixture.requests.some(
+        ({ path, status }) => path === fixture.asset.contentUrl && status === 206,
+      ),
+    ).toBe(true);
+    expect(
+      fixture.errors.filter(
+        (message) =>
+          !/^console: Failed to load resource: the server responded with a status of (403|502)\b/.test(
+            message,
+          ),
+      ),
+    ).toEqual([]);
+  });
+});
+
+for (const width of [1440, 390]) {
   test(`节点播放栏可暂停、定位和切换画质，操作不拖动画布（${width}）`, async ({ page }, info) => {
     await page.setViewportSize({ width, height: 844 });
     const fixture = await installFixture(page, 'video', [], true);
@@ -408,6 +861,7 @@ for (const width of [1440, 390]) {
     const pause = node.getByRole('button', { name: '暂停视频', exact: true });
     const seek = node.getByRole('slider', { name: '视频播放进度' });
     const bar = node.locator('.node-video-controls');
+    await expect(node).toBeVisible({ timeout: 30_000 });
     await expect(media).toHaveAttribute('poster', /^blob:/);
     await expect(bar).toHaveCount(0);
     expect(fixture.authorizations).toHaveLength(0);
@@ -497,7 +951,7 @@ for (const width of [1440, 390]) {
     await node.getByRole('button', { name: '播放视频', exact: true }).click();
     await expectDecodedMedia(node.locator('video'), 'video');
     await node.hover();
-    await node.getByRole('button', { name: /^预览视频：/ }).click();
+    await openNodeMedia(node);
     const viewer = page.getByRole('dialog', { name: fixture.asset.name, exact: true });
     const video = viewer.locator('video');
     await expect(video).toHaveAttribute('src', /\/preview\?/);
@@ -558,12 +1012,13 @@ test.describe('触屏视频节点', () => {
     const bar = node.locator('.node-video-controls');
     expect(await bar.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
     await node.screenshot({ path: info.outputPath('touch-controls.png'), animations: 'disabled' });
-    await node.getByRole('button', { name: /^预览视频：/ }).tap();
+    await expect(page.locator('.node-quick-editor:visible')).toHaveCount(0);
+    await openNodeMedia(node, true);
     const viewer = page.getByRole('dialog', { name: fixture.asset.name, exact: true });
     await expect(bar).toHaveCount(0);
     await viewer.getByRole('button', { name: '关闭预览', exact: true }).tap();
     await expect(seek).toBeEnabled();
-    await expect(page.locator('.node-quick-editor:visible')).toHaveCount(0);
+    await expect(page.locator('.node-quick-editor:visible')).toHaveCount(1);
     expect(fixture.authorizations).toHaveLength(1);
     expectIsolated(fixture);
   });
@@ -610,7 +1065,7 @@ test('PC 视频签名失败后代理恢复，过期后弹窗复用缓冲并实�
   await page.clock.install();
   await page.clock.fastForward(65_000);
   await node.hover();
-  await node.getByRole('button', { name: /^预览视频：/ }).click();
+  await openNodeMedia(node);
   const viewer = page.getByRole('dialog', { name: fixture.asset.name, exact: true });
   await expect(viewer).toBeVisible();
   const media = viewer.locator('video');
@@ -691,9 +1146,17 @@ test('PC 图片原图弹窗失败后重试重新授权，过期后关闭再开�
     .toBeGreaterThan(0);
   const before = await nodeSize(node);
   await node.hover();
-  await node.getByRole('button', { name: /^预览图片：/ }).click();
+  await openNodeMedia(node);
   const viewer = page.getByRole('dialog', { name: fixture.asset.name, exact: true });
   await expect(viewer.getByRole('alert')).toContainText('图片加载失败');
+  expect(
+    fixture.requests.some(
+      ({ method, url }) =>
+        method === 'GET' &&
+        new URL(url).pathname === fixture.asset.contentUrl &&
+        !new URL(url).search,
+    ),
+  ).toBe(true);
   expect(fixture.authorizations.map(({ body }) => body)).toEqual([
     { version: frozenVersion },
     { version: frozenVersion, mode: 'proxy' },
@@ -712,7 +1175,7 @@ test('PC 图片原图弹窗失败后重试重新授权，过期后关闭再开�
   await page.clock.install();
   await page.clock.fastForward(65_000);
   await node.hover();
-  await node.getByRole('button', { name: /^预览图片：/ }).click();
+  await openNodeMedia(node);
   await expect(image).toHaveAttribute('src', /attempt=4/);
   await expect
     .poll(() => image.evaluate((element: HTMLImageElement) => element.naturalWidth))
@@ -738,7 +1201,7 @@ test('PC 视频弹窗两次失败后，播放器手动重试重新授权而非�
   await page.clock.install();
   await page.clock.fastForward(65_000);
   await node.hover();
-  await node.getByRole('button', { name: /^预览视频：/ }).click();
+  await openNodeMedia(node);
   const viewer = page.getByRole('dialog', { name: fixture.asset.name, exact: true });
   await expect(viewer.getByRole('alert')).toContainText('视频加载失败');
   expect(fixture.authorizations).toHaveLength(2);

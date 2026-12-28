@@ -353,9 +353,8 @@ export const ResourcePanel = memo(function ResourcePanel({
           type="button"
           className="icon-button resource-upload-button"
           aria-label="上传资源"
-          title="上传资源（单文件最大 512 MB）"
+          title={isUploading ? '继续添加文件到上传队列' : '上传资源（单文件最大 512 MB）'}
           onClick={() => inputRef.current?.click()}
-          disabled={isUploading}
         >
           {isUploading ? <LoaderCircle className="spin" size={17} /> : <Plus size={18} />}
         </Button>
@@ -392,7 +391,6 @@ export const ResourcePanel = memo(function ResourcePanel({
           ref={inputRef}
           accept="image/*,audio/*,video/*,text/*,.md,.json"
           multiple
-          disabled={isUploading}
           onFilesSelected={onFilesSelected}
         />
       </div>

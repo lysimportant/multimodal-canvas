@@ -10,6 +10,7 @@ import { resolve } from 'node:path';
 import * as auth from './auth-client';
 import { INLINE_REFERENCE, readInlinePrompt } from './InlinePromptInput';
 import { ResourceMentionEditor } from './ResourceMentionEditor';
+import { clearOriginalImageCache } from './workspace/image-original-cache';
 import { clearImageThumbnailCache } from './workspace/image-thumbnail-cache';
 
 /** 直接读取样式源文件，避免 Vitest 将 CSS 导入替换为空模块。 */
@@ -58,6 +59,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   clearImageThumbnailCache();
+  clearOriginalImageCache();
   auth.clearAuthSession();
   previewStyles.remove();
   vi.restoreAllMocks();
@@ -425,16 +427,27 @@ describe('资源引用的悬浮展示与版本缩略图', () => {
         'http://localhost:3000/v1/assets/mention-preview-image/versions/1/content?access_token=synthetic',
       ),
     );
-    // 详情申请展示地址，并为大图查看器预热同一个冻结版本。
-    expect(auth.apiFetch).toHaveBeenCalledTimes(4);
+    // 详情只申请冻结版本的展示地址，打开大图后才读取原图字节。
+    expect(auth.apiFetch).toHaveBeenCalledTimes(3);
     expect(auth.apiFetch).toHaveBeenNthCalledWith(
       3,
       'http://localhost:3000/v1/assets/mention-preview-image/access-url',
       expect.objectContaining({ method: 'POST', body: JSON.stringify({ version: 1 }) }),
     );
+    const originalUrl = 'http://localhost:3000/v1/assets/mention-preview-image/versions/1/content';
+    vi.mocked(auth.apiFetch).mockImplementationOnce(async (url) => {
+      expect(url).toBe(originalUrl);
+      return new Response('synthetic original', { headers: { 'content-type': 'image/png' } });
+    });
+    vi.mocked(URL.createObjectURL).mockReturnValueOnce('blob:mention-preview-original');
+    fireEvent.click(within(dialog).getByRole('button', { name: '预览图片：参考图' }));
+    const viewer = await screen.findByRole('dialog', { name: '参考图' });
+    const original = await within(viewer).findByAltText('参考图');
+    expect(original).toHaveAttribute('src', 'blob:mention-preview-original');
+    expect(auth.apiFetch).toHaveBeenCalledTimes(4);
     expect(auth.apiFetch).toHaveBeenLastCalledWith(
-      'http://localhost:3000/v1/assets/mention-preview-image/versions/1/content',
-      expect.objectContaining({ cache: 'force-cache' }),
+      originalUrl,
+      expect.objectContaining({ cache: 'force-cache', signal: expect.any(AbortSignal) }),
     );
   });
 

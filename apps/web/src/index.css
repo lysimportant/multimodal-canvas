@@ -17,6 +17,11 @@
   z-index: auto;
 }
 
+/* React Flow 根层与画布共享层叠上下文，库默认的 -1 会把网格压到画布底色下面。 */
+.canvas-area .react-flow__background {
+  z-index: 0;
+}
+
 /* 解除 pane 的层叠隔离，让节点与端口高于可拖动的分组背景。 */
 .canvas-area .react-flow__pane {
   z-index: auto;
@@ -4372,10 +4377,10 @@ button:focus-visible {
 
 /* Theme tokens. The active data-theme can live on .app-shell or :root. */
 :root {
-  --mc-page-bg: #f7f8fa;
-  --mc-surface: #ffffff;
-  --mc-surface-soft: #f7f8fa;
-  --mc-surface-muted: #f0f3f5;
+  --mc-base-canvas: #f7f8fa;
+  --mc-base-surface: #ffffff;
+  --mc-base-soft: #f7f8fa;
+  --mc-base-muted: #f0f3f5;
   --mc-border: #e2e7eb;
   --mc-border-strong: #d3dce0;
   --mc-text: #18212f;
@@ -4387,7 +4392,6 @@ button:focus-visible {
   --mc-accent-soft: #edf7f2;
   --mc-focus: rgb(24 121 78 / 22%);
   --mc-shadow: rgb(29 46 39 / 14%);
-  --mc-canvas: #f7f8fa;
   --mc-danger: #b42318;
   --mc-danger-soft: #fff2f1;
   --mc-danger-border: #f2c3bf;
@@ -4396,10 +4400,10 @@ button:focus-visible {
 
 [data-theme='light'],
 [data-theme='white'] {
-  --mc-page-bg: #f8fafc;
-  --mc-surface: #ffffff;
-  --mc-surface-soft: #f7f9fb;
-  --mc-surface-muted: #eef2f5;
+  --mc-base-canvas: #f8fafc;
+  --mc-base-surface: #ffffff;
+  --mc-base-soft: #f7f9fb;
+  --mc-base-muted: #eef2f5;
   --mc-border: #e1e7ec;
   --mc-border-strong: #cfd9df;
   --mc-text: #172033;
@@ -4411,16 +4415,15 @@ button:focus-visible {
   --mc-accent-soft: #eaf4fb;
   --mc-focus: rgb(23 107 159 / 22%);
   --mc-shadow: rgb(15 35 52 / 14%);
-  --mc-canvas: #f8fafc;
 }
 
 [data-theme='eye-care'],
 [data-theme='eyecare'],
 [data-theme='green'] {
-  --mc-page-bg: #eff4ed;
-  --mc-surface: #f8fbf5;
-  --mc-surface-soft: #eef5eb;
-  --mc-surface-muted: #e4eee0;
+  --mc-base-canvas: #eff4ed;
+  --mc-base-surface: #f8fbf5;
+  --mc-base-soft: #eef5eb;
+  --mc-base-muted: #e4eee0;
   --mc-border: #d3dfcf;
   --mc-border-strong: #bdceb8;
   --mc-text: #25352a;
@@ -4432,15 +4435,14 @@ button:focus-visible {
   --mc-accent-soft: #e5f1e5;
   --mc-focus: rgb(61 121 88 / 24%);
   --mc-shadow: rgb(33 61 40 / 14%);
-  --mc-canvas: #eff4ed;
 }
 
 [data-theme='dark'],
 [data-theme='midnight'] {
-  --mc-page-bg: #11151a;
-  --mc-surface: #1a2028;
-  --mc-surface-soft: #151b22;
-  --mc-surface-muted: #252d37;
+  --mc-base-canvas: #11151a;
+  --mc-base-surface: #1a2028;
+  --mc-base-soft: #151b22;
+  --mc-base-muted: #252d37;
   --mc-border: #303b47;
   --mc-border-strong: #43515f;
   --mc-text: #e6edf3;
@@ -4452,7 +4454,6 @@ button:focus-visible {
   --mc-accent-soft: #1f2b3c;
   --mc-focus: rgb(110 146 198 / 28%);
   --mc-shadow: rgb(0 0 0 / 42%);
-  --mc-canvas: #11151a;
   --mc-danger: #f87171;
   --mc-danger-soft: rgb(239 68 68 / 16%);
   --mc-danger-border: rgb(248 113 113 / 36%);
@@ -4461,10 +4462,10 @@ button:focus-visible {
 
 [data-theme='sepia'],
 [data-theme='warm'] {
-  --mc-page-bg: #f3eee4;
-  --mc-surface: #fbf8f1;
-  --mc-surface-soft: #f5f0e7;
-  --mc-surface-muted: #ebe3d5;
+  --mc-base-canvas: #f3eee4;
+  --mc-base-surface: #fbf8f1;
+  --mc-base-soft: #f5f0e7;
+  --mc-base-muted: #ebe3d5;
   --mc-border: #ded3c1;
   --mc-border-strong: #ccbda7;
   --mc-text: #3a3025;
@@ -4476,15 +4477,14 @@ button:focus-visible {
   --mc-accent-soft: #f4e8d2;
   --mc-focus: rgb(154 107 53 / 28%);
   --mc-shadow: rgb(74 54 31 / 18%);
-  --mc-canvas: #f3eee4;
 }
 
 [data-theme='contrast'],
 [data-theme='high-contrast'] {
-  --mc-page-bg: #ffffff;
-  --mc-surface: #ffffff;
-  --mc-surface-soft: #f2f2f2;
-  --mc-surface-muted: #e6e6e6;
+  --mc-base-canvas: #ffffff;
+  --mc-base-surface: #ffffff;
+  --mc-base-soft: #f2f2f2;
+  --mc-base-muted: #e6e6e6;
   --mc-border: #161616;
   --mc-border-strong: #000000;
   --mc-text: #000000;
@@ -4496,7 +4496,16 @@ button:focus-visible {
   --mc-accent-soft: #d9f4e4;
   --mc-focus: rgb(0 90 43 / 38%);
   --mc-shadow: rgb(0 0 0 / 26%);
-  --mc-canvas: #ffffff;
+}
+
+/* 曝光只调界面底色。主题可同时出现在根元素和画布上，浮层沿用同一色板。 */
+:root,
+[data-theme] {
+  --mc-canvas: color-mix(in srgb, var(--mc-base-canvas), var(--mc-exposure-tint, white 0%));
+  --mc-page-bg: var(--mc-canvas);
+  --mc-surface: color-mix(in srgb, var(--mc-base-surface), var(--mc-exposure-tint, white 0%));
+  --mc-surface-soft: color-mix(in srgb, var(--mc-base-soft), var(--mc-exposure-tint, white 0%));
+  --mc-surface-muted: color-mix(in srgb, var(--mc-base-muted), var(--mc-exposure-tint, white 0%));
 }
 
 /* Surfaces and text inherit theme tokens instead of the original fixed palette. */

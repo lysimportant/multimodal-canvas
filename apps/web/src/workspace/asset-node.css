@@ -103,7 +103,7 @@
     > .flow-asset-node:has(> .flow-node-handle--left[aria-disabled='true'])::before {
     content: '';
     height: 22px;
-    left: -33px;
+    left: calc(var(--flow-node-preview-inset-x, 0px) - 33px);
     position: absolute;
     top: 50%;
     transform: translateY(-50%);
@@ -221,7 +221,6 @@
   left: 0;
   max-width: 50%;
   overflow: hidden;
-  cursor: copy;
   pointer-events: auto;
   position: absolute;
   top: calc(-25px * var(--flow-node-inverse-zoom, 1));
@@ -232,12 +231,36 @@
   z-index: 7;
 }
 
-.flow-node-external-label-text {
+.flow-node-external-label:has(> span.flow-node-external-label-text) {
   cursor: copy;
+}
+
+.flow-node-external-label-text {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+button.flow-node-external-label-text {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  padding: 0;
+  text-align: left;
+}
+
+button.flow-node-external-label-text:hover,
+button.flow-node-external-label-text:focus-visible {
+  color: var(--mc-accent-strong);
+  text-decoration: underline;
+}
+
+button.flow-node-external-label-text:focus-visible {
+  outline: 1px solid var(--mc-accent-strong);
+  outline-offset: -1px;
 }
 
 .flow-node-external-label-edit {
@@ -1286,7 +1309,9 @@
   line-height: 1.3;
   white-space: nowrap;
   overflow: hidden;
-  pointer-events: none;
+  /* 徽标保留复刻编辑器入口，画面本身用于放大。 */
+  pointer-events: auto;
+  cursor: pointer;
 }
 
 .flow-node-recreation-badge > svg {
@@ -1344,7 +1369,7 @@
 .flow-asset-node[data-preview-fitted]
   > .flow-node-preview
   > .artifact-preview-media-shell
-  > :is(.artifact-preview-open-button.ant-btn, .artifact-preview-quality-button.ant-btn) {
+  > .artifact-preview-quality-button.ant-btn {
   translate: calc(-1 * var(--flow-node-preview-inset-x, 0px))
     calc(-1 * var(--flow-node-preview-inset-y, 0px));
 }

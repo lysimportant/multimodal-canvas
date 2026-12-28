@@ -7,6 +7,8 @@ import {
   CANVAS_EDGE_EFFECT_KEY,
   CANVAS_EDGE_PATH_STYLE_KEY,
   CANVAS_EDGE_STYLE_KEY,
+  CANVAS_EXPOSURE_KEY,
+  CANVAS_PRICE_UNIT_KEY,
   CANVAS_THEME_KEY,
   DEFAULT_GENERATION_COUNT_KEY,
   IMAGE_EDIT_SOURCE_CARD_KEY,
@@ -40,6 +42,29 @@ describe('workspace preferences store', () => {
     expect(workspacePreferenceDefaults.isResourcePanelCollapsed).toBe(true);
     await useWorkspacePreferences.persist.rehydrate();
     expect(useWorkspacePreferences.getState().isResourcePanelCollapsed).toBe(true);
+  });
+
+  it('曝光和画布价格单位独立持久化，缺少或非法配置使用原色和元', async () => {
+    const store = useWorkspacePreferences;
+    expect(store.getState()).toMatchObject({ canvasExposure: 0, canvasPriceUnit: 'yuan' });
+    store.getState().setCanvasExposure(-7);
+    store.getState().setCanvasPriceUnit('credits');
+    store.getState().setCanvasBackground('cross');
+    expect(localStorage.getItem(CANVAS_EXPOSURE_KEY)).toBe('-7');
+    expect(localStorage.getItem(CANVAS_PRICE_UNIT_KEY)).toBe('credits');
+    await store.persist.rehydrate();
+    expect(store.getState()).toMatchObject({
+      canvasBackground: 'cross',
+      canvasExposure: -7,
+      canvasPriceUnit: 'credits',
+    });
+    localStorage.setItem(CANVAS_EXPOSURE_KEY, '999');
+    localStorage.setItem(CANVAS_PRICE_UNIT_KEY, 'other');
+    await store.persist.rehydrate();
+    expect(store.getState()).toMatchObject({ canvasExposure: 0, canvasPriceUnit: 'yuan' });
+    await store.persist.clearStorage();
+    expect(localStorage.getItem(CANVAS_EXPOSURE_KEY)).toBeNull();
+    expect(localStorage.getItem(CANVAS_PRICE_UNIT_KEY)).toBeNull();
   });
 
   it.each(['false', 'true', 'invalid'])(

@@ -15,7 +15,9 @@ describe('短视频复刻弹窗布局', () => {
     )?.[1];
     expect(dialogRule).toContain('width: min(75vw, calc(100vw - 32px));');
     expect(dialogRule).toContain('height: min(75dvh, calc(100dvh - 32px));');
-    expect(dialogRule).toContain('overflow: hidden;');
+    // 弹层本身允许控件浮出，外层遮罩和内部三栏负责限制滚动。
+    expect(dialogRule).toContain('max-height: calc(100dvh - 32px);');
+    expect(dialogRule).toContain('overflow: visible;');
 
     const bodyRule = layoutCss.match(
       /\.node-quick-editor-dialog-body\.node-quick-editor-recreation-body \{([^}]*)\}/,

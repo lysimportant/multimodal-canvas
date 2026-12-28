@@ -242,7 +242,7 @@ describe('ResourcePanel 受控更新', () => {
 
     props = { ...props, isUploading: true, uploadProgress: 0 };
     view.rerender(<ResourcePanel {...props} />);
-    expect(screen.getByRole('button', { name: '上传资源' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '上传资源' })).toBeEnabled();
     expect(screen.getByRole('status')).toHaveTextContent('0%');
     props = { ...props, uploadProgress: 68 };
     view.rerender(<ResourcePanel {...props} />);
@@ -746,9 +746,22 @@ describe('ResourcePanel 自动收起抽屉', () => {
     expect(onFiles).toHaveBeenCalledExactlyOnceWith([file]);
     fireEvent.drop(panel, { dataTransfer: { files: [file] } });
     expect(onDrop).toHaveBeenCalledTimes(1);
-    view.rerender(<ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed uploading />);
+    view.rerender(
+      <ResourcePanelHarness
+        onQueryCommit={vi.fn()}
+        onFiles={onFiles}
+        initiallyCollapsed
+        uploading
+      />,
+    );
     expect(within(panel).getByRole('status')).toHaveTextContent('35%');
-    expect(screen.getByRole('button', { name: '上传资源' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '上传资源' })).toBeEnabled();
+    const nextInput = panel.querySelector('input[type="file"]')!;
+    expect(nextInput).toBeEnabled();
+    const nextFile = new File(['another'], 'another.txt', { type: 'text/plain' });
+    fireEvent.change(nextInput, { target: { files: [nextFile] } });
+    expect(onFiles).toHaveBeenCalledTimes(2);
+    expect(onFiles).toHaveBeenLastCalledWith([nextFile]);
     expect(panel).toHaveClass('is-collapsed');
   });
 });
@@ -1019,10 +1032,10 @@ describe('ResourcePanel 服务端分页', () => {
         metadata: {
           generated: true,
           expiresAt: new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString(),
-          retentionHours: 72,
+          retentionHours: 504,
         },
       },
-      assets[1],
+      { ...assets[1], metadata: { generated: true } },
     ];
     const props = panelProps({
       assets: expiringAssets,
@@ -1040,5 +1053,6 @@ describe('ResourcePanel 服务端分页', () => {
 
     expect(screen.queryByRole('button', { name: /清理未引用/ })).not.toBeInTheDocument();
     expect(screen.getAllByText(/后过期/)).toHaveLength(1);
+    expect(screen.getByText('2天后过期')).toBeInTheDocument();
   });
 });

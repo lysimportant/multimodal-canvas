@@ -2,6 +2,7 @@ import type { Asset } from '@multimodal-canvas/domain';
 import { apiFetch, getAuthSessionGeneration, subscribeAuthSession } from '../auth-client';
 import { isApiOriginUrl, resolveUploadUrl } from '../upload-utils';
 import { API_BASE_URL } from './contracts';
+import { withAssetReadTimeout } from './asset-read-timeout';
 
 /** 小预览源；版本路径可长期复用，未标明版本的旧资源只作短期缓存。 */
 export type ImageThumbnailSource = { url: string; immutable: boolean };
@@ -13,18 +14,29 @@ export type ImageThumbnailLease = { promise: Promise<ImageThumbnail>; release: (
 const MAX_IDLE_BYTES = 32 * 1024 * 1024;
 const MAX_ENTRIES = 128;
 const MAX_THUMBNAIL_BYTES = 8 * 1024 * 1024;
+const IMMUTABLE_TTL_MS = 10 * 60_000;
+const UPLOAD_PREVIEW_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+  'image/bmp',
+]);
 /** 限制初次进入大项目时的请求/转码洪峰；队列只保留仍有消费者的任务。 */
 const MAX_REQUESTS = 8;
+// 给最多六次 thumbnail_busy 退避（每次最多 5 秒）保留足够时间读取响应。
+const MAX_REQUEST_WAIT_MS = 45_000;
 let activeRequests = 0;
 const waitingRequests: Array<() => void> = [];
 
-/** 排队占用一个请求槽；排队期间取消立即移除，完成后唤醒下一项。 */
+/** 排队期间取消立即移除；持有者释放请求槽后唤醒下一项。 */
 function acquireRequestSlot(signal: AbortSignal): Promise<() => void> {
   return new Promise((resolve, reject) => {
     const cancel = () => {
       const index = waitingRequests.indexOf(start);
       if (index >= 0) waitingRequests.splice(index, 1);
-      reject(new DOMException('缩略图请求已取消', 'AbortError'));
+      reject(signal.reason);
     };
     const start = () => {
       signal.removeEventListener('abort', cancel);
@@ -52,8 +64,10 @@ function acquireRequestSlot(signal: AbortSignal): Promise<() => void> {
     }
   });
 }
+
 /** 单个缩略图请求、引用和对象 URL 的生命周期。 */
 type CacheEntry = {
+  key: string;
   promise: Promise<ImageThumbnail>;
   abort: AbortController;
   refs: number;
@@ -145,7 +159,7 @@ function imageContentVersion(asset: Asset): number | undefined {
 /** 回收 URL 和未完成的网络请求；引用计数由持有者负责，不修改资产数据。 */
 function dispose(entry: CacheEntry): void {
   liveEntries.delete(entry);
-  entry.abort.abort();
+  entry.abort.abort(new DOMException('缩略图请求已取消', 'AbortError'));
   if (entry.objectUrl) URL.revokeObjectURL(entry.objectUrl);
   entry.objectUrl = undefined;
 }
@@ -157,13 +171,21 @@ export function clearImageThumbnailCache(): void {
   generation = getAuthSessionGeneration();
 }
 
+function syncThumbnailAuth(): void {
+  if (!unsubscribeAuth)
+    unsubscribeAuth = subscribeAuthSession(() => {
+      if (generation !== getAuthSessionGeneration()) clearImageThumbnailCache();
+    });
+  if (generation !== getAuthSessionGeneration()) clearImageThumbnailCache();
+}
+
 /** 永久删除指定素材后立即清理其前端缩略图缓存及 Blob URL。 */
 export function evictImageThumbnailAsset(assetId: string): void {
   if (!assetId) return;
   const marker = `/v1/assets/${encodeURIComponent(assetId)}/`;
-  for (const [key, entry] of [...cache.entries()]) {
-    if (!key.includes(marker)) continue;
-    cache.delete(key);
+  for (const entry of liveEntries) {
+    if (!entry.key.includes(marker)) continue;
+    if (cache.get(entry.key) === entry) cache.delete(entry.key);
     dispose(entry);
   }
 }
@@ -187,12 +209,12 @@ function prune(): void {
 function waitForRetry(delay: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
-      reject(new DOMException('缩略图请求已取消', 'AbortError'));
+      reject(signal.reason);
       return;
     }
     const cancel = () => {
       clearTimeout(timer);
-      reject(new DOMException('缩略图请求已取消', 'AbortError'));
+      reject(signal.reason);
     };
     const timer = setTimeout(() => {
       signal.removeEventListener('abort', cancel);
@@ -213,6 +235,7 @@ async function fetchThumbnail(
       signal,
       cache: retry > 0 ? 'reload' : source.immutable ? 'default' : 'no-cache',
     });
+    signal.throwIfAborted();
     if (response.status !== 503 || attempt >= 6) return response;
     const error = (await response
       .clone()
@@ -226,10 +249,77 @@ async function fetchThumbnail(
   }
 }
 
-/** 读取原图尺寸头，未知或无效值保持缺失。 */
-function readDimension(response: Response, name: string): number | undefined {
-  const value = Number(response.headers.get(name));
-  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+async function readThumbnail(source: ImageThumbnailSource, retry: number, signal: AbortSignal) {
+  const response = await fetchThumbnail(source, retry, signal);
+  signal.throwIfAborted();
+  if (!response.ok) throw new Error(`缩略图读取失败（${response.status}），原文件未受影响`);
+  const blob = await response.blob();
+  signal.throwIfAborted();
+  if (!blob.type.startsWith('image/') || blob.size === 0 || blob.size > MAX_THUMBNAIL_BYTES)
+    throw new Error('缩略图内容无效，请重试；原文件未受影响');
+  return { response, blob };
+}
+
+/** 仅保留已知的有效原图像素值。 */
+function readImageDimension(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+/** 上传确认后用同版本本地文件预热小图。资源地址、尺寸和版本仍以服务端元数据为准。 */
+export function primeUploadedImageThumbnail(
+  asset: Asset,
+  file: File,
+  authGeneration: number,
+): void {
+  if (
+    authGeneration !== getAuthSessionGeneration() ||
+    asset.status !== 'ready' ||
+    file.size === 0 ||
+    file.size > MAX_THUMBNAIL_BYTES ||
+    file.size !== asset.sizeBytes ||
+    !UPLOAD_PREVIEW_TYPES.has(file.type) ||
+    file.type !== asset.mimeType.toLowerCase() ||
+    typeof window === 'undefined' ||
+    typeof URL.createObjectURL !== 'function' ||
+    typeof URL.revokeObjectURL !== 'function'
+  )
+    return;
+
+  const source = getImageThumbnailSource(asset);
+  if (!source?.immutable) return;
+  if (asset.latestVersion !== undefined && imageContentVersion(asset) !== asset.latestVersion)
+    return;
+
+  syncThumbnailAuth();
+  const key = `${source.url}:0`;
+  if (cache.has(key)) return;
+
+  let objectUrl: string;
+  try {
+    objectUrl = URL.createObjectURL(file);
+  } catch {
+    // 上传已完成。对象 URL 不可用时，组件照常请求服务端缩略图。
+    return;
+  }
+
+  const now = Date.now();
+  const entry: CacheEntry = {
+    key,
+    promise: Promise.resolve({
+      url: objectUrl,
+      originalWidth: readImageDimension(asset.metadata?.width),
+      originalHeight: readImageDimension(asset.metadata?.height),
+    }),
+    abort: new AbortController(),
+    refs: 0,
+    bytes: file.size,
+    objectUrl,
+    expiresAt: now + IMMUTABLE_TTL_MS,
+    usedAt: now,
+  };
+  liveEntries.add(entry);
+  cache.set(key, entry);
+  prune();
 }
 
 /**
@@ -243,11 +333,7 @@ export function acquireImageThumbnail(
   source: ImageThumbnailSource,
   retry = 0,
 ): ImageThumbnailLease {
-  if (!unsubscribeAuth)
-    unsubscribeAuth = subscribeAuthSession(() => {
-      if (generation !== getAuthSessionGeneration()) clearImageThumbnailCache();
-    });
-  if (generation !== getAuthSessionGeneration()) clearImageThumbnailCache();
+  syncThumbnailAuth();
   const key = `${source.url}:${retry}`;
   let entry = cache.get(key);
   if (entry && entry.expiresAt <= Date.now()) {
@@ -258,6 +344,7 @@ export function acquireImageThumbnail(
   if (!entry) {
     const currentGeneration = generation;
     const next: CacheEntry = {
+      key,
       abort: new AbortController(),
       refs: 0,
       bytes: 0,
@@ -267,23 +354,26 @@ export function acquireImageThumbnail(
     };
     liveEntries.add(next);
     next.promise = (async () => {
-      const releaseSlot = await acquireRequestSlot(next.abort.signal);
+      const { signal } = next.abort;
+      const releaseSlot = await acquireRequestSlot(signal);
       try {
-        const response = await fetchThumbnail(source, retry, next.abort.signal);
-        if (!response.ok) throw new Error(`缩略图读取失败（${response.status}），原文件未受影响`);
-        const blob = await response.blob();
-        if (!blob.type.startsWith('image/') || blob.size === 0 || blob.size > MAX_THUMBNAIL_BYTES)
-          throw new Error('缩略图内容无效，请重试；原文件未受影响');
-        if (next.abort.signal.aborted || currentGeneration !== getAuthSessionGeneration())
+        const { response, blob } = await withAssetReadTimeout(
+          next.abort,
+          MAX_REQUEST_WAIT_MS,
+          '缩略图读取超时，请重新加载',
+          (signal) => readThumbnail(source, retry, signal),
+        );
+        signal.throwIfAborted();
+        if (currentGeneration !== getAuthSessionGeneration())
           throw new DOMException('缩略图请求已取消', 'AbortError');
         next.objectUrl = URL.createObjectURL(blob);
         next.bytes = blob.size;
-        next.expiresAt = Date.now() + (source.immutable ? 10 * 60_000 : 30_000);
+        next.expiresAt = Date.now() + (source.immutable ? IMMUTABLE_TTL_MS : 30_000);
         prune();
         return {
           url: next.objectUrl,
-          originalWidth: readDimension(response, 'x-original-width'),
-          originalHeight: readDimension(response, 'x-original-height'),
+          originalWidth: readImageDimension(Number(response.headers.get('x-original-width'))),
+          originalHeight: readImageDimension(Number(response.headers.get('x-original-height'))),
         };
       } finally {
         releaseSlot();

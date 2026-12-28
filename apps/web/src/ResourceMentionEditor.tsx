@@ -1869,44 +1869,54 @@ export function ResourceMentionEditor({
           )}
         </div>
       </div>
-      {showProjectPreviewNote && (
-        <div className="resource-mention-project-pagination" role="note">
-          默认最多显示 10 项，输入关键词搜索整个项目
-        </div>
-      )}
-      {remoteProject && !projectPreview && currentProjectResult?.result && (
-        <div
-          className="resource-mention-project-pagination"
-          role="navigation"
-          aria-label="项目资源分页"
-        >
-          <UiButton
-            type="button"
-            aria-label="上一页项目资源"
-            disabled={projectPageNumber <= 1}
-            onClick={() => setProjectPage({ key: projectFilterKey, page: projectPageNumber - 1 })}
-          >
-            上一页
-          </UiButton>
-          <span>
-            {projectPageNumber} /{' '}
-            {Math.max(
-              1,
-              Math.ceil(currentProjectResult.result.total / currentProjectResult.result.pageSize),
-            )}{' '}
-            · 共 {currentProjectResult.result.total} 项
-          </span>
-          <UiButton
-            type="button"
-            aria-label="下一页项目资源"
-            disabled={
-              projectPageNumber * currentProjectResult.result.pageSize >=
-              currentProjectResult.result.total
-            }
-            onClick={() => setProjectPage({ key: projectFilterKey, page: projectPageNumber + 1 })}
-          >
-            下一页
-          </UiButton>
+      {pendingDropAssetId === null && (
+        <div className="resource-mention-picker-footer">
+          {showProjectPreviewNote && (
+            <div className="resource-mention-project-pagination" role="note">
+              默认最多显示 10 项，输入关键词搜索整个项目
+            </div>
+          )}
+          {remoteProject && !projectPreview && currentProjectResult?.result && (
+            <div
+              className="resource-mention-project-pagination"
+              role="navigation"
+              aria-label="项目资源分页"
+            >
+              <UiButton
+                type="button"
+                aria-label="上一页项目资源"
+                disabled={projectPageNumber <= 1}
+                onClick={() =>
+                  setProjectPage({ key: projectFilterKey, page: projectPageNumber - 1 })
+                }
+              >
+                上一页
+              </UiButton>
+              <span>
+                {projectPageNumber} /{' '}
+                {Math.max(
+                  1,
+                  Math.ceil(
+                    currentProjectResult.result.total / currentProjectResult.result.pageSize,
+                  ),
+                )}{' '}
+                · 共 {currentProjectResult.result.total} 项
+              </span>
+              <UiButton
+                type="button"
+                aria-label="下一页项目资源"
+                disabled={
+                  projectPageNumber * currentProjectResult.result.pageSize >=
+                  currentProjectResult.result.total
+                }
+                onClick={() =>
+                  setProjectPage({ key: projectFilterKey, page: projectPageNumber + 1 })
+                }
+              >
+                下一页
+              </UiButton>
+            </div>
+          )}
         </div>
       )}
       {(replaceMentionId !== null || pendingDropAssetId !== null) && (

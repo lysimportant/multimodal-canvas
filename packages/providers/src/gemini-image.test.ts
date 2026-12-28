@@ -27,9 +27,11 @@ function snapshot(modelAlias = 'gemini-3-pro-image-preview'): RunSnapshot {
 }
 
 function setup(message: Record<string, unknown>) {
-  const fetchImpl = vi
-    .fn<typeof fetch>()
-    .mockResolvedValue(Response.json({ choices: [{ message }] }));
+  return setupResponse({ choices: [{ message }] });
+}
+
+function setupResponse(payload: unknown, headers?: HeadersInit) {
+  const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(Response.json(payload, { headers }));
   return {
     fetchImpl,
     provider: new NewApiProvider({
@@ -225,6 +227,93 @@ describe('Gemini chat image generation', () => {
     });
   });
 
+  const inlineImagePart = { inlineData: { mimeType: 'image/png', data: png } };
+
+  it.each([
+    ['object content', { choices: [{ message: { content: inlineImagePart } }] }],
+    [
+      'explicit image MIME type with base64',
+      { choices: [{ message: { content: { mime_type: 'image/png', base64: png } } }] },
+    ],
+    [
+      'explicit image MIME type with data',
+      { choices: [{ message: { content: { mimeType: 'image/png', data: png } } }] },
+    ],
+    [
+      'Gemini candidate parts',
+      {
+        candidates: [
+          {
+            finishReason: 'STOP',
+            content: { parts: [{ text: 'Completed.' }, inlineImagePart] },
+          },
+        ],
+      },
+    ],
+    [
+      'chat message parts',
+      { choices: [{ message: { parts: [{ text: 'Completed.' }, inlineImagePart] } }] },
+    ],
+  ] as const)(
+    'archives a single image from %s without sending a second request',
+    async (_, response) => {
+      const { provider, fetchImpl } = setupResponse(response);
+      await expect(provider.execute({ snapshot: snapshot() })).resolves.toMatchObject({
+        output: { mediaType: 'image', kind: 'base64', base64: png, mimeType: 'image/png' },
+      });
+      expect(fetchImpl).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('skips a Gemini thought image and archives the final answer image', async () => {
+    const { provider, fetchImpl } = setupResponse({
+      candidates: [
+        {
+          finishReason: 'STOP',
+          content: {
+            parts: [
+              { thought: true, inlineData: { mimeType: 'image/png', data: 'dGhvdWdodA==' } },
+              inlineImagePart,
+            ],
+          },
+        },
+      ],
+    });
+    await expect(provider.execute({ snapshot: snapshot() })).resolves.toMatchObject({
+      output: { kind: 'base64', base64: png, mimeType: 'image/png' },
+    });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    [
+      'ordinary Markdown link to an image',
+      { content: 'See [help](https://example.test/help.png).' },
+    ],
+    ['untyped base64', { content: { base64: png } }],
+    ['an audio content part', { content: [{ type: 'audio', data: 'YXVkaW8=' }] }],
+    ['chat reasoning content', { reasoning_content: `![private thought](${dataUrl})` }],
+    ['a thought part', { parts: [{ thought: true, ...inlineImagePart }] }],
+  ] as const)('does not archive %s', async (_, message) => {
+    const { provider, fetchImpl } = setup(message);
+    await expect(provider.execute({ snapshot: snapshot() })).rejects.toMatchObject({
+      code: 'PROVIDER_IMAGE_OUTPUT_MISSING',
+      retryable: false,
+    });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it('preserves the MIME mismatch error for an explicitly non-image inline result', async () => {
+    const { provider, fetchImpl } = setup({
+      content: [{ inlineData: { mimeType: 'audio/mpeg', data: 'YXVkaW8=' } }],
+    });
+    await expect(provider.execute({ snapshot: snapshot() })).rejects.toMatchObject({
+      code: 'PROVIDER_OUTPUT_MIME_MISMATCH',
+      retryable: false,
+    });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
   it('archives a standalone generated image URL returned by the gateway', async () => {
     const { provider } = setup({
       content: 'https://cdn.example.test/images/2026/10/14/generated-result.jpg\n',
@@ -235,6 +324,17 @@ describe('Gemini chat image generation', () => {
       mimeType: 'image/jpeg',
       format: 'jpeg',
     });
+  });
+
+  it('keeps an image URL in an untyped chat content part alongside a caption', async () => {
+    const url = 'https://cdn.example.test/image.png';
+    const { provider, fetchImpl } = setup({ content: [{ text: 'Result' }, { url }] });
+    expect((await provider.execute({ snapshot: snapshot() })).output).toMatchObject({
+      kind: 'url',
+      url,
+      mimeType: 'image/png',
+    });
+    expect(fetchImpl).toHaveBeenCalledOnce();
   });
 
   it('uses the frozen chat contract for a custom image alias', async () => {
@@ -340,6 +440,43 @@ describe('Gemini chat image generation', () => {
     },
   );
 
+  it('reports an explicit refusal without retaining the refusal body or signed link', async () => {
+    const refusal = 'Sensitive refusal https://signed.example.test/hidden.png?token=synthetic';
+    const { provider, fetchImpl } = setupResponse(
+      { choices: [{ finish_reason: 'stop', message: { content: null, refusal } }] },
+      { 'x-request-id': 'original-request', 'x-oneapi-request-id': 'gateway-request' },
+    );
+    const error = await provider.execute({ snapshot: snapshot() }).catch((error) => error);
+    expect(error).toMatchObject({
+      code: 'PROVIDER_IMAGE_OUTPUT_MISSING',
+      retryable: false,
+      requestId: 'original-request',
+      newApiRequestId: 'gateway-request',
+      providerPayload: { contentType: 'null', finishReason: 'stop', hasRefusal: true },
+    });
+    const publicError = `${String(error)} ${JSON.stringify(error)}`;
+    expect(publicError).not.toContain('Sensitive refusal');
+    expect(publicError).not.toContain('signed.example.test');
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it.each(['SAFETY', 'MAX_TOKENS'])(
+    'rejects a Gemini %s response with no image',
+    async (finishReason) => {
+      const privateText =
+        'Sensitive candidate https://signed.example.test/hidden.png?token=synthetic';
+      const { provider, fetchImpl } = setupResponse({
+        candidates: [{ finishReason, content: { parts: [{ text: privateText }] } }],
+      });
+      const error = await provider.execute({ snapshot: snapshot() }).catch((error) => error);
+      expect(error).toMatchObject({ code: 'PROVIDER_IMAGE_OUTPUT_MISSING', retryable: false });
+      const publicError = `${String(error)} ${JSON.stringify(error)}`;
+      expect(publicError).not.toContain('Sensitive candidate');
+      expect(publicError).not.toContain('signed.example.test');
+      expect(fetchImpl).toHaveBeenCalledOnce();
+    },
+  );
+
   it('keeps Imagen on the Images endpoint', async () => {
     const { provider, fetchImpl } = setup({});
     fetchImpl.mockResolvedValueOnce(
@@ -362,6 +499,28 @@ describe('Gemini chat image generation', () => {
     });
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
+
+  const multipleImageParts = [
+    inlineImagePart,
+    { inlineData: { mimeType: 'image/png', data: 'b3RoZXI=' } },
+  ];
+
+  it.each([
+    ['Gemini parts', { candidates: [{ content: { parts: multipleImageParts } }] }],
+    ['chat message parts', { choices: [{ message: { parts: multipleImageParts } }] }],
+  ] as const)(
+    'rejects multiple results in %s without retrying or exposing the data',
+    async (_, response) => {
+      const { provider, fetchImpl } = setupResponse(response);
+      const error = await provider.execute({ snapshot: snapshot() }).catch((error) => error);
+      expect(error).toMatchObject({
+        code: 'PROVIDER_OUTPUT_CARDINALITY_UNSUPPORTED',
+        retryable: false,
+      });
+      expect(`${String(error)} ${JSON.stringify(error)}`).not.toContain('b3RoZXI=');
+      expect(fetchImpl).toHaveBeenCalledOnce();
+    },
+  );
 
   it('does not mistake an ordinary text link for a generated image', async () => {
     const { provider } = setup({ content: 'See https://example.test/help for instructions.' });

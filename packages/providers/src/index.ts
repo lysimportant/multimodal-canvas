@@ -5370,91 +5370,191 @@ function parseImageOutput(
   throw new NewApiProviderError('New API 图片响应缺少 url 或 base64 内容');
 }
 
-function parseChatImageOutput(payload: unknown, snapshot: RunSnapshot): ImageProviderOutput {
-  if (!isRecord(payload) || !Array.isArray(payload.choices) || payload.choices.length === 0)
-    throw chatImageOutputError('New API 聊天生图响应缺少 choices[0] 内容', payload);
-  assertSingleMediaResult(payload.choices);
-  const choice = payload.choices[0];
-  const message = isRecord(choice) && isRecord(choice.message) ? choice.message : undefined;
-  if (!message) throw chatImageOutputError('New API 聊天生图响应缺少 message 内容', payload);
+const chatImageDataUrl = /^data:image\/[^;,\s]+;base64,/i;
 
-  const images: Record<string, unknown>[] = [];
-  const addImage = (value: unknown) => {
-    if (typeof value === 'string') {
-      if (/^(?:data:image\/|https?:\/\/)/i.test(value.trim())) images.push({ url: value });
-      return;
-    }
-    if (!isRecord(value)) return;
-    const inline = value.inline_data ?? value.inlineData;
-    if (isRecord(inline) && nonEmptyString(inline.data)) {
-      images.push({
-        b64_json: inline.data,
-        mime_type: inline.mime_type ?? inline.mimeType,
-      });
-      return;
-    }
-    const imageUrl = value.image_url ?? value.imageUrl ?? value.url;
-    const url = isRecord(imageUrl) ? imageUrl.url : imageUrl;
-    if (nonEmptyString(url)) {
-      images.push({ url });
-      return;
-    }
-    if (nonEmptyString(value.b64_json)) images.push({ b64_json: value.b64_json });
-  };
-  const content = message.content;
-  if (Array.isArray(message.images) && message.images.length > 0) {
-    assertSingleMediaResult(message.images);
-    for (const item of message.images) addImage(item);
-  } else {
-    for (const item of Array.isArray(content) ? content : []) addImage(item);
-    const text = extractTextContent(content);
-    if (text && images.length === 0) {
-      const standalone = text.trim();
-      if (/^https?:\/\/\S+$/i.test(standalone) && mimeTypeFromUrl(standalone, 'image')) {
-        // Some NewAPI gateways return the generated image address directly as chat text.
-        addImage(standalone);
-      } else if (/^data:image\/[^\s]+;base64,/i.test(standalone)) {
-        addImage(standalone);
-      } else {
-        // Markdown 图片可带尖括号、标题或换行的 base64；普通文字链接不作为图片。
-        for (const match of text.matchAll(/!\[[^\]]*\]\(([^)]*)\)/g)) {
-          const target = match[1]?.trim() ?? '';
-          const withoutTitle = target.replace(/\s+(?:"[^"\r\n]*"|'[^'\r\n]*')$/, '');
-          const url = /^<[^>]+>$/.test(withoutTitle) ? withoutTitle.slice(1, -1) : withoutTitle;
-          if (/^data:image\/[^;,\s]+;base64,/i.test(url) || /^https?:\/\/\S+$/i.test(url))
-            addImage(url);
-        }
-      }
-    }
-  }
-  if (images.length === 0)
-    throw chatImageOutputError('New API 聊天生图响应缺少图片内容（上游已返回响应）', payload);
-  assertSingleMediaResult(images);
-  return parseImageOutput({ data: images }, snapshot);
+/** 跳过供应商明确标记为思考过程的内容。 */
+function isChatReasoningPart(part: unknown): boolean {
+  return (
+    isRecord(part) &&
+    (part.thought === true ||
+      (typeof part.type === 'string' &&
+        /^(?:reasoning|thinking|thought|analysis)(?:_|$)/i.test(part.type)))
+  );
 }
 
-/** 仅保存响应形态和已知结束原因，不持久化用户文字、图片字节或临时地址。 */
-function chatImageOutputError(message: string, payload: unknown): NewApiProviderError {
-  const choices = isRecord(payload) && Array.isArray(payload.choices) ? payload.choices : [];
-  const choice = choices[0];
-  const reply = isRecord(choice) && isRecord(choice.message) ? choice.message : undefined;
-  const content = reply?.content;
-  const finishReason = isRecord(choice) ? choice.finish_reason : undefined;
-  const knownFinishReasons = ['stop', 'length', 'content_filter', 'tool_calls', 'function_call'];
-  return new NewApiProviderError(message, {
+function chatImagePart(value: unknown, declared: boolean): Record<string, unknown> | undefined {
+  if (typeof value === 'string') {
+    if (declared && /^(?:data:image\/|https?:\/\/)/i.test(value.trim())) return { url: value };
+    return undefined;
+  }
+  if (!isRecord(value) || isChatReasoningPart(value)) return undefined;
+  const type = typeof value.type === 'string' ? value.type : '';
+  if (/^(?:input|text|output_text|refusal|audio|video)(?:_|$)/i.test(type)) return undefined;
+  const mime = value.mime_type ?? value.mimeType ?? value.content_type ?? value.contentType;
+  const imageTyped =
+    /^(?:image|output_image|image_url|image_base64|image_data)$/i.test(type) ||
+    normalizedMimeType(mime)?.startsWith('image/');
+  const inline = value.inline_data ?? value.inlineData;
+  if (isRecord(inline) && nonEmptyString(inline.data)) {
+    return { b64_json: inline.data, mime_type: inline.mime_type ?? inline.mimeType ?? mime };
+  }
+  const imageUrl = value.image_url ?? value.imageUrl;
+  const url = isRecord(imageUrl) ? imageUrl.url : (imageUrl ?? value.url);
+  if (
+    nonEmptyString(url) &&
+    (imageUrl !== undefined ||
+      declared ||
+      imageTyped ||
+      chatImageDataUrl.test(url.trim()) ||
+      (!type && /^https?:\/\//i.test(url.trim()) && mimeTypeFromUrl(url.trim(), 'image')))
+  ) {
+    return {
+      url,
+      mime_type:
+        mime ?? (isRecord(imageUrl) ? (imageUrl.mime_type ?? imageUrl.mimeType) : undefined),
+    };
+  }
+  const base64 = value.b64_json ?? value.b64Json;
+  if (nonEmptyString(base64)) return { b64_json: base64, mime_type: mime };
+  const data = value.base64 ?? value.data;
+  if (!nonEmptyString(data)) return undefined;
+  if (declared || imageTyped || chatImageDataUrl.test(data.trim())) {
+    return { data, mime_type: mime };
+  }
+  return undefined;
+}
+
+/** 兼容明确的 Markdown 图片和原先支持的独立图片链接。 */
+function chatImageTextParts(text: string): Record<string, unknown>[] {
+  const standalone = text.trim();
+  if (
+    chatImageDataUrl.test(standalone) ||
+    (/^https?:\/\/\S+$/i.test(standalone) && mimeTypeFromUrl(standalone, 'image'))
+  )
+    return [{ url: standalone }];
+  const images: Record<string, unknown>[] = [];
+  const markdown = text.replace(/```[\s\S]*?(?:```|$)|`[^`\r\n]+`/g, '');
+  for (const match of markdown.matchAll(/(?<!\\)!\[[^\]]*\]\(([^)]*)\)/g)) {
+    const target = match[1]?.trim() ?? '';
+    const withoutTitle = target.replace(/\s+(?:"[^"\r\n]*"|'[^'\r\n]*')$/, '');
+    const url = /^<[^>]+>$/.test(withoutTitle) ? withoutTitle.slice(1, -1) : withoutTitle;
+    if (chatImageDataUrl.test(url) || /^https?:\/\/\S+$/i.test(url)) images.push({ url });
+  }
+  return images;
+}
+
+function parseChatImageOutput(payload: unknown, snapshot: RunSnapshot): ImageProviderOutput {
+  const response = isRecord(payload) ? payload : undefined;
+  const choices = Array.isArray(response?.choices) ? response.choices : [];
+  const candidates = Array.isArray(response?.candidates) ? response.candidates : [];
+  assertSingleMediaResult(choices);
+  assertSingleMediaResult(candidates);
+  const choice = choices[0] ?? candidates[0];
+  const answer = isRecord(choice) ? choice : undefined;
+  const reply = isRecord(answer?.message) ? answer.message : undefined;
+  const content = reply ? reply.content : answer?.content;
+  const nestedParts = Array.isArray(content)
+    ? content
+    : isRecord(content)
+      ? content.parts
+      : undefined;
+  const parts =
+    Array.isArray(nestedParts) && nestedParts.length > 0
+      ? nestedParts
+      : Array.isArray(reply?.parts)
+        ? reply.parts
+        : [];
+  const imageEntries = Array.isArray(reply?.images) ? reply.images : [];
+  assertSingleMediaResult(imageEntries);
+  const contentParts = isChatReasoningPart(content)
+    ? []
+    : parts.filter((part) => !isChatReasoningPart(part));
+  const declared = imageEntries.length > 0;
+  const imageParts = declared ? imageEntries : [...contentParts, content];
+  let images = imageParts
+    .map((part) => chatImagePart(part, declared))
+    .filter((part) => part !== undefined);
+  const textParts = contentParts.filter(
+    (part) =>
+      !isRecord(part) ||
+      part.type === undefined ||
+      part.type === 'text' ||
+      part.type === 'output_text',
+  );
+  const replyText =
+    (isRecord(content) &&
+    content.type !== undefined &&
+    content.type !== 'text' &&
+    content.type !== 'output_text'
+      ? undefined
+      : extractTextContent(Array.isArray(content) ? undefined : content)) ??
+    extractTextContent(textParts);
+  const text = (isChatReasoningPart(content) ? '' : (replyText ?? '')).replace(
+    /<(think|thinking|analysis|reasoning)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi,
+    '',
+  );
+  if (!declared && images.length === 0) images = chatImageTextParts(text);
+  if (images.length > 0) {
+    assertSingleMediaResult(images);
+    return parseImageOutput({ data: images }, snapshot);
+  }
+
+  // 仅保留已知状态和响应形态，正文、地址和图片字节均不上报。
+  const rawFinishReason = answer?.finish_reason ?? answer?.finishReason;
+  const filterReasons = [
+    'content_filter',
+    'SAFETY',
+    'IMAGE_SAFETY',
+    'IMAGE_PROHIBITED_CONTENT',
+    'RECITATION',
+    'IMAGE_RECITATION',
+    'BLOCKLIST',
+    'PROHIBITED_CONTENT',
+    'SPII',
+  ];
+  const lengthReasons = ['length', 'MAX_TOKENS'];
+  const knownFinishReasons = [
+    'stop',
+    'STOP',
+    'tool_calls',
+    'function_call',
+    'NO_IMAGE',
+    ...filterReasons,
+    ...lengthReasons,
+  ];
+  const finishReason =
+    typeof rawFinishReason === 'string' && knownFinishReasons.includes(rawFinishReason)
+      ? rawFinishReason
+      : 'unknown';
+  const feedback = response?.promptFeedback ?? response?.prompt_feedback;
+  const blockReason = isRecord(feedback)
+    ? (feedback.blockReason ?? feedback.block_reason)
+    : undefined;
+  const hasRefusal =
+    nonEmptyString(reply?.refusal) ||
+    nonEmptyString(answer?.refusal) ||
+    [content, ...contentParts].some((part) => isRecord(part) && part.type === 'refusal');
+  const reason = hasRefusal
+    ? '上游明确拒绝了请求'
+    : filterReasons.includes(finishReason) ||
+        (nonEmptyString(blockReason) && blockReason !== 'BLOCK_REASON_UNSPECIFIED')
+      ? '上游内容被过滤'
+      : lengthReasons.includes(finishReason)
+        ? '上游响应达到长度限制，已截断'
+        : text.trim()
+          ? '上游仅返回文字'
+          : '上游未返回可用结果';
+  throw new NewApiProviderError(`New API 聊天生图响应缺少图片内容（${reason}）`, {
     code: 'PROVIDER_IMAGE_OUTPUT_MISSING',
     retryable: false,
     providerPayload: {
-      choiceCount: choices.length,
+      choiceCount: choices.length || candidates.length,
       contentType: content === null ? 'null' : Array.isArray(content) ? 'array' : typeof content,
-      textLength: extractTextContent(content)?.length ?? 0,
-      contentPartCount: Array.isArray(content) ? content.length : 0,
-      imageEntryCount: Array.isArray(reply?.images) ? reply.images.length : 0,
-      finishReason:
-        typeof finishReason === 'string' && knownFinishReasons.includes(finishReason)
-          ? finishReason
-          : 'unknown',
-      hasRefusal: nonEmptyString(reply?.refusal),
+      textLength: text.length,
+      contentPartCount: parts.length,
+      imageEntryCount: imageEntries.length,
+      finishReason,
+      hasRefusal,
     },
   });
 }

@@ -17,7 +17,47 @@
 }
 
 .settings-tabs .ant-tabs-content-holder {
+  min-width: 0;
   overflow: auto;
+}
+
+.video-cache-settings {
+  display: grid;
+  gap: 16px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.video-cache-settings [role='status']:empty {
+  display: none;
+}
+
+.video-cache-usage {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.video-cache-usage progress {
+  accent-color: var(--mc-accent, #18794e);
+  display: block;
+  height: 10px;
+  margin: 8px 0;
+  width: 100%;
+}
+
+.video-cache-settings .settings-actions {
+  flex-wrap: wrap;
+}
+
+@media (max-width: 560px) {
+  .settings-tabs > .ant-tabs-nav {
+    flex-basis: 108px;
+    width: 108px;
+  }
+
+  .settings-tabs > .ant-tabs-nav .ant-tabs-tab {
+    padding-inline: 10px;
+  }
 }
 
 .settings-panel .settings-field .ant-select {

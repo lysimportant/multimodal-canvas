@@ -4,16 +4,19 @@ import { MemoryAssetStore, MemoryBlobStore, PrismaAssetStore, type BlobObjectInf
 import {
   GENERATED_ASSET_RETENTION_HOURS,
   GENERATED_ASSET_RETENTION_MS,
+  isGeneratedAssetExpired,
+  projectAssetRetentionMetadata,
 } from './asset-retention-policy';
 import { registerAssetExpiration } from './asset-expiration';
 import { buildApp } from './fixtures/test-app';
 import { TestAuthContext } from './fixtures/auth-session';
 
 const nowMs = Date.parse('2026-10-26T12:00:00.000Z');
+const dayMs = 24 * 60 * 60 * 1000;
 const expiredGeneratedAt = new Date(nowMs - GENERATED_ASSET_RETENTION_MS - 60_000).toISOString();
 const expiredExpiresAt = new Date(nowMs - 60_000).toISOString();
-const activeGeneratedAt = new Date(nowMs - 60 * 60 * 1000).toISOString();
-const activeExpiresAt = new Date(nowMs + 71 * 60 * 60 * 1000).toISOString();
+const activeGeneratedAt = new Date(nowMs - 3 * dayMs).toISOString();
+const activeExpiresAt = new Date(nowMs + 18 * dayMs).toISOString();
 
 const expiredGeneratedMetadata = {
   source: 'run',
@@ -29,8 +32,8 @@ const activeGeneratedMetadata = {
   runId: 'run-active',
   generated: true,
   generatedAt: activeGeneratedAt,
-  expiresAt: activeExpiresAt,
-  retentionHours: GENERATED_ASSET_RETENTION_HOURS,
+  expiresAt: new Date(nowMs).toISOString(),
+  retentionHours: 72,
 };
 
 /** 模拟支持列举的对象存储，让孤儿回收单测不依赖真实 S3。 */
@@ -62,12 +65,12 @@ function listableBlobStore(entries: Array<[string, number, number | undefined]>)
   };
 }
 
-describe('non-admin 72h generated asset expiration and admin exemption', () => {
+describe('non-admin 21-day generated asset expiration and admin exemption', () => {
   afterEach(() => {
     vi.useRealTimers();
   });
 
-  it('expires non-admin generated assets after 72 hours while keeping active ones readable with expiry metadata', async () => {
+  it('keeps legacy assets readable at day 3 and expires them at day 21', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(nowMs);
     const auth = new TestAuthContext();
@@ -124,7 +127,7 @@ describe('non-admin 72h generated asset expiration and admin exemption', () => {
       expect(listed.find((entry) => entry.id === activeAsset.id)?.metadata).toMatchObject({
         generated: true,
         expiresAt: activeExpiresAt,
-        retentionHours: 72,
+        retentionHours: 504,
       });
 
       const activeRead = await app.inject({
@@ -156,14 +159,43 @@ describe('non-admin 72h generated asset expiration and admin exemption', () => {
       expect(await store.get(activeAsset.id)).toBeDefined();
       expect(await store.get(uploadedAsset.id)).toBeDefined();
 
-      // 超过 72 小时后，activeAsset 也会被自动清理，而上传资源仍保留。
-      const afterRetention = Date.parse(activeExpiresAt) + 1_000;
-      expect(await store.expireGeneratedAssets(afterRetention)).toEqual({ deleted: 1, failed: 0 });
+      // 以原始生成时间为起点，满 21 天时清理。
+      const retentionBoundary = Date.parse(activeExpiresAt);
+      expect(await store.expireGeneratedAssets(retentionBoundary - 1)).toEqual({
+        deleted: 0,
+        failed: 0,
+      });
+      expect(await store.expireGeneratedAssets(retentionBoundary)).toEqual({
+        deleted: 1,
+        failed: 0,
+      });
       expect(await store.get(activeAsset.id)).toBeUndefined();
       expect(await store.get(uploadedAsset.id)).toBeDefined();
     } finally {
       await app.close();
     }
+  });
+
+  it.each([{ generated: true }, { generated: true, expiresAt: new Date(nowMs).toISOString() }])(
+    'uses createdAt as the retention origin when generatedAt is unavailable (%j)',
+    (metadata) => {
+      const input = { metadata, createdAt: activeGeneratedAt };
+      expect(projectAssetRetentionMetadata(input)).toMatchObject({
+        expiresAt: activeExpiresAt,
+        retentionHours: 504,
+      });
+      expect(isGeneratedAssetExpired({ ...input, now: nowMs })).toBe(false);
+      expect(isGeneratedAssetExpired({ ...input, now: Date.parse(activeExpiresAt) })).toBe(true);
+    },
+  );
+
+  it('preserves explicit custom expiration and retention hours', () => {
+    const expiresAt = new Date(nowMs + dayMs).toISOString();
+    const metadata = { ...activeGeneratedMetadata, retentionHours: 96, expiresAt };
+    const input = { metadata, createdAt: new Date(nowMs) };
+    expect(projectAssetRetentionMetadata(input)).toEqual(metadata);
+    expect(isGeneratedAssetExpired({ ...input, now: Date.parse(expiresAt) - 1 })).toBe(false);
+    expect(isGeneratedAssetExpired({ ...input, now: Date.parse(expiresAt) })).toBe(true);
   });
 
   it('never expires admin generated assets and strips expiry metadata', async () => {
@@ -221,6 +253,8 @@ describe('non-admin 72h generated asset expiration and admin exemption', () => {
   });
 
   it('preserves full presigned URL TTL for admin/ownerless rows and blocks expired non-admin rows in PrismaAssetStore', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(nowMs);
     const blobStore = new MemoryBlobStore();
     const presign = vi.fn(async () => 'https://objects.example/signed');
     Object.assign(blobStore, { createPresignedGetUrl: presign });
@@ -239,6 +273,18 @@ describe('non-admin 72h generated asset expiration and admin exemption', () => {
       expiresIn: 300,
       contentType: 'image/png',
     });
+
+    findFirst.mockResolvedValueOnce({
+      id: 'asset-legacy',
+      contentKey: 'assets/asset-legacy/v1',
+      mimeType: 'image/png',
+      metadata: activeGeneratedMetadata,
+      createdAt: new Date(activeGeneratedAt),
+      owner: { role: 'USER' },
+    } as never);
+    await expect(store.createPresignedGetUrl('asset-legacy', { expiresIn: 300 })).resolves.toBe(
+      'https://objects.example/signed',
+    );
 
     findFirst.mockResolvedValueOnce({
       id: 'asset-expired',
@@ -320,6 +366,14 @@ describe('non-admin 72h generated asset expiration and admin exemption', () => {
     };
     const store = new PrismaAssetStore(prisma as never, { blobStore });
     expect(await store.expireGeneratedAssets(nowMs)).toEqual({ deleted: 1, failed: 0 });
+    expect(prisma.asset.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          metadata: { path: ['generated'], equals: true },
+          owner: { is: { role: { not: 'ADMIN' } } },
+        },
+      }),
+    );
     expect(deleteRow).toHaveBeenCalledTimes(1);
     expect(deleteRow).toHaveBeenCalledWith({ where: { id: 'a-expired' } });
     expect(deletedKeys).toContain('assets/a-expired/v1');

@@ -11,6 +11,11 @@ import {
   workspacePreferenceDefaults,
 } from '../state/workspace-preferences';
 import { SettingsPanel } from './SettingsPanel';
+import { clearVideoCache } from './video-replay';
+import { getDiskVideoCacheStats } from './video-disk-cache';
+
+vi.mock('./video-disk-cache', () => ({ getDiskVideoCacheStats: vi.fn() }));
+vi.mock('./video-replay', () => ({ clearVideoCache: vi.fn() }));
 
 const authState = vi.hoisted(() => ({ generation: 1 }));
 const modelCatalogState = vi.hoisted(() => ({
@@ -175,6 +180,40 @@ async function renderSettings(presentation: 'dialog' | 'page' = 'page') {
 }
 
 describe('SettingsPanel Ant Design 迁移', () => {
+  it('只在进入视频缓存时查询本机用量，确认后清理并刷新，不提交账号设置', async () => {
+    const user = userEvent.setup();
+    const limit = 10 * 1024 ** 3;
+    vi.mocked(getDiskVideoCacheStats)
+      .mockResolvedValueOnce({ bytes: 128 * 1024 ** 2, limit })
+      .mockResolvedValue({ bytes: 0, limit });
+    vi.mocked(clearVideoCache).mockResolvedValue(true);
+    await renderSettings();
+    expect(getDiskVideoCacheStats).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('tab', { name: '视频缓存' }));
+    expect(await screen.findByText('已使用 128 MB · 当前上限 10 GB')).toBeVisible();
+    expect(screen.queryByRole('button', { name: '保存' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: '清理视频缓存' }));
+    await user.click(screen.getByRole('button', { name: '取消' }));
+    expect(clearVideoCache).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '清理视频缓存' }));
+    await user.click(screen.getByRole('button', { name: '确认清理' }));
+    expect(await screen.findByText('已使用 0 B · 当前上限 10 GB')).toBeVisible();
+    expect(clearVideoCache).toHaveBeenCalledOnce();
+    expect(vi.mocked(apiFetch).mock.calls.some(([, init]) => init?.method === 'PATCH')).toBe(false);
+  });
+
+  it('存储不可用时说明清理失败并允许重试', async () => {
+    const user = userEvent.setup();
+    vi.mocked(getDiskVideoCacheStats).mockResolvedValue(undefined);
+    vi.mocked(clearVideoCache).mockResolvedValue(false);
+    await renderSettings();
+    await user.click(screen.getByRole('tab', { name: '视频缓存' }));
+    expect(await screen.findByText('当前浏览器无法读取缓存用量。')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '清理视频缓存' }));
+    await user.click(screen.getByRole('button', { name: '确认清理' }));
+    expect(await screen.findByText('清理未完成，请稍后重试。')).toBeVisible();
+    expect(screen.getByRole('button', { name: '清理视频缓存' })).toBeEnabled();
+  });
   it('生成并发入口使用独立管理员 API，不误保存模型默认值', async () => {
     const user = userEvent.setup();
     const { onNotice } = await renderSettings();

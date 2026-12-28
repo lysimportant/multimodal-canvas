@@ -4,7 +4,9 @@ import * as auth from '../auth-client';
 import {
   acquireImageThumbnail,
   clearImageThumbnailCache,
+  evictImageThumbnailAsset,
   getImageThumbnailSource,
+  primeUploadedImageThumbnail,
   resolveOriginalImageAsset,
 } from './image-thumbnail-cache';
 
@@ -33,6 +35,14 @@ function thumbnailResponse() {
     },
   });
 }
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 beforeEach(() => {
   Object.defineProperty(URL, 'createObjectURL', {
     configurable: true,
@@ -49,6 +59,151 @@ afterEach(() => {
   else Reflect.deleteProperty(URL, 'createObjectURL');
   if (originalRevoke) Object.defineProperty(URL, 'revokeObjectURL', originalRevoke);
   else Reflect.deleteProperty(URL, 'revokeObjectURL');
+});
+
+describe('已确认上传图片的本地预览', () => {
+  const file = new File(['synthetic image'], '本地.png', { type: 'image/png' });
+  const uploaded = { ...asset, sizeBytes: file.size, metadata: { width: 1920, height: 1080 } };
+  const fixed = { ...uploaded, contentUrl: '/v1/assets/thumbnail-test/versions/2/content' };
+
+  it('固定版本和资源栏共用本地 Blob 与真实尺寸，首次挂载无需请求', async () => {
+    primeUploadedImageThumbnail(uploaded, file, auth.getAuthSessionGeneration());
+    primeUploadedImageThumbnail(fixed, file, auth.getAuthSessionGeneration());
+    const node = acquireImageThumbnail(getImageThumbnailSource(fixed)!);
+    const resource = acquireImageThumbnail(getImageThumbnailSource(uploaded)!);
+    expect(node.promise).toBe(resource.promise);
+    expect(await node.promise).toMatchObject({ originalWidth: 1920, originalHeight: 1080 });
+    expect(URL.createObjectURL).toHaveBeenCalledExactlyOnceWith(file);
+    expect(auth.apiFetch).not.toHaveBeenCalled();
+    node.release();
+    expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+    resource.release();
+  });
+
+  it('相邻版本和显式重试仍从服务端请求，缺失或无效的本地尺寸保持未知', async () => {
+    primeUploadedImageThumbnail(
+      { ...uploaded, metadata: { height: -1 } },
+      file,
+      auth.getAuthSessionGeneration(),
+    );
+    const source = getImageThumbnailSource(fixed)!;
+    const local = acquireImageThumbnail(source);
+    expect(await local.promise).toMatchObject({
+      originalWidth: undefined,
+      originalHeight: undefined,
+    });
+    expect(auth.apiFetch).not.toHaveBeenCalled();
+    const anotherVersion = getImageThumbnailSource({ ...uploaded, latestVersion: 3 })!;
+    const next = acquireImageThumbnail(anotherVersion);
+    const retry = acquireImageThumbnail(source, 1);
+    await Promise.all([next.promise, retry.promise]);
+    expect(auth.apiFetch).toHaveBeenCalledTimes(2);
+    expect(auth.apiFetch).toHaveBeenCalledWith(anotherVersion.url, expect.any(Object));
+    expect(auth.apiFetch).toHaveBeenCalledWith(
+      source.url,
+      expect.objectContaining({ cache: 'reload' }),
+    );
+    [local, next, retry].forEach((lease) => lease.release());
+  });
+
+  it('删除清除仍在显示的过期本地 URL 和同版本替换条目', async () => {
+    vi.useFakeTimers();
+    primeUploadedImageThumbnail(fixed, file, auth.getAuthSessionGeneration());
+    const source = getImageThumbnailSource(fixed)!;
+    const local = acquireImageThumbnail(source);
+    const localUrl = (await local.promise).url;
+    vi.setSystemTime(Date.now() + 10 * 60_000 + 1);
+    const next = acquireImageThumbnail(source);
+    const nextUrl = (await next.promise).url;
+    expect(nextUrl).not.toBe(localUrl);
+    expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+
+    evictImageThumbnailAsset(fixed.id);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith(localUrl);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith(nextUrl);
+    local.release();
+    next.release();
+  });
+
+  it('切换账号立即撤销本地 URL，并丢弃旧账号确认的预热', async () => {
+    const oldGeneration = auth.getAuthSessionGeneration();
+    primeUploadedImageThumbnail(fixed, file, oldGeneration);
+    const source = getImageThumbnailSource(fixed)!;
+    const local = acquireImageThumbnail(source);
+    const localUrl = (await local.promise).url;
+    auth.clearAuthSession();
+    expect(URL.revokeObjectURL).toHaveBeenCalledExactlyOnceWith(localUrl);
+
+    primeUploadedImageThumbnail(fixed, file, oldGeneration);
+    const fresh = acquireImageThumbnail(source);
+    expect((await fresh.promise).url).not.toBe(localUrl);
+    expect(auth.apiFetch).toHaveBeenCalledExactlyOnceWith(source.url, expect.any(Object));
+    local.release();
+    fresh.release();
+  });
+
+  it('非同源、无版本、版本冲突、大小或类型不符时跳过预热', async () => {
+    const svg = new File(['<svg/>'], '图片.svg', { type: 'image/svg+xml' });
+    const tooLarge = new File([new Uint8Array(8 * 1024 * 1024 + 1)], '大图.png', {
+      type: 'image/png',
+    });
+    const invalid: [Asset, File][] = [
+      [{ ...fixed, contentUrl: `https://example.test${fixed.contentUrl}` }, file],
+      [{ ...uploaded, latestVersion: undefined }, file],
+      [{ ...fixed, latestVersion: 3 }, file],
+      [{ ...fixed, sizeBytes: file.size + 1 }, file],
+      [{ ...fixed, mimeType: 'image/jpeg' }, file],
+      [{ ...fixed, mimeType: svg.type, sizeBytes: svg.size }, svg],
+      [{ ...fixed, sizeBytes: tooLarge.size }, tooLarge],
+    ];
+    for (const [completed, local] of invalid)
+      primeUploadedImageThumbnail(completed, local, auth.getAuthSessionGeneration());
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+    expect(auth.apiFetch).not.toHaveBeenCalled();
+    const fallback = acquireImageThumbnail(getImageThumbnailSource(fixed)!);
+    await expect(fallback.promise).resolves.toMatchObject({ originalWidth: 3840 });
+    expect(auth.apiFetch).toHaveBeenCalledOnce();
+    fallback.release();
+  });
+
+  it('创建本地 URL 失败后仍能读取服务端缩略图', async () => {
+    vi.mocked(URL.createObjectURL).mockImplementationOnce(() => {
+      throw new Error('对象 URL 不可用');
+    });
+    expect(() =>
+      primeUploadedImageThumbnail(fixed, file, auth.getAuthSessionGeneration()),
+    ).not.toThrow();
+    const fallback = acquireImageThumbnail(getImageThumbnailSource(fixed)!);
+    await expect(fallback.promise).resolves.toMatchObject({ originalWidth: 3840 });
+    expect(auth.apiFetch).toHaveBeenCalledOnce();
+    fallback.release();
+  });
+
+  it('预热计入内存预算，按使用顺序回收闲置对象 URL', async () => {
+    const image = new File([new Uint8Array(8 * 1024 * 1024)], '足额.png', { type: 'image/png' });
+    const uploads = Array.from({ length: 5 }, (_, index) => ({
+      ...uploaded,
+      id: `upload-${index}`,
+      contentUrl: `/v1/assets/upload-${index}/versions/2/content`,
+      sizeBytes: image.size,
+    }));
+    const generation = auth.getAuthSessionGeneration();
+    primeUploadedImageThumbnail(uploads[0], image, generation);
+    const firstSource = getImageThumbnailSource(uploads[0])!;
+    const first = acquireImageThumbnail(firstSource);
+    const firstUrl = (await first.promise).url;
+    first.release();
+    for (const entry of uploads.slice(1)) primeUploadedImageThumbnail(entry, image, generation);
+    expect(URL.revokeObjectURL).toHaveBeenCalledExactlyOnceWith(firstUrl);
+    const latest = acquireImageThumbnail(getImageThumbnailSource(uploads[4])!);
+    await latest.promise;
+    expect(auth.apiFetch).not.toHaveBeenCalled();
+    latest.release();
+    const reloaded = acquireImageThumbnail(firstSource);
+    await reloaded.promise;
+    expect(auth.apiFetch).toHaveBeenCalledOnce();
+    reloaded.release();
+  });
 });
 
 describe('image thumbnail cache', () => {
@@ -213,25 +368,25 @@ describe('image thumbnail cache', () => {
     expect(auth.apiFetch).toHaveBeenCalledTimes(2);
     expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1);
   });
-  it('请求最多四路并发，排队任务取消不占用网络请求', async () => {
+  it('请求最多八路并发，排队任务取消不占用网络请求', async () => {
     const resolvers: Array<(response: Response) => void> = [];
     vi.mocked(auth.apiFetch).mockImplementation(
       () => new Promise<Response>((resolve) => resolvers.push(resolve)),
     );
-    const leases = Array.from({ length: 6 }, (_, index) =>
+    const leases = Array.from({ length: 10 }, (_, index) =>
       acquireImageThumbnail({ url: '/queued/' + index, immutable: true }),
     );
     await Promise.resolve();
-    expect(auth.apiFetch).toHaveBeenCalledTimes(4);
-    const cancelled = expect(leases[5].promise).rejects.toThrow();
-    leases[5].release();
+    expect(auth.apiFetch).toHaveBeenCalledTimes(8);
+    const cancelled = expect(leases[9].promise).rejects.toThrow();
+    leases[9].release();
     await cancelled;
     resolvers[0](thumbnailResponse());
     await leases[0].promise;
     await Promise.resolve();
-    expect(auth.apiFetch).toHaveBeenCalledTimes(5);
+    expect(auth.apiFetch).toHaveBeenCalledTimes(9);
     resolvers.slice(1).forEach((resolve) => resolve(thumbnailResponse()));
-    await Promise.all(leases.slice(0, 5).map((lease) => lease.promise));
+    await Promise.all(leases.slice(0, 9).map((lease) => lease.promise));
     leases.forEach((lease) => lease.release());
   });
 
@@ -241,13 +396,69 @@ describe('image thumbnail cache', () => {
       Response.json({ code: 'thumbnail_busy' }, { status: 503, headers: { 'retry-after': '1' } }),
     );
     const lease = acquireImageThumbnail(getImageThumbnailSource(asset)!);
-    await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1));
+    await vi.waitFor(() => expect(vi.getTimerCount()).toBe(2));
     expect(auth.apiFetch).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1000);
     await expect(lease.promise).resolves.toMatchObject({ originalWidth: 3840 });
     lease.release();
     expect(auth.apiFetch).toHaveBeenCalledTimes(2);
   });
+
+  it.each(['请求', '响应体'] as const)(
+    '%s超时后腾出并发槽，允许重新加载且丢弃迟到内容',
+    async (phase) => {
+      vi.useFakeTimers();
+      const lateResponse = deferred<Response>();
+      const lateBody = deferred<Blob>();
+      const blocked = thumbnailResponse();
+      const readBody = vi.spyOn(blocked, 'blob').mockReturnValue(lateBody.promise);
+      const activeFetch = deferred<void>();
+      const source = { url: '/stalled', immutable: true };
+      let signal: AbortSignal | null | undefined;
+      const fetch = vi.mocked(auth.apiFetch).mockImplementation(async (url, options) => {
+        if (url === source.url && options?.cache !== 'reload') {
+          signal = options?.signal;
+          return phase === '请求' ? lateResponse.promise : blocked;
+        }
+        if (String(url).startsWith('/active/')) await activeFetch.promise;
+        return thumbnailResponse();
+      });
+      const stalled = acquireImageThumbnail(source);
+      const timeout = expect(stalled.promise).rejects.toThrow('缩略图读取超时，请重新加载');
+      await vi.advanceTimersByTimeAsync(1000);
+      const active = Array.from({ length: 7 }, (_, index) =>
+        acquireImageThumbnail({ url: `/active/${index}`, immutable: true }),
+      );
+      const queuedSource = { url: '/queued-after-stall', immutable: true };
+      const queued = acquireImageThumbnail(queuedSource);
+      await vi.advanceTimersByTimeAsync(43_999);
+      expect(fetch).toHaveBeenCalledTimes(8);
+      if (phase === '响应体') expect(readBody).toHaveBeenCalledOnce();
+
+      await vi.advanceTimersByTimeAsync(1);
+      await timeout;
+      expect(signal?.aborted).toBe(true);
+      await expect(queued.promise).resolves.toMatchObject({ originalWidth: 3840 });
+      expect(fetch).toHaveBeenLastCalledWith(queuedSource.url, expect.any(Object));
+
+      const retry = acquireImageThumbnail(source, 1);
+      await expect(retry.promise).resolves.toMatchObject({ originalWidth: 3840 });
+      expect(fetch).toHaveBeenLastCalledWith(
+        source.url,
+        expect.objectContaining({ cache: 'reload' }),
+      );
+      lateResponse.resolve(blocked);
+      lateBody.resolve(new Blob(['late'], { type: 'image/jpeg' }));
+      await vi.advanceTimersByTimeAsync(0);
+      if (phase === '请求') expect(readBody).not.toHaveBeenCalled();
+      expect(URL.createObjectURL).toHaveBeenCalledTimes(2);
+
+      activeFetch.resolve();
+      await Promise.all(active.map((lease) => lease.promise));
+      [stalled, ...active, queued, retry].forEach((lease) => lease.release());
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
 
   it('TTL替换后仍显示的旧URL也会在账户切换时撤销', async () => {
     vi.useFakeTimers();

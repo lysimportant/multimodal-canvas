@@ -2611,6 +2611,112 @@ test('零引用默认项目资源并跨越首页按服务端总数翻页', async
   ).toEqual([]);
 });
 
+test('资源搜索面板与缩略图在加载、失败、筛选及分页时尺寸稳定', async ({ page, baseURL }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const canvas = initialCanvas();
+  canvas.nodes[0]!.data.promptDocument = {
+    version: 1,
+    blocks: [{ type: 'text', text: '查找参考。' }],
+  };
+  const catalog = Array.from({ length: 53 }, (_, index) =>
+    asset(`layout-reference-${index}`, `稳定参考图 ${index + 1}`, 'image'),
+  );
+  const fixture = await installFixture(page, baseURL, canvas, catalog);
+  let finishThumbnail!: () => void;
+  const thumbnailPending = new Promise<void>((resolve) => (finishThumbnail = resolve));
+  await page.route('**/layout-reference-0/versions/1/derivatives/thumbnail', async (route) => {
+    await thumbnailPending;
+    await route.fulfill({ contentType: 'text/plain', body: '无效的合成小图' });
+  });
+  let finishSearch!: () => void;
+  const searchPending = new Promise<void>((resolve) => (finishSearch = resolve));
+  await page.route(
+    (url) => url.pathname === '/v1/assets' && url.searchParams.get('query') === '布局故障',
+    async (route) => {
+      await searchPending;
+      // 用无效分页内容触发业务错误，没有真实服务或浏览器 HTTP 错误。
+      await json(route, { assets: [], total: -1, page: 1, pageSize: 50 });
+    },
+  );
+
+  try {
+    await page.goto(`/projects/${project.id}`);
+    const { editor } = await openQuickEditor(page);
+    const prompt = editor.getByRole('textbox', { name: '提示词' });
+    await prompt.press('Control+End');
+    await prompt.pressSequentially(' @');
+    const picker = page.locator('.resource-mention-picker');
+    const list = picker.getByRole('listbox', { name: '选择资源' });
+    const search = picker.getByRole('searchbox', { name: '搜索资源' });
+    await expect(list.getByRole('option')).toHaveCount(10);
+
+    const panelHeight = async () => (await picker.boundingBox())?.height ?? 0;
+    const listHeight = async () => (await list.boundingBox())?.height ?? 0;
+    await expect.poll(panelHeight).toBeCloseTo(480, 0);
+    const initialListHeight = await listHeight();
+    expect(initialListHeight).toBeGreaterThan(0);
+    const expectStableHeight = async () => {
+      await expect.poll(panelHeight).toBeCloseTo(480, 0);
+      await expect.poll(listHeight).toBeCloseTo(initialListHeight, 0);
+    };
+    const option = list.getByRole('option', { name: /稳定参考图 1\b/ });
+    const thumbnail = option.locator('.resource-mention-preview');
+    const loading = option.getByRole('status');
+    await expect(loading).toContainText('正在读取产物');
+    await expect(loading.locator('svg')).toBeVisible();
+    await expect(loading.locator('span')).toHaveCSS('clip-path', 'inset(50%)');
+    const optionHeight = (await option.boundingBox())!.height;
+    const thumbnailHeight = (await thumbnail.boundingBox())!.height;
+    expect(optionHeight).toBeCloseTo(44, 0);
+    expect(thumbnailHeight).toBeCloseTo(30, 0);
+    finishThumbnail();
+    await expect(option.getByRole('alert')).toContainText('缩略图内容无效');
+    await expect
+      .poll(async () => (await option.boundingBox())?.height)
+      .toBeCloseTo(optionHeight, 0);
+    await expect
+      .poll(async () => (await thumbnail.boundingBox())?.height)
+      .toBeCloseTo(thumbnailHeight, 0);
+    await expectStableHeight();
+
+    await search.fill('布局故障');
+    await expect(list.getByText('正在搜索项目资源…')).toBeVisible();
+    await expectStableHeight();
+    finishSearch();
+    await expect(list.getByRole('alert').getByRole('button', { name: '重试搜索' })).toBeVisible();
+    await expectStableHeight();
+
+    await search.fill('稳定参考图');
+    const pagination = picker.getByRole('navigation', { name: '项目资源分页' });
+    await expect(pagination).toContainText('1 / 2 · 共 53 项');
+    await expect(list.getByRole('option')).toHaveCount(50);
+    await expectStableHeight();
+    await pagination.getByRole('button', { name: '下一页项目资源' }).click();
+    await expect(pagination).toContainText('2 / 2 · 共 53 项');
+    await expect(list.getByRole('option')).toHaveCount(3);
+    await expectStableHeight();
+
+    const audioFilter = picker.getByRole('button', { name: '音频', exact: true });
+    await audioFilter.click();
+    await expect(audioFilter).toHaveAttribute('aria-pressed', 'true');
+    await expect(list.getByText('没有可引用的资源')).toBeVisible();
+    await expect(list.getByRole('option')).toHaveCount(0);
+    await expectStableHeight();
+    await page.setViewportSize({ width: 1440, height: 420 });
+    await expect.poll(panelHeight).toBeGreaterThan(0);
+    await expect.poll(panelHeight).toBeLessThanOrEqual(396);
+    expect(fixture.errors).toEqual([]);
+    expect(
+      fixture.apiRequests.filter(
+        (request) => /\/runs(?:\/|$)/.test(request.path) && request.method === 'POST',
+      ),
+    ).toEqual([]);
+  } finally {
+    finishThumbnail();
+    finishSearch();
+  }
+});
+
 /** 使用可识别边缘的合成位图验证悬浮满框显示、冻结缩略图复用和节点尺寸不变。 */
 for (const orientation of ['横图', '竖图'] as const) {
   test(`PC 引用预览复用缩略图，${orientation}完整适配悬浮卡片与完整编辑器`, async ({

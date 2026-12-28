@@ -5,6 +5,7 @@ import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
+import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createVideoAudioExtractor, VideoAudioError } from './video-audio';
 
@@ -76,6 +77,143 @@ describe('video audio extraction', () => {
       await expect(access(directory)).rejects.toMatchObject({ code: 'ENOENT' });
     }
   });
+
+  it('seeks and bounds only the first audio track for an audio-only source', async () => {
+    const { child, stdout, close } = fakeChild();
+    mockSpawn.mockImplementationOnce((_binary, args, options) => {
+      const { stdio } = options as { stdio: [number, string, string] };
+      expect(readFileSync(stdio[0])).toEqual(audioBytes);
+      expect(args).toEqual(
+        expect.arrayContaining(['cache,pipe', 'mp3,wav,flac,ogg,aac,mov,matroska,webm']),
+      );
+      expect(args?.slice(args.indexOf('-i'), args.indexOf('-i') + 8)).toEqual([
+        '-i',
+        'cache:pipe:0',
+        '-ss',
+        '1250ms',
+        '-t',
+        '1750ms',
+        '-map',
+        '0:a:0',
+      ]);
+      expect(args).not.toContain('0:V:0');
+      expect(args).not.toContain('pipe:2');
+      queueMicrotask(() => {
+        stdout.write(audioBytes);
+        close(0);
+      });
+      return child;
+    });
+    await expect(
+      createVideoAudioExtractor('synthetic-ffmpeg')(audioBytes, new AbortController().signal, {
+        startMs: 1250,
+        endMs: 3000,
+      }),
+    ).resolves.toEqual(audioBytes);
+  });
+
+  it.each([
+    { startMs: -1, endMs: 500 },
+    { startMs: 0.5, endMs: 500 },
+    { startMs: 500, endMs: 500 },
+    { startMs: 0, endMs: Number.MAX_SAFE_INTEGER + 1 },
+  ])('rejects an invalid trim interval before reading or spawning: %o', async (range) => {
+    const open = vi.fn(async () => Readable.from([audioBytes]));
+    await expect(
+      createVideoAudioExtractor()(
+        { sizeBytes: audioBytes.length, open },
+        new AbortController().signal,
+        range,
+      ),
+    ).rejects.toMatchObject({ code: 'invalid_video' });
+    expect(open).not.toHaveBeenCalled();
+    expect(mockSpawn).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(process.env.MEDIA_REAL_TESTS !== 'true').each([
+    { label: 'WAV', fileName: 'source.wav', videoOptions: [] },
+    {
+      label: 'MP3 extracted from video',
+      fileName: 'source.mp4',
+      videoOptions: [
+        '-f',
+        'lavfi',
+        '-i',
+        'color=c=black:s=32x32:r=10',
+        '-c:v',
+        'mpeg4',
+        '-c:a',
+        'aac',
+      ],
+    },
+  ])(
+    'trims synthetic $label to the requested duration using local FFmpeg',
+    async ({ fileName, videoOptions }) => {
+      const processTools =
+        await vi.importActual<typeof import('node:child_process')>('node:child_process');
+      const execFile = promisify(processTools.execFile);
+      const ffmpeg = process.env.FFMPEG_PATH ?? 'ffmpeg';
+      const root = await mkdtemp(join(tmpdir(), 'audio-trim-real-'));
+      try {
+        const source = join(root, fileName);
+        await execFile(
+          ffmpeg,
+          [
+            '-v',
+            'error',
+            '-nostdin',
+            '-f',
+            'lavfi',
+            '-i',
+            'sine=frequency=440:sample_rate=44100',
+            ...videoOptions,
+            '-t',
+            '2',
+            source,
+          ],
+          { timeout: 10_000 },
+        );
+        mockSpawn.mockImplementation(processTools.spawn);
+        const extract = createVideoAudioExtractor(ffmpeg, root);
+        const original = await readFile(source);
+        const input = videoOptions.length
+          ? await extract(original, AbortSignal.timeout(10_000))
+          : original;
+        const clip = await extract(input, AbortSignal.timeout(10_000), {
+          startMs: 500,
+          endMs: 1250,
+        });
+        const output = join(root, 'trimmed.mp3');
+        await writeFile(output, clip);
+        const sampleRate = 16_000;
+        const { stdout: pcm } = await execFile(
+          ffmpeg,
+          [
+            '-v',
+            'error',
+            '-nostdin',
+            '-i',
+            output,
+            '-ac',
+            '1',
+            '-ar',
+            String(sampleRate),
+            '-f',
+            's16le',
+            'pipe:1',
+          ],
+          { encoding: 'buffer', timeout: 10_000 },
+        );
+        const duration = pcm.byteLength / Int16Array.BYTES_PER_ELEMENT / sampleRate;
+        expect(duration).toBeGreaterThanOrEqual(0.74);
+        // MP3 may include a small amount of encoder padding at frame boundaries.
+        expect(duration).toBeLessThan(0.84);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
 
   it('keeps source and FFmpeg scratch inside an isolated directory on the configured volume', async () => {
     const root = await mkdtemp(join(tmpdir(), 'video-audio-root-test-'));

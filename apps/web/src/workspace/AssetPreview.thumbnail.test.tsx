@@ -5,6 +5,7 @@ import type { Asset } from '@multimodal-canvas/domain';
 import * as auth from '../auth-client';
 import * as exports from '../export-utils';
 import { AssetPreview } from './AssetPreview';
+import { clearOriginalImageCache } from './image-original-cache';
 import { clearImageThumbnailCache } from './image-thumbnail-cache';
 
 /** 独立合成的原文件版本，避免测试读取真实项目。 */
@@ -21,6 +22,14 @@ const asset: Asset = {
 };
 const createDescriptor = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
 const revokeDescriptor = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL');
+async function readBlobText(blob: Blob): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsText(blob);
+  });
+}
 /** 合成展示图响应；像素头描述原文件而不是展示图。 */
 function thumb() {
   return new Response('small-jpeg', {
@@ -49,6 +58,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  clearOriginalImageCache();
   auth.clearAuthSession();
   clearImageThumbnailCache();
   vi.unstubAllGlobals();
@@ -97,11 +107,10 @@ describe('缩略图展示与原文件隔离', () => {
   });
 
   it('卡片只请求小图，首次Dialog预览与下载使用同一版本原文件', async () => {
+    const originalUrl = `http://localhost:3000${asset.contentUrl}`;
     const fetch = vi.spyOn(auth, 'apiFetch').mockImplementation(async (url) => {
       if (String(url).endsWith('/derivatives/thumbnail')) return thumb();
-      if (String(url).endsWith('/access-url'))
-        return Response.json({ url: `${asset.contentUrl}?access_token=synthetic` });
-      if (String(url).endsWith('/versions/2/content'))
+      if (url === originalUrl)
         return new Response('original-png-bytes', {
           headers: {
             'content-type': 'image/png',
@@ -123,6 +132,11 @@ describe('缩略图展示与原文件隔离', () => {
     const image = await screen.findByRole('img', { name: asset.name });
     expect(image).toHaveAttribute('src', 'blob:preview-1');
     expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenNthCalledWith(
+      1,
+      'http://localhost:3000/v1/assets/thumbnail-view/versions/2/derivatives/thumbnail',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
     expect(natural).toHaveBeenCalledWith(3840, 2160);
     Object.defineProperties(image, { naturalWidth: { value: 640 }, naturalHeight: { value: 360 } });
     fireEvent.load(image);
@@ -130,25 +144,24 @@ describe('缩略图展示与原文件隔离', () => {
     fireEvent.click(screen.getByRole('button', { name: `预览图片：${asset.name}` }));
     const dialog = await screen.findByRole('dialog');
     const original = await within(dialog).findByAltText(asset.name);
-    expect(original).toHaveAttribute(
-      'src',
-      `http://localhost:3000${asset.contentUrl}?access_token=synthetic`,
-    );
-    expect(fetch).toHaveBeenCalledWith(
-      expect.stringContaining('/access-url'),
-      expect.objectContaining({ body: JSON.stringify({ version: 2 }) }),
-    );
+    expect(original).toHaveAttribute('src', 'blob:preview-2');
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const fixedOriginalRequest = expect.objectContaining({
+      cache: 'force-cache',
+      signal: expect.any(AbortSignal),
+    });
+    expect(fetch).toHaveBeenNthCalledWith(2, originalUrl, fixedOriginalRequest);
+    const [previewBlob] = vi.mocked(URL.createObjectURL).mock.calls[1] as [Blob];
+    expect(previewBlob.type).toBe('image/png');
     fireEvent.click(within(dialog).getByRole('button', { name: '下载原文件' }));
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(fetch).toHaveBeenNthCalledWith(3, originalUrl, fixedOriginalRequest, {
+      expectedAuthGeneration: undefined,
+    });
     expect(save.mock.calls[0][0].filename).toBe('original.png');
     expect(save.mock.calls[0][0].blob.type).toBe('image/png');
-    const downloaded = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result));
-      reader.onerror = () => reject(reader.error);
-      reader.readAsText(save.mock.calls[0][0].blob);
-    });
-    expect(downloaded).toBe('original-png-bytes');
+    await expect(readBlobText(save.mock.calls[0][0].blob)).resolves.toBe('original-png-bytes');
   });
   it('同版本节点和资源栏共享展示图，卸载其中一个保留另一张', async () => {
     const fetch = vi.spyOn(auth, 'apiFetch').mockImplementation(async () => thumb());

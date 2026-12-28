@@ -1,5 +1,10 @@
 import { createContext, useEffect, useState } from 'react';
-import type { Asset } from '@multimodal-canvas/domain';
+import {
+  GENERATED_ASSET_RETENTION_HOURS,
+  GENERATED_ASSET_RETENTION_MS,
+  isLegacyGeneratedAssetExpiry,
+  type Asset,
+} from '@multimodal-canvas/domain';
 import { serverClockNow } from '../server-clock';
 
 /** 在画布节点内共享已知资源元数据（尺寸、来源、过期时间、视频输入摘要等）。 */
@@ -51,6 +56,27 @@ export function getAssetRetention(
   const expiresAt = parseRetentionTimestamp(metadata.expiresAt);
   if (!expiresAt) return undefined;
   const generatedAt = parseRetentionTimestamp(metadata.generatedAt);
+  // 历史画布和运行快照可能内嵌归档时的旧期限，展示时与 API 同步，避免改写原记录。
+  if (
+    metadata.generated === true &&
+    generatedAt &&
+    isLegacyGeneratedAssetExpiry(
+      generatedAt.timestamp,
+      expiresAt.timestamp,
+      metadata.retentionHours,
+    )
+  ) {
+    const deadline = new Date(generatedAt.timestamp + GENERATED_ASSET_RETENTION_MS);
+    return {
+      generatedAt,
+      expiresAt: {
+        timestamp: deadline.getTime(),
+        dateTime: deadline.toISOString(),
+        label: dateTimeFormatter.format(deadline),
+      },
+      retentionHours: GENERATED_ASSET_RETENTION_HOURS,
+    };
+  }
   const retentionHours =
     typeof metadata.retentionHours === 'number' &&
     Number.isFinite(metadata.retentionHours) &&
@@ -58,6 +84,13 @@ export function getAssetRetention(
       ? metadata.retentionHours
       : undefined;
   return { expiresAt, generatedAt, retentionHours };
+}
+
+/** 将标准保留期显示为天，保留历史和自定义的小时数。 */
+export function formatRetentionDuration(retentionHours = GENERATED_ASSET_RETENTION_HOURS): string {
+  return retentionHours === GENERATED_ASSET_RETENTION_HOURS
+    ? `${retentionHours / 24} 天`
+    : `${retentionHours} 小时`;
 }
 
 /** 将剩余过期时间格式化为简短中文倒计时文案。 */

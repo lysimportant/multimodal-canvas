@@ -320,6 +320,21 @@ function AppContent() {
   );
 }
 
+/** 滑动曝光时只更新界面色板，不重绘整棵画布或给图片、视频套滤镜。 */
+function ThemeExposure() {
+  const exposure = useWorkspacePreferences((state) => state.canvasExposure);
+  useEffect(() => {
+    if (!exposure) return;
+    const style = document.documentElement.style;
+    const tint = exposure > 0 ? 'white' : 'black';
+    style.setProperty('--mc-exposure-tint', `${tint} ${Math.abs(exposure)}%`);
+    return () => {
+      style.removeProperty('--mc-exposure-tint');
+    };
+  }, [exposure]);
+  return null;
+}
+
 /** 分享路由在 AppContent 之外渲染，保证公开直达不触发会话恢复。 */
 export function App() {
   const route = useAppRoute();
@@ -339,6 +354,7 @@ export function App() {
     <ConfigProvider theme={{ cssVar: { key: 'canvas' } }}>
       <AntdApp component={false}>
         <AppQueryProvider>
+          <ThemeExposure />
           {route.id === 'share' ? (
             <RouteLoadBoundary>
               <PublicAssetSharePage

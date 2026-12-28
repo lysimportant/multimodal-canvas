@@ -157,6 +157,7 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     onNodesChange,
     onEdgesChange,
     onNodeClick,
+    onNodeContextMenu,
     onNodeMouseEnter,
     onNodeMouseLeave,
     onPaneClick,
@@ -180,6 +181,7 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     onNodesChange?: (changes: Array<Record<string, unknown>>) => void;
     onEdgesChange?: (changes: Array<Record<string, unknown>>) => void;
     onNodeClick?: (event: unknown, node: unknown) => void;
+    onNodeContextMenu?: (event: unknown, node: unknown) => void;
     onNodeMouseEnter?: (event: unknown, node: unknown) => void;
     onNodeMouseLeave?: (event: unknown, node: unknown) => void;
     onPaneClick?: () => void;
@@ -269,6 +271,7 @@ vi.mock('@xyflow/react', async (importOriginal) => {
                   className="react-flow__node"
                   onMouseEnter={(event) => onNodeMouseEnter?.(event, node)}
                   onMouseLeave={(event) => onNodeMouseLeave?.(event, node)}
+                  onContextMenu={(event) => onNodeContextMenu?.(event, node)}
                   onClick={(event) => {
                     onNodeClick?.(event, node);
                     onNodesChange?.([
@@ -440,6 +443,12 @@ let defaultNodeRunOverride: { status: RunRecord['status']; error?: string } | un
 let nodeRunRequestCounts: Map<string, number>;
 let nodeRunRequestBodies: Map<string, Array<Record<string, unknown>>>;
 let resultContent = new Map<string, { body: string; contentType: string }>();
+
+function seedVersionOneResultContent(path: string, body: string, contentType: string) {
+  const content = { body, contentType };
+  resultContent.set(path, content);
+  resultContent.set(path.replace(/\/content$/, '/versions/1/content'), content);
+}
 /** 按 `runId\0nodeId` 存放的生成提示词记录，用于验证 Dialog 的读取路径。 */
 let promptRecords: Map<string, Array<Record<string, unknown>>>;
 let fetchMock: ReturnType<typeof vi.fn>;
@@ -534,10 +543,13 @@ function installApiMock() {
           'x-original-height': '2160',
         },
       });
-    if (url.pathname.endsWith('/access-url') && method === 'POST')
+    if (url.pathname.endsWith('/access-url') && method === 'POST') {
+      const { version } = JSON.parse(String(init?.body ?? '{}')) as { version?: number };
+      const assetPath = url.pathname.slice(0, -'/access-url'.length);
       return jsonResponse({
-        url: `${url.pathname.replace('/access-url', '/content')}?access_token=synthetic-unit`,
+        url: `${assetPath}${version ? `/versions/${version}` : ''}/content?access_token=synthetic-unit`,
       });
+    }
     if (url.pathname === '/v1/projects' && method === 'GET') {
       return jsonResponse({ projects: workspaceProjects });
     }
@@ -574,10 +586,7 @@ function installApiMock() {
       nodeRunRequestBodies.set(nodeId, [...(nodeRunRequestBodies.get(nodeId) ?? []), payload]);
       const status = override?.status ?? 'succeeded';
       const contentUrl = `/v1/assets/asset-result-${nodeId}/content`;
-      resultContent.set(contentUrl, {
-        body: '这是已生成的正文。',
-        contentType: 'text/plain; charset=utf-8',
-      });
+      seedVersionOneResultContent(contentUrl, '这是已生成的正文。', 'text/plain; charset=utf-8');
       const run = {
         id: `run_${nodeId}_${runs.size}`,
         projectId: project.id,
@@ -668,10 +677,11 @@ function createRestoredRun(
           : 'text/plain';
   const contentUrl = `/v1/assets/asset-restored-${node.id}/content`;
   const textContent = options.textContent ?? '这是刷新后从持久化运行记录回显的真实文本。';
-  resultContent.set(contentUrl, {
-    body: mediaType === 'text' ? textContent : `${mediaType} fixture bytes`,
-    contentType: mimeType,
-  });
+  seedVersionOneResultContent(
+    contentUrl,
+    mediaType === 'text' ? textContent : `${mediaType} fixture bytes`,
+    mimeType,
+  );
 
   return {
     id: `run-restored-${node.id}`,
@@ -749,15 +759,18 @@ function captureRunEvents() {
 }
 
 /** 测试环境浮层会重复使用 test-id；由真实确认按钮定位窗口，仍校验弹窗和范围文案。 */
-async function findClearCanvasConfirmation() {
-  const button = await screen.findByRole('button', { name: '确认清空' });
+async function findClearCanvasConfirmation(kind: 'canvas' | 'empty' = 'canvas') {
+  const button = await screen.findByRole('button', {
+    name: kind === 'empty' ? '确认清理' : '确认清空',
+  });
   const dialog = button.closest('[role="dialog"]') as HTMLElement;
-  expect(dialog).toHaveTextContent('清空画布');
+  expect(dialog).toHaveTextContent(kind === 'empty' ? '清空空节点' : '清空画布');
   await waitFor(() => expect(dialog).toBeVisible());
   return dialog;
 }
 
-async function renderCanvas() {
+async function renderCanvas({ keepStarter = false } = {}) {
+  const hasEmptyDocument = canvas.nodes.length === 0;
   await import('./CanvasApplication');
   const user = userEvent.setup();
   // userEvent installs its own Clipboard stub; replace it with the test spy
@@ -766,6 +779,17 @@ async function renderCanvas() {
   render(createElement(App));
   await screen.findByRole('button', { name: '新建文字生成节点' });
   await waitFor(() => expect(screen.getByRole('application')).toBeInTheDocument());
+  if (hasEmptyDocument && !keepStarter) {
+    // 新项目默认有一个图片模板。需要从零开始的用例先通过正常操作移除它。
+    const starter = await waitFor(() => {
+      const node = findNodeByLabel('图片生成节点');
+      expect(node).toBeDefined();
+      return node!;
+    });
+    await user.click(starter);
+    await user.keyboard('{Delete}');
+    await waitFor(() => expect(flowNodes()).toHaveLength(0));
+  }
   return { user };
 }
 
@@ -792,17 +816,47 @@ function seedBatchNode(mediaType: 'text' | 'image', generationCount: number, pro
 
 /** 桌面节点操作收纳在右侧复合按钮内，按实际悬停路径访问。 */
 async function nodeTool(user: ReturnType<typeof userEvent.setup>, name: string) {
-  await user.hover(screen.getByRole('button', { name: '节点工具' }));
-  return screen.findByRole('button', { name });
+  const trigger = screen.getByLabelText('节点工具', { selector: 'button' });
+  if (trigger.getAttribute('aria-expanded') !== 'true') await user.hover(trigger);
+  // 重复点击收起面板时，jsdom 指针可能仍在触发器，使用键盘激活重新打开。
+  if (trigger.getAttribute('aria-expanded') !== 'true') fireEvent.click(trigger, { detail: 0 });
+  return waitFor(() => {
+    const panel = document.getElementById(trigger.getAttribute('aria-controls') ?? '');
+    expect(panel).toHaveRole('dialog');
+    return within(panel!).getByRole('button', { name });
+  });
 }
 
-/** 顶栏编辑操作共用一个浮层。 */
-async function editTool(user: ReturnType<typeof userEvent.setup>, name: string) {
-  const trigger = screen.getByRole('button', { name: '画布编辑工具' });
-  if (trigger.getAttribute('aria-expanded') !== 'true') await user.hover(trigger);
-  return within(await screen.findByRole('dialog', { name: '画布编辑工具' })).getByRole('button', {
-    name,
-  });
+async function editTool(
+  user: ReturnType<typeof userEvent.setup>,
+  name: '整理节点' | '撤销' | '重做',
+) {
+  const labels = { 整理节点: '整理画布节点', 撤销: '画布撤销', 重做: '画布重做' };
+  return nodeTool(user, labels[name]);
+}
+
+function setMobileViewport() {
+  vi.stubGlobal('matchMedia', (media: string) => ({
+    media,
+    matches: media === '(max-width: 600px)',
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+    dispatchEvent: vi.fn(),
+  }));
+}
+
+async function openNodeMenu(node: HTMLElement) {
+  fireEvent.contextMenu(node, { clientX: 250, clientY: 200 });
+  return screen.findByRole('menu');
+}
+
+async function editSourceImage(user: ReturnType<typeof userEvent.setup>, node: HTMLElement) {
+  const menu = await openNodeMenu(node);
+  const edit = within(menu).getByRole('menuitem', { name: '修改图片' });
+  expect(edit).not.toHaveAttribute('aria-disabled', 'true');
+  await user.click(edit);
 }
 
 /** 从默认收起的资源抽屉添加测试图片；先悬停展开，不绕过隐藏控件命中限制。 */
@@ -1108,14 +1162,18 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
   });
 
   it('通过工具栏和资源库创建生成节点与来源节点', async () => {
-    const { user } = await renderCanvas();
+    const { user } = await renderCanvas({ keepStarter: true });
+    const starter = findNodeByLabel('图片生成节点');
+    expect(starter).toBeDefined();
+    expect(flowNodes()).toHaveLength(1);
 
-    await user.click(screen.getByRole('button', { name: '新建图片生成节点' }));
+    await user.click(screen.getByRole('button', { name: '新建文字生成节点' }));
     await addReferenceAsset(user);
 
-    expect(findNodeByLabel('图片生成节点')).toBeTruthy();
+    expect(findNodeByLabel('图片生成节点')).toBe(starter);
+    expect(findNodeByLabel('文字生成节点')).toBeTruthy();
     expect(findNodeByLabel('reference.png')).toBeTruthy();
-    expect(flowNodes()).toHaveLength(2);
+    expect(flowNodes()).toHaveLength(3);
     expect(screen.getByText('reference.png 已添加到画布', { exact: true })).toBeVisible();
   });
 
@@ -1427,12 +1485,11 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const node = findNodeByLabel('图片生成节点');
     expect(node).toBeTruthy();
 
-    await user.click(within(node!).getByRole('button', { name: '停用节点' }));
-    expect(within(node!).getByRole('button', { name: '启用节点' })).toHaveAttribute(
-      'aria-pressed',
-      'false',
-    );
+    await user.click(within(node!).getByRole('button', { name: '右上快捷操作：禁用' }));
     expect(node!.querySelector('.flow-asset-node')).toHaveClass('is-disabled');
+    await waitFor(() => expect(canvas.nodes[0]?.data.enabled).toBe(false));
+    await user.click(within(node!).getByRole('button', { name: '右上快捷操作：启用' }));
+    expect(node!.querySelector('.flow-asset-node')).not.toHaveClass('is-disabled');
   });
 
   it('选择文字生成节点后显示提示词输入并支持编辑', async () => {
@@ -1472,9 +1529,9 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const quickEditor = screen.getByLabelText('文字生成节点生成设置');
     const prompt = within(quickEditor).getByRole('textbox', { name: '提示词' });
     await user.type(prompt, '根据 @ref');
-    expect(screen.getByRole('listbox', { name: '选择资源' })).toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: '项目资源' })).toHaveAttribute('aria-selected', 'true');
-    await user.click(await screen.findByRole('option', { name: /reference.png/ }));
+    const mentions = screen.getByRole('listbox', { name: '选择资源' });
+    expect(await within(mentions).findByText('项目资源')).toBeVisible();
+    await user.click(await within(mentions).findByRole('option', { name: /reference.png/ }));
 
     const inlinePrompt = within(quickEditor).getByRole('textbox', { name: '提示词' });
     expect(readInlinePrompt(inlinePrompt)).toBe(`根据 ${INLINE_REFERENCE}`);
@@ -1646,8 +1703,9 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
       await user.click(findNodeByLabel('视频参考模式')!);
       const editor = screen.getByLabelText('视频参考模式生成设置');
       await user.type(within(editor).getByRole('textbox', { name: '提示词' }), 'Use @ref');
-      await user.click(screen.getByRole('tab', { name: '项目资源' }));
-      await user.click(await screen.findByRole('option', { name: /reference.png/ }));
+      const mentions = screen.getByRole('listbox', { name: '选择资源' });
+      expect(await within(mentions).findByText('项目资源')).toBeVisible();
+      await user.click(await within(mentions).findByRole('option', { name: /reference.png/ }));
       await waitFor(() => {
         expect(
           canvas.nodes[0]?.data.promptDocument?.blocks.some((block) => block.type === 'mention'),
@@ -1662,13 +1720,12 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const { user } = await renderCanvas();
     await user.click(screen.getByRole('button', { name: '新建文字生成节点' }));
     const node = findNodeByLabel('文字生成节点')!;
-    await user.click(within(node).getByRole('button', { name: '重命名节点：文字生成节点' }));
+    await user.click(within(node).getByRole('button', { name: '编辑节点名称：文字生成节点' }));
     const title = screen.getByRole('textbox', { name: '编辑节点名称' });
 
     await user.clear(title);
     await user.type(title, '中文标题');
     await user.keyboard('{Enter}');
-    expect(title).toHaveValue('中文标题');
     await waitFor(() => expect(findNodeByLabel('中文标题')).toBeTruthy());
 
     await user.click(screen.getByRole('button', { name: '画布空白' }));
@@ -1902,10 +1959,31 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     await waitFor(() => {
       const restoredVideoNode = findNodeByLabel('视频生成节点');
       const video = restoredVideoNode?.querySelector('video');
-      const source =
-        video?.getAttribute('src') ?? video?.querySelector('source')?.getAttribute('src');
       expect(video).toBeTruthy();
-      expect(source).toContain(videoRun.result?.asset?.contentUrl);
+      expect(video).not.toHaveAttribute('src');
+    });
+    const restoredVideoNode = findNodeByLabel('视频生成节点')!;
+    const play = within(restoredVideoNode).getByRole('button', { name: '播放视频' });
+    const videoAsset = videoRun.result!.asset!;
+    const playMedia = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined);
+    await user.click(play);
+    await waitFor(() => {
+      const access = fetchMock.mock.calls.find(
+        ([input, init]) =>
+          String(input).endsWith(`/v1/assets/${videoAsset.assetId}/access-url`) &&
+          init?.method === 'POST',
+      );
+      expect(JSON.parse(String(access?.[1]?.body ?? 'null'))).toMatchObject({
+        version: videoAsset.version,
+      });
+      const video = restoredVideoNode.querySelector('video');
+      expect(video).toHaveAttribute(
+        'src',
+        expect.stringContaining(
+          `/v1/assets/${videoAsset.assetId}/versions/${videoAsset.version}/content`,
+        ),
+      );
+      expect(playMedia.mock.contexts).toContain(video);
     });
   });
 
@@ -1947,9 +2025,10 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     expect(within(missingNode).queryByLabelText('运行成功')).not.toBeInTheDocument();
 
     await user.click(within(failedNode).getByRole('button', { name: '删除节点：文字生成节点' }));
-    const deleteDialog = await screen.findByRole('dialog');
-    expect(deleteDialog).toHaveTextContent('删除节点「文字生成节点」');
-    expect(flowNodes()).toHaveLength(2);
+    await waitFor(() => expect(flowNodes()).toEqual([missingNode]));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
+    await waitFor(() => expect(findNodeByLabel('文字生成节点')).toBeDefined());
   });
 
   it('恢复倒序运行记录时以最新运行为准：新失败解绑旧成功结果，旧结果仍保留在运行历史中', async () => {
@@ -2052,10 +2131,12 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
   });
 
   it('画布背景菜单可打开、切换并持久化选择', async () => {
-    const { user } = await renderCanvas();
+    setMobileViewport();
+    const { user } = await renderCanvas({ keepStarter: true });
 
     expect(screen.queryByRole('button', { name: '整理节点' })).not.toBeInTheDocument();
-    const trigger = await editTool(user, '外观');
+    await user.click(screen.getByRole('button', { name: '打开画布菜单' }));
+    const trigger = await screen.findByRole('button', { name: '外观' });
     await user.click(trigger);
 
     await waitFor(() =>
@@ -2078,7 +2159,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const sourceHandle = handleFor(source!, 'output:image');
     await user.click(sourceHandle);
     expect(document.querySelector<HTMLElement>('.inspector-panel')).toBeNull();
-    await user.click(within(source!).getByRole('button', { name: '重命名节点：reference.png' }));
+    await user.click(within(source!).getByRole('button', { name: '编辑节点名称：reference.png' }));
     const title = screen.getByRole('textbox', { name: '编辑节点名称' });
     await user.clear(title);
     await user.type(title, '角色参考');
@@ -2315,7 +2396,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
       const clearEmpty = await screen.findByRole('menuitem', { name: /清空空节点/ });
       expect(clearEmpty).toHaveTextContent('2 节点');
       await user.click(clearEmpty);
-      const initialDialog = await screen.findByRole('dialog', { name: '清空空节点' });
+      const initialDialog = await findClearCanvasConfirmation('empty');
       expect(initialDialog).toHaveTextContent('2 个空节点');
       // 模拟确认等待期间回填的内容或运行事件，提交后必须重读最新候选。
       act(() => {
@@ -2358,7 +2439,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     fireEvent.click(tools);
     fireEvent.click(await screen.findByRole('button', { name: '清空', hidden: true }));
     fireEvent.click(await screen.findByRole('menuitem', { name: /清空空节点/, hidden: true }));
-    const confirm = await screen.findByRole('dialog', { name: '清空空节点' });
+    const confirm = await findClearCanvasConfirmation('empty');
     await user.click(within(confirm).getByRole('button', { name: '确认清理' }));
     await waitFor(() => expect(flowNodes()).toHaveLength(0));
     await waitFor(() =>
@@ -2430,7 +2511,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     expect(clearEmptyItem).toHaveTextContent('1 节点');
 
     await user.click(clearEmptyItem);
-    const dialog = await screen.findByRole('dialog', { name: '清空空节点' });
+    const dialog = await findClearCanvasConfirmation('empty');
     await user.click(within(dialog).getByRole('button', { name: '确认清理' }));
     await waitFor(() => expect(flowNodes()).toHaveLength(1));
     expect(findNodeByLabel('文字生成节点')).toBeTruthy();
@@ -2452,7 +2533,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const downstream = findNodeByLabel('文字生成节点')!;
     // 用拖线建立上游连接，形成真实的有效输入引用。
     await user.click(handleFor(upstream, 'output:image'));
-    await user.click(handleFor(downstream, 'input:content'));
+    await user.click(handleFor(downstream, 'visual:left'));
     await waitFor(() => expect(flowEdges()).toHaveLength(1));
 
     // 再建一个完全没有输入的模板节点，它才是候选。
@@ -2466,7 +2547,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     expect(clearEmptyItem).toHaveTextContent('2 节点');
 
     await user.click(clearEmptyItem);
-    const dialog = await screen.findByRole('dialog', { name: '清空空节点' });
+    const dialog = await findClearCanvasConfirmation('empty');
     await user.click(within(dialog).getByRole('button', { name: '确认清理' }));
     await waitFor(() => expect(flowNodes()).toHaveLength(1));
     expect(findNodeByLabel('文字生成节点')).toBeTruthy();
@@ -2574,10 +2655,15 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     expect(clipboardMock.getText()).toContain('multimodal-canvas/clipboard');
 
     cleanup();
-    const second = await renderCanvas();
+    // 只带剪贴板内容进入另一个画布实例，不复用第一个实例的当前文档。
+    window.localStorage.clear();
+    canvas = structuredClone(emptyCanvas);
+    await renderCanvas({ keepStarter: true });
+    expect(flowNodes()).toHaveLength(1);
+    expect(findNodeByLabel('图片生成节点')).toBeDefined();
     fireEvent.keyDown(window, { key: 'v', ctrlKey: true });
 
-    await waitFor(() => expect(flowNodes()).toHaveLength(1));
+    await waitFor(() => expect(flowNodes()).toHaveLength(2));
     expect(findNodeByLabel('文字生成节点')).toBeTruthy();
     expect(clipboardMock.readText).toHaveBeenCalledTimes(1);
   });
@@ -2702,7 +2788,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
   });
 
   it('从图片节点拖线到空白处可创建图生图节点并连上内容口', async () => {
-    const { user } = await renderCanvas();
+    const { user } = await renderCanvas({ keepStarter: true });
 
     // 空画布加载时会创建第一个图片节点，拖线创建的才是第二个。
     await waitFor(() => expect(flowNodes()).toHaveLength(1));
@@ -2841,9 +2927,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     await waitFor(() => expect(nodeRunRequestCounts.get(child.id)).toBe(1));
     const childEditor = await screen.findByRole('region', { name: /生成设置$/ });
     expect(within(childEditor).getByText('全能参考')).toBeInTheDocument();
-    expect(
-      within(childEditor).queryByRole('combobox', { name: /^生成模式：/ }),
-    ).not.toBeInTheDocument();
+    expect(within(childEditor).getByRole('combobox', { name: '生成模式：全能参考' })).toBeEnabled();
   });
 
   it('分组拖线可连接已有视频节点，重复连接不新增边，一次撤销保留原分组', async () => {
@@ -3100,63 +3184,85 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
 
     await user.click(screen.getByRole('button', { name: '新建图片生成节点' }));
     const empty = findNodeByLabel('图片生成节点')!;
-    expect(within(empty).queryByRole('button', { name: /^修改图片/ })).toBeNull();
+    expect(
+      within(await openNodeMenu(empty)).queryByRole('menuitem', { name: '修改图片' }),
+    ).toBeNull();
+    await user.keyboard('{Escape}');
 
     await addReferenceAsset(user);
     const source = findNodeByLabel('reference.png')!;
-    expect(within(source).getByRole('button', { name: '修改图片：reference.png' })).toBeVisible();
-    expect(within(source).getByRole('button', { name: '修改图片：reference.png' })).toBeEnabled();
+    await user.click(source);
+    await fillSelectedPrompt(user, '改用暖色');
+    const edit = within(await openNodeMenu(source)).getByRole('menuitem', { name: '修改图片' });
+    expect(edit).toHaveAttribute('aria-disabled', 'false');
     await user.click(source);
     const sourceEditor = await screen.findByRole('region', { name: /生成设置$/ });
     expect(within(sourceEditor).getByRole('button', { name: '生成' })).toBeVisible();
 
     await user.click(screen.getByRole('button', { name: '新建文字生成节点' }));
     const textNode = findNodeByLabel('文字生成节点')!;
-    expect(within(textNode).queryByRole('button', { name: /^修改图片/ })).toBeNull();
+    expect(
+      within(await openNodeMenu(textNode)).queryByRole('menuitem', { name: '修改图片' }),
+    ).toBeNull();
   });
 
-  it('无提示词时修改图片只创建引用草稿，不发运行请求', async () => {
+  it('无提示词时通过节点右键修改图片只创建引用草稿，不发运行请求', async () => {
+    canvas.nodes = [versionedSourceNode('reference', 'reference.png', 'image')];
     const { user } = await renderCanvas();
-    await addReferenceAsset(user);
     const source = findNodeByLabel('reference.png')!;
-    const button = within(source).getByRole('button', { name: '修改图片：reference.png' });
-    expect(button).toBeEnabled();
-    await user.click(button);
-    await waitFor(() => expect(flowNodes()).toHaveLength(2));
-    expect(screen.getByTestId('flow-edge')).toHaveAttribute(
-      'data-target-handle',
-      'input:imageEdit',
-    );
+    const sourceId = source.getAttribute('data-id');
+    await editSourceImage(user, source);
+    const created = await waitFor(() => {
+      expect(flowNodes()).toHaveLength(2);
+      const node = findNodeByLabel('修改 reference.png');
+      expect(node).toBeDefined();
+      return node!;
+    });
+    const edge = screen.getByTestId('flow-edge');
+    expect(edge).toHaveAttribute('data-source', sourceId);
+    expect(edge).toHaveAttribute('data-target', created.getAttribute('data-id'));
+    expect(edge).toHaveAttribute('data-target-handle', 'input:imageEdit');
     const editor = await screen.findByRole('region', { name: /图片修改设置$/ });
     expect(within(editor).getByRole('textbox', { name: '图片修改要求' })).toHaveValue('');
     expect(within(editor).getByRole('button', { name: '生成' })).toBeDisabled();
     expect(nodeRunRequestCounts.size).toBe(0);
   });
 
-  it('卸载画布后取消所有分叉节点的延迟层级更新', async () => {
+  it('重新挂载时保留所有分叉节点及连线，且不触发延迟层级写入', async () => {
     const { user } = await renderCanvas();
     await addReferenceAsset(user);
     const source = findNodeByLabel('reference.png')!;
-    const edit = within(source).getByRole('button', { name: '修改图片：reference.png' });
-    const timerWindow: Window = window;
-    const scheduled = vi.spyOn(timerWindow, 'setTimeout');
-    const cancelled = vi.spyOn(timerWindow, 'clearTimeout');
+    const sourceId = source.getAttribute('data-id')!;
+    await user.click(source);
+    await fillSelectedPrompt(user, '修改参考图');
+    await editSourceImage(user, source);
+    await editSourceImage(user, source);
+    await waitFor(() => {
+      expect(canvas.nodes).toHaveLength(3);
+      expect(canvas.edges).toHaveLength(2);
+    });
+    const saved = structuredClone(canvas);
+    expect(saved.edges.map((edge) => edge.sourceNodeId)).toEqual([sourceId, sourceId]);
+    expect(new Set(saved.edges.map((edge) => edge.targetNodeId)).size).toBe(2);
+
+    vi.useFakeTimers();
+    cleanup();
+    fetchMock.mockClear();
     try {
-      fireEvent.click(edit);
-      fireEvent.click(edit);
-      expect(flowNodes()).toHaveLength(3);
-      const forkTimers = scheduled.mock.calls.flatMap(([, delay], index) =>
-        delay === 4000 ? [scheduled.mock.results[index]!.value] : [],
-      );
-      expect(forkTimers).toHaveLength(2);
-      cancelled.mockClear();
-      cleanup();
-      for (const timer of forkTimers) expect(cancelled).toHaveBeenCalledWith(timer);
+      await act(async () => vi.advanceTimersByTimeAsync(4_000));
+      expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PATCH')).toBe(false);
+      expect(canvas).toEqual(saved);
     } finally {
-      cleanup();
-      scheduled.mockRestore();
-      cancelled.mockRestore();
+      vi.useRealTimers();
     }
+
+    await renderCanvas();
+    expect(flowNodes().map((node) => node.getAttribute('data-id'))).toEqual(
+      saved.nodes.map((node) => node.id),
+    );
+    expect(flowEdges().map((edge) => edge.getAttribute('data-edge-id'))).toEqual(
+      saved.edges.map((edge) => edge.id),
+    );
   });
 
   it('修改图片不复制提示词或自动运行，手动生成后结果只写入新节点', async () => {
@@ -3173,7 +3279,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
       return structuredClone(persisted!);
     });
 
-    await user.click(within(source).getByRole('button', { name: '修改图片：reference.png' }));
+    await editSourceImage(user, source);
 
     const created = await waitFor(() => {
       const node = findNodeByLabel('修改 reference.png');
@@ -3234,7 +3340,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const source = findNodeByLabel('reference.png')!;
     await user.click(source);
     await fillSelectedPrompt(user, '换成夜景');
-    await user.click(within(source).getByRole('button', { name: '修改图片：reference.png' }));
+    await editSourceImage(user, source);
     await waitFor(() => expect(flowNodes()).toHaveLength(2));
     expect(screen.getAllByTestId('flow-edge')).toHaveLength(1);
 
@@ -3262,7 +3368,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     });
     await user.click(source);
     await fillSelectedPrompt(user, '第一次修改');
-    await user.click(within(source).getByRole('button', { name: '修改图片：reference.png' }));
+    await editSourceImage(user, source);
     const firstPosition = await waitFor(() => {
       const created = canvas.nodes.find((node) => node.data.imageEditSource);
       expect(created?.position).toBeDefined();
@@ -3273,7 +3379,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const sourceAfter = findNodeByLabel('reference.png')!;
     await user.click(sourceAfter);
     await fillSelectedPrompt(user, '第二次修改');
-    await user.click(within(sourceAfter).getByRole('button', { name: '修改图片：reference.png' }));
+    await editSourceImage(user, sourceAfter);
     await waitFor(() => expect(flowNodes()).toHaveLength(3));
     const secondPosition = await waitFor(() => {
       const created = canvas.nodes.filter((node) => node.data.imageEditSource);
@@ -3296,8 +3402,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     await addReferenceAsset(user);
     const source = findNodeByLabel('reference.png')!;
     const sourceId = source.getAttribute('data-id')!;
-    const editButton = within(source).getByRole('button', { name: '修改图片：reference.png' });
-    const editLabel = `修改 ${editButton.getAttribute('aria-label')!.replace(/^修改图片：/, '')}`;
+    const editLabel = '修改 reference.png';
     defaultNodeRunOverride = { status: 'failed', error: '供应商拒绝：内容不合规' };
     await user.click(source);
     await fillSelectedPrompt(user, '第一次尝试');
@@ -3306,7 +3411,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
       expect(persisted).toBeDefined();
       return structuredClone(persisted!);
     });
-    await user.click(editButton);
+    await editSourceImage(user, source);
     await waitFor(() => expect(flowNodes()).toHaveLength(3));
 
     const editNodeElement = await waitFor(() => {
@@ -3359,7 +3464,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const source = findNodeByLabel('reference.png')!;
     await user.click(source);
     await fillSelectedPrompt(user, '换成夜景');
-    await user.click(within(source).getByRole('button', { name: '修改图片：reference.png' }));
+    await editSourceImage(user, source);
     const editor = await screen.findByRole('region', { name: /图片修改设置$/ });
     expect(within(editor).getByRole('textbox', { name: '图片修改要求' })).toHaveValue('');
     expect(nodeRunRequestCounts.size).toBe(0);
@@ -3401,17 +3506,16 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
       'aria-label',
       '模型：普通图片模型 · default',
     );
-    expect(within(editor).getByRole('button', { name: '新节点' })).toBeEnabled();
-    expect(within(editor).getByRole('button', { name: '新节点' })).toHaveAttribute(
-      'title',
-      '把修改结果写到新节点',
-    );
-    await user.click(within(editor).getByRole('button', { name: '新节点' }));
+    const newNode = within(editor).getByRole('button', { name: '新节点' });
+    expect(newNode).toBeEnabled();
+    await user.click(newNode);
     await waitFor(() => {
       const child = canvas.nodes.find((node) => node.data.imageEditSource);
       expect(child).toBeDefined();
+      expect(child?.data.modelAlias).toBe('image-plain-model');
       expect(nodeRunRequestCounts.get(child!.id)).toBe(1);
     });
+    expect(nodeRunRequestCounts.get(source.getAttribute('data-id')!)).toBeUndefined();
   });
 
   it.each([true, false])('图片新节点清理旧参考图并检查剩余文字要求：%s', async (hasText) => {
@@ -3553,7 +3657,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
   });
   it('空画布的整理节点按钮不可用', async () => {
     const { user } = await renderCanvas();
-    expect(await editTool(user, '整理节点')).toBeDisabled();
+    expect(flowNodes()).toHaveLength(0);
     expect(await nodeTool(user, '整理画布节点')).toBeDisabled();
   });
 
@@ -3935,13 +4039,13 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
       original.nodes.map(({ position: _position, ...node }) => node),
     );
     expect(arranged.edges).toEqual(original.edges);
-    await user.click(await editTool(user, '整理节点'));
-    await user.click(await editTool(user, '撤销'));
+    fireEvent.click(await editTool(user, '整理节点'));
+    fireEvent.click(await editTool(user, '撤销'));
     await waitFor(() => expect(canvas.groups).toEqual(original.groups));
     expect(canvas.nodes).toEqual(original.nodes);
     expect(canvas.edges).toEqual(original.edges);
     expect(await editTool(user, '撤销')).toBeDisabled();
-    await user.click(await editTool(user, '重做'));
+    fireEvent.click(await editTool(user, '重做'));
     await waitFor(() => expect(canvas.groups).toEqual(arranged.groups));
     expect(canvas.nodes).toEqual(arranged.nodes);
     expect(canvas.edges).toEqual(original.edges);

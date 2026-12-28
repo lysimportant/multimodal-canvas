@@ -75,6 +75,36 @@ afterEach(() => {
 });
 
 describe('视频 Dialog 本地缓存', () => {
+  it('从普通素材切到生成视频直接申请原画，用户切换时才请求轻量版', async () => {
+    const requests: unknown[] = [];
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      requests.push(body);
+      return Response.json(
+        body.playback === 'preview'
+          ? { url: 'https://assets.example/light.mp4', playback: 'preview' }
+          : { url: 'https://assets.example/full.mp4', previewAvailable: true },
+      );
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const generated = { ...videoAsset('generated'), metadata: { generated: true } };
+    const view = render(
+      <AssetViewerDialog asset={videoAsset('upload')} open onOpenChange={vi.fn()} />,
+    );
+    const video = () => screen.getByRole('dialog').querySelector('video');
+    await waitFor(() => expect(video()).toHaveAttribute('src', 'https://assets.example/light.mp4'));
+    view.rerender(<AssetViewerDialog asset={generated} open onOpenChange={vi.fn()} />);
+    await waitFor(() => expect(video()).toHaveAttribute('src', 'https://assets.example/full.mp4'));
+    expect(requests).toEqual([{ version: 4, playback: 'preview' }, { version: 4 }]);
+    fireEvent.click(await screen.findByRole('button', { name: '切换轻量预览' }));
+    await waitFor(() => expect(video()).toHaveAttribute('src', 'https://assets.example/light.mp4'));
+    expect(requests).toEqual([
+      { version: 4, playback: 'preview' },
+      { version: 4 },
+      { version: 4, playback: 'preview' },
+    ]);
+  });
+
   it.each([20, 0])(
     '资源大小为 %i 时只流式播放，反复触发元数据和关闭后不额外读取整片',
     async (sizeBytes) => {
@@ -344,6 +374,119 @@ describe('画布视频轻量播放', () => {
 });
 
 describe('视频节点按需播放', () => {
+  it('键盘预授权未结束时点击复用请求，等待事件、真正播放和暂停分别更新提示', async () => {
+    let authorize!: (value: Response) => void;
+    const signed = new Promise<Response>((resolve) => {
+      authorize = resolve;
+    });
+    const grants: AbortSignal[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).endsWith('/access-url')) return new Response(null, { status: 404 });
+      grants.push(init!.signal!);
+      return signed;
+    });
+    const { container } = render(
+      <AssetPreview
+        asset={videoAsset('intent-shared')}
+        thumbnail
+        interactive
+        preferOriginalVideo
+        inlineVideoControls
+      />,
+    );
+    const video = container.querySelector('video')!;
+    const play = screen.getByRole('button', { name: '播放视频' });
+    act(() => play.focus());
+    await waitFor(() => expect(grants).toHaveLength(1));
+    expect(video).not.toHaveAttribute('src');
+    expect(screen.queryByRole('status')).toBeNull();
+    fireEvent.click(play);
+    fireEvent.click(play);
+    expect(screen.getByRole('status')).toHaveTextContent('正在加载视频');
+    await act(async () => authorize(Response.json({ url: 'https://assets.example/intent.mp4' })));
+    expect(grants).toHaveLength(1);
+    expect(grants[0].aborted).toBe(false);
+    expect(video.play).toHaveBeenCalledOnce();
+    expect(video).toHaveAttribute('src', 'https://assets.example/intent.mp4');
+    Object.defineProperty(video, 'paused', { configurable: true, value: false });
+    fireEvent.play(video);
+    expect(screen.getByRole('status')).toBeInTheDocument();
+    fireEvent.playing(video);
+    expect(screen.queryByRole('status')).toBeNull();
+    fireEvent.waiting(video);
+    expect(screen.getByRole('status')).toHaveTextContent('正在缓冲');
+    fireEvent.pause(video);
+    expect(screen.queryByRole('status')).toBeNull();
+  });
+
+  it.each([true, false])('代理恢复保留时间位置，暂停状态为 %s 时遵循原播放意图', async (paused) => {
+    const grants: unknown[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).endsWith('/access-url')) return new Response(null, { status: 404 });
+      const body = JSON.parse(String(init?.body));
+      grants.push(body);
+      return Response.json({
+        url: body.mode
+          ? 'https://assets.example/recovered.mp4'
+          : 'https://assets.example/original.mp4',
+      });
+    });
+    const { container } = render(
+      <AssetPreview
+        asset={videoAsset('retry-position-' + paused)}
+        thumbnail
+        interactive
+        preferOriginalVideo
+        inlineVideoControls
+      />,
+    );
+    const video = container.querySelector('video')!;
+    fireEvent.click(screen.getByRole('button', { name: '播放视频' }));
+    await waitFor(() =>
+      expect(video).toHaveAttribute('src', 'https://assets.example/original.mp4'),
+    );
+    fireEvent.play(video);
+    fireEvent.playing(video);
+    if (paused) fireEvent.pause(video);
+    video.currentTime = 12.5;
+    vi.mocked(video.play).mockClear();
+    fireEvent.error(video);
+    await waitFor(() =>
+      expect(video).toHaveAttribute('src', 'https://assets.example/recovered.mp4'),
+    );
+    video.currentTime = 0;
+    fireEvent.loadedMetadata(video);
+    expect(video.currentTime).toBe(12.5);
+    expect(video.play).toHaveBeenCalledTimes(paused ? 0 : 1);
+    expect(grants).toEqual([{ version: 4 }, { version: 4, mode: 'proxy' }]);
+  });
+
+  it('键盘离开后取消无人接手的预授权，不请求视频', async () => {
+    let signal: AbortSignal | undefined;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).endsWith('/access-url')) return new Response(null, { status: 404 });
+      signal = init!.signal!;
+      return new Promise<Response>((_, reject) => {
+        signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
+      });
+    });
+    const { container } = render(
+      <AssetPreview
+        asset={videoAsset('intent-aborted')}
+        thumbnail
+        interactive
+        preferOriginalVideo
+      />,
+    );
+    const play = screen.getByRole('button', { name: '播放视频' });
+    act(() => play.focus());
+    await waitFor(() => expect(signal?.aborted).toBe(false));
+    await act(async () => play.blur());
+    expect(signal?.aborted).toBe(true);
+    expect(container.querySelector('video')).not.toHaveAttribute('src');
+    expect(screen.queryByRole('status')).toBeNull();
+  });
+
   it('离屏不读取封面，封面缺失仍可播放，授权迟到不在后台播放', async () => {
     let notify!: (entries: Partial<IntersectionObserverEntry>[]) => void;
     vi.stubGlobal(

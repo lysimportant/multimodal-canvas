@@ -3,6 +3,67 @@
   width: 320px;
 }
 
+/* 外观菜单挂在手机抽屉内，给抽屉两侧各留出 16px。 */
+.mobile-workspace-menu .appearance-antd-popover {
+  max-width: calc(100% - 32px);
+}
+
+.theme-exposure,
+.theme-exposure label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--mc-text);
+  white-space: nowrap;
+}
+
+.theme-exposure {
+  border-top: 1px solid var(--mc-border);
+  margin-top: 10px;
+  padding-top: 10px;
+}
+
+.theme-exposure label,
+.theme-exposure input {
+  flex: 1;
+  min-width: 0;
+}
+
+.theme-exposure input[type='range'] {
+  accent-color: var(--mc-accent);
+  cursor: pointer;
+  height: 26px;
+  margin: 0;
+  padding: 0;
+  touch-action: pan-y;
+}
+
+.theme-exposure > span {
+  min-width: 34px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.theme-exposure button {
+  background: none;
+  border: 0;
+  color: var(--mc-accent-strong);
+  cursor: pointer;
+  padding: 5px 0;
+}
+
+.theme-exposure button:disabled {
+  color: var(--mc-text-faint);
+  cursor: default;
+}
+
+.settings-appearance-grid > .theme-exposure {
+  grid-column: 1 / -1;
+  margin-top: 0;
+}
+
 .appearance-antd-popover .ant-tabs-content {
   max-height: min(620px, calc(100vh - 100px));
   min-height: 0;

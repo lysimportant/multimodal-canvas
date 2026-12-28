@@ -153,11 +153,21 @@ async function finished(service: MemoryRunService, id: string): Promise<RunRecor
 }
 
 describe.each([false, true])('image output HTTP to provider (edit=%s)', (edit) => {
-  it.each(['1K', '2K', '4K'])(
-    'keeps unrestricted %s through save, run snapshot and provider request',
-    async (size) => {
+  it.each([
+    ['1K', '576x1024'],
+    ['2K', '1152x2048'],
+    ['4K', '2160x3840'],
+  ])(
+    'keeps unrestricted %s in the canvas and run snapshot and sends exact portrait pixels',
+    async (size, pixels) => {
       const parameters = { size, aspectRatio: '9:16' };
       const fixture = await setup(parameters, edit, '完全无限制-Z-Image');
+      const saved = await fixture.projectStore.getCanvas(fixture.project.id, {
+        ownerId: fixture.ownerId,
+      });
+      expect(saved?.nodes.find((node) => node.id === 'image-target')?.data.parameters).toEqual(
+        parameters,
+      );
       const response = await fixture.app.inject({
         method: 'POST',
         url: '/v1/nodes/image-target/runs',
@@ -173,8 +183,9 @@ describe.each([false, true])('image output HTTP to provider (edit=%s)', (edit) =
       const body = edit
         ? Object.fromEntries((init.body as FormData).entries())
         : JSON.parse(init.body as string);
-      expect(body).toMatchObject({ size, aspect_ratio: '9:16' });
-      expect(body).not.toHaveProperty('quality');
+      expect(body).toMatchObject({ model: '完全无限制-Z-Image', size: pixels });
+      for (const key of ['quality', 'resolution', 'aspectRatio', 'aspect_ratio', 'width', 'height'])
+        expect(body).not.toHaveProperty(key);
     },
   );
 

@@ -18,21 +18,8 @@
   border: 0;
   border-radius: 0;
   box-shadow: none;
-  max-height: min(320px, calc(100vh - 16px));
   position: static;
-  width: min(420px, calc(100vw - 16px));
   z-index: auto;
-}
-
-.resource-mention-picker-popover .resource-mention-picker-body {
-  min-height: 0;
-}
-
-/* 结果项包含名称和元信息，两行内容不能受通用按钮的固定高度裁切。 */
-.resource-mention-picker-popover .resource-mention-option.ui-button {
-  height: auto;
-  min-height: 42px;
-  padding: 5px 6px;
 }
 
 .resource-mention-hover-popover {

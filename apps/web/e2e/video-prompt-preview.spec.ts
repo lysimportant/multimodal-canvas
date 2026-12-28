@@ -3,6 +3,11 @@ import { canvasDocumentSchema } from '@multimodal-canvas/domain';
 
 test.use({ serviceWorkers: 'block' });
 
+const heroThumbnail = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  'base64',
+);
+
 for (const { width, channel } of [
   { width: 1440, channel: false },
   { width: 390, channel: false },
@@ -60,6 +65,7 @@ for (const { width, channel } of [
       issuer: 'https://synthetic.test',
       externalUserId: 'synthetic-user',
       status: 'active',
+      credits: 1250,
       groups: [
         { group: 'test', status: 'active', credentialId: model.credentialId, modelCount: 1 },
       ],
@@ -154,6 +160,12 @@ for (const { width, channel } of [
       if (path === '/v1/settings/ai')
         return json({ settings: { defaultModels: {}, timeoutMs: 900000 }, resolvedDefaults: {} });
       if (path === '/v1/assets') return json({ assets: [], total: 0, page: 1, pageSize: 50 });
+      if (
+        path === '/v1/assets/hero/versions/1/derivatives/thumbnail' &&
+        method === 'GET' &&
+        !url.search
+      )
+        return route.fulfill({ contentType: 'image/png', body: heroThumbnail });
       if (path.endsWith('/request-prompts')) return json({ records: [] });
       unexpected.push(method + ' ' + path);
       return route.abort();
@@ -176,7 +188,13 @@ for (const { width, channel } of [
     const generate = composer.getByRole('button', { name: '生成', exact: true });
     const price = generate.locator('.node-quick-editor-run-price');
     await expect(price).toBeVisible();
-    await expect(price).toHaveText('450 积分');
+    await expect(price).toHaveText('4.50 元');
+    if (width === 1440) {
+      const balance = page.getByRole('button', { name: /余额 12.50 元，切换为积分/ });
+      await balance.click();
+      await expect(price).toHaveText('450 积分');
+      await expect(page.getByRole('button', { name: /余额 1,250 积分，切换为元/ })).toBeVisible();
+    }
     await expect(generate.locator('.lucide-sparkles')).toBeVisible();
     await expect(generate.getByText('生成', { exact: true })).toBeVisible();
     const count = page.locator('.node-quick-editor-prompt-count');
@@ -228,11 +246,14 @@ for (const { width, channel } of [
     await openEditor();
     await expect.poll(() => syncCount).toBe(2);
     if (width === 1440 && !channel) {
+      await expect(price).toHaveText('450 积分');
       await page.getByRole('button', { name: '媒体参数', exact: true }).click();
       const duration = page.getByLabel('自定义时长（秒）');
       await duration.fill('12');
       await expect(price).toHaveText('180 积分');
       await duration.press('Escape');
+      await page.getByRole('button', { name: /余额 1,250 积分，切换为元/ }).click();
+      await expect(price).toHaveText('1.80 元');
       const prompt = page.getByRole('textbox', { name: '提示词', exact: true });
       await prompt.press('Control+End');
       await page.keyboard.insertText('镜头拉远🎬');

@@ -47,11 +47,57 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   clearAuthSession();
   vi.unstubAllGlobals();
 });
 
 describe('AssetPreview 签名请求共享', () => {
+  it('慢请求继续读取，手动重载只重新申请同一张图片，不使用迟到的旧签名', async () => {
+    vi.useFakeTimers();
+    const pending = pendingResponse();
+    const fetch = vi
+      .fn()
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(signedUrl('new'));
+    vi.stubGlobal('fetch', fetch);
+    render(<AssetPreview asset={asset} mode="content" />);
+    await act(async () => vi.advanceTimersByTimeAsync(8_000));
+    expect(screen.getByRole('status')).toHaveTextContent('图片仍在加载');
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0][1].signal.aborted).toBe(false);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '重新加载预览' }));
+    });
+    await act(async () => pending.resolve(signedUrl('late')));
+    expect(screen.getByRole('img')).toHaveAttribute('src', 'https://assets.example/new.png');
+    expect(fetch).toHaveBeenCalledTimes(2);
+    for (const [url, init] of fetch.mock.calls) {
+      expect(url).toMatch(/\/v1\/assets\/access-url-preview\/access-url$/);
+      expect(JSON.parse(init.body)).toEqual({ version: 2 });
+    }
+  });
+
+  it('签名正文停滞会结束等待，重新加载不复用失败请求', async () => {
+    vi.useFakeTimers();
+    const json = vi.fn().mockReturnValue(new Promise(() => {}));
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, json })
+      .mockResolvedValueOnce(signedUrl('retry'));
+    vi.stubGlobal('fetch', fetch);
+    render(<AssetPreview asset={asset} mode="content" />);
+    await act(async () => vi.advanceTimersByTimeAsync(45_000));
+    expect(json).toHaveBeenCalledOnce();
+    expect(fetch.mock.calls[0][1].signal.aborted).toBe(true);
+    expect(screen.getByRole('alert')).toHaveTextContent('产物访问授权超时');
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '重新加载' }));
+    });
+    expect(screen.getByRole('img')).toHaveAttribute('src', 'https://assets.example/retry.png');
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it('卡片、内联和悬浮预览同时挂载只授权一次，保持精确版本和 Cookie 请求', async () => {
     const pending = pendingResponse();
     const fetch = vi.fn().mockReturnValue(pending.promise);

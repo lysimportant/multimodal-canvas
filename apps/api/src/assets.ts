@@ -18,6 +18,7 @@ import { PrismaClient, Prisma } from '@prisma/client';
 import type { Asset, AssetStatus, MediaType } from '@multimodal-canvas/domain';
 import type { AssetByteRange } from './asset-shares';
 import type { LocalUploadVolume } from './local-uploads';
+import type { ResultMediaCache } from './result-media-cache';
 import {
   isGeneratedAsset,
   isGeneratedAssetExpired,
@@ -33,13 +34,15 @@ export type AssetEvictionResult = { evicted: number; bytes: number };
 export type AssetContentSource = {
   /** 完整对象的实际长度，单位为字节。 */
   sizeBytes: number;
+  /** 优先使用 Worker 已完成的本地归档，未命中时走原存储。 */
+  cached?: true;
   /** 打开完整对象或闭区间内容流；对象已删除时返回 undefined，传输错误抛出。 */
   open(range?: AssetByteRange): Promise<Readable | undefined>;
 };
 
 /** The same verified version key backs both direct and ranged proxy playback. */
 export type VideoPreviewSource = AssetContentSource & {
-  sign?: (expiresIn: number) => Promise<string>;
+  sign?: (expiresIn: number) => Promise<string | undefined>;
 };
 
 type BlobDeleteFailure = { key: string; error: unknown };
@@ -514,7 +517,16 @@ export type AssetDeletionTarget = {
 };
 
 /** 指定源文件、固定版本或派生文件；version 与 derivative 不能同时提供。 */
-export type AssetContentSelector = { version?: number; derivative?: string };
+export type AssetContentSelector = {
+  version?: number;
+  derivative?: string;
+  /** 当前原件检查成功时回传该对象键，供同次请求的固定版检查复用。 */
+  onExistingCurrentContent?: (contentKey: string) => void;
+  /** 同次鉴权请求中已确认存在的当前原件键。 */
+  checkedCurrentContentKey?: string;
+  /** 内置存储可在固定版对象确认存在后回传同一条授权记录。 */
+  onExistingVersion?: (version: AssetVersionRecord) => void;
+};
 
 /**
  * 资源索引查询条件。`list` 仍返回数组以兼容旧调用；分页参数只在
@@ -1310,6 +1322,7 @@ export class MemoryAssetStore implements AssetStore {
 export type PrismaAssetStoreOptions = {
   localUploads?: LocalUploadVolume;
   blobStore?: BlobStore;
+  resultMediaCache?: ResultMediaCache;
   /** 删除资产时一并清理的辅助对象存储（例如配置 R2 时同步删除本地遗留副本）。 */
   secondaryBlobStores?: readonly BlobDeletionStore[];
   projectId?: string;
@@ -1322,6 +1335,7 @@ export type PrismaAssetStoreOptions = {
 export class PrismaAssetStore implements AssetStore {
   private readonly localUploads?: LocalUploadVolume;
   private readonly blobStore: BlobStore;
+  private readonly resultMediaCache?: ResultMediaCache;
   private readonly secondaryBlobStores: readonly BlobDeletionStore[];
   private readonly projectId?: string;
   private readonly ownerId?: string;
@@ -1350,6 +1364,7 @@ export class PrismaAssetStore implements AssetStore {
       ? { blobStore: optionsOrBlobStore }
       : optionsOrBlobStore;
     this.localUploads = options.localUploads;
+    this.resultMediaCache = options.resultMediaCache;
     const primary = options.blobStore ?? new MemoryBlobStore();
     this.blobStore = this.localUploads?.readThrough(primary) ?? primary;
     this.secondaryBlobStores = [
@@ -1363,7 +1378,7 @@ export class PrismaAssetStore implements AssetStore {
   }
 
   /**
-   * 自动清除已超过 72 小时的非管理员生成资源（管理员、上传与无主历史资源绝不删除）。
+   * 自动清除到期的非管理员生成资源，默认保留 21 天（管理员、上传与无主历史资源绝不删除）。
    * 单条删除失败计入 failed，不中断其余到期项清理。
    */
   async expireGeneratedAssets(now = Date.now()): Promise<AssetExpirationResult> {
@@ -1696,13 +1711,14 @@ export class PrismaAssetStore implements AssetStore {
       where: { id, ...this.scopeWhere(scope) },
       select: {
         contentKey: true,
+        sizeBytes: true,
         metadata: true,
         createdAt: true,
         owner: { select: { role: true } },
       },
     });
     if (!row || isExpiredPrismaRow(row)) return undefined;
-    return this.blobContentSource(row.contentKey);
+    return this.blobContentSource(row.contentKey, Number(row.sizeBytes));
   }
 
   /**
@@ -1730,6 +1746,20 @@ export class PrismaAssetStore implements AssetStore {
     scope: AssetScope = {},
   ): Promise<boolean> {
     if (selector.version !== undefined && selector.derivative !== undefined) return false;
+    if (selector.version !== undefined && selector.onExistingVersion) {
+      const version = await this.prisma.assetVersion.findFirst({
+        where: { assetId: id, version: selector.version, asset: this.scopeWhere(scope) },
+      });
+      if (!version) return false;
+      if (
+        version.contentKey !== selector.checkedCurrentContentKey &&
+        !(await this.blobExists(version.contentKey))
+      ) {
+        return false;
+      }
+      selector.onExistingVersion(mapVersion(version));
+      return true;
+    }
     const asset = await this.prisma.asset.findFirst({
       where: { id, ...this.scopeWhere(scope) },
       select: { contentKey: true, metadata: true },
@@ -1751,7 +1781,9 @@ export class PrismaAssetStore implements AssetStore {
       }
       return false;
     }
-    return this.blobExists(asset.contentKey);
+    const exists = await this.blobExists(asset.contentKey);
+    if (exists) selector.onExistingCurrentContent?.(asset.contentKey);
+    return exists;
   }
 
   async delete(id: string, scope: AssetScope = {}): Promise<boolean> {
@@ -1914,20 +1946,22 @@ export class PrismaAssetStore implements AssetStore {
   ): Promise<StoredAssetDerivative | undefined> {
     if (!isSafeDerivativeKind(kind)) return undefined;
     const metadata = asRecord(rawMetadata);
-    const descriptor = asRecord(metadata?.derivatives)?.[kind];
-    if (!asRecord(descriptor)?.mimeType) return undefined;
+    const descriptor = asRecord(asRecord(metadata?.derivatives)?.[kind]);
+    if (!descriptor?.mimeType) return undefined;
     for (const key of this.derivativeReadKeys(contentKey, kind)) {
-      const content = await this.blobStore.get(key);
+      const cached =
+        typeof descriptor.sizeBytes === 'number' && typeof descriptor.sha256 === 'string'
+          ? await this.resultMediaCache?.derivative(key, descriptor.sizeBytes, descriptor.sha256)
+          : undefined;
+      const content = cached ?? (await this.blobStore.get(key));
       if (content === undefined) continue;
       return {
         kind,
-        mimeType: String(asRecord(descriptor)?.mimeType),
+        mimeType: String(descriptor.mimeType),
         sizeBytes: content.byteLength,
-        sha256: sha256(content),
+        sha256: cached ? String(descriptor.sha256) : sha256(content),
         content,
-        ...(typeof asRecord(descriptor)?.generator === 'string'
-          ? { generator: String(asRecord(descriptor)?.generator) }
-          : {}),
+        ...(typeof descriptor.generator === 'string' ? { generator: descriptor.generator } : {}),
       };
     }
     return undefined;
@@ -2120,9 +2154,9 @@ export class PrismaAssetStore implements AssetStore {
     if (!asset || isExpiredPrismaRow(asset)) return undefined;
     const row = await this.prisma.assetVersion.findFirst({
       where: { assetId, version },
-      select: { contentKey: true },
+      select: { contentKey: true, sizeBytes: true },
     });
-    return row ? this.blobContentSource(row.contentKey) : undefined;
+    return row ? this.blobContentSource(row.contentKey, Number(row.sizeBytes)) : undefined;
   }
 
   /** Never use current derivatives for a frozen version, or buffer a video to sign it. */
@@ -2161,21 +2195,49 @@ export class PrismaAssetStore implements AssetStore {
     )
       return undefined;
     const key = this.derivativeKey(row.contentKey, 'preview');
-    const source = await this.blobContentSource(key);
+    const source = await this.blobContentSource(key, preview.sizeBytes);
     if (!source || source.sizeBytes !== preview.sizeBytes) return undefined;
     return {
       ...source,
       ...(this.blobStore.createPresignedGetUrl
         ? {
-            sign: (expiresIn: number) =>
-              this.blobStore.createPresignedGetUrl!(key, { expiresIn, contentType: 'video/mp4' }),
+            sign: async (expiresIn: number) => {
+              if (
+                source.cached &&
+                (await this.blobStore.head?.(key))?.sizeBytes !== source.sizeBytes
+              ) {
+                return undefined;
+              }
+              return this.blobStore.createPresignedGetUrl!(key, {
+                expiresIn,
+                contentType: 'video/mp4',
+              });
+            },
           }
         : {}),
     };
   }
 
   /** 查询选定对象的长度并延迟打开流；旧 BlobStore 沿用完整 Buffer，存储错误不回退。 */
-  private async blobContentSource(key: string): Promise<AssetContentSource | undefined> {
+  private async blobContentSource(
+    key: string,
+    expectedCachedSize?: number,
+  ): Promise<AssetContentSource | undefined> {
+    if (expectedCachedSize !== undefined && this.resultMediaCache) {
+      const cached = await this.resultMediaCache.contentSource(key, expectedCachedSize);
+      if (cached) {
+        return {
+          sizeBytes: cached.sizeBytes,
+          cached: true,
+          open: async (range) => {
+            const stream = await cached.open(range);
+            if (stream) return stream;
+            const source = await this.blobContentSource(key);
+            return source?.sizeBytes === cached.sizeBytes ? source.open(range) : undefined;
+          },
+        };
+      }
+    }
     if (this.blobStore.head && this.blobStore.open) {
       const info = await this.blobStore.head(key);
       return info

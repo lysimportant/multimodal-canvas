@@ -28,6 +28,13 @@
   outline: none;
 }
 
+/* 授权和重试期间也给波形播放器预留相同高度，避免资源回显后节点跳动。 */
+.react-flow__node-audio:has(
+  > .flow-asset-node[data-media-type='audio'] > .flow-node-preview .artifact-preview-state
+) {
+  height: 72px !important;
+}
+
 .react-flow__node-audio:has(> .flow-asset-node[data-media-type='audio'] .audio-waveform) {
   height: auto !important;
 }

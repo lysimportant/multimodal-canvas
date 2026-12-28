@@ -230,10 +230,17 @@ describe('SettingsPanel', () => {
     const overview = screen.getByRole('tab', { name: 'New API 账号' });
     const defaults = screen.getByRole('tab', { name: '节点默认' });
     const appearance = screen.getByRole('tab', { name: '画布外观' });
+    const videoCache = screen.getByRole('tab', { name: '视频缓存' });
 
     const interaction = userEvent.setup();
     overview.focus();
     await interaction.keyboard('{End}');
+    await waitFor(() => expect(videoCache).toHaveFocus());
+    expect(videoCache).toHaveAttribute('aria-selected', 'false');
+    await interaction.keyboard('{Enter}');
+    expect(videoCache).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tabpanel')).toHaveAccessibleName(/视频缓存$/);
+    await interaction.keyboard('{ArrowUp}');
     await waitFor(() => expect(appearance).toHaveFocus());
     expect(appearance).toHaveAttribute('aria-selected', 'false');
     await interaction.keyboard('{Enter}');

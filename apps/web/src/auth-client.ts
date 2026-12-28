@@ -203,6 +203,49 @@ function withAuthHeaders(init?: RequestInit): RequestInit {
   return { ...init, headers, credentials: init?.credentials ?? 'include' };
 }
 
+/** FormData 上传使用 XHR 获取字节进度，仍由 apiFetch 统一续期、取消及处理 401。 */
+function postFormWithProgress(
+  url: URL,
+  body: FormData,
+  headers: HeadersInit | undefined,
+  signal: AbortSignal,
+  onProgress: (fraction: number) => void,
+): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
+    const request = new XMLHttpRequest();
+    request.open('POST', url.href);
+    request.withCredentials = true;
+    new Headers(headers).forEach((value, key) => request.setRequestHeader(key, value));
+    request.upload.onprogress = (event) => {
+      if (event.lengthComputable && event.total > 0) onProgress(event.loaded / event.total);
+    };
+    const abort = () => request.abort();
+    request.onabort = () => reject(signal.reason ?? new DOMException('上传已取消', 'AbortError'));
+    request.onerror = () => reject(new Error('上传请求失败，请检查网络'));
+    request.onload = () => {
+      const responseHeaders = new Headers();
+      for (const line of request.getAllResponseHeaders().split(/\r?\n/)) {
+        const match = /^(content-type|x-server-time):\s*(.+)$/i.exec(line);
+        if (match) responseHeaders.set(match[1], match[2]);
+      }
+      if (request.status < 200 || request.status > 599) {
+        reject(new Error('上传请求未收到有效响应'));
+        return;
+      }
+      resolve(
+        new Response([204, 205, 304].includes(request.status) ? null : request.responseText, {
+          status: request.status,
+          headers: responseHeaders,
+        }),
+      );
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    request.onloadend = () => signal.removeEventListener('abort', abort);
+    request.send(body);
+  });
+}
+
 /** Keep HTTP failures recognizable without persisting arbitrary response bodies. */
 async function responseErrorLogDetails(response: Response): Promise<{
   errorCode?: string;
@@ -323,6 +366,8 @@ export async function apiFetch(
     skipUnauthorized?: boolean;
     /** 发起操作时的 getAuthSessionGeneration()；正常令牌续期不改变此代次。 */
     expectedAuthGeneration?: number;
+    /** 只用于项目文件的 multipart POST，按实际传输字节报告 0 至 1 的进度。 */
+    onUploadProgress?: (fraction: number) => void;
     /** 可选画布操作身份，用来把用户触发与实际请求及返回状态关联起来。 */
     logContext?: {
       requestId?: string;
@@ -395,10 +440,19 @@ export async function apiFetch(
     inFlightRequests.add(controller);
     let response: Response;
     try {
-      response = await fetch(input, {
-        ...requestInit,
-        signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
-      });
+      const requestSignal = signal
+        ? AbortSignal.any([signal, controller.signal])
+        : controller.signal;
+      response =
+        options.onUploadProgress && method === 'POST' && requestInit.body instanceof FormData
+          ? await postFormWithProgress(
+              requestUrl,
+              requestInit.body,
+              requestInit.headers,
+              requestSignal,
+              options.onUploadProgress,
+            )
+          : await fetch(input, { ...requestInit, signal: requestSignal });
     } catch (error) {
       const errorType = error instanceof Error ? error.name : 'UnknownError';
       const shouldLogFailure = Boolean(requestId) || errorType !== 'AbortError';

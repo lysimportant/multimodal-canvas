@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Asset } from '@multimodal-canvas/domain';
 import { clearAuthSession, persistAuthSession } from '../auth-client';
+import { nodeDownloadFilename } from '../export-utils';
 import { fetchNodeAssetDownload } from './node-asset-download';
 
 it('压缩下载在响应大小超限时中止，未声明长度也受限', async () => {
@@ -92,6 +93,42 @@ describe('节点媒体下载', () => {
     expect(result.blob.size).toBe(5);
     expect(result.blob.type).toBe('video/mp4');
   });
+
+  it.each([
+    { mediaType: 'text', mimeType: 'text/plain', responseMime: '', extension: 'txt' },
+    {
+      mediaType: 'audio',
+      mimeType: 'audio/mpeg',
+      responseMime: 'application/octet-stream',
+      extension: 'mp3',
+    },
+  ] as const)(
+    '响应类型不可用时使用 $mediaType 素材 MIME 命名节点下载',
+    async ({ mediaType, mimeType, responseMime, extension }) => {
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(new Uint8Array([1, 2, 3]), {
+          headers: {
+            'content-disposition': 'attachment; filename="original.bin"',
+            ...(responseMime ? { 'content-type': responseMime } : {}),
+          },
+        }),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+      const result = await fetchNodeAssetDownload(makeAsset({ mediaType, mimeType }));
+
+      expect(result.blob.type).toBe(responseMime);
+      expect(result.mimeType).toBe(mimeType);
+      expect(result.filename).toBe('original.bin');
+      expect(
+        nodeDownloadFilename(
+          result.filename,
+          result.blob.type,
+          { label: '当前名称' },
+          result.mimeType,
+        ),
+      ).toBe(`当前名称.${extension}`);
+    },
+  );
 
   it.each([
     'https://cdn.example/result.png?signature=synthetic',
@@ -388,5 +425,403 @@ describe('固定第 1 版 OSS 原件下载', () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0][0]).toBe(`http://localhost:3000${asset.contentUrl}`);
+  });
+});
+
+describe('固定版本视频原件下载', () => {
+  const sourceUrl = 'https://media.example.com/source.mp4?ticket=synthetic';
+  const versionPath = fixedPath;
+  const video = fixedAsset({
+    mediaType: 'video',
+    mimeType: 'video/mp4',
+    latestVersion: 4,
+    name: '节点视频',
+    contentUrl: versionPath,
+  });
+  const videoUrl = `http://localhost:3000${versionPath}`;
+
+  function grant(overrides: Record<string, unknown> = {}) {
+    return Response.json({
+      url: sourceUrl,
+      source: 'upstream',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      ...overrides,
+    });
+  }
+
+  function streamedVideo(contentLength?: string, failAfterChunk = false) {
+    let index = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (index === 0) controller.enqueue(new Uint8Array([1, 2]));
+        else if (failAfterChunk) controller.error(new TypeError(sourceUrl));
+        else if (index === 1) controller.enqueue(new Uint8Array([3, 4, 5]));
+        else controller.close();
+        index++;
+      },
+    });
+    return new Response(stream, {
+      headers: {
+        'content-type': 'video/mp4',
+        ...(contentLength ? { 'content-length': contentLength } : {}),
+      },
+    });
+  }
+
+  it('只授权节点显示的版本，并分块报告上游原件进度', async () => {
+    signIn();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(grant())
+      .mockResolvedValueOnce(streamedVideo('5'));
+    vi.stubGlobal('fetch', fetchMock);
+    const onProgress = vi.fn();
+
+    const result = await fetchNodeAssetDownload(video, undefined, undefined, onProgress);
+
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([accessUrl, sourceUrl]);
+    const [, grantInit] = fetchMock.mock.calls[0];
+    const [, sourceInit] = fetchMock.mock.calls[1];
+    expect(JSON.parse(grantInit.body)).toEqual({ version: 1 });
+    expect(grantInit.credentials).toBe('include');
+    expect(sourceInit).toMatchObject({
+      credentials: 'omit',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
+    });
+    expect(new Headers(sourceInit.headers).has('authorization')).toBe(false);
+    expect(onProgress.mock.calls).toEqual([
+      [0, 5],
+      [2, 5],
+      [5, 5],
+    ]);
+    expect(result.filename).toBe('节点视频.mp4');
+    expect(result.blob.size).toBe(5);
+  });
+
+  it.each([
+    { source: undefined },
+    { expiresAt: new Date(0).toISOString() },
+    { expiresAt: 'invalid date' },
+    { url: sourceUrl.replace('https:', 'http:') },
+    { url: 'https://localhost./source.mp4' },
+    { url: 'https://media.local/source.mp4' },
+    { url: 'https://0x7f000001/source.mp4' },
+    { url: 'https://[::ffff:7f00:1]/source.mp4' },
+    { url: 'https://synthetic:synthetic@media.example.com/source.mp4' },
+    { url: 'https://media.example.com:8443/source.mp4' },
+  ])('未标记、过期或不安全的授权回退固定版本', async (overrides) => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(grant(overrides))
+      .mockResolvedValueOnce(streamedVideo());
+    vi.stubGlobal('fetch', fetchMock);
+    const onProgress = vi.fn();
+
+    const { blob } = await fetchNodeAssetDownload(video, undefined, undefined, onProgress);
+
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([accessUrl, videoUrl]);
+    expect(onProgress.mock.calls).toEqual([
+      [0, undefined],
+      [2, undefined],
+      [5, undefined],
+    ]);
+    expect(blob.size).toBe(5);
+  });
+
+  it.each([
+    { declared: 5, fails: true },
+    { declared: 8, fails: false },
+  ])('失败或截短的响应以同一个版本重新读取，进度从零开始', async ({ declared, fails }) => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(grant())
+      .mockResolvedValueOnce(streamedVideo(String(declared), fails))
+      .mockResolvedValueOnce(streamedVideo('5'));
+    vi.stubGlobal('fetch', fetchMock);
+    const onProgress = vi.fn();
+
+    const { blob } = await fetchNodeAssetDownload(video, undefined, undefined, onProgress);
+
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([accessUrl, sourceUrl, videoUrl]);
+    expect(onProgress.mock.calls.filter(([received]) => received === 0)).toEqual([
+      [0, declared],
+      [0, 5],
+    ]);
+    expect(onProgress).toHaveBeenLastCalledWith(5, 5);
+    expect(blob.size).toBe(5);
+  });
+
+  it('上游返回成功但和固定版归档长度不同，重新读取本站原件', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(grant())
+      .mockResolvedValueOnce(streamedVideo('5'))
+      .mockResolvedValueOnce(new Response('source', { headers: { 'content-type': 'video/mp4' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const { blob } = await fetchNodeAssetDownload({ ...video, latestVersion: 1, sizeBytes: 6 });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([accessUrl, sourceUrl, videoUrl]);
+    expect(blob.size).toBe(6);
+  });
+
+  it('跨域或网络失败时不传播上游临时地址', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(grant())
+      .mockRejectedValueOnce(new TypeError(sourceUrl))
+      .mockResolvedValueOnce(new Response(null, { status: 502 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const error = await fetchNodeAssetDownload(video).catch((reason: unknown) => reason);
+    expect(error).toMatchObject({ message: '下载失败（502），请重试' });
+    expect((error as Error).cause).toBeUndefined();
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([accessUrl, sourceUrl, videoUrl]);
+  });
+
+  it.each([401, 403])('上游提前失效 %s 后由本站独立复核原件权限', async (status) => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(grant())
+      .mockResolvedValueOnce(new Response(sourceUrl, { status }))
+      .mockResolvedValueOnce(streamedVideo('5'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    expect((await fetchNodeAssetDownload(video)).blob.size).toBe(5);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([accessUrl, sourceUrl, videoUrl]);
+  });
+
+  it.each([403, 404, 410])('上游 %s 后跳过同一个失效地址，换新地址立即使用', async (status) => {
+    const fresh = 'https://media.example.com/reissued.mp4';
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(grant())
+      .mockResolvedValueOnce(new Response(null, { status }))
+      .mockResolvedValueOnce(streamedVideo('5'))
+      .mockResolvedValueOnce(grant())
+      .mockResolvedValueOnce(streamedVideo('5'))
+      .mockResolvedValueOnce(grant({ url: fresh }))
+      .mockResolvedValueOnce(streamedVideo('5'));
+    vi.stubGlobal('fetch', fetchMock);
+    for (let i = 0; i < 3; i++) expect((await fetchNodeAssetDownload(video)).blob.size).toBe(5);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      accessUrl,
+      sourceUrl,
+      videoUrl,
+      accessUrl,
+      videoUrl,
+      accessUrl,
+      fresh,
+    ]);
+  });
+
+  it('暂时失败的上游冷却后可再次读取', async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(grant())
+        .mockResolvedValueOnce(new Response(null, { status: 503 }))
+        .mockResolvedValueOnce(streamedVideo('5'))
+        .mockResolvedValueOnce(grant())
+        .mockResolvedValueOnce(streamedVideo('5'));
+      vi.stubGlobal('fetch', fetchMock);
+      await fetchNodeAssetDownload(video);
+      await fetchNodeAssetDownload(video);
+      await vi.advanceTimersByTimeAsync(61_000);
+      fetchMock.mockResolvedValueOnce(grant()).mockResolvedValueOnce(streamedVideo('5'));
+      await fetchNodeAssetDownload(video);
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+        accessUrl,
+        sourceUrl,
+        videoUrl,
+        accessUrl,
+        videoUrl,
+        accessUrl,
+        sourceUrl,
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([401, 403])('本站授权拒绝 %s 时终止，不访问 CDN 或原件', async (status) => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(new Response(null, { status }));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(fetchNodeAssetDownload(video)).rejects.toThrow(`下载失败（${status}）`);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([accessUrl]);
+  });
+
+  it('主动取消正在读取的上游流，也不启动回退', async () => {
+    const abort = new AbortController();
+    const reason = new DOMException('用户取消', 'AbortError');
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(grant())
+      .mockResolvedValueOnce(streamedVideo('5'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      fetchNodeAssetDownload(video, abort.signal, undefined, (received) => {
+        if (received > 0) abort.abort(reason);
+      }),
+    ).rejects.toBe(reason);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([accessUrl, sourceUrl]);
+  });
+
+  it('本站授权耗时不计入上游等待，收到响应头前仅等待 3 秒', async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchMock = vi
+        .fn()
+        .mockImplementationOnce(
+          () => new Promise<Response>((resolve) => setTimeout(() => resolve(grant()), 4_000)),
+        )
+        .mockImplementationOnce(() => new Promise<Response>(() => {}))
+        .mockResolvedValueOnce(streamedVideo('5'));
+      vi.stubGlobal('fetch', fetchMock);
+      const result = fetchNodeAssetDownload(video);
+
+      await vi.advanceTimersByTimeAsync(3_999);
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([accessUrl]);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([accessUrl, sourceUrl]);
+      expect(fetchMock.mock.calls[1][1].signal.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await result).blob.size).toBe(5);
+      expect(fetchMock.mock.calls[1][1].signal.aborted).toBe(true);
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([accessUrl, sourceUrl, videoUrl]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('响应头、零进度和空分块不延长上游首字节等待', async () => {
+    vi.useFakeTimers();
+    try {
+      const cancel = vi.fn();
+      const empty = new Response(
+        new ReadableStream({
+          start: (controller) => controller.enqueue(new Uint8Array(0)),
+          cancel,
+        }),
+        { headers: { 'content-type': 'video/mp4', 'content-length': '5' } },
+      );
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(grant())
+        .mockImplementationOnce(
+          () => new Promise<Response>((resolve) => setTimeout(() => resolve(empty), 2_500)),
+        )
+        .mockResolvedValueOnce(streamedVideo('5'));
+      vi.stubGlobal('fetch', fetchMock);
+      const progress = vi.fn();
+      const result = fetchNodeAssetDownload(video, undefined, undefined, progress);
+
+      await vi.advanceTimersByTimeAsync(2_999);
+      expect(progress.mock.calls).toEqual([[0, 5]]);
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([accessUrl, sourceUrl]);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await result).blob.size).toBe(5);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([accessUrl, sourceUrl, videoUrl]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('首块到达后，只要每段空闲少于 15 秒就继续原下载', async () => {
+    vi.useFakeTimers();
+    try {
+      let stream!: ReadableStreamDefaultController<Uint8Array>;
+      const upstream = new Response(
+        new ReadableStream<Uint8Array>({ start: (controller) => (stream = controller) }),
+        { headers: { 'content-type': 'video/mp4', 'content-length': '5' } },
+      );
+      const fetchMock = vi.fn().mockResolvedValueOnce(grant()).mockResolvedValueOnce(upstream);
+      vi.stubGlobal('fetch', fetchMock);
+      const progress = vi.fn();
+      const result = fetchNodeAssetDownload(video, undefined, undefined, progress);
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      stream.enqueue(new Uint8Array([1]));
+      await vi.advanceTimersByTimeAsync(14_000);
+      expect(progress).toHaveBeenLastCalledWith(1, 5);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      stream.enqueue(new Uint8Array([2]));
+      await vi.advanceTimersByTimeAsync(14_000);
+      expect(progress).toHaveBeenLastCalledWith(2, 5);
+      stream.enqueue(new Uint8Array([3, 4, 5]));
+      stream.close();
+
+      expect((await result).blob.size).toBe(5);
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([accessUrl, sourceUrl]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('首块到达后正文空闲 15 秒，中止该流并回退固定版本一次', async () => {
+    vi.useFakeTimers();
+    try {
+      const cancel = vi.fn();
+      const stalled = new Response(
+        new ReadableStream({
+          start: (controller) => controller.enqueue(new Uint8Array([1])),
+          cancel,
+        }),
+        { headers: { 'content-type': 'video/mp4' } },
+      );
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(grant())
+        .mockResolvedValueOnce(stalled)
+        .mockResolvedValueOnce(streamedVideo('5'));
+      vi.stubGlobal('fetch', fetchMock);
+      const result = fetchNodeAssetDownload(video);
+
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([accessUrl, sourceUrl]);
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect((await result).blob.size).toBe(5);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([accessUrl, sourceUrl, videoUrl]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('首字节等待中主动取消，不启动同版回退', async () => {
+    vi.useFakeTimers();
+    try {
+      const abort = new AbortController();
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(grant())
+        .mockImplementationOnce(() => new Promise<Response>(() => {}));
+      vi.stubGlobal('fetch', fetchMock);
+      const canceled = expect(fetchNodeAssetDownload(video, abort.signal)).rejects.toBeInstanceOf(
+        DOMException,
+      );
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      abort.abort();
+      await canceled;
+      await vi.advanceTimersByTimeAsync(3_000);
+
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([accessUrl, sourceUrl]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('有处理大小限制的视频下载只读原固定版本 API', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(streamedVideo('5'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(fetchNodeAssetDownload(video, undefined, 4)).rejects.toThrow('视频过大');
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([videoUrl]);
   });
 });

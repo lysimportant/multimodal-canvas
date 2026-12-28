@@ -245,6 +245,7 @@ async function installFixture(
   baseURL: string | undefined,
   scenario: Scenario,
   uploadFiles = [localReference],
+  projectMultipart = false,
 ) {
   if (!baseURL || !['127.0.0.1', 'localhost'].includes(new URL(baseURL).hostname)) {
     throw new Error('PC 资源验收只允许本机隔离 Web');
@@ -335,7 +336,10 @@ async function installFixture(
     if (path === `/v1/projects/${project.id}/canvas` && ['GET', 'PATCH'].includes(method)) {
       if (method === 'PATCH')
         canvas = canvasDocumentSchema.parse({ ...body!, revision: canvas.revision + 1 });
-      return json(route, { canvas });
+      return json(route, {
+        canvas,
+        ...(projectMultipart && method === 'GET' ? { imageUploadMode: 'project-multipart' } : {}),
+      });
     }
     if (method === 'GET' && path === `/v1/projects/${project.id}/models/defaults`) {
       return json(route, { defaults: {}, resolvedDefaults: {} });
@@ -695,6 +699,82 @@ test('手动缩放超过 200% 后刷新仍恢复自选视口', async ({ page, ba
   await expectIsolation(fixture);
 });
 
+for (const width of [1440, 390]) {
+  test(`${width} 项目图片单次上传，等待服务器时可见，确认后复用本地预览`, async ({
+    page,
+    baseURL,
+  }) => {
+    await page.setViewportSize({ width, height: 844 });
+    const file = { ...localReference, name: '本地参考.jpg' };
+    const fixture = await installFixture(page, baseURL, 'prompt', [file], true);
+    await page.addInitScript(() =>
+      localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done'),
+    );
+    const release = Promise.withResolvers<void>();
+    const assetId = 'project-single-image';
+    let uploads = 0;
+    await page.route(`**/v1/assets/uploads/project/${project.id}`, async (route) => {
+      const request = route.request();
+      uploads++;
+      expect(request.method()).toBe('POST');
+      expect(request.headers()['content-type']).toMatch(/^multipart\/form-data; boundary=/);
+      const data = request.postDataBuffer()!;
+      expect(data.includes(Buffer.from(`name="file"; filename="${file.name}"`))).toBe(true);
+      expect(data.includes(file.buffer)).toBe(true);
+      await release.promise;
+      return json(
+        route,
+        {
+          asset: {
+            ...images[0]!,
+            id: assetId,
+            name: file.name,
+            sizeBytes: file.buffer.length,
+            latestVersion: 1,
+            contentUrl: `/v1/assets/${assetId}/content`,
+          },
+        },
+        201,
+      );
+    });
+    await page.goto(`/projects/${project.id}`);
+    await expect(page.locator(`.react-flow__node[data-id="${nodeId}"]`)).toBeVisible();
+    const input = page.locator('input[type=file][multiple][accept*="text/"]').first();
+    try {
+      await input.setInputFiles(file);
+      const preview = page.locator('.canvas-upload-preview');
+      await expect(preview).toContainText(file.name);
+      await expect(preview.locator('img')).toHaveJSProperty('complete', true);
+      await expect
+        .poll(() => preview.locator('img').evaluate((img: HTMLImageElement) => img.naturalWidth))
+        .toBeGreaterThan(0);
+      await expect.poll(() => uploads).toBe(1);
+      await expect(page.locator('.react-flow__node')).toHaveCount(1);
+      expect(fixture.canvas().nodes).toHaveLength(1);
+    } finally {
+      release.resolve();
+    }
+    await expect(page.locator('.canvas-upload-preview')).toHaveCount(0);
+    const node = page.locator(`.react-flow__node[data-id^="node_${assetId}_"]`);
+    await expect(node).toBeVisible();
+    await expect(node.locator('.flow-node-preview img').first()).toHaveAttribute('src', /^blob:/);
+    await expect
+      .poll(() => fixture.canvas().nodes[1]?.data.contentUrl)
+      .toBe(`/v1/assets/${assetId}/versions/1/content`);
+    expect(JSON.stringify(fixture.canvas())).not.toContain('blob:');
+    expect(
+      fixture.requests.filter(
+        ({ path }) => path.includes('/uploads/') || path.includes(`/assets/${assetId}/`),
+      ),
+    ).toEqual([]);
+    expect(uploads).toBe(1);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
+      width,
+    );
+    await expectIsolation(fixture);
+  });
+}
+
 test('画布批量上传并行完成，来源节点按选择顺序加入', async ({ page, baseURL }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const files = [
@@ -729,6 +809,9 @@ test('画布批量上传并行完成，来源节点按选择顺序加入', async
     await expect
       .poll(() => fixture.uploads.find((entry) => entry.metadata.name === files[0].name)?.stages)
       .toEqual(['init', 'PUT']);
+    await expect(page.locator('.canvas-upload-preview')).toContainText(files[0].name);
+    await expect(page.locator('.react-flow__node')).toHaveCount(2);
+    await expect.poll(() => fixture.canvas().nodes[1]?.data.label).toBe(files[1].name);
   } finally {
     releaseFirst.resolve();
   }

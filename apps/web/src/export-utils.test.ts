@@ -128,7 +128,7 @@ describe('project export helpers', () => {
 });
 
 describe('node download filenames', () => {
-  it('uses the node name, hostname without port, model, and normalized public parameters', () => {
+  it('uses the cleaned node name and compatible extension only', () => {
     vi.stubGlobal('window', { location: new URL('https://canvas.example:8443/project') });
     const { anchor } = downloadFixture({
       blob: new Blob(['fixture'], { type: 'video/mp4' }),
@@ -136,90 +136,72 @@ describe('node download filenames', () => {
       node: {
         label: '镜头/01:夜景',
         modelAlias: 'video-model',
-        parameters: {
-          video_resolution: '720P',
-          aspect_ratio: '16:9',
-          durationSeconds: '30 秒',
-          prompt: 'private prompt fixture',
-          apiKey: 'private key fixture',
-          baseUrl: 'https://upstream.invalid',
-        },
+        parameters: { video_resolution: '720P' },
       },
     });
 
-    expect(anchor.download).toBe('镜头 01 夜景_canvas.example_video-model_720p-16x9-30s_TV.MP4');
+    expect(anchor.download).toBe('镜头 01 夜景.MP4');
   });
 
-  it('keeps sizes and ratios through legacy aliases and honors the actual MIME', () => {
-    vi.stubGlobal('window', { location: new URL('https://canvas.example') });
+  it.each([
+    { label: '构图.png', mime: 'image/webp; charset=binary', expected: '构图.webp' },
+    { label: '片段.m4a', mime: 'audio/mp4', expected: '片段.m4a' },
+    { label: '旁白.WAV', mime: 'audio/mpeg', expected: '旁白.mp3' },
+    { label: '  文稿.txt  ', mime: 'text/plain;charset=utf-8', expected: '文稿.txt' },
+  ])('saves $label as $expected using the actual MIME', ({ label, mime, expected }) => {
     const { anchor } = downloadFixture({
-      blob: new Blob(['fixture'], { type: 'image/webp; charset=binary' }),
+      blob: new Blob(['fixture'], { type: mime }),
       filename: 'wrong.png',
-      node: {
-        label: '构图',
-        modelAlias: 'image-model',
-        parameters: { imageSize: '1024×768', ratio: '4 / 3' },
-      },
+      node: { label },
     });
 
-    expect(anchor.download).toBe('构图_canvas.example_image-model_1024x768-4x3_TV.webp');
+    expect(anchor.download).toBe(expected);
   });
 
-  it('distinguishes compressed copies while keeping the node prefix and TV suffix', () => {
-    vi.stubGlobal('window', { location: new URL('https://canvas.example') });
+  it('uses the same node filename for a compressed copy', () => {
     const { anchor } = downloadFixture({
       blob: new Blob(['fixture'], { type: 'image/png' }),
       filename: '原图-无损压缩.png',
       node: {
         label: '首帧',
-        modelAlias: 'image-model',
-        parameters: { size: '2k' },
         losslessCopy: true,
       },
     });
-    expect(anchor.download).toBe('首帧_canvas.example_image-model_2K-无损压缩_TV.png');
+    expect(anchor.download).toBe('首帧.png');
   });
 
-  it('uses explicit fallbacks and ignores non-public values even in allowlisted fields', () => {
-    vi.stubGlobal('window', undefined);
+  it('falls back to a safe node name and the attachment extension for an unknown MIME', () => {
     const { anchor } = downloadFixture({
       blob: new Blob(['fixture'], { type: 'application/octet-stream' }),
       filename: 'attachment.mkv',
-      node: {
-        label: '...',
-        modelAlias: ' ',
-        parameters: { resolution: 'https://private.invalid', duration: -1, ratio: 'free text' },
-      },
+      node: { label: ' ... ' },
     });
 
-    expect(anchor.download).toBe('节点_未知站点_未知模型_默认_TV.mkv');
+    expect(anchor.download).toBe('节点.mkv');
   });
 
-  it('reconstructs a missing extension and uses explicitly provided pixel dimensions', () => {
-    vi.stubGlobal('window', { location: new URL('https://canvas.example') });
+  it.each([
+    { label: 'CON.art', expected: '_CON.art.png' },
+    { label: 'LPT².png', expected: '_LPT².png' },
+  ])('protects Windows device filename $label', ({ label, expected }) => {
     const { anchor } = downloadFixture({
       blob: new Blob(['fixture'], { type: 'image/png' }),
       filename: 'attachment',
-      node: { label: 'CON.art', parameters: { width: 768, height: 512 } },
+      node: { label },
     });
 
-    expect(anchor.download).toBe('_CON.art_canvas.example_未知模型_768x512_TV.png');
+    expect(anchor.download).toBe(expected);
   });
 
-  it('keeps the suffix and a valid Unicode name when long metadata is shortened', () => {
-    vi.stubGlobal('window', { location: new URL('https://canvas.example') });
+  it('keeps the suffix and a valid Unicode name when a long label is shortened', () => {
     const { anchor } = downloadFixture({
       blob: new Blob(['fixture'], { type: 'image/jpeg' }),
       filename: 'source.jpeg',
-      node: {
-        label: '画🎬'.repeat(100),
-        modelAlias: 'very-long-model-'.repeat(20),
-        parameters: { size: '2K' },
-      },
+      node: { label: '画🎬'.repeat(100) },
     });
 
     expect(new TextEncoder().encode(anchor.download).length).toBeLessThanOrEqual(180);
     expect(anchor.download).not.toMatch(/[\ud800-\udfff]/u);
-    expect(anchor.download).toMatch(/^画🎬.*_canvas\.example_very-long-model-.*_2K_TV\.jpeg$/u);
+    expect(anchor.download).toBe(`${'画🎬'.repeat(25)}.jpeg`);
   });
 });

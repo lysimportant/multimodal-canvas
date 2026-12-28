@@ -26,6 +26,22 @@ export const mediaTypes = ['text', 'image', 'audio', 'video'] as const;
 /** 单个视频文件默认允许的最大字节数。 */
 export const VIDEO_FILE_MAX_BYTES = 200 * 1024 * 1024;
 
+/** 普通用户生成素材的默认保留期。归档、清理和旧画布展示共用同一时长。 */
+export const GENERATED_ASSET_RETENTION_HOURS = 21 * 24;
+export const GENERATED_ASSET_RETENTION_MS = GENERATED_ASSET_RETENTION_HOURS * 3_600_000;
+
+/** 仅延长与旧默认期限精确吻合的生成记录，保留自定义期限。 */
+export function isLegacyGeneratedAssetExpiry(
+  generatedAt: number,
+  expiresAt: number,
+  retentionHours: unknown,
+): boolean {
+  return (
+    expiresAt === generatedAt + 72 * 3_600_000 &&
+    (retentionHours === undefined || retentionHours === 72)
+  );
+}
+
 /** 画布节点模式。历史 `transform` 读取时归一为 `generate`，产品不再区分转换节点。 */
 export const nodeModes = ['source', 'generate'] as const;
 

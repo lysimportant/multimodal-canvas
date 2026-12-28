@@ -457,9 +457,7 @@ describe('canvas document conversion', () => {
     ];
 
     const saved = toCanvasDocument(nodes, edges, 11);
-    expect(
-      saved.edges.map((edge) => [edge.targetHandle, edge.order]),
-    ).toEqual([
+    expect(saved.edges.map((edge) => [edge.targetHandle, edge.order])).toEqual([
       ['input:character', 0],
       ['input:referenceImage', 1],
       ['input:character', 2],

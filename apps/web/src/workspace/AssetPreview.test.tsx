@@ -457,29 +457,91 @@ describe('AssetPreview', () => {
     expect(image).toHaveAttribute('src', 'https://assets.example/city.png');
   });
 
-  it('图片首次按下后即使节点变为选中也只打开编辑器，再次点击才预览', async () => {
-    const asset = makeAsset({ mediaType: 'image', mimeType: 'image/png' });
+  it.each([
+    { mediaType: 'image', mimeType: 'image/png', tag: 'img', label: '图片' },
+    { mediaType: 'video', mimeType: 'video/mp4', tag: 'video', label: '视频' },
+  ] as const)('$label首次轻触只选择节点，已有编辑器时再轻触画面才预览', async (entry) => {
+    vi.stubGlobal('PointerEvent', MouseEvent);
+    const asset = makeAsset({ mediaType: entry.mediaType, mimeType: entry.mimeType });
     const selectNode = vi.fn();
     const view = render(
       <div onClick={selectNode}>
-        <AssetPreview asset={asset} mode="content" mediaClickPreviewEnabled={false} />
+        <AssetPreview asset={asset} canvasNode mode="content" mediaClickPreviewEnabled={false} />
       </div>,
     );
-    const image = screen.getByRole('img');
-    fireEvent.pointerDown(image);
+    const media = view.container.querySelector(entry.tag)!;
+    if (media instanceof HTMLVideoElement) vi.spyOn(media, 'play').mockResolvedValue(undefined);
+    const previewName = `预览${entry.label}：生成结果`;
+    expect(screen.queryByRole('button', { name: previewName })).not.toBeInTheDocument();
+    fireEvent.pointerDown(media);
     view.rerender(
       <div onClick={selectNode}>
-        <AssetPreview asset={asset} mode="content" mediaClickPreviewEnabled />
+        <AssetPreview asset={asset} canvasNode mode="content" mediaClickPreviewEnabled />
       </div>,
     );
-    fireEvent.click(image);
+    fireEvent.pointerUp(media);
+    fireEvent.pointerOut(media);
+    fireEvent.click(media, { detail: 1 });
     expect(selectNode).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: previewName })).toBe(media);
+    expect(view.container.querySelector('.artifact-preview-open-button')).not.toBeInTheDocument();
 
-    fireEvent.pointerDown(image);
-    fireEvent.click(image);
-    await waitFor(() => expect(screen.getByRole('dialog')).toBeVisible());
+    fireEvent.pointerDown(media);
+    fireEvent.pointerUp(media);
+    // 触屏在 click 之前发送 pointerout，React 据此触发 onPointerLeave。
+    fireEvent.pointerOut(media);
+    fireEvent.click(media, { detail: 1 });
+    const viewer = screen.getByRole('dialog');
+    await waitFor(() => expect(viewer).toBeVisible());
+    if (entry.mediaType === 'video') {
+      expect(viewer.querySelector('video')).toBe(media);
+      expect(media).toHaveAttribute('controls');
+      fireEvent.click(media);
+      expect(viewer).toBeVisible();
+    }
     expect(selectNode).toHaveBeenCalledTimes(1);
+  });
+
+  it('画布媒体保护拖动、取消和修饰键操作，键盘可打开预览并恢复焦点', async () => {
+    vi.stubGlobal('PointerEvent', MouseEvent);
+    const user = userEvent.setup();
+    const selectNode = vi.fn();
+    render(
+      <div onClick={selectNode}>
+        <AssetPreview
+          asset={makeAsset({ mediaType: 'image', mimeType: 'image/png' })}
+          canvasNode
+          mode="content"
+        />
+      </div>,
+    );
+    const media = screen.getByRole('button', { name: '预览图片：生成结果' });
+    fireEvent.pointerDown(media, { clientX: 15 });
+    fireEvent.pointerMove(media, { clientX: 35 });
+    fireEvent.pointerUp(media, { clientX: 15 });
+    fireEvent.click(media, { clientX: 15, detail: 1 });
+    fireEvent.pointerDown(media, { ctrlKey: true });
+    fireEvent.pointerUp(media);
+    fireEvent.click(media, { detail: 1 });
+    fireEvent.pointerDown(media);
+    fireEvent.pointerCancel(media);
+    fireEvent.click(media, { detail: 1 });
+    fireEvent.pointerDown(media);
+    fireEvent.pointerOut(media);
+    fireEvent.pointerUp(media);
+    fireEvent.click(media, { detail: 1 });
+    expect(selectNode).toHaveBeenCalledTimes(4);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    await user.tab();
+    expect(media).toHaveFocus();
+    await user.keyboard(' ');
+    await waitFor(() => expect(screen.getByRole('dialog')).toBeVisible());
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(media).toHaveFocus());
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(screen.getByRole('dialog')).toBeVisible());
   });
 
   it('图片未启用直接点击预览时，显式展开按钮仍可打开预览', async () => {
@@ -687,6 +749,7 @@ describe('AssetPreview', () => {
           mimeType: 'video/mp4',
           contentUrl: 'data:video/mp4;base64,AA==',
         })}
+        canvasNode
         mode="content"
         inlineVideoControls
       />,
@@ -711,6 +774,7 @@ describe('AssetPreview', () => {
     expect(initialPlay).toHaveClass('artifact-preview-play-button');
     await userEvent.click(initialPlay);
     expect(play).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     paused = false;
     fireEvent.play(video);
 
@@ -720,6 +784,7 @@ describe('AssetPreview', () => {
     const time = controls.querySelector('.node-video-time');
     expect(progress).toBeEnabled();
     expect(progress).toHaveAttribute('max', '10');
+    expect(toolbar.queryByRole('button', { name: '预览视频：生成结果' })).not.toBeInTheDocument();
     expect(time).toHaveTextContent('0:00 / 0:10');
     expect(screen.queryByRole('button', { name: '播放视频' })).not.toBeInTheDocument();
     expect(toolbar.getByRole('button', { name: '暂停视频' })).toHaveFocus();
@@ -759,6 +824,7 @@ describe('AssetPreview', () => {
     await userEvent.click(toolbar.getByRole('button', { name: '播放视频' }));
     expect(play).toHaveBeenCalledTimes(3);
     expect(video.currentTime).toBe(0);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
   it('节点视频没有有效时长时禁用拖动，并在元数据到达后恢复进度条', () => {
@@ -953,21 +1019,18 @@ describe('AssetPreview', () => {
   });
 
   it('节点普通附件下载也使用当前节点名和原始后缀', async () => {
-    render(
-      <AssetPreview
-        asset={makeAsset({
-          name: '模型输出.bin',
-          mimeType: 'application/octet-stream',
-          contentUrl: 'blob:http://localhost:3000/synthetic-output',
-        })}
-        downloadNode={{ label: '草稿', modelAlias: 'test-model' }}
-        mode="content"
-      />,
+    const asset = makeAsset({
+      name: '模型输出.bin',
+      mimeType: 'application/octet-stream',
+      contentUrl: 'blob:http://localhost:3000/synthetic-output',
+    });
+    const { rerender } = render(
+      <AssetPreview asset={asset} downloadNode={{ label: '旧名' }} mode="content" />,
     );
-    expect(await screen.findByRole('link', { name: '下载文件：模型输出.bin' })).toHaveAttribute(
-      'download',
-      `草稿_${window.location.hostname}_test-model_默认_TV.bin`,
-    );
+    const link = await screen.findByRole('link', { name: '下载文件：模型输出.bin' });
+    expect(link).toHaveAttribute('download', '旧名.bin');
+    rerender(<AssetPreview asset={asset} downloadNode={{ label: '草稿' }} mode="content" />);
+    expect(link).toHaveAttribute('download', '草稿.bin');
   });
 
   it('distinguishes an absent or expired artifact URL', async () => {
@@ -1010,11 +1073,7 @@ describe('AssetViewerDialog 原文件下载', () => {
   });
 
   it('节点图片预览的原文件与无损副本下载都传递节点命名信息', async () => {
-    const node = {
-      label: '首帧',
-      modelAlias: 'synthetic-image',
-      parameters: { aspectRatio: '16:9' },
-    };
+    const node = { label: '首帧' };
     const asset = makeAsset({
       mediaType: 'image',
       mimeType: 'image/png',
@@ -1092,7 +1151,11 @@ describe('AssetViewerDialog 原文件下载', () => {
       await userEvent.click(screen.getByRole('button', { name: '下载原文件' }));
 
       await waitFor(() => expect(saveDownload).toHaveBeenCalledTimes(1));
-      expect(fetchDownload).toHaveBeenCalledWith(asset, expect.any(AbortSignal));
+      expect(fetchDownload).toHaveBeenCalledWith(
+        asset,
+        expect.any(AbortSignal),
+        ...(mediaType === 'video' ? [undefined, expect.any(Function)] : []),
+      );
       expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(fetchMock.mock.calls[0][0]).toBe(
         'http://localhost:3000/v1/assets/asset_1/versions/3/content',

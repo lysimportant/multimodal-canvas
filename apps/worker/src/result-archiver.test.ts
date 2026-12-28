@@ -479,8 +479,8 @@ describe('PrismaResultAssetArchiver', () => {
     const generatedAtMs = Date.parse(String(metadata.generatedAt));
     const expiresAtMs = Date.parse(String(metadata.expiresAt));
     expect(Number.isFinite(generatedAtMs)).toBe(true);
-    expect(metadata.retentionHours).toBe(72);
-    expect(expiresAtMs - generatedAtMs).toBe(72 * 60 * 60 * 1000);
+    expect(metadata.retentionHours).toBe(504);
+    expect(expiresAtMs - generatedAtMs).toBe(21 * 24 * 60 * 60 * 1000);
     expect(rows[1].metadata).toEqual(metadata);
     expect(archived?.metadata).toEqual(metadata);
   });

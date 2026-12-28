@@ -9,7 +9,10 @@ for (const viewport of [
   test.describe('整数积分 ' + viewport.width, () => {
     test.use({ viewport });
 
-    test('旧 API 小数显示为只读整数，余额变化时自动更新', async ({ page, baseURL }, testInfo) => {
+    test('余额默认元，可切换为整数积分，余额变化时自动更新', async ({
+      page,
+      baseURL,
+    }, testInfo) => {
       const fixture = await installFixture(page, baseURL, {
         nodes: 1,
         imageNodes: 1,
@@ -58,6 +61,10 @@ for (const viewport of [
       const tools = mobile
         ? page.getByRole('dialog', { name: '画布菜单', exact: true })
         : page.locator('.app-shell > .topbar');
+      const switchUnit = tools.getByRole('button', { name: /余额 .*切换为/ });
+      await expect(switchUnit).toHaveText('99,999,993,404.11 元');
+      await expect(switchUnit).toBeInViewport({ ratio: 1 });
+      await switchUnit.click();
       const badge = tools.getByRole('status', { name: '当前积分', exact: true });
       await expect(badge).toBeVisible();
       await expect(badge).toHaveText('9,999,999,340,411 积分');
@@ -111,6 +118,8 @@ for (const viewport of [
       credits = 532;
       await expect(badge).toHaveText('532 积分', { timeout: 15_000 });
       expect(updatedBalanceReads).toBeGreaterThan(0);
+      await switchUnit.press('Enter');
+      await expect(switchUnit).toHaveText('5.32 元');
       expect(fixture.errors).toEqual([]);
       expect(fixture.counts().blockedRequests).toBe(0);
     });

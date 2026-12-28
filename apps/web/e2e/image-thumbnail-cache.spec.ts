@@ -5,7 +5,6 @@ import {
   assetId,
   contentUrl,
   distribution,
-  filename,
   imageProbes,
   inspectDownload,
   installFixture,
@@ -23,6 +22,11 @@ if (phase && !['before', 'after'].includes(phase))
   throw new Error('THUMBNAIL_PHASE 仅允许 before 或 after');
 test.use({ serviceWorkers: 'block', viewport: { width: scenario.width, height: scenario.height } });
 test.setTimeout(180000);
+test.beforeEach(async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
+  });
+});
 
 /** 将审计结果写进 Playwright 指定的隔离输出目录，同时保留报告附件。 */
 async function evidence(info: TestInfo, name: string, value: unknown) {
@@ -227,20 +231,21 @@ test.describe('新版缩略图缓存验收', () => {
     const fixture = await installFixture(page, baseURL);
     await openScenario(page);
     expect(requestSummary(fixture.requests).originalRequests).toBe(0);
-    const node = page.locator('.react-flow__node[data-id="thumb-node-0"]');
-    await node.hover();
+    // 取画布中央的节点，避开左侧固定展开的项目资源栏。
+    const node = page.locator('.react-flow__node[data-id="thumb-node-17"]');
+    await node.click({ position: { x: 16, y: 16 } });
     const nodeDownload = page.waitForEvent('download');
     await node.getByRole('button', { name: '下载图片', exact: true }).click();
     const nodeResult = await inspectDownload(
       await nodeDownload,
       fixture.images[0]!.original,
-      filename(assetId(0), 1),
+      '图片 17.png',
     );
     expect(
       fixture.requests
         .filter((request) => request.kind === 'original')
         .map((request) => request.path),
-    ).toEqual([contentUrl(0)]);
+    ).toEqual([contentUrl(17)]);
     expect(fixture.requests.filter((request) => request.kind === 'sign')).toHaveLength(0);
     await node.getByRole('button', { name: /^预览图片：/ }).click();
     const viewer = page
@@ -250,17 +255,18 @@ test.describe('新版缩略图缓存验收', () => {
     const image = viewer.locator('img').first();
     await expect.poll(async () => (await imageProbes(image))[0]!.width).toBe(3840);
     expect((await imageProbes(image))[0]!.height).toBe(2160);
-    expect(
-      fixture.requests.filter(
-        (request) => request.kind === 'sign' && request.assetId === assetId(0),
-      ),
-    ).toHaveLength(1);
+    // 同源固定版本的原图由受保护的内容接口直接读取，不重复申请签名。
+    expect(fixture.requests.filter((request) => request.kind === 'sign')).toHaveLength(0);
+    expect(fixture.requests.filter((request) => request.kind === 'original')).toEqual([
+      expect.objectContaining({ path: contentUrl(17), cookie: true }),
+      expect.objectContaining({ path: contentUrl(17), cookie: true }),
+    ]);
     const dialogDownload = page.waitForEvent('download');
     await viewer.getByRole('button', { name: '下载原文件', exact: true }).click();
     const dialogResult = await inspectDownload(
       await dialogDownload,
       fixture.images[0]!.original,
-      filename(assetId(0), 1),
+      '图片 17.png',
     );
     await page.screenshot({ path: info.outputPath('dialog-original-3840.png') });
     const dialogProbe = await imageProbes(image);

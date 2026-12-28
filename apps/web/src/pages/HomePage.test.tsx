@@ -440,24 +440,27 @@ describe('HomePage', () => {
       </AccountProvider>,
     );
 
+    const composer = screen.getByRole('region', { name: '快捷创作台' });
+    const controls = within(composer);
+
     // 比例悬浮卡片直接选择 9:16
-    await user.hover(screen.getByRole('button', { name: '选择画面比例，当前 16:9' }));
+    await user.hover(controls.getByRole('button', { name: '选择画面比例，当前 16:9' }));
     const ratioGroup = await screen.findByRole('group', { name: '画面比例' });
     await user.click(within(ratioGroup).getByRole('button', { name: /9:16/ }));
-    expect(screen.getByRole('button', { name: '选择画面比例，当前 9:16' })).toBeInTheDocument();
+    expect(controls.getByRole('button', { name: '选择画面比例，当前 9:16' })).toBeInTheDocument();
 
     // 清晰度悬浮卡片直接选择 4K
-    await user.hover(screen.getByRole('button', { name: '选择清晰度，当前 默认' }));
+    await user.hover(controls.getByRole('button', { name: '选择清晰度，当前 默认' }));
     const resGroup = await screen.findByRole('group', { name: '清晰度' });
     await user.click(within(resGroup).getByRole('button', { name: /4K/ }));
-    expect(screen.getByRole('button', { name: '选择清晰度，当前 4K' })).toBeInTheDocument();
+    expect(controls.getByRole('button', { name: '选择清晰度，当前 4K' })).toBeInTheDocument();
 
     // 资产悬浮卡片不跳转，点击直接选为参考图
-    await user.hover(screen.getByRole('button', { name: '选择个人资产' }));
+    await user.hover(controls.getByRole('button', { name: '选择个人资产' }));
     const assetRegion = await screen.findByRole('region', { name: '个人资产' });
     await user.click(await within(assetRegion).findByRole('listitem', { name: /主角定妆照\.png/ }));
     expect(attachExistingAsset).toHaveBeenCalledWith(sampleAsset);
-    expect(screen.getByRole('region', { name: '快捷创作台' })).toBeVisible();
+    expect(composer).toBeVisible();
   });
 
   it('removes the safe-note disclaimer and supports direct inline Skill usage from template cards', async () => {
@@ -992,23 +995,25 @@ describe('HomePage', () => {
       </AccountProvider>,
     );
 
+    const controls = within(screen.getByRole('region', { name: '快捷创作台' }));
+
     // 选中「旗舰版 MJ 提示词（国漫白玉 CG）」
-    await user.click(screen.getByRole('button', { name: '技能' }));
+    await user.click(controls.getByRole('button', { name: '技能' }));
     const skillPopover = await screen.findByRole('region', { name: '选择技能' });
     await user.click(within(skillPopover).getByRole('button', { name: /旗舰版 MJ 提示词/ }));
 
     // 可切换用于改写的推理模型
-    await user.click(screen.getByRole('button', { name: '选择推理模型' }));
+    await user.click(controls.getByRole('button', { name: '选择推理模型' }));
     const textModelList = await screen.findByRole('region', { name: '推理模型列表' });
     await user.click(within(textModelList).getByRole('button', { name: /Claude Sonnet 4\.5/ }));
     expect(setSelectedTextModelKey).toHaveBeenCalledWith('cred-txt-2\u0000claude-sonnet-4.5');
 
-    const mjTrigger = screen.getByRole('button', { name: '调整 Midjourney 参数' });
+    const mjTrigger = controls.getByRole('button', { name: '调整 Midjourney 参数' });
     expect(mjTrigger).toHaveTextContent('MJ · 16:9 · S100 · W0 · C0');
 
-    const input = screen.getByRole('textbox', { name: '创作想法或提示词' });
+    const input = controls.getByRole('textbox', { name: '创作想法或提示词' });
     await user.type(input, '校园男子');
-    await user.click(screen.getByRole('button', { name: '优化提示词' }));
+    await user.click(controls.getByRole('button', { name: '优化提示词' }));
 
     expect(optimizePromptWithSkill).toHaveBeenCalledTimes(1);
     expect(optimizePromptWithSkill).toHaveBeenCalledWith({
@@ -1020,10 +1025,10 @@ describe('HomePage', () => {
     // 正文保留 --no，--ar/--s/--w/--c/--q 自动拆入 MJ 参数面板
     expect(input).toHaveValue(expectedCleanedPrompt);
     expect(mjTrigger).toHaveTextContent('MJ · 3:4 · S550 · W0 · C10');
-    expect(screen.getByRole('button', { name: '撤销优化' })).toBeVisible();
+    expect(controls.getByRole('button', { name: '撤销优化' })).toBeVisible();
 
     // 直接生成图片时发送清理后的正文和自动填入的参数
-    await user.click(screen.getByRole('button', { name: '生成图片' }));
+    await user.click(controls.getByRole('button', { name: '生成图片' }));
     expect(generateImage).toHaveBeenCalledTimes(1);
     expect(generateImage.mock.calls[0]![0]).toMatchObject({
       prompt: expectedCleanedPrompt,
@@ -1032,7 +1037,7 @@ describe('HomePage', () => {
     });
 
     // 撤销优化可同时恢复用户输入与原 MJ 参数
-    await user.click(screen.getByRole('button', { name: '撤销优化' }));
+    await user.click(controls.getByRole('button', { name: '撤销优化' }));
     expect(input).toHaveValue('校园男子');
     expect(mjTrigger).toHaveTextContent('MJ · 16:9 · S100 · W0 · C0');
   });

@@ -30,22 +30,35 @@ export class VideoAudioError extends Error {
   }
 }
 
+type AudioTrimRange = { startMs: number; endMs: number };
+
 export type VideoAudioExtractor = (
   source: AssetContentSource | Buffer,
   signal: AbortSignal,
+  range?: AudioTrimRange,
 ) => Promise<Buffer>;
 
 let activeExtractions = 0;
 
-/** Accept only content from the already-authorized video version. The scratch root must exist. */
+/** Accept only content from the already-authorized asset version. The scratch root must exist. */
 export function createVideoAudioExtractor(
   binary = process.env.FFMPEG_PATH ?? 'ffmpeg',
   scratchRoot = tmpdir(),
 ): VideoAudioExtractor {
   const command = /[\\/]/.test(binary) ? resolve(binary) : binary;
   const scratchPrefix = join(resolve(scratchRoot), 'multimodal-canvas-video-audio-');
-  return async (source, signal) => {
+  return async (source, signal, range) => {
     if (signal.aborted) throw new DOMException('Audio extraction was cancelled.', 'AbortError');
+    const trim = range === undefined ? undefined : { ...range };
+    if (
+      trim &&
+      (!Number.isSafeInteger(trim.startMs) ||
+        !Number.isSafeInteger(trim.endMs) ||
+        trim.startMs < 0 ||
+        trim.startMs >= trim.endMs)
+    ) {
+      throw new VideoAudioError('invalid_video');
+    }
     if (!command) throw new VideoAudioError('ffmpeg_unavailable');
     const sourceBytes = Buffer.isBuffer(source) ? source.byteLength : source.sizeBytes;
     if (sourceBytes > MAX_SOURCE_BYTES) throw new VideoAudioError('source_too_large');
@@ -67,7 +80,7 @@ export function createVideoAudioExtractor(
       const input = await open(sourcePath, 'r');
       try {
         jobSignal.throwIfAborted();
-        const audio = await encodeAudio(command, input.fd, directory, jobSignal);
+        const audio = await encodeAudio(command, input.fd, directory, jobSignal, trim);
         jobSignal.throwIfAborted();
         return audio;
       } finally {
@@ -146,6 +159,7 @@ function encodeAudio(
   inputFd: number,
   directory: string,
   signal: AbortSignal,
+  trim: AudioTrimRange | undefined,
 ): Promise<Buffer> {
   return new Promise((resolveAudio, reject) => {
     const child = spawn(
@@ -163,21 +177,17 @@ function encodeAudio(
         '-protocol_whitelist',
         'cache,pipe',
         '-format_whitelist',
-        'mov,matroska,webm,avi,mpegts',
+        trim ? 'mp3,wav,flac,ogg,aac,mov,matroska,webm' : 'mov,matroska,webm,avi,mpegts',
         '-read_ahead_limit',
         '-1',
         '-threads',
         '1',
         '-i',
         'cache:pipe:0',
-        // Require a video stream other than attached art. The null muxer writes nothing.
-        '-map',
-        '0:V:0',
-        '-c:v',
-        'copy',
-        '-f',
-        'null',
-        'pipe:2',
+        ...(trim
+          ? ['-ss', `${trim.startMs}ms`, '-t', `${trim.endMs - trim.startMs}ms`]
+          : // Require a video stream other than attached art. The null muxer writes nothing.
+            ['-map', '0:V:0', '-c:v', 'copy', '-f', 'null', 'pipe:2']),
         '-map',
         '0:a:0',
         '-map_metadata',
@@ -243,7 +253,7 @@ function encodeAudio(
       else if (tooLarge) reject(new VideoAudioError('audio_too_large'));
       else if (unavailable || /Unknown encoder ['"]libmp3lame['"]/i.test(diagnostics)) {
         reject(new VideoAudioError('ffmpeg_unavailable'));
-      } else if (exitCode !== 0 && missingStream === '0:a:0') {
+      } else if (!trim && exitCode !== 0 && missingStream === '0:a:0') {
         reject(new VideoAudioError('no_audio_track'));
       } else if (exitCode !== 0 || outputBytes === 0) {
         reject(new VideoAudioError('invalid_video'));

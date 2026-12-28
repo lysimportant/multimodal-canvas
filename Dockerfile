@@ -52,6 +52,7 @@ CMD ["node", "docker/run.mjs", "migrate"]
 FROM base AS upload-runtime
 # Docker 从镜像目录初始化空命名卷，首次启动时 node 用户即可访问。
 RUN install -d -m 0700 -o node -g node /var/lib/canvas-uploads
+RUN install -d -m 0700 -o node -g node /var/lib/canvas-results
 
 FROM upload-runtime AS api
 ENV NODE_ENV=production

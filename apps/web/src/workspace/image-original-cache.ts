@@ -8,10 +8,12 @@ import {
 } from '../auth-client';
 import { isApiOriginUrl, resolveUploadUrl } from '../upload-utils';
 import { API_BASE_URL } from './contracts';
+import { withAssetReadTimeout } from './asset-read-timeout';
 
 const MAX_ORIGINAL_ENTRIES = 24;
 const MAX_ORIGINAL_IDLE_BYTES = 96 * 1024 * 1024;
 const MAX_SINGLE_ORIGINAL_BYTES = 32 * 1024 * 1024;
+const ORIGINAL_IMAGE_TIMEOUT_MS = 90_000;
 
 type OriginalEntry = {
   promise: Promise<string>;
@@ -88,29 +90,35 @@ function acquireOriginalImage(
       promise: Promise.resolve(''),
     };
     liveEntries.add(next);
-    next.promise = (async () => {
-      const response = await apiFetch(url, {
-        signal: next.abort.signal,
-        cache: reloadKey > 0 ? 'reload' : 'force-cache',
-      });
-      if (!response.ok) throw new Error(`原图加载失败（${response.status}）`);
-      const blob = await response.blob();
-      if (
-        !blob.type.startsWith('image/') ||
-        blob.size === 0 ||
-        blob.size > MAX_SINGLE_ORIGINAL_BYTES
-      ) {
-        throw new Error('原图内容无效或超过缓存上限');
-      }
-      if (next.abort.signal.aborted || currentGeneration !== getAuthSessionGeneration()) {
-        throw new DOMException('原图加载已取消', 'AbortError');
-      }
-      next.objectUrl = URL.createObjectURL(blob);
-      next.bytes = blob.size;
-      next.usedAt = Date.now();
-      prune();
-      return next.objectUrl;
-    })().catch((error: unknown) => {
+    next.promise = withAssetReadTimeout(
+      next.abort,
+      ORIGINAL_IMAGE_TIMEOUT_MS,
+      '原图加载超时',
+      async (signal) => {
+        const response = await apiFetch(url, {
+          signal,
+          cache: reloadKey > 0 ? 'reload' : 'force-cache',
+        });
+        signal.throwIfAborted();
+        if (!response.ok) throw new Error(`原图加载失败（${response.status}）`);
+        const blob = await response.blob();
+        if (
+          !blob.type.startsWith('image/') ||
+          blob.size === 0 ||
+          blob.size > MAX_SINGLE_ORIGINAL_BYTES
+        ) {
+          throw new Error('原图内容无效或超过缓存上限');
+        }
+        if (next.abort.signal.aborted || currentGeneration !== getAuthSessionGeneration()) {
+          throw new DOMException('原图加载已取消', 'AbortError');
+        }
+        next.objectUrl = URL.createObjectURL(blob);
+        next.bytes = blob.size;
+        next.usedAt = Date.now();
+        prune();
+        return next.objectUrl;
+      },
+    ).catch((error: unknown) => {
       if (cache.get(key) === next) cache.delete(key);
       dispose(next);
       throw error;
@@ -134,7 +142,7 @@ function acquireOriginalImage(
   };
 }
 
-/** 鼠标悬停或节点聚焦时静默预热固定版本原图，点击预览时直接命中内存缓存。 */
+/** 鼠标悬停于放大按钮时预热固定版本原图，点击预览时直接命中内存缓存。 */
 export function prefetchOriginalImage(asset: Asset): void {
   const url = getVersionedOriginalImageUrl(asset);
   if (!url) return;

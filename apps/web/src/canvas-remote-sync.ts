@@ -1,4 +1,9 @@
-import type { CanvasDocument, RunRecord } from '@multimodal-canvas/domain';
+import {
+  canvasDocumentSchema,
+  type CanvasDocument,
+  type CanvasNode,
+  type RunRecord,
+} from '@multimodal-canvas/domain';
 import type { CanvasSnapshot } from './canvas-persistence';
 import { fromCanvasDocument, toCanvasDocument } from './canvas-utils';
 import { getNextElevatedNodeZIndex } from './workspace/canvas-position';
@@ -31,6 +36,101 @@ export function remoteCanvasMatches(document: CanvasDocument, snapshot: CanvasSn
     toCanvasDocument(remote.nodes, remote.edges, 0, remote.groups),
     toCanvasDocument(snapshot.nodes, snapshot.edges, 0, snapshot.groups),
   );
+}
+
+/** 边和组的顺序与身份在同一次编辑中保存，无法确定优先级时交给调用方处理。 */
+function mergeCanvasList<T>(base: T[], local: T[], remote: T[]): T[] | undefined {
+  if (sameJsonValue(base, local) || sameJsonValue(local, remote)) return remote;
+  if (sameJsonValue(base, remote)) return local;
+  return undefined;
+}
+
+/** 提示词或素材身份与改动的端点有关，不能仅凭拓扑通过校验就独立采用。 */
+function hasChangedEdgeWithDifferentNodeData(
+  original: CanvasDocument['edges'],
+  edited: CanvasDocument['edges'],
+  sideNodes: ReadonlyMap<string, CanvasNode>,
+  mergedNodes: ReadonlyMap<string, CanvasNode>,
+): boolean {
+  const originalById = new Map(original.map((edge) => [edge.id, edge]));
+  const editedById = new Map(edited.map((edge) => [edge.id, edge]));
+  return [...original, ...edited].some(
+    ({ id, sourceNodeId, targetNodeId }) =>
+      !sameJsonValue(originalById.get(id), editedById.get(id)) &&
+      (!sameJsonValue(sideNodes.get(sourceNodeId)?.data, mergedNodes.get(sourceNodeId)?.data) ||
+        !sameJsonValue(sideNodes.get(targetNodeId)?.data, mergedNodes.get(targetNodeId)?.data)),
+  );
+}
+
+/** 基于已确认的服务端内容合并独立编辑，保留每个节点的完整持久化数据。 */
+export function mergeIndependentCanvasEdits(
+  base: CanvasDocument,
+  local: CanvasSnapshot,
+  remote: CanvasDocument,
+): CanvasDocument | undefined {
+  if (remote.revision <= base.revision) return undefined;
+
+  const baseFlow = fromCanvasDocument(base);
+  const remoteFlow = fromCanvasDocument(remote);
+  const baseContent = toCanvasDocument(baseFlow.nodes, baseFlow.edges, 0, baseFlow.groups);
+  const localContent = toCanvasDocument(local.nodes, local.edges, 0, local.groups);
+  const remoteContent = toCanvasDocument(remoteFlow.nodes, remoteFlow.edges, 0, remoteFlow.groups);
+  if (sameJsonValue(baseContent, localContent)) return undefined;
+  // 规范化会修剪无效成员和连线。合并时遇到这类快照须保留完整草稿。
+  if (
+    !sameJsonValue(base.groups ?? [], baseContent.groups) ||
+    !sameJsonValue(local.groups, localContent.groups) ||
+    !sameJsonValue(remote.groups ?? [], remoteContent.groups) ||
+    local.edges.length !== localContent.edges.length
+  )
+    return undefined;
+
+  const edges = mergeCanvasList(baseContent.edges, localContent.edges, remoteContent.edges);
+  const groups = mergeCanvasList(
+    baseContent.groups ?? [],
+    localContent.groups ?? [],
+    remoteContent.groups ?? [],
+  );
+  if (!edges || !groups) return undefined;
+
+  const baseNodes = new Map(baseContent.nodes.map((node) => [node.id, node]));
+  const localNodes = new Map(localContent.nodes.map((node) => [node.id, node]));
+  const remoteNodes = new Map(remoteContent.nodes.map((node) => [node.id, node]));
+  if (
+    baseNodes.size !== baseContent.nodes.length ||
+    localNodes.size !== localContent.nodes.length ||
+    remoteNodes.size !== remoteContent.nodes.length
+  )
+    return undefined;
+
+  // Map 保持远端既有节点顺序，本地独有节点按本地顺序追加。
+  const mergedNodes = new Map(remoteNodes);
+  for (const id of new Set([...baseNodes.keys(), ...localNodes.keys()])) {
+    const original = baseNodes.get(id);
+    const edited = localNodes.get(id);
+    if (sameJsonValue(original, edited)) continue;
+    const latest = remoteNodes.get(id);
+    if (sameJsonValue(latest, edited)) continue;
+    if (!sameJsonValue(latest, original)) return undefined;
+    if (edited) mergedNodes.set(id, edited);
+    else mergedNodes.delete(id);
+  }
+
+  if (
+    !sameJsonValue(localContent.edges, remoteContent.edges) &&
+    hasChangedEdgeWithDifferentNodeData(
+      baseContent.edges,
+      edges,
+      edges === localContent.edges ? localNodes : remoteNodes,
+      mergedNodes,
+    )
+  )
+    return undefined;
+
+  const merged = { revision: 0, nodes: [...mergedNodes.values()], edges, groups };
+  if (sameJsonValue(remoteContent, merged)) return undefined;
+  const document = { ...merged, revision: remote.revision };
+  return canvasDocumentSchema.safeParse(document).success ? document : undefined;
 }
 
 /** 新文档只替换持久化数据；仍存在节点的运行状态与结果由当前会话继续回显。 */

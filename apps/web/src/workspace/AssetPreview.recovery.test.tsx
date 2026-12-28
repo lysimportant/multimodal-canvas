@@ -1,6 +1,6 @@
 import '@testing-library/jest-dom/vitest';
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Asset } from '@multimodal-canvas/domain';
 import { clearAuthSession, persistAuthSession } from '../auth-client';
@@ -100,7 +100,95 @@ describe('受保护资源回显恢复', () => {
     );
   });
 
-  it.each(['image', 'video', 'audio'] as const)(
+  it('图片弹窗忽略旧签名，原件读取失败后尝试代理，手动重试重新读取固定版本', async () => {
+    const asset = makeAsset('image');
+    const originalUrl = `http://localhost:3000${asset.contentUrl}`;
+    const accessUrl = `http://localhost:3000/v1/assets/${asset.id}/access-url`;
+    let authorizationCount = 0;
+    const fetch = vi.fn(async (url: string, init: RequestInit) => {
+      if (url === originalUrl && init.cache === 'force-cache')
+        return new Response(null, { status: 503 });
+      if (url === originalUrl && init.cache === 'reload') {
+        return new Response('recovered original bytes', {
+          headers: { 'content-type': 'image/png' },
+        });
+      }
+      if (url === accessUrl) {
+        return Response.json({
+          url: `https://assets.example/attempt-${++authorizationCount}`,
+          expiresAt: new Date(Date.now() + 300_000).toISOString(),
+        });
+      }
+      throw new Error(`非预期测试请求 ${url}`);
+    });
+    vi.stubGlobal('fetch', fetch);
+    const createObjectURL = vi.fn((_blob: Blob) => 'blob:recovered-original');
+    vi.stubGlobal(
+      'URL',
+      class extends URL {
+        static createObjectURL = createObjectURL;
+        static revokeObjectURL = vi.fn();
+      },
+    );
+    render(
+      <AssetViewerDialog
+        asset={asset}
+        open
+        onOpenChange={vi.fn()}
+        src="https://assets.example/expired-node-url"
+      />,
+    );
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.querySelector('img')).toBeNull();
+
+    const first = await currentMedia(dialog, 'image');
+    expect(first).toHaveAttribute('src', 'https://assets.example/attempt-1');
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch).toHaveBeenNthCalledWith(
+      1,
+      originalUrl,
+      expect.objectContaining({ cache: 'force-cache', credentials: 'include' }),
+    );
+    expect(fetch).toHaveBeenNthCalledWith(
+      2,
+      accessUrl,
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ version: 2 }),
+        credentials: 'include',
+      }),
+    );
+
+    fireEvent.error(first);
+    const recovered = await currentMedia(dialog, 'image');
+    expect(recovered).toHaveAttribute('src', 'https://assets.example/attempt-2');
+    expect(fetch).toHaveBeenNthCalledWith(
+      3,
+      accessUrl,
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ version: 2, mode: 'proxy' }),
+        credentials: 'include',
+      }),
+    );
+    fireEvent.error(recovered);
+    expect(within(dialog).getByText('图片加载失败，请重新加载预览')).toBeVisible();
+    await act(async () => {});
+    expect(fetch).toHaveBeenCalledTimes(3);
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '重新加载预览' }));
+    expect(await currentMedia(dialog, 'image')).toHaveAttribute('src', 'blob:recovered-original');
+    expect(within(dialog).queryByText('图片加载失败，请重新加载预览')).not.toBeInTheDocument();
+    expect(fetch).toHaveBeenCalledTimes(4);
+    expect(fetch).toHaveBeenLastCalledWith(
+      originalUrl,
+      expect.objectContaining({ cache: 'reload', credentials: 'include' }),
+    );
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+    expect(createObjectURL.mock.calls[0][0]).toBeInstanceOf(Blob);
+  });
+
+  it.each(['video', 'audio'] as const)(
     '%s 弹窗忽略旧签名，自动恢复和明确重试均重新授权',
     async (kind) => {
       const fetch = mockAuthorization();

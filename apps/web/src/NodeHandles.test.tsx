@@ -101,7 +101,7 @@ describe('NodeHandles', () => {
       expect(handle).toHaveAttribute('data-position', 'left');
       expect(handle).toHaveAttribute('data-connectable', 'false');
       expect(handle.style.top).toBe('50%');
-      expect(handle.style.left).toBe('-22px');
+      expect(handle.style.left).toBe('calc(var(--flow-node-preview-inset-x, 0px) - 22px)');
       expect(handle.style.transform).toBe('translate(-50%, -50%)');
       expect(handle.style.opacity).toBe('0');
       expect(handle.style.pointerEvents).toBe('none');
@@ -128,13 +128,13 @@ describe('NodeHandles', () => {
       expect(left).toHaveAttribute('data-handleid', 'visual:left');
       expect(left).toHaveAttribute('data-connectable', 'true');
       expect(left.style.top).toBe('50%');
-      expect(left.style.left).toBe('-22px');
+      expect(left.style.left).toBe('calc(var(--flow-node-preview-inset-x, 0px) - 22px)');
       expect(left.style.transform).toBe('translate(-50%, -50%)');
       expect(right).toHaveAttribute('data-position', 'right');
       expect(right).toHaveAttribute('data-handleid', `output:${mediaType}`);
       expect(right).toHaveAttribute('data-connectable', 'true');
       expect(right.style.top).toBe('50%');
-      expect(right.style.right).toBe('-22px');
+      expect(right.style.right).toBe(left.style.left);
       expect(right.style.transform).toBe('translate(50%, -50%)');
       expect(
         Array.from(container.querySelectorAll('.flow-node-semantic-handle')).map((handle) =>
@@ -158,9 +158,10 @@ describe('NodeHandles', () => {
         'data-connectable',
         'false',
       );
-      const input = container.querySelector('[data-handleid="visual:left"]');
+      const input = container.querySelector<HTMLElement>('[data-handleid="visual:left"]');
       expect(input).toBeVisible();
       expect(input).toHaveAttribute('aria-disabled', 'true');
+      expect(input?.style.left).toBe('calc(var(--flow-node-preview-inset-x, 0px) - 22px)');
       expect(container.querySelector(`[data-handleid="output:${mediaType}"]`)).toHaveAttribute(
         'data-connectable',
         'true',

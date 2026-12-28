@@ -10,6 +10,7 @@ import { AgentUrlConnections } from './agent-url-connections';
 import { registerCanvasAgentRoutes, isAgentRequestAllowed } from './canvas-agent-routes';
 import { registerAgentBridgeRoutes, closeAllBridgeConnections } from './agent-bridge-routes';
 import { AssetThumbnailService, sendAssetThumbnail } from './asset-thumbnails';
+import type { ResultMediaCache } from './result-media-cache';
 import multipart from '@fastify/multipart';
 import cors from '@fastify/cors';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
@@ -22,10 +23,12 @@ import {
   MemoryAssetStore,
   uploadDigest,
   verifyAssetAccessToken,
+  type AssetContentSelector,
   type AssetScope,
   type AssetContentSource,
   type AssetListOptions,
   type AssetStore,
+  type AssetVersionRecord,
 } from './assets';
 import {
   INTERNAL_WORKBENCH_PROJECT_NAME,
@@ -219,6 +222,7 @@ export type BuildAppOptions = {
   videoMirror?: import('./video-mirror').VideoMirror;
   /** 仅适用于已由 Worker 写入杭州的生成原件。 */
   chinaMediaMirror?: import('./video-mirror').ChinaMediaMirror;
+  resultMediaCache?: Pick<ResultMediaCache, 'upstreamVideo'>;
   projectStore?: ProjectStore;
   runService?: RunService;
   /** 本地 Agent 桥接程序打包文件路径；缺省 apps/api/dist/bridge/index.js。 */
@@ -266,6 +270,35 @@ const VIDEO_AUDIO_ERRORS: Record<VideoAudioError['code'], readonly [number, stri
   source_too_large: [413, '源视频超过大小限制'],
 };
 
+const AUDIO_TRIM_ERROR_MESSAGES: Record<VideoAudioError['code'], string> = {
+  no_audio_track: '音频素材没有可用音轨',
+  invalid_video: '无法读取或裁剪源音频',
+  audio_too_large: '裁剪后的音频超过大小限制',
+  ffmpeg_unavailable: '音频裁剪服务暂不可用',
+  audio_timeout: '音频裁剪超时，请重试',
+  audio_busy: '音频裁剪服务繁忙，请稍后重试',
+  source_missing: '源音频或版本不存在',
+  source_too_large: '源音频超过大小限制',
+};
+
+const audioProcessingSchema = z
+  .object({
+    projectId: z.string().trim().min(1).max(512),
+    version: z.number().int().min(1).max(2147483647),
+    name: z.string().trim().min(1).max(240),
+  })
+  .strict();
+const extractAudioSchema = audioProcessingSchema
+  .partial({ version: true })
+  .transform((source) => ({ ...source, range: undefined }));
+const trimAudioSchema = audioProcessingSchema
+  .extend({
+    startMs: z.number().int().safe().nonnegative(),
+    endMs: z.number().int().safe().positive(),
+  })
+  .refine(({ startMs, endMs }) => startMs < endMs)
+  .transform(({ startMs, endMs, ...source }) => ({ ...source, range: { startMs, endMs } }));
+
 const MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
 // 通用请求体和 SSE 保留各自配置上限。
 const MAX_CONFIGURED_BYTES = 100 * 1024 * 1024;
@@ -276,6 +309,7 @@ const UPLOAD_LIMIT_ERROR = {
   code: 'upload_too_large',
   maxBytes: MAX_UPLOAD_BYTES,
 };
+const uploadFileNameSchema = z.string().trim().min(1).max(240);
 const DEFAULT_BODY_LIMIT_BYTES = 2 * 1024 * 1024;
 const DEFAULT_SSE_MAX_BYTES = 5 * 1024 * 1024;
 const DEFAULT_SSE_MAX_EVENT_BYTES = 256 * 1024;
@@ -2569,7 +2603,13 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         projectScope(requestPrincipals, request),
       );
       if (!canvas) return reply.code(404).send({ error: 'project not found' });
-      return { canvas, ...(await canvasDeletionInfo(canvas)) };
+      return {
+        canvas,
+        ...(await canvasDeletionInfo(canvas)),
+        ...(options.localFirstUploads && requestPrincipals.get(request)?.userId
+          ? { imageUploadMode: 'project-multipart' }
+          : {}),
+      };
     },
   );
 
@@ -4453,63 +4493,130 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     return { assets: result.assets, total: result.total, page, pageSize };
   });
 
+  const findUploadProject = (projectId: string, scope: ProjectScope) =>
+    projectStore.get(projectId, scope).catch((error: unknown) => {
+      // Prisma rejects malformed UUIDs before it can return a missing project.
+      if (isErrorCode(error) && error.code === 'P2023') return undefined;
+      throw error;
+    });
+
+  const saveMultipartAsset = async (
+    request: FastifyRequest,
+    reply: FastifyReply,
+    file: { name: string; mimeType: string; content: Buffer },
+    projectId?: string,
+  ) => {
+    const { name, mimeType, content } = file;
+    const validation = validateUploadContent(name, mimeType, content);
+    if (!validation.ok)
+      return reply
+        .code(validation.status)
+        .send(validation.status === 413 ? UPLOAD_LIMIT_ERROR : { error: validation.error });
+    if (projectId !== undefined && validation.mediaType !== 'image')
+      return reply.code(415).send({ error: 'only image uploads are supported' });
+
+    const media = {
+      content,
+      mimeType: mimeType || 'application/octet-stream',
+      mediaType: validation.mediaType,
+    };
+    const metadata = await tryExtractMediaMetadata(mediaMetadataExtractor, media, request.log);
+    const derivatives = options.localFirstUploads
+      ? undefined
+      : await tryGenerateMediaDerivatives(mediaDerivativeGenerator, media, request.log);
+
+    const asset = await assetStore.create({
+      name,
+      ...media,
+      ...(options.localFirstUploads ? { localUpload: {} } : {}),
+      ...(projectId !== undefined ? { projectId } : {}),
+      ...(derivatives ? { derivatives } : {}),
+      ...(metadata ? { metadata } : {}),
+      ...ownerInput(requestPrincipals, request),
+    });
+    const { content: _content, ...response } = asset;
+    return reply.code(201).send({ asset: response });
+  };
+
   app.post(
     '/v1/assets/uploads',
     { bodyLimit: MAX_MULTIPART_BODY_BYTES },
     async (request, reply) => {
       const file = await request.file();
-      if (!file) {
-        return reply.code(400).send({ error: 'file is required' });
-      }
-
-      const content = await file.toBuffer();
-      const validation = validateUploadContent(file.filename, file.mimetype, content);
-      if (!validation.ok)
-        return reply
-          .code(validation.status)
-          .send(validation.status === 413 ? UPLOAD_LIMIT_ERROR : { error: validation.error });
-
-      const metadata = await tryExtractMediaMetadata(
-        mediaMetadataExtractor,
-        {
-          content,
-          mimeType: file.mimetype || 'application/octet-stream',
-          mediaType: validation.mediaType,
-        },
-        request.log,
-      );
-      const derivatives = options.localFirstUploads
-        ? undefined
-        : await tryGenerateMediaDerivatives(
-            mediaDerivativeGenerator,
-            {
-              content,
-              mimeType: file.mimetype || 'application/octet-stream',
-              mediaType: validation.mediaType,
-            },
-            request.log,
-          );
-
-      const asset = await assetStore.create({
+      if (!file) return reply.code(400).send({ error: 'file is required' });
+      return saveMultipartAsset(request, reply, {
         name: file.filename,
-        ...(options.localFirstUploads ? { localUpload: {} } : {}),
-        mediaType: validation.mediaType,
-        mimeType: file.mimetype || 'application/octet-stream',
-        content,
-        ...(derivatives ? { derivatives } : {}),
-        ...(metadata ? { metadata } : {}),
-        ...ownerInput(requestPrincipals, request),
+        mimeType: file.mimetype,
+        content: await file.toBuffer(),
       });
+    },
+  );
 
-      const { content: _content, ...response } = asset;
-      return reply.code(201).send({ asset: response });
+  app.post<{ Params: { projectId: string } }>(
+    '/v1/assets/uploads/project/:projectId',
+    { bodyLimit: MAX_MULTIPART_BODY_BYTES },
+    async (request, reply) => {
+      if (options.localFirstUploads !== true)
+        return reply.code(404).send({ error: 'project image upload unavailable' });
+      const scope = projectScope(requestPrincipals, request);
+      if (!scope.ownerId) return reply.code(401).send({ error: 'authentication required' });
+      const { projectId } = request.params;
+      if (!(await findUploadProject(projectId, scope)))
+        return reply.code(404).send({ error: 'project not found' });
+      if (!request.isMultipart())
+        return reply.code(415).send({ error: 'multipart/form-data is required' });
+      if (Number(request.headers['content-length']) > MAX_MULTIPART_BODY_BYTES)
+        return reply.code(413).send(UPLOAD_LIMIT_ERROR);
+
+      const parts = request.parts({ limits: { parts: 1, fields: 0 } });
+      const invalidFile = () =>
+        reply.code(400).send({ error: 'exactly one file field is required' });
+      try {
+        const first = await parts.next();
+        if (first.done) return invalidFile();
+        const file = first.value;
+        if (file.type !== 'file') return invalidFile();
+        if (file.fieldname !== 'file') {
+          file.file.resume();
+          return invalidFile();
+        }
+        const name = uploadFileNameSchema.safeParse(file.filename);
+        if (!name.success) {
+          file.file.resume();
+          return reply.code(400).send({ error: 'file name must contain 1 to 240 characters' });
+        }
+        const content = await file.toBuffer();
+        // Let multipart enforce its one-part limit before storing anything.
+        await parts.next();
+        return saveMultipartAsset(
+          request,
+          reply,
+          { name: name.data, mimeType: file.mimetype, content },
+          projectId,
+        );
+      } catch (error) {
+        if (
+          error instanceof app.multipartErrors.PartsLimitError ||
+          error instanceof app.multipartErrors.FilesLimitError ||
+          error instanceof app.multipartErrors.FieldsLimitError ||
+          error instanceof app.multipartErrors.PrototypeViolationError
+        )
+          return invalidFile();
+        if (
+          error instanceof Error &&
+          (error.message === 'Multipart: Boundary not found' ||
+            error.message.endsWith('terminated early due to unexpected end of multipart data'))
+        )
+          return reply.code(400).send({ error: 'malformed multipart upload' });
+        throw error;
+      }
     },
   );
 
   app.post('/v1/assets/uploads/init', async (request, reply) => {
     const result = z
       .object({
-        name: z.string().trim().min(1).max(240),
+        name: uploadFileNameSchema,
         mimeType: z.string().trim().min(1).max(160),
         sizeBytes: z.number().int().positive(),
         sha256: z.string().regex(/^[a-f0-9]{64}$/i),
@@ -4573,7 +4680,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     const result = z
       .object({
         uploadId: z.string().min(1),
-        name: z.string().trim().min(1).max(240),
+        name: uploadFileNameSchema,
         mimeType: z.string().min(1),
         sizeBytes: z.number().int().positive(),
         sha256: z.string().regex(/^[a-f0-9]{64}$/i),
@@ -4604,16 +4711,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         .send({ error: 'upload completion metadata does not match initialization' });
     }
     const { projectId } = result.data;
-    if (projectId !== undefined) {
-      const project = await projectStore
-        .get(projectId, projectScope(requestPrincipals, request))
-        .catch((error: unknown) => {
-          // Prisma rejects malformed UUIDs before it can return a missing project.
-          if (isErrorCode(error) && error.code === 'P2023') return undefined;
-          throw error;
-        });
-      if (!project) return reply.code(404).send({ error: 'project not found' });
-    }
+    if (
+      projectId !== undefined &&
+      !(await findUploadProject(projectId, projectScope(requestPrincipals, request)))
+    )
+      return reply.code(404).send({ error: 'project not found' });
     const content = await uploadSessionStore.getContent(upload.uploadId, scope);
     if (!content) return reply.code(409).send({ error: 'upload content is not ready' });
     const validation = validateUploadContent(upload.name, upload.mimeType, content);
@@ -4665,22 +4767,18 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     return reply.code(201).send({ asset: response });
   });
 
-  app.post<{ Params: { assetId: string } }>(
-    '/v1/assets/:assetId/extract-audio',
-    async (request, reply) => {
-      const body = z
-        .object({
-          projectId: z.string().trim().min(1).max(512),
-          version: z.number().int().min(1).max(2147483647).optional(),
-          name: z.string().trim().min(1).max(240),
-        })
-        .strict()
-        .safeParse(request.body);
+  const processAudio =
+    (trim: boolean) =>
+    async (request: FastifyRequest<{ Params: { assetId: string } }>, reply: FastifyReply) => {
+      const body = (trim ? trimAudioSchema : extractAudioSchema).safeParse(request.body);
       if (!body.success) {
-        return reply.code(400).send({ code: 'invalid_request', error: '音频提取参数无效' });
+        return reply.code(400).send({
+          code: 'invalid_request',
+          error: trim ? '音频裁剪参数无效' : '音频提取参数无效',
+        });
       }
 
-      const { projectId, version: requestedVersion, name } = body.data;
+      const { projectId, version: requestedVersion, name, range } = body.data;
       const { assetId } = request.params;
       const owner = projectScope(requestPrincipals, request);
       const controller = new AbortController();
@@ -4705,7 +4803,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         if (!asset) throw new VideoAudioError('source_missing');
         if (asset.status !== 'ready')
           return reply.code(400).send({ code: 'asset_archived', error: '源素材已归档' });
-        if (asset.mediaType !== 'video') throw new VideoAudioError('invalid_video');
+        if (asset.mediaType !== (trim ? 'audio' : 'video'))
+          throw new VideoAudioError('invalid_video');
 
         const extractor = options.videoAudioExtractor;
         if (!extractor) throw new VideoAudioError('ffmpeg_unavailable');
@@ -4713,6 +4812,22 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         // 有版本时只读该固定对象；没有版本索引的历史素材才读取当前原件。
         const version = requestedVersion ?? asset.latestVersion;
         signal.throwIfAborted();
+        if (range) {
+          const versions = await assetStore.listVersions(assetId, sourceScope);
+          signal.throwIfAborted();
+          const durationSeconds = versions.find((entry) => entry.version === version)?.metadata
+            ?.durationSeconds;
+          if (
+            typeof durationSeconds === 'number' &&
+            Number.isFinite(durationSeconds) &&
+            durationSeconds > 0 &&
+            range.endMs / 1000 > durationSeconds
+          ) {
+            return reply
+              .code(400)
+              .send({ code: 'invalid_request', error: '裁剪范围超出源音频时长' });
+          }
+        }
         let source: AssetContentSource | Buffer | undefined;
         if (version === undefined) {
           source = assetStore.getContentSource
@@ -4726,7 +4841,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         signal.throwIfAborted();
         if (!source) throw new VideoAudioError('source_missing');
 
-        const content = await extractor(source, signal);
+        const content = range
+          ? await extractor(source, signal, range)
+          : await extractor(source, signal);
         signal.throwIfAborted();
         if (content.byteLength === 0) throw new VideoAudioError('invalid_video');
         const input = { content, mimeType: 'audio/mpeg', mediaType: 'audio' } as const;
@@ -4752,6 +4869,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         if (!currentAsset) throw new VideoAudioError('source_missing');
         if (currentAsset.status !== 'ready')
           return reply.code(400).send({ code: 'asset_archived', error: '源素材已归档' });
+        if (trim && currentAsset.mediaType !== 'audio') throw new VideoAudioError('invalid_video');
 
         const saved = await assetStore.create({
           name,
@@ -4766,15 +4884,23 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       } catch (error) {
         if (signal.aborted) return reply;
         if (isErrorCode(error) && error.code === 'P2023')
-          return reply.code(404).send({ code: 'source_missing', error: '项目或源视频不存在' });
+          return reply.code(404).send({
+            code: 'source_missing',
+            error: trim ? '项目或源音频不存在' : '项目或源视频不存在',
+          });
         if (!(error instanceof VideoAudioError)) throw error;
         const [status, message] = VIDEO_AUDIO_ERRORS[error.code];
-        return reply.code(status).send({ code: error.code, error: message });
+        return reply.code(status).send({
+          code: error.code,
+          error: trim ? AUDIO_TRIM_ERROR_MESSAGES[error.code] : message,
+        });
       } finally {
         reply.raw.off('close', cancel);
       }
-    },
-  );
+    };
+
+  app.post('/v1/assets/:assetId/extract-audio', processAudio(false));
+  app.post('/v1/assets/:assetId/trim-audio', processAudio(true));
 
   app.post<{ Params: { assetId: string } }>('/v1/assets/:assetId/share', async (request, reply) => {
     reply.header('cache-control', 'no-store');
@@ -5044,15 +5170,38 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       }
 
       const scope = assetScope(requestPrincipals, request);
-      const asset = await getReadableAssetMetadata(assetStore, request.params.assetId, scope);
+      const fixedVersion = result.data.version;
+      let checkedCurrentContentKey: string | undefined;
+      const asset = await getReadableAssetMetadata(
+        assetStore,
+        request.params.assetId,
+        scope,
+        fixedVersion === undefined
+          ? undefined
+          : (contentKey) => {
+              checkedCurrentContentKey = contentKey;
+            },
+      );
       if (!asset) return reply.code(404).send({ error: 'asset not found' });
 
+      const generatedVideo = isReadyGeneratedVideo(asset);
+      let existingVersion: AssetVersionRecord | undefined;
       const resource = accessResource(request.params.assetId, result.data);
-      if (result.data.version !== undefined) {
+      if (fixedVersion !== undefined) {
         const exists = await assetContentExists(
           assetStore,
           request.params.assetId,
-          { version: result.data.version },
+          {
+            version: fixedVersion,
+            ...(generatedVideo
+              ? {
+                  checkedCurrentContentKey,
+                  onExistingVersion: (version) => {
+                    existingVersion = version;
+                  },
+                }
+              : {}),
+          },
           scope,
         );
         if (!exists) return reply.code(404).send({ error: 'asset version not found' });
@@ -5069,13 +5218,31 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       const expiresIn = result.data.expiresInSeconds ?? 300;
       const expiresAt = Date.now() + expiresIn * 1000;
       const playback = result.data.playback;
-      const playbackVersion = result.data.version ?? asset.latestVersion;
-      const issue = (url: string, quality: 'preview' | 'original' = 'original') =>
-        reply.header('cache-control', 'private, no-store').send({
+      const playbackVersion = fixedVersion ?? asset.latestVersion;
+      let versionRecord: Promise<AssetVersionRecord | undefined> | undefined;
+      const readFixedVersion = () =>
+        (versionRecord ??= existingVersion
+          ? Promise.resolve(existingVersion)
+          : assetStore
+              .listVersions(asset.id, scope)
+              .then((versions) => versions.find((version) => version.version === fixedVersion)));
+      const issue = async (
+        url: string,
+        quality: 'preview' | 'original' = 'original',
+        upstreamExpiresAt?: number,
+      ) => {
+        const version =
+          quality === 'original' && generatedVideo && fixedVersion !== undefined
+            ? await readFixedVersion().catch(() => undefined)
+            : undefined;
+        return reply.header('cache-control', 'private, no-store').send({
           url,
-          expiresAt: new Date(expiresAt).toISOString(),
+          expiresAt: new Date(Math.min(expiresAt, upstreamExpiresAt ?? expiresAt)).toISOString(),
           ...(playback ? { playback: quality } : {}),
+          ...(upstreamExpiresAt !== undefined ? { source: 'upstream' } : {}),
+          ...(hasVideoPreviewDescriptor(version) ? { previewAvailable: true } : {}),
         });
+      };
       if (playback && asset.mediaType !== 'video')
         return reply.code(400).send({ error: 'invalid video playback request' });
       if (playback && playbackVersion && asset.status === 'ready') {
@@ -5101,6 +5268,21 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
             `/v1/assets/${encodeURIComponent(asset.id)}/versions/${playbackVersion}/preview?access_token=${encodeURIComponent(token)}`,
             'preview',
           );
+        }
+      }
+      if (
+        options.resultMediaCache &&
+        result.data.mode !== 'proxy' &&
+        fixedVersion === 1 &&
+        !result.data.derivative &&
+        generatedVideo
+      ) {
+        const upstream = await options.resultMediaCache.upstreamVideo(
+          asset.id,
+          async () => (await readFixedVersion())?.sha256,
+        );
+        if (upstream && Math.min(expiresAt, upstream.expiresAt) > Date.now()) {
+          return issue(upstream.url, 'original', upstream.expiresAt);
         }
       }
       const mirrored = chinaOriginal(asset, result.data.version, request.headers['cf-ipcountry']);
@@ -5332,6 +5514,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         !hasAccessToken &&
         content &&
         !Buffer.isBuffer(content) &&
+        !content.cached &&
         content.sizeBytes === asset.sizeBytes
       ) {
         source = {
@@ -5673,6 +5856,23 @@ async function sendAssetContent(
   return reply.header('content-length', String(sizeBytes)).send(payload);
 }
 
+/** 只用固定版本的轻量预览描述提示切换。实际播放时仍检查文件。 */
+function hasVideoPreviewDescriptor(version: AssetVersionRecord | undefined): boolean {
+  if (version?.metadata?.generated !== true) return false;
+  const { derivatives } = version.metadata;
+  const preview = isRecord(derivatives) ? derivatives.preview : undefined;
+  return (
+    isRecord(preview) &&
+    preview.mimeType === 'video/mp4' &&
+    typeof preview.sizeBytes === 'number' &&
+    Number.isSafeInteger(preview.sizeBytes) &&
+    preview.sizeBytes > 0 &&
+    preview.sizeBytes < version.sizeBytes &&
+    typeof preview.sha256 === 'string' &&
+    /^[a-f0-9]{64}$/.test(preview.sha256)
+  );
+}
+
 /** 未提供地区头的自建入口也可使用杭州副本。地区信息只影响路由。 */
 function chinaOriginal(
   asset: Asset,
@@ -5714,20 +5914,32 @@ async function getReadableAssetMetadata(
   assetStore: AssetStore,
   assetId: string,
   scope: AssetScope,
+  onExistingCurrentContent?: (contentKey: string) => void,
 ): Promise<Asset | undefined> {
   if (assetStore.getMetadata && assetStore.hasContent) {
     const metadata = await assetStore.getMetadata(assetId, scope);
-    if (!metadata || !(await assetStore.hasContent(assetId, {}, scope))) return undefined;
+    if (!metadata) return undefined;
+    const selector =
+      onExistingCurrentContent && isReadyGeneratedVideo(metadata)
+        ? { onExistingCurrentContent }
+        : {};
+    if (!(await assetStore.hasContent(assetId, selector, scope))) return undefined;
     return metadata;
   }
   return assetStore.get(assetId, scope);
+}
+
+function isReadyGeneratedVideo(asset: Asset): boolean {
+  return (
+    asset.mediaType === 'video' && asset.status === 'ready' && asset.metadata?.generated === true
+  );
 }
 
 /** 只检查所选版本或派生对象；旧适配器回退到原有完整读取。 */
 async function assetContentExists(
   assetStore: AssetStore,
   assetId: string,
-  selector: AccessUrlRequest,
+  selector: AssetContentSelector,
   scope: AssetScope,
 ): Promise<boolean> {
   if (assetStore.hasContent) return assetStore.hasContent(assetId, selector, scope);
@@ -5866,7 +6078,7 @@ function createAssetResultArchiver(assetStore: AssetStore): RunResultArchiver {
       content: output.content,
       metadata: {
         source: 'run',
-        // 生成时只打「生成资源」标记；72 小时倒计时改由用户存储水位触发。
+        // 清理和对外过期时间由生成资源保留规则按生成时间计算。
         generated: true,
         generatedAt: generatedAt.toISOString(),
         runId: run.id,

@@ -22,6 +22,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -71,6 +72,7 @@ import {
 } from '@multimodal-canvas/ui';
 import type { AssetFlowNode } from '../canvas-utils';
 import { resolveNodeButtonPrice } from '../pages/drama-video-pricing';
+import { formatCanvasPrice } from './canvas-price-display';
 import { TextPromptEditor } from '../TextPromptEditor';
 import {
   MidjourneyAdjuster,
@@ -406,6 +408,7 @@ export function NodeQuickEditor({
   const runControl = useNodeRunControl(runControlStore, node.id);
   const canStop = busy && runControl.stoppable && Boolean(onStop);
   const showImageEditSourceCard = useWorkspacePreferences((state) => state.showImageEditSourceCard);
+  const priceUnit = useWorkspacePreferences((state) => state.canvasPriceUnit);
   const setShowImageEditSourceCard = useWorkspacePreferences(
     (state) => state.setShowImageEditSourceCard,
   );
@@ -442,8 +445,48 @@ export function NodeQuickEditor({
     text: string;
     document?: PromptDocument;
   }>();
+  const autoMatchingRef = useRef<{
+    document: PromptDocument;
+    savedPrompt?: string;
+    savedDocument?: PromptDocument;
+  } | null>(null);
+  useLayoutEffect(
+    () => () => {
+      autoMatchingRef.current = null;
+    },
+    [node.id],
+  );
+  useLayoutEffect(() => {
+    const request = autoMatchingRef.current;
+    if (
+      request &&
+      (request.savedPrompt !== node.data.prompt ||
+        (request.savedDocument !== node.data.promptDocument &&
+          JSON.stringify(request.savedDocument) !== JSON.stringify(node.data.promptDocument)))
+    ) {
+      autoMatchingRef.current = null;
+    }
+  }, [node.data.prompt, node.data.promptDocument]);
+  const invalidateAutoMatchForDraft = useCallback((document: PromptDocument) => {
+    const request = autoMatchingRef.current;
+    if (
+      request &&
+      request.document !== document &&
+      JSON.stringify(request.document) !== JSON.stringify(document)
+    ) {
+      autoMatchingRef.current = null;
+    }
+  }, []);
+  const commitPromptDocument = useCallback(
+    (document: PromptDocument) => {
+      invalidateAutoMatchForDraft(document);
+      onPromptDocumentChange?.(document);
+    },
+    [invalidateAutoMatchForDraft, onPromptDocumentChange],
+  );
   const observePromptDraft = useCallback(
     (document: PromptDocument) => {
+      invalidateAutoMatchForDraft(document);
       setPromptDraft({ nodeId: node.id, document });
       setAutoMatchNotice((current) => {
         if (!current || current.nodeId !== node.id) return current;
@@ -453,9 +496,8 @@ export function NodeQuickEditor({
         return undefined;
       });
     },
-    [node.id],
+    [invalidateAutoMatchForDraft, node.id],
   );
-  const autoMatchingRef = useRef(false);
   const handleAutoMatchReferences = useCallback(async () => {
     if (
       autoMatchingRef.current ||
@@ -472,7 +514,12 @@ export function NodeQuickEditor({
             version: 1 as const,
             blocks: [{ type: 'text' as const, text: node.data.prompt ?? '' }],
           });
-    autoMatchingRef.current = true;
+    const request = {
+      document: currentDocument,
+      savedPrompt: node.data.prompt,
+      savedDocument: node.data.promptDocument,
+    };
+    autoMatchingRef.current = request;
     try {
       let effectiveAssets = assets;
       let effectiveCanvasAssets = canvasAssets;
@@ -485,6 +532,7 @@ export function NodeQuickEditor({
       });
       if (result.unavailableCanvasSourceNodeIds.length > 0 && onResolveCanvasAssetVersions) {
         const refreshed = await onResolveCanvasAssetVersions(result.unavailableCanvasSourceNodeIds);
+        if (autoMatchingRef.current !== request) return;
         const byId = new Map(refreshed.map((asset) => [asset.id, asset]));
         let hydratedAny = false;
         const nextCanvasAssets = effectiveCanvasAssets.map((item) => {
@@ -542,6 +590,7 @@ export function NodeQuickEditor({
         });
       }
     } catch (error) {
+      if (autoMatchingRef.current !== request) return;
       setAutoMatchNotice({
         nodeId: node.id,
         text:
@@ -550,7 +599,7 @@ export function NodeQuickEditor({
             : '自动匹配资源引用失败，请检查提示词文档结构和现有引用。',
       });
     } finally {
-      autoMatchingRef.current = false;
+      if (autoMatchingRef.current === request) autoMatchingRef.current = null;
     }
   }, [
     assets,
@@ -1082,7 +1131,7 @@ export function NodeQuickEditor({
         }
         ariaLabel={imageEditSource ? '图片修改要求' : '提示词'}
         onChange={onPromptDocumentChange ? undefined : onPromptChange}
-        onDocumentChange={onPromptDocumentChange}
+        onDocumentChange={onPromptDocumentChange ? commitPromptDocument : undefined}
         onTransformPastedText={
           showMidjourney && onParametersChange ? handleMidjourneyPaste : undefined
         }
@@ -1556,6 +1605,7 @@ export function NodeQuickEditor({
         }
       >
         <Tooltip
+          open={mediaSettingsOpen ? false : undefined}
           title={
             mjSummary ??
             visibleSummaryItems.map((item) => item.label + '：' + item.value).join(' · ')
@@ -1694,7 +1744,7 @@ export function NodeQuickEditor({
               <Tooltip
                 title={
                   runPrice
-                    ? `${runIssue ?? '立即开始生成当前节点'} · ${runPrice.detail}`
+                    ? `${runIssue ?? '立即开始生成当前节点'} · ${formatCanvasPrice(runPrice.detail, priceUnit)}`
                     : (runIssue ?? '立即开始生成当前节点')
                 }
                 placement="top"
@@ -1718,7 +1768,9 @@ export function NodeQuickEditor({
                   )}
                   <span>{busy ? '生成中' : '生成'}</span>
                   {runPrice && (
-                    <span className="node-quick-editor-run-price">{runPrice.label}</span>
+                    <span className="node-quick-editor-run-price">
+                      {formatCanvasPrice(runPrice.label, priceUnit)}
+                    </span>
                   )}
                 </Button>
               </Tooltip>
@@ -2610,6 +2662,16 @@ function AspectRatioPreview({ ratio }: { ratio?: string }) {
   );
 }
 
+/** 只滚动当前菜单。offsetTop 使用实际网格位置，不受弹层缩放动画影响。 */
+function centerSelectedModel(container: HTMLElement) {
+  const option = container.querySelector<HTMLElement>('[role="option"][aria-selected="true"]');
+  const holder = option?.closest<HTMLElement>('.ant-select-dropdown-list-holder');
+  if (!option || !holder || holder.scrollHeight <= holder.clientHeight) return;
+  // 超高的选项优先显示顶部名称，首尾项由浏览器限制在滚动范围内。
+  holder.scrollTop =
+    option.offsetTop - Math.max(0, (holder.clientHeight - option.offsetHeight) / 2);
+}
+
 /** 保留参数短枚举、模型分组和未设置语义；选项导航与焦点由 Ant Design 处理。 */
 export function NodeParameterSelect({
   label,
@@ -2647,6 +2709,7 @@ export function NodeParameterSelect({
   onOpenChange?: (open: boolean) => void;
 }) {
   const selectId = useId();
+  const priceUnit = useWorkspacePreferences((state) => state.canvasPriceUnit);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedGroup, setSelectedGroup] = useState('');
   const [selectOpen, setSelectOpen] = useState(false);
@@ -2654,6 +2717,31 @@ export function NodeParameterSelect({
   const [hoveredOptionValue, setHoveredOptionValue] = useState<string | undefined>(undefined);
   const [popoverAlignLeft, setPopoverAlignLeft] = useState(false);
   const popupShellRef = useRef<HTMLDivElement | null>(null);
+  // rc-select 打开时还会异步按单列累计高度滚动。仅在用户接手前校正这次滚动。
+  const openingModelMenu = useRef(false);
+  const stopModelAlignment = () => {
+    openingModelMenu.current = false;
+  };
+  const attachPopupShell = useCallback(
+    (container: HTMLDivElement | null) => {
+      popupShellRef.current = container;
+      if (!container) return;
+      // 列表可能延后挂载。搜索和分组切换只更新新列表的可访问名称，不抢回滚动位置。
+      let initialList = selectOpen;
+      const syncListbox = () => {
+        const list = container.querySelector<HTMLElement>('[role="listbox"]');
+        if (!list) return;
+        list.setAttribute('aria-label', `${label}选项`);
+        if (initialList && openingModelMenu.current) centerSelectedModel(list);
+        initialList = false;
+      };
+      const observer = new MutationObserver(syncListbox);
+      observer.observe(container, { childList: true, subtree: true });
+      syncListbox();
+      return () => observer.disconnect();
+    },
+    [label, selectOpen],
+  );
   const updateHoveredOption = (nextValue?: string) => {
     setHoveredOptionValue(nextValue);
     if (nextValue && popupShellRef.current) {
@@ -2736,6 +2824,9 @@ export function NodeParameterSelect({
   return (
     <div
       className={['node-parameter-select', 'compact-select', className].filter(Boolean).join(' ')}
+      onKeyDownCapture={stopModelAlignment}
+      onPointerDownCapture={stopModelAlignment}
+      onWheelCapture={stopModelAlignment}
     >
       <span className="compact-select-label">{label}</span>
       <Select<string>
@@ -2747,7 +2838,11 @@ export function NodeParameterSelect({
         disabled={disabled || !options.some((option) => !option.disabled)}
         options={grouped}
         onSelect={selectOption}
+        onPopupScroll={(event) => {
+          if (openingModelMenu.current) centerSelectedModel(event.currentTarget);
+        }}
         onOpenChange={(nextOpen) => {
+          openingModelMenu.current = nextOpen && searchable && Boolean(selected);
           if (searchable) setSelectOpen(nextOpen);
           onOpenChange?.(nextOpen);
           if (!nextOpen) {
@@ -2777,7 +2872,7 @@ export function NodeParameterSelect({
           popup: {
             root:
               optionLayout === 'two-column'
-                ? 'node-parameter-options node-parameter-options-two-col'
+                ? 'node-parameter-options node-parameter-options-two-col node-model-options'
                 : 'node-parameter-options',
             list:
               optionLayout === 'grid'
@@ -2792,20 +2887,7 @@ export function NodeParameterSelect({
           <div
             className="node-parameter-popup-shell"
             onMouseLeave={() => setHoveredOptionValue(undefined)}
-            ref={(container) => {
-              popupShellRef.current = container;
-              if (!container) return;
-              /** 为可能延后挂载的真实选项列表补名称，不创建替代角色或接管焦点。 */
-              const labelListbox = () => {
-                container
-                  .querySelector('[role="listbox"]')
-                  ?.setAttribute('aria-label', `${label}选项`);
-              };
-              const observer = new MutationObserver(labelListbox);
-              observer.observe(container, { childList: true, subtree: true });
-              labelListbox();
-              return () => observer.disconnect();
-            }}
+            ref={attachPopupShell}
           >
             {searchable && (
               <div
@@ -2921,19 +3003,23 @@ export function NodeParameterSelect({
                     所属分组：{hoveredOption.trailingLabel}
                   </div>
                 )}
-                <div className="node-parameter-price-headline">{hoveredPricing.headline}</div>
+                <div className="node-parameter-price-headline">
+                  {formatCanvasPrice(hoveredPricing.headline, priceUnit)}
+                </div>
                 {hoveredPricing.tiers && hoveredPricing.tiers.length > 0 && (
                   <div className="node-parameter-price-tiers">
                     {hoveredPricing.tiers.map((tier) => (
                       <div key={tier.label} className="node-parameter-price-tier">
                         <span>{tier.label}</span>
-                        <strong>{tier.price}</strong>
+                        <strong>{formatCanvasPrice(tier.price, priceUnit)}</strong>
                       </div>
                     ))}
                   </div>
                 )}
                 {hoveredPricing.note && (
-                  <p className="node-parameter-price-note">{hoveredPricing.note}</p>
+                  <p className="node-parameter-price-note">
+                    {formatCanvasPrice(hoveredPricing.note, priceUnit)}
+                  </p>
                 )}
               </aside>
             )}
@@ -2972,7 +3058,7 @@ export function NodeParameterSelect({
             </span>
             {option.data.pricingSummary?.compact && (
               <span className="node-parameter-option-compact-price">
-                {option.data.pricingSummary.compact}
+                {formatCanvasPrice(option.data.pricingSummary.compact, priceUnit)}
               </span>
             )}
           </span>

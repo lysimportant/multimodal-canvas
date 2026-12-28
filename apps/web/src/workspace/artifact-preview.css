@@ -30,17 +30,27 @@
 
 .artifact-preview-state.asset-card-preview {
   flex: 0 0 40px;
-  min-height: 40px;
-  padding: 0;
+  height: 40px;
+  width: 40px;
 }
 
-/* 紧凑资源卡只留图标：antd Alert 会把正文和操作包进 section/actions 两层，
-   原规则只命中直接子 span/button，因此要按新结构一起隐藏，40px 布局才不会撑开。 */
-.artifact-preview-state.asset-card-preview > span,
-.artifact-preview-state.asset-card-preview > button,
-.artifact-preview-state.asset-card-preview .ant-alert-section,
-.artifact-preview-state.asset-card-preview .ant-alert-actions {
-  display: none;
+/* 小缩略图的加载、失败和缺失状态只绘制图标，状态正文仍可被辅助技术读取。 */
+.artifact-preview-state:is(.asset-card-preview, .resource-mention-preview) {
+  box-sizing: border-box;
+  gap: 0;
+  min-height: 0;
+  padding: 0;
+  position: relative;
+}
+
+.artifact-preview-state:is(.asset-card-preview, .resource-mention-preview)
+  > :is(span, .ant-alert-section):not(.ant-alert-icon) {
+  clip-path: inset(50%);
+  height: 1px;
+  overflow: hidden;
+  position: absolute;
+  white-space: nowrap;
+  width: 1px;
 }
 
 .artifact-preview-media-shell.inspector-result-preview {
@@ -74,9 +84,6 @@
 }
 .artifact-preview-media-shell:hover .artifact-preview-open-button.ant-btn,
 .artifact-preview-media-shell:focus-within .artifact-preview-open-button.ant-btn,
-.flow-asset-node:hover .artifact-preview-open-button.ant-btn,
-.flow-asset-node:focus-within .artifact-preview-open-button.ant-btn,
-.react-flow__node:focus-within .artifact-preview-open-button.ant-btn,
 .artifact-preview-open-button.ant-btn:focus-visible {
   opacity: 1;
   pointer-events: auto;
@@ -110,6 +117,53 @@
   transform: translate(-50%, -50%) scale(1.06);
 }
 .artifact-preview-play-button:focus-visible {
+  outline: 2px solid var(--mc-accent, #18794e);
+  outline-offset: 3px;
+}
+.artifact-preview-play-button[aria-busy='true'] {
+  opacity: 0;
+}
+.artifact-video-wait {
+  align-items: center;
+  background: rgb(15 23 32 / 84%);
+  border-radius: 16px;
+  box-sizing: border-box;
+  color: #fff;
+  display: flex;
+  font-size: 12px;
+  gap: 6px;
+  left: 50%;
+  line-height: 18px;
+  max-width: 100%;
+  padding: 6px 10px;
+  pointer-events: none;
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  white-space: nowrap;
+  z-index: 2;
+}
+.artifact-video-wait > svg {
+  flex: none;
+}
+.artifact-video-wait > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.node-video-controls ~ .artifact-video-wait {
+  top: max(
+    18px,
+    calc(
+      50% -
+        (
+          var(--node-video-action-height, 30px) + var(--node-video-seek-height, 18px) +
+            var(--node-video-time-height, 0px) + 16px
+        ) /
+        2
+    )
+  );
+}
+.artifact-preview-play-button:focus-visible ~ .artifact-video-wait {
   outline: 2px solid var(--mc-accent, #18794e);
   outline-offset: 3px;
 }
@@ -344,8 +398,18 @@
   width: 100%;
 }
 
-.flow-node-preview .artifact-preview-video-shell > video {
-  pointer-events: none;
+.artifact-preview-media.artifact-preview-node-media:is(img, video) {
+  height: calc(100% - 2 * var(--flow-node-preview-inset-y, 0px));
+  width: calc(100% - 2 * var(--flow-node-preview-inset-x, 0px));
+}
+
+.artifact-preview-node-media[role='button'] {
+  cursor: zoom-in;
+}
+
+.artifact-preview-node-media:focus-visible {
+  outline: 2px solid var(--mc-accent, #18794e);
+  outline-offset: -3px;
 }
 
 .artifact-preview-video-shell > .node-video-controls {
@@ -687,6 +751,10 @@
   font-size: 11px;
   max-width: 100%;
   overflow-wrap: anywhere;
+}
+
+.artifact-preview-state.artifact-preview-state-loading {
+  color: var(--mc-text-muted, #64748b);
 }
 
 .artifact-preview-retry,

@@ -1,4 +1,5 @@
 import {
+  createPromptOptimizationCanvas,
   mentionDisplayName,
   PROMPT_SKILLS,
   promptDocumentSchema,
@@ -198,7 +199,22 @@ function PromptSkillPanelSession({
 
   /** 编辑中的输入可能超出文档上限，保留已有预览而不是在渲染期间抛错。 */
   const inputDocument = promptDocumentSchema.safeParse(promptDocument);
-  const inputIssue = inputDocument.success
+  // 工作台草稿还会转义并嵌入优化指令。按服务端同一规则校验组装后的长度。
+  let inputInvalid = !inputDocument.success;
+  if (isAuthoring && inputDocument.success && skill && skillAvailable) {
+    try {
+      createPromptOptimizationCanvas({
+        skillId: skill.id,
+        skill,
+        mediaType,
+        input: inputDocument.data,
+        guidance,
+      });
+    } catch {
+      inputInvalid = true;
+    }
+  }
+  const inputIssue = !inputInvalid
     ? undefined
     : isAuthoring
       ? '草稿和升级要求超出输入限制，请精简后再生成预览'
@@ -206,6 +222,7 @@ function PromptSkillPanelSession({
   const stale =
     pending !== undefined &&
     ((!skillsLoading && (!skillAvailable || pending.request.skillVersion !== skill?.version)) ||
+      !!inputIssue ||
       !inputDocument.success ||
       requestBaseline(pending.request) !==
         JSON.stringify([
@@ -367,6 +384,7 @@ function PromptSkillPanelSession({
       !projectId ||
       !skill ||
       !skillAvailable ||
+      inputIssue ||
       !inputDocument.success
     )
       return;

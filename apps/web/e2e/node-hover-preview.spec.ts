@@ -1,6 +1,7 @@
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import type { CanvasDocument, RequestPromptRecord } from '@multimodal-canvas/domain';
+import { openNodeMedia } from './node-media.helpers';
 
 /** 全部内容来自本地夹具，悬浮与提示词查看不产生供应商请求。 */
 const project = {
@@ -141,6 +142,7 @@ async function installFixture(
     if (message.type() === 'error') errors.push(message.text());
   });
   await page.addInitScript(() => {
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
     localStorage.setItem(
       'multimodal-canvas:auth-session',
       JSON.stringify({
@@ -667,7 +669,7 @@ async function openHdViewer(page: Page, viewport: { width: number; height: numbe
   await node.hover({ position: { x: 16, y: 16 } });
   const nodeBefore = (await node.boundingBox())!;
   const canvasTransform = await page.locator('.react-flow__viewport').getAttribute('style');
-  await node.getByRole('button', { name: /^预览图片：/ }).click();
+  await openNodeMedia(node);
   const viewer = page.getByRole('dialog', { name: '图片结果结果', exact: true });
   await expect(viewer).toBeVisible();
   const stage = viewer.locator('.artifact-preview-image-stage');
@@ -883,7 +885,7 @@ for (const viewport of [
       await reference.getByRole('button', { name: '关闭预览', exact: true }).click();
       await page.getByRole('button', { name: '折叠资源栏', exact: true }).click();
       await node.hover({ position: { x: 16, y: 16 } });
-      await node.getByRole('button', { name: /^预览图片：/ }).click();
+      await openNodeMedia(node);
       await expect(viewer).toBeVisible();
       await expectFitted(viewer);
       expect((await imageGeometry(image)).naturalWidth).toBe(3840);

@@ -4,10 +4,10 @@ import {
   contentUrl,
   installFixture,
   inspectDownload,
-  filename,
   project,
   settleFrames,
 } from './image-thumbnail-cache.helpers';
+import { openNodeMedia } from './node-media.helpers';
 
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
@@ -61,7 +61,7 @@ test('大画布按需内容保留端口、原图与下载，拖动后保存撤�
   const node = page.locator(`.react-flow__node[data-id="${id}"]`);
   await node.hover();
   // 桌面端大画布仅在选中节点或焦点进入节点后挂载操作栏。
-  await node.getByRole('button', { name: /^预览图片/ }).focus();
+  await node.getByRole('button', { name: /^编辑节点名称/ }).focus();
   await expect(node.locator('.flow-node-floating-controls')).toBeVisible();
   const image = node.locator('.flow-node-preview img');
   await expect(image).toBeVisible();
@@ -102,22 +102,18 @@ test('大画布按需内容保留端口、原图与下载，拖动后保存撤�
     .poll(() => fixture.canvas().nodes.find((item) => item.id === id)!.position)
     .toEqual(before.position);
   await node.hover();
-  await node.getByRole('button', { name: /^预览图片/ }).click();
+  await openNodeMedia(node);
   const dialog = page.getByRole('dialog');
   const original = dialog.locator('img');
   await expect
     .poll(() => original.evaluate((element) => (element as HTMLImageElement).naturalWidth))
     .toBe(3840);
-  const index = Number(id.slice('thumb-node-'.length));
-  const host = new URL(page.url()).host.replaceAll(':', '_');
-  const originalName = filename(assetId(index), 1);
-  await page.clock.setFixedTime(await page.evaluate(() => new Date(2026, 9, 2, 12, 34).getTime()));
   const downloadPromise = page.waitForEvent('download');
   await dialog.getByRole('button', { name: '下载原文件' }).click();
   await inspectDownload(
     await downloadPromise,
     fixture.images[0]!.original,
-    `LoveTV漫剧画布_${host}_${originalName.replace(/\.png$/, '')}_20261002-1234.png`,
+    `${before.data.label}.png`,
   );
   await dialog.getByRole('button', { name: '关闭预览' }).click();
   await settleFrames(page);

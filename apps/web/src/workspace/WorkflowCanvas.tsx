@@ -1,5 +1,6 @@
 import type { ProjectResourceSearch } from '../project-resource-search';
 import { AssetRetentionContext } from './asset-retention';
+import { CanvasUploadPreviews, type PendingCanvasUpload } from './CanvasUploadPreviews';
 import './canvas-drag-performance.css';
 import './canvas-alignment-guide.css';
 import './node-reference-pick.css';
@@ -126,6 +127,7 @@ import {
   type NodeMediaDerivationHandler,
   type NodeResizeHandler,
   type NodeVideoFrameHandler,
+  type NodeAudioTrimHandler,
 } from './AssetNode';
 import { CanvasNodeToolbar } from './CanvasNodeToolbar';
 import { useMobileWorkspace } from './MobileWorkspacePanel';
@@ -356,6 +358,7 @@ const VIDEO_UPSCALE_REFERENCE_PICK_NOTICE =
   '添加源视频：点击画布中的视频节点，按 Esc 或点击“完成添加”退出';
 
 export type WorkflowCanvasProps = {
+  pendingUploads?: PendingCanvasUpload[];
   /** 当前项目用于创建独立 Skill 优化任务。 */
   projectId?: string;
   /** 当前画布的视口记忆键，省略时保持默认首次适配。 */
@@ -401,7 +404,7 @@ export type WorkflowCanvasProps = {
   onAddSelectionGenerateNode?: (mediaType: MediaType, position: { x: number; y: number }) => void;
   onClearNodeSelection: () => void;
   onResizeNode: NodeResizeHandler;
-  /** 双击节点名称后的保存回调。 */
+  /** 行内编辑节点名称后的保存回调。 */
   onNodeLabelChange?: (nodeId: string, label: string) => void;
   onResizeStart?: (nodeId: string) => void;
   onNodeEnabledChange: NodeEnabledHandler;
@@ -477,6 +480,8 @@ export type WorkflowCanvasProps = {
   onCaptureFrame?: NodeVideoFrameHandler;
   /** 从当前回显视频分离音频并创建来源节点。 */
   onExtractAudio?: NodeMediaDerivationHandler;
+  /** 裁剪固定版本音频，保留来源节点。 */
+  onTrimAudio?: NodeAudioTrimHandler;
   /** 从 Midjourney 当前固定版本拆分四张独立图片。 */
   onSplitImage?: NodeMediaDerivationHandler;
   /** 对 Midjourney 四宫格或拆图后的单图发起 U1-U4 / V1-V4。 */
@@ -574,6 +579,7 @@ export function WorkflowCanvas(props: WorkflowCanvasProps) {
 }
 
 function WorkflowCanvasSession({
+  pendingUploads,
   projectId,
   viewportMemoryKey,
   promptSkills,
@@ -642,6 +648,7 @@ function WorkflowCanvasSession({
   onSplitImage,
   onCaptureFrame,
   onExtractAudio,
+  onTrimAudio,
   onMidjourneyAction,
   onRecreateVideo,
   onVideoRecreationChange,
@@ -2454,8 +2461,9 @@ function WorkflowCanvasSession({
       splitImage: onSplitImage,
       captureFrame: onCaptureFrame,
       extractAudio: onExtractAudio,
+      trimAudio: onTrimAudio,
     }),
-    [onSplitImage, onCaptureFrame, onExtractAudio],
+    [onSplitImage, onCaptureFrame, onExtractAudio, onTrimAudio],
   );
   return (
     <section
@@ -2756,9 +2764,14 @@ function WorkflowCanvasSession({
                                                       defaultEdgeOptions={FLOW_DEFAULT_EDGE_OPTIONS}
                                                       proOptions={FLOW_PRO_OPTIONS}
                                                     >
+                                                      {!!pendingUploads?.length && (
+                                                        <CanvasUploadPreviews
+                                                          slots={pendingUploads}
+                                                        />
+                                                      )}
                                                       {background !== 'blank' && (
                                                         <Background
-                                                          color="#cbd5d0"
+                                                          color="color-mix(in srgb, var(--mc-text-faint) 45%, transparent)"
                                                           gap={background === 'lines' ? 28 : 24}
                                                           size={background === 'cross' ? 7 : 1.2}
                                                           variant={
@@ -2856,7 +2869,7 @@ function WorkflowCanvasSession({
             {quickEditor}
           </QuickEditorOverlay>
         )}
-      {nodes.length === 0 && (
+      {nodes.length === 0 && !pendingUploads?.length && (
         <div className="canvas-welcome">
           <span className="canvas-kicker">工作流画布</span>
           <h2>从一个节点开始</h2>
@@ -3078,6 +3091,15 @@ function QuickEditorOverlay({
     const boundedRight = Math.max(editorLeftBound, canvasRight);
     const boundedBottom = Math.max(canvasTop, canvasBottom);
     let maxHeight = Math.max(1, boundedBottom - canvasTop);
+    // 矮窗口内编辑器可能盖住整个画面。保留一段可再次点击的媒体区域，沿用面板的限高缩放。
+    const media = nodeElement
+      .querySelector('.flow-node-preview .artifact-preview-node-media')
+      ?.getBoundingClientRect();
+    if (media?.height) {
+      const visibleStrip = Math.min(48, media.height / 2);
+      const room = Math.max(boundedBottom - media.top, media.bottom - canvasTop);
+      maxHeight = Math.min(maxHeight, Math.max(1, room - visibleStrip));
+    }
     const editor = overlay.firstElementChild as HTMLElement | null;
     // 完整内容含边框并预留 1px；大倍率时缩小整卡显示，不压缩固定输入区或滚动操作栏。
     const contentHeight =

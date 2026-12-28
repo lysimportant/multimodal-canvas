@@ -1,10 +1,14 @@
 import { ConfigProvider } from 'antd';
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { AssetFlowNode } from '../canvas-utils';
+import {
+  useWorkspacePreferences,
+  workspacePreferenceDefaults,
+} from '../state/workspace-preferences';
 import type { ModelEntry } from './contracts';
 import { NodeQuickEditor } from './NodeQuickEditor';
 
@@ -107,6 +111,7 @@ function renderEditor(
 
 afterEach(() => {
   cleanup();
+  useWorkspacePreferences.setState(workspacePreferenceDefaults);
 });
 
 describe('NodeQuickEditor model search & recommended pinning', () => {
@@ -226,6 +231,38 @@ describe('NodeQuickEditor model search & recommended pinning', () => {
     expect(screen.queryByRole('textbox', { name: '搜索模型' })).not.toBeInTheDocument();
   });
 
+  it('两个分组提供同名视频模型时，选择小恐龙分组使用该组凭据且不生成', () => {
+    const modelAlias = 'gemini-omni-1.2-flash';
+    const videoModel = {
+      id: modelAlias,
+      name: modelAlias,
+      mediaTypes: ['video'],
+      contract: 'newapi-video-v1',
+      available: true,
+    } satisfies ModelEntry & { contract: string };
+    const models: ModelEntry[] = [
+      { ...videoModel, group: '灵动分组', credentialId: credA },
+      { ...videoModel, group: '小恐龙分组', credentialId: credB },
+    ];
+    const onModelChange = vi.fn();
+    const onRun = vi.fn();
+    renderEditor(onModelChange, models, onRun);
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: /模型：normal-a/ }));
+
+    const searchInput = screen.getByRole('textbox', { name: '搜索模型' });
+    const popup = within(searchInput.closest('.node-parameter-options') as HTMLElement);
+    fireEvent.change(searchInput, { target: { value: modelAlias } });
+    expect(popup.getAllByText(modelAlias)).toHaveLength(2);
+
+    const groupSelect = popup.getByRole('combobox', { name: '按分组筛选模型' });
+    fireEvent.change(groupSelect, { target: { value: '小恐龙分组' } });
+    expect(searchInput).toHaveValue(modelAlias);
+    fireEvent.click(popup.getByText(modelAlias));
+
+    expect(onModelChange).toHaveBeenCalledExactlyOnceWith({ modelAlias, credentialId: credB });
+    expect(onRun).not.toHaveBeenCalled();
+  });
+
   it('无匹配时 Enter 不选择；IME 组词期间的 Enter 也不选择或关闭', async () => {
     const onModelChange = vi.fn();
     const onRun = vi.fn();
@@ -280,6 +317,9 @@ describe('NodeQuickEditor model search & recommended pinning', () => {
     fireEvent.mouseDown(trigger);
 
     const popup = document.querySelector('.node-parameter-options') as HTMLElement;
+    expect(within(popup).getByText('3.50–12.00元/条')).toBeInTheDocument();
+    expect(within(popup).getByText('6.80元/条')).toBeInTheDocument();
+    act(() => useWorkspacePreferences.getState().setCanvasPriceUnit('credits'));
     expect(within(popup).getByText('350–1200积分/条')).toBeInTheDocument();
     expect(within(popup).getByText('680积分/条')).toBeInTheDocument();
     expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
@@ -299,6 +339,11 @@ describe('NodeQuickEditor model search & recommended pinning', () => {
     expect(within(popover).getByText('1080p')).toBeInTheDocument();
     expect(within(popover).getByText('1200 积分 / 条')).toBeInTheDocument();
     expect(within(popover).getByText('参考视频附加 13 – 31 积分 / 秒')).toBeInTheDocument();
+    act(() => useWorkspacePreferences.getState().setCanvasPriceUnit('yuan'));
+    expect(within(popover).getByText('3.50 – 12.00 元 / 条')).toBeInTheDocument();
+    expect(within(popover).getByText('5.50 元 / 条')).toBeInTheDocument();
+    expect(within(popover).getByText('参考视频附加 0.13 – 0.31 元 / 秒')).toBeInTheDocument();
+    act(() => useWorkspacePreferences.getState().setCanvasPriceUnit('credits'));
 
     const t4Option = within(popup).getByText('T4-seedance-2.5').closest('.node-parameter-option')!;
     fireEvent.mouseEnter(t4Option);

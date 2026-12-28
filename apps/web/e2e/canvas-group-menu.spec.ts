@@ -111,9 +111,10 @@ async function installFixture(
   await page.route('**/v1/**', async (route) => {
     const request = route.request();
     const requestUrl = new URL(request.url());
-    if (requestUrl.origin !== origin) {
+    // Vite 默认 API 地址和同源模式都由本路由完整模拟，不向本机 API 透传。
+    if (requestUrl.origin !== origin && requestUrl.origin !== 'http://localhost:3000') {
       errors.push('组验收拒绝外部 API：' + requestUrl.origin);
-      return route.fulfill({ status: 403, body: '仅允许隔离同源接口' });
+      return route.fulfill({ status: 403, body: '仅允许隔离模拟接口' });
     }
     const path = requestUrl.pathname;
     if (path === '/v1/auth/me')
@@ -378,7 +379,9 @@ for (const viewport of [
         return { x, y, width, height };
       }),
     );
-    expect(positions).toHaveLength(12);
+    expect(positions).toHaveLength(14);
+    await expect(menu.getByRole('menuitem', { name: '新建短视频复刻节点' })).toBeVisible();
+    await expect(menu.getByRole('menuitem', { name: '在新标签页打开' })).toBeVisible();
     for (let i = 1; i < positions.length; i++) {
       // 创建分组有菜单库自带的缩进，两组各自保持竖向对齐。
       expect(positions[i]!.x).toBeCloseTo(positions[i < 4 ? 0 : 4]!.x, 1);

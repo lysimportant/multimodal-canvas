@@ -424,6 +424,7 @@ function createProps(overrides: Partial<WorkflowCanvasProps> = {}): WorkflowCanv
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
   reactFlowMock.getNodesBounds.mockClear();
   reactFlowMock.getZoom.mockClear().mockReturnValue(1);
@@ -1049,7 +1050,7 @@ describe('WorkflowCanvas context menu', () => {
     );
     fireEvent.keyDown(document.activeElement!, { key: 'End', keyCode: 35, which: 35 });
     await waitFor(() =>
-      expect(screen.getByRole('menuitem', { name: '自动适配缩放' })).toHaveFocus(),
+      expect(screen.getByRole('menuitem', { name: '在新标签页打开' })).toHaveFocus(),
     );
     fireEvent.keyDown(document.activeElement!, { key: 'Escape', keyCode: 27, which: 27 });
     expect(screen.queryByRole('menu', { name: '画布操作' })).not.toBeInTheDocument();
@@ -1093,14 +1094,17 @@ describe('WorkflowCanvas context menu', () => {
     await user.click(screen.getByRole('menuitem', { name: '生成到新节点' }));
     expect(props.onRunNode).toHaveBeenCalledWith(node, 'newNode');
     fireEvent.contextMenu(target);
-    await user.click(screen.getByRole('menuitem', { name: '提示词' }));
-    expect(props.onOpenRequestPrompt).toHaveBeenCalledWith(node.id);
-    fireEvent.contextMenu(target);
     await user.click(screen.getByRole('menuitem', { name: '修改图片' }));
     expect(props.onEditImage).toHaveBeenCalledWith(node.id);
     fireEvent.contextMenu(target);
     await user.click(screen.getByRole('menuitem', { name: '为选中节点创建分组' }));
     expect(props.onCreateGroup).toHaveBeenCalledTimes(1);
+    await user.click(within(target).getByRole('button', { name: '查看节点信息' }));
+    const info = await screen.findByRole('dialog', { name: '节点信息' });
+    await user.click(
+      within(info).getByRole('button', { name: `查看生成提示词：${node.data.label}` }),
+    );
+    expect(props.onOpenRequestPrompt).toHaveBeenCalledExactlyOnceWith(node.id);
   });
 
   it('A 的本地锁不禁用 B 的快捷编辑器或右键生成，同节点两个入口保持一致', async () => {
@@ -1157,8 +1161,8 @@ describe('WorkflowCanvas context menu', () => {
   });
 
   it.each(['queued', 'preparing', 'running', 'processing', 'cancel_requested'] as const)(
-    '恢复 %s 时同步切换快捷编辑器和已打开菜单的停止入口，终态恢复生成',
-    (status) => {
+    '恢复 %s 时同步更新节点菜单和左键唤起的快捷编辑器，终态恢复生成',
+    async (status) => {
       const node: AssetFlowNode = {
         ...generateNode,
         data: {
@@ -1190,7 +1194,16 @@ describe('WorkflowCanvas context menu', () => {
         ],
       });
       const view = render(<WorkflowCanvas {...props} />);
-      fireEvent.contextMenu(screen.getByTestId('canvas-node-' + node.id));
+      const target = screen.getByTestId('canvas-node-' + node.id);
+      const settingsName = `${node.data.label}生成设置`;
+      const menuName = `${node.data.label}节点操作`;
+      expect(
+        within(screen.getByRole('region', { name: settingsName })).getByRole('button', {
+          name: '生成',
+        }),
+      ).toBeEnabled();
+      fireEvent.contextMenu(target);
+      expect(screen.queryByRole('region', { name: settingsName })).not.toBeInTheDocument();
       const active = { ...node, data: { ...node.data, runStatus: status } };
       act(() =>
         nodeRunControlStore.set(node.id, {
@@ -1200,29 +1213,46 @@ describe('WorkflowCanvas context menu', () => {
       );
       view.rerender(<WorkflowCanvas {...props} nodes={[active]} selectedNode={active} />);
       const stopName = status === 'cancel_requested' ? '停止中' : '停止生成';
-      const stopButton = within(
-        screen.getByRole('region', { name: `${node.data.label}生成设置` }),
-      ).getByRole('button', { name: stopName });
-      const stopMenu = screen.getByRole('menuitem', { name: stopName });
+      const menu = screen.getByRole('menu', { name: menuName });
+      const stopMenu = within(menu).getByRole('menuitem', { name: stopName });
       if (status === 'cancel_requested') {
-        expect(stopButton).toBeDisabled();
         expect(stopMenu).toHaveAttribute('aria-disabled', 'true');
       } else {
-        expect(stopButton).toBeEnabled();
-        expect(stopMenu).not.toHaveAttribute('aria-disabled', 'true');
+        expect(stopMenu).toHaveAttribute('aria-disabled', 'false');
       }
-      expect(screen.queryByRole('button', { name: '新节点' })).not.toBeInTheDocument();
-      expect(screen.queryByRole('menuitem', { name: '开始生成' })).not.toBeInTheDocument();
-      expect(screen.queryByRole('menuitem', { name: '生成到新节点' })).not.toBeInTheDocument();
-      expect(props.onRunNode).not.toHaveBeenCalled();
+      expect(within(menu).queryByRole('menuitem', { name: '开始生成' })).not.toBeInTheDocument();
+      expect(
+        within(menu).queryByRole('menuitem', { name: '生成到新节点' }),
+      ).not.toBeInTheDocument();
+      fireEvent.keyDown(menu, { key: 'Escape' });
+      expect(screen.queryByRole('menu', { name: menuName })).not.toBeInTheDocument();
+      expect(screen.queryByRole('region', { name: settingsName })).not.toBeInTheDocument();
+
+      fireEvent.click(target);
+      const settings = within(await screen.findByRole('region', { name: settingsName }));
+      const stopButton = settings.getByRole('button', { name: stopName });
+      if (status === 'cancel_requested') expect(stopButton).toBeDisabled();
+      else expect(stopButton).toBeEnabled();
+      expect(settings.queryByRole('button', { name: '新节点' })).not.toBeInTheDocument();
+
+      fireEvent.contextMenu(target);
       const completed = { ...node, data: { ...node.data, runStatus: 'succeeded' as const } };
       act(() => nodeRunControlStore.clear(node.id));
       view.rerender(<WorkflowCanvas {...props} nodes={[completed]} selectedNode={completed} />);
-      expect(screen.getByRole('button', { name: '生成' })).toBeEnabled();
-      expect(screen.getByRole('menuitem', { name: '开始生成' })).not.toHaveAttribute(
+      const completedMenu = screen.getByRole('menu', { name: menuName });
+      expect(within(completedMenu).getByRole('menuitem', { name: '开始生成' })).toHaveAttribute(
         'aria-disabled',
-        'true',
+        'false',
       );
+      fireEvent.keyDown(completedMenu, { key: 'Escape' });
+      fireEvent.click(target);
+      expect(
+        within(await screen.findByRole('region', { name: settingsName })).getByRole('button', {
+          name: '生成',
+        }),
+      ).toBeEnabled();
+      expect(props.onRunNode).not.toHaveBeenCalled();
+      expect(props.onStopNode).not.toHaveBeenCalled();
     },
   );
 
@@ -1411,6 +1441,7 @@ describe('WorkflowCanvas context menu', () => {
   );
 
   it('未接入停止回调时运行节点禁用停止和图片编辑，仍可查看提示词', async () => {
+    const user = userEvent.setup();
     const node = {
       ...generateNode,
       data: {
@@ -1426,22 +1457,27 @@ describe('WorkflowCanvas context menu', () => {
       onEditImage: vi.fn(),
     });
     render(<WorkflowCanvas {...props} />);
-    fireEvent.contextMenu(screen.getByTestId(`canvas-node-${node.id}`));
+    const target = screen.getByTestId(`canvas-node-${node.id}`);
+    fireEvent.contextMenu(target);
     expect(screen.queryByRole('menuitem', { name: '开始生成' })).not.toBeInTheDocument();
     expect(screen.queryByRole('menuitem', { name: '生成到新节点' })).not.toBeInTheDocument();
     for (const name of ['停止生成', '修改图片']) {
       const item = screen.getByRole('menuitem', { name });
       expect(item).toHaveAttribute('aria-disabled', 'true');
-      await userEvent.click(item);
+      await user.click(item);
     }
     expect(props.onRunNode).not.toHaveBeenCalled();
     expect(props.onEditImage).not.toHaveBeenCalled();
-    expect(screen.getByRole('menuitem', { name: '提示词' })).not.toHaveAttribute(
-      'aria-disabled',
-      'true',
-    );
-    await userEvent.click(screen.getByRole('menuitem', { name: '提示词' }));
-    expect(props.onOpenRequestPrompt).toHaveBeenCalledWith(node.id);
+    const menu = screen.getByRole('menu', { name: `${node.data.label}节点操作` });
+    fireEvent.keyDown(menu, { key: 'Escape' });
+    await user.click(within(target).getByRole('button', { name: '查看节点信息' }));
+    const info = await screen.findByRole('dialog', { name: '节点信息' });
+    const prompt = within(info).getByRole('button', {
+      name: `查看生成提示词：${node.data.label}`,
+    });
+    expect(prompt).toBeEnabled();
+    await user.click(prompt);
+    expect(props.onOpenRequestPrompt).toHaveBeenCalledExactlyOnceWith(node.id);
   });
 
   it('画布菜单包含分组、历史、视图和清理操作，遵循现有可用状态', async () => {
@@ -4005,7 +4041,7 @@ describe('WorkflowCanvas 选区资源入口', () => {
 
 describe('当前节点连续添加参考资源', () => {
   it.each(['text', 'image', 'audio', 'video'] as const)(
-    '%s 节点统一显示参考资料与拍照入口，并将来源交回锁定目标',
+    '%s 节点桌面端提供参考资料入口，并将来源交回锁定目标',
     async (mediaType) => {
       const node: AssetFlowNode = {
         ...generateNode,
@@ -4020,8 +4056,51 @@ describe('当前节点连续添加参考资源', () => {
       });
       render(<WorkflowCanvas {...props} />);
       const picker = await screen.findByRole('button', { name: '添加参考资料' });
-      expect(screen.getByRole('button', { name: '拍照引用' })).toBeEnabled();
+      expect(screen.queryByRole('button', { name: '拍照引用' })).not.toBeInTheDocument();
       fireEvent.click(picker);
+      fireEvent.click(screen.getByTestId('canvas-node-' + sourceNode.id));
+      expect(props.onAddNodeReference).toHaveBeenCalledExactlyOnceWith(sourceNode.id, node.id);
+      expect(props.onNodeSelect).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['text', 'image', 'audio', 'video'] as const)(
+    '%s 节点手机端可打开拍照权限提示，关闭后仍可添加参考资料',
+    async (mediaType) => {
+      vi.stubGlobal('matchMedia', (media: string) => ({
+        matches: media === '(max-width: 600px)',
+        media,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+      }));
+      vi.stubGlobal('isSecureContext', false);
+      const user = userEvent.setup();
+      const node: AssetFlowNode = {
+        ...generateNode,
+        type: mediaType,
+        data: { ...generateNode.data, mediaType },
+      };
+      const props = createProps({
+        nodes: [node, sourceNode],
+        selectedNode: node,
+        onAddNodeReference: vi.fn(),
+        onUploadResource: vi.fn(),
+      });
+      render(<WorkflowCanvas {...props} />);
+      const camera = await screen.findByRole('button', { name: '拍照引用' });
+      expect(camera).toBeEnabled();
+      await user.click(camera);
+      const permission = await screen.findByRole('dialog', { name: '相机权限提示' });
+      expect(screen.queryByRole('dialog', { name: '拍照' })).not.toBeInTheDocument();
+      expect(props.onUploadResource).not.toHaveBeenCalled();
+      await user.click(within(permission).getByRole('button', { name: '确认打开' }));
+      const photo = await screen.findByRole('dialog', { name: '拍照' });
+      await user.click(within(photo).getByRole('button', { name: '关闭拍照' }));
+      expect(props.onUploadResource).not.toHaveBeenCalled();
+      expect(props.onAddNodeReference).not.toHaveBeenCalled();
+      fireEvent.click(await screen.findByRole('button', { name: '添加参考资料' }));
       fireEvent.click(screen.getByTestId('canvas-node-' + sourceNode.id));
       expect(props.onAddNodeReference).toHaveBeenCalledExactlyOnceWith(sourceNode.id, node.id);
       expect(props.onNodeSelect).not.toHaveBeenCalled();

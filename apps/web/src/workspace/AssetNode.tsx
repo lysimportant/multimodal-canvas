@@ -17,6 +17,7 @@ import {
   Pencil,
   Power,
   RefreshCw,
+  Scissors,
   Share2,
   Square,
   Trash2,
@@ -88,12 +89,14 @@ import type { AssetFlowNode } from '../canvas-utils';
 import { isImeKeyboardEvent } from '../ime';
 import { NodeHandles, videoInputRoleLabel } from '../NodeHandles';
 import { AssetPreview, type AssetPreviewLoadState } from './AssetPreview';
+import { AudioTrimDialog } from './AudioTrimDialog';
 import { AssetShareButton, resolveAssetShareVersion } from './AssetShareButton';
 import { resolveOriginalImageAsset } from './image-thumbnail-cache';
 import { summarizeConnectedVideoInputs } from './video-input-summary';
 import type { VideoFrameSelection } from './video-recreation-frames';
-import { downloadProjectExport, type NodeDownloadContext } from '../export-utils';
+import { downloadProjectExport } from '../export-utils';
 import { fetchNodeAssetDownload } from './node-asset-download';
+import { useDownloadProgress } from './use-download-progress';
 import { mediaIcons, mediaLabels, modeLabels, type ModelEntry } from './contracts';
 import { NodeDurationBadge, useSharedNodeClock } from './NodeDurationBadge';
 import { GenerationBatchViewContext } from './generation-batch-view';
@@ -108,6 +111,7 @@ import { formatAssetFileSize, resolveAssetFileSize } from './asset-file-size';
 import {
   AssetRetentionContext,
   formatRetentionCountdown,
+  formatRetentionDuration,
   getAssetRetention,
   useAssetExpiryClock,
 } from './asset-retention';
@@ -172,10 +176,18 @@ export type NodeVideoFrameHandler = (
   signal: AbortSignal,
   selection: VideoFrameSelection,
 ) => Promise<void>;
+export type AudioTrimRange = { startMs: number; endMs: number };
+export type NodeAudioTrimHandler = (
+  nodeId: string,
+  asset: Asset,
+  signal: AbortSignal,
+  range: AudioTrimRange,
+) => Promise<void>;
 export const NodeMediaDerivationContext = createContext<{
   splitImage?: NodeMediaDerivationHandler;
   captureFrame?: NodeVideoFrameHandler;
   extractAudio?: NodeMediaDerivationHandler;
+  trimAudio?: NodeAudioTrimHandler;
 } | null>(null);
 
 const mediaDerivationMessages = {
@@ -722,10 +734,12 @@ export function resolveNodePreviewAsset(data: AssetFlowNode['data']): Asset | un
         sizeBytes: displayedResultAsset.sizeBytes ?? 0,
         latestVersion: displayedResultAsset.version,
         status: 'ready',
-        // 公共运行记录会省略 contentUrl，但生成资产仍可通过受保护的资产边界访问。
+        // 旧记录可能带有指向最新版的通用地址，恢复时仍须使用该次生成的固定版本。
         contentUrl:
-          displayedResultAsset.contentUrl ??
-          getResultAssetContentUrl(displayedResultAsset.assetId, displayedResultAsset.version),
+          !displayedResultAsset.contentUrl ||
+          displayedResultAsset.contentUrl === getResultAssetContentUrl(displayedResultAsset.assetId)
+            ? getResultAssetContentUrl(displayedResultAsset.assetId, displayedResultAsset.version)
+            : displayedResultAsset.contentUrl,
         tags: [],
       } satisfies Asset)
     : undefined;
@@ -765,45 +779,27 @@ export function resolveNodePreviewAsset(data: AssetFlowNode['data']): Asset | un
   );
 }
 
-/** 下载沿用当前节点名，生成设置只从身份与回显一致的结果读取。 */
-function resolveNodeDownloadContext(
-  data: AssetFlowNode['data'],
+/** 试听、裁剪和写入前的复查必须对应同一音频版本。 */
+export function resolveNodeTrimAudio(
   asset: Asset | undefined,
-  hasGeneratedResult: boolean,
-  run: RunRecord | undefined,
-): NodeDownloadContext {
-  const { label, modelAlias, parameters } = data;
-  if (data.manualOutput || (data.videoRecreation && !hasGeneratedResult)) return { label };
-
-  if (asset && hasGeneratedResult && run) {
-    const version = resolveAssetShareVersion(asset);
-    const results = [run.result?.asset, ...(run.result?.imageAssets ?? [])].filter(
-      (result) => result !== undefined,
-    );
-    const sameAsset = results.filter((result) => result.assetId === asset.id);
-    if (data.runId !== undefined && data.runId !== run.id) return { label };
-    if (
-      run.status === 'succeeded' &&
-      version !== undefined &&
-      sameAsset.some((result) => result.version === version)
-    ) {
-      return {
-        label,
-        modelAlias: run.snapshot?.modelAlias ?? run.modelAlias,
-        parameters: run.snapshot?.parameters,
-      };
-    }
-    const conflictsWithResult =
-      results.length > 0 &&
-      !sameAsset.some(
-        (result) =>
-          version === undefined || result.version === undefined || result.version === version,
-      );
-    if (conflictsWithResult) return { label };
-  }
-
-  if (data.stale) return { label };
-  return { label, ...(modelAlias && { modelAlias }), ...(parameters && { parameters }) };
+  knownAsset?: Asset,
+): Asset | undefined {
+  if (
+    asset?.mediaType !== 'audio' ||
+    !asset.contentUrl ||
+    asset.status !== 'ready' ||
+    knownAsset?.status === 'archived'
+  )
+    return undefined;
+  const version =
+    resolveAssetShareVersion(asset) ??
+    (knownAsset?.id === asset.id && knownAsset.contentUrl === asset.contentUrl
+      ? resolveAssetShareVersion(knownAsset)
+      : undefined);
+  if (!version) return undefined;
+  const contentUrl = getResultAssetContentUrl(asset.id, version);
+  if (!contentUrl) return undefined;
+  return { ...asset, latestVersion: version, contentUrl };
 }
 
 /** 只拆当前生成回显的固定版本，模型身份优先使用该产物所属的运行记录。 */
@@ -1104,20 +1100,6 @@ export function AssetNode({
   const largeCanvas = useContext(CanvasPerformanceContext);
   const selectionMode = useContext(CanvasSelectionModeContext);
   const updateNodeInternals = useUpdateNodeInternals();
-  /** 首次测量由 React Flow 的共享 ResizeObserver 完成，不为每个节点再触发一次全图更新。 */
-  const measuredPortLayout = useRef([
-    id,
-    data.mediaType,
-    data.mode,
-    data.videoMode,
-    data.modelAlias,
-  ]);
-  useEffect(() => {
-    const next = [id, data.mediaType, data.mode, data.videoMode, data.modelAlias];
-    if (next.every((value, index) => measuredPortLayout.current[index] === value)) return;
-    measuredPortLayout.current = next;
-    updateNodeInternals(id);
-  }, [data.mediaType, data.mode, data.videoMode, data.modelAlias, id, updateNodeInternals]);
   const selectNode = useContext(NodeSelectionContext);
   const quickEditorNodeId = useContext(NodeQuickEditorIdContext);
   const changeLabel = useContext(NodeLabelChangeContext);
@@ -1128,7 +1110,9 @@ export function AssetNode({
   const deleteNode = useContext(NodeDeleteContext);
   const contentHandlers = useContext(NodeContentContext);
   const editImage = useContext(NodeImageEditContext);
-  const { splitImage, captureFrame, extractAudio } = useContext(NodeMediaDerivationContext) ?? {};
+  const { splitImage, captureFrame, extractAudio, trimAudio } =
+    useContext(NodeMediaDerivationContext) ?? {};
+  const [trimSource, setTrimSource] = useState<Asset>();
   const midjourneyActions = useContext(NodeMidjourneyActionContext);
   const recreateVideo = useContext(NodeVideoRecreationContext);
   const openPrompt = useContext(NodePromptContext);
@@ -1156,6 +1140,7 @@ export function AssetNode({
   const downloadAbort = useRef<AbortController | null>(null);
   /** 下载请求状态独立于上传，不阻塞节点内容编辑。 */
   const [isDownloading, setIsDownloading] = useState(false);
+  const downloadProgress = useDownloadProgress();
   /** 保留下载失败信息，用户可以再次点击下载按钮重试。 */
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const mediaActionRequest = useRef<{
@@ -1189,6 +1174,7 @@ export function AssetNode({
     identity: string;
     width: number;
     height: number;
+    previewOnly?: boolean;
   }>();
   const [previewLoadState, setPreviewLoadState] = useState<AssetPreviewLoadState | null>(null);
   const [isRetrying, setIsRetrying] = useState(false);
@@ -1215,6 +1201,7 @@ export function AssetNode({
     retentionOpen ||
     renameOpen ||
     isDownloading ||
+    trimSource ||
     isDerivingMedia ||
     frameMenuOpen ||
     mjMenuOpen ||
@@ -1437,12 +1424,11 @@ export function AssetNode({
   const previewAsset = originalPreviewAsset
     ? { ...originalPreviewAsset, sizeBytes: fileSize ?? 0 }
     : undefined;
-  const downloadNode = resolveNodeDownloadContext(
-    data,
-    previewAsset,
-    Boolean(displayedResultAsset),
-    currentRun,
-  );
+  const downloadNode = { label: data.label };
+  const trimAsset =
+    trimAudio && previewAsset?.mediaType === 'audio'
+      ? resolveNodeTrimAudio(previewAsset, knownAssets.get(previewAsset.id))
+      : undefined;
   const infoTimes = getNodeInfoTimes(id, {
     ...data,
     resultAsset: displayedResultAsset,
@@ -1458,7 +1444,10 @@ export function AssetNode({
     : '';
   const actualMediaSize =
     mediaDimensions?.identity === previewIdentity ? mediaDimensions : undefined;
-  const actualImageSize = previewAsset?.mediaType === 'image' ? actualMediaSize : undefined;
+  const actualImageSize =
+    previewAsset?.mediaType === 'image' && !actualMediaSize?.previewOnly
+      ? actualMediaSize
+      : undefined;
   /** 当前设置只用于对照，不能冒充历史请求或供应商实际返回的像素。 */
   const selectedImageSize = useMemo(() => {
     if (data.mediaType !== 'image') return undefined;
@@ -1492,6 +1481,7 @@ export function AssetNode({
         return;
       setMediaDimensions((current) =>
         current?.identity === previewIdentity &&
+        !current.previewOnly &&
         current.width === width &&
         current.height === height
           ? current
@@ -1507,8 +1497,17 @@ export function AssetNode({
   );
   const writingDisabled = isNodeRunning(effectiveRunStatus) || uploadProgress !== null;
   const videoDerivationDisabled = !canDeriveVideo || writingDisabled || isDerivingMedia;
-  /** 仅图片和视频提供下载，下载内容始终与当前回显产物一致。 */
-  const downloadableMedia = data.mediaType === 'image' || data.mediaType === 'video';
+  const trimCurrent =
+    trimSource &&
+    !writingDisabled &&
+    trimSource.id === trimAsset?.id &&
+    trimSource.latestVersion === trimAsset.latestVersion;
+  useEffect(() => {
+    if (trimSource && !trimCurrent) {
+      setTrimSource(undefined);
+      setMediaActionError('原音频或版本已变化，请重新裁剪');
+    }
+  }, [trimCurrent, trimSource]);
   /** 只分享已就绪的明确版本；新任务的排队、运行或失败不沿用旧结果入口。 */
   const shareableAsset =
     previewAsset?.status === 'ready' &&
@@ -1582,6 +1581,18 @@ export function AssetNode({
   }
   const horizontallyFitted = previewInsetX > 0.01;
   const verticallyFitted = previewInsetY > 0.01;
+  // 首次由 React Flow 测量。封面和成片的宽高比变化会移动端口，但不会触发节点 ResizeObserver。
+  const portInsetX = horizontallyFitted ? previewInsetX : 0;
+  const portLayout = useMemo(
+    () => [id, data.mediaType, data.mode, data.videoMode, data.modelAlias, portInsetX],
+    [id, data.mediaType, data.mode, data.videoMode, data.modelAlias, portInsetX],
+  );
+  const measuredPortLayout = useRef(portLayout);
+  useEffect(() => {
+    if (measuredPortLayout.current === portLayout) return;
+    measuredPortLayout.current = portLayout;
+    updateNodeInternals(id);
+  }, [id, portLayout, updateNodeInternals]);
   useLayoutEffect(() => {
     if (controlsVisible && !mobile) constrainControls();
   }, [
@@ -1607,9 +1618,23 @@ export function AssetNode({
     data.mediaType === 'video' &&
     Boolean(data.upstreamTaskId) &&
     (effectiveRunStatus === 'failed' || effectiveRunStatus === 'cancelled');
-  const handlePreviewLoadState = useCallback((state: AssetPreviewLoadState) => {
-    setPreviewLoadState(state);
-  }, []);
+  const handlePreviewLoadState = useCallback(
+    (state: AssetPreviewLoadState) => {
+      setPreviewLoadState(state);
+      // 旧缩略图可能没有原图尺寸头。只借用其宽高比定位端口，不用它报告原图像素。
+      if (state !== 'ready' || previewAsset?.mediaType !== 'image') return;
+      const image =
+        inlinePreviewRef.current?.querySelector<HTMLImageElement>('img.asset-preview-image');
+      if (!image?.naturalWidth || !image.naturalHeight) return;
+      const { naturalWidth: width, naturalHeight: height } = image;
+      setMediaDimensions((current) =>
+        current?.identity === previewIdentity
+          ? current
+          : { identity: previewIdentity, width, height, previewOnly: true },
+      );
+    },
+    [previewAsset?.mediaType, previewIdentity],
+  );
 
   useEffect(() => {
     setPreviewLoadState(null);
@@ -1732,7 +1757,15 @@ export function AssetNode({
     setIsDownloading(true);
     setDownloadError(null);
     try {
-      const download = await fetchNodeAssetDownload(previewAsset, abort.signal);
+      const download =
+        previewAsset.mediaType === 'video'
+          ? await fetchNodeAssetDownload(
+              previewAsset,
+              abort.signal,
+              undefined,
+              downloadProgress.start(abort.signal),
+            )
+          : await fetchNodeAssetDownload(previewAsset, abort.signal);
       if (!abort.signal.aborted) downloadProjectExport({ ...download, node: downloadNode });
     } catch (reason) {
       if (!abort.signal.aborted) {
@@ -2190,14 +2223,18 @@ export function AssetNode({
         </Button>
       ) : null}
       <div
-        className={`flow-node-external-label${inlineRenaming ? ' is-editing' : ''}`}
-        title={inlineRenaming ? undefined : `点击复制节点名称：${data.label}`}
+        className={`flow-node-external-label nodrag nopan nokey${inlineRenaming ? ' is-editing' : ''}`}
+        title={
+          inlineRenaming
+            ? undefined
+            : `${changeLabel ? '点击重命名' : '点击复制节点名称'}：${data.label}`
+        }
         onPointerDown={(event) => event.stopPropagation()}
         onMouseDown={(event) => event.stopPropagation()}
+        onDoubleClick={(event) => event.stopPropagation()}
         onClick={(event) => {
           event.stopPropagation();
-          if (inlineRenaming) return;
-          if ((event.target as HTMLElement).closest('button, input')) return;
+          if (changeLabel || inlineRenaming) return;
           const writeText = navigator.clipboard?.writeText;
           if (writeText) void writeText.call(navigator.clipboard, data.label).catch(() => {});
         }}
@@ -2224,35 +2261,28 @@ export function AssetNode({
               commitInlineLabel();
             }}
           />
-        ) : (
+        ) : changeLabel ? (
           <>
-            <span
+            <button
+              type="button"
               className="flow-node-external-label-text"
-              onDoubleClick={(event) => {
-                if (!changeLabel) return;
-                event.stopPropagation();
-                openInlineRename();
-              }}
+              aria-label={`重命名：${data.label}`}
+              onClick={openInlineRename}
             >
               {data.label}
-            </span>
-            {changeLabel ? (
-              <Button
-                type="button"
-                className="flow-node-external-label-edit nodrag nopan nowheel"
-                aria-label={`编辑节点名称：${data.label}`}
-                title="重命名节点"
-                onPointerDown={(event) => event.stopPropagation()}
-                onMouseDown={(event) => event.stopPropagation()}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  openInlineRename();
-                }}
-              >
-                <Pencil size={13} aria-hidden="true" />
-              </Button>
-            ) : null}
+            </button>
+            <Button
+              type="button"
+              className="flow-node-external-label-edit nodrag nopan nowheel"
+              aria-label={`编辑节点名称：${data.label}`}
+              title="重命名节点"
+              onClick={openInlineRename}
+            >
+              <Pencil size={13} aria-hidden="true" />
+            </Button>
           </>
+        ) : (
+          <span className="flow-node-external-label-text">{data.label}</span>
         )}
       </div>
       <NodeHandles
@@ -2262,7 +2292,7 @@ export function AssetNode({
         modelAlias={data.modelAlias}
       />
       {isVideoRecreation ? (
-        <span className="flow-node-recreation-badge">
+        <span className="flow-node-recreation-badge" title="选中节点后点击此处打开复刻编辑器">
           <Clapperboard size={14} aria-hidden="true" />
           短视频复刻
         </span>
@@ -2605,6 +2635,27 @@ export function AssetNode({
                   </NodeFloatingActionLabel>
                 </NodeFloatingActionButton>
               )}
+              {trimAudio && data.mediaType === 'audio' && (
+                <NodeFloatingActionButton
+                  type="button"
+                  className="flow-node-action-button nodrag nopan nowheel"
+                  data-node-action="trim-audio"
+                  disabled={!trimAsset || writingDisabled}
+                  aria-label="裁剪音频"
+                  title={trimAsset ? '试听并将选段保存为新音频节点' : '暂无可裁剪的音频版本'}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    inlinePreviewRef.current?.querySelector('audio')?.pause();
+                    setMediaActionError(null);
+                    setMobileActionsOpen(false);
+                    setTrimSource(trimAsset);
+                  }}
+                >
+                  <Scissors size={18} aria-hidden="true" />
+                  <NodeFloatingActionLabel>裁剪音频</NodeFloatingActionLabel>
+                </NodeFloatingActionButton>
+              )}
               {splitAsset && splitImage && (
                 <NodeFloatingActionButton
                   type="button"
@@ -2910,37 +2961,35 @@ export function AssetNode({
                   title={mediaActionError}
                 />
               )}
-              {downloadableMedia && (
-                <NodeFloatingActionButton
-                  type="button"
-                  className="flow-node-action-button flow-node-download-button nodrag nopan nowheel"
-                  data-node-action="download"
-                  disabled={!previewAsset?.contentUrl || isDownloading}
-                  aria-label={`下载${mediaLabels[data.mediaType]}`}
-                  aria-busy={isDownloading}
-                  title={
-                    isDownloading
-                      ? '正在准备下载'
-                      : previewAsset?.contentUrl
-                        ? `下载当前回显的${mediaLabels[data.mediaType]}文件`
-                        : '暂无可下载内容'
-                  }
-                  onPointerDown={(event) => event.stopPropagation()}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    void handleDownload();
-                  }}
-                >
-                  {isDownloading ? (
-                    <LoaderCircle className="spin" size={18} aria-hidden="true" />
-                  ) : (
-                    <Download size={18} aria-hidden="true" />
-                  )}
-                  <NodeFloatingActionLabel>
-                    {isDownloading ? '下载中' : '下载'}
-                  </NodeFloatingActionLabel>
-                </NodeFloatingActionButton>
-              )}
+              <NodeFloatingActionButton
+                type="button"
+                className="flow-node-action-button flow-node-download-button nodrag nopan nowheel"
+                data-node-action="download"
+                disabled={!previewAsset?.contentUrl || isDownloading}
+                aria-label={`下载${mediaLabels[data.mediaType]}`}
+                aria-busy={isDownloading}
+                title={
+                  isDownloading
+                    ? '正在准备下载'
+                    : previewAsset?.contentUrl
+                      ? `下载当前回显的${mediaLabels[data.mediaType]}文件`
+                      : '暂无可下载内容'
+                }
+                onPointerDown={(event) => event.stopPropagation()}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  void handleDownload();
+                }}
+              >
+                {isDownloading ? (
+                  <LoaderCircle className="spin" size={18} aria-hidden="true" />
+                ) : (
+                  <Download size={18} aria-hidden="true" />
+                )}
+                <NodeFloatingActionLabel>
+                  {isDownloading ? '下载中' : '下载'}
+                </NodeFloatingActionLabel>
+              </NodeFloatingActionButton>
               {shareableAsset ? (
                 <AssetShareButton asset={shareableAsset} presentation="node-toolbar" />
               ) : null}
@@ -3068,7 +3117,7 @@ export function AssetNode({
               onActivate={activateFloatingAction}
             />
           ) : null}
-          {downloadableMedia && previewAsset?.contentUrl && presentationState === 'preview' ? (
+          {previewAsset?.contentUrl && presentationState === 'preview' ? (
             <NodeSideActionButton
               action="download"
               label={isDownloading ? '下载中' : '下载'}
@@ -3088,6 +3137,13 @@ export function AssetNode({
           ) : null}
         </div>
       ) : null}
+      {trimSource && trimCurrent && trimAudio && (
+        <AudioTrimDialog
+          asset={trimSource}
+          onCancel={() => setTrimSource(undefined)}
+          onConfirm={(range, signal) => trimAudio(id, trimSource, signal, range)}
+        />
+      )}
       {mjActions &&
       midjourneyActions &&
       !selectionMode &&
@@ -3401,10 +3457,14 @@ export function AssetNode({
             asset={previewAsset}
             downloadNode={downloadNode}
             inlineVideoControls={data.mediaType === 'video'}
+            preferOriginalVideo={
+              Boolean(displayedResultAsset) || retentionMetadata?.generated === true
+            }
             audioWaveform={data.mediaType === 'audio'}
             thumbnail
             className="flow-node-preview-content"
             mode="content"
+            canvasNode
             mediaClickPreviewEnabled={quickEditorNodeId === id}
             onTextSave={
               contentHandlers && !writingDisabled
@@ -3476,8 +3536,7 @@ export function AssetNode({
                 ) : null}
               </dl>
               <p className="flow-node-retention-hint">
-                非管理员生成资源将在 {retention.retentionHours ?? 72}{' '}
-                小时后自动清除，请及时下载备份。
+                {`非管理员生成资源将在 ${formatRetentionDuration(retention.retentionHours)}后自动清除，请及时下载备份。`}
               </p>
             </div>
           }
@@ -3502,7 +3561,7 @@ export function AssetNode({
           : uploadProgress !== null
             ? `正在上传 ${uploadProgress}%`
             : isDownloading
-              ? '正在准备下载…'
+              ? (downloadProgress.label ?? '正在准备下载…')
               : null;
         if (!loadingMessage) return null;
         return (

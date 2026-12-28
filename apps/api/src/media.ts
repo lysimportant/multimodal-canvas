@@ -5,6 +5,7 @@ import { extname, join } from 'node:path';
 import { promisify } from 'node:util';
 
 import type { MediaType } from '@multimodal-canvas/domain';
+import { readImageMetadata } from './image-metadata';
 
 const execFile = promisify(execFileCallback);
 
@@ -90,7 +91,7 @@ export type FfprobeMediaMetadataExtractorOptions = {
   runner?: FfprobeRunner;
 };
 
-/** Extracts stable, provider-neutral media metadata using the optional ffprobe binary. */
+/** Reads common image headers directly and uses ffprobe for other media. */
 export class FfprobeMediaMetadataExtractor implements MediaMetadataExtractor {
   private readonly binary: string;
   private readonly timeoutMs: number;
@@ -103,6 +104,10 @@ export class FfprobeMediaMetadataExtractor implements MediaMetadataExtractor {
   }
 
   async extract(input: MediaProbeInput): Promise<MediaProbeMetadata> {
+    if (input.mediaType === 'image') {
+      const metadata = readImageMetadata(input.content, input.mimeType);
+      if (metadata) return metadata;
+    }
     return withMediaSource(input, 'probe', async (filePath) => {
       const stdout = await this.runner(
         this.binary,

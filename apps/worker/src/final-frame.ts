@@ -204,7 +204,7 @@ async function createFinalFrameImageAsset(
   const label = (node?.data.label ?? '视频') + '末帧';
   await input.prisma.$transaction(async (transaction) => {
     const generatedAt = new Date();
-    // 仅记录生成来源与时间，不设置自动淘汰或限时删除。
+    // API 根据生成时间和所有者角色计算尾帧资源的保留期。
     const retention = {
       generated: true,
       generatedAt: generatedAt.toISOString(),

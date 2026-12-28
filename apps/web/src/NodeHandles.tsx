@@ -18,9 +18,10 @@ const sidePositions: Record<NodeHandleSide, Position> = {
   left: Position.Left,
 };
 
+const sideOffset = 'calc(var(--flow-node-preview-inset-x, 0px) - 22px)';
 const centeredSideStyles: Record<NodeHandleSide, CSSProperties> = {
-  right: { top: '50%', right: -22, transform: 'translate(50%, -50%)' },
-  left: { top: '50%', left: -22, transform: 'translate(-50%, -50%)' },
+  right: { top: '50%', right: sideOffset, transform: 'translate(50%, -50%)' },
+  left: { top: '50%', left: sideOffset, transform: 'translate(-50%, -50%)' },
 };
 
 export const inputRoleLabels: Record<PortRole, string> = {
@@ -160,7 +161,7 @@ function nodeHandleDescription(
 }
 
 /**
- * 主端口的圆形标记与全高热区共用一个 Handle，React Flow 可测量原有锚点。
+ * 主端口的圆形标记与全高热区共用一个 Handle，React Flow 可测量画面两侧的锚点。
  * 语义输入仅供已有连线定位，不参与拖拽和吸附，避免抢占左侧通用输入。
  */
 export function NodeHandles({ mediaType, mode, videoMode, modelAlias }: NodeHandlesProps) {

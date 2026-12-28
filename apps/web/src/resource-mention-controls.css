@@ -171,8 +171,9 @@
 }
 
 .resource-mention-picker-popover .resource-mention-picker-content.resource-mention-picker-scoped {
+  --resource-mention-footer-height: 44px;
   height: min(480px, calc(100dvh - 24px));
-  max-height: calc(100dvh - 24px);
+  max-height: none;
   width: min(380px, calc(100vw - 24px));
 }
 
@@ -241,13 +242,41 @@
 
 .resource-mention-picker-scoped .resource-mention-picker-body {
   display: flex;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-height: 0;
 }
 
 .resource-mention-picker-scoped .resource-mention-results {
   flex: 1 1 auto;
   min-width: 0;
+}
+
+/* 两行文字与缩略图各有固定空间，素材状态或长名称不会改变行高。 */
+.resource-mention-picker-scoped .resource-mention-option.ui-button {
+  box-sizing: border-box;
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr);
+  height: 44px;
+  min-height: 44px;
+  padding: 5px 6px;
+}
+
+.resource-mention-picker-scoped .resource-mention-option.ui-button > :first-child,
+.resource-mention-picker-scoped
+  .resource-mention-option
+  .resource-mention-video-preview
+  > :first-child {
+  box-sizing: border-box;
+  height: 30px;
+  min-height: 0;
+  min-width: 0;
+  width: 30px;
+}
+
+.resource-mention-picker-scoped .resource-mention-option-copy {
+  line-height: 14px;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .resource-mention-picker-scoped .resource-mention-selection-label {
@@ -270,14 +299,19 @@
   flex: 0 0 auto;
 }
 
-/* 项目检索只分页加载结果，分页栏不挤占筛选行且不扩大弹层。 */
+/* 项目搜索保持同一视口，加载和失败时暂时留空分页位置。 */
+.resource-mention-picker-scoped .resource-mention-picker-footer {
+  flex: 0 0 var(--resource-mention-footer-height);
+}
+
 .resource-mention-project-pagination {
   align-items: center;
   border-top: 1px solid var(--mc-border, #d5dfdb);
+  box-sizing: border-box;
   display: flex;
-  flex: 0 0 auto;
   font-size: 12px;
   gap: 8px;
+  height: 100%;
   justify-content: space-between;
   padding: 5px 10px;
 }

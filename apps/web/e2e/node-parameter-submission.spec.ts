@@ -6,6 +6,7 @@ import {
   type RunRecord,
   type VideoMode,
 } from '@multimodal-canvas/domain';
+import { openNodeMedia } from './node-media.helpers';
 
 /** 每个用例只使用本文件的内存项目，所有业务网络均由路由拦截。 */
 const project = {
@@ -2044,6 +2045,9 @@ for (const inlineFirst of [true, false]) {
     page,
     baseURL,
   }) => {
+    await page.addInitScript(() => {
+      localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
+    });
     const reads: string[] = [];
     const signatures: string[] = [];
     page.on('request', (request) => {
@@ -2070,7 +2074,8 @@ for (const inlineFirst of [true, false]) {
     }
     for (let i = 0; i < 2; i++) {
       await target.hover();
-      await target.locator('.artifact-preview-open-button').click();
+      await expect(target.locator('.artifact-preview-open-button')).toHaveCount(0);
+      await openNodeMedia(target);
       const player = page.getByRole('dialog').locator('video');
       await expect(player).toBeVisible();
       expect(await player.evaluate((video, original) => video === original, initial)).toBe(true);
@@ -2078,7 +2083,7 @@ for (const inlineFirst of [true, false]) {
       if (i === 0) await page.getByRole('button', { name: '关闭预览', exact: true }).click();
       else await page.keyboard.press('Escape');
       await expect(inline).toBeVisible();
-      await expect(page.locator('.quick-editor-overlay')).toHaveCount(0);
+      await expect(page.locator('.quick-editor-overlay')).toHaveCount(1);
     }
     expect(reads).toEqual(['media bytes=0-']);
     expect(signatures).toEqual(['POST']);

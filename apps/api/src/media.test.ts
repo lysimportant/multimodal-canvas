@@ -1,6 +1,7 @@
 import { access } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { crc32 } from 'node:zlib';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   FfmpegMediaDerivativeGenerator,
@@ -8,6 +9,29 @@ import {
   NoopMediaDerivativeGenerator,
   NoopMediaMetadataExtractor,
 } from './media';
+
+// Small, solid-color images encoded in each supported format.
+const png = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR42mNkZIACJhiDAQAATwAFQFgLSwAAAABJRU5ErkJggg==',
+  'base64',
+);
+const jpeg = Buffer.from(
+  '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAEAAcBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAB//EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AAH//2Q==',
+  'base64',
+);
+const progressiveJpeg = Buffer.from(
+  '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wgALCAAEAAcBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAB//aAAgBAQAAAAE//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABBQJ//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAGPwJ//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPyF//9oACAEBAAAAEP8A/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxB//9k=',
+  'base64',
+);
+const webp = Buffer.from(
+  'UklGRiYAAABXRUJQVlA4IBoAAAAwAQCdASoFAAQAAUAmJaQAA3AA/v03NWgoAA==',
+  'base64',
+);
+const losslessWebp = Buffer.from('UklGRhoAAABXRUJQVlA4TA4AAAAvBMAAAAcQGf0PRET/Aw==', 'base64');
+const extendedWebp = Buffer.from(
+  'UklGRkoAAABXRUJQVlA4WAoAAAAQAAAABAAAAwAAQUxQSAkAAAABBxAREYiI/gcAVlA4IBoAAAAwAQCdASoFAAQAAUAmJaQAA3AA/v03NWgoAA==',
+  'base64',
+);
 
 describe('media metadata extraction', () => {
   it.each([0, -1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648])(
@@ -45,6 +69,91 @@ describe('media metadata extraction', () => {
         mediaType: 'text',
       }),
     ).resolves.toEqual({});
+  });
+
+  it.each([
+    ['PNG', png, 'image/png', 'png', 3, 2],
+    ['JPEG', jpeg, 'image/jpeg', 'mjpeg', 7, 4],
+    ['progressive JPEG', progressiveJpeg, 'image/jpeg', 'mjpeg', 7, 4],
+    ['lossy WebP', webp, 'image/webp', 'webp', 5, 4],
+    ['lossless WebP', losslessWebp, 'image/webp', 'webp', 5, 4],
+    ['extended WebP', extendedWebp, 'image/webp', 'webp', 5, 4],
+  ] as const)(
+    'reads %s dimensions without starting ffprobe',
+    async (_name, content, mimeType, codec, width, height) => {
+      const runner = vi.fn().mockRejectedValue(new Error('unexpected ffprobe call'));
+      const extractor = new FfprobeMediaMetadataExtractor({ runner });
+      await expect(extractor.extract({ content, mimeType, mediaType: 'image' })).resolves.toEqual({
+        codec,
+        width,
+        height,
+        probeSizeBytes: content.length,
+      });
+      expect(runner).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['PNG', png, 'image/png'],
+    ['JPEG', jpeg, 'image/jpeg'],
+    ['WebP', webp, 'image/webp'],
+  ] as const)(
+    'falls back to ffprobe for truncated %s headers or payloads',
+    async (_name, content, mimeType) => {
+      const runner = vi.fn().mockResolvedValue('{}');
+      const extractor = new FfprobeMediaMetadataExtractor({ runner });
+      for (const truncated of [content.subarray(0, 8), content.subarray(0, content.length - 1)]) {
+        await expect(
+          extractor.extract({ content: truncated, mimeType, mediaType: 'image' }),
+        ).resolves.toEqual({});
+      }
+      expect(runner).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('falls back on invalid dimensions, lengths, mismatched MIME and oversized headers', async () => {
+    const zeroWidthPng = Buffer.from(png);
+    zeroWidthPng.writeUInt32BE(0, 16);
+    zeroWidthPng.writeUInt32BE(crc32(zeroWidthPng.subarray(12, 29)), 29);
+    const pngAnimationControl = Buffer.from('000000086163544c000000020000000000000000', 'hex');
+    pngAnimationControl.writeUInt32BE(crc32(pngAnimationControl.subarray(4, 16)), 16);
+    const animatedPng = Buffer.concat([png.subarray(0, 33), pngAnimationControl, png.subarray(33)]);
+    const invalidJpegSegment = Buffer.from(jpeg);
+    invalidJpegSegment.writeUInt16BE(1, 4);
+    const largeJpegSegment = Buffer.alloc(65537);
+    largeJpegSegment.writeUInt32BE(0xffe1ffff);
+    const largeJpeg = Buffer.concat([
+      jpeg.subarray(0, 2),
+      ...Array<Buffer>(5).fill(largeJpegSegment),
+      jpeg.subarray(2),
+    ]);
+    const invalidWebpChunk = Buffer.from(webp);
+    invalidWebpChunk.writeUInt32LE(0xffffffff, 16);
+    const invalidWebpCanvas = Buffer.from(extendedWebp);
+    invalidWebpCanvas[24]++;
+    const animatedWebp = Buffer.from(extendedWebp);
+    animatedWebp[20] |= 0x02;
+    const runner = vi
+      .fn()
+      .mockResolvedValue(JSON.stringify({ format: { format_name: 'fallback' } }));
+    const extractor = new FfprobeMediaMetadataExtractor({ runner });
+
+    for (const [content, mimeType] of [
+      [zeroWidthPng, 'image/png'],
+      [animatedPng, 'image/png'],
+      [invalidJpegSegment, 'image/jpeg'],
+      [largeJpeg, 'image/jpeg'],
+      [invalidWebpChunk, 'image/webp'],
+      [invalidWebpCanvas, 'image/webp'],
+      [animatedWebp, 'image/webp'],
+      [png, 'image/jpeg'],
+      [png, 'image/avif'],
+    ] as const) {
+      await expect(extractor.extract({ content, mimeType, mediaType: 'image' })).resolves.toEqual({
+        format: 'fallback',
+      });
+    }
+    expect(runner).toHaveBeenCalledTimes(9);
   });
 
   it('normalizes ffprobe format and stream fields', async () => {

@@ -138,6 +138,11 @@ test('只有 Web 发布回环端口；数据与稳定密钥卷名称保持原部
     assert.equal(configuration.services[name].read_only, true);
     for (const mount of configuration.services[name].volumes) {
       if (name === 'api' && mount.source === 'local_uploads') continue;
+      if (name === 'worker' && mount.source === 'result_media_cache') {
+        assert.equal(mount.read_only ?? false, false);
+        assert.equal(mount.target, '/var/lib/canvas-results');
+        continue;
+      }
       assert.equal(mount.read_only, true, `${name} 的 ${mount.source} 挂载应为只读`);
     }
   }
@@ -160,6 +165,22 @@ test('只有 Web 发布回环端口；数据与稳定密钥卷名称保持原部
             source === expected[name] && target === '/run/multimodal' && read_only,
         ),
       );
+  }
+});
+
+test('生成结果卷仅 Worker 可写，API 只读，CDN 配置在两端一致', () => {
+  const { services } = compose({ values: { RESULT_CDN_HOSTS: 'cdn.example.test' } });
+  for (const [name, service] of Object.entries(services)) {
+    const mounts = (service.volumes ?? []).filter((v) => v.source === 'result_media_cache');
+    if (name !== 'worker' && name !== 'api') {
+      assert.equal(mounts.length, 0);
+      continue;
+    }
+    assert.equal(mounts.length, 1);
+    assert.equal(mounts[0].target, '/var/lib/canvas-results');
+    assert.equal(mounts[0].read_only ?? false, name === 'api');
+    assert.equal(service.environment.RESULT_MEDIA_CACHE_ROOT, mounts[0].target);
+    assert.equal(service.environment.RESULT_CDN_HOSTS, 'cdn.example.test');
   }
 });
 

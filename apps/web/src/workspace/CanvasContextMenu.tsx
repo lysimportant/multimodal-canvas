@@ -37,7 +37,7 @@ import {
   type ConnectionDropCreateOption,
 } from '../connection-utils';
 import { API_BASE_URL, mediaIcons, mediaLabels } from './contracts';
-import { nodeHasPrompt, nodePromptText, type NodeRunTarget } from './fork-generate-node';
+import { nodePromptText, type NodeRunTarget } from './fork-generate-node';
 import {
   fetchNodeEchoText,
   nodeEchoAssetVersion,
@@ -119,7 +119,7 @@ type CanvasContextMenuProps = {
   onRequestUpload: () => void;
   /** 打开当前节点的提示词记录与资源分析。 */
   onOpenRequestPrompt?: (nodeId: string) => void;
-  /** 复用当前图片作为编辑来源并生成到新节点。 */
+  /** 引用当前图片创建编辑草稿，修改要求在新节点填写。 */
   onEditImage?: (nodeId: string) => void;
   /** 按已有选区或视口中心创建组。 */
   onCreateGroup?: () => void;
@@ -415,7 +415,7 @@ function nodeMenuItems(
                 '修改图片',
                 '引用当前图片创建编辑节点，不覆盖原图',
                 () => run(() => props.onEditImage!(node.id)),
-                props.busy || running || !nodeHasPrompt(node.data),
+                props.busy || running,
               ),
             ]
           : []),

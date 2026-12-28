@@ -5,12 +5,14 @@ import { join } from 'node:path';
 import { HeadObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import {
   createProviderAssetAccessToken,
+  createProviderAssetUrlSignerFromEnvironment,
   providerAssetAccessPath,
 } from '@multimodal-canvas/credential-crypto';
 import type { PrismaClient } from '@prisma/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryBlobStore, PrismaAssetStore, S3BlobStore, uploadDigest } from './assets';
 import { buildApp } from './fixtures/test-app';
+import { TestAuthContext } from './fixtures/auth-session';
 import { MemoryAuthStore } from './auth-store';
 import { MemoryProjectStore } from './projects';
 import { FfmpegMediaDerivativeGenerator, FfprobeMediaMetadataExtractor } from './media';
@@ -27,6 +29,24 @@ const metadata = {
 };
 const input = { ...metadata, mediaType: 'image' as const, content: png, localUpload: {} };
 const temporary: string[] = [];
+
+function multipartPart({
+  name = '项目图.png',
+  field = 'file',
+  mimeType = 'image/png',
+  content = png,
+}: { name?: string; field?: string; mimeType?: string; content?: Buffer } = {}) {
+  return Buffer.concat([
+    Buffer.from(
+      `--sample\r\nContent-Disposition: form-data; name="${field}"; filename="${name}"\r\nContent-Type: ${mimeType}\r\n\r\n`,
+    ),
+    content,
+    Buffer.from('\r\n'),
+  ]);
+}
+
+const multipartContentType = 'multipart/form-data; boundary=sample';
+const multipartEnd = Buffer.from('--sample--\r\n');
 
 afterEach(async () => {
   for (const path of temporary.splice(0)) await rm(path, { recursive: true, force: true });
@@ -153,6 +173,86 @@ async function fixture() {
 }
 
 describe('local upload lifecycle', () => {
+  it('keeps a freshly uploaded project image readable to the provider during a stalled and failed R2 PUT', async () => {
+    const f = await fixture();
+    vi.stubEnv('API_JWT_SECRET', randomUUID());
+    const secret = randomUUID();
+    vi.stubEnv('ASSET_ACCESS_URL_SECRET', secret);
+    const sign = createProviderAssetUrlSignerFromEnvironment({
+      CANVAS_WEB_URL: 'https://canvas.example.com',
+      ASSET_ACCESS_URL_SECRET: secret,
+    })!;
+    const auth = new TestAuthContext();
+    const owner = await auth.session({ email: 'fixture@example.test' });
+    const projectStore = new MemoryProjectStore();
+    const project = await projectStore.create({ name: 'fixture' }, { ownerId: owner.user.id });
+    const app = buildApp({
+      ...auth.appOptions,
+      logger: false,
+      assetStore: f.assets,
+      projectStore,
+      localFirstUploads: true,
+    });
+    let startPut!: () => void;
+    let failPut!: () => void;
+    const started = new Promise<void>((resolve) => (startPut = resolve));
+    const stalled = new Promise<void>((resolve) => (failPut = resolve));
+    f.archiveUpload.mockImplementationOnce(async () => {
+      startPut();
+      await stalled;
+      throw new Error('offline');
+    });
+    const archiver = new UploadArchiver(f.options);
+    try {
+      const upload = await app.inject({
+        method: 'POST',
+        url: `/v1/assets/uploads/project/${project.id}`,
+        headers: {
+          authorization: `Bearer ${owner.accessToken}`,
+          'content-type': multipartContentType,
+        },
+        payload: Buffer.concat([multipartPart(), multipartEnd]),
+      });
+      expect(upload.statusCode).toBe(201);
+      const { asset } = upload.json();
+      const signed = new URL(
+        sign({
+          ownerId: owner.user.id,
+          projectId: project.id,
+          assetId: asset.id,
+          version: asset.latestVersion,
+        }),
+      );
+      const url = signed.pathname + signed.search;
+      const scan = archiver.run();
+      await Promise.race([
+        started,
+        scan.then(() => {
+          throw new Error('archive did not start');
+        }),
+      ]);
+      const first = await app.inject({ url, headers: { range: 'bytes=0-0' } });
+      expect(first.statusCode).toBe(206);
+      expect(first.headers['content-range']).toBe(`bytes 0-0/${png.length}`);
+      expect(first.rawPayload).toEqual(png.subarray(0, 1));
+      failPut();
+      await scan;
+      expect(f.warn).toHaveBeenCalledWith('upload_archive_pending');
+      expect(await f.volume.pendingIds()).toEqual([asset.id]);
+      const full = await app.inject({ url });
+      expect(full.statusCode).toBe(200);
+      expect(full.headers['content-type']).toMatch(/^image\/png/);
+      expect(full.rawPayload).toEqual(png);
+      expect(f.head).not.toHaveBeenCalled();
+      expect(f.get).not.toHaveBeenCalled();
+      expect(f.remote.createPresignedGetUrl).not.toHaveBeenCalled();
+    } finally {
+      failPut();
+      await archiver.close();
+      await app.close();
+    }
+  });
+
   it('serves the same frozen provider reference before R2 archival and after cache eviction', async () => {
     const f = await fixture();
     const secret = randomUUID();
@@ -373,6 +473,164 @@ describe('local upload lifecycle', () => {
       expect(f.generator.generate).not.toHaveBeenCalled();
       await f.assets.create({ ...input, localUpload: undefined });
       expect(f.put).toHaveBeenCalledTimes(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('uploads a UTF-8 image into its project and serves its fixed version before archival', async () => {
+    const f = await fixture();
+    vi.stubEnv('API_JWT_SECRET', 'synthetic-test-secret');
+    const auth = new TestAuthContext();
+    const owner = await auth.session({ email: 'owner@example.test' });
+    const headers = { authorization: `Bearer ${owner.accessToken}` };
+    const projectStore = new MemoryProjectStore();
+    const project = await projectStore.create(
+      { name: 'Upload fixture' },
+      { ownerId: owner.user.id },
+    );
+    const app = buildApp({
+      ...auth.appOptions,
+      projectStore,
+      logger: false,
+      assetStore: f.assets,
+      localFirstUploads: true,
+      mediaDerivativeGenerator: f.generator,
+    });
+    try {
+      const canvas = await app.inject({ url: `/v1/projects/${project.id}/canvas`, headers });
+      expect(canvas.statusCode).toBe(200);
+      expect(canvas.json()).toMatchObject({ imageUploadMode: 'project-multipart' });
+
+      const response = await app.inject({
+        method: 'POST',
+        url: `/v1/assets/uploads/project/${project.id}`,
+        headers: { ...headers, 'content-type': multipartContentType },
+        payload: Buffer.concat([multipartPart(), multipartEnd]),
+      });
+      expect(response.statusCode).toBe(201);
+      const { asset } = response.json();
+      expect(asset).toMatchObject({
+        name: '项目图.png',
+        mediaType: 'image',
+        mimeType: 'image/png',
+        latestVersion: 1,
+        sha256: metadata.sha256,
+      });
+      expect(asset).not.toHaveProperty('content');
+      expect(asset).not.toHaveProperty('contentKey');
+      const row = await f.prisma.asset.findFirst({ where: { id: asset.id } });
+      expect(row).toMatchObject({ projectId: project.id, ownerId: owner.user.id });
+      const job = (await f.volume.load(asset.id))!;
+      expect(await f.volume.pendingIds()).toEqual([asset.id]);
+      expect(await f.volume.objects.get(job.key)).toEqual(png);
+      const read = await app.inject({ url: `/v1/assets/${asset.id}/versions/1/content`, headers });
+      expect(read.statusCode).toBe(200);
+      expect(read.rawPayload).toEqual(png);
+      expect(f.put).not.toHaveBeenCalled();
+      expect(f.get).not.toHaveBeenCalled();
+      expect(f.head).not.toHaveBeenCalled();
+      expect(f.generator.generate).not.toHaveBeenCalled();
+
+      await new UploadArchiver(f.options).run();
+      expect(await f.volume.pendingIds()).toEqual([]);
+      expect(await f.remote.get(job.key)).toEqual(png);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('rejects project uploads without ownership and invalid multipart inputs before storage', async () => {
+    const f = await fixture();
+    vi.stubEnv('API_JWT_SECRET', 'synthetic-test-secret');
+    const auth = new TestAuthContext();
+    const owner = await auth.session({ email: 'owner@example.test' });
+    const other = await auth.session({ email: 'other@example.test' });
+    const projectStore = new MemoryProjectStore();
+    const project = await projectStore.create(
+      { name: 'Upload fixture' },
+      { ownerId: owner.user.id },
+    );
+    const create = vi.spyOn(f.assets, 'create');
+    const app = buildApp({
+      ...auth.appOptions,
+      projectStore,
+      logger: false,
+      assetStore: f.assets,
+      localFirstUploads: true,
+    });
+    const upload = (parts: Buffer[], token?: string, requestHeaders: Record<string, string> = {}) =>
+      app.inject({
+        method: 'POST',
+        url: `/v1/assets/uploads/project/${project.id}`,
+        headers: {
+          'content-type': multipartContentType,
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+          ...requestHeaders,
+        },
+        payload: Buffer.concat([...parts, multipartEnd]),
+      });
+    try {
+      expect((await upload([multipartPart()])).statusCode).toBe(401);
+      expect((await upload([multipartPart()], other.accessToken)).statusCode).toBe(404);
+      const invalid = [
+        [multipartPart({ field: 'wrong' })],
+        [multipartPart({ content: Buffer.alloc(0) })],
+        [multipartPart({ name: 'x'.repeat(241) })],
+        [multipartPart(), multipartPart()],
+      ];
+      for (const parts of invalid)
+        expect((await upload(parts, owner.accessToken)).statusCode).toBe(400);
+      expect(
+        (await upload([multipartPart({ mimeType: 'video/mp4' })], owner.accessToken)).statusCode,
+      ).toBe(415);
+      const malformed = await upload([multipartPart()], owner.accessToken, {
+        'content-type': 'multipart/form-data',
+      });
+      expect(malformed.statusCode).toBe(400);
+      const tooLarge = await upload([multipartPart()], owner.accessToken, {
+        'content-length': String(513 * 1024 * 1024 + 1),
+      });
+      expect(tooLarge.statusCode).toBe(413);
+      expect(tooLarge.json()).toMatchObject({ code: 'upload_too_large' });
+      expect(create).not.toHaveBeenCalled();
+      expect(await f.volume.pendingIds()).toEqual([]);
+
+      vi.spyOn(f.volume.objects, 'put').mockRejectedValueOnce(
+        Object.assign(new Error('full'), { code: 'ENOSPC' }),
+      );
+      const full = await upload([multipartPart()], owner.accessToken);
+      expect(full.statusCode).toBe(507);
+      expect(full.json()).toMatchObject({ code: 'upload_storage_full' });
+      const pending = await f.volume.pendingIds();
+      expect(pending).toHaveLength(1);
+      expect(await f.prisma.asset.findFirst({ where: { id: pending[0] } })).toBeNull();
+      await new UploadArchiver({
+        ...f.options,
+        now: () => Date.now() + UPLOAD_CACHE_MS + 60_000,
+      }).run();
+      expect(f.put).not.toHaveBeenCalled();
+      expect(await f.volume.pendingIds()).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('omits the capability and rejects project multipart when local-first is disabled', async () => {
+    const projectStore = new MemoryProjectStore();
+    const project = await projectStore.create({ name: 'Upload fixture' });
+    const app = buildApp({ logger: false, projectStore, localFirstUploads: false });
+    try {
+      const canvas = await app.inject({ url: `/v1/projects/${project.id}/canvas` });
+      expect(canvas.statusCode).toBe(200);
+      expect(canvas.json()).not.toHaveProperty('imageUploadMode');
+      const upload = await app.inject({
+        method: 'POST',
+        url: `/v1/assets/uploads/project/${project.id}`,
+        headers: { 'content-type': multipartContentType },
+        payload: Buffer.concat([multipartPart(), multipartEnd]),
+      });
+      expect(upload.statusCode).toBe(404);
     } finally {
       await app.close();
     }
