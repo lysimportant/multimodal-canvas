@@ -5,7 +5,12 @@ export class MediaBlob {
   private pendingSize = 0;
 
   append(value: Uint8Array): void {
-    this.pending.push(value.slice());
+    this.appendOwned(value.slice());
+  }
+
+  /** 仅适用于 fetch 读取后不再共享或复用的字节，避免在 Blob 分批快照前又复制一份。 */
+  appendOwned(value: Uint8Array<ArrayBuffer>): void {
+    this.pending.push(value);
     this.pendingSize += value.byteLength;
     if (this.pendingSize >= 2 * 1024 * 1024) this.flush();
   }

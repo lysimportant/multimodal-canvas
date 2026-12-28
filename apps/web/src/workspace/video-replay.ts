@@ -24,6 +24,7 @@ type Route = {
   source: 'upstream' | 'storage' | 'proxy';
   expectedSize?: number;
   diskKey?: string;
+  previewSignal?: AbortSignal;
 };
 type Entry = { blob: Blob; total: number; until: number; path: string };
 const routes = new Map<string, Route>();
@@ -244,6 +245,50 @@ async function fromDisk(key: string, expectedSize: number | undefined, signal: A
   }
 }
 
+function publicUpstream(source: URL) {
+  return (
+    source.protocol === 'https:' &&
+    source.origin !== location.origin &&
+    !source.username &&
+    !source.password &&
+    !source.hash &&
+    !source.port &&
+    source.hostname.includes('.') &&
+    !/(?:\d|\.local|\.internal|\.localhost)\.?$/i.test(source.hostname)
+  );
+}
+
+/** 短时播放只注册本页随机路由，不借用正式资产 ID，不写入原画缓存。 */
+export function registerRunPreview(url: string, expiresAt: number, signal: AbortSignal) {
+  syncSession();
+  prune();
+  if (
+    signal.aborted ||
+    !Number.isFinite(expiresAt) ||
+    expiresAt <= Date.now() ||
+    routes.size >= 256
+  )
+    return;
+  let source: URL;
+  try {
+    source = new URL(url);
+  } catch {
+    return;
+  }
+  if (!publicUpstream(source) || upstreamUnavailable(source.href)) return;
+  const path = '/_canvas-video/' + crypto.randomUUID();
+  routes.set(path, {
+    path,
+    key: path,
+    url: source.href,
+    source: 'upstream',
+    expiresAt,
+    previewSignal: signal,
+  });
+  signal.addEventListener('abort', () => routes.delete(path), { once: true });
+  return path;
+}
+
 /** 调用方已获得固定版本的读取授权。每次授权分配独立入口，绝不把地址写回画布。 */
 export function videoReplayUrl(input: {
   assetId: string;
@@ -272,16 +317,7 @@ export function videoReplayUrl(input: {
   }
   if (source.username || source.password || source.hash) return;
   if (input.upstream) {
-    if (
-      source.protocol !== 'https:' ||
-      source.origin === location.origin ||
-      input.quality !== 'original' ||
-      source.port ||
-      input.version !== 1 ||
-      !source.hostname.includes('.') ||
-      /(?:\d|\.local|\.internal|\.localhost)\.?$/i.test(source.hostname)
-    )
-      return;
+    if (!publicUpstream(source) || input.quality !== 'original' || input.version !== 1) return;
   } else if (source.origin !== location.origin) {
     // 现有 R2、OSS 直签同样可以复用；其它媒体地址继续走既有播放器。
     if (
@@ -502,10 +538,16 @@ async function readVideo(route: Route, range: string | null) {
   const upstream = route.source === 'upstream';
   if (upstream && upstreamUnavailable(route.url)) throw new Error('视频来源暂不可用');
   const failed = (status?: number) => {
-    if (upstream && !active.aborted) noteUpstreamFailure(route.url, status);
+    if (upstream && !active.aborted && !route.previewSignal) noteUpstreamFailure(route.url, status);
   };
   const controller = new AbortController();
-  const signal = AbortSignal.any([session.signal, controller.signal]);
+  const signal = AbortSignal.any([
+    active,
+    controller.signal,
+    ...(route.previewSignal ? [route.previewSignal] : []),
+  ]);
+  // 未归档时还不知道文件总长。首次从头播放用流式 GET，避免依赖跨域暴露 Content-Range。
+  if (route.previewSignal && range === 'bytes=0-') range = null;
   const deadline =
     route.source === 'upstream' ? performance.now() + CDN_START_TIMEOUT_MS : undefined;
   const timeout = setTimeout(
@@ -578,6 +620,7 @@ async function readVideo(route: Route, range: string | null) {
   const large = total > MAX_TOTAL;
   const partial = large ? largePartial : hit;
   if (
+    !route.previewSignal &&
     epoch === cacheGeneration &&
     (response.status === 206 || !span) &&
     Number.isSafeInteger(length) &&

@@ -17,6 +17,11 @@ import type { WorkflowCanvasProps } from './workspace/WorkflowCanvas';
 import type { ResourcePanel } from './workspace/ResourcePanel';
 
 /** 只替换重型画布视图，保留 App 的真实状态、请求与 Ant Design 交互。 */
+const playCompletionSound = vi.hoisted(() => vi.fn());
+vi.mock('./workspace/useNodeCompletionSound', () => ({
+  useNodeCompletionSound: () => playCompletionSound,
+}));
+
 const view = vi.hoisted(() => ({
   canvas: null as WorkflowCanvasProps | null,
   resource: null as ComponentProps<typeof ResourcePanel> | null,
@@ -437,6 +442,7 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+  playCompletionSound.mockClear();
   window.history.replaceState(null, '', '/projects/' + project.id);
   window.localStorage.clear();
   auth.clearAuthSession();
@@ -2724,6 +2730,10 @@ describe('App 组件库迁移', () => {
     );
     await waitFor(() => expect(view.canvas!.busyNodeIds?.size).toBe(0));
     expect(pending.posts).toEqual(['a', 'b']);
+    expect(playCompletionSound.mock.calls).toEqual([
+      [pending.runs.get('b')!.id],
+      [pending.runs.get('a')!.id],
+    ]);
   });
 
   it('A 运行中打开命令面板，切换到 B 后显示运行，关闭面板不提交或停止任务', async () => {
@@ -5554,18 +5564,18 @@ describe('App 历史与共享保存快照', () => {
       version: 1,
       contentUrl: '/synthetic/result',
     };
-    act(() =>
-      emit!(
-        'run.updated',
-        JSON.stringify({
-          ...running,
-          status: 'succeeded',
-          progress: 100,
-          updatedAt: '2026-10-02T00:01:00Z',
-          result: { asset: resultAsset },
-        }),
-      ),
-    );
+    expect(playCompletionSound).not.toHaveBeenCalled();
+    const completed = JSON.stringify({
+      ...running,
+      status: 'succeeded',
+      progress: 100,
+      updatedAt: '2026-10-02T00:01:00Z',
+      result: { asset: resultAsset },
+    });
+    act(() => emit!('run.updated', completed));
+    act(() => emit!('run.updated', completed));
+    expect(playCompletionSound).toHaveBeenCalledTimes(1);
+    expect(playCompletionSound).toHaveBeenCalledWith(running.id);
     // 实时完成先交给画布判断可见性；画布回调后才弹提示。
     await waitFor(() =>
       expect(view.canvas!.focusOfferRequest).toMatchObject({
@@ -5594,7 +5604,34 @@ describe('App 历史与共享保存快照', () => {
     });
   });
 
-  it('打开项目恢复历史成功运行时不弹完成提示', async () => {
+  it('提交响应直接成功时只提示一声，后续查询同一结果不重复', async () => {
+    canvas.nodes = [imageNode('direct', 'image-model')];
+    await renderCanvas(1);
+    act(() => view.canvas!.onRunNode(view.canvas!.nodes[0]!));
+    await waitFor(() => expect(view.canvas!.nodes[0]!.data.runStatus).toBe('succeeded'));
+    expect(playCompletionSound).toHaveBeenCalledExactlyOnceWith(view.canvas!.nodes[0]!.data.runId);
+  });
+
+  it('SSE 首次回放、失败和取消都不播放提示音', async () => {
+    let emit: Parameters<typeof auth.openAuthEventStream>[1] | undefined;
+    vi.mocked(auth.openAuthEventStream).mockImplementation(async (_url, onEvent) => {
+      emit = onEvent;
+    });
+    await renderCanvas();
+    for (const [index, status] of (['succeeded', 'failed', 'cancelled'] as const).entries()) {
+      const run = runRecord({
+        id: 'run-' + index,
+        targetNodeId: 'empty-one',
+        status,
+        error: undefined,
+      });
+      act(() => emit!('run.updated', JSON.stringify(run)));
+      expect(view.canvas!.nodes[0]!.data.runStatus).toBe(status);
+    }
+    expect(playCompletionSound).not.toHaveBeenCalled();
+  });
+
+  it('打开项目恢复历史成功运行时不弹完成提示也不响铃', async () => {
     const api = fetchMock.getMockImplementation()!;
     const restored = runRecord({
       id: 'run-restored',
@@ -5626,6 +5663,7 @@ describe('App 历史与共享保存快照', () => {
     );
     expect(screen.queryByText(/已生成完成/)).not.toBeInTheDocument();
     expect(view.canvas!.focusOfferRequest).toBeNull();
+    expect(playCompletionSound).not.toHaveBeenCalled();
   });
 
   it('保存进行中继续编辑保留原请求，新编辑在下一修订串行保存', async () => {

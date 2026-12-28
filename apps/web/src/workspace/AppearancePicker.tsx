@@ -32,6 +32,7 @@ export const appearanceThemeOptions: Array<{ value: CanvasTheme; label: string }
   { value: 'eye-care', label: '护眼' },
   { value: 'light', label: '明亮' },
   { value: 'dark', label: '深色' },
+  { value: 'gray', label: '灰色' },
   { value: 'sepia', label: '暖白' },
   { value: 'contrast', label: '高对比' },
 ];

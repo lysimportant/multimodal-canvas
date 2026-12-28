@@ -21,6 +21,7 @@ import {
 const TTL_MS = 12 * 60 * 60 * 1000;
 const MAX_FILE_BYTES = 256 * 1024 * 1024;
 const MAX_TICKET_BYTES = 16 * 1024;
+const RUN_VIDEO_PREVIEW_TTL_MS = 2 * 60 * 1000;
 const MAX_TICKETS = 16_384;
 const NO_TICKET_EXPIRY_MTIME = 1000;
 const DEFAULT_MAX_BYTES = 2 * 1024 * 1024 * 1024;
@@ -44,6 +45,7 @@ export type ResultMediaCacheInput = { key: string } & (
 );
 
 type CdnCandidate = { url: string; createdAt: number; expiresAt: number | null };
+export type RunVideoPreviewIdentity = { runId: string; attempt: number; archiveId: string };
 
 type CacheWrite = {
   name: string;
@@ -182,25 +184,38 @@ export class ResultMediaCache {
   }
 
   writeCdnTicket(assetId: string, sha256: string, candidate: CdnCandidate): Promise<void> {
-    if (!this.keyring || isExpired(candidate.expiresAt)) return Promise.resolve();
+    return this.writeTicket(
+      assetId,
+      { purpose: 'canvas-video-cdn-v2', assetId, version: 1, sha256, ...candidate },
+      candidate.expiresAt,
+    );
+  }
+
+  /** The temporary grant authenticates an in-progress transfer, not an archived digest. */
+  writeRunVideoPreview(identity: RunVideoPreviewIdentity, candidate: CdnCandidate): Promise<void> {
+    const expiresAt = Math.min(
+      candidate.createdAt + RUN_VIDEO_PREVIEW_TTL_MS,
+      candidate.expiresAt ?? Infinity,
+    );
+    return this.writeTicket(
+      JSON.stringify(['run-video-preview', identity.runId, identity.attempt, identity.archiveId]),
+      { purpose: 'canvas-run-video-preview-v1', ...identity, ...candidate, expiresAt },
+      expiresAt,
+    );
+  }
+
+  private writeTicket(key: string, payload: object, expiresAt: number | null): Promise<void> {
+    if (!this.keyring || isExpired(expiresAt)) return Promise.resolve();
     try {
-      const encrypted = this.keyring.encrypt(
-        JSON.stringify({
-          purpose: 'canvas-video-cdn-v2',
-          assetId,
-          version: 1,
-          sha256,
-          ...candidate,
-        }),
-      );
+      const encrypted = this.keyring.encrypt(JSON.stringify(payload));
       const sizeBytes = Buffer.byteLength(encrypted);
       if (sizeBytes > MAX_TICKET_BYTES) return Promise.resolve();
       return this.enqueue({
-        name: cacheName(assetId, 'cdn'),
+        name: cacheName(key, 'cdn'),
         sizeBytes,
         // The ticket directory uses mtime for cleanup. The reader authenticates the expiry in the ciphertext.
-        mtime: candidate.expiresAt ?? NO_TICKET_EXPIRY_MTIME,
-        ticket: { expiresAt: candidate.expiresAt },
+        mtime: expiresAt ?? NO_TICKET_EXPIRY_MTIME,
+        ticket: { expiresAt },
         write: (target) => writeFile(target, encrypted, { flag: 'wx', mode: 0o600 }),
       });
     } catch {

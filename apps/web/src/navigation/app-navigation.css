@@ -188,6 +188,10 @@
   background: #1a2028;
 }
 
+.mc-navigation-theme-swatch.is-gray {
+  background: #d6d6d6;
+}
+
 .mc-navigation-theme-swatch.is-sepia {
   background: #e8ddc9;
 }

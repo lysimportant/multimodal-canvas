@@ -12,6 +12,10 @@ const videoControlEvents = [
   'loadedmetadata',
   'durationchange',
   'timeupdate',
+  'progress',
+  'seeking',
+  'waiting',
+  'canplay',
   'seeked',
   'volumechange',
   'emptied',
@@ -20,6 +24,25 @@ const videoControlEvents = [
 
 function formatVideoTime(seconds: number): string {
   return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
+}
+
+/** seekable 只代表可跳转。只能用包含播放头的那一段估计还能连续播放多久。 */
+export function videoBuffer(video: HTMLVideoElement) {
+  const { duration, currentTime, buffered } = video;
+  const stops: string[] = [];
+  let ahead = 0;
+  if (Number.isFinite(duration) && duration > 0) {
+    for (let i = 0; i < buffered.length; i++) {
+      const start = Math.max(0, buffered.start(i));
+      const end = Math.min(duration, buffered.end(i));
+      if (!(end > start)) continue;
+      if (start <= currentTime && currentTime < end) ahead = end - currentTime;
+      const from = (start / duration) * 100 + '%';
+      const to = (end / duration) * 100 + '%';
+      stops.push(`transparent ${from}, var(--video-buffer-color) ${from} ${to}, transparent ${to}`);
+    }
+  }
+  return { ahead, track: stops.length ? `linear-gradient(to right, ${stops.join(', ')})` : 'none' };
 }
 
 /** 只订阅同一节点的原生播放器，避免进度刷新触发整张画布重渲染。 */
@@ -39,11 +62,20 @@ export function NodeVideoControls({
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [muted, setMuted] = useState(true);
+  const [buffer, setBuffer] = useState({ ahead: 0, track: 'none' });
 
   useLayoutEffect(() => {
     const video = videoRef.current;
     if (!video) return;
-    const sync = () => {
+    const sync = (event?: Event) => {
+      if (event?.type === 'emptied') {
+        setTime(0);
+        setDuration(0);
+        setBuffer({ ahead: 0, track: 'none' });
+        return;
+      }
+      const next = videoBuffer(video);
+      setBuffer((prev) => (prev.ahead === next.ahead && prev.track === next.track ? prev : next));
       setTime(Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0);
       setDuration(Number.isFinite(video.duration) ? Math.max(0, video.duration) : 0);
       setMuted(video.muted);
@@ -59,6 +91,7 @@ export function NodeVideoControls({
     try {
       video.currentTime = Math.min(duration, Math.max(0, time));
       setTime(video.currentTime);
+      setBuffer(videoBuffer(video));
     } catch {
       // 某些流在元数据可用后仍暂时不支持跳转，保留当前位置。
     }
@@ -93,7 +126,8 @@ export function NodeVideoControls({
         disabled={duration <= 0}
         aria-label="视频播放进度"
         aria-valuetext={`${formatVideoTime(time)} / ${formatVideoTime(duration)}`}
-        style={{ '--played': `${progress}%` } as CSSProperties}
+        title={`当前位置已连续缓冲 ${(Math.floor(buffer.ahead * 10) / 10).toFixed(1)} 秒`}
+        style={{ '--played': `${progress}%`, '--buffered': buffer.track } as CSSProperties}
         onChange={(event) => seek(event.currentTarget.valueAsNumber)}
       />
       <div className="node-video-actions">

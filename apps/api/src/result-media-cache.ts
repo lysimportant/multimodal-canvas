@@ -10,6 +10,7 @@ import { z } from 'zod';
 import type { AssetContentSource } from './assets';
 
 const CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+const RUN_VIDEO_PREVIEW_TTL_MS = 2 * 60 * 1000;
 const MAX_TICKET_BYTES = 16 * 1024;
 const digestPattern = /^[a-f0-9]{64}$/;
 const expirationKeys = new Set(['expires', 'expire', 'expiry', 'expiration', 'expiresat', 'exp']);
@@ -32,6 +33,17 @@ const ticketFields = z.object({
   createdAt: z.number().int().safe().positive(),
 });
 const ticketExpiry = z.number().int().safe().positive();
+const runVideoPreviewSchema = z
+  .object({
+    purpose: z.literal('canvas-run-video-preview-v1'),
+    runId: z.string(),
+    attempt: z.number().int().safe().positive(),
+    archiveId: z.string().uuid(),
+    url: z.string(),
+    createdAt: ticketExpiry,
+    expiresAt: ticketExpiry,
+  })
+  .strict();
 const ticketSchemas = {
   v1: ticketFields
     .extend({ purpose: z.literal('canvas-video-cdn-v1'), expiresAt: ticketExpiry })
@@ -117,6 +129,38 @@ export class ResultMediaCache {
     );
   }
 
+  async runVideoPreview(
+    runId: string,
+    attempt: number,
+    archiveId: string,
+  ): Promise<{ url: string; expiresAt: number } | undefined> {
+    const keyring = this.cdn?.keyring;
+    if (!keyring || this.allowedHosts?.has('off')) return undefined;
+    const key = JSON.stringify(['run-video-preview', runId, attempt, archiveId]);
+    try {
+      const ticket = runVideoPreviewSchema.parse(
+        await this.readEncryptedTicket(key, resolve(this.root, 'tickets'), keyring),
+      );
+      const now = Date.now();
+      if (
+        ticket.runId !== runId ||
+        ticket.attempt !== attempt ||
+        ticket.archiveId !== archiveId ||
+        ticket.createdAt > now ||
+        ticket.expiresAt <= ticket.createdAt ||
+        ticket.expiresAt > ticket.createdAt + RUN_VIDEO_PREVIEW_TTL_MS
+      ) {
+        return undefined;
+      }
+      const checkedUrl = this.checkUpstreamUrl(ticket.url, ticket.createdAt, 'v2');
+      if (!checkedUrl) return undefined;
+      const expiresAt = Math.min(ticket.expiresAt, checkedUrl.expiresAt);
+      return expiresAt > now ? { url: ticket.url, expiresAt } : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   private async readVideoTicket(
     assetId: string,
     format: TicketFormat,
@@ -124,15 +168,10 @@ export class ResultMediaCache {
     readVersionDigest: () => Promise<string | undefined>,
   ): Promise<{ url: string; expiresAt: number } | undefined> {
     const directory = format === 'v2' ? resolve(this.root, 'tickets') : this.root;
-    const handle = await openTicketFile(this.root, directory, this.entryName(assetId, 'cdn'));
-    if (!handle) return undefined;
     try {
-      // Read at most one ticket even if the publisher replaces the entry during this request.
-      const content = Buffer.alloc(MAX_TICKET_BYTES + 1);
-      const { bytesRead } = await handle.read(content);
-      if (bytesRead === 0 || bytesRead > MAX_TICKET_BYTES) return undefined;
-      const { plaintext } = keyring.decrypt(content.toString('utf8', 0, bytesRead));
-      const ticket = ticketSchemas[format].parse(JSON.parse(plaintext));
+      const ticket = ticketSchemas[format].parse(
+        await this.readEncryptedTicket(assetId, directory, keyring),
+      );
       const now = Date.now();
       if (ticket.assetId !== assetId || ticket.createdAt > now) return undefined;
       const url = this.checkUpstreamUrl(ticket.url, ticket.createdAt, format);
@@ -154,6 +193,23 @@ export class ResultMediaCache {
       return { url: ticket.url, expiresAt: validUntil };
     } catch {
       return undefined;
+    }
+  }
+
+  private async readEncryptedTicket(
+    key: string,
+    directory: string,
+    keyring: CredentialEncryptionKeyring,
+  ): Promise<unknown> {
+    const handle = await openTicketFile(this.root, directory, this.entryName(key, 'cdn'));
+    if (!handle) return undefined;
+    try {
+      // Read at most one ticket even if the publisher replaces the entry during this request.
+      const content = Buffer.alloc(MAX_TICKET_BYTES + 1);
+      const { bytesRead } = await handle.read(content);
+      if (bytesRead === 0 || bytesRead > MAX_TICKET_BYTES) return undefined;
+      const { plaintext } = keyring.decrypt(content.toString('utf8', 0, bytesRead));
+      return JSON.parse(plaintext);
     } finally {
       await handle.close().catch(() => undefined);
     }

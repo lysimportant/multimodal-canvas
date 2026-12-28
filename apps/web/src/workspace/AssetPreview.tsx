@@ -69,7 +69,7 @@ import { ImagePreviewStage } from './ImagePreviewStage';
 import { ImageComparisonCatalogContext } from './image-comparison-context';
 import { ImageComparisonPicker } from './ImageComparisonPicker';
 import { MediaPreviewPlayer, type VideoPlaybackMode } from './MediaPreviewPlayer';
-import { NodeVideoControls } from './NodeVideoControls';
+import { NodeVideoControls, videoBuffer } from './NodeVideoControls';
 import { loadCachedFrozenVideo, MAX_CACHED_VIDEO_BYTES } from './video-recreation-frames';
 import {
   getImageThumbnailSource,
@@ -1914,10 +1914,15 @@ function MediaArtifactPreview({
   }, [onNaturalSize, poster.url]);
   const centralPlayButton = useRef<HTMLButtonElement>(null);
   const focusInlinePlayback = useRef(false);
-  const requestPlaybackChange = (next: VideoPlaybackMode) => {
+  const automaticQuality = useRef(true);
+  const lastStall = useRef<{ at: number; time: number } | undefined>(undefined);
+  const advancedSinceWait = useRef(false);
+  const requestPlaybackChange = (next: VideoPlaybackMode, automatic = false) => {
+    automaticQuality.current = false;
     if (next === selectedPlayback) return;
     const video = videoRef.current;
-    if (video && !viewerOpen) {
+    // 对话框的手动画质操作由 MediaPreviewPlayer 自己恢复进度。自动降档由节点统一处理。
+    if (video && (!viewerOpen || automatic)) {
       setPlaybackTransition({
         source: video.getAttribute('src') ?? '',
         currentTime: Number.isFinite(video.currentTime) ? video.currentTime : 0,
@@ -2212,7 +2217,13 @@ function MediaArtifactPreview({
         ref={videoRef}
         className={mediaClassName}
         poster={poster.url || undefined}
-        preload={viewerOpen ? 'auto' : playbackTransition ? 'metadata' : 'none'}
+        preload={
+          viewerOpen || videoPlaying || playbackTransition?.wasPlaying
+            ? 'auto'
+            : playbackTransition
+              ? 'metadata'
+              : 'none'
+        }
         src={streamUrl || undefined}
         muted
         controls={useNativeVideoControls && Boolean(streamUrl)}
@@ -2224,7 +2235,6 @@ function MediaArtifactPreview({
           const transition = playbackTransition;
           const video = event.currentTarget;
           if (
-            !viewerOpen &&
             transition &&
             streamUrl &&
             transition.source !== streamUrl &&
@@ -2246,10 +2256,41 @@ function MediaArtifactPreview({
         onError={(event) => {
           if (!viewerOpen && streamUrl) markError(event.currentTarget.error?.code);
         }}
+        onSeeking={() => {
+          lastStall.current = undefined;
+          advancedSinceWait.current = false;
+        }}
         onWaiting={(event) => {
-          if (!viewerOpen && !event.currentTarget.paused) setVideoWaiting(true);
+          const video = event.currentTarget;
+          if (video.paused || video.ended || document.hidden) return;
+          if (!viewerOpen) setVideoWaiting(true);
+          // 排除首帧、拖动、重复事件和解码等待。用户手动选择画质后不再自动切换。
+          if (!advancedSinceWait.current || video.seeking || video.currentTime <= 0) return;
+          advancedSinceWait.current = false;
+          if (
+            !automaticQuality.current ||
+            !previewAvailable ||
+            actualPlayback !== 'original' ||
+            selectedPlayback !== 'original' ||
+            switchingPlayback ||
+            playbackTransition ||
+            !Number.isFinite(video.duration) ||
+            video.duration - video.currentTime < 1 ||
+            videoBuffer(video).ahead >= 1
+          )
+            return;
+          const now = performance.now();
+          if (
+            lastStall.current &&
+            now - lastStall.current.at < 15000 &&
+            video.currentTime > lastStall.current.time
+          ) {
+            requestPlaybackChange('preview', true);
+          }
+          lastStall.current = { at: now, time: video.currentTime };
         }}
         onPlaying={() => {
+          advancedSinceWait.current = true;
           setVideoWaiting(false);
           const start = clickedAt.current;
           clickedAt.current = undefined;
@@ -2270,7 +2311,15 @@ function MediaArtifactPreview({
             setVideoStarted(true);
           }
         }}
-        onPause={() => {
+        onPause={(event) => {
+          lastStall.current = undefined;
+          advancedSinceWait.current = false;
+          if (
+            playbackTransition?.wasPlaying &&
+            playbackTransition.source === event.currentTarget.getAttribute('src')
+          ) {
+            setPlaybackTransition({ ...playbackTransition, wasPlaying: false });
+          }
           setVideoPlaying(false);
           if (!pendingPlay.current) {
             setVideoWaiting(false);

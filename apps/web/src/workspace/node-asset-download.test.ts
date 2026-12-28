@@ -428,6 +428,199 @@ describe('固定第 1 版 OSS 原件下载', () => {
   });
 });
 
+describe('已授权的 R2 原画下载', () => {
+  const account = '0'.repeat(32);
+  const url = `https://${account}.r2.cloudflarestorage.com/fixture-bucket/local-fixture`;
+  const videoPath = `/v1/assets/${fixedAssetId}/versions/3/content`;
+  const video = fixedAsset({
+    mediaType: 'video',
+    mimeType: 'video/mp4',
+    metadata: { generated: true },
+    latestVersion: 3,
+    contentUrl: videoPath,
+  });
+
+  function signedR2Url(base = url, signedAt = Date.now() - 2_000): URL {
+    const result = new URL(base);
+    const date = new Date(signedAt).toISOString().replace(/[:-]|\.\d{3}/g, '');
+    result.search = new URLSearchParams({
+      'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
+      'X-Amz-Credential': `synthetic-key/${date.slice(0, 8)}/auto/s3/aws4_request`,
+      'X-Amz-Date': date,
+      'X-Amz-Expires': '300',
+      'X-Amz-SignedHeaders': 'host',
+      'X-Amz-Signature': '0'.repeat(64),
+    }).toString();
+    return result;
+  }
+
+  function grant(signed: URL | string, overrides: Record<string, unknown> = {}): Response {
+    return Response.json({
+      url: String(signed),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      ...overrides,
+    });
+  }
+
+  function imageResponse(): Response {
+    return new Response('media', {
+      headers: { 'content-type': 'image/png', 'content-length': '5' },
+    });
+  }
+
+  it.each([
+    { asset: fixedAsset(), version: 1, base: url },
+    {
+      asset: video,
+      version: 3,
+      base: `https://fixture-bucket.${account}.eu.r2.cloudflarestorage.com/local-fixture`,
+    },
+  ])('使用对应 v$version 授权直取完整原件并报告进度', async ({ asset, version, base }) => {
+    signIn();
+    const signed = signedR2Url(base);
+    const progress = vi.fn();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(grant(signed))
+      .mockResolvedValueOnce(
+        new Response('media', {
+          headers: { 'content-type': asset.mimeType, 'content-length': '5' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await fetchNodeAssetDownload(asset, undefined, undefined, progress);
+
+    expect(fetchMock.mock.calls.map(([requestUrl]) => requestUrl)).toEqual([
+      accessUrl,
+      signed.href,
+    ]);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ version });
+    expect(fetchMock.mock.calls[0][1].credentials).toBe('include');
+    const init = fetchMock.mock.calls[1][1];
+    expect(init).toMatchObject({
+      credentials: 'omit',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
+    });
+    const headers = new Headers(init.headers);
+    expect(headers.has('authorization') || headers.has('cookie')).toBe(false);
+    expect(result.blob.size).toBe(5);
+    expect(result.blob.type).toBe(asset.mimeType);
+    expect(progress.mock.calls).toEqual([
+      [0, 5],
+      [5, 5],
+    ]);
+  });
+
+  it.each([
+    ['仿冒 R2 后缀', (signed: URL): string => (signed.hostname += '.example.test')],
+    ['无账户的 R2 主机名', (signed: URL): string => (signed.hostname = 'r2.cloudflarestorage.com')],
+    ['非 HTTPS', (signed: URL): string => (signed.protocol = 'http:')],
+    ['地址凭据', (signed: URL): string => (signed.username = 'synthetic-user')],
+    ['非默认端口', (signed: URL): string => (signed.port = '8443')],
+    ['地址分段', (signed: URL): string => (signed.hash = '#fixture')],
+    ['没有对象路径', (signed: URL): string => (signed.pathname = '/')],
+    ['畸形签名', (signed: URL) => signed.searchParams.set('X-Amz-Signature', 'broken')],
+    ['重复签名', (signed: URL) => signed.searchParams.append('X-Amz-Signature', '0'.repeat(64))],
+    ['畸形签发日期', (signed: URL) => signed.searchParams.set('X-Amz-Date', 'invalid')],
+    ['畸形签名时长', (signed: URL) => signed.searchParams.set('X-Amz-Expires', '3e2')],
+  ] as const)('拒绝包含%s的地址并回退', async (_label, change) => {
+    const signed = signedR2Url();
+    change(signed);
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(grant(signed))
+      .mockResolvedValueOnce(imageResponse());
+    vi.stubGlobal('fetch', fetchMock);
+
+    await fetchNodeAssetDownload(fixedAsset());
+
+    expect(fetchMock.mock.calls.map(([requestUrl]) => requestUrl)).toEqual([
+      accessUrl,
+      fixedContentUrl,
+    ]);
+  });
+
+  it.each([
+    ['未给授权有效期', () => grant(signedR2Url(), { expiresAt: undefined })],
+    ['授权已过期', () => grant(signedR2Url(), { expiresAt: new Date(0).toISOString() })],
+    ['链接自身已过期', () => grant(signedR2Url(url, Date.now() - 301_000))],
+    ['签发的是预览', () => grant(signedR2Url(), { playback: 'preview' })],
+  ] as const)('%s时回退固定版本', async (_label, response) => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(response())
+      .mockResolvedValueOnce(imageResponse());
+    vi.stubGlobal('fetch', fetchMock);
+
+    await fetchNodeAssetDownload(fixedAsset());
+
+    expect(fetchMock.mock.calls.map(([requestUrl]) => requestUrl)).toEqual([
+      accessUrl,
+      fixedContentUrl,
+    ]);
+  });
+
+  it.each([
+    ['CORS 失败', () => Promise.reject(new TypeError('network'))],
+    ['存储拒绝', () => Promise.resolve(new Response(null, { status: 403 }))],
+    ['部分内容', () => Promise.resolve(new Response('partial', { status: 206 }))],
+    [
+      '非媒体类型',
+      () => Promise.resolve(new Response('error', { headers: { 'content-type': 'text/xml' } })),
+    ],
+    [
+      '正文截短',
+      () =>
+        Promise.resolve(
+          new Response('1', {
+            headers: { 'content-type': 'image/png', 'content-length': '5' },
+          }),
+        ),
+    ],
+  ] as const)('R2 %s时只回退同版一次', async (_label, readR2) => {
+    const signed = signedR2Url();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(grant(signed))
+      .mockImplementationOnce(readR2)
+      .mockResolvedValueOnce(imageResponse());
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await fetchNodeAssetDownload(fixedAsset());
+
+    expect(result.blob.size).toBe(5);
+    expect(fetchMock.mock.calls.map(([requestUrl]) => requestUrl)).toEqual([
+      accessUrl,
+      signed.href,
+      fixedContentUrl,
+    ]);
+    expect(fetchMock.mock.calls[2][1].credentials).toBe('include');
+  });
+
+  it('取消 R2 正文读取后不返回内容或开启回退', async () => {
+    const signed = signedR2Url();
+    const abort = new AbortController();
+    const reason = new DOMException('用户取消', 'AbortError');
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(grant(signed))
+      .mockResolvedValueOnce(imageResponse());
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      fetchNodeAssetDownload(fixedAsset(), abort.signal, undefined, (received) => {
+        if (received > 0) abort.abort(reason);
+      }),
+    ).rejects.toBe(reason);
+    expect(fetchMock.mock.calls.map(([requestUrl]) => requestUrl)).toEqual([
+      accessUrl,
+      signed.href,
+    ]);
+  });
+});
+
 describe('固定版本视频原件下载', () => {
   const sourceUrl = 'https://media.example.com/source.mp4?ticket=synthetic';
   const versionPath = fixedPath;

@@ -424,6 +424,8 @@
 }
 
 .artifact-preview-video-shell .node-video-seek {
+  --video-buffer-color: rgb(255 255 255 / 56%);
+  --video-track: var(--buffered, none), rgb(255 255 255 / 16%);
   appearance: none;
   background: transparent;
   border: 0;
@@ -439,11 +441,9 @@
 }
 
 .node-video-seek::-webkit-slider-runnable-track {
-  background: linear-gradient(
-    to right,
-    #fff var(--played, 0%),
-    rgb(255 255 255 / 42%) var(--played, 0%)
-  );
+  background:
+    linear-gradient(to right, #fff var(--played, 0%), transparent var(--played, 0%)),
+    var(--video-track);
   border-radius: 999px;
   height: 4px;
 }
@@ -460,7 +460,7 @@
 }
 
 .node-video-seek::-moz-range-track {
-  background: rgb(255 255 255 / 42%);
+  background: var(--video-track);
   border-radius: 999px;
   height: 4px;
 }

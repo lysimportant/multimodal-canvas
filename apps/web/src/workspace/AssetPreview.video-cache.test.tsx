@@ -374,6 +374,78 @@ describe('画布视频轻量播放', () => {
 });
 
 describe('视频节点按需播放', () => {
+  it.each(['节点内', '放大'])(
+    '%s 重复缺少连续缓冲才切轻量，保留播放位置，手动切回原画后不再切换',
+    async (location) => {
+      const grants: unknown[] = [];
+      vi.stubGlobal('fetch', async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body));
+        grants.push(body);
+        return Response.json(
+          body.playback === 'preview'
+            ? { url: 'https://assets.example/light.mp4', playback: 'preview' }
+            : { url: 'https://assets.example/full.mp4', previewAvailable: true },
+        );
+      });
+      const { container } = render(
+        <AssetPreview
+          asset={videoAsset('slow-playback-' + location)}
+          allowOpen
+          thumbnail
+          interactive
+          preferOriginalVideo
+          inlineVideoControls
+        />,
+      );
+      const video = container.querySelector('video')!;
+      expect(video.preload).toBe('none');
+      fireEvent.click(screen.getByRole('button', { name: '播放视频' }));
+      await waitFor(() => expect(video).toHaveAttribute('src', 'https://assets.example/full.mp4'));
+      Object.defineProperties(video, {
+        videoWidth: { value: 1280 },
+        videoHeight: { value: 720 },
+        paused: { value: false, configurable: true },
+        duration: { value: 20, configurable: true },
+      });
+      fireEvent.play(video);
+      expect(video.preload).toBe('auto');
+      if (location === '放大') {
+        fireEvent.click(screen.getByRole('button', { name: '预览视频：测试视频' }));
+        expect(screen.getByRole('dialog').querySelector('video')).toBe(video);
+      }
+      function stall(time: number) {
+        video.currentTime = time;
+        fireEvent.playing(video);
+        fireEvent.waiting(video);
+      }
+      Object.defineProperty(video, 'buffered', {
+        configurable: true,
+        value: { length: 1, start: () => 0, end: () => 20 },
+      });
+      stall(0.2);
+      stall(0.6);
+      expect(grants).toEqual([{ version: 4 }]);
+      Reflect.deleteProperty(video, 'buffered');
+      stall(1);
+      fireEvent.waiting(video);
+      fireEvent.seeking(video);
+      stall(3);
+      stall(3);
+      expect(grants).toEqual([{ version: 4 }]);
+      stall(5);
+      await waitFor(() => expect(video).toHaveAttribute('src', 'https://assets.example/light.mp4'));
+      video.currentTime = 0;
+      fireEvent.loadedMetadata(video);
+      expect(video.currentTime).toBe(5);
+      fireEvent.click(screen.getByRole('button', { name: '切换原画' }));
+      await waitFor(() => expect(video).toHaveAttribute('src', 'https://assets.example/full.mp4'));
+      fireEvent.loadedMetadata(video);
+      stall(7);
+      stall(9);
+      expect(grants).toEqual([{ version: 4 }, { version: 4, playback: 'preview' }, { version: 4 }]);
+    },
+  );
+
   it('键盘预授权未结束时点击复用请求，等待事件、真正播放和暂停分别更新提示', async () => {
     let authorize!: (value: Response) => void;
     const signed = new Promise<Response>((resolve) => {

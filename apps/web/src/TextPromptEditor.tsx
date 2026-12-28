@@ -18,6 +18,7 @@ import {
 
 /** 共享提示词入口参数；资源顺序与参考资料选择状态由父层持久化和控制。 */
 type TextPromptEditorProps = {
+  frequentMentionsProjectId?: string;
   onDraftDocumentChange?: (document: PromptDocument) => void;
   nodeId: string;
   value: string;
@@ -75,6 +76,7 @@ type TextPromptEditorProps = {
  * ResourceMentionEditor 统一实现，确保快速编辑器和检查器使用同一套逻辑。
  */
 export function TextPromptEditor({
+  frequentMentionsProjectId,
   onDraftDocumentChange,
   nodeId,
   value,
@@ -147,6 +149,7 @@ export function TextPromptEditor({
   return (
     <>
       <ResourceMentionEditor
+        frequentMentionsProjectId={frequentMentionsProjectId}
         nodeId={nodeId}
         value={value}
         promptDocument={projection.document}

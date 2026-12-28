@@ -209,6 +209,11 @@ describe('OpenAPI endpoint', () => {
     expect(response.statusCode).toBe(200);
     expect(response.json().info.title).toBe('LoveTV API');
     expect(response.json().paths['/v1/runs/{runId}/retry']).toBeDefined();
+    expect(response.json().paths['/v1/runs/{runId}/video-preview'].post.responses).toMatchObject({
+      '200': expect.any(Object),
+      '401': expect.any(Object),
+      '404': expect.any(Object),
+    });
     expect(response.json().paths['/v1/runs/{runId}/recover'].post.requestBody).toMatchObject({
       required: true,
       content: {

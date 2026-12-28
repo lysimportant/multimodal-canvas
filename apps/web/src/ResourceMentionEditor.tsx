@@ -27,6 +27,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type DragEvent,
   type KeyboardEvent,
   type MouseEvent as ReactMouseEvent,
@@ -58,6 +59,7 @@ import {
 } from '@multimodal-canvas/ui';
 
 import { isImeKeyboardEvent } from './ime';
+import { getAuthSessionGeneration, readAuthSession, subscribeAuthSession } from './auth-client';
 import {
   InlinePromptInput,
   INLINE_REFERENCE,
@@ -65,6 +67,12 @@ import {
   type InlinePromptPosition,
 } from './InlinePromptInput';
 import { createPromptMentionId } from './resource-mention-sync';
+import {
+  mentionUsageKey,
+  rankFrequentMentions,
+  readMentionUsage,
+  recordMentionUsage,
+} from './resource-mention-usage';
 import { ReferenceResourceDialog } from './ReferenceResourceDialog';
 import { AssetPreview } from './workspace/AssetPreview';
 import { getImageThumbnailSource } from './workspace/image-thumbnail-cache';
@@ -105,6 +113,8 @@ export type ResourceMentionEditorProps = {
   promptDocument?: PromptDocument;
   /** 当前项目中可访问的资源索引。归档资源不会显示为可插入结果。 */
   assets?: readonly Asset[];
+  /** 视频节点的实际项目 ID，用于本机常用引用。缺省时不读写频次。 */
+  frequentMentionsProjectId?: string;
   /** 按当前项目在服务端分页搜索；未提供时兼容使用传入的完整目录。 */
   onSearchProjectResources?: ProjectResourceSearch;
 
@@ -193,6 +203,7 @@ const RESOURCE_ORDER_DRAG_TYPE = 'application/x-multimodal-resource-order';
 
 /** 筛选顺序与画布节点的媒体类型保持一致；all 表示不过滤类型。 */
 const RESOURCE_FILTERS = ['all', 'image', 'video', 'audio', 'text'] as const;
+const FREQUENT_MENTION_LIMIT = 5;
 
 /**
  * 通用资源提及编辑器。
@@ -208,6 +219,7 @@ export function ResourceMentionEditor({
   value = '',
   promptDocument,
   assets = [],
+  frequentMentionsProjectId,
   onSearchProjectResources,
   connectedAssets = [],
   canvasAssets = [],
@@ -573,6 +585,18 @@ export function ResourceMentionEditor({
     projectRevision,
   ]);
   const remoteProject = Boolean(onSearchProjectResources && pendingDropAssetId === null);
+  const pickerOpen =
+    !disabled && Boolean(trigger || replaceMentionId !== null || pendingDropAssetId !== null);
+  const authGeneration = useSyncExternalStore(subscribeAuthSession, getAuthSessionGeneration);
+  const usageUserId = frequentMentionsProjectId ? readAuthSession()?.user.id : undefined;
+  const usageKey =
+    usageUserId && frequentMentionsProjectId
+      ? mentionUsageKey(usageUserId, frequentMentionsProjectId)
+      : undefined;
+  const mentionUsage = useMemo(
+    () => (pickerOpen && usageKey ? readMentionUsage(usageKey) : undefined),
+    [pickerOpen, usageKey, authGeneration],
+  );
   const currentProjectResult =
     projectResult?.key === projectRequestKey && projectResult.source === onSearchProjectResources
       ? projectResult
@@ -589,6 +613,7 @@ export function ResourceMentionEditor({
       const asset = activeAssets.find((candidate) => candidate.id === pendingDropAssetId);
       return {
         matchedEntries: [] as SearchEntry[],
+        frequentEntries: [] as SearchEntry[],
         nodeEntries: [] as SearchEntry[],
         canvasEntries: [] as SearchEntry[],
         projectEntries: asset ? [projectSearchEntry(asset)] : ([] as SearchEntry[]),
@@ -598,6 +623,7 @@ export function ResourceMentionEditor({
     if (!trigger && replaceMentionId === null) {
       return {
         matchedEntries: [] as SearchEntry[],
+        frequentEntries: [] as SearchEntry[],
         nodeEntries: [] as SearchEntry[],
         canvasEntries: [] as SearchEntry[],
         projectEntries: [] as SearchEntry[],
@@ -631,7 +657,13 @@ export function ResourceMentionEditor({
       const reference =
         nodeSearchEntries.find((candidate) => candidate.key === entry.key) ??
         canvasSearchEntries.find((candidate) => candidate.key === entry.key);
-      return reference ? { ...entry, aliases: reference.aliases } : entry;
+      return reference
+        ? {
+            ...entry,
+            aliases: reference.aliases,
+            ...(frequentMentionsProjectId ? { name: reference.name } : {}),
+          }
+        : entry;
     };
     const projectSource = (
       remoteProject ? (currentProjectResult?.result?.assets ?? []) : activeAssets
@@ -642,6 +674,7 @@ export function ResourceMentionEditor({
       ),
     );
 
+    let matchedEntries: SearchEntry[] = [];
     if (projectPageNumber === 1 && query.length === 0 && precedingSegment.length > 0) {
       const mediaOrder: Record<MediaType, number> = {
         image: 0,
@@ -694,38 +727,70 @@ export function ResourceMentionEditor({
           return left.originalIndex - right.originalIndex;
         });
 
-        const matchedEntries = scored.map((item) => item.entry);
-        const matchedKeys = new Set(matchedEntries.map((entry) => entry.key));
-        const remainingNodeEntries = nodeEntries.filter((entry) => !matchedKeys.has(entry.key));
-        const remainingCanvasEntries = canvasEntries.filter((entry) => !matchedKeys.has(entry.key));
-        const remainingProjectEntries = projectFiltered.filter(
-          (entry) => !matchedKeys.has(entry.key),
-        );
-        return {
-          matchedEntries,
-          nodeEntries: remainingNodeEntries,
-          canvasEntries: remainingCanvasEntries,
-          projectEntries: projectPreview
-            ? remainingProjectEntries.slice(0, 10)
-            : remainingProjectEntries,
-          projectTotalBeforeSlice: remainingProjectEntries.length,
-        };
+        matchedEntries = scored.map((item) => item.entry);
       }
     }
 
+    const promotedKeys = new Set(matchedEntries.map((entry) => entry.key));
+    let frequentEntries: SearchEntry[] = [];
+    if (
+      mentionUsage?.size &&
+      trigger &&
+      replaceMentionId === null &&
+      projectPageNumber === 1 &&
+      query.length === 0
+    ) {
+      // 当前项目目录正常返回后，已在本项目见过的后页素材也可进入常用列表。
+      const previouslyLoaded =
+        remoteProject && currentProjectResult?.result
+          ? activeAssets
+              .filter((asset) =>
+                mentionUsage.has(resourceIdentity(asset.id, getAssetVersion(asset))),
+              )
+              .map(hydrateProjectEntry)
+          : [];
+      const candidates = [
+        ...nodeEntries,
+        ...canvasEntries,
+        ...projectFiltered,
+        ...previouslyLoaded,
+      ];
+      const unavailableKeys = new Set(
+        candidates.filter((entry) => entry.unavailableReason).map((entry) => entry.key),
+      );
+      frequentEntries = rankFrequentMentions(
+        candidates.filter(
+          (entry) =>
+            entry.assetVersion !== undefined &&
+            !promotedKeys.has(entry.key) &&
+            !unavailableKeys.has(entry.key) &&
+            (entry.asset.status === undefined || entry.asset.status === 'ready') &&
+            matchesFilter(entry, false),
+        ),
+        mentionUsage,
+        FREQUENT_MENTION_LIMIT,
+      );
+      for (const entry of frequentEntries) promotedKeys.add(entry.key);
+    }
+    const remainingProjectEntries = projectFiltered.filter((entry) => !promotedKeys.has(entry.key));
     return {
-      matchedEntries: [] as SearchEntry[],
-      nodeEntries,
-      canvasEntries,
-      projectEntries: projectPreview ? projectFiltered.slice(0, 10) : projectFiltered,
-      projectTotalBeforeSlice: projectFiltered.length,
+      matchedEntries,
+      frequentEntries,
+      nodeEntries: nodeEntries.filter((entry) => !promotedKeys.has(entry.key)),
+      canvasEntries: canvasEntries.filter((entry) => !promotedKeys.has(entry.key)),
+      projectEntries: projectPreview
+        ? remainingProjectEntries.slice(0, 10)
+        : remainingProjectEntries,
+      projectTotalBeforeSlice: remainingProjectEntries.length,
     };
   }, [
     activeAssets,
     canvasSearchEntries,
     currentPrecedingProjectResult,
     currentProjectResult,
+    frequentMentionsProjectId,
     mediaFilter,
+    mentionUsage,
     nodeSearchEntries,
     pendingDropAssetId,
     precedingSegment,
@@ -739,6 +804,7 @@ export function ResourceMentionEditor({
   const searchEntries = useMemo(
     () => [
       ...searchSections.matchedEntries,
+      ...searchSections.frequentEntries,
       ...searchSections.nodeEntries,
       ...searchSections.canvasEntries,
       ...searchSections.projectEntries,
@@ -746,8 +812,6 @@ export function ResourceMentionEditor({
     [searchSections],
   );
 
-  const pickerOpen =
-    !disabled && Boolean(trigger || replaceMentionId !== null || pendingDropAssetId !== null);
   const pickerId = `resource-mention-picker-${nodeId}`;
   const pickerOffset = trigger?.start ?? caretRef.current;
   useLayoutEffect(() => {
@@ -929,9 +993,41 @@ export function ResourceMentionEditor({
     option?.scrollIntoView?.({ block: 'nearest' });
   }, [activeIndex, query, mediaFilter, projectPageNumber]);
 
+  // 第一次引用会用富文本替换 textarea，两个输入框的行高也可能不同。
+  // 在浏览器绘制前按插入行的可见位置还原，避免下一帧抢走后续输入的光标。
+  const pendingMentionCaret = useRef<{
+    nodeId: string;
+    value: string;
+    position: number;
+    top?: number;
+  } | null>(null);
+  useLayoutEffect(() => {
+    const pending = pendingMentionCaret.current;
+    if (!pending) return;
+    pendingMentionCaret.current = null;
+    const input = textareaRef.current;
+    if (!input || nodeId !== pending.nodeId || input.isComposing() || input.value !== pending.value)
+      return;
+    input.focus({ preventScroll: true });
+    input.setSelectionRange(pending.position, pending.position, pending.top);
+  }, [nodeId, text, ranges, pickerOpen]);
+
   const selectMention = useCallback(
     (entry: SearchEntry, explicitSelection = false) => {
       if (disabled || entry.unavailableReason) return;
+      const input = textareaRef.current;
+      const rememberInsertion = (start: number, value: string) => {
+        const position = start + INLINE_REFERENCE.length;
+        caretRef.current = position;
+        pendingMentionCaret.current = {
+          nodeId,
+          value,
+          position,
+          top: input
+            ? input.getCaretRect(start).top - input.getBoundingClientRect().top
+            : undefined,
+        };
+      };
       const { asset, assetVersion } = entry;
       const selectionFor = (mention: PromptMention) =>
         explicitSelection && pendingDropAssetId === null
@@ -988,23 +1084,14 @@ export function ResourceMentionEditor({
           }
           return range;
         });
-        caretRef.current = replacing.start + nextToken.length;
-        const expectedText = nextText;
-        const expectedCaret = caretRef.current;
+        rememberInsertion(replacing.start, nextText);
         commitState(nextText, nextRanges, { selection: selectionFor(nextMentionNamed) });
         setReplaceMentionId(null);
         setPendingDropAssetId(null);
         setTrigger(null);
-        requestAnimationFrame(() => {
-          const control = textareaRef.current;
-          if (!control || control.isComposing() || control.value !== expectedText) return;
-          control.focus();
-          control.setSelectionRange(expectedCaret, expectedCaret);
-        });
         return;
       }
 
-      const input = textareaRef.current;
       const editorFocused = Boolean(input && document.activeElement === input.element);
       const selectionStart = editorFocused
         ? (input?.selectionStart ?? caretRef.current)
@@ -1042,21 +1129,36 @@ export function ResourceMentionEditor({
       ]
         .sort((left, right) => left.start - right.start)
         .map((range) => ({ ...range }));
-      caretRef.current = nextStart + token.length;
-      const expectedText = nextText;
-      const expectedCaret = caretRef.current;
+      rememberInsertion(nextStart, nextText);
       commitState(nextText, nextRanges, { selection: selectionFor(mention) });
+      if (
+        explicitSelection &&
+        activeTrigger &&
+        replaceMentionId === null &&
+        pendingDropAssetId === null &&
+        assetVersion !== undefined &&
+        usageKey &&
+        usageUserId === readAuthSession()?.user.id &&
+        authGeneration === getAuthSessionGeneration()
+      ) {
+        recordMentionUsage(usageKey, entry.key);
+      }
       setTrigger(null);
       setPendingDropAssetId(null);
       setActiveIndex(0);
-      requestAnimationFrame(() => {
-        const control = textareaRef.current;
-        if (!control || control.isComposing() || control.value !== expectedText) return;
-        control.focus();
-        control.setSelectionRange(expectedCaret, expectedCaret);
-      });
     },
-    [commitState, replaceMentionId, trigger, nodeSearchEntries, pendingDropAssetId, disabled],
+    [
+      commitState,
+      replaceMentionId,
+      trigger,
+      nodeSearchEntries,
+      pendingDropAssetId,
+      disabled,
+      nodeId,
+      authGeneration,
+      usageKey,
+      usageUserId,
+    ],
   );
 
   /** 上传和项目目录选择共用冻结版本的资料保存，不改变正文或引用原子。 */
@@ -1577,12 +1679,8 @@ export function ResourceMentionEditor({
   }, [imageReferenceContext, connectedAssets, mentionRanges, resourceRefs]);
 
   const stripItems = useMemo(() => {
-    const connectedByKey = new Map(
-      connectedAssets.map((asset) => [resourceIdentity(asset.id, asset.assetVersion), asset]),
-    );
     const entries = nodeSearchEntries.map((entry) => {
-      // 仅投影引用条/预览的标题；搜索、正文提及和实际资产名称沿用既有规则。
-      const name = promptResourceRowName(entry.name, connectedByKey.get(entry.key));
+      const name = entry.name;
       const identity = {
         assetId: entry.asset.id,
         assetVersion: entry.assetVersion,
@@ -1625,7 +1723,6 @@ export function ResourceMentionEditor({
     );
   }, [
     nodeSearchEntries,
-    connectedAssets,
     canvasPreviews,
     attachedPreviewKeys,
     archivedPreviewIds,
@@ -1698,6 +1795,7 @@ export function ResourceMentionEditor({
 
   const hasLeadingEntries =
     searchSections.matchedEntries.length > 0 ||
+    searchSections.frequentEntries.length > 0 ||
     searchSections.nodeEntries.length > 0 ||
     searchSections.canvasEntries.length > 0;
   const projectLoading = remoteProject && !currentProjectResult;
@@ -1740,7 +1838,8 @@ export function ResourceMentionEditor({
     </UiButton>
   );
 
-  const nodeStartIndex = searchSections.matchedEntries.length;
+  const frequentStartIndex = searchSections.matchedEntries.length;
+  const nodeStartIndex = frequentStartIndex + searchSections.frequentEntries.length;
   const canvasStartIndex = nodeStartIndex + searchSections.nodeEntries.length;
   const projectStartIndex = canvasStartIndex + searchSections.canvasEntries.length;
 
@@ -1823,10 +1922,23 @@ export function ResourceMentionEditor({
                   )}
                 </>
               )}
+              {searchSections.frequentEntries.length > 0 && (
+                <>
+                  <div
+                    className={`resource-mention-group-label${frequentStartIndex > 0 ? ' has-divider' : ''}`}
+                    role="presentation"
+                  >
+                    常用
+                  </div>
+                  {searchSections.frequentEntries.map((entry, index) =>
+                    renderSearchOption(entry, frequentStartIndex + index),
+                  )}
+                </>
+              )}
               {searchSections.nodeEntries.length > 0 && (
                 <>
                   <div
-                    className={`resource-mention-group-label${searchSections.matchedEntries.length > 0 ? ' has-divider' : ''}`}
+                    className={`resource-mention-group-label${nodeStartIndex > 0 ? ' has-divider' : ''}`}
                     role="presentation"
                   >
                     节点资源
@@ -1839,7 +1951,7 @@ export function ResourceMentionEditor({
               {searchSections.canvasEntries.length > 0 && (
                 <>
                   <div
-                    className={`resource-mention-group-label${searchSections.matchedEntries.length > 0 || searchSections.nodeEntries.length > 0 ? ' has-divider' : ''}`}
+                    className={`resource-mention-group-label${canvasStartIndex > 0 ? ' has-divider' : ''}`}
                     role="presentation"
                   >
                     画布资源
@@ -2842,6 +2954,15 @@ function collectNodeSearchEntries(
           ? '资源已归档'
           : undefined,
     });
+    // 已合并的历史文件名、手动连线、独立别名共用预览行的标题规则。文件名仍可搜索。
+    const entry = entries.get(resourceIdentity(connected.id, connected.assetVersion));
+    if (entry && connected.sourceDisplayName) {
+      const displayName = promptResourceRowName(entry.name, connected);
+      if (displayName !== entry.name) {
+        entry.aliases = [...new Set([...entry.aliases, entry.name, displayName])];
+        entry.name = displayName;
+      }
+    }
   }
   return [...entries.values()];
 }

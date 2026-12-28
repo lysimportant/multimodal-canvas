@@ -16,6 +16,7 @@ import { Profiler, useState, type ComponentProps } from 'react';
 import { createStore } from 'zustand';
 
 import type { Asset } from '@multimodal-canvas/domain';
+import { RESOURCE_PANEL_DOCKED_KEY, useWorkspacePreferences } from '../state/workspace-preferences';
 import type { ProjectAssetPagination } from '../use-project-assets';
 import * as assetDownload from './node-asset-download';
 import * as exportDownload from '../export-utils';
@@ -507,6 +508,69 @@ describe('ResourcePanel search input', () => {
     expect(screen.queryByRole('button', { name: '预览 图片参考' })).not.toBeInTheDocument();
     await user.click(screen.getByRole('combobox', { name: '资源类型' }));
     expect(screen.getByRole('option', { name: '文字（2）', selected: true })).toBeInTheDocument();
+  });
+});
+
+describe('ResourcePanel 左侧贴边工具栏', () => {
+  afterEach(() => {
+    cleanup();
+    useWorkspacePreferences.getState().setResourcePanelDocked(false);
+    localStorage.removeItem(RESOURCE_PANEL_DOCKED_KEY);
+    vi.restoreAllMocks();
+  });
+
+  it('显式贴边后忽略悬停和焦点，只显示打开按钮，键盘可恢复原折叠设置', async () => {
+    const user = userEvent.setup();
+    const onToggle = vi.fn();
+    render(<ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed onToggle={onToggle} />);
+    const panel = screen.getByRole('complementary', { name: '项目资源' });
+    await user.click(screen.getByRole('button', { name: '收至左侧' }));
+    const restore = screen.getByRole('button', { name: '打开资源栏' });
+    expect(restore).toHaveFocus();
+    expect(panel).toHaveClass('is-docked', 'is-collapsed');
+    expect(localStorage.getItem(RESOURCE_PANEL_DOCKED_KEY)).toBe('true');
+    expect(screen.queryByRole('searchbox')).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: '资源列表' })).not.toBeInTheDocument();
+
+    await user.unhover(panel);
+    await user.hover(panel);
+    expect(panel).toHaveClass('is-docked');
+    expect(within(panel).getAllByRole('button')).toEqual([restore]);
+    expect(screen.queryByRole('group', { name: '资源分类' })).not.toBeInTheDocument();
+    expect(restore).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(panel).toHaveClass('is-collapsed');
+    expect(panel).not.toHaveClass('is-docked');
+    expect(screen.getByRole('button', { name: '展开资源栏' })).toBeInTheDocument();
+    expect(localStorage.getItem(RESOURCE_PANEL_DOCKED_KEY)).toBe('false');
+    expect(onToggle).not.toHaveBeenCalled();
+    const filters = within(screen.getByRole('group', { name: '资源分类' }));
+    expect(filters.getAllByRole('button')).toHaveLength(5);
+    const image = filters.getByRole('button', { name: '图片' });
+    act(() => image.focus());
+    await user.keyboard('{Enter}');
+    expect(filters.getByRole('button', { name: '图片', pressed: true })).toHaveFocus();
+    expect(screen.getByRole('button', { name: '预览 图片参考' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '预览 中文参考素材' })).not.toBeInTheDocument();
+  });
+
+  it('刷新后恢复贴边，移动抽屉保持原布局和桌面偏好', async () => {
+    localStorage.setItem(RESOURCE_PANEL_DOCKED_KEY, 'true');
+    await useWorkspacePreferences.persist.rehydrate();
+    const props = panelProps();
+    const view = render(<ResourcePanel {...props} />);
+    expect(screen.getByRole('complementary')).toHaveClass('is-docked');
+    view.unmount();
+
+    const matchMedia = window.matchMedia.bind(window);
+    vi.spyOn(window, 'matchMedia').mockImplementation((query) =>
+      query === '(max-width: 600px)' ? { ...matchMedia(query), matches: true } : matchMedia(query),
+    );
+    render(<ResourcePanel {...props} />);
+    expect(screen.getByRole('complementary')).toHaveClass('is-expanded');
+    expect(screen.queryByRole('button', { name: '收至左侧' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '打开资源栏' })).not.toBeInTheDocument();
+    expect(localStorage.getItem(RESOURCE_PANEL_DOCKED_KEY)).toBe('true');
   });
 });
 

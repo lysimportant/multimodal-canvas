@@ -167,7 +167,8 @@ describe('AppNavigation', () => {
 
     await user.hover(trigger);
     await waitFor(() => expect(screen.getByRole('menu', { name: '界面主题' })).toBeVisible());
-    expect(screen.getAllByRole('menuitemradio')).toHaveLength(5);
+    expect(screen.getAllByRole('menuitemradio')).toHaveLength(6);
+    expect(screen.getByRole('menuitemradio', { name: '灰色' })).toBeVisible();
     await user.unhover(trigger);
     await waitFor(() =>
       expect(screen.queryByRole('menu', { name: '界面主题' })).not.toBeInTheDocument(),

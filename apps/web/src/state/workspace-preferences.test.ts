@@ -117,6 +117,19 @@ describe('workspace preferences store', () => {
     expect(localStorage.getItem(CANVAS_PRICE_UNIT_KEY)).toBeNull();
   });
 
+  it('默认使用深色，可通过既有主题键保存并恢复灰色', async () => {
+    const store = useWorkspacePreferences;
+    expect(store.getState().canvasTheme).toBe('dark');
+    store.getState().setCanvasTheme('gray');
+    const savedTheme = localStorage.getItem(CANVAS_THEME_KEY);
+    expect(savedTheme).toBe('gray');
+
+    store.getState().setCanvasTheme('dark');
+    localStorage.setItem(CANVAS_THEME_KEY, savedTheme!);
+    await store.persist.rehydrate();
+    expect(store.getState().canvasTheme).toBe('gray');
+  });
+
   it.each(['false', 'true', 'invalid'])(
     '旧版折叠值 %s 升级为紧凑抽屉，保留其他偏好',
     async (legacy) => {

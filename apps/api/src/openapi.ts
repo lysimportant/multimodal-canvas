@@ -2395,6 +2395,29 @@ export const openApiDocument = {
         },
       },
     },
+    '/v1/runs/{runId}/video-preview': {
+      post: {
+        tags: ['runs'],
+        summary: '取得归档中视频的临时播放地址',
+        description:
+          '仅向有项目访问权限的已登录用户签发当前归档尝试的短时上游播放地址。归档、重试或票据状态变化后不可用。结果不进入运行公开记录，不可缓存。',
+        parameters: [{ $ref: '#/components/parameters/RunId' }],
+        responses: {
+          '200': response('当前归档尝试可播放', {
+            type: 'object',
+            properties: {
+              url: { type: 'string', format: 'uri' },
+              expiresAt: { type: 'string', format: 'date-time' },
+              source: { type: 'string', const: 'upstream' },
+            },
+            required: ['url', 'expiresAt', 'source'],
+            additionalProperties: false,
+          }),
+          '401': response('需要登录', errorSchema),
+          '404': response('临时播放不可用或无访问权限', errorSchema),
+        },
+      },
+    },
     '/v1/runs/{runId}/retry': {
       post: {
         tags: ['runs'],

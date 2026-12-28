@@ -35,7 +35,7 @@
       // 首屏不等待应用脚本；仅读取既有主题偏好，存储不可用时沿用默认主题。
       try {
         const theme = localStorage.getItem('multimodal-canvas:theme');
-        if (['eye-care', 'light', 'dark', 'sepia', 'contrast'].includes(theme)) {
+        if (['eye-care', 'light', 'dark', 'gray', 'sepia', 'contrast'].includes(theme)) {
           document.documentElement.dataset.theme = theme;
         }
       } catch {}
@@ -59,6 +59,12 @@
         --startup-text: #e6edf3;
         --startup-muted: #a7b3c0;
         --startup-accent: #62c28d;
+      }
+      :root[data-theme='gray'] {
+        --startup-bg: #d6d6d6;
+        --startup-text: #222222;
+        --startup-muted: #3d3d3d;
+        --startup-accent: #424242;
       }
       :root[data-theme='sepia'] {
         --startup-bg: #f3eee4;

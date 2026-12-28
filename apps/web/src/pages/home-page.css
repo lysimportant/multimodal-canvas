@@ -1,4 +1,4 @@
-/* LoveTV 极简点阵工作台首页样式：全部基于全局 --mc-* 主题令牌，完整适配 5 套主题。 */
+/* LoveTV 极简点阵工作台首页样式，默认色板沿用全局 --mc-* 主题令牌。 */
 .mc-home-studio-shell {
   display: grid;
   grid-template-columns: 216px minmax(0, 1fr);

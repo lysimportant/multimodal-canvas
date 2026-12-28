@@ -14,6 +14,7 @@ const SHORT_LEAD_MS = 60_000;
 const keyring = new CredentialEncryptionKeyring({ currentSecret: 'synthetic-test-material' });
 const assetId = '123e4567-e89b-12d3-a456-426614174001';
 const projectId = '123e4567-e89b-12d3-a456-426614174000';
+const previewArchiveId = '123e4567-e89b-42d3-a456-426614174002';
 const mediaKey = 'environment/assets/result/v1-123';
 const sourceContent = Buffer.from('synthetic-provider-result');
 const providerJob: ProviderJob = {
@@ -268,6 +269,70 @@ describe('ResultMediaCache', () => {
 });
 
 describe('result archiving cache integration', () => {
+  it('publishes an encrypted run preview while the original transfer is still open', async () => {
+    const blobStore = mockBlobStore();
+    const writeVersion = vi.fn();
+    const cache = new ResultMediaCache(cacheRoot, { keyring });
+    const url = 'https://cdn.media.com/video.mp4';
+    let finishTransfer!: () => void;
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(sourceContent.subarray(0, 8));
+        finishTransfer = () => {
+          controller.enqueue(sourceContent.subarray(8));
+          controller.close();
+        };
+      },
+    });
+    const archiver = new PrismaResultAssetArchiver(mockPrisma(writeVersion), {
+      blobStore,
+      resultMediaCache: cache,
+      archiveDirectory: workspace,
+      strictDns: true,
+      lookupHost: async () => [{ address: '8.8.8.8', family: 4 }],
+      fetchImpl: vi.fn().mockResolvedValue(
+        new Response(source, {
+          headers: { 'content-type': 'video/mp4', 'content-length': String(sourceContent.length) },
+        }),
+      ),
+    });
+    const request = archiveRequest('video');
+    const videoPreview = { attempt: 2, archiveId: previewArchiveId };
+    const publish = vi.spyOn(cache, 'writeRunVideoPreview');
+    const archive = archiver.archive({
+      ...request,
+      videoPreview,
+      archiveInput: { mediaType: 'video', mimeType: 'video/mp4', contentUrl: url },
+    });
+    try {
+      await expect.poll(() => publish.mock.calls.length).toBe(1);
+      await publish.mock.results[0]?.value;
+      const ticketKey = JSON.stringify([
+        'run-video-preview',
+        request.runId,
+        videoPreview.attempt,
+        videoPreview.archiveId,
+      ]);
+      const ciphertext = await readFile(ticketPath(ticketKey), 'utf8');
+      expect(ciphertext).not.toContain(url);
+      const ticket = JSON.parse(keyring.decrypt(ciphertext).plaintext);
+      expect(ticket).toMatchObject({
+        purpose: 'canvas-run-video-preview-v1',
+        runId: request.runId,
+        ...videoPreview,
+        url,
+      });
+      expect(ticket.expiresAt - ticket.createdAt).toBe(120_000);
+      expect(blobStore.putFile).not.toHaveBeenCalled();
+      expect(writeVersion).not.toHaveBeenCalled();
+    } finally {
+      finishTransfer();
+      await archive;
+      await archiver.waitForBackgroundTasks();
+    }
+    expect(await archive).toMatchObject({ version: 1, sha256: digest(sourceContent) });
+  });
+
   it('caches the full original key and thumbnail after primary archive commit', async () => {
     const blobStore = mockBlobStore();
     const cache = new ResultMediaCache(cacheRoot);
@@ -411,16 +476,19 @@ describe('result archiving cache integration', () => {
     await expect(access(cacheRoot)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
-  it.each(['header', 'internal', 'rewritten', 'unchecked'])(
+  it.each(['header', 'internal', 'rewritten', 'unchecked', 'octet-stream'])(
     'does not issue tickets for %s sources',
     async (reason) => {
       const blobStore = mockBlobStore();
       const resultMediaCache = new ResultMediaCache(cacheRoot, { keyring });
-      const fetchImpl = vi
-        .fn<typeof fetch>()
-        .mockResolvedValue(
-          new Response(sourceContent, { headers: { 'content-type': 'video/mp4' } }),
-        );
+      const writeRunPreview = vi.spyOn(resultMediaCache, 'writeRunVideoPreview');
+      const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
+        new Response(sourceContent, {
+          headers: {
+            'content-type': reason === 'octet-stream' ? 'application/octet-stream' : 'video/mp4',
+          },
+        }),
+      );
       const archiver = new PrismaResultAssetArchiver(mockPrisma(), {
         blobStore,
         resultMediaCache,
@@ -440,6 +508,7 @@ describe('result archiving cache integration', () => {
       });
       await archiver.archive({
         ...archiveRequest('video'),
+        videoPreview: { attempt: 1, archiveId: previewArchiveId },
         archiveInput: {
           mediaType: 'video',
           mimeType: 'video/mp4',
@@ -448,7 +517,10 @@ describe('result archiving cache integration', () => {
         },
       });
       await archiver.waitForBackgroundTasks();
-      expect(await readdir(cacheRoot)).toEqual([expect.stringMatching(/\.media$/)]);
+      expect(writeRunPreview).not.toHaveBeenCalled();
+      if (reason !== 'octet-stream') {
+        expect(await readdir(cacheRoot)).toEqual([expect.stringMatching(/\.media$/)]);
+      }
     },
   );
 

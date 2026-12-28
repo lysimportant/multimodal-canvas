@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, rmdir, symlink, utimes, writeFile } from 'node:fs/p
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CredentialEncryptionKeyring } from '@multimodal-canvas/credential-crypto';
+import type { RunRecord } from '@multimodal-canvas/domain';
 import type { PrismaClient } from '@prisma/client';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -12,6 +13,7 @@ import { queryRow } from './fixtures/asset-query';
 import { buildApp } from './fixtures/test-app';
 import { MemoryProjectStore } from './projects';
 import { ResultMediaCache } from './result-media-cache';
+import { MemoryRunService } from './runs';
 
 const keyring = new CredentialEncryptionKeyring({ currentSecret: 'synthetic-cdn-keyring' });
 const jwtSecret = 'synthetic-result-media-jwt';
@@ -194,6 +196,162 @@ async function fixture(
     prisma,
   };
 }
+
+async function runPreviewFixture() {
+  const projectStore = new MemoryProjectStore();
+  const project = await projectStore.create({ name: 'Synthetic video run' }, { ownerId });
+  const runId = '44444444-4444-4444-8444-444444444444';
+  const archiveId = '55555555-5555-4555-8555-555555555555';
+  const targetNodeId = 'video-node';
+  const timestamp = new Date().toISOString();
+  const run: RunRecord = {
+    id: runId,
+    userId: ownerId,
+    projectId: project.id,
+    targetNodeId,
+    status: 'archiving',
+    progress: 99,
+    attempt: 2,
+    provider: 'newapi',
+    modelAlias: 'video-fixture',
+    createdAt: timestamp,
+    updatedAt: timestamp,
+    snapshot: {
+      projectId: project.id,
+      targetNodeId,
+      canvasRevision: 1,
+      modelAlias: 'video-fixture',
+      parameters: {},
+      submittedAt: timestamp,
+      nodes: [
+        {
+          id: targetNodeId,
+          type: 'video',
+          position: { x: 0, y: 0 },
+          data: { mediaType: 'video', mode: 'generate', label: 'Video' },
+        },
+      ],
+      inputs: [],
+      edges: [],
+    },
+    providerJob: {
+      id: 'provider-video-fixture',
+      provider: 'newapi',
+      status: 'running',
+      progress: 99,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      payload: { videoPreviewArchiveId: archiveId },
+    },
+  };
+  const runService = new MemoryRunService();
+  const getRun = vi
+    .spyOn(runService, 'get')
+    .mockImplementation(async (id) => (id === runId ? structuredClone(run) : undefined));
+  const cache = new ResultMediaCache(root, {
+    keyring,
+    environment: { RESULT_CDN_HOSTS: 'media.example.com' },
+  });
+  const application = buildApp({
+    logger: false,
+    projectStore,
+    runService,
+    resultMediaCache: cache,
+    userExists: async (id) => id === ownerId || id === otherOwnerId,
+  });
+  app = application;
+  const runPath = `/v1/runs/${runId}`;
+  const issue = (headers = authorization()) =>
+    application.inject({ method: 'POST', url: `${runPath}/video-preview`, headers });
+  const writeRunTicket = async (overrides: Record<string, unknown> = {}) => {
+    const directory = join(root, 'tickets');
+    const key = JSON.stringify(['run-video-preview', runId, run.attempt, archiveId]);
+    await mkdir(directory, { recursive: true });
+    const createdAt = Date.now() - 1000;
+    const expiresAt = createdAt + 60_000;
+    await writeFile(
+      join(directory, `${sha256(key)}.cdn`),
+      keyring.encrypt(
+        JSON.stringify({
+          purpose: 'canvas-run-video-preview-v1',
+          runId,
+          attempt: run.attempt,
+          archiveId,
+          url: upstreamUrl,
+          createdAt,
+          expiresAt,
+          ...overrides,
+        }),
+      ),
+    );
+    return expiresAt;
+  };
+  return { application, issue, writeRunTicket, run, runPath, getRun };
+}
+
+describe('archiving run video preview', () => {
+  it('issues only for the signed-in project owner before an asset exists', async () => {
+    const { application, issue, writeRunTicket, run, runPath } = await runPreviewFixture();
+    const expiredOrMissing = await issue();
+    expect(expiredOrMissing.statusCode).toBe(404);
+    expect(expiredOrMissing.headers['cache-control']).toBe('private, no-store');
+    const expiresAt = await writeRunTicket();
+    const allowed = await issue();
+    expect(allowed.statusCode).toBe(200);
+    expect(allowed.headers['cache-control']).toBe('private, no-store');
+    expect(allowed.json()).toEqual({
+      url: upstreamUrl,
+      expiresAt: new Date(expiresAt).toISOString(),
+      source: 'upstream',
+    });
+    expect((await issue(authorization(otherOwnerId))).statusCode).toBe(404);
+    run.userId = otherOwnerId;
+    expect((await issue(authorization(otherOwnerId))).statusCode).toBe(404);
+    run.userId = ownerId;
+    expect(
+      (await application.inject({ method: 'POST', url: `${runPath}/video-preview` })).statusCode,
+    ).toBe(401);
+
+    const publicRun = await application.inject({ url: runPath, headers: authorization() });
+    expect(publicRun.json().run).toMatchObject({ status: 'archiving', attempt: 2 });
+    expect(publicRun.json().run).not.toHaveProperty('result');
+    expect(publicRun.body).not.toContain(upstreamUrl);
+    expect(publicRun.body).not.toContain('videoPreviewArchiveId');
+  });
+
+  it('rejects elapsed, mismatched, restricted and replaced archive tickets', async () => {
+    const { issue, writeRunTicket, run, getRun } = await runPreviewFixture();
+    const now = Date.now();
+    for (const overridden of [
+      { createdAt: now - 120_000, expiresAt: now - 1 },
+      { expiresAt: now + 300_000 },
+      { archiveId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' },
+      { attempt: 1 },
+      { url: 'http://media.example.com/generated.mp4' },
+      { url: 'https://127.0.0.1/generated.mp4' },
+      { url: `${upstreamUrl}?access_token=synthetic` },
+    ]) {
+      await writeRunTicket(overridden);
+      expect((await issue()).statusCode).toBe(404);
+    }
+
+    await writeRunTicket();
+    const current = structuredClone(run);
+    current.providerJob!.payload = {
+      videoPreviewArchiveId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    };
+    getRun.mockResolvedValueOnce(run).mockResolvedValueOnce(current);
+    expect((await issue()).statusCode).toBe(404);
+
+    run.attempt += 1;
+    expect((await issue()).statusCode).toBe(404);
+    run.attempt -= 1;
+    run.providerJob!.payload = current.providerJob!.payload;
+    expect((await issue()).statusCode).toBe(404);
+    run.status = 'succeeded';
+    expect((await issue()).statusCode).toBe(404);
+  });
+});
 
 describe('result media cache', () => {
   it('serves authorized originals, derivatives and video preview from the published files', async () => {

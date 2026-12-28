@@ -89,6 +89,7 @@ import type { AssetFlowNode } from '../canvas-utils';
 import { isImeKeyboardEvent } from '../ime';
 import { NodeHandles, videoInputRoleLabel } from '../NodeHandles';
 import { AssetPreview, type AssetPreviewLoadState } from './AssetPreview';
+import { ArchivingVideoPreview } from './ArchivingVideoPreview';
 import { AssetShareButton, resolveAssetShareVersion } from './AssetShareButton';
 import { resolveOriginalImageAsset } from './image-thumbnail-cache';
 import { summarizeConnectedVideoInputs } from './video-input-summary';
@@ -2190,7 +2191,7 @@ export function AssetNode({
             '.flow-node-floating-controls, .flow-node-side-controls, .flow-node-mobile-controls, .flow-node-mj-floating-dock',
           ) ||
           target.closest(
-            '.flow-node-batch-toggle, .flow-node-external-label, .audio-trim-active, .audio-waveform .nodrag, .artifact-preview-video-shell .nodrag, .artifact-preview-video-player',
+            '.flow-node-batch-toggle, .flow-node-external-label, .audio-trim-active, .audio-waveform .nodrag, .artifact-preview-video-shell .nodrag, .artifact-preview-video-player, .archive-video-layer',
           )
         )
           return;
@@ -3549,6 +3550,17 @@ export function AssetNode({
         nodeStateContent
       )}
       {!floatingControls && nodeLabel}
+      {renderDetail === 'full' &&
+      !batchView?.hidden &&
+      data.mediaType === 'video' &&
+      data.runId &&
+      (effectiveRunStatus === 'archiving' || effectiveRunStatus === 'succeeded') ? (
+        <ArchivingVideoPreview
+          key={data.runId}
+          runId={data.runId}
+          archiving={effectiveRunStatus === 'archiving'}
+        />
+      ) : null}
       {retention && previewAsset && renderDetail === 'full' ? (
         <Popover
           open={retentionOpen}

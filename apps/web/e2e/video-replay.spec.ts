@@ -226,6 +226,36 @@ test('重播和原画下载复用已授权的完整视频，换号和换画质�
   expect(requests).toHaveLength(3);
   expect(await load('original', 1, 'second')).toBe(bytes.length);
   expect(requests).toHaveLength(4);
+  // 临时地址必须可播放，但不能填充任何正式资产的缓存。
+  const early = await page.evaluate(async () => {
+    const replay = await import('/src/workspace/video-replay.ts');
+    const controller = new AbortController();
+    const path = replay.registerRunPreview(
+      'https://media.example.com/fixture.webm',
+      Date.now() + 60000,
+      controller.signal,
+    );
+    if (!path) throw new Error('未获得临时入口');
+    const video = document.createElement('video');
+    video.src = path;
+    video.muted = true;
+    document.body.appendChild(video);
+    const ended = new Promise<void>((resolve, reject) => {
+      video.onended = () => resolve();
+      video.onerror = () => reject(new Error('临时视频播放失败'));
+    });
+    await video.play();
+    await ended;
+    video.remove();
+    controller.abort();
+    return {
+      opaque: path.startsWith('/_canvas-video/'),
+      cached: replay.hasReplayOriginal(path, 1),
+    };
+  });
+  expect(early).toEqual({ opaque: true, cached: false });
+  expect(cdnReads).toBe(1);
+  cdnReads = 0;
   expect(await load('original', 1, 'third', 'upstream')).toBe(bytes.length);
   expect(await load('original', 1, undefined, 'upstream')).toBe(bytes.length);
   expect(cdnReads).toBe(1);

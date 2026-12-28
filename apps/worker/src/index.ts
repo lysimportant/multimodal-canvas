@@ -1,5 +1,6 @@
 import { Job, Queue, UnrecoverableError, Worker, type ConnectionOptions } from 'bullmq';
 import { PrismaExecutionService } from '@multimodal-canvas/execution';
+import { randomUUID } from 'node:crypto';
 
 import { startWorkerConcurrencySync } from './generation-concurrency';
 import {
@@ -298,6 +299,7 @@ export type DatabaseRunIdResolver = (
 
 export type ResultAssetArchiver = (input: {
   runId: string;
+  videoPreview?: { attempt: number; archiveId: string };
   userId?: string;
   snapshot: RunSnapshot;
   result: RunResult;
@@ -2323,6 +2325,10 @@ export function createRunWorker(options: {
             });
             activeSendIntent = false;
           }
+          const videoPreview =
+            node.id === executionSnapshot.targetNodeId && node.data.mediaType === 'video'
+              ? { attempt: currentData.attempt, archiveId: randomUUID() }
+              : undefined;
           const latestData = readJobData();
           let latestWorkflowState =
             latestData.workflowState ??
@@ -2335,9 +2341,17 @@ export function createRunWorker(options: {
           await job.updateData({
             ...latestData,
             workflowState: latestWorkflowState,
-            ...(node.id === executionSnapshot.targetNodeId
-              ? { providerJob: executionProviderJob }
-              : { providerJob: latestData.providerJob }),
+            providerJob: videoPreview
+              ? {
+                  ...executionProviderJob,
+                  payload: {
+                    ...executionProviderJob.payload,
+                    videoPreviewArchiveId: videoPreview.archiveId,
+                  },
+                }
+              : node.id === executionSnapshot.targetNodeId
+                ? executionProviderJob
+                : latestData.providerJob,
           });
           await persistProviderJobStrict(executionProviderJob);
 
@@ -2461,6 +2475,17 @@ export function createRunWorker(options: {
           }
           // 供应商已返回、结果尚未落存储：目标节点单独标记归档阶段，
           // 让界面在生成完成到资产可用之间显示“归档中”而不是停在“处理中”。
+          if (videoPreview) {
+            try {
+              await job.updateProgress({
+                status: 'archiving',
+                progress: currentOverallProgress,
+                updatedAt: new Date().toISOString(),
+              } satisfies WorkerProgress);
+            } catch {
+              runLogger.warn('归档阶段未同步到队列，继续归档原件');
+            }
+          }
           if (node.id === executionSnapshot.targetNodeId) {
             await persistRun('archiving', executionProviderJob);
           } else {
@@ -2478,6 +2503,7 @@ export function createRunWorker(options: {
               () =>
                 options.resultArchiver!({
                   runId: currentData.runId,
+                  ...(videoPreview ? { videoPreview } : {}),
                   ...(currentData.userId ? { userId: currentData.userId } : {}),
                   snapshot: nodeSnapshot,
                   result: executionResult,

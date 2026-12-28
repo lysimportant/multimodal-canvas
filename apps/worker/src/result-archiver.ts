@@ -37,8 +37,12 @@ import {
   type TrustedNewApiInternalOrigin,
 } from './internal-newapi-url.js';
 import type { ResultAssetArchiver } from './index';
-import type { ResultAssetArchiveInput, ProviderOutput } from './result-output';
-import { createResultMediaCacheFromEnvironment, type ResultMediaCache } from './result-media-cache';
+import type { ResultAssetArchiveInput } from './result-output';
+import {
+  createResultMediaCacheFromEnvironment,
+  type ResultMediaCache,
+  type RunVideoPreviewIdentity,
+} from './result-media-cache';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 /** 下载阶段的空闲超时：只有长时间没有任何进展才中止，正常的大文件传输不会被总时长截断。 */
@@ -203,17 +207,7 @@ type ExistingResultArchive = {
 };
 
 /** 归档入口参数；对外暴露的结构与 ResultAssetArchiver 保持一致。 */
-type ResultArchiveRequest = {
-  runId: string;
-  userId?: string;
-  snapshot: RunSnapshot;
-  result: RunResult;
-  providerJob: ProviderJob;
-  output?: ProviderOutput;
-  archiveInput?: ResultAssetArchiveInput;
-  archiveKey?: string;
-  signal?: AbortSignal;
-};
+type ResultArchiveRequest = Parameters<ResultAssetArchiver>[0];
 
 type ArchiveResult = (RunResultAsset & { finalFrame?: RunResultFinalFrame }) | undefined;
 
@@ -708,6 +702,7 @@ export class PrismaResultAssetArchiver {
             archiveInput.mediaType,
             archiveInput.contentHeaders,
             input.signal,
+            input.videoPreview && { runId: input.runId, ...input.videoPreview },
           );
     let tempDirectoryRetained = false;
     try {
@@ -1520,6 +1515,7 @@ export class PrismaResultAssetArchiver {
     mediaType: MediaType,
     headers: Record<string, string> | undefined,
     cancellationSignal?: AbortSignal,
+    videoPreview?: RunVideoPreviewIdentity,
   ): Promise<DownloadedResultFile | undefined> {
     if (!url) return undefined;
     throwIfCancelled(cancellationSignal);
@@ -1592,6 +1588,7 @@ export class PrismaResultAssetArchiver {
         throw new Error('provider result download media type mismatch');
       }
       const rawLength = response.headers.get('content-length');
+      const cache = this.resultMediaCache;
       const cdnCandidate =
         mediaType === 'video' &&
         this.strictDns &&
@@ -1600,7 +1597,7 @@ export class PrismaResultAssetArchiver {
         headers === undefined &&
         response.status === 200 &&
         !response.redirected
-          ? this.resultMediaCache?.cdnCandidate(parsed)
+          ? cache?.cdnCandidate(parsed)
           : undefined;
       const contentEncoding = response.headers.get('content-encoding')?.trim().toLowerCase();
       const declaredLength = rawLength && /^\d+$/.test(rawLength) ? Number(rawLength) : undefined;
@@ -1680,6 +1677,15 @@ export class PrismaResultAssetArchiver {
             watchdog.touch();
           }
           hash.update(value);
+          if (
+            position === value.byteLength &&
+            cache &&
+            videoPreview &&
+            cdnCandidate &&
+            mimeType?.startsWith('video/')
+          ) {
+            this.trackBackgroundTask(cache.writeRunVideoPreview(videoPreview, cdnCandidate));
+          }
         }
       } catch (error) {
         await fileHandle.close().catch(() => undefined);

@@ -35,6 +35,32 @@
   transform: rotate(180deg);
 }
 
+.resource-panel-heading .resource-dock-button.ant-btn {
+  background: var(--mc-surface);
+  border-color: var(--mc-border-strong);
+  color: var(--mc-text);
+  flex: 0 0 30px;
+  height: 30px;
+  min-width: 0;
+  padding: 0;
+  width: 30px;
+}
+
+.resource-panel-heading .resource-dock-button.ant-btn:hover {
+  background: var(--mc-accent-soft);
+  border-color: var(--mc-accent);
+  color: var(--mc-accent-strong);
+}
+
+.resource-drawer.is-docked .resource-dock-button > svg {
+  transform: scaleX(-1);
+}
+
+.resource-drawer
+  :is(.resource-panel-heading > [hidden], .search-field[hidden], .resource-quick-filters[hidden]) {
+  display: none;
+}
+
 .resource-drawer > .search-field,
 .resource-drawer > .resource-quick-filters,
 .resource-drawer > .resource-scope-toolbar,
@@ -219,5 +245,20 @@
 
   .workspace > .resource-panel.resource-drawer.is-expanded {
     height: calc(100% - 88px);
+  }
+}
+
+/* 只保留贴边的打开按钮，不占用画布布局空间。 */
+@media (min-width: 601px) {
+  .workspace > .resource-panel.resource-drawer.is-docked {
+    background: transparent;
+    border: 0;
+    box-shadow: none;
+    left: 0;
+    padding: 0;
+    position: absolute;
+    top: 76px;
+    width: 34px;
+    z-index: 25;
   }
 }

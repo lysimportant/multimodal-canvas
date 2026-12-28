@@ -111,6 +111,23 @@
   height: 32px;
 }
 
+/* 手机菜单已占用上半屏，两列小卡片给曝光滑块和重置按钮留出空间。 */
+.mobile-workspace-menu .appearance-choices.is-theme > .appearance-choice-list {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.mobile-workspace-menu .is-theme .appearance-choice {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 16px;
+  gap: 3px;
+}
+
+.mobile-workspace-menu .appearance-theme-sample {
+  grid-column: 1 / -1;
+  width: 100%;
+  height: 26px;
+}
+
 .is-background .appearance-choice {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 16px;

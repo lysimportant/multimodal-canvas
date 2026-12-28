@@ -110,7 +110,7 @@ export type InlinePromptInputHandle = {
   readonly selectionStart: number;
   readonly selectionEnd: number;
   focus: (options?: FocusOptions) => void;
-  setSelectionRange: (start: number, end: number) => void;
+  setSelectionRange: (start: number, end: number, caretTop?: number) => void;
   getBoundingClientRect: () => DOMRect;
   getCaretRect: (position: number) => DOMRect;
   scrollIntoView: (options?: ScrollIntoViewOptions) => void;
@@ -363,6 +363,20 @@ function measureCaret(element: HTMLElement, position: number): DOMRect {
   return fallback;
 }
 
+/** 脚本设置选区不会自动滚动。只移动输入框内部，避免带动画布、弹窗或页面。 */
+function revealInlineCaret(element: HTMLElement, position: number, caretTop?: number) {
+  if (!element.clientHeight || element.scrollHeight <= element.clientHeight) return;
+  const bounds = element.getBoundingClientRect();
+  if (!bounds.height) return;
+  const scale = bounds.height / element.offsetHeight;
+  const caret = measureCaret(element, position);
+  const top = caret.top - bounds.top;
+  const min = (element.clientTop + 8) * scale;
+  const max = Math.max(min, min + (element.clientHeight - 16) * scale - caret.height);
+  const target = Math.max(min, Math.min(max, caretTop ?? top));
+  if (Math.abs(top - target) >= scale) element.scrollTop += (top - target) / scale;
+}
+
 /** 按真实 DOM 读取保留下来的原子身份，避免文本差分把相邻引用误认为另一处。 */
 function readReferencePositions(element: HTMLElement): InlinePromptPosition[] {
   const references: InlinePromptPosition[] = [];
@@ -493,10 +507,13 @@ export const InlinePromptInput = forwardRef<InlinePromptInputHandle, InlinePromp
         return selection()[1];
       },
       focus: (options) => elementRef.current?.focus(options),
-      setSelectionRange: (start, end) => {
+      setSelectionRange: (start, end, caretTop) => {
         selectionRef.current = [start, end];
-        if (elementRef.current && !composingRef.current)
-          selectInlinePrompt(elementRef.current, start, end);
+        const element = elementRef.current;
+        if (!element || composingRef.current) return;
+        selectInlinePrompt(element, start, end);
+        if (start === end && element.ownerDocument.activeElement === element)
+          revealInlineCaret(element, start, caretTop);
       },
       getBoundingClientRect: () => elementRef.current!.getBoundingClientRect(),
       getCaretRect: (position) => measureCaret(elementRef.current!, position),
@@ -555,7 +572,10 @@ export const InlinePromptInput = forwardRef<InlinePromptInputHandle, InlinePromp
       }
       if (pendingSelectionRef.current) {
         selectionRef.current = pendingSelectionRef.current;
-        if (focused) selectInlinePrompt(element, ...selectionRef.current);
+        if (focused) {
+          selectInlinePrompt(element, ...selectionRef.current);
+          revealInlineCaret(element, selectionRef.current[1]);
+        }
         pendingSelectionRef.current = null;
       }
       const active = new Set(atoms.map((atom) => atom.id));

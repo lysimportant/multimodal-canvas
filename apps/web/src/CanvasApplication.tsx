@@ -13,6 +13,7 @@ import {
 import { useAppNotice } from './use-app-notice';
 import { isBrowserNetworkError, retryNetworkRead } from './network-error';
 import { useNodeFocusOffer } from './use-node-focus-offer';
+import { useNodeCompletionSound } from './workspace/useNodeCompletionSound';
 import {
   mergeIndependentCanvasEdits,
   mergeRemoteCanvasRuntime,
@@ -1175,6 +1176,7 @@ function WorkspaceAppContent({
   const [showAgentConnections, setShowAgentConnections] = useState(false);
   useEffect(() => setShowAgentConnections(false), [projectId, authUser?.id]);
   const isResourceCollapsed = useWorkspacePreferences((state) => state.isResourcePanelCollapsed);
+  const isResourceDocked = useWorkspacePreferences((state) => state.isResourcePanelDocked);
   const setIsResourceCollapsed = useWorkspacePreferences(
     (state) => state.setResourcePanelCollapsed,
   );
@@ -1267,6 +1269,7 @@ function WorkspaceAppContent({
     }));
   }, []);
   const offerFocusToCompletedNode = useNodeFocusOffer(focusNodeInViewport);
+  const playCompletionSound = useNodeCompletionSound();
   /** 本次实时完成的节点；画布判断它不在视口内才回调弹提示，requestId 递增触发一次判断。 */
   const [focusOfferRequest, setFocusOfferRequest] = useState<{
     nodeId: string;
@@ -4707,9 +4710,9 @@ function WorkspaceAppContent({
       setShowMobileResources((current) => !current);
       setShowMobileMenu(false);
     } else {
-      setIsResourceCollapsed((current) => !current);
+      setIsResourceCollapsed((current) => !isResourceDocked && !current);
     }
-  }, [isMobileWorkspace, setIsResourceCollapsed]);
+  }, [isMobileWorkspace, isResourceDocked, setIsResourceCollapsed]);
 
   const handleAddGenerateNode = useCallback(
     (mediaType: MediaType, position?: { x: number; y: number }) => {
@@ -6290,7 +6293,17 @@ function WorkspaceAppContent({
   const updateNodeRunState = useCallback(
     (nodeId: string, incoming: RunUpdate, origin: 'live' | 'restore' | 'submitted' = 'live') => {
       const currentRun = runRecordsRef.current[nodeId];
-      if (!shouldApplyRunUpdate(currentRun, incoming)) return;
+      if (!shouldApplyRunUpdate(currentRun, incoming)) {
+        // SSE 可能先于提交响应到达。此时旧响应只用于确认该运行由本页发起。
+        if (
+          origin === 'submitted' &&
+          currentRun?.id === incoming.id &&
+          currentRun.status === 'succeeded'
+        ) {
+          playCompletionSound(currentRun.id);
+        }
+        return;
+      }
       const run = mergeRunUpdate(currentRun, incoming);
       if (!run) return;
       if (origin === 'live' && currentRun && !hasRunRecordChanged(currentRun, run, nodeId)) {
@@ -6321,6 +6334,17 @@ function WorkspaceAppContent({
       runRecordsRef.current = { ...runRecordsRef.current, [nodeId]: run };
       pendingRunUpdateRef.current.delete(nodeId);
       setRunRecords(runRecordsRef.current);
+      // 连接和重连时 SSE 都会回放历史。只提示本页提交成功或同一运行从进行中转为成功。
+      if (
+        run.status === 'succeeded' &&
+        (origin === 'submitted' ||
+          (origin === 'live' &&
+            currentRun?.id === run.id &&
+            isActiveRunStatus(currentRun.status))) &&
+        nodesRef.current.some((node) => node.id === nodeId)
+      ) {
+        playCompletionSound(run.id);
+      }
       // 只有本次实时收到的完成事件才交给画布判断是否需要提示；恢复历史运行时不打扰用户。
       if (
         origin === 'live' &&
@@ -6435,7 +6459,7 @@ function WorkspaceAppContent({
           : updated;
       });
     },
-    [loadAssets, nodeRunControlStore, setNodes, synchronizeRemoteCanvas],
+    [loadAssets, nodeRunControlStore, playCompletionSound, setNodes, synchronizeRemoteCanvas],
   );
 
   /**
@@ -8118,15 +8142,16 @@ function WorkspaceAppContent({
           ? showMobileResources
             ? '关闭全部资源'
             : '打开全部资源'
-          : isResourceCollapsed
+          : isResourceCollapsed || isResourceDocked
             ? '展开资源栏'
             : '折叠资源栏',
         category: '布局',
-        icon: isResourceCollapsed ? (
-          <PanelLeftOpen size={15} aria-hidden="true" />
-        ) : (
-          <PanelLeftClose size={15} aria-hidden="true" />
-        ),
+        icon:
+          isResourceCollapsed || isResourceDocked ? (
+            <PanelLeftOpen size={15} aria-hidden="true" />
+          ) : (
+            <PanelLeftClose size={15} aria-hidden="true" />
+          ),
         onSelect: handleToggleResourceCollapsed,
       },
     ];
@@ -8188,6 +8213,7 @@ function WorkspaceAppContent({
     isExporting,
     isProjectLoading,
     isResourceCollapsed,
+    isResourceDocked,
     isMobileWorkspace,
     showMobileResources,
     handleToggleResourceCollapsed,

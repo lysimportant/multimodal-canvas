@@ -76,14 +76,14 @@ test('账户二级卡片可悬停进入，背景图片只留本机，刷新和�
   await expect(card.getByRole('heading', { name: '界面主题' })).toBeVisible();
   await expect(card).toBeInViewport({ ratio: 1 });
   await expect(choice('深色')).toHaveAttribute('aria-checked', 'true');
-  await choice('明亮').hover();
+  await choice('灰色').hover();
   expect((await card.boundingBox())!.width).toBeGreaterThanOrEqual(280);
   await page.screenshot({ path: info.outputPath('theme-flyout.png'), animations: 'disabled' });
   await card.getByRole('slider', { name: '主题曝光' }).press('ArrowRight');
   await expect(card.getByRole('slider')).toHaveValue('1');
-  await choice('明亮').click();
+  await choice('灰色').click();
   await expect(card).toHaveCount(0);
-  await expect(page.locator('.app-shell')).toHaveAttribute('data-theme', 'light');
+  await expect(page.locator('.app-shell')).toHaveAttribute('data-theme', 'gray');
   await openBackground();
   await expect(choice('点')).toHaveAttribute('aria-checked', 'true');
   await choice('纯色').click();
@@ -148,6 +148,7 @@ for (const viewport of [
     const canvas = page.locator('.canvas-area');
     const background = canvas.locator('.react-flow__background');
     const appearance = page.getByRole('dialog', { name: '主题、画布背景与连接线' });
+    const grayTheme = appearance.getByRole('button', { name: '灰色', exact: true });
     const slider = appearance.getByRole('slider', { name: '主题曝光' });
     const color = () =>
       canvas.evaluate(async (element) => {
@@ -173,6 +174,9 @@ for (const viewport of [
       });
     };
     await open();
+    await grayTheme.click();
+    await expect(grayTheme).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('.app-shell')).toHaveAttribute('data-theme', 'gray');
     const initial = await color();
     await expect(slider).toHaveValue('0');
     await slider.press('ArrowRight');
@@ -215,11 +219,27 @@ for (const viewport of [
     await page.reload();
     await expect(background.locator('.react-flow__background-pattern.cross')).toHaveCount(1);
     await open();
+    await expect(grayTheme).toHaveAttribute('aria-pressed', 'true');
     await expect(slider).toHaveValue('15');
     await expect.poll(color).toBe(exposed);
     await appearance.getByRole('button', { name: '重置主题曝光' }).click();
     await expect(slider).toHaveValue('0');
     await expect.poll(color).toBe(initial);
+    if (!mobile) {
+      // 仅替换应用模块，验证内联启动页直接读取刚保存的灰色主题。
+      const entry = await page
+        .locator('script[type="module"][src]')
+        .last()
+        .evaluate((script: HTMLScriptElement) => script.src);
+      await page.route(entry, (route) =>
+        route.fulfill({ contentType: 'text/javascript', body: '' }),
+      );
+      await page.reload();
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'gray');
+      const startup = page.locator('#app-startup');
+      await expect(startup).toHaveCSS('background-color', 'rgb(214, 214, 214)');
+      await expect(startup).toHaveCSS('color', 'rgb(34, 34, 34)');
+    }
     expect(fixture.counts()).toEqual({ canvasWrites: 0, blockedRequests: 0 });
     expect(fixture.errors).toEqual([]);
   });

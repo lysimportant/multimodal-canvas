@@ -2248,6 +2248,52 @@ describe('worker workflow DAG execution', () => {
     });
   });
 
+  it('publishes a private video archive attempt before any result becomes successful', async () => {
+    bullmqState.jobs.clear();
+    const runId = '123e4567-e89b-42d3-a456-426614174141';
+    const videoSnapshot = {
+      ...snapshot,
+      nodes: snapshot.nodes.filter((node) => node.id === snapshot.targetNodeId),
+      edges: [],
+      inputs: [],
+    };
+    const job = createJob({
+      runId,
+      snapshot: videoSnapshot,
+      attempt: 2,
+      provider: 'newapi',
+      providerJob: createProviderJobRecord(runId, 'newapi'),
+      cancelRequested: false,
+    });
+    const progress = vi.spyOn(job, 'updateProgress');
+    const resultArchiver: NonNullable<
+      Parameters<typeof createRunWorker>[0]['resultArchiver']
+    > = async ({ videoPreview }) => {
+      expect(videoPreview).toEqual({ attempt: 2, archiveId: expect.any(String) });
+      expect(job.data.providerJob).toMatchObject({
+        status: 'running',
+        payload: { videoPreviewArchiveId: videoPreview?.archiveId },
+      });
+      expect(progress).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'archiving' }));
+      expect(
+        workflowNodeState(job.data.workflowState as WorkflowState, 'node_video')?.result,
+      ).toBeUndefined();
+      return { assetId: 'asset_video_archived', version: 1, mimeType: 'video/mp4' };
+    };
+    createRunWorker({
+      connection: { host: '127.0.0.1', port: 6379 },
+      providerName: 'newapi',
+      videoProvider: { execute: async (request) => createExecution(request.snapshot) },
+      stepDelayMs: 0,
+      resultArchiver,
+    });
+    await expect(bullmqState.processor?.(job)).resolves.toMatchObject({
+      status: 'succeeded',
+      result: { asset: { assetId: 'asset_video_archived', version: 1 } },
+    });
+    expect(job.data.providerJob).not.toHaveProperty('payload.videoPreviewArchiveId');
+  });
+
   it('marks the run failed when result archiving fails and never reports succeeded', async () => {
     bullmqState.jobs.clear();
     const runId = '123e4567-e89b-42d3-a456-426614174124';

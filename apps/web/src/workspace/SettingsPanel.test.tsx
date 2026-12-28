@@ -260,6 +260,7 @@ describe('SettingsPanel Ant Design 迁移', () => {
       '护眼',
       '明亮',
       '深色',
+      '灰色',
       '暖白',
       '高对比',
     ]);
@@ -314,7 +315,8 @@ describe('SettingsPanel Ant Design 迁移', () => {
     const dialog = screen.getByRole('dialog');
     await user.click(within(dialog).getByRole('tab', { name: '画布外观' }));
     await user.click(within(dialog).getByRole('combobox', { name: '主题' }));
-    expect(within(dialog).getAllByRole('option')).toHaveLength(5);
+    expect(within(dialog).getAllByRole('option')).toHaveLength(6);
+    await waitFor(() => expect(within(dialog).getByRole('option', { name: '灰色' })).toBeVisible());
     expect(screen.getByRole('listbox').closest('[role="dialog"]')).toBe(dialog);
   });
 

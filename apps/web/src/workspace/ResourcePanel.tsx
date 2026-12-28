@@ -9,6 +9,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  PanelLeftClose,
   Pencil,
   Plus,
   RotateCcw,
@@ -31,9 +32,11 @@ import {
 
 import type { Asset } from '@multimodal-canvas/domain';
 import { useImeDraft } from '../ime';
+import { useWorkspacePreferences } from '../state/workspace-preferences';
 import type { ProjectAssetPagination } from '../use-project-assets';
 import { AssetPreview, AssetViewerDialog } from './AssetPreview';
 import { AssetGenerationHistory } from './AssetGenerationHistory';
+import { useMobileWorkspace } from './MobileWorkspacePanel';
 import {
   formatRetentionCountdown,
   getAssetRetention,
@@ -124,9 +127,15 @@ export const ResourcePanel = memo(function ResourcePanel({
   uploadInputRef?: RefObject<FilePickerHandle | null>;
 }) {
   const isUploading = useStore(uploadProgress, (progress) => progress !== null);
+  const mobile = useMobileWorkspace();
+  const docked = useWorkspacePreferences((state) => state.isResourcePanelDocked);
+  const setDocked = useWorkspacePreferences((state) => state.setResourcePanelDocked);
+  const rail = !mobile && docked;
+  const dockLabel = rail ? '打开资源栏' : '收至左侧';
   const panelRef = useRef<HTMLElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const collapseButtonRef = useRef<HTMLButtonElement>(null);
+  const dockButtonRef = useRef<HTMLButtonElement>(null);
   const listId = useId();
   const localInputRef = useRef<FilePickerHandle>(null);
   const inputRef = uploadInputRef ?? localInputRef;
@@ -150,6 +159,7 @@ export const ResourcePanel = memo(function ResourcePanel({
     previewAsset || historyAsset || confirmationOpen || isRenameDialogOpen,
   );
   const expanded =
+    !rail &&
     !draggingOutside &&
     (!collapsed || dialogOpen || filterOpen || (!dismissed && (pointerInside || focusInside)));
 
@@ -166,6 +176,15 @@ export const ResourcePanel = memo(function ResourcePanel({
     collapseButtonRef.current?.focus();
   };
 
+  const toggleDock = () => {
+    setDocked(!rail);
+    setPointerInside(false);
+    setFocusInside(false);
+    setDismissed(true);
+    setFilterOpen(false);
+    dockButtonRef.current?.focus();
+  };
+
   useEffect(() => {
     if (collapsed && !previousCollapsedRef.current) setDismissed(true);
     previousCollapsedRef.current = collapsed;
@@ -174,7 +193,7 @@ export const ResourcePanel = memo(function ResourcePanel({
   useEffect(() => () => clearTimeout(dragResetTimerRef.current), []);
 
   useEffect(() => {
-    if (!collapsed || dialogOpen) return;
+    if (!collapsed || rail || dialogOpen) return;
     /** 画布可能阻止默认聚焦；点击抽屉外仍结束编辑焦点，不影响内部 Select 的 portal。 */
     const dismissOnOutsidePointer = (event: PointerEvent) => {
       if (event.target instanceof Node && panelRef.current?.contains(event.target)) return;
@@ -186,7 +205,7 @@ export const ResourcePanel = memo(function ResourcePanel({
     };
     document.addEventListener('pointerdown', dismissOnOutsidePointer, true);
     return () => document.removeEventListener('pointerdown', dismissOnOutsidePointer, true);
-  }, [collapsed, dialogOpen]);
+  }, [collapsed, dialogOpen, rail]);
 
   useEffect(() => {
     if (!collapsed || !expanded || dialogOpen || filterOpen) return;
@@ -291,9 +310,9 @@ export const ResourcePanel = memo(function ResourcePanel({
     <aside
       ref={panelRef}
       aria-label="项目资源"
-      className={`resource-panel resource-drawer ${expanded ? 'is-expanded' : 'is-collapsed'}`}
+      className={`resource-panel resource-drawer ${expanded ? 'is-expanded' : 'is-collapsed'}${rail ? ' is-docked' : ''}`}
       onMouseOver={(event) => {
-        if (!isPanelTarget(event.target)) return;
+        if (rail || !isPanelTarget(event.target)) return;
         if (!isPanelTarget(event.relatedTarget) && !draggedRef.current) {
           setPointerInside(true);
           setDismissed(false);
@@ -305,9 +324,11 @@ export const ResourcePanel = memo(function ResourcePanel({
         }
       }}
       onFocusCapture={(event) => {
-        if (!isPanelTarget(event.target)) return;
+        if (rail || !isPanelTarget(event.target)) return;
         setFocusInside(true);
-        if (event.target !== collapseButtonRef.current) setDismissed(false);
+        if (event.target !== collapseButtonRef.current && event.target !== dockButtonRef.current) {
+          setDismissed(false);
+        }
       }}
       onBlurCapture={(event) => {
         if (!isPanelTarget(event.relatedTarget)) setFocusInside(false);
@@ -315,6 +336,7 @@ export const ResourcePanel = memo(function ResourcePanel({
       onKeyDown={(event) => {
         if (
           event.key === 'Escape' &&
+          !rail &&
           !event.nativeEvent.isComposing &&
           !event.defaultPrevented &&
           !filterOpen &&
@@ -346,6 +368,7 @@ export const ResourcePanel = memo(function ResourcePanel({
       <div className="panel-heading resource-panel-heading">
         <div
           className="compact-select resource-filter-field"
+          hidden={rail}
           data-open={filterOpen ? 'true' : 'false'}
           data-placement="bottom"
         >
@@ -371,8 +394,23 @@ export const ResourcePanel = memo(function ResourcePanel({
             }}
           />
         </div>
+        {!mobile && (
+          <Button
+            ref={dockButtonRef}
+            type="button"
+            className="resource-dock-button"
+            aria-label={dockLabel}
+            aria-expanded={!rail}
+            title={dockLabel}
+            aria-controls={listId}
+            onClick={toggleDock}
+          >
+            <PanelLeftClose size={17} aria-hidden="true" />
+          </Button>
+        )}
         <Button
           type="button"
+          hidden={rail}
           className="icon-button resource-upload-button"
           aria-label="上传资源"
           title={isUploading ? '继续添加文件到上传队列' : '上传资源（单文件最大 512 MB）'}
@@ -382,6 +420,7 @@ export const ResourcePanel = memo(function ResourcePanel({
         </Button>
         <Button
           type="button"
+          hidden={rail}
           className={`icon-button archive-filter-icon ${showArchived ? 'is-active' : ''}`}
           aria-label={showArchived ? '查看可用资源' : '查看已归档资源'}
           title={showArchived ? '查看可用资源' : '查看已归档资源'}
@@ -391,6 +430,7 @@ export const ResourcePanel = memo(function ResourcePanel({
         </Button>
         <Button
           ref={collapseButtonRef}
+          hidden={rail}
           type="button"
           className="icon-button resource-collapse-button"
           aria-label={collapsed ? '展开资源栏' : '折叠资源栏'}
@@ -416,7 +456,7 @@ export const ResourcePanel = memo(function ResourcePanel({
           onFilesSelected={onFilesSelected}
         />
       </div>
-      <label className="search-field">
+      <label className="search-field" hidden={rail}>
         <Search size={15} aria-hidden="true" />
         <Input type="search" placeholder="搜索资源" maxLength={512} {...queryBinding} />
         {queryBinding.value && (
@@ -430,7 +470,7 @@ export const ResourcePanel = memo(function ResourcePanel({
           </Button>
         )}
       </label>
-      <div className="resource-quick-filters" role="group" aria-label="资源分类">
+      <div className="resource-quick-filters" role="group" aria-label="资源分类" hidden={rail}>
         {quickResourceFilters.map((filter) => (
           <Button
             key={filter}
@@ -447,7 +487,7 @@ export const ResourcePanel = memo(function ResourcePanel({
         ))}
       </div>
       {onToggleProjectOnly ? (
-        <div className="resource-scope-toolbar">
+        <div className="resource-scope-toolbar" hidden={rail}>
           <Checkbox
             aria-label="仅显示当前项目资源"
             checked={projectOnly}
@@ -457,7 +497,7 @@ export const ResourcePanel = memo(function ResourcePanel({
           </Checkbox>
         </div>
       ) : null}
-      <div className="resource-selection-toolbar">
+      <div className="resource-selection-toolbar" hidden={rail}>
         <Checkbox
           aria-label="全选本页资源"
           checked={allVisibleSelected}
@@ -501,7 +541,7 @@ export const ResourcePanel = memo(function ResourcePanel({
           永久删除所选（{selectedAssets.length}）
         </Button>
       </div>
-      <UploadProgress progress={uploadProgress} />
+      {!rail && <UploadProgress progress={uploadProgress} />}
       <div
         id={listId}
         ref={listRef}

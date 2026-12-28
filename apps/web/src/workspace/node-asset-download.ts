@@ -40,6 +40,16 @@ const mediaExtensions: Readonly<Record<string, string>> = {
 const assetUuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const ossDownloadHost =
   /^[a-z\d][a-z\d-]{1,61}[a-z\d]\.s3\.oss-cn-(?:hangzhou|hongkong)\.aliyuncs\.com$/;
+const r2DownloadHost =
+  /^(?:[a-z\d][a-z\d-]{1,61}[a-z\d]\.)?[a-f\d]{32}\.(?:(?:eu|fedramp)\.)?r2\.cloudflarestorage\.com$/;
+const sigV4Params = [
+  'X-Amz-Algorithm',
+  'X-Amz-Credential',
+  'X-Amz-Date',
+  'X-Amz-Expires',
+  'X-Amz-SignedHeaders',
+  'X-Amz-Signature',
+] as const;
 const publicDownloadHost = /^(?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)+[a-z][a-z\d-]{0,62}$/;
 const localDownloadHost = /\.(?:arpa|home|internal|invalid|lan|local|localdomain|localhost|onion)$/;
 const VIDEO_DOWNLOAD_FIRST_BYTE_TIMEOUT_MS = 3_000;
@@ -51,7 +61,7 @@ type DirectDownload = { response: Response; blob: Blob; cached?: true };
 /**
  * 下载节点当前回显的资产或版本，复用 API 会话认证与已有文件名处理。
  * 仅 API 同源地址接收 Bearer；CDN、data 和 blob 地址不携带认证信息。
- * 第 1 版原件可使用原有 OSS 授权，固定版本的视频也可使用 API 签发的上游原件地址。
+ * 固定原件可使用已签发的 R2 地址，第 1 版沿用 OSS 授权，视频也可使用上游原件地址。
  * @param inputAsset 当前回显资产；contentUrl 已指向来源、手动替换或指定结果版本。
  * @param signal 节点切换或卸载时取消请求。
  * @param onProgress 每次响应都从 0 开始报告字节数，响应未提供总量时省略 total。
@@ -121,6 +131,7 @@ export async function fetchNodeAssetDownload(
           assetId: asset.id,
           assetPath,
           apiOrigin: parsedUrl.origin,
+          mediaType: asset.mediaType,
           version,
           expectedSize,
           useOssDownload,
@@ -213,6 +224,7 @@ async function tryDirectDownload({
   assetId,
   assetPath,
   apiOrigin,
+  mediaType,
   version,
   expectedSize,
   useOssDownload,
@@ -224,6 +236,7 @@ async function tryDirectDownload({
   assetId: string;
   assetPath: string;
   apiOrigin: string;
+  mediaType: Asset['mediaType'];
   version: number;
   expectedSize?: number;
   useOssDownload: boolean;
@@ -268,8 +281,10 @@ async function tryDirectDownload({
     );
     if (!grant || grant.status === 404 || grant.status >= 500) return undefined;
     if (!grant.ok) throw new Error(`下载失败（${grant.status}）`);
-    const body: { url?: unknown; source?: unknown; expiresAt?: unknown } | undefined =
+    const body:
+      { url?: unknown; source?: unknown; expiresAt?: unknown; playback?: unknown } | undefined =
       await attempt(() => grant.json());
+    if (body?.playback !== undefined && body.playback !== 'original') return undefined;
     const upstream = body?.source === 'upstream';
     const expiresAt = typeof body?.expiresAt === 'string' ? Date.parse(body.expiresAt) : NaN;
     if (useUpstreamDownload && typeof body?.url === 'string' && expiresAt > Date.now()) {
@@ -284,13 +299,17 @@ async function tryDirectDownload({
         };
       }
     }
+    const storage = upstream
+      ? undefined
+      : parseStorageDownloadUrl(body?.url, apiOrigin, {
+          useOssDownload,
+          r2ExpiresAt: expiresAt,
+        });
     const signedUrl = upstream
       ? useUpstreamDownload && expiresAt > Date.now()
         ? parseUpstreamDownloadUrl(body?.url, apiOrigin)
         : undefined
-      : useOssDownload
-        ? parseOssDownloadUrl(body?.url, apiOrigin)
-        : undefined;
+      : storage?.url;
     if (!signedUrl) return undefined;
     if (upstream) {
       if (upstreamUnavailable(signedUrl)) return undefined;
@@ -312,13 +331,14 @@ async function tryDirectDownload({
       return undefined;
     }
     const responseMime = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+    const verifyOriginal = upstream || storage?.source === 'r2';
     if (
       response.redirected ||
       response.status !== 200 ||
-      (upstream &&
+      (verifyOriginal &&
         responseMime &&
         responseMime !== 'application/octet-stream' &&
-        !responseMime.startsWith('video/'))
+        !responseMime.startsWith(`${mediaType}/`))
     ) {
       if (upstream) noteUpstreamFailure(signedUrl, response.status);
       void response.body?.cancel().catch(() => undefined);
@@ -326,10 +346,10 @@ async function tryDirectDownload({
       return undefined;
     }
     const blob = await attempt(() =>
-      upstream || resetTimeout || onProgress
+      verifyOriginal || resetTimeout || onProgress
         ? readDownload(response, {
             signal: activeSignal,
-            checkLength: upstream,
+            checkLength: verifyOriginal,
             onProgress: (received, total) => {
               assertDownloadActive(authGeneration, activeSignal);
               // 响应头触发的零进度不能延长上游首字节等待。
@@ -339,8 +359,8 @@ async function tryDirectDownload({
           })
         : response.blob(),
     );
-    if (upstream && (!blob?.size || (expectedSize && blob.size !== expectedSize))) {
-      noteUpstreamFailure(signedUrl);
+    if (verifyOriginal && (!blob?.size || (expectedSize && blob.size !== expectedSize))) {
+      if (upstream) noteUpstreamFailure(signedUrl);
       return undefined;
     }
     return blob?.size ? { response, blob } : undefined;
@@ -406,7 +426,11 @@ function parseUpstreamDownloadUrl(value: unknown, apiOrigin: string): string | u
   return url.href;
 }
 
-function parseOssDownloadUrl(value: unknown, apiOrigin: string): string | undefined {
+function parseStorageDownloadUrl(
+  value: unknown,
+  apiOrigin: string,
+  { useOssDownload, r2ExpiresAt }: { useOssDownload: boolean; r2ExpiresAt: number },
+): { url: string; source: 'oss' | 'r2' } | undefined {
   if (typeof value !== 'string') return undefined;
   let url: URL;
   try {
@@ -419,7 +443,6 @@ function parseOssDownloadUrl(value: unknown, apiOrigin: string): string | undefi
     url.protocol !== 'https:' ||
     url.origin === apiOrigin ||
     url.origin === window.location.origin ||
-    !ossDownloadHost.test(url.hostname) ||
     url.username ||
     url.password ||
     url.port ||
@@ -434,7 +457,43 @@ function parseOssDownloadUrl(value: unknown, apiOrigin: string): string | undefi
   ) {
     return undefined;
   }
-  return url.href;
+  if (useOssDownload && ossDownloadHost.test(url.hostname)) return { url: url.href, source: 'oss' };
+
+  const now = Date.now();
+  if (
+    !r2DownloadHost.test(url.hostname) ||
+    url.href.includes('#') ||
+    !(r2ExpiresAt > now) ||
+    sigV4Params.some((name) => params.getAll(name).length !== 1) ||
+    !validR2PresignExpiry(params, now)
+  ) {
+    return undefined;
+  }
+  return { url: url.href, source: 'r2' };
+}
+
+/** 校验 R2 GET 签名的必要字段和失效时间，签名真实性由 R2 验证。 */
+function validR2PresignExpiry(params: URLSearchParams, now: number): boolean {
+  const date = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(
+    params.get('X-Amz-Date') ?? '',
+  );
+  const credentialDate = /^[^/\s]+\/(\d{8})\/[a-z\d-]+\/s3\/aws4_request$/.exec(
+    params.get('X-Amz-Credential') ?? '',
+  )?.[1];
+  const ttl = params.get('X-Amz-Expires') ?? '';
+  if (
+    !date ||
+    credentialDate !== date[0].slice(0, 8) ||
+    params.get('X-Amz-SignedHeaders') !== 'host' ||
+    !/^[1-9]\d{0,5}$/.test(ttl) ||
+    Number(ttl) > 604_800
+  ) {
+    return false;
+  }
+  const [, year, month, day, hour, minute, second] = date;
+  const signedIso = `${year}-${month}-${day}T${hour}:${minute}:${second}.000Z`;
+  const signedAt = Date.parse(signedIso);
+  return signedAt + Number(ttl) * 1000 > now && new Date(signedAt).toISOString() === signedIso;
 }
 
 /** 按流读取素材并按响应报告进度，处理类操作可进一步限制大小。 */
@@ -489,7 +548,7 @@ async function readDownload(
       if (value.byteLength === 0) continue;
       size += value.byteLength;
       if (maxBytes !== undefined && size > maxBytes) throw new Error(sizeError);
-      parts.append(value);
+      parts.appendOwned(value);
       onProgress?.(size, total);
     }
     if (checkLength && total !== undefined && size !== total) throw new Error('下载内容不完整');

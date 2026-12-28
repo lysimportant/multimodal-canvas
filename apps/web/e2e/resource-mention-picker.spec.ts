@@ -17,6 +17,10 @@ const project = {
 };
 const poster = readFileSync(new URL('../public/demo/field-study-poster.jpg', import.meta.url));
 const video = readFileSync(new URL('../public/demo/field-study.mp4', import.meta.url));
+// 与音频裁剪回归相同的 48 kHz 静音 MP3 帧，避免来源节点把图片字节当音频解码。
+const silentFrame = Buffer.alloc(384);
+silentFrame.set([0xff, 0xfb, 0x94, 0x00]);
+const silentAudio = Buffer.concat(Array(100).fill(silentFrame));
 
 test.use({ serviceWorkers: 'block' });
 
@@ -40,7 +44,8 @@ function asset(
     name,
     mediaType,
     mimeType,
-    sizeBytes: mediaType === 'video' ? video.byteLength : poster.byteLength,
+    sizeBytes: (mediaType === 'video' ? video : mediaType === 'audio' ? silentAudio : poster)
+      .byteLength,
     status: 'ready',
     latestVersion: 1,
     contentUrl: `/v1/assets/${id}/versions/1/content`,
@@ -551,7 +556,11 @@ async function installFixture(
         contentType: entry.mimeType,
         body:
           uploads.find((upload) => upload.asset?.id === entry.id)?.bytes ??
-          (entry.mediaType === 'video' ? video : poster),
+          (entry.mediaType === 'video'
+            ? video
+            : entry.mediaType === 'audio'
+              ? silentAudio
+              : poster),
       });
     }
     if (method === 'GET' && /^\/v1\/assets\/[^/]+\/versions\/1\/reverse-prompts$/.test(path))
@@ -1619,13 +1628,63 @@ for (const width of [1440, 320]) {
   });
 }
 
-test('资源分类在五种主题下没有叠加底色和点击边框，键盘与筛选仍可用', async ({
+test('左栏贴边只显示打开按钮，保留偏好且可用键盘恢复', async ({ page, baseURL }, info) => {
+  await page.setViewportSize({ width: 1440, height: 850 });
+  const fixture = await installFixture(page, baseURL, initialCanvas(), assets);
+  await page.goto('/projects/' + project.id);
+  const panel = page.getByRole('complementary', { name: '项目资源' });
+  const dock = panel.getByRole('button', { name: '收至左侧' });
+  const restore = panel.getByRole('button', { name: '打开资源栏' });
+  const filters = panel.getByRole('group', { name: '资源分类' });
+  const image = filters.getByRole('button', { name: '图片', exact: true });
+  const search = panel.getByPlaceholder('搜索资源');
+  await dock.click();
+  await expect(restore).toBeFocused();
+  await restore.hover();
+  await expect(search).toBeHidden();
+  await expect(panel).toHaveClass(/is-docked/);
+  const bounds = (await panel.boundingBox())!;
+  expect(bounds.x).toBe(0);
+  expect(bounds.width).toBeLessThanOrEqual(48);
+  expect(bounds.height).toBeLessThanOrEqual(48);
+  await expect(filters).toBeHidden();
+  await expect(panel.getByRole('button')).toHaveCount(1);
+  await page.screenshot({ path: info.outputPath('docked.png'), animations: 'disabled' });
+  await restore.press('Enter');
+  await image.press('Enter');
+  await expect(panel.getByRole('button', { name: '预览 产品图', exact: true })).toBeVisible();
+  await expect(image).toHaveAttribute('aria-pressed', 'true');
+  await dock.click();
+  await page.reload();
+  await expect(restore).toBeVisible();
+  await expect(panel.getByRole('button')).toHaveCount(1);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole('button', { name: '打开全部资源' }).click();
+  await expect(search).toBeVisible();
+  await expect(restore).toHaveCount(0);
+  await page.setViewportSize({ width: 1440, height: 850 });
+  await expect(restore).toBeVisible();
+  await restore.click();
+  await expect(dock).toBeVisible();
+  await expect(search).toBeVisible();
+  await expect(panel.getByRole('button', { name: '展开资源栏' })).toBeVisible();
+  await dock.click();
+  await page.keyboard.press('Control+e');
+  const command = page.getByRole('dialog', { name: '命令面板' }).getByRole('searchbox');
+  await command.fill('展开资源栏');
+  await command.press('Enter');
+  await expect(panel.getByRole('button', { name: '折叠资源栏' })).toBeVisible();
+  await expect(search).toBeVisible();
+  expect(fixture.errors).toEqual([]);
+});
+
+test('资源分类在六种主题下没有叠加底色和点击边框，键盘与筛选仍可用', async ({
   page,
   baseURL,
 }, testInfo) => {
   test.setTimeout(60_000);
   await page.setViewportSize({ width: 1440, height: 900 });
-  const fixture = await installFixture(page, baseURL);
+  const fixture = await installFixture(page, baseURL, initialCanvas(), assets);
   await page.goto('/projects/' + project.id);
   const panel = page.getByRole('complementary', { name: '项目资源' });
   const field = panel.locator('.resource-filter-field');
@@ -1636,6 +1695,7 @@ test('资源分类在五种主题下没有叠加底色和点击边框，键盘�
     ['eye-care', '护眼'],
     ['light', '明亮'],
     ['dark', '深色'],
+    ['gray', '灰色'],
     ['sepia', '暖白'],
     ['contrast', '高对比'],
   ]) {
@@ -1658,15 +1718,20 @@ test('资源分类在五种主题下没有叠加底色和点击边框，键盘�
   }
 
   await filter.press('Tab');
+  await expect(panel.getByRole('button', { name: '收至左侧', exact: true })).toBeFocused();
+  await page.keyboard.press('Tab');
   await expect(panel.getByRole('button', { name: '上传资源', exact: true })).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
   await page.keyboard.press('Shift+Tab');
   await expect(filter).toBeFocused();
   await expect(field.locator('.ant-select-content')).toHaveCSS('text-decoration-line', 'underline');
   await expectPlainResourceFilter(field);
   await filter.press('ArrowDown');
   await expect(filter).toHaveAttribute('aria-expanded', 'true');
-  await page.getByRole('option', { name: '图片（9）', exact: true }).click();
-  await expect(field.locator('.ant-select-content')).toHaveText('图片（9）');
+  await panel.getByRole('option', { name: '图片', exact: true }).click();
+  await expect(field.locator('.ant-select-content')).toHaveText('图片');
+  await expect(panel.getByRole('navigation', { name: '资源分页' })).toContainText('共 9 项');
+  await expect(panel.getByRole('button', { name: /^预览 / })).toHaveCount(9);
   await expect(panel.getByRole('button', { name: '预览 产品图', exact: true })).toBeVisible();
   await expect(panel.getByRole('button', { name: '预览 产品视频', exact: true })).toHaveCount(0);
   await panel.getByPlaceholder('搜索资源').fill('产品');
@@ -1679,7 +1744,7 @@ test('资源分类在五种主题下没有叠加底色和点击边框，键盘�
   expect(fixture.errors).toEqual([]);
 });
 
-test('外观入口的五种主题同步到组件库模型选项且不撑大节点', async ({ page, baseURL }) => {
+test('外观入口的六种主题同步到组件库模型选项且不撑大节点', async ({ page, baseURL }, info) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const fixture = await installFixture(page, baseURL);
   await page.goto('/projects/' + project.id);
@@ -1687,13 +1752,14 @@ test('外观入口的五种主题同步到组件库模型选项且不撑大节�
   const before = (await node.boundingBox())!;
   const dialog = page.getByRole('dialog', { name: '资源引用节点 · 编辑设置' });
   const model = dialog.getByRole('combobox', { name: /^模型：/ });
-  for (const [theme, label] of [
-    ['eye-care', '护眼'],
-    ['light', '明亮'],
-    ['dark', '深色'],
-    ['sepia', '暖白'],
-    ['contrast', '高对比'],
-  ]) {
+  for (const [theme, label, rgba] of [
+    ['eye-care', '护眼', [248, 251, 245, 255]],
+    ['light', '明亮', [255, 255, 255, 255]],
+    ['dark', '深色', [26, 32, 40, 255]],
+    ['gray', '灰色', [239, 239, 239, 255]],
+    ['sepia', '暖白', [251, 248, 241, 255]],
+    ['contrast', '高对比', [255, 255, 255, 255]],
+  ] as const) {
     await page.getByRole('button', { name: '外观', exact: true }).first().hover();
     const appearance = page.getByRole('dialog', { name: '主题、画布背景与连接线' });
     await appearance.getByRole('button', { name: label, exact: true }).click();
@@ -1708,19 +1774,19 @@ test('外观入口的五种主题同步到组件库模型选项且不撑大节�
     await expect(options.getByRole('option').first()).toBeVisible();
     const popup = dialog.locator('.ant-select-dropdown:not(.ant-select-dropdown-hidden)');
     await expect(popup).toBeVisible();
+    // 曝光使用 color-mix，浏览器可能序列化为 color(srgb ...) 或 rgb(...)。
     await expect
-      .poll(() => popup.evaluate((element) => getComputedStyle(element).backgroundColor))
-      .toBe(
-        theme === 'dark'
-          ? 'rgb(26, 32, 40)'
-          : theme === 'eye-care'
-            ? 'rgb(248, 251, 245)'
-            : theme === 'sepia'
-              ? 'rgb(251, 248, 241)'
-              : 'rgb(255, 255, 255)',
-      );
+      .poll(() =>
+        popup.evaluate((element) => {
+          const context = document.createElement('canvas').getContext('2d')!;
+          context.fillStyle = getComputedStyle(element).backgroundColor;
+          context.fillRect(0, 0, 1, 1);
+          return Array.from(context.getImageData(0, 0, 1, 1).data);
+        }),
+      )
+      .toEqual(rgba);
     await page.screenshot({
-      path: '../../test-results/component-library-theme-' + theme + '.png',
+      path: info.outputPath('component-library-theme-' + theme + '.png'),
       animations: 'disabled',
     });
     await options.getByRole('option', { name: /Mock image/ }).click();
@@ -3055,6 +3121,105 @@ async function openReferenceCameraEditor(page: Page) {
   await expect(editor).toBeVisible();
   return { node, editor };
 }
+
+for (const type of ['audio', 'image', 'video', 'text'] as const) {
+  for (const expanded of type === 'audio' ? [false, true] : [false]) {
+    test(`长提示词引用后保留输入位置 ${type} ${expanded ? '完整编辑器中段' : '快捷编辑器末尾'}`, async ({
+      page,
+      baseURL,
+    }, info) => {
+      await page.setViewportSize({ width: 1600, height: 1000 });
+      const canvas = initialCanvas();
+      const target = canvas.nodes[0]!;
+      target.type = type;
+      target.data.mediaType = type;
+      target.data.modelAlias = 'mock-' + type;
+      const lines = Array.from({ length: 36 }, (_, i) => '第' + (i + 1) + '行 配图和旁白');
+      const prefix = lines.join('\n');
+      target.data.promptDocument = { version: 1, blocks: [{ type: 'text', text: prefix }] };
+      const [ref] = resourceRemovalAssets(type);
+      const fixture = await installFixture(page, baseURL, canvas, [ref]);
+      await page.goto('/projects/' + project.id);
+      const { scope } = await openResourceRemovalEditor(page, target.id, expanded);
+      const box = scope.getByRole('textbox', { name: '提示词', exact: true });
+      const picker = page.locator('.resource-mention-picker');
+      const option = picker.getByRole('option').filter({ hasText: ref.name }).first();
+      const checkCaret = async () => {
+        await expect(box).toBeFocused();
+        const rect = await caretCharacterRect(box);
+        const bounds = (await box.boundingBox())!;
+        expect(rect.top).toBeGreaterThanOrEqual(bounds.y);
+        expect(rect.bottom).toBeLessThanOrEqual(bounds.y + bounds.height);
+        expect(await box.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+      };
+      await box.press('Control+End');
+      const trailingLines = expanded ? 5 : 0;
+      for (let i = 0; i < trailingLines; i++) await box.press('ArrowUp');
+      await box.press('End');
+      await box.pressSequentially(' @');
+      await expect(option).toBeVisible();
+      expect(await box.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+      await option.click();
+      await expect(picker).toHaveCount(0);
+      await checkCaret();
+      if (type === 'audio') await page.screenshot({ path: info.outputPath('selected.png') });
+      for (const char of ['a', 'b', '继续']) {
+        await page.keyboard.insertText(char);
+        await checkCaret();
+      }
+      await page.keyboard.type(' @');
+      await expect(option).toBeVisible();
+      await page.keyboard.press('Enter');
+      await expect(picker).toHaveCount(0);
+      await checkCaret();
+      await page.keyboard.insertText('结束');
+      await checkCaret();
+      if (expanded) await scope.getByRole('button', { name: '关闭编辑器', exact: true }).click();
+      await page.keyboard.press('Control+s');
+      const splitAt = lines.length - trailingLines;
+      await expect
+        .poll(
+          () => fixture.canvas().nodes.find((n) => n.id === target.id)?.data.promptDocument?.blocks,
+        )
+        .toMatchObject([
+          { type: 'text', text: lines.slice(0, splitAt).join('\n') + ' ' },
+          { type: 'mention', assetId: ref.id },
+          { type: 'text', text: 'ab继续 ' },
+          { type: 'mention', assetId: ref.id },
+          { type: 'text', text: ['结束', ...lines.slice(splitAt)].join('\n') },
+        ]);
+      expect(fixture.errors).toEqual([]);
+    });
+  }
+}
+
+test('视频 @ 在保存和重载后使用来源新标题，常用与前文匹配同屏', async ({ page, baseURL }) => {
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  const { canvas, reference } = referenceCameraCanvas('video');
+  const title = '走廊新名称';
+  canvas.nodes[1]!.data.label = title;
+  const fixture = await installFixture(page, baseURL, canvas, [reference, assets[0]!]);
+  await page.goto('/projects/' + project.id);
+  const enter = async (text: string) => {
+    const { editor } = await openQuickEditor(page);
+    const prompt = editor.getByRole('textbox', { name: '提示词' });
+    await prompt.press('Control+End');
+    await page.keyboard.insertText(text);
+    await prompt.pressSequentially('@');
+    return page.locator('.resource-mention-picker');
+  };
+  const list = await enter(' ');
+  await list.getByRole('option', { name: /走廊新名称/ }).click();
+  await expect(page.getByRole('article', { name: '参考资源 1：' + title })).toBeVisible();
+  await expect.poll(() => fixture.canvas().edges.length).toBe(1);
+  await page.reload();
+  const again = await enter(' 产品图');
+  await expect(again.getByText('常用', { exact: true })).toBeVisible();
+  await expect(again.getByText('优先匹配', { exact: true })).toBeVisible();
+  await expect(again.getByRole('option', { name: /走廊新名称/ })).toHaveCount(1);
+  await expect(again.getByRole('option', { name: /场景参考图 1/ })).toHaveCount(0);
+  expect(fixture.errors).toEqual([]);
+});
 
 for (const sourceLocation of ['已有画布来源', '仅在项目资源库'] as const) {
   test(`PC 直接 @ ${sourceLocation}自动连线并保留固定版本，重选不重复连线`, async ({

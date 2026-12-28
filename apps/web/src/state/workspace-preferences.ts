@@ -23,6 +23,7 @@ export const CANVAS_EDGE_PATH_STYLE_KEY = 'multimodal-canvas:edge-path-style';
 export const CANVAS_EDGE_EFFECT_KEY = 'multimodal-canvas:edge-effect';
 /** 用户显式固定/收起的资源栏状态；只有抽屉版本标记有效时才恢复旧布尔值。 */
 export const RESOURCE_PANEL_COLLAPSED_KEY = 'multimodal-canvas:resource-panel-collapsed';
+export const RESOURCE_PANEL_DOCKED_KEY = 'multimodal-canvas:resource-panel-docked';
 /** 区分旧版默认展开和新版主动固定，未标记的浏览器统一启用紧凑抽屉。 */
 export const RESOURCE_PANEL_DRAWER_VERSION_KEY = 'multimodal-canvas:resource-panel-drawer-version';
 export const IMAGE_EDIT_SOURCE_CARD_KEY = 'multimodal-canvas:image-edit-source-card';
@@ -35,7 +36,7 @@ export const AUTO_FOCUS_NEW_NODES_KEY = 'multimodal-canvas:auto-focus-new-nodes'
 
 const PERSISTENCE_KEY = 'multimodal-canvas:workspace-preferences';
 
-export type CanvasTheme = 'eye-care' | 'light' | 'dark' | 'sepia' | 'contrast';
+export type CanvasTheme = 'eye-care' | 'light' | 'dark' | 'gray' | 'sepia' | 'contrast';
 export type NodeCorners = 'rounded' | 'square';
 
 type PreferenceValues = {
@@ -50,6 +51,8 @@ type PreferenceValues = {
   canvasEdgeEffect: CanvasEdgeEffect;
   /** true 为默认紧凑抽屉；false 为用户主动固定展开，不包含临时悬停状态。 */
   isResourcePanelCollapsed: boolean;
+  /** 桌面贴边模式，独立于恢复普通布局时的展开偏好。 */
+  isResourcePanelDocked: boolean;
   /** 图片修改节点是否显示只读来源图卡片，默认显示。 */
   showImageEditSourceCard: boolean;
   /** 新建生成节点的数量，范围为 1 至 20；历史节点缺省仍按 1 份执行。 */
@@ -69,6 +72,7 @@ export type WorkspacePreferencesState = PreferenceValues & {
   setCanvasEdgePathStyle: (pathStyle: CanvasEdgePathStyle) => void;
   setCanvasEdgeEffect: (effect: CanvasEdgeEffect) => void;
   setResourcePanelCollapsed: (collapsed: ValueUpdater<boolean>) => void;
+  setResourcePanelDocked: (docked: boolean) => void;
   setShowImageEditSourceCard: (visible: ValueUpdater<boolean>) => void;
   /** 保存有效的默认数量；非法值抛出 RangeError，不修改当前偏好。 */
   setDefaultGenerationCount: (count: number) => void;
@@ -84,12 +88,13 @@ export const workspacePreferenceDefaults: PreferenceValues = {
   canvasEdgePathStyle: 'bezier',
   canvasEdgeEffect: 'meteor',
   isResourcePanelCollapsed: true,
+  isResourcePanelDocked: false,
   showImageEditSourceCard: true,
   defaultGenerationCount: DEFAULT_GENERATION_COUNT,
   autoFocusNewNodes: true,
 };
 
-const canvasThemes: CanvasTheme[] = ['eye-care', 'light', 'dark', 'sepia', 'contrast'];
+const canvasThemes: CanvasTheme[] = ['eye-care', 'light', 'dark', 'gray', 'sepia', 'contrast'];
 const canvasEdgePathStyles: CanvasEdgePathStyle[] = ['bezier', 'smoothstep', 'straight'];
 const canvasEdgeEffects: CanvasEdgeEffect[] = ['meteor', 'marching', 'breathe', 'none'];
 
@@ -147,6 +152,7 @@ function parsePreferences(storage: Storage): PreferenceValues | null {
   const rawEffect = storage.getItem(CANVAS_EDGE_EFFECT_KEY);
   const rawLegacyEdgeStyle = storage.getItem(CANVAS_EDGE_STYLE_KEY);
   const rawCollapsed = storage.getItem(RESOURCE_PANEL_COLLAPSED_KEY);
+  const rawDocked = storage.getItem(RESOURCE_PANEL_DOCKED_KEY);
   const drawerVersion = storage.getItem(RESOURCE_PANEL_DRAWER_VERSION_KEY);
   const rawSourceCard = storage.getItem(IMAGE_EDIT_SOURCE_CARD_KEY);
   storage.removeItem(AUTO_REVERSE_PROMPT_KEY);
@@ -162,6 +168,7 @@ function parsePreferences(storage: Storage): PreferenceValues | null {
     rawEffect === null &&
     rawLegacyEdgeStyle === null &&
     rawCollapsed === null &&
+    rawDocked === null &&
     rawSourceCard === null &&
     rawGenerationCount === null &&
     rawAutoFocus === null
@@ -187,6 +194,7 @@ function parsePreferences(storage: Storage): PreferenceValues | null {
       ? (rawEffect as CanvasEdgeEffect)
       : (migrated?.canvasEdgeEffect ?? workspacePreferenceDefaults.canvasEdgeEffect),
     isResourcePanelCollapsed: drawerVersion !== '1' || rawCollapsed !== 'false',
+    isResourcePanelDocked: rawDocked === 'true',
     showImageEditSourceCard: rawSourceCard !== 'false',
     defaultGenerationCount: isValidGenerationCount(Number(rawGenerationCount))
       ? Number(rawGenerationCount)
@@ -222,6 +230,7 @@ const preferenceStorage: StateStorage = {
       storage.setItem(CANVAS_EDGE_EFFECT_KEY, state.canvasEdgeEffect);
       storage.removeItem(CANVAS_EDGE_STYLE_KEY);
       storage.setItem(RESOURCE_PANEL_COLLAPSED_KEY, String(state.isResourcePanelCollapsed));
+      storage.setItem(RESOURCE_PANEL_DOCKED_KEY, String(state.isResourcePanelDocked));
       storage.setItem(RESOURCE_PANEL_DRAWER_VERSION_KEY, '1');
       storage.setItem(IMAGE_EDIT_SOURCE_CARD_KEY, String(state.showImageEditSourceCard));
       storage.removeItem(AUTO_REVERSE_PROMPT_KEY);
@@ -243,6 +252,7 @@ const preferenceStorage: StateStorage = {
     storage?.removeItem(CANVAS_EDGE_EFFECT_KEY);
     storage?.removeItem(CANVAS_EDGE_STYLE_KEY);
     storage?.removeItem(RESOURCE_PANEL_COLLAPSED_KEY);
+    storage?.removeItem(RESOURCE_PANEL_DOCKED_KEY);
     storage?.removeItem(RESOURCE_PANEL_DRAWER_VERSION_KEY);
     storage?.removeItem(IMAGE_EDIT_SOURCE_CARD_KEY);
     storage?.removeItem(AUTO_REVERSE_PROMPT_KEY);
@@ -345,9 +355,11 @@ export const useWorkspacePreferences = create<WorkspacePreferencesState>()(
       setCanvasEdgeEffect: (canvasEdgeEffect) => set({ canvasEdgeEffect }),
       setResourcePanelCollapsed: (collapsed) =>
         set((state) => ({
+          isResourcePanelDocked: false,
           isResourcePanelCollapsed:
             typeof collapsed === 'function' ? collapsed(state.isResourcePanelCollapsed) : collapsed,
         })),
+      setResourcePanelDocked: (isResourcePanelDocked) => set({ isResourcePanelDocked }),
       setShowImageEditSourceCard: (visible) =>
         set((state) => ({
           showImageEditSourceCard:
@@ -377,6 +389,7 @@ export const useWorkspacePreferences = create<WorkspacePreferencesState>()(
         canvasEdgePathStyle,
         canvasEdgeEffect,
         isResourcePanelCollapsed,
+        isResourcePanelDocked,
         showImageEditSourceCard,
         defaultGenerationCount,
         autoFocusNewNodes,
@@ -389,6 +402,7 @@ export const useWorkspacePreferences = create<WorkspacePreferencesState>()(
         canvasEdgePathStyle,
         canvasEdgeEffect,
         isResourcePanelCollapsed,
+        isResourcePanelDocked,
         showImageEditSourceCard,
         defaultGenerationCount,
         autoFocusNewNodes,

@@ -1104,6 +1104,7 @@ export function NodeQuickEditor({
         <p className="node-quick-editor-upscale-note">画面尺寸放大 2 倍，保留原音轨。</p>
       )}
       <TextPromptEditor
+        frequentMentionsProjectId={node.data.mediaType === 'video' ? projectId : undefined}
         nodeId={node.id}
         onDraftDocumentChange={observePromptDraft}
         value={node.data.prompt ?? ''}

@@ -222,7 +222,7 @@ export type BuildAppOptions = {
   videoMirror?: import('./video-mirror').VideoMirror;
   /** 仅适用于已由 Worker 写入杭州的生成原件。 */
   chinaMediaMirror?: import('./video-mirror').ChinaMediaMirror;
-  resultMediaCache?: Pick<ResultMediaCache, 'upstreamVideo'>;
+  resultMediaCache?: Pick<ResultMediaCache, 'upstreamVideo' | 'runVideoPreview'>;
   projectStore?: ProjectStore;
   runService?: RunService;
   /** 本地 Agent 桥接程序打包文件路径；缺省 apps/api/dist/bridge/index.js。 */
@@ -4227,6 +4227,50 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     }
     return { run: toPublicRunRecord(run) };
   });
+
+  app.post<{ Params: { runId: string } }>(
+    '/v1/runs/:runId/video-preview',
+    async (request, reply) => {
+      reply.header('cache-control', 'private, no-store').header('referrer-policy', 'no-referrer');
+      const userId = requestPrincipals.get(request)?.userId;
+      if (!userId) return reply.code(401).send({ error: 'authentication required' });
+
+      const unavailable = () => reply.code(404).send({ error: 'video preview unavailable' });
+      const cache = options.resultMediaCache;
+      if (!cache) return unavailable();
+      const run = await runService.get(request.params.runId);
+      const archiveId = run?.providerJob?.payload?.videoPreviewArchiveId;
+      if (
+        !run ||
+        run.status !== 'archiving' ||
+        (run.userId && run.userId !== userId) ||
+        typeof archiveId !== 'string' ||
+        run.snapshot.nodes.find((node) => node.id === run.targetNodeId)?.data.mediaType !==
+          'video' ||
+        !(await projectStore.get(run.projectId, { ownerId: userId }))
+      ) {
+        return unavailable();
+      }
+      const preview = await cache.runVideoPreview(run.id, run.attempt, archiveId);
+      if (!preview) return unavailable();
+
+      // A cancellation or recovery may have replaced the active archive while the ticket was read.
+      const current = await runService.get(run.id);
+      if (
+        current?.status !== 'archiving' ||
+        current.attempt !== run.attempt ||
+        current.providerJob?.payload?.videoPreviewArchiveId !== archiveId ||
+        preview.expiresAt <= Date.now()
+      ) {
+        return unavailable();
+      }
+      return {
+        url: preview.url,
+        expiresAt: new Date(preview.expiresAt).toISOString(),
+        source: 'upstream',
+      };
+    },
+  );
 
   /**
    * 列出一次运行的请求提示词摘要。

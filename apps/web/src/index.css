@@ -4460,6 +4460,24 @@ button:focus-visible {
   --mc-warning-text: #fbbf24;
 }
 
+[data-theme='gray'] {
+  --mc-base-canvas: #d6d6d6;
+  --mc-base-surface: #efefef;
+  --mc-base-soft: #e7e7e7;
+  --mc-base-muted: #dcdcdc;
+  --mc-border: #bdbdbd;
+  --mc-border-strong: #929292;
+  --mc-text: #222222;
+  --mc-text-strong: #171717;
+  --mc-text-muted: #3d3d3d;
+  --mc-text-faint: #484848;
+  --mc-accent: #424242;
+  --mc-accent-strong: #292929;
+  --mc-accent-soft: #dedede;
+  --mc-focus: rgb(66 66 66 / 28%);
+  --mc-shadow: rgb(0 0 0 / 18%);
+}
+
 [data-theme='sepia'],
 [data-theme='warm'] {
   --mc-base-canvas: #f3eee4;
