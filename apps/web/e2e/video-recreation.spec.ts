@@ -220,6 +220,7 @@ async function fixture(
     if (msg.type() === 'error') errors.push(msg.text());
   });
   await page.addInitScript((user) => {
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
     localStorage.setItem(
       'multimodal-canvas:auth-session',
       JSON.stringify({
@@ -395,6 +396,8 @@ async function fixture(
           : asset.contentUrl,
       });
     }
+    if (method === 'GET' && path === '/v1/assets/clip/derivatives/poster')
+      return route.fulfill({ contentType: 'image/jpeg', body: image });
     if (asset && (path.endsWith('/content') || path.endsWith('/derivatives/thumbnail')))
       return route.fulfill({
         contentType: asset.mediaType === 'video' ? 'video/mp4' : 'image/jpeg',
@@ -527,7 +530,7 @@ async function createNode(page: Page, fromFrozenSource = false) {
   // Vite 冷启动会按需编译工作区模块，来源就绪后才开始核对交互。
   await expect(source).toBeVisible({ timeout: 15000 });
   if (fromFrozenSource) {
-    await source.hover();
+    await source.getByRole('button', { name: '编辑节点名称：参考短视频', exact: true }).focus();
     await source.getByRole('button', { name: '复刻短视频：参考短视频', exact: true }).click();
   } else {
     const entry = await openRecreationEntry(page);
@@ -536,7 +539,7 @@ async function createNode(page: Page, fromFrozenSource = false) {
   }
   const node = page
     .locator('.react-flow__node')
-    .filter({ has: page.getByRole('group', { name: '节点操作：短视频复刻', exact: true }) });
+    .filter({ has: page.getByRole('button', { name: '编辑节点名称：短视频复刻', exact: true }) });
   await expect(node).toBeVisible();
   const dialog = await clickRecreationNode(page, node);
   await expect(page.locator('.node-quick-editor')).toHaveCount(0);
@@ -550,14 +553,15 @@ async function createNode(page: Page, fromFrozenSource = false) {
   await expect(dialog.getByRole('region', { name: '短视频复刻', exact: true })).toBeVisible();
   return node;
 }
-/** 首次点击聚焦节点，第二次点击同一内容区才打开复刻编辑器。 */
+/** 已绑定节点通过徽标操作，空草稿通过占位画面操作。首次点击聚焦，第二次打开编辑器。 */
 async function clickRecreationNode(page: Page, node: Locator) {
   const dialog = page.getByRole('dialog', { name: '短视频复刻', exact: true });
-  const content = node.locator('.flow-node-preview, .flow-node-placeholder').first();
-  await expect(content).toBeVisible();
-  await content.click({ position: { x: 12, y: 12 } });
-  await expect(dialog).toBeHidden();
-  await content.click({ position: { x: 12, y: 12 } });
+  const badge = node.locator('.flow-node-recreation-badge');
+  const target = (await badge.count()) > 0 ? badge : node.locator('.flow-node-placeholder');
+  await target.click();
+  await expect(node).toHaveClass(/\bselected\b/);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await target.click();
   await expect(dialog).toBeVisible();
   return dialog;
 }
@@ -1239,10 +1243,10 @@ test('历史回显冻结旧版本视频与时长，较小PC专用 Dialog 可完�
   const player = panel.locator('.video-recreation-source-preview video');
   await expect(player).toHaveAttribute('src', /\/v1\/assets\/clip\/versions\/2\/content$/);
   await expect(player).toHaveAttribute('controls');
+  await player.evaluate((element) => (element as HTMLVideoElement).play());
   await expect
     .poll(() => player.evaluate((element) => (element as HTMLVideoElement).readyState))
     .toBeGreaterThanOrEqual(1);
-  await player.evaluate((element) => (element as HTMLVideoElement).play());
   await expect
     .poll(() => player.evaluate((element) => (element as HTMLVideoElement).currentTime))
     .toBeGreaterThan(0);
@@ -1639,13 +1643,13 @@ test('对象预览与项目图片搜索弹窗可交互，显式生成的图片�
 
   const summary = editor.getByRole('button', { name: '视频参数', exact: true });
   await summary.click();
-  const panel = page.getByRole('region', { name: '生成参数', exact: true });
-  const duration = panel.getByRole('group', { name: '视频时长', exact: true });
+  const parameters = page.getByRole('region', { name: '生成参数', exact: true });
+  const duration = parameters.getByRole('group', { name: '视频时长', exact: true });
   const seconds = duration.getByRole('spinbutton', { name: '自定义时长（秒）', exact: true });
   await seconds.fill('7');
   await expect(seconds).toHaveValue('7');
   await seconds.press('Escape');
-  await expect(panel).toBeHidden();
+  await expect(parameters).toBeHidden();
   await expect(summary).toBeFocused();
   await expect(editor).toBeVisible();
 

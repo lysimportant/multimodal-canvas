@@ -1282,11 +1282,14 @@ for (const viewport of [
   }) => {
     await page.setViewportSize(viewport);
     const fixture = await installFixture(page, baseURL, 'share');
+    await page.addInitScript(() =>
+      localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done'),
+    );
     await page.goto(`/projects/${project.id}`);
     const success = page.locator(`.react-flow__node[data-id="${successNodeId}"]`);
     await expect(success).toBeVisible();
     await expect(success.locator('img')).toBeVisible();
-    await success.hover();
+    await success.click({ position: { x: 40, y: 40 } });
     const controls = success.getByRole('group', { name: '节点操作：成功产物', exact: true });
     const share = controls.getByRole('button', { name: '分享当前版本', exact: true });
     await expect(share).toBeVisible();
@@ -1324,7 +1327,7 @@ for (const viewport of [
     expect(fixture.requests.filter(({ path }) => path.endsWith('/share'))).toHaveLength(1);
     await page.getByRole('button', { name: '关闭分享面板', exact: true }).click();
     const empty = page.locator(`.react-flow__node[data-id="${nodeId}"]`);
-    await empty.hover();
+    await empty.getByRole('button', { name: '重命名：参考资料验收节点', exact: true }).focus();
     await expect(
       empty.getByRole('group', { name: '节点操作：参考资料验收节点', exact: true }),
     ).toBeVisible();

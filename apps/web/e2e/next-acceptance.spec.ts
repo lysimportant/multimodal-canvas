@@ -181,6 +181,7 @@ async function installFixture(page: Page) {
     if (message.type() === 'error') errors.push(message.text());
   });
   await page.addInitScript(() => {
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
     localStorage.setItem(
       'multimodal-canvas:auth-session',
       JSON.stringify({
@@ -298,9 +299,13 @@ async function installFixture(page: Page) {
           },
         ],
       });
-    if (path.endsWith('/access-url'))
-      return json(route, { url: path.replace('/access-url', '/content') });
-    if (/^\/v1\/assets\/[^/]+\/content$/.test(path))
+    if (path.endsWith('/access-url')) {
+      const version = method === 'POST' ? request.postDataJSON()?.version : undefined;
+      const contentPath = version === undefined ? '/content' : `/versions/${version}/content`;
+      return json(route, { url: path.replace('/access-url', contentPath) });
+    }
+    const textContent = /^\/v1\/assets\/([^/]+)(?:\/versions\/1)?\/content$/.exec(path);
+    if (method === 'GET' && textContent && records.has(textContent[1]!))
       return route.fulfill({
         contentType: 'text/plain',
         body: '午后的阳光落在打开的笔记上。\n这份结果对应旧提示词和 12.4 秒耗时。',
@@ -323,7 +328,10 @@ async function installFixture(page: Page) {
           : [],
       });
     }
-    if (method === 'GET' && path === '/v1/account/newapi')
+    if (
+      (method === 'GET' && path === '/v1/account/newapi') ||
+      (method === 'POST' && path === '/v1/account/newapi/sync')
+    )
       return json(route, {
         account: {
           issuer: 'https://newapi.example.test',
@@ -378,6 +386,12 @@ async function openCanvasSettings(page: Page) {
   const menu = page.getByRole('menu', { name: '账户操作', exact: true });
   await expect(menu).toBeVisible();
   await menu.getByRole('menuitem', { name: '设置', exact: true }).click();
+}
+
+/** 聚焦常驻名称按钮以使用操作卡，同时保持节点当前选择。 */
+async function openNodeInfo(node: Locator) {
+  await node.getByRole('button', { name: /^编辑节点名称：/ }).focus();
+  await node.getByRole('button', { name: '查看节点信息', exact: true }).click();
 }
 
 /** 鼠标拖动指定区域；偏移量为屏幕像素。 */
@@ -548,8 +562,7 @@ test('提示词与耗时：旧结果只读长文本、双复制、焦点及刷�
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
   const node = page.locator('.react-flow__node[data-id="generated-text"]');
   const nodeBox = await node.boundingBox();
-  await node.hover();
-  await node.getByRole('button', { name: '查看节点信息' }).click();
+  await openNodeInfo(node);
   const info = page.getByRole('dialog', { name: '节点信息', exact: true });
   await expect(info.locator('.node-duration-badge')).toHaveText('12秒');
   const trigger = info.getByRole('button', { name: /查看生成提示词/ });
@@ -572,8 +585,7 @@ test('提示词与耗时：旧结果只读长文本、双复制、焦点及刷�
   await expect(trigger).toBeFocused();
   expect((await node.boundingBox())!.width).toBe(nodeBox!.width);
   await page.reload({ waitUntil: 'domcontentloaded' });
-  await node.hover();
-  await node.getByRole('button', { name: '查看节点信息' }).click();
+  await openNodeInfo(node);
   await expect(info.locator('.node-duration-badge')).toHaveText('12秒');
   expect(fixture.errors).toEqual([]);
 });
@@ -646,8 +658,7 @@ test('联合流程：分组模型默认、生成、摘要、分组、清理、�
   const node = page.locator(`.react-flow__node[data-id="${created.run.targetNodeId}"]`);
   await expect(node.getByRole('img', { name: '运行成功' })).toBeVisible();
   await page.locator('.react-flow__pane').click({ position: { x: 12, y: 12 } });
-  await node.hover();
-  await node.getByRole('button', { name: '查看节点信息' }).click();
+  await openNodeInfo(node);
   await page.getByRole('button', { name: /查看生成提示词/ }).click();
   const prompt = page.getByRole('dialog', { name: '生成提示词' });
   await expect(prompt.locator('.request-prompt-text')).toHaveText(`[user] ${submittedPrompt}`);
@@ -689,8 +700,7 @@ test('联合流程：分组模型默认、生成、摘要、分组、清理、�
   await page.reload({ waitUntil: 'domcontentloaded' });
   await expect(page.locator('.react-flow__node')).toHaveCount(4);
   await expect(page.locator('.canvas-group')).toHaveCount(2);
-  await node.hover();
-  await node.getByRole('button', { name: '查看节点信息' }).click();
+  await openNodeInfo(node);
   await page.getByRole('button', { name: /查看生成提示词/ }).click();
   await expect(prompt.locator('.request-prompt-summary')).toHaveText(summary);
   await expect(prompt.locator('.node-duration-badge')).toHaveText('12秒');
@@ -730,13 +740,17 @@ test('资源历史：删除原节点后按精确版本切换提示词、摘要�
       },
     }),
   );
-  await page.route('**/v1/assets/acceptance-text/content?version=2', (route) =>
-    route.fulfill({ contentType: 'text/plain', body: 'Second immutable result.' }),
+  await page.route(
+    (url) =>
+      url.pathname === '/v1/assets/acceptance-text/versions/2/content' ||
+      (url.pathname === '/v1/assets/acceptance-text/content' &&
+        url.searchParams.get('version') === '2'),
+    (route) => route.fulfill({ contentType: 'text/plain', body: 'Second immutable result.' }),
   );
   await page.setViewportSize({ width: 1440, height: 900 });
   await openCanvas(page);
   const node = page.locator('.react-flow__node[data-id="generated-text"]');
-  await node.hover();
+  await node.getByRole('button', { name: '编辑节点名称：已生成文字', exact: true }).focus();
   await node.getByRole('button', { name: '删除节点：已生成文字', exact: true }).click();
   await expect(node).toHaveCount(0);
   await page.getByRole('button', { name: '生成记录 已生成文字.txt', exact: true }).click();
@@ -875,8 +889,7 @@ for (const viewport of [
       await expectReadableText(settings.getByRole('heading', { name: '节点默认模型' }));
       await page.keyboard.press('Escape');
       const node = page.locator('.react-flow__node[data-id="generated-text"]');
-      await node.hover();
-      await node.getByRole('button', { name: '查看节点信息' }).click();
+      await openNodeInfo(node);
       await page.getByRole('button', { name: /查看生成提示词/ }).click();
       const prompt = page.getByRole('dialog', { name: '生成提示词' });
       await expect(prompt.locator('.request-prompt-text')).toHaveText(`[user] ${promptText}`);

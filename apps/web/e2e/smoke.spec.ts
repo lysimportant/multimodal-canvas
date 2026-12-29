@@ -931,7 +931,7 @@ async function focusCanvas(page: Page) {
   await page.locator('.react-flow__pane').click({ position: { x: 12, y: 12 } });
 }
 
-/** 使用常驻名称按钮定位节点，不依赖仅在悬停或选中时挂载的操作栏。 */
+/** 使用常驻名称按钮定位节点，操作卡收起时也能定位。 */
 function nodeByLabel(page: Page, label: string) {
   return page.locator('.flow-asset-node').filter({
     has: page.getByRole('button', { name: `编辑节点名称：${label}`, exact: true }),
@@ -983,11 +983,10 @@ async function resizeNode(page: Page, node: Locator) {
     .toBeGreaterThan(initialWidth);
 }
 
-/** 用连续指针事件拖动节点工具栏，等待 React Flow 的拖动阈值生效。 */
+/** 从节点画面开始拖动，使用连续指针事件越过 React Flow 的拖动阈值。 */
 async function moveNode(page: Page, node: Locator, x: number, y: number) {
-  await node.hover();
-  const handle = node.getByRole('button', { name: '拖动移动节点' });
-  await handle.hover();
+  const surface = node.locator(':scope > :is(.flow-node-preview, .flow-node-placeholder)');
+  await surface.hover();
   const canvas = (await page.locator('.canvas-area').boundingBox())!;
   await page.mouse.down();
   await page.mouse.move(canvas.x + x, canvas.y + y, { steps: 20 });
@@ -1187,10 +1186,11 @@ test('节点操作改进：文本悬浮卡片随图标收缩并允许超出节�
   await expect
     .poll(() => node.evaluate((element) => element.getBoundingClientRect().width))
     .toBeLessThan(180);
-  await node.hover();
+  const name = node.getByRole('button', { name: '编辑节点名称：预览验收节点', exact: true });
+  await name.focus();
   const controls = node.locator('.flow-node-floating-controls');
   await expect(controls).toBeVisible();
-  await expect(node.getByRole('button', { name: '编辑节点名称：预览验收节点' })).toBeVisible();
+  await expect(name).toBeVisible();
   await expect(controls.getByRole('button', { name: '查看节点信息' })).toBeVisible();
   await expect(controls.locator('.flow-node-label')).toHaveCount(0);
   await expect(controls.locator('.flow-node-actions')).toHaveCount(0);
@@ -1317,13 +1317,15 @@ test('节点操作改进：资源图片节点首击输入再次预览', async ({
 });
 
 for (const mediaType of ['image', 'video'] as const) {
-  test(`节点操作改进：${mediaType}悬浮下载保存原始字节且不打开预览`, async ({ page }, testInfo) => {
+  test(`节点操作改进：${mediaType}操作卡下载保存原始字节且不打开预览`, async ({
+    page,
+  }, testInfo) => {
     const { body, contentPaths } = await installPreviewControlsFixture(page, mediaType);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(projectPath);
     const node = page.locator('.flow-generate-node');
     await expect(node.locator(mediaType === 'image' ? 'img' : 'video')).toBeVisible();
-    await node.hover();
+    await node.getByRole('button', { name: '编辑节点名称：预览验收节点', exact: true }).focus();
     const originalDownloadHeaders: (string | undefined)[] = [];
     if (mediaType === 'video') {
       page.on('request', (request) => {

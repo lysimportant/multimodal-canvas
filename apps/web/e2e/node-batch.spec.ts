@@ -56,6 +56,7 @@ async function installFixture(page: Page, initialDocument: CanvasDocument = init
     if (message.type() === 'error') errors.push(message.text());
   });
   await page.addInitScript((user) => {
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
     localStorage.setItem('multimodal-canvas:auth-session', JSON.stringify({ user }));
   }, user);
   await page.context().route('**/*', async (route) => {
@@ -69,6 +70,8 @@ async function installFixture(page: Page, initialDocument: CanvasDocument = init
     }
     if (request.method() === 'GET' && path === '/v1/auth/me')
       return json(route, { user, expiresAt: '2099-01-01T00:00:00.000Z' });
+    if (request.method() === 'GET' && path === '/v1/account/newapi')
+      return json(route, { account: { status: 'active', groups: [], credits: 120 } });
     if (path === '/v1/prompt-skills') return json(route, { skills: [] });
     if (path.endsWith('/events'))
       return route.fulfill({ contentType: 'text/event-stream', body: ': ready\n\n' });
@@ -86,6 +89,19 @@ async function installFixture(page: Page, initialDocument: CanvasDocument = init
     if (path === '/v1/assets') return json(route, { assets: [] });
     if (path.endsWith('/access-url'))
       return json(route, { url: path.replace('/access-url', '/versions/1/content') });
+    if (
+      request.method() === 'GET' &&
+      /^\/v1\/assets\/batch-asset-[0-2]\/versions\/1\/derivatives\/thumbnail$/.test(path)
+    )
+      return route.fulfill({
+        contentType: 'image/jpeg',
+        body: poster,
+        headers: {
+          'x-original-width': '960',
+          'x-original-height': '540',
+          'access-control-expose-headers': 'x-original-width, x-original-height',
+        },
+      });
     if (path.endsWith('/content'))
       return route.fulfill({ contentType: 'image/jpeg', body: poster });
     if (path === '/v1/settings/ai')
@@ -113,7 +129,7 @@ async function save(page: Page) {
 /** 左右边缘节点的全部操作保持在画布内。 */
 async function expectToolbarInsideCanvas(page: Page, node: Locator) {
   const toolbar = node.getByRole('group', { name: /^节点操作：/ });
-  await node.hover();
+  await node.getByRole('button', { name: /^编辑节点名称：/ }).focus();
   await expect(toolbar).toBeVisible();
   await expect
     .poll(async () => {
@@ -147,11 +163,12 @@ for (const viewport of [
     const fixture = await installFixture(page, testCanvas);
     const root = page.locator('.react-flow__node[data-id="batch-result-0"]');
     const back = page.locator('.react-flow__node[data-id="batch-result-1"]');
+    const image = root.getByRole('img', { name: '批量图片 1', exact: true });
     await expect(back.locator('.flow-node-placeholder')).toHaveText('尚未生成');
-    await expect(root.getByRole('img', { name: '批量图片 1', exact: true })).toBeVisible();
+    await expect(image).toBeVisible();
     await expectToolbarInsideCanvas(page, root);
-    const handle = (await root.getByRole('button', { name: '拖动移动节点' }).boundingBox())!;
-    const start = { x: handle.x + handle.width / 2, y: handle.y + handle.height / 2 };
+    const picture = (await image.boundingBox())!;
+    const start = { x: picture.x + picture.width / 2, y: picture.y + picture.height / 2 };
     await page.mouse.move(start.x, start.y);
     await page.mouse.down();
     try {
@@ -213,21 +230,21 @@ for (const viewport of [
     const root = page.locator('.react-flow__node[data-id="batch-result-0"]');
     const back = page.locator('.react-flow__node[data-id="batch-result-1"]');
     const toggle = root.getByRole('button', { name: '展开 3 个生成结果' });
+    const image = root.getByRole('img', { name: '批量图片 1', exact: true });
     await expect(toggle).toBeVisible();
     await expect(back).toHaveClass(/is-generation-batch-hidden/);
     await expect(back.locator('.flow-asset-node')).toHaveAttribute('inert', '');
     await expect(back).toHaveCSS('pointer-events', 'none');
     await expect(root).toHaveCSS('transition-duration', '0.22s');
-    await expect(root.getByRole('img', { name: '批量图片 1', exact: true })).toBeVisible();
+    await expect(image).toBeVisible();
     const before = await root.boundingBox();
     await page.screenshot({ path: testInfo.outputPath('batch-collapsed.png') });
 
     await expectToolbarInsideCanvas(page, root);
-    const dragHandle = root.getByRole('button', { name: '拖动移动节点' });
-    const handleBounds = (await dragHandle.boundingBox())!;
+    const picture = (await image.boundingBox())!;
     const start = {
-      x: handleBounds.x + handleBounds.width / 2,
-      y: handleBounds.y + handleBounds.height / 2,
+      x: picture.x + picture.width / 2,
+      y: picture.y + picture.height / 2,
     };
     await page.mouse.move(start.x, start.y);
     await page.mouse.down();
@@ -264,7 +281,23 @@ for (const viewport of [
     const expandedBounds = (await root.boundingBox())!;
     expect(expandedBounds.width).toBeCloseTo(before!.width, 1);
     expect(expandedBounds.height).toBeCloseTo(before!.height, 1);
-    await page.getByRole('button', { name: '自动适配缩放', exact: true }).click();
+    const blank = await page.locator('.react-flow__pane').evaluate((pane) => {
+      const { left, top, width, height } = pane.getBoundingClientRect();
+      for (const yRatio of [0.8, 0.65, 0.35, 0.2]) {
+        for (const xRatio of [0.8, 0.6, 0.4]) {
+          const x = left + width * xRatio;
+          const y = top + height * yRatio;
+          if (document.elementFromPoint(x, y) === pane) return { x, y };
+        }
+      }
+      throw new Error('当前视口没有可点击的画布空白位置');
+    });
+    await page.mouse.click(blank.x, blank.y);
+    await expect(page.locator('.react-flow__node.selected')).toHaveCount(0);
+    await page
+      .getByTestId('rf__controls')
+      .getByRole('button', { name: '自动适配缩放', exact: true })
+      .click();
     await expect
       .poll(async () => {
         const bounds = (await page
@@ -273,8 +306,13 @@ for (const viewport of [
         return bounds.x + bounds.width;
       })
       .toBeLessThan(viewport.width - 20);
+    const batch = page.locator('.react-flow__node[data-id^="batch-result-"]');
+    await expect(batch).toHaveCount(3);
+    for (const node of await batch.all()) {
+      await expect(node).toBeInViewport({ ratio: 1 - 1e-6 });
+    }
     await expectToolbarInsideCanvas(page, root);
-    const rename = root.getByRole('button', { name: '重命名节点：批量图片 1' });
+    const rename = root.getByRole('button', { name: '重命名：批量图片 1', exact: true });
     await expect(rename).toBeInViewport();
     expect(
       await rename.evaluate((button) => {
@@ -306,7 +344,7 @@ for (const viewport of [
     await expect(root.getByRole('button', { name: '收起 3 个生成结果' })).toBeVisible();
     await root.getByRole('button', { name: '收起 3 个生成结果' }).click();
     await expect(back).toHaveClass(/is-generation-batch-hidden/);
-    await root.hover();
+    await root.getByRole('button', { name: '编辑节点名称：批量图片 1', exact: true }).focus();
     await root.getByRole('button', { name: '删除节点：批量图片 1' }).click();
     await expect(root).toHaveCount(0);
     await expect(back).not.toHaveClass(/is-generation-batch-hidden/);

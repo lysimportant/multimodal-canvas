@@ -77,6 +77,13 @@ async function installFixture(
     canvas.nodes[0]!.data.mode = 'source';
     assets.set('history-image', { ...imageAsset('history-image'), latestVersion: 2 });
   }
+  const assetVersions = options.sourceAsset ? [1, 2] : [1];
+  const thumbnailPaths = new Set([
+    '/v1/assets/history-image/derivatives/thumbnail',
+    ...assetVersions.map(
+      (version) => `/v1/assets/history-image/versions/${version}/derivatives/thumbnail`,
+    ),
+  ]);
   const analyses = new Map<string, ReversePromptAnalysis>();
   const reversePosts: Array<{ path: string; body: Record<string, unknown> }> = [];
   const reverseGets: URL[] = [];
@@ -151,6 +158,7 @@ async function installFixture(
   });
   await page.addInitScript(
     ({ role }) => {
+      localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
       localStorage.setItem(
         'multimodal-canvas:auth-session',
         JSON.stringify({
@@ -179,6 +187,22 @@ async function installFixture(
           createdAt: project.createdAt,
         },
         expiresAt: '2099-01-01T00:00:00.000Z',
+      });
+    if (
+      (method === 'GET' && path === '/v1/account/newapi') ||
+      (method === 'POST' && path === '/v1/account/newapi/sync')
+    )
+      return json(route, {
+        account: {
+          issuer: 'https://newapi.example.test',
+          externalUserId: 'reverse-user',
+          status: 'active',
+          groups: [
+            { group: 'alpha', credentialId: 'connection-a', status: 'active' },
+            { group: 'beta', credentialId: 'connection-b', status: 'active' },
+          ],
+          links: {},
+        },
       });
     if (path === '/v1/prompt-skills') return json(route, { skills: [] });
     if (path.endsWith('/events')) {
@@ -308,7 +332,7 @@ async function installFixture(
     if (path.endsWith('/versions')) {
       const assetId = path.split('/')[3]!;
       return json(route, {
-        versions: (options.sourceAsset ? [1, 2] : [1]).map((version) => ({
+        versions: assetVersions.map((version) => ({
           id: `${assetId}-v${version}`,
           assetId,
           version,
@@ -320,13 +344,7 @@ async function installFixture(
     }
     if (path.endsWith('/access-url'))
       return json(route, { url: path.replace('/access-url', '/versions/1/content') });
-    // 画布小图通过精确版本的衍生图 GET 加载；仅响应夹具已声明的资源版本。
-    if (
-      method === 'GET' &&
-      [...assets.values()].some(
-        (asset) => path === asset.contentUrl.replace(/\/content$/, '/derivatives/thumbnail'),
-      )
-    )
+    if (method === 'GET' && thumbnailPaths.has(path))
       return route.fulfill({ contentType: 'image/jpeg', body: imageBytes });
     if (path.endsWith('/content'))
       return route.fulfill({ contentType: 'image/jpeg', body: imageBytes });
@@ -349,13 +367,23 @@ async function installFixture(
   };
 }
 
-/** 从悬浮卡片直接进入资源说明。 */
+/** 从节点信息打开生成提示词，关闭后可从原入口重开。 */
 async function openPrompt(page: Page) {
-  const node = page.locator('.react-flow__node[data-id="image-node"]');
-  await expect(node).toBeVisible();
-  await node.hover();
-  await node.getByRole('button', { name: '查看生成提示词：图片节点' }).click();
   const dialog = page.getByRole('dialog', { name: '生成提示词', exact: true });
+  await expect(dialog).toHaveCount(0);
+  const info = page.getByRole('dialog', { name: '节点信息', exact: true });
+  const trigger = info.getByRole('button', { name: '查看生成提示词：图片节点', exact: true });
+  if (await info.isVisible()) {
+    await expect(trigger).toBeFocused();
+  } else {
+    const node = page.locator('.react-flow__node[data-id="image-node"]');
+    await expect(node).toBeVisible();
+    const label = node.getByRole('button', { name: '重命名：图片节点', exact: true });
+    await label.focus();
+    await expect(label).toBeFocused();
+    await node.getByRole('button', { name: '查看节点信息', exact: true }).click();
+  }
+  await trigger.click();
   await expect(dialog.getByRole('combobox', { name: '反推文字模型' })).toBeVisible();
   return dialog;
 }
@@ -375,7 +403,16 @@ test('反推默认遵循设置，模型与连接可调整，结果独立展示�
   await page.goto(`/projects/${project.id}`);
   const dialog = await openPrompt(page);
   const listbox = await openReverseModels(dialog);
-  await expect(listbox.getByRole('option')).toHaveCount(3);
+  const optionNames = [
+    '第一个文字模型 · alpha',
+    '同名文字模型 · alpha',
+    '图片模型 · alpha',
+    '同名文字模型 · beta',
+  ];
+  await expect(listbox.getByRole('option')).toHaveCount(optionNames.length);
+  for (const name of optionNames) {
+    await expect(listbox.getByRole('option', { name, exact: true })).toHaveCount(1);
+  }
   await expect(listbox.getByRole('option', { selected: true })).toHaveCount(1);
   await expect(
     listbox.getByRole('option', { name: '同名文字模型 · beta', exact: true }),

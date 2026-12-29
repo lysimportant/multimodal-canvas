@@ -637,7 +637,9 @@ for (const viewport of desktopViewports) {
       scenario,
     }, testInfo) => {
       const { source } = await openProject(page, scenario);
-      await source.hover({ position: { x: 130, y: 80 } });
+      await source
+        .getByRole('button', { name: `重命名：${connectedLabels.source}`, exact: true })
+        .focus();
       const toolbar = source.locator('.flow-node-floating-controls');
       await expect(toolbar).toBeVisible();
       await expect(toolbar).toHaveCSS('opacity', '1');
@@ -647,15 +649,30 @@ for (const viewport of desktopViewports) {
         await expectUnobstructed(button);
         await expect(button).toHaveAccessibleName(/\S/);
         await expectBorderlessPaddedHover(button);
-        await expectBriefTooltip(page, button);
+        if ((await button.getAttribute('aria-label')) === '分享当前版本') {
+          // 分享弹层由点击打开，悬停说明来自原生 title。
+          await expect(button).toHaveAttribute('title', '创建当前版本的只读分享链接');
+          await expect(button).toHaveAccessibleDescription('创建当前版本的只读分享链接');
+          await expect(button).toHaveAttribute('aria-expanded', 'false');
+        } else {
+          await expectBriefTooltip(page, button);
+        }
       }
       await capture(page, testInfo, 'asset-node-hover-toolbar');
       await page.mouse.move(viewport.width - 10, viewport.height - 10);
-      await source.focus();
+      const editName = source.getByRole('button', {
+        name: `编辑节点名称：${connectedLabels.source}`,
+        exact: true,
+      });
+      await editName.focus();
+      await expect(editName).toBeFocused();
       const info = toolbar.getByRole('button', { name: '查看节点信息', exact: true });
       for (let index = 0; index < 16; index += 1) {
         await page.keyboard.press('Tab');
-        if (await info.evaluate((element) => document.activeElement === element)) break;
+        const focused = await info.evaluateAll((buttons) =>
+          buttons.some((button) => button === document.activeElement),
+        );
+        if (focused) break;
       }
       await expect(info).toBeFocused();
       expect(await info.evaluate((element) => element.matches(':focus-visible'))).toBe(true);
