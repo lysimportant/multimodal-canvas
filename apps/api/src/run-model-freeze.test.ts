@@ -181,6 +181,10 @@ describe('per-node run model snapshots', () => {
     expect(submitted.statusCode).toBe(202);
     const run = await runService.get(submitted.json().run.id);
     expect(renderPromptDocument(run!.snapshot.nodes[0]!.data.promptDocument!)).toBe(expected);
+    expect(run!.snapshot.nodes[0]!.data.videoPromptPrefix).toBeUndefined();
+    expect(run!.snapshot.nodes[0]!.data.videoPromptSuffix).toBeUndefined();
+    expect('videoPromptPrefix' in run!.snapshot.nodes[0]!.data).toBe(false);
+    expect('videoPromptSuffix' in run!.snapshot.nodes[0]!.data).toBe(false);
     expect((await projectStore.getCanvas(projectId))!.nodes[0]!.data).toEqual(video.data);
   });
 

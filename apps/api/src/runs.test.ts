@@ -601,6 +601,94 @@ describe('disabled canvas nodes', () => {
     expect(rerun.inputs[0].nodeId).toBe('ancestor');
   });
 
+  it('omits editor-only videoPromptPrefix and videoPromptSuffix from run snapshots and fingerprints', () => {
+    const baseSource = {
+      id: 'upstream_video',
+      type: 'video' as const,
+      position: { x: 0, y: 0 },
+      data: {
+        label: 'Upstream Video',
+        mediaType: 'video' as const,
+        mode: 'source' as const,
+        assetId: 'asset_video_1',
+        contentUrl: '/v1/assets/asset_video_1/versions/1/content',
+        mimeType: 'video/mp4',
+        promptDocument: {
+          version: 1 as const,
+          blocks: [{ type: 'text' as const, text: '上游前置\n上游正文\n上游后置' }],
+        },
+      },
+    };
+    const baseTarget = {
+      id: 'target_video',
+      type: 'video' as const,
+      position: { x: 320, y: 0 },
+      data: {
+        label: 'Target Video',
+        mediaType: 'video' as const,
+        mode: 'generate' as const,
+        modelAlias: 'test-video',
+        promptDocument: {
+          version: 1 as const,
+          blocks: [{ type: 'text' as const, text: '目标前置\n目标正文\n目标后置' }],
+        },
+      },
+    };
+    const edges = [
+      {
+        id: 'edge_video',
+        sourceNodeId: 'upstream_video',
+        sourceHandle: 'output:video',
+        targetNodeId: 'target_video',
+        targetHandle: 'input:content',
+        order: 0,
+      },
+    ];
+    const withoutAffixes: CanvasDocument = {
+      revision: 1,
+      nodes: [baseSource, baseTarget],
+      edges,
+    };
+    const withAffixes: CanvasDocument = {
+      revision: 1,
+      nodes: [
+        {
+          ...baseSource,
+          data: {
+            ...baseSource.data,
+            videoPromptPrefix: '上游前置',
+            videoPromptSuffix: '上游后置',
+          },
+        },
+        {
+          ...baseTarget,
+          data: {
+            ...baseTarget.data,
+            videoPromptPrefix: '目标前置',
+            videoPromptSuffix: '目标后置',
+          },
+        },
+      ],
+      edges,
+    };
+
+    const stripped = createRunSnapshot('project_1', withAffixes, 'target_video');
+    const baseline = createRunSnapshot('project_1', withoutAffixes, 'target_video');
+
+    for (const node of stripped.nodes) {
+      expect('videoPromptPrefix' in node.data).toBe(false);
+      expect('videoPromptSuffix' in node.data).toBe(false);
+    }
+    expect(stripped.inputs).toHaveLength(1);
+    expect('videoPromptPrefix' in stripped.inputs[0].snapshot.data).toBe(false);
+    expect('videoPromptSuffix' in stripped.inputs[0].snapshot.data).toBe(false);
+    expect(withAffixes.nodes[0].data.videoPromptPrefix).toBe('上游前置');
+    expect(withAffixes.nodes[0].data.videoPromptSuffix).toBe('上游后置');
+    expect(withAffixes.nodes[1].data.videoPromptPrefix).toBe('目标前置');
+    expect(withAffixes.nodes[1].data.videoPromptSuffix).toBe('目标后置');
+    expect(snapshotFingerprint(stripped)).toBe(snapshotFingerprint(baseline));
+  });
+
   it('excludes disabled references and rejects a disabled target', () => {
     const canvas = {
       revision: 1,

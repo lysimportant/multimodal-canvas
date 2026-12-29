@@ -367,6 +367,10 @@ export function createRunSnapshot(
         const document = getExecutionPromptDocument(snapshotNode.data);
         if (document) snapshotNode.data.promptDocument = document;
       }
+      // 前后段文字已在提交阶段并入 promptDocument，且仅用于画布编辑；
+      // 不写入不可变运行快照，避免滚动更新或旧 Worker 校验快照指纹时误报损坏。
+      delete snapshotNode.data.videoPromptPrefix;
+      delete snapshotNode.data.videoPromptSuffix;
       if (node.data.manualOutput && node.id !== targetNodeId) {
         // 只改不可变执行快照；保存的生成配置保持原样，手动文本不会退回历史提示词。
         snapshotNode.data.mode = 'source';
