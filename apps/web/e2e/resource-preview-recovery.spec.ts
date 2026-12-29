@@ -1589,7 +1589,7 @@ test('PC 视频弹窗两次失败后，播放器手动重试重新授权而非�
   const before = await nodeSize(node);
   await page.clock.install();
   await page.clock.fastForward(65_000);
-  await node.hover();
+  // 从画面上缘直接打开，避免先悬停中央播放键触发独立的预授权。
   await openNodeMedia(node);
   const viewer = page.getByRole('dialog', { name: fixture.asset.name, exact: true });
   await expect(viewer.getByRole('alert')).toContainText('视频加载失败');

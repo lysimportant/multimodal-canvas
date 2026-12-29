@@ -1176,28 +1176,36 @@ test('节点操作改进：文本悬浮卡片随图标收缩并允许超出节�
   await page.goto(projectPath);
   const node = page.locator('.flow-generate-node');
   await expect(node.locator('pre')).toBeVisible();
-  await page.locator('.react-flow__controls-zoomout').click({ clickCount: 4 });
+  const zoomOut = page.getByRole('button', { name: '缩小画布', exact: true });
+  // 缩放以节点为中心逐次动画，等待每步生效再继续。
+  for (let step = 0; step < 8; step++) {
+    const width = (await node.boundingBox())!.width;
+    if (width < 180) break;
+    await zoomOut.click();
+    await expect.poll(async () => (await node.boundingBox())!.width).toBeLessThan(width * 0.9);
+  }
   await expect
     .poll(() => node.evaluate((element) => element.getBoundingClientRect().width))
     .toBeLessThan(180);
   await node.hover();
   const controls = node.locator('.flow-node-floating-controls');
   await expect(controls).toBeVisible();
-  await expect(controls.getByRole('button', { name: '重命名节点：预览验收节点' })).toBeVisible();
+  await expect(node.getByRole('button', { name: '编辑节点名称：预览验收节点' })).toBeVisible();
+  await expect(controls.getByRole('button', { name: '查看节点信息' })).toBeVisible();
   await expect(controls.locator('.flow-node-label')).toHaveCount(0);
   await expect(controls.locator('.flow-node-actions')).toHaveCount(0);
   const sizes = { node: await node.boundingBox(), controls: await controls.boundingBox() };
   expect(sizes.controls!.width).toBeGreaterThan(sizes.node!.width);
   await page.screenshot({ path: testInfo.outputPath('text-controls-zoomed-out.png') });
-  const beforeDrag = await node.boundingBox();
-  const handle = await controls.getByRole('button', { name: '拖动移动节点' }).boundingBox();
-  await page.mouse.move(handle!.x + handle!.width / 2, handle!.y + handle!.height / 2);
+  const beforeDrag = (await node.boundingBox())!;
+  // 从卡片下方空白处拖动，先越过 React Flow 的拖动阈值。
+  const start = { x: beforeDrag.x + 16, y: beforeDrag.y + beforeDrag.height - 22 };
+  await page.mouse.move(start.x, start.y);
   await page.mouse.down();
-  await page.mouse.move(handle!.x + handle!.width / 2 + 80, handle!.y + handle!.height / 2 + 40, {
-    steps: 6,
-  });
+  await page.mouse.move(start.x + 8, start.y);
+  await page.mouse.move(start.x + 88, start.y + 40, { steps: 12 });
   await page.mouse.up();
-  await expect.poll(async () => (await node.boundingBox())!.x - beforeDrag!.x).toBeGreaterThan(50);
+  await expect.poll(async () => (await node.boundingBox())!.x - beforeDrag.x).toBeGreaterThan(50);
 });
 
 for (const size of [
@@ -1248,7 +1256,7 @@ for (const size of [
     expect(bounds!.y).toBeGreaterThanOrEqual(0);
     expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(1441);
     expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(901);
-    const stageBounds = await dialog.locator('.artifact-preview-viewer-stage').boundingBox();
+    const stageBounds = await dialog.locator('.artifact-preview-image-content').boundingBox();
     expect(Math.abs(stageBounds!.width - imageBounds!.width)).toBeLessThan(2);
     expect(Math.abs(stageBounds!.height - imageBounds!.height)).toBeLessThan(2);
     await page.screenshot({
