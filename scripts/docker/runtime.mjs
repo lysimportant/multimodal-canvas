@@ -14,7 +14,7 @@ function configurationError(variable) {
   return error;
 }
 
-/** 使用已有的香港 OSS 私有桶和 S3 兼容 API，运行时不创建桶。 */
+/** 使用已有的香港 OSS 或 Cloudflare R2 私有桶和 S3 兼容 API，运行时不创建桶。 */
 function storageEnvironment(environment) {
   const storage = {};
   for (const name of ['S3_ENDPOINT', 'S3_BUCKET', 'S3_ACCESS_KEY', 'S3_SECRET_KEY']) {
@@ -23,10 +23,29 @@ function storageEnvironment(environment) {
     storage[name] = value;
   }
   const region = environment.S3_REGION || 'cn-hongkong';
-  if (region !== 'cn-hongkong') throw configurationError('S3_REGION');
-  if (
-    !/^https:\/\/s3\.oss-cn-hongkong(?:-internal)?\.aliyuncs\.com\/?$/i.test(storage.S3_ENDPOINT)
-  ) {
+  if (region !== 'cn-hongkong' && region !== 'auto') throw configurationError('S3_REGION');
+  const isHongKongEndpoint =
+    /^https:\/\/s3\.oss-cn-hongkong(?:-internal)?\.aliyuncs\.com\/?$/i.test(storage.S3_ENDPOINT);
+  let isR2Endpoint = false;
+  try {
+    const endpoint = new URL(storage.S3_ENDPOINT);
+    isR2Endpoint =
+      endpoint.protocol === 'https:' &&
+      endpoint.hostname.endsWith('.r2.cloudflarestorage.com') &&
+      endpoint.hostname.length > '.r2.cloudflarestorage.com'.length &&
+      !endpoint.username &&
+      !endpoint.password &&
+      !endpoint.port &&
+      !endpoint.search &&
+      !endpoint.hash &&
+      endpoint.pathname === '/';
+  } catch {
+    isR2Endpoint = false;
+  }
+  if (region === 'auto') {
+    if (isHongKongEndpoint) throw configurationError('S3_REGION');
+    if (!isR2Endpoint) throw configurationError('S3_ENDPOINT');
+  } else if (!isHongKongEndpoint) {
     throw configurationError('S3_ENDPOINT');
   }
   if (!/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(storage.S3_BUCKET)) {
@@ -37,7 +56,7 @@ function storageEnvironment(environment) {
   if ((environment.S3_UPLOAD_MODE || 'proxy') !== 'proxy') {
     throw configurationError('S3_UPLOAD_MODE');
   }
-  const downloadMode = environment.S3_DOWNLOAD_MODE || 'direct';
+  const downloadMode = environment.S3_DOWNLOAD_MODE || (region === 'auto' ? 'proxy' : 'direct');
   if (downloadMode !== 'direct' && downloadMode !== 'proxy') {
     throw configurationError('S3_DOWNLOAD_MODE');
   }

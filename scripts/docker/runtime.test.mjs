@@ -202,6 +202,62 @@ test('非香港地域和无效数据库连接分别报告对应字段', async (t
   );
 });
 
+test('Cloudflare R2 兼容主存储默认代理下载，并拒绝无效端点和错配地域', async (t) => {
+  const options = await fixture(t);
+  const r2Endpoint = 'https://synthetic-account.r2.cloudflarestorage.com';
+  const runtime = await runtimeEnvironment({
+    ...options,
+    environment: {
+      ...options.environment,
+      S3_REGION: 'auto',
+      S3_ENDPOINT: r2Endpoint,
+      S3_BUCKET: 'canvas',
+      OSS_VIDEO_ENABLED: 'true',
+      OSS_VIDEO_BUCKET: 'synthetic-replica',
+    },
+  });
+  assert.equal(runtime.S3_REGION, 'auto');
+  assert.equal(runtime.S3_ENDPOINT, r2Endpoint);
+  assert.equal(runtime.S3_BUCKET, 'canvas');
+  assert.equal(runtime.S3_UPLOAD_MODE, 'proxy');
+  assert.equal(runtime.S3_DOWNLOAD_MODE, 'proxy');
+  assert.equal(runtime.S3_PROVIDER_ENDPOINT, '');
+  assert.equal(runtime.AWS_REQUEST_CHECKSUM_CALCULATION, 'WHEN_REQUIRED');
+  assert.equal(runtime.AWS_RESPONSE_CHECKSUM_VALIDATION, 'WHEN_REQUIRED');
+
+  await assert.rejects(
+    runtimeEnvironment({
+      ...options,
+      environment: {
+        ...options.environment,
+        S3_REGION: 'cn-hongkong',
+        S3_ENDPOINT: r2Endpoint,
+      },
+    }),
+    { code: 'INVALID_RUNTIME_S3_ENDPOINT' },
+  );
+  for (const invalidEndpoint of [
+    'http://synthetic-account.r2.cloudflarestorage.com',
+    'https://.r2.cloudflarestorage.com',
+    'https://synthetic-account.r2.cloudflarestorage.com/canvas',
+    'https://synthetic-account.r2.cloudflarestorage.com?token=secret',
+    'https://secret:password@synthetic-account.r2.cloudflarestorage.com',
+    'https://synthetic-account.r2.cloudflarestorage.com:8443',
+  ]) {
+    await assert.rejects(
+      runtimeEnvironment({
+        ...options,
+        environment: {
+          ...options.environment,
+          S3_REGION: 'auto',
+          S3_ENDPOINT: invalidEndpoint,
+        },
+      }),
+      { code: 'INVALID_RUNTIME_S3_ENDPOINT' },
+    );
+  }
+});
+
 test('现有密钥格式损坏时拒绝启动且不生成新密钥', async (t) => {
   const options = await fixture(t);
   await writeFile(join(options.directory, 'runtime.json'), '{}');
