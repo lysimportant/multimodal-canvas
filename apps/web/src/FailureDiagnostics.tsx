@@ -192,6 +192,23 @@ export function isUnknownVideoSubmission(run: FailureDiagnosticsRun): boolean {
   );
 }
 
+function isLegacyInvalidVideoCreationResponse(error: string): boolean {
+  return (
+    /^(?:New API )?视频创建失败[（(]HTTP 520[）)]/i.test(error) &&
+    /\bfail_to_fetch_task\b/i.test(error) &&
+    /\binvalid response\b/i.test(error)
+  );
+}
+
+/** 历史错误文本只用于诊断，重新运行仍以服务端提供的状态为准。 */
+function hasUnconfirmedVideoSubmission(run: FailureDiagnosticsRun, error: string): boolean {
+  if (run.status !== 'failed' || run.result || error.includes(notSubmittedMarker)) return false;
+  return (
+    isUnknownVideoSubmission(run) ||
+    (!getFailureDiagnosticDetails(run).platformJobId && isLegacyInvalidVideoCreationResponse(error))
+  );
+}
+
 /**
  * 列出本次运行冻结的图片参考素材，按冻结顺序展示。
  * 节点后续改图不会改变这份历史快照，因此名称与版本都从快照读取。
@@ -217,8 +234,9 @@ export function getRunReferenceInputs(run: FailureDiagnosticsRun): RunReferenceI
 export function describeRunSendStatus(run: FailureDiagnosticsRun): string {
   const error = failureErrorText(run);
   if (error.includes(notSubmittedMarker)) return '未发送（提交前素材预检失败）';
-  if (run.providerJob) {
-    const providerJobId = shortProviderJobId(run);
+  if (hasUnconfirmedVideoSubmission(run, error)) return '受理情况未确认';
+  const providerJobId = shortProviderJobId(run);
+  if (providerJobId || run.providerJob) {
     return providerJobId ? `已提交（上游任务 '${providerJobId}'）` : '已提交（上游任务）';
   }
   if (run.result) return '已提交并返回结果';
@@ -234,6 +252,13 @@ export function classifyRunFailureStage(run: FailureDiagnosticsRun): string {
   const error = failureErrorText(run);
   if (error.includes('预检失败') || error.includes(notSubmittedMarker)) {
     return '素材公网可读性预检';
+  }
+  if (hasUnconfirmedVideoSubmission(run, error)) return '上游视频创建';
+  if (
+    isLegacyInvalidVideoCreationResponse(error) &&
+    getFailureDiagnosticDetails(run).platformJobId
+  ) {
+    return '上游生成任务';
   }
   if (/authentication|认证|401|api\s*密钥/i.test(error)) return '上游认证';
   if (/resolution|参数|invalid|400/i.test(error)) return '上游参数校验';
@@ -351,9 +376,7 @@ function archiveFailureStageLabel(stage: ArchiveFailureStage): string {
 }
 
 function shortProviderJobId(run: FailureDiagnosticsRun): string | undefined {
-  const providerJob = run.providerJob;
-  if (!providerJob) return undefined;
-  const rawId = firstString(providerJob.platformJobId, providerJob.id);
+  const rawId = firstString(getFailureDiagnosticDetails(run).platformJobId, run.providerJob?.id);
   const identifier = rawId ? sanitizeIdentifier(rawId) : undefined;
   return identifier ? identifier.slice(0, providerJobIdPreviewLength) : undefined;
 }
@@ -454,6 +477,7 @@ export function FailureDiagnostics({
   const canRetry = isTerminal && details.retryable !== false && Boolean(onRetry);
   const isRetrying = busy || retryBusy;
   const rootClassName = ['failure-diagnostics', className].filter(Boolean).join(' ');
+  const unconfirmedVideoSubmission = hasUnconfirmedVideoSubmission(run, failureErrorText(run));
 
   const sendStatus = isTerminal ? describeRunSendStatus(run) : undefined;
   const failureStage = isTerminal ? classifyRunFailureStage(run) : undefined;
@@ -694,11 +718,13 @@ export function FailureDiagnostics({
         </div>
       )}
 
-      {details.retryable === false && (
+      {(unconfirmedVideoSubmission || details.retryable === false) && (
         <Typography.Text type="danger" className="failure-diagnostics-hint">
-          {details.errorCode === 'UNSUPPORTED_INPUT_ROLE'
-            ? '当前模型不接受该输入端口，请检查节点连线，或改用支持此媒体输入的模型。'
-            : '服务端标记此任务不可重试，请检查模型和输入后重新运行。'}
+          {unconfirmedVideoSubmission
+            ? '请先核对原任务状态，确认后再决定是否重新提交。'
+            : details.errorCode === 'UNSUPPORTED_INPUT_ROLE'
+              ? '当前模型不接受该输入端口，请检查节点连线，或改用支持此媒体输入的模型。'
+              : '服务端标记此任务不可重试，请检查模型和输入后重新运行。'}
         </Typography.Text>
       )}
       {retryError && (

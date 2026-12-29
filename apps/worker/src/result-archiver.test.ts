@@ -12,11 +12,14 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import type { Readable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import type { PrismaClient } from '@prisma/client';
 import type { ProviderJob, RunResult, RunSnapshot } from '@multimodal-canvas/domain';
+import type { PutObjectCommand } from '@aws-sdk/client-s3';
 
 import {
+  createResultAssetArchiverFromEnvironment,
   createWorkerCnMediaMirror,
   createWorkerVideoMirror,
   describeArchiveFailureStage,
@@ -68,6 +71,246 @@ const providerJob: ProviderJob = {
   createdAt: '2026-08-26T00:00:00.000Z',
   updatedAt: '2026-08-26T00:00:00.000Z',
 };
+
+it('香港 OSS 主存储以写入凭据和虚拟主机发送普通文件流 PUT', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'canvas-oss-primary-'));
+  const path = join(directory, 'fixture.mp4');
+  const content = Buffer.from('synthetic file');
+  await writeFile(path, content);
+  vi.stubEnv('DATABASE_URL', 'postgresql://test:test@127.0.0.1:1/test');
+  vi.stubEnv('S3_BUCKET', 'canvas-fixture');
+  vi.stubEnv('S3_REGION', 'cn-hongkong');
+  vi.stubEnv('S3_ENDPOINT', 'https://s3.oss-cn-hongkong-internal.aliyuncs.com');
+  vi.stubEnv('S3_ACCESS_KEY', 'synthetic-write-key');
+  vi.stubEnv('S3_SECRET_KEY', 'synthetic-write-secret');
+  vi.stubEnv('OSS_VIDEO_READ_KEY', 'synthetic-read-key');
+  vi.stubEnv('OSS_VIDEO_ENABLED', 'false');
+  vi.stubEnv('OSS_CN_ENABLED', 'false');
+  vi.stubEnv('RESULT_MEDIA_CACHE_ROOT', undefined);
+  vi.stubEnv('RESULT_ASSET_ARCHIVE_DIR', directory);
+  vi.stubEnv('NEW_API_INTERNAL_BASE_URL', undefined);
+
+  const archive = vi
+    .spyOn(PrismaResultAssetArchiver.prototype, 'archive')
+    .mockImplementation(async function (this: PrismaResultAssetArchiver) {
+      expect(this['mediaKeyLayout']).toBe(true);
+      const store = this['blobStore'] as WorkerS3BlobStore;
+      const client = store['client'];
+      const handle = vi
+        .spyOn(client.config.requestHandler, 'handle')
+        .mockImplementation(async (request) => {
+          expect(request.hostname).toBe('canvas-fixture.s3.oss-cn-hongkong-internal.aliyuncs.com');
+          expect(request.path).toBe('/fixtures/video.mp4');
+          expect(request.headers.authorization).toContain('Credential=synthetic-write-key/');
+          expect(request.headers['content-length']).toBe(String(content.length));
+          expect(request.headers['content-encoding']).toBeUndefined();
+          expect(request.headers['x-amz-trailer']).toBeUndefined();
+          const chunks: Buffer[] = [];
+          for await (const chunk of request.body as Readable) chunks.push(Buffer.from(chunk));
+          expect(Buffer.concat(chunks)).toEqual(content);
+          return { response: { statusCode: 200, headers: {} } };
+        });
+      try {
+        await store.putFile('fixtures/video.mp4', path, content.length, 'video/mp4');
+        expect(handle).toHaveBeenCalledOnce();
+      } finally {
+        client.destroy();
+      }
+      return undefined;
+    });
+  let close: (() => Promise<void>) | undefined;
+  try {
+    const factory = createResultAssetArchiverFromEnvironment();
+    close = factory.close;
+    expect(factory.resultArchiver).toBeDefined();
+    await factory.resultArchiver?.({ runId: 'synthetic', snapshot, result, providerJob });
+    expect(archive).toHaveBeenCalledOnce();
+  } finally {
+    await close?.();
+    archive.mockRestore();
+    vi.unstubAllEnvs();
+    await unlink(path);
+    await rmdir(directory);
+  }
+});
+
+describe('OSS 视频文件流上传', () => {
+  it('持续推进时可以超过基础预算并保留完整请求体', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'canvas-oss-video-progress-'));
+    const path = join(directory, 'video.mp4');
+    const content = Buffer.alloc(512 * 1024, 23);
+    await writeFile(path, content);
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const fixedTimeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation((duration) => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), duration);
+      return controller.signal;
+    });
+    const store = new WorkerS3BlobStore('mirror-test', { mirrorUpload: true, timeoutMs: 1000 });
+    const send = vi.spyOn(store['client'], 'send').mockImplementation(async (request, options) => {
+      const command = request as PutObjectCommand;
+      const { abortSignal } = options as { abortSignal: AbortSignal };
+      const received: Buffer[] = [];
+      for await (const chunk of command.input.Body as Readable) {
+        received.push(chunk);
+        await vi.advanceTimersByTimeAsync(300);
+        abortSignal.throwIfAborted();
+      }
+      expect(command.input.ContentLength).toBe(content.byteLength);
+      expect(Buffer.concat(received)).toEqual(content);
+      return {};
+    });
+    try {
+      const elapsed = Date.now();
+      await store.putFile('video', path, content.byteLength, 'video/mp4');
+      expect(Date.now() - elapsed).toBeGreaterThan(1000);
+      expect(send).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      fixedTimeout.mockRestore();
+      vi.useRealTimers();
+      await unlink(path);
+      await rmdir(directory);
+    }
+  });
+
+  it('在副本停滞后关闭请求与文件，并保留已归档的主结果', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'canvas-oss-video-stall-'));
+    const content = Buffer.alloc(512 * 1024, 41);
+    let receivedBytes = 0;
+    const server = createServer((request) => {
+      request.on('data', (chunk) => (receivedBytes += chunk.byteLength));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('test server did not bind');
+    const mediaMirror = new WorkerS3BlobStore('mirror-test', {
+      endpoint: `http://127.0.0.1:${address.port}`,
+      forcePathStyle: true,
+      accessKeyId: 'synthetic-test-user',
+      secretAccessKey: 'synthetic-test-secret',
+      mirrorUpload: true,
+      timeoutMs: 350,
+    });
+    const send = vi.spyOn(mediaMirror['client'], 'send');
+    const blobStore = createBlobStore();
+    const state = statefulPrisma();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const archiver = new PrismaResultAssetArchiver(state.prisma, {
+      archiveDirectory: directory,
+      backgroundVideoPostProcess: true,
+      blobStore,
+      mediaMirror,
+      fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(
+        new Response(content, {
+          headers: { 'content-type': 'video/mp4', 'content-length': String(content.byteLength) },
+        }),
+      ),
+    });
+    try {
+      const archived = await archiver.archive({
+        runId: 'video-async-mirror-stalled',
+        snapshot,
+        providerJob,
+        result: { ...result, mediaType: 'video' },
+        archiveInput: {
+          mediaType: 'video',
+          mimeType: 'video/mp4',
+          contentUrl: 'https://cdn.example/video.mp4',
+        },
+      });
+      expect(archived?.assetId).toBeTruthy();
+      expect(archived?.metadata).not.toHaveProperty('mediaMirror');
+      await archiver.waitForBackgroundTasks();
+      expect(send).toHaveBeenCalledOnce();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('上传无进展超时'));
+      const body = (send.mock.calls[0]?.[0] as PutObjectCommand).input.Body as Readable;
+      expect(body.destroyed).toBe(true);
+      expect(receivedBytes).toBe(content.byteLength);
+      expect(await readdir(directory)).toEqual([]);
+      expect(blobStore.puts).toHaveLength(1);
+      expect(blobStore.puts[0]?.content.equals(content)).toBe(true);
+      expect(blobStore.puts[0]?.contentType).toBe('video/mp4');
+      expect(blobStore.deletes).toEqual([]);
+      expect(state.transactions).toBe(1);
+    } finally {
+      await archiver.waitForBackgroundTasks();
+      mediaMirror['client'].destroy();
+      const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+      server.closeAllConnections();
+      await closed;
+      warn.mockRestore();
+      await rmdir(directory);
+    }
+  });
+
+  it.each([
+    { mirrorUpload: false, contentType: 'video/mp4' },
+    { mirrorUpload: true, contentType: 'image/png' },
+  ])('维持原超时和文件流参数：$mirrorUpload / $contentType', async (options) => {
+    const directory = await mkdtemp(join(tmpdir(), 'canvas-s3-file-budget-'));
+    const path = join(directory, 'asset');
+    const content = Buffer.from('synthetic content');
+    await writeFile(path, content);
+    const store = new WorkerS3BlobStore('file-test', { mirrorUpload: options.mirrorUpload });
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    vi.spyOn(store['client'], 'send').mockImplementation(async (request) => {
+      const command = request as PutObjectCommand;
+      const received: Buffer[] = [];
+      for await (const chunk of command.input.Body as Readable) received.push(chunk);
+      expect(Buffer.concat(received)).toEqual(content);
+      return {};
+    });
+    try {
+      await store.putFile('asset', path, content.byteLength, options.contentType);
+      expect(timeout.mock.calls).toEqual([[300_000]]);
+    } finally {
+      timeout.mockRestore();
+      await unlink(path);
+      await rmdir(directory);
+    }
+  });
+
+  it('两次传输共用有上限的总预算，每次使用独立请求体', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'canvas-oss-video-budget-'));
+    const path = join(directory, 'video.mp4');
+    await writeFile(path, Buffer.alloc(512 * 1024, 57));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const store = new WorkerS3BlobStore('mirror-test', { mirrorUpload: true, timeoutMs: 120_000 });
+    const attempts: Array<{ body: Readable; signal: AbortSignal }> = [];
+    const send = vi.spyOn(store['client'], 'send').mockImplementation(async (request, options) => {
+      const body = (request as PutObjectCommand).input.Body as Readable;
+      const { abortSignal: signal } = options as { abortSignal: AbortSignal };
+      attempts.push({ body, signal });
+      if (attempts.length === 1) {
+        await vi.advanceTimersByTimeAsync(60_000);
+        throw Object.assign(new Error('reset'), { code: 'ECONNRESET' });
+      }
+      expect(attempts[0]?.body.destroyed).toBe(true);
+      for await (const _chunk of body) {
+        await vi.advanceTimersByTimeAsync(115_000);
+        signal.throwIfAborted();
+      }
+      return {};
+    });
+    try {
+      const declaredSize = 128 * 1024 * 1024;
+      await expect(store.putFile('video', path, declaredSize, 'video/mp4')).rejects.toMatchObject({
+        name: 'ResultStorageTimeoutError',
+        message: '对象存储上传超时（900000 毫秒）',
+      });
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(attempts[0]?.signal).toBe(attempts[1]?.signal);
+      expect(attempts[0]?.body).not.toBe(attempts[1]?.body);
+      expect(attempts[1]?.body.destroyed).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      await unlink(path);
+      await rmdir(directory);
+    }
+  });
+});
 
 describe('PrismaResultAssetArchiver', () => {
   it('rejects DNS rebinding at the actual socket lookup without connecting to loopback', async () => {
@@ -546,12 +789,49 @@ describe('PrismaResultAssetArchiver', () => {
     };
 
     const first = await archiver.archive(input);
-    const replay = await archiver.archive(input);
+    const replay = await new PrismaResultAssetArchiver(prisma, {
+      blobStore: blob,
+      mediaKeyLayout: true,
+    }).archive(input);
 
     expect(replay).toEqual(first);
     expect(state.transactions).toBe(1);
     expect(blob.puts).toHaveLength(1);
   });
+
+  it.each([
+    ['image', 'image/png', 'picture'],
+    ['video', 'video/mp4', 'video'],
+    ['audio', 'audio/wav', 'audio'],
+    ['text', 'text/plain', 'text'],
+  ] as const)(
+    'uses the %s media directory for new results and replays across layouts',
+    async (mediaType, mimeType, directory) => {
+      const blob = createBlobStore();
+      const state = statefulPrisma();
+      const options = { blobStore: blob, keyPrefix: '/fixture/assets/' };
+      const request = {
+        runId: 'media-layout',
+        snapshot,
+        providerJob,
+        result: { ...result, mediaType },
+        archiveInput: { mediaType, mimeType, content: Buffer.from('synthetic result') },
+      };
+
+      const archived = await new PrismaResultAssetArchiver(state.prisma, {
+        ...options,
+        mediaKeyLayout: true,
+      }).archive(request);
+      const replay = await new PrismaResultAssetArchiver(state.prisma, options).archive(request);
+
+      expect(archived?.assetId).toBeTruthy();
+      expect(replay).toEqual(archived);
+      expect(state.transactions).toBe(1);
+      expect(blob.puts.map(({ key }) => key)).toEqual([
+        `fixture/assets/${directory}/${archived?.assetId}/v1-${archived?.sha256}`,
+      ]);
+    },
+  );
 
   it('reuses archived generated asset idempotently without enforcing expiration metadata', async () => {
     const blob = createBlobStore();
@@ -1345,6 +1625,7 @@ describe('PrismaResultAssetArchiver', () => {
     };
     const archiver = new PrismaResultAssetArchiver(prisma, {
       blobStore: blob,
+      mediaKeyLayout: true,
       metadataExtractor: new WorkerFfprobeMediaMetadataExtractor({ runner: ffprobeRunner }),
       derivativeGenerator: {
         generate: vi.fn(async () => [
@@ -1395,10 +1676,11 @@ describe('PrismaResultAssetArchiver', () => {
       metadata: { derivatives: { poster: { mimeType: 'image/jpeg' }, preview: expectedPreview } },
     });
     expect(blob.puts[0]?.content.equals(source)).toBe(true);
+    const key = `assets/video/${archived?.assetId}/v1-${archived?.sha256}`;
     expect(blob.puts.map(({ key }) => key)).toEqual([
-      expect.stringMatching(/\/v1-[a-f0-9]+$/),
-      expect.stringMatching(/\.derivatives\/poster$/),
-      expect.stringMatching(/\.derivatives\/preview$/),
+      key,
+      `${key}.derivatives/poster`,
+      `${key}.derivatives/preview`,
     ]);
     expect(blob.puts[2]).toMatchObject({
       content: previewContent,
@@ -1464,6 +1746,85 @@ describe('PrismaResultAssetArchiver', () => {
     expect(blob.puts[0]?.content.equals(source)).toBe(true);
   });
 
+  it('lets encoding overlap a failing original write without publishing a preview', async () => {
+    const blob = createBlobStore();
+    const state = statefulPrisma();
+    const videoBytes = Buffer.from('synthetic-streamed-video');
+    let releasePreview!: () => void;
+    const previewGate = new Promise<void>((resolve) => {
+      releasePreview = resolve;
+    });
+    let releaseUpload!: () => void;
+    const uploadGate = new Promise<void>((resolve) => {
+      releaseUpload = resolve;
+    });
+    let uploadedSource = '';
+    let previewSource = '';
+    let previewBytes: Buffer | undefined;
+    blob.putFile = vi.fn(async (_key, filePath) => {
+      uploadedSource = filePath;
+      await uploadGate;
+      throw new Error('synthetic original write failure');
+    });
+    const fetchImpl = vi.fn(
+      async () => new Response(videoBytes, { headers: { 'content-type': 'video/mp4' } }),
+    );
+    const archiver = new PrismaResultAssetArchiver(state.prisma, {
+      blobStore: blob,
+      fetchImpl,
+      backgroundVideoPostProcess: true,
+      metadataExtractor: {
+        extract: vi.fn(async () => ({})),
+        extractWithVideoPreviewProbe: vi.fn(async () => ({
+          metadata: {},
+          videoProbe: { durationSeconds: 20, width: 1280, height: 720, audioStreamCount: 0 },
+        })),
+      },
+      videoPreviewGenerator: {
+        generate: vi.fn(async ({ filePath }) => {
+          previewSource = filePath ?? '';
+          await previewGate;
+          previewBytes = await readFile(previewSource);
+          return { mimeType: 'video/mp4' as const, content: Buffer.from('synthetic-preview') };
+        }),
+      },
+    });
+
+    const archived = archiver.archive({
+      runId: 'original-write-failed',
+      snapshot,
+      providerJob,
+      result: { ...result, mediaType: 'video' },
+      archiveInput: {
+        mediaType: 'video',
+        mimeType: 'video/mp4',
+        contentUrl: 'https://fixture.example/video.mp4',
+      },
+    });
+    const outcome = archived.catch((error: unknown) => error);
+    try {
+      await vi.waitFor(() => {
+        expect(uploadedSource).toBeTruthy();
+        expect(previewSource).toBe(uploadedSource);
+      });
+      releaseUpload();
+      expect(await readFile(previewSource)).toEqual(videoBytes);
+      expect(state.transactions).toBe(0);
+    } finally {
+      releaseUpload();
+      releasePreview();
+      await outcome;
+    }
+
+    await expect(archived).rejects.toThrow('synthetic original write failure');
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(previewBytes).toEqual(videoBytes);
+    expect(state.transactions).toBe(0);
+    expect(blob.puts).toEqual([]);
+    expect(blob.deletes).toEqual([expect.stringMatching(/\/v1-[a-f0-9]+$/)]);
+    await expect(access(previewSource)).rejects.toThrow();
+  });
+
   it('reuses the archived preview on an idempotent archive retry', async () => {
     const blob = createBlobStore();
     const source = Buffer.from('synthetic-video');
@@ -1523,9 +1884,13 @@ describe('PrismaResultAssetArchiver', () => {
     ]);
   });
 
-  it.each(['videoMirror', 'mediaMirror'] as const)(
-    'keeps R2 usable on %s failure and never trusts provider mirror flags',
-    async (mirrorField) => {
+  it.each([
+    ['videoMirror', 'video', 'video/mp4'],
+    ['mediaMirror', 'video', 'video/mp4'],
+    ['videoMirror', 'image', 'image/png'],
+  ] as const)(
+    'keeps the primary object usable on %s %s failure and ignores provider mirror flags',
+    async (mirrorField, mediaType, mimeType) => {
       expect(createWorkerVideoMirror({})).toBeUndefined();
       expect(() => createWorkerVideoMirror({ OSS_VIDEO_ENABLED: 'true' })).toThrow('香港视频副本');
       const blob = createBlobStore();
@@ -1539,15 +1904,16 @@ describe('PrismaResultAssetArchiver', () => {
         runId: 'video-fallback',
         snapshot,
         providerJob,
-        result: { ...result, mediaType: 'video' },
+        result: { ...result, mediaType },
         archiveInput: {
-          mediaType: 'video',
-          mimeType: 'video/mp4',
-          content: Buffer.from('synthetic-video'),
-          metadata: { videoMirror: 'hk-v1', mediaMirror: 'cn-hangzhou-v1' },
+          mediaType,
+          mimeType,
+          content: Buffer.from(`synthetic-${mediaType}`),
+          metadata: { imageMirror: 'hk-v1', videoMirror: 'hk-v1', mediaMirror: 'cn-hangzhou-v1' },
         },
       });
       expect(archived?.assetId).toBeTruthy();
+      expect(archived?.metadata?.imageMirror).toBeUndefined();
       expect(archived?.metadata?.videoMirror).toBeUndefined();
       expect(archived?.metadata?.mediaMirror).toBeUndefined();
       expect(put).toHaveBeenCalledOnce();
@@ -1723,60 +2089,116 @@ describe('PrismaResultAssetArchiver', () => {
     await expect(access(capturedTempPath)).rejects.toThrow();
   });
 
-  it('杭州图片副本在后台完成，若资产已归档则按相同对象键清理', async () => {
-    const blob = createBlobStore();
-    const mediaMirror = createBlobStore();
-    let releaseMirror!: () => void;
-    const mirrorGate = new Promise<void>((resolve) => {
-      releaseMirror = resolve;
-    });
-    const put = vi.spyOn(mediaMirror, 'put').mockReturnValueOnce(mirrorGate);
-    const updateAsset = vi.fn().mockResolvedValue({ count: 0 });
-    const updateVersion = vi.fn();
-    const prisma = {
-      asset: { findUnique: async () => null },
-      async $transaction(callback: (transaction: unknown) => Promise<unknown>) {
-        return callback({
-          asset: {
-            create: async () => undefined,
-            findUnique: async () => ({ metadata: {}, archivedAt: null }),
-            updateMany: updateAsset,
+  it.each([
+    ['mediaMirror', 'mediaMirror', 'cn-hangzhou-v1', 'canvas-cn', false],
+    ['videoMirror', 'imageMirror', 'hk-v1', 'assets', false],
+    ['videoMirror', 'imageMirror', 'hk-v1', 'assets', true],
+  ] as const)(
+    '图片副本在后台提交或清理（%s / %s / %s / %s / %s）',
+    async (option, markerField, marker, prefix, active) => {
+      const blob = createBlobStore();
+      const mirror = createBlobStore();
+      let releaseMirror!: () => void;
+      const mirrorGate = new Promise<void>((resolve) => {
+        releaseMirror = resolve;
+      });
+      const put = vi.spyOn(mirror, 'put').mockReturnValueOnce(mirrorGate);
+      const updateAsset = vi.fn().mockResolvedValue({ count: active ? 1 : 0 });
+      const updateVersion = vi.fn();
+      const prisma = {
+        asset: { findUnique: async () => null },
+        async $transaction(callback: (transaction: unknown) => Promise<unknown>) {
+          return callback({
+            asset: {
+              create: async () => undefined,
+              findUnique: async () => ({ metadata: {}, archivedAt: null }),
+              updateMany: updateAsset,
+            },
+            assetVersion: { create: async () => undefined, updateMany: updateVersion },
+          });
+        },
+      } as unknown as PrismaClient;
+      const archiver = new PrismaResultAssetArchiver(prisma, {
+        blobStore: blob,
+        [option]: mirror,
+        backgroundVideoPostProcess: true,
+      });
+      const content = Buffer.from('synthetic-image');
+      try {
+        const archived = await archiver.archive({
+          runId: `${markerField}-image-background`,
+          snapshot,
+          providerJob,
+          result: { ...result, mediaType: 'image' },
+          archiveInput: {
+            mediaType: 'image',
+            mimeType: 'image/png',
+            content,
+            metadata: { imageMirror: 'hk-v1' },
           },
-          assetVersion: { create: async () => undefined, updateMany: updateVersion },
         });
-      },
-    } as unknown as PrismaClient;
-    const archiver = new PrismaResultAssetArchiver(prisma, {
-      blobStore: blob,
-      mediaMirror,
-      backgroundVideoPostProcess: true,
+        expect(archived?.metadata).not.toHaveProperty(markerField);
+        expect(archived?.metadata).not.toHaveProperty('imageMirror');
+        const expectedKey = `${prefix}/${archived?.assetId}/v1-${archived?.sha256}`;
+        expect(blob.puts).toHaveLength(1);
+        expect(put).toHaveBeenCalledExactlyOnceWith(expectedKey, content, 'image/png');
+        expect(updateAsset).not.toHaveBeenCalled();
+        releaseMirror();
+        await archiver.waitForBackgroundTasks();
+        expect(updateAsset).toHaveBeenCalledExactlyOnceWith({
+          where: { id: archived?.assetId, archivedAt: null },
+          data: { metadata: { [markerField]: marker } },
+        });
+        if (active) {
+          expect(updateVersion).toHaveBeenCalledExactlyOnceWith({
+            where: { assetId: archived?.assetId, version: 1 },
+            data: { metadata: { [markerField]: marker } },
+          });
+        } else {
+          expect(updateVersion).not.toHaveBeenCalled();
+        }
+        expect(mirror.deletes).toEqual(active ? [] : [expectedKey]);
+        expect(blob.deletes).toEqual([]);
+      } finally {
+        releaseMirror();
+        await archiver.waitForBackgroundTasks();
+      }
+    },
+  );
+
+  it.each([
+    ['image/png', true],
+    ['image/svg+xml', false],
+    ['application/octet-stream', false],
+  ] as const)('香港图片原件按 MIME 选择副本（%s）', async (mimeType, mirrored) => {
+    const blobStore = createBlobStore();
+    const videoMirror = createBlobStore();
+    const archiver = new PrismaResultAssetArchiver(statefulPrisma().prisma, {
+      blobStore,
+      videoMirror,
+      keyPrefix: 'storage-test',
     });
     const content = Buffer.from('synthetic-image');
-    try {
-      const archived = await archiver.archive({
-        runId: 'cn-mirror-image-background',
-        snapshot,
-        providerJob,
-        result: { ...result, mediaType: 'image' },
-        archiveInput: { mediaType: 'image', mimeType: 'image/png', content },
-      });
-      expect(archived?.metadata).not.toHaveProperty('mediaMirror');
-      const expectedKey = `canvas-cn/${archived?.assetId}/v1-${archived?.sha256}`;
-      expect(put).toHaveBeenCalledExactlyOnceWith(expectedKey, content, 'image/png');
-      expect(updateAsset).not.toHaveBeenCalled();
-      releaseMirror();
-      await archiver.waitForBackgroundTasks();
-      expect(updateAsset).toHaveBeenCalledExactlyOnceWith({
-        where: { id: archived?.assetId, archivedAt: null },
-        data: { metadata: { mediaMirror: 'cn-hangzhou-v1' } },
-      });
-      expect(updateVersion).not.toHaveBeenCalled();
-      expect(mediaMirror.deletes).toEqual([expectedKey]);
-      expect(blob.deletes).toEqual([]);
-    } finally {
-      releaseMirror();
-      await archiver.waitForBackgroundTasks();
-    }
+    const input = {
+      runId: 'hk-mirror-image',
+      snapshot,
+      providerJob,
+      result: { ...result, mediaType: 'image' as const },
+      archiveInput: {
+        mediaType: 'image' as const,
+        mimeType,
+        content,
+        metadata: { imageMirror: 'hk-v1', videoMirror: 'hk-v1', mediaMirror: 'cn-hangzhou-v1' },
+      },
+    };
+    const archived = await archiver.archive(input);
+    expect(archived?.metadata?.imageMirror).toBe(mirrored ? 'hk-v1' : undefined);
+    expect(archived?.metadata?.videoMirror).toBeUndefined();
+    expect(archived?.metadata?.mediaMirror).toBeUndefined();
+    expect(await archiver.archive(input)).toEqual(archived);
+    const key = `storage-test/${archived?.assetId}/v1-${archived?.sha256}`;
+    expect(blobStore.puts).toEqual([{ key, content, contentType: mimeType }]);
+    expect(videoMirror.puts).toEqual(mirrored ? blobStore.puts : []);
   });
 
   it.each([
@@ -1790,7 +2212,7 @@ describe('PrismaResultAssetArchiver', () => {
     const videoMirror = createBlobStore();
     const archiver = new PrismaResultAssetArchiver(statefulPrisma().prisma, {
       blobStore: blob,
-      keyPrefix: 'r2-test',
+      keyPrefix: 'storage-test',
       mediaMirror,
       videoMirror,
     });
@@ -1804,16 +2226,17 @@ describe('PrismaResultAssetArchiver', () => {
         mediaType,
         mimeType,
         content,
-        metadata: { videoMirror: 'hk-v1', mediaMirror: 'cn-hangzhou-v1' },
+        metadata: { imageMirror: 'hk-v1', videoMirror: 'hk-v1', mediaMirror: 'cn-hangzhou-v1' },
       },
     };
     const archived = await archiver.archive(request);
+    expect(archived?.metadata?.imageMirror).toBeUndefined();
     expect(archived?.metadata?.videoMirror).toBeUndefined();
     expect(archived?.metadata?.mediaMirror).toBe(mirrored ? 'cn-hangzhou-v1' : undefined);
     expect(await archiver.archive(request)).toEqual(archived);
     expect(blob.puts).toEqual([
       {
-        key: `r2-test/${archived?.assetId}/v1-${archived?.sha256}`,
+        key: `storage-test/${archived?.assetId}/v1-${archived?.sha256}`,
         content,
         contentType: mimeType,
       },

@@ -447,6 +447,7 @@ describe('worker provider job boundary', () => {
       sanitizeProviderJobPayload({
         contract: 'newapi-video-v1',
         phase: 'completed',
+        videoProgress: { stage: 'queued', percent: 0, url: 'https://signed.example/private' },
         newApiRequestId: 'original-newapi-request',
         pollRequestId: 'poll-request',
         pollNewApiRequestId: 'poll-newapi-request',
@@ -477,6 +478,7 @@ describe('worker provider job boundary', () => {
     ).toEqual({
       contract: 'newapi-video-v1',
       phase: 'completed',
+      videoProgress: { stage: 'queued', percent: 0 },
       newApiRequestId: 'original-newapi-request',
       pollRequestId: 'poll-request',
       pollNewApiRequestId: 'poll-newapi-request',
@@ -625,9 +627,27 @@ describe('worker provider job boundary', () => {
     expect(providerRequests[0]?.snapshot).not.toHaveProperty('nodeCredentialReferences');
   });
 
+  it('only accepts known video stages and finite numeric percentages in range', () => {
+    expect(
+      sanitizeProviderJobPayload({ videoProgress: { stage: 'unknown', percent: 0 } }),
+    ).toBeUndefined();
+    for (const percent of [undefined, null, '10', NaN, Infinity, -1, 101]) {
+      expect(sanitizeProviderJobPayload({ videoProgress: { stage: 'running', percent } })).toEqual({
+        videoProgress: { stage: 'running' },
+      });
+    }
+    expect(
+      sanitizeProviderJobPayload({ videoProgress: { stage: 'running', percent: 40.5 } }),
+    ).toEqual({ videoProgress: { stage: 'running', percent: 40.5 } });
+    expect(sanitizeProviderJobPayload({ phase: 'polling', progress: 80 })).toEqual({
+      phase: 'polling',
+      progress: 80,
+    });
+  });
+
   it('routes video runs to the async provider and preserves its job identity', async () => {
     const databaseRunId = '123e4567-e89b-12d3-a456-426614174000';
-    const progressUpdates: Array<{ progress: number }> = [];
+    const progressUpdates: Array<{ status: string; progress: number }> = [];
     const providerJobs: Array<Record<string, unknown>> = [];
     const providerRequests: Array<Record<string, unknown>> = [];
     const usage: Array<Record<string, unknown>> = [];
@@ -635,17 +655,77 @@ describe('worker provider job boundary', () => {
     const standardExecute = vi.fn();
     const videoExecute = vi.fn(async (request) => {
       providerRequests.push(request as unknown as Record<string, unknown>);
+      expect(request.providerJob?.progress).toBe(0);
+      expect(progressUpdates).toEqual([
+        expect.objectContaining({ status: 'preparing', progress: 0 }),
+        expect.objectContaining({ status: 'running', progress: 0 }),
+        expect.objectContaining({ status: 'processing', progress: 0 }),
+      ]);
+      await request.onProviderJob?.({
+        provider: 'newapi',
+        status: 'queued',
+        progress: 0,
+        payload: { contract: 'newapi-video-v1', phase: 'submitting' },
+      });
+      expect(providerJobs.at(-1)).toMatchObject({ status: 'queued', progress: 0 });
+      expect(providerJobs.at(-1)).not.toHaveProperty('payload.videoProgress');
+      expect(progressUpdates.at(-1)?.progress).toBe(0);
       await request.onProviderJob?.({
         provider: 'newapi',
         platformJobId: 'platform-video-1',
         status: 'submitted',
         progress: 5,
-        payload: { contract: 'newapi-video-v1', phase: 'submitted' },
+        payload: {
+          contract: 'newapi-video-v1',
+          phase: 'submitted',
+          videoProgress: { stage: 'submitted' },
+        },
       });
+      expect(providerJobs.at(-1)).toMatchObject({ status: 'submitted', progress: 5 });
+      expect(progressUpdates.at(-1)?.progress).toBe(5);
       const { reportProgress } = request;
       await reportProgress?.(5);
       await reportProgress?.(55);
+      expect(providerJobs.at(-1)?.progress).toBe(55);
+      expect(providerJobs.at(-1)).toHaveProperty('payload.videoProgress', { stage: 'submitted' });
+      await request.onProviderJob?.({
+        provider: 'newapi',
+        platformJobId: 'platform-video-1',
+        status: 'running',
+        progress: 80,
+        payload: {
+          contract: 'newapi-video-v1',
+          phase: 'polling',
+          videoProgress: { stage: 'running', percent: 80 },
+        },
+      });
+      await reportProgress?.(80);
+      expect(providerJobs.at(-1)?.progress).toBe(80);
+      expect(progressUpdates.at(-1)?.progress).toBe(80);
+      for (const videoProgress of [
+        { stage: 'running', percent: 35 },
+        { stage: 'running' },
+        { stage: 'queued', percent: 0 },
+        { stage: 'running', percent: 0 },
+        { stage: 'completed' },
+      ]) {
+        const previousUpdates = progressUpdates.length;
+        await request.onProviderJob?.({
+          provider: 'newapi',
+          platformJobId: 'platform-video-1',
+          status: 'running',
+          progress: videoProgress.percent,
+          payload: {
+            videoProgress: { ...videoProgress, privateUrl: 'https://signed.example/private' },
+          },
+        });
+        expect(providerJobs.at(-1)).toHaveProperty('payload.videoProgress', videoProgress);
+        expect(job.data.providerJob).toHaveProperty('payload.videoProgress', videoProgress);
+        expect(progressUpdates).toHaveLength(previousUpdates + 1);
+        expect(progressUpdates.at(-1)).toMatchObject({ status: 'processing', progress: 80 });
+      }
       await reportProgress?.(100);
+      expect(providerJobs.at(-1)).toHaveProperty('payload.videoProgress', { stage: 'completed' });
       return {
         result: {
           provider: 'newapi',
@@ -716,7 +796,7 @@ describe('worker provider job boundary', () => {
       },
       async updateProgress(progress) {
         if (progress && typeof progress === 'object' && 'progress' in progress) {
-          progressUpdates.push(progress as { progress: number });
+          progressUpdates.push(progress as (typeof progressUpdates)[number]);
         }
       },
     };
@@ -737,6 +817,8 @@ describe('worker provider job boundary', () => {
         },
       },
       resultArchiver: async (input) => {
+        expect(progressUpdates.at(-1)).toMatchObject({ progress: 99 });
+        expect(providerJobs.at(-1)?.progress).toBe(99);
         archiveCalls.push(input as unknown as Record<string, unknown>);
         return { assetId: 'asset-video', version: 1, mimeType: 'video/mp4' };
       },
@@ -752,9 +834,10 @@ describe('worker provider job boundary', () => {
         provider: 'newapi',
       },
     });
-    expect(progressUpdates.map((entry) => entry.progress)).toEqual(
-      expect.arrayContaining([10, 45, 80, 81, 90, 99]),
-    );
+    expect(progressUpdates.map((entry) => entry.progress)).toEqual([
+      0, 0, 0, 5, 55, 80, 80, 80, 80, 80, 80, 99, 99, 99,
+    ]);
+    expect(progressUpdates.every((entry) => entry.status !== 'succeeded')).toBe(true);
     expect(archiveCalls[0]).toMatchObject({
       providerJob: { platformJobId: 'platform-video-1' },
       output: { mediaType: 'video', kind: 'url' },
@@ -767,6 +850,7 @@ describe('worker provider job boundary', () => {
       platformJobId: 'platform-video-1',
       status: 'succeeded',
       progress: 100,
+      payload: { videoProgress: { stage: 'completed' } },
     });
     expect(job.data.providerJob).toMatchObject({
       platformJobId: 'platform-video-1',
@@ -775,6 +859,7 @@ describe('worker provider job boundary', () => {
     expect(usage).toEqual([]);
     expect(processed).toMatchObject({
       status: 'succeeded',
+      progress: 100,
       providerJob: { platformJobId: 'platform-video-1' },
       result: { asset: { assetId: 'asset-video' } },
     });
@@ -910,6 +995,7 @@ describe('worker provider job boundary', () => {
   it('recovers a predecessor platform task for retries before provider execution', async () => {
     const runId = '123e4567-e89b-12d3-a456-426614174010';
     const predecessorRunId = '123e4567-e89b-12d3-a456-426614174011';
+    const progressUpdates: number[] = [];
     const retrySnapshot = {
       projectId: runId,
       canvasRevision: 2,
@@ -944,7 +1030,11 @@ describe('worker provider job boundary', () => {
       async updateData(data) {
         this.data = data;
       },
-      async updateProgress() {},
+      async updateProgress(progress) {
+        if (progress && typeof progress === 'object' && 'progress' in progress) {
+          progressUpdates.push(progress.progress as number);
+        }
+      },
     };
     bullmqState.job = job;
     const recovered = {
@@ -967,6 +1057,15 @@ describe('worker provider job boundary', () => {
       videoProvider: {
         async execute(request) {
           providerRequests.push(request as unknown as Record<string, unknown>);
+          expect(request.providerJob?.progress).toBe(86);
+          expect(request.providerJob?.payload).not.toHaveProperty('videoProgress');
+          expect(progressUpdates).toEqual([86, 86, 86]);
+          await request.reportProgress?.(40);
+          expect(progressUpdates.at(-1)).toBe(86);
+          await request.reportProgress?.(92);
+          expect(progressUpdates.at(-1)).toBe(92);
+          await request.reportProgress?.(100);
+          expect(progressUpdates.at(-1)).toBe(99);
           return {
             result: {
               provider: 'newapi',
@@ -999,7 +1098,12 @@ describe('worker provider job boundary', () => {
       }),
     });
 
-    await bullmqState.processor?.(job);
+    await expect(bullmqState.processor?.(job)).resolves.toMatchObject({
+      status: 'succeeded',
+      progress: 100,
+    });
+    expect(progressUpdates.every((progress) => progress < 100)).toBe(true);
+    expect(job.data.providerJob).not.toHaveProperty('payload.videoProgress');
 
     expect(findProviderJobByRunId).toHaveBeenCalledWith(predecessorRunId);
     expect(providerRequests[0]).toMatchObject({

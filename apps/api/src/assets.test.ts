@@ -8,6 +8,7 @@ import {
   DeleteObjectsCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  PutObjectCommand,
 } from '@aws-sdk/client-s3';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -19,8 +20,75 @@ import {
   PrismaAssetStore,
   S3BlobStore,
 } from './assets';
+import { LocalUploadVolume } from './local-uploads';
 
 describe('BlobStore implementations', () => {
+  it('香港主桶分别使用读账户核验、写账户归档并按对象清理', async () => {
+    const store = new S3BlobStore('test-bucket', {
+      endpoint: 'https://s3.oss-cn-hongkong-internal.aliyuncs.com',
+      region: 'cn-hongkong',
+      forcePathStyle: false,
+      accessKeyId: 'test-reader',
+      secretAccessKey: 'synthetic-reader',
+      writeCredentials: { accessKeyId: 'test-writer', secretAccessKey: 'synthetic-writer' },
+    });
+    const read = vi
+      .fn()
+      .mockRejectedValueOnce(
+        Object.assign(new Error(), { name: 'NotFound', $metadata: { httpStatusCode: 404 } }),
+      )
+      .mockResolvedValue({ ContentLength: 3, ETag: '"900150983CD24FB0D6963F7D28E17F72"' });
+    const write = vi.fn().mockResolvedValue({});
+    const clients = store as unknown as { client: object; writer: object };
+    expect(clients.writer).toBeDefined();
+    expect(clients.writer).not.toBe(clients.client);
+    Object.assign(clients.client, { send: read });
+    Object.assign(clients.writer, { send: write });
+    const bytes = Buffer.from('abc');
+    await store.archiveUpload('assets/a/v1', bytes, new AbortController().signal, 'video/mp4');
+    await store.archiveUpload('assets/a/v1', bytes, new AbortController().signal, 'video/mp4');
+    await store.put('assets/a/v1.derivatives/preview', bytes, 'video/mp4');
+    expect(await store.deleteBatch(['assets/a/v1'])).toEqual([]);
+    expect(read.mock.calls.map(([cmd]) => cmd.constructor)).toEqual([
+      HeadObjectCommand,
+      HeadObjectCommand,
+      HeadObjectCommand,
+    ]);
+    expect(write.mock.calls.map(([cmd]) => cmd.constructor)).toEqual([
+      PutObjectCommand,
+      PutObjectCommand,
+      DeleteObjectCommand,
+    ]);
+    expect(write.mock.calls[0]?.[0].input.ContentMD5).toBe('kAFQmDzST7DWlj99KOF/cg==');
+    expect(write.mock.calls.slice(0, 2).map(([command]) => command.input.ContentType)).toEqual([
+      'video/mp4',
+      'video/mp4',
+    ]);
+
+    const key = 'assets/video/fixture/v1.derivatives/preview';
+    const signed = new URL(
+      await store.createPresignedGetUrl(key, { expiresIn: 60, contentType: 'video/mp4' }),
+    );
+    expect(signed.origin).toBe('https://test-bucket.s3.oss-cn-hongkong.aliyuncs.com');
+    expect(signed.pathname).toBe(`/${key}`);
+    expect(signed.searchParams.get('X-Amz-Credential')?.split('/')[0]).toBe('test-reader');
+    expect(signed.searchParams.get('X-Amz-Expires')).toBe('60');
+    expect(signed.searchParams.has('response-content-type')).toBe(false);
+  });
+
+  it('keeps response MIME overrides on signatures outside Hong Kong OSS', async () => {
+    const store = new S3BlobStore('test-bucket', {
+      endpoint: 'https://storage.example.test',
+      region: 'us-east-1',
+      accessKeyId: 'fixture-access',
+      secretAccessKey: 'fixture-secret',
+    });
+    const signed = new URL(
+      await store.createPresignedGetUrl('assets/a/v1', { contentType: 'image/png' }),
+    );
+    expect(signed.searchParams.get('response-content-type')).toBe('image/png');
+  });
+
   it('uses S3 HEAD and a ranged GET without collecting the object into memory', async () => {
     const store = new S3BlobStore('test-bucket');
     const send = vi.fn(async (command: unknown) => {
@@ -196,6 +264,203 @@ describe('版本绑定的内存衍生图读取', () => {
 });
 
 describe('PrismaAssetStore', () => {
+  it('stores the uploaded, revised and derivative MIME on Hong Kong OSS and falls back on legacy metadata', async () => {
+    const blobStore = new S3BlobStore('test-bucket', {
+      endpoint: 'https://s3.oss-cn-hongkong-internal.aliyuncs.com',
+      region: 'cn-hongkong',
+      accessKeyId: 'fixture-access',
+      secretAccessKey: 'fixture-secret',
+    });
+    const objects = new Map<string, { ContentLength: number; ContentType?: string }>();
+    const send = vi.fn(async (command: PutObjectCommand | HeadObjectCommand) => {
+      const { Key } = command.input;
+      if (command instanceof PutObjectCommand) {
+        objects.set(Key!, {
+          ContentLength: (command.input.Body as Buffer).byteLength,
+          ContentType: command.input.ContentType,
+        });
+        return {};
+      }
+      const object = objects.get(Key!);
+      if (!object) throw { $metadata: { httpStatusCode: 404 } };
+      return object;
+    });
+    Object.assign(blobStore, { client: { send } });
+    const store = new PrismaAssetStore(createFakePrisma() as never, {
+      blobStore,
+      mediaKeyLayout: true,
+    });
+    const bytes = Buffer.from('synthetic image');
+    const thumbnail = { mimeType: 'image/jpeg', content: Buffer.from('thumbnail') };
+    const asset = await store.create({
+      name: 'fixture.png',
+      mediaType: 'image',
+      mimeType: 'image/png',
+      content: bytes,
+      derivatives: { thumbnail },
+    });
+    const first = `assets/picture/${asset.id}/v1`;
+    const version = await store.createVersion(asset.id, { content: bytes });
+    const second = version!.contentKey;
+    await store.putDerivative(asset.id, 'thumbnail', thumbnail);
+    expect([...objects].map(([key, object]) => [key, object.ContentType])).toEqual([
+      [first, 'image/png'],
+      [`${first}.derivatives/thumbnail`, 'image/jpeg'],
+      [second, 'image/png'],
+      [`${second}.derivatives/thumbnail`, 'image/jpeg'],
+    ]);
+
+    const sign = (options: { version?: number; derivative?: string }) =>
+      store.createPresignedGetUrl(asset.id, { ...options, expiresIn: 60 });
+    expect(new URL((await sign({ version: 1 }))!).pathname).toBe(`/${first}`);
+    expect(await sign({ derivative: 'thumbnail' })).toContain(`${second}.derivatives/thumbnail`);
+    objects.set(first, {
+      ContentLength: bytes.byteLength,
+      ContentType: 'application/octet-stream',
+    });
+    expect(await sign({ version: 1 })).toBeUndefined();
+    expect(await sign({ version: 2 })).toContain(second);
+    objects.set(`${second}.derivatives/thumbnail`, { ContentLength: thumbnail.content.byteLength });
+    expect(await sign({ derivative: 'thumbnail' })).toBeUndefined();
+  });
+
+  it.each([
+    ['image', 'image/png', 'picture'],
+    ['video', 'video/mp4', 'video'],
+    ['audio', 'audio/wav', 'audio'],
+    ['text', 'text/plain', 'text'],
+  ] as const)(
+    'uses the media directory for new %s uploads and versions',
+    async (mediaType, mimeType, directory) => {
+      const blobStore = new MemoryBlobStore();
+      const prisma = createFakePrisma();
+      const store = new PrismaAssetStore(prisma as never, { blobStore, mediaKeyLayout: true });
+      const first = Buffer.from('synthetic source');
+      const second = Buffer.from('synthetic revision');
+      const asset = await store.create({ name: 'fixture', mediaType, mimeType, content: first });
+      await store.createVersion(asset.id, { content: second });
+
+      const prefix = `assets/${directory}/${asset.id}`;
+      expect((await store.listVersions(asset.id)).map(({ contentKey }) => contentKey)).toEqual([
+        `${prefix}/v1`,
+        `${prefix}/v2`,
+      ]);
+      expect(await blobStore.get(`${prefix}/v1`)).toEqual(first);
+      expect(await blobStore.get(`${prefix}/v2`)).toEqual(second);
+    },
+  );
+
+  it('signs the persisted key and size of each version across layouts', async () => {
+    const sign = vi.fn(async (key: string) => `https://storage.example/${key}`);
+    const blobStore = Object.assign(new MemoryBlobStore(), { createPresignedGetUrl: sign });
+    const prisma = createFakePrisma();
+    const legacy = new PrismaAssetStore(prisma as never, { blobStore });
+    const current = new PrismaAssetStore(prisma as never, { blobStore, mediaKeyLayout: true });
+    const first = Buffer.from('legacy source');
+    const second = Buffer.from('classified revision');
+    const asset = await legacy.create({
+      name: 'fixture.png',
+      mediaType: 'image',
+      mimeType: 'image/png',
+      content: first,
+    });
+    const version = await current.createVersion(asset.id, { content: second });
+    const legacyKey = `assets/${asset.id}/v1`;
+    const currentKey = `assets/picture/${asset.id}/v2`;
+    expect(version?.contentKey).toBe(currentKey);
+    expect(await current.createPresignedGetUrl(asset.id, { version: 1, expiresIn: 60 })).toBe(
+      `https://storage.example/${legacyKey}`,
+    );
+    expect(await current.createPresignedGetUrl(asset.id, { expiresIn: 60 })).toBe(
+      `https://storage.example/${currentKey}`,
+    );
+    expect(await current.getVersionContent(asset.id, 1)).toEqual(first);
+    await blobStore.put(legacyKey, Buffer.from('wrong size'));
+    await blobStore.delete(currentKey);
+    expect(
+      await current.createPresignedGetUrl(asset.id, { version: 1, expiresIn: 60 }),
+    ).toBeUndefined();
+    expect(await current.createPresignedGetUrl(asset.id, { expiresIn: 60 })).toBeUndefined();
+    expect(sign.mock.calls).toEqual([
+      [legacyKey, { expiresIn: 60, contentType: 'image/png' }],
+      [currentKey, { expiresIn: 60, contentType: 'image/png' }],
+    ]);
+  });
+
+  it('retains the local fallback for a classified upload until it can be signed remotely', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'canvas-classified-upload-'));
+    try {
+      const localUploads = new LocalUploadVolume(root);
+      await localUploads.initialize();
+      const sign = vi.fn().mockResolvedValue('signed');
+      const blobStore = Object.assign(new MemoryBlobStore(), { createPresignedGetUrl: sign });
+      const store = new PrismaAssetStore(createFakePrisma() as never, {
+        blobStore,
+        localUploads,
+        mediaKeyLayout: true,
+      });
+      const content = Buffer.from('synthetic staged video');
+      const asset = await store.create({
+        name: 'fixture.mp4',
+        mediaType: 'video',
+        mimeType: 'video/mp4',
+        content,
+        localUpload: { verifiedSha256: 'a'.repeat(64) },
+      });
+      const key = `assets/video/${asset.id}/v1`;
+      const job = await localUploads.load(asset.id);
+      expect(job?.key).toBe(key);
+      expect(await store.getVersionContent(asset.id, 1)).toEqual(content);
+      expect(
+        await store.createPresignedGetUrl(asset.id, { version: 1, expiresIn: 60 }),
+      ).toBeUndefined();
+      expect(sign).not.toHaveBeenCalled();
+      await blobStore.put(key, content);
+      await localUploads.discard(job!);
+      expect(await store.createPresignedGetUrl(asset.id, { version: 1, expiresIn: 60 })).toBe(
+        'signed',
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('signs the authorized generated first version only when its digest, size and MIME match', async () => {
+    const sign = vi.fn().mockResolvedValue('signed');
+    const blobStore = Object.assign(new MemoryBlobStore(), { createPresignedGetUrl: sign });
+    const store = new PrismaAssetStore(createFakePrisma() as never, {
+      blobStore,
+      mediaKeyLayout: true,
+    });
+    const content = Buffer.from('synthetic generated video');
+    const asset = await store.create({
+      name: 'fixture.mp4',
+      mediaType: 'video',
+      mimeType: 'video/mp4',
+      content,
+      metadata: { generated: true },
+    });
+    const expectedGeneratedOriginal = { sha256: asset.sha256!, sizeBytes: content.byteLength };
+    const request = { version: 1, expiresIn: 60, expectedGeneratedOriginal };
+    const object = { sizeBytes: content.byteLength, contentType: 'video/mp4' };
+    const head = vi.spyOn(blobStore, 'head').mockResolvedValueOnce(object);
+    expect(await store.createPresignedGetUrl(asset.id, request)).toBe('signed');
+    expect(sign).toHaveBeenCalledWith(`assets/video/${asset.id}/v1`, {
+      expiresIn: 60,
+      contentType: 'video/mp4',
+    });
+    const mismatch = { ...object, contentType: 'text/plain' };
+    head.mockResolvedValueOnce(mismatch);
+    expect(await store.createPresignedGetUrl(asset.id, request)).toBeUndefined();
+    expect(
+      await store.createPresignedGetUrl(asset.id, {
+        ...request,
+        expectedGeneratedOriginal: { ...expectedGeneratedOriginal, sha256: 'b'.repeat(64) },
+      }),
+    ).toBeUndefined();
+    expect(sign).toHaveBeenCalledOnce();
+  });
+
   it('只把确实不存在的数据库 ID 判为已删除，不受权限、归档、大小写和外部 ID 影响', async () => {
     const kept = 'abcdef00-0000-4000-8000-000000000001';
     const deleted = 'abcdef00-0000-4000-8000-000000000002';
@@ -252,10 +517,63 @@ describe('PrismaAssetStore', () => {
     expect(open).not.toHaveBeenCalled();
     await source?.open({ start: 1, end: 2 });
     expect(open).toHaveBeenCalledWith(`${key}.derivatives/preview`, { start: 1, end: 2 }, 5);
+    await blobStore.delete(`${key}.derivatives/preview`);
+    const legacy = `${key}/derivatives/preview`;
+    await blobStore.put(legacy, Buffer.from('small'));
+    expect(await (await lookup())?.sign?.(60)).toBe('signed');
+    expect(blobStore.createPresignedGetUrl).toHaveBeenLastCalledWith(legacy, {
+      expiresIn: 60,
+      contentType: 'video/mp4',
+    });
     preview.sizeBytes = 6;
     expect(await lookup()).toBeUndefined();
     findFirst.mockResolvedValueOnce(null);
     expect(await lookup()).toBeUndefined();
+  });
+
+  it('keeps an incompatible Hong Kong video preview available through the proxy', async () => {
+    const key = 'assets/video/fixture/v1';
+    const content = Buffer.from('preview');
+    const previewKey = `${key}.derivatives/preview`;
+    const sign = vi.fn().mockResolvedValue('signed');
+    const blobStore = Object.assign(new MemoryBlobStore(), {
+      createPresignedGetUrl: sign,
+      presignUsesStoredContentType: true,
+    });
+    await blobStore.put(previewKey, content);
+    const store = new PrismaAssetStore(
+      {
+        assetVersion: {
+          findFirst: vi.fn().mockResolvedValue({
+            contentKey: key,
+            sizeBytes: 100n,
+            metadata: {
+              generated: true,
+              derivatives: {
+                preview: {
+                  mimeType: 'video/mp4',
+                  sizeBytes: content.length,
+                  sha256: 'a'.repeat(64),
+                },
+              },
+            },
+          }),
+        },
+      } as never,
+      { blobStore },
+    );
+    const proxy = await store.getVideoPreviewSource('fixture', 1);
+    expect(await proxy?.sign?.(60)).toBeUndefined();
+    expect((await proxy?.open())?.read()).toEqual(content);
+    expect(sign).not.toHaveBeenCalled();
+    const head = { sizeBytes: content.length, contentType: 'video/mp4' };
+    vi.spyOn(blobStore, 'head').mockResolvedValueOnce(head);
+    const direct = await store.getVideoPreviewSource('fixture', 1);
+    expect(await direct?.sign?.(60)).toBe('signed');
+    expect(sign).toHaveBeenCalledExactlyOnceWith(previewKey, {
+      expiresIn: 60,
+      contentType: 'video/mp4',
+    });
   });
 
   afterEach(() => vi.restoreAllMocks());
@@ -1017,7 +1335,7 @@ describe('asset index queries', () => {
       const v1ThumbKey = `assets/${asset.id}/v1.derivatives/thumbnail`;
       const v2Key = `assets/${asset.id}/v2`;
 
-      // 模拟在配置 R2 的同时本地存储仍保留一份副本
+      // 模拟切换到对象存储后，本地仍保留一份历史副本。
       await localStore.put(v1Key, Buffer.from('v1-local'));
       await localStore.put(v1ThumbKey, Buffer.from('thumb-local'));
       await localStore.put(v2Key, Buffer.from('v2-local'));

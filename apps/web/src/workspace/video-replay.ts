@@ -258,6 +258,61 @@ function publicUpstream(source: URL) {
   );
 }
 
+const ossMediaHost =
+  /^[a-z\d][a-z\d-]{1,61}[a-z\d]\.s3\.oss-(cn-(?:hangzhou|hongkong))\.aliyuncs\.com$/;
+
+/** 浏览器仅使用 API 核发且未过期的 OSS 读取地址，OSS 仍独立核验签名。 */
+export function ossMediaReadExpiry(url: URL, authorizedUntil: number, now = Date.now()) {
+  const region = ossMediaHost.exec(url.hostname)?.[1];
+  if (
+    !region ||
+    url.protocol !== 'https:' ||
+    url.username ||
+    url.password ||
+    url.port ||
+    url.href.includes('#') ||
+    url.pathname === '/' ||
+    !Number.isFinite(authorizedUntil) ||
+    authorizedUntil <= now
+  )
+    return;
+  const query = url.searchParams;
+  const params = [
+    'X-Amz-Algorithm',
+    'X-Amz-Credential',
+    'X-Amz-Date',
+    'X-Amz-Expires',
+    'X-Amz-SignedHeaders',
+    'X-Amz-Signature',
+  ];
+  if (params.some((name) => query.getAll(name).length !== 1)) return;
+  const stamp = /^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/.exec(query.get('X-Amz-Date') ?? '');
+  const ttl = query.get('X-Amz-Expires') ?? '';
+  const [keyId, ...scope] = (query.get('X-Amz-Credential') ?? '').split('/');
+  if (
+    !stamp ||
+    !/^[1-9]\d{0,2}$/.test(ttl) ||
+    Number(ttl) > 900 ||
+    !/^[a-z\d]{16,128}$/i.test(keyId) ||
+    scope.join('/') !== `${stamp[0].slice(0, 8)}/${region}/s3/aws4_request` ||
+    query.get('X-Amz-Algorithm') !== 'AWS4-HMAC-SHA256' ||
+    query.get('X-Amz-SignedHeaders') !== 'host' ||
+    !/^[a-f\d]{64}$/i.test(query.get('X-Amz-Signature') ?? '')
+  )
+    return;
+  const [, year, month, day, hour, minute, second] = stamp;
+  const iso = `${year}-${month}-${day}T${hour}:${minute}:${second}.000Z`;
+  const signedAt = Date.parse(iso);
+  if (
+    !Number.isFinite(signedAt) ||
+    signedAt > now + 60_000 ||
+    new Date(signedAt).toISOString() !== iso
+  )
+    return;
+  const expiresAt = Math.min(authorizedUntil, signedAt + Number(ttl) * 1000);
+  if (expiresAt > now) return expiresAt;
+}
+
 /** 短时播放只注册本页随机路由，不借用正式资产 ID，不写入原画缓存。 */
 export function registerRunPreview(url: string, expiresAt: number, signal: AbortSignal) {
   syncSession();
@@ -316,20 +371,13 @@ export function videoReplayUrl(input: {
     return;
   }
   if (source.username || source.password || source.hash) return;
+  let expiresAt = input.expiresAt;
   if (input.upstream) {
     if (!publicUpstream(source) || input.quality !== 'original' || input.version !== 1) return;
   } else if (source.origin !== location.origin) {
-    // 现有 R2、OSS 直签同样可以复用；其它媒体地址继续走既有播放器。
-    if (
-      source.protocol !== 'https:' ||
-      source.port ||
-      !/\.(r2\.cloudflarestorage\.com|s3\.oss-cn-(?:hangzhou|hongkong)\.aliyuncs\.com)$/.test(
-        source.hostname,
-      ) ||
-      source.searchParams.get('X-Amz-Algorithm') !== 'AWS4-HMAC-SHA256' ||
-      !/^[a-f0-9]{64}$/i.test(source.searchParams.get('X-Amz-Signature') ?? '')
-    )
-      return;
+    const storageExpiry = ossMediaReadExpiry(source, expiresAt);
+    if (storageExpiry === undefined) return;
+    expiresAt = storageExpiry;
   } else {
     const suffix = input.quality === 'original' ? 'content' : 'preview';
     if (
@@ -352,7 +400,7 @@ export function videoReplayUrl(input: {
     diskKey: input.quality === 'original' ? scopedKey(key) : undefined,
     url: source.href,
     source: input.upstream ? 'upstream' : source.origin === location.origin ? 'proxy' : 'storage',
-    expiresAt: input.expiresAt,
+    expiresAt,
     expectedSize: input.quality === 'original' && input.sizeBytes > 0 ? input.sizeBytes : undefined,
   });
   return path;
@@ -693,6 +741,20 @@ function onRead(event: MessageEvent) {
       const { status, body, headers } = response;
       port.postMessage({ status, body, headers: Object.fromEntries(headers) }, body ? [body] : []);
     } catch {
+      // 跨域读取不可用时，从头播放可以交给视频元素处理不透明响应。
+      if (
+        event.data.nativePreview === true &&
+        (!event.data.range || event.data.range === 'bytes=0-') &&
+        route?.previewSignal &&
+        !route.previewSignal.aborted &&
+        !active.aborted &&
+        route.expiresAt > Date.now() &&
+        route.source === 'upstream' &&
+        publicUpstream(new URL(route.url))
+      ) {
+        port.postMessage({ previewUrl: route.url });
+        return;
+      }
       port.postMessage({ status: 502 });
     } finally {
       port.close();

@@ -18,6 +18,7 @@ import { createStore } from 'zustand';
 import type { Asset } from '@multimodal-canvas/domain';
 import { RESOURCE_PANEL_DOCKED_KEY, useWorkspacePreferences } from '../state/workspace-preferences';
 import type { ProjectAssetPagination } from '../use-project-assets';
+import type { CanvasUploadProgress } from '../upload-utils';
 import * as assetDownload from './node-asset-download';
 import * as exportDownload from '../export-utils';
 import { ResourcePanel } from './ResourcePanel';
@@ -46,7 +47,7 @@ function panelProps(
     showArchived: false,
     activeFilter: 'all',
     query: '',
-    uploadProgress: createStore<number | null>(() => null),
+    uploadProgress: createStore<CanvasUploadProgress | null>(() => null),
     onToggleArchived: vi.fn(),
     onFilterChange: vi.fn(),
     onQueryChange: vi.fn(),
@@ -161,7 +162,11 @@ function ResourcePanelHarness({
         showArchived={showArchived}
         activeFilter={activeFilter}
         query={query}
-        uploadProgress={createStore<number | null>(() => (uploading ? 35 : null))}
+        uploadProgress={createStore<CanvasUploadProgress | null>(() =>
+          uploading
+            ? { phase: 'transferring', percent: 35, confirmed: 0, failed: 0, total: 1 }
+            : null,
+        )}
         onToggleArchived={vi.fn()}
         onFilterChange={setActiveFilter}
         onQueryChange={(value) => {
@@ -241,12 +246,26 @@ describe('ResourcePanel 受控更新', () => {
     expect(screen.getAllByRole('article')).toHaveLength(1);
     expect(screen.getByRole('button', { name: '恢复 归档图片' })).toBeInTheDocument();
 
-    act(() => props.uploadProgress.setState(0));
+    const batch = { confirmed: 0, failed: 0, total: 3 };
+    act(() => props.uploadProgress.setState({ ...batch, phase: 'preparing', percent: null }));
     expect(screen.getByRole('button', { name: '上传资源' })).toBeEnabled();
-    expect(screen.getByRole('status')).toHaveTextContent('0%');
+    expect(screen.getByRole('status')).toHaveTextContent('正在准备上传');
     previewProfiler.onRender.mockClear();
-    act(() => props.uploadProgress.setState(68));
+    act(() => props.uploadProgress.setState({ ...batch, phase: 'transferring', percent: 68 }));
+    expect(screen.getByRole('status')).toHaveTextContent('正在传输');
     expect(screen.getByRole('status')).toHaveTextContent('68%');
+    act(() =>
+      props.uploadProgress.setState({
+        ...batch,
+        phase: 'confirming',
+        percent: null,
+        confirmed: 1,
+        failed: 1,
+      }),
+    );
+    expect(screen.getByRole('status')).toHaveTextContent('正在确认资源');
+    expect(screen.getByRole('status')).toHaveTextContent('已确认 1/3 · 1 个失败');
+    expect(screen.getByRole('status')).not.toHaveTextContent('%');
     expect(previewProfiler.onRender).not.toHaveBeenCalled();
     act(() => props.uploadProgress.setState(null));
     expect(screen.queryByRole('status')).not.toBeInTheDocument();

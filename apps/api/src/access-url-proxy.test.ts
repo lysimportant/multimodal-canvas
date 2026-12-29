@@ -1,9 +1,11 @@
 import { Readable } from 'node:stream';
+import { tmpdir } from 'node:os';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { buildApp, type BuildAppOptions } from './fixtures/test-app';
 import { MemoryAssetStore, type AssetContentSource, type AssetStore } from './assets';
+import { ResultMediaCache } from './result-media-cache';
 import { createVideoMirror } from './video-mirror';
 import { signHs256Jwt } from './auth';
 import type { S3DownloadMode } from './upload-transport';
@@ -75,9 +77,9 @@ async function createFixture(
   videoMirror?: BuildAppOptions['videoMirror'],
   getVideoPreviewSource?: AssetStore['getVideoPreviewSource'],
   chinaMediaMirror?: BuildAppOptions['chinaMediaMirror'],
+  resultMediaCache?: BuildAppOptions['resultMediaCache'],
 ) {
-  const nativeUrl =
-    'https://account.r2.cloudflarestorage.com/private-bucket/object?X-Amz-Signature=test';
+  const nativeUrl = 'https://storage.example/private-bucket/object?X-Amz-Signature=test';
   const presign = vi
     .fn<NonNullable<AssetStore['createPresignedGetUrl']>>()
     .mockResolvedValue(nativeUrl);
@@ -109,6 +111,7 @@ async function createFixture(
     assetStore: store,
     videoMirror,
     chinaMediaMirror,
+    resultMediaCache,
     ...(mode === undefined ? {} : { s3DownloadMode: mode }),
     userExists: async (userId) => [ownerId, otherOwnerId].includes(userId),
   });
@@ -501,7 +504,7 @@ describe('proxy asset access URLs', () => {
       expect(issued.statusCode).toBe(200);
       const access = issued.json<{ url: string; expiresAt: string }>();
       expect(access.url).toMatch(/^\/v1\/assets\//);
-      expect(access.url).not.toContain('r2.cloudflarestorage.com');
+      expect(access.url).not.toContain('storage.example');
       const parsed = new URL(access.url, 'http://localhost:8080');
       expect(parsed.pathname).toBe(unsignedPath);
       expect([...parsed.searchParams.keys()]).toEqual(['access_token']);
@@ -669,6 +672,159 @@ describe('direct asset access URL compatibility', () => {
   });
 });
 
+describe('香港 OSS 主桶直签', () => {
+  it.each(['CN', 'US', undefined])('对 %s 地区按授权固定版本签发预览和原件', async (country) => {
+    const oldHongKongSigner = vi.fn();
+    const oldChinaSigner = vi.fn();
+    const previewSource = vi.fn<NonNullable<AssetStore['getVideoPreviewSource']>>();
+    const { app, store, ownerHeaders, otherHeaders, presign } = await createFixture(
+      'direct',
+      false,
+      { primary: true, sign: oldHongKongSigner },
+      previewSource,
+      { sign: oldChinaSigner, open: vi.fn(), delete: vi.fn() },
+    );
+    const asset = await store.create({
+      name: 'scene.mp4',
+      mediaType: 'video',
+      mimeType: 'video/mp4',
+      content: Buffer.from('synthetic original'),
+      ownerId,
+      metadata: { generated: true, mediaMirror: 'cn-hangzhou-v1' },
+    });
+    const original = `https://canvas-fixture.s3.oss-cn-hongkong.aliyuncs.com/assets/video/${asset.id}/v1-fixture`;
+    const preview = `${original}.derivatives/preview`;
+    const sign = vi.fn().mockResolvedValue(preview);
+    previewSource.mockResolvedValue({ sizeBytes: 5, open: vi.fn(), sign });
+    presign.mockResolvedValue(original);
+    const issue = (payload: Record<string, unknown>, headers = ownerHeaders) =>
+      app.inject({
+        method: 'POST',
+        url: `/v1/assets/${asset.id}/access-url`,
+        headers: { ...headers, ...(country ? { 'cf-ipcountry': country } : {}) },
+        payload,
+      });
+
+    expect((await issue({ version: 1 }, otherHeaders)).statusCode).toBe(404);
+    expect((await issue({ version: 2 })).statusCode).toBe(404);
+    expect(presign).not.toHaveBeenCalled();
+    expect((await issue({ version: 1, playback: 'preview' })).json()).toMatchObject({
+      playback: 'preview',
+      url: preview,
+    });
+    expect(previewSource).toHaveBeenCalledExactlyOnceWith(asset.id, 1, { ownerId });
+    expect(sign).toHaveBeenCalledExactlyOnceWith(300);
+    expect((await issue({ version: 1 })).json().url).toBe(original);
+    expect(presign).toHaveBeenCalledExactlyOnceWith(
+      asset.id,
+      { version: 1, expiresIn: 300 },
+      { ownerId },
+    );
+    expect(oldHongKongSigner).not.toHaveBeenCalled();
+    expect(oldChinaSigner).not.toHaveBeenCalled();
+  });
+
+  it('优先为生成视频固定首版使用上游链接，失效后签发主桶链接', async () => {
+    const cache = new ResultMediaCache(tmpdir());
+    const mirror = vi.fn();
+    const { app, store, ownerHeaders, presign, nativeUrl } = await createFixture(
+      'direct',
+      false,
+      { primary: true, sign: mirror },
+      undefined,
+      undefined,
+      cache,
+    );
+    const asset = await store.create({
+      name: 'scene.mp4',
+      mediaType: 'video',
+      mimeType: 'video/mp4',
+      content: Buffer.from('synthetic original'),
+      ownerId,
+      metadata: { generated: true },
+    });
+    const url = 'https://upstream.example/video/fixture.mp4';
+    const expiresAt = Date.now() + 60_000;
+    const upstream = vi
+      .spyOn(cache, 'upstreamVideo')
+      .mockImplementationOnce(async (id, readDigest) => {
+        expect(id).toBe(asset.id);
+        expect(await readDigest()).toBe(asset.sha256);
+        return { url, expiresAt };
+      });
+    const issue = (payload: Record<string, unknown> = {}) =>
+      app.inject({
+        method: 'POST',
+        url: `/v1/assets/${asset.id}/access-url`,
+        headers: { ...ownerHeaders, 'cf-ipcountry': 'CN' },
+        payload: { version: 1, ...payload },
+      });
+
+    expect((await issue()).json()).toMatchObject({
+      url,
+      source: 'upstream',
+      expiresAt: new Date(expiresAt).toISOString(),
+    });
+    expect(presign).not.toHaveBeenCalled();
+    expect((await issue({ mode: 'proxy' })).json().url).toMatch(/^\/v1\/assets\//);
+    expect(upstream).toHaveBeenCalledOnce();
+    upstream.mockRejectedValueOnce(new Error('synthetic upstream ticket unavailable'));
+    expect((await issue()).json()).toMatchObject({ url: nativeUrl });
+    expect(presign).toHaveBeenCalledOnce();
+    expect(mirror).not.toHaveBeenCalled();
+  });
+
+  it('签名失败、尚在本地暂存和显式代理时返回可用的同版 API 链接', async () => {
+    const mirror = vi.fn();
+    const sign = vi.fn().mockRejectedValue(new Error('synthetic signing failure'));
+    const previewSource = vi.fn().mockResolvedValue({
+      sizeBytes: 5,
+      open: async () => Readable.from([Buffer.from('light')]),
+      sign,
+    });
+    const { app, store, ownerHeaders, presign } = await createFixture(
+      'direct',
+      false,
+      { primary: true, sign: mirror },
+      previewSource,
+    );
+    const asset = await store.create({
+      name: 'scene.mp4',
+      mediaType: 'video',
+      mimeType: 'video/mp4',
+      content: Buffer.from('synthetic original'),
+      ownerId,
+      metadata: { generated: true },
+    });
+    const issue = (payload: Record<string, unknown> = {}) =>
+      app.inject({
+        method: 'POST',
+        url: `/v1/assets/${asset.id}/access-url`,
+        headers: { ...ownerHeaders, 'cf-ipcountry': 'CN' },
+        payload: { version: 1, ...payload },
+      });
+
+    const preview = (await issue({ playback: 'preview' })).json();
+    expect(preview.url).toMatch(/^\/v1\/assets\/[^/]+\/versions\/1\/preview\?access_token=/);
+    expect(preview.playback).toBe('preview');
+    expect((await app.inject(preview.url)).body).toBe('light');
+    expect(presign).not.toHaveBeenCalled();
+
+    presign
+      .mockRejectedValueOnce(new Error('synthetic signing failure'))
+      .mockResolvedValueOnce(undefined);
+    for (const payload of [{}, {}, { mode: 'proxy' }]) {
+      const { url } = (await issue(payload)).json();
+      expect(url).toMatch(/^\/v1\/assets\/[^/]+\/versions\/1\/content\?access_token=/);
+      expect((await app.inject({ method: 'GET', url, headers: { range: 'bytes=0-8' } })).body).toBe(
+        'synthetic',
+      );
+    }
+    expect(presign).toHaveBeenCalledTimes(2);
+    expect(mirror).not.toHaveBeenCalled();
+  });
+});
+
 describe('杭州生成原件副本', () => {
   it.each(['image', 'video'] as const)(
     '只签发获准且已同步的首版 %s，保留强制代理和失败回退',
@@ -755,7 +911,42 @@ describe('杭州生成原件副本', () => {
   });
 });
 
-describe('香港视频副本', () => {
+describe('香港媒体副本', () => {
+  it.each(['image', 'video'] as const)(
+    '香港主桶可签发无副本标记的生成 %s 原件',
+    async (mediaType) => {
+      const sign = vi.fn().mockResolvedValue('https://primary.example/file');
+      const { app, store, ownerHeaders, otherHeaders } = await createFixture('proxy', false, {
+        primary: true,
+        sign,
+      });
+      const input = {
+        name: 'generated',
+        mediaType,
+        mimeType: mediaType === 'video' ? 'video/mp4' : 'image/png',
+        content: Buffer.from('synthetic media'),
+        ownerId,
+      };
+      const asset = await store.create({ ...input, metadata: { generated: true } });
+      const upload = await store.create(input);
+      const issue = (id: string, country: string, headers = ownerHeaders, proxy = false) =>
+        app.inject({
+          method: 'POST',
+          url: `/v1/assets/${id}/access-url`,
+          headers: { ...headers, 'cf-ipcountry': country },
+          payload: { version: 1, ...(proxy ? { mode: 'proxy' } : {}) },
+        });
+      expect((await issue(asset.id, 'CN', otherHeaders)).statusCode).toBe(404);
+      expect((await issue(upload.id, 'CN')).json().url).toMatch(/^\/v1\//);
+      expect((await issue(asset.id, 'US')).json().url).toMatch(/^\/v1\//);
+      expect((await issue(asset.id, 'CN', ownerHeaders, true)).json().url).toMatch(/^\/v1\//);
+      expect(sign).not.toHaveBeenCalled();
+      expect((await issue(asset.id, 'CN')).json().url).toBe('https://primary.example/file');
+      sign.mockRejectedValueOnce(new Error('unavailable'));
+      expect((await issue(asset.id, 'CN')).json().url).toMatch(/^\/v1\//);
+    },
+  );
+
   it('默认关闭，缺少独立配置时拒绝启用', () => {
     expect(createVideoMirror({})).toBeUndefined();
     expect(() => createVideoMirror({ OSS_VIDEO_ENABLED: 'true' })).toThrow('香港视频副本');
@@ -803,5 +994,92 @@ describe('香港视频副本', () => {
     expect((await issue('CN')).json().url).toMatch(/^\/v1\//);
     sign.mockResolvedValueOnce(undefined);
     expect((await issue('CN')).json().url).toMatch(/^\/v1\//);
+  });
+
+  it('识别只在已核验首版记录香港标记的旧视频', async () => {
+    const sign = vi.fn().mockResolvedValue('https://mirror.example/legacy.mp4');
+    const { app, store, ownerHeaders } = await createFixture('proxy', false, { sign });
+    const video = await store.create({
+      name: 'legacy.mp4',
+      mediaType: 'video',
+      mimeType: 'video/mp4',
+      content: Buffer.from('synthetic legacy video'),
+      ownerId,
+      metadata: { generated: true, videoMirror: 'hk-v1' },
+    });
+    const getMetadata = store.getMetadata.bind(store);
+    vi.spyOn(store, 'getMetadata').mockImplementation(async (id, scope) => {
+      const asset = await getMetadata(id, scope);
+      return asset?.id === video.id ? { ...asset, metadata: { generated: true } } : asset;
+    });
+    const issue = (payload: Record<string, unknown>) =>
+      app.inject({
+        method: 'POST',
+        url: `/v1/assets/${video.id}/access-url`,
+        headers: { ...ownerHeaders, 'cf-ipcountry': 'CN' },
+        payload,
+      });
+    expect((await issue({ version: 1 })).json().url).toBe('https://mirror.example/legacy.mp4');
+    expect((await issue({})).json().url).toBe('https://mirror.example/legacy.mp4');
+    expect(sign).toHaveBeenCalledWith(video.id, video.sha256, video.sizeBytes, 300);
+    const versions = await store.listVersions(video.id, { ownerId });
+    vi.spyOn(store, 'listVersions').mockResolvedValueOnce([
+      { ...versions[0]!, sha256: 'a'.repeat(64) },
+    ]);
+    expect((await issue({})).json().url).toMatch(/^\/v1\//);
+    expect(sign).toHaveBeenCalledTimes(2);
+  });
+
+  it('签发已同步的安全图片首版，并保留原代理和故障回退', async () => {
+    const sign = vi.fn().mockResolvedValue('https://mirror.example/asset.png');
+    const { app, store, ownerHeaders, otherHeaders } = await createFixture('proxy', false, {
+      sign,
+    });
+    const input = {
+      name: 'image.png',
+      mediaType: 'image' as const,
+      mimeType: 'image/png',
+      content: Buffer.from('synthetic image'),
+      ownerId,
+      derivatives: { thumbnail: { mimeType: 'image/jpeg', content: Buffer.from('thumb') } },
+    };
+    const hk = { generated: true, imageMirror: 'hk-v1' };
+    const image = await store.create({ ...input, metadata: hk });
+    const unsafe = await store.create({ ...input, mimeType: 'image/svg+xml', metadata: hk });
+    const replaced = await store.create({ ...input, metadata: hk });
+    await store.createVersion(replaced.id, { content: Buffer.from('replacement') }, { ownerId });
+    const hangzhou = await store.create({
+      ...input,
+      metadata: { generated: true, mediaMirror: 'cn-hangzhou-v1' },
+    });
+    const issue = (
+      payload: Record<string, unknown>,
+      headers: Record<string, string> = ownerHeaders,
+      id = image.id,
+    ) => app.inject({ method: 'POST', url: `/v1/assets/${id}/access-url`, headers, payload });
+
+    expect((await issue({ version: 1 }, {})).statusCode).toBe(401);
+    expect((await issue({ version: 1 }, otherHeaders)).statusCode).toBe(404);
+    expect((await issue({ version: 2 })).statusCode).toBe(404);
+    expect((await issue({ version: 1 }, ownerHeaders, unsafe.id)).json().url).toMatch(/^\/v1\//);
+    expect((await issue({ version: 1 }, ownerHeaders, replaced.id)).json().url).toMatch(/^\/v1\//);
+    expect((await issue({ version: 1 }, ownerHeaders, hangzhou.id)).json().url).toMatch(/^\/v1\//);
+    const foreign = { ...ownerHeaders, 'cf-ipcountry': 'US' };
+    expect((await issue({ version: 1 }, foreign)).json().url).toMatch(/^\/v1\//);
+    expect((await issue({ version: 1, mode: 'proxy' })).json().url).toMatch(/^\/v1\//);
+    expect((await issue({ derivative: 'thumbnail' })).json().url).toMatch(/^\/v1\//);
+    const hasContent = vi.spyOn(store, 'hasContent').mockResolvedValueOnce(false);
+    expect((await issue({ version: 1 })).statusCode).toBe(404);
+    hasContent.mockRestore();
+    expect(sign).not.toHaveBeenCalled();
+
+    expect((await issue({ version: 1 })).json().url).toBe('https://mirror.example/asset.png');
+    expect(sign).toHaveBeenCalledWith(image.id, image.sha256, image.sizeBytes, 300, 'image/png');
+    const china = { ...ownerHeaders, 'cf-ipcountry': 'CN' };
+    expect((await issue({}, china)).json().url).toBe('https://mirror.example/asset.png');
+    sign.mockRejectedValueOnce(new Error('offline'));
+    const url = (await issue({ version: 1 }, china)).json().url;
+    expect(url).toMatch(/^\/v1\/assets\/[^/]+\/versions\/1\/content\?access_token=/);
+    expect((await app.inject({ method: 'GET', url })).body).toBe('synthetic image');
   });
 });

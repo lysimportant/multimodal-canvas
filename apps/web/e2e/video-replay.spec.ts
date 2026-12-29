@@ -87,7 +87,8 @@ test('重播和原画下载复用已授权的完整视频，换号和换画质�
       },
     });
   });
-  await page.route('https://media.example.com/fixture.webm', async (route) => {
+  // 临时预览由 Service Worker 取视频，正式原画由页面读取。两者都使用同一个测试响应。
+  await page.context().route('https://media.example.com/fixture.webm', async (route) => {
     const request = route.request();
     for (const header of ['cookie', 'authorization', 'referer'])
       expect(await request.headerValue(header)).toBeNull();
@@ -101,7 +102,7 @@ test('重播和原画下载复用已授权的完整视频，换号和换画质�
       body: bytes,
     });
   });
-  await page.route('https://fixture.r2.cloudflarestorage.com/**', async (route) => {
+  await page.route('https://fixture-bucket.s3.oss-cn-hongkong.aliyuncs.com/**', async (route) => {
     const request = route.request();
     for (const header of ['cookie', 'authorization', 'referer'])
       expect(await request.headerValue(header)).toBeNull();
@@ -155,6 +156,18 @@ test('重播和原画下载复用已授权的完整视频，换号和换画质�
           await navigator.serviceWorker.ready;
           if (!(await replay.prepareVideoReplay())) throw new Error('视频服务未就绪');
         }
+        const signedAt = new Date(Date.now() - 2_000).toISOString().replace(/[:-]|\.\d{3}/g, '');
+        const storageUrl = new URL(
+          'https://fixture-bucket.s3.oss-cn-hongkong.aliyuncs.com/fixture.webm',
+        );
+        storageUrl.search = new URLSearchParams({
+          'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
+          'X-Amz-Credential': `SyntheticAccess2026/${signedAt.slice(0, 8)}/cn-hongkong/s3/aws4_request`,
+          'X-Amz-Date': signedAt,
+          'X-Amz-Expires': '300',
+          'X-Amz-SignedHeaders': 'host',
+          'X-Amz-Signature': crypto.randomUUID().replaceAll('-', '').repeat(2),
+        }).toString();
         const url = replay.videoReplayUrl({
           assetId: 'replay',
           version,
@@ -164,8 +177,7 @@ test('重播和原画下载复用已授权的完整视频，换号和换画质�
           sizeBytes: size,
           url:
             source === 'storage'
-              ? 'https://fixture.r2.cloudflarestorage.com/fixture.webm?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=' +
-                crypto.randomUUID().replaceAll('-', '').repeat(2)
+              ? storageUrl.href
               : source === 'upstream'
                 ? 'https://media.example.com/fixture.webm'
                 : '/v1/assets/replay/versions/' +

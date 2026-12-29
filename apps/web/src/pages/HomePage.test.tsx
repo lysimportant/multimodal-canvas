@@ -1,7 +1,7 @@
 import '@testing-library/jest-dom/vitest';
 
 import { canvasDocumentSchema } from '@multimodal-canvas/domain';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -12,7 +12,7 @@ import {
   workspacePreferenceDefaults,
 } from '../state/workspace-preferences';
 import { HomePage } from './HomePage';
-import type { HomeImageStudioController } from './use-home-image-studio';
+import type { HomeGenerationJob, HomeImageStudioController } from './use-home-image-studio';
 
 function makeAccountActions(overrides: Partial<AccountActions> = {}): AccountActions {
   return {
@@ -744,7 +744,13 @@ describe('HomePage', () => {
 
   it('opens the double-column Drama Studio from the left rail below Image Studio with 45s duration and no API key setup', async () => {
     const user = userEvent.setup();
-    const generateVideo = vi.fn(async () => true);
+    let completeSubmission!: (ok: boolean) => void;
+    const generateVideo = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          completeSubmission = resolve;
+        }),
+    );
     const videoModel = {
       id: 'seedance-2.5',
       name: 'Seedance 2.5',
@@ -782,11 +788,13 @@ describe('HomePage', () => {
       removeJob: vi.fn(),
     };
 
-    render(
-      <AccountProvider value={makeAccountActions()}>
-        <HomePage imageStudio={imageStudio} />
-      </AccountProvider>,
+    const account = makeAccountActions();
+    const scene = (videoJobs: HomeGenerationJob[] = []) => (
+      <AccountProvider value={account}>
+        <HomePage imageStudio={{ ...imageStudio, videoJobs }} />
+      </AccountProvider>
     );
+    const view = render(scene());
 
     const railNav = screen.getByRole('navigation', { name: '工作台导航' });
     const railButtons = within(railNav)
@@ -833,6 +841,54 @@ describe('HomePage', () => {
       duration: 45,
       referenceMode: 'omni',
     });
+    const expectStage = (expected: string, percent?: number) => {
+      const stage = within(screen.getByRole('region', { name: '视频放映舞台' }));
+      const progress = stage.getByRole('progressbar', { name: '运行进度' });
+      expect(progress.parentElement).toHaveTextContent(expected);
+      if (percent === undefined) {
+        expect(progress).not.toHaveAttribute('value');
+        expect(progress).toHaveAttribute('aria-valuetext', `${expected}，具体进度暂不可用`);
+      } else {
+        expect(progress).toHaveAttribute('value', String(percent));
+        expect(progress.parentElement).toHaveTextContent(`${expected} ${percent}%`);
+      }
+      expect(stage.queryByText('视频生成失败')).not.toBeInTheDocument();
+    };
+
+    expectStage('准备中');
+    await act(async () => completeSubmission(true));
+    const job: HomeGenerationJob = {
+      runId: 'run-current',
+      projectId: 'project-video',
+      nodeId: 'node-video',
+      mediaType: 'video',
+      modelName: videoModel.name,
+      modelAlias: videoModel.id,
+      prompt: '雨夜长镜头推进',
+      status: 'processing',
+      progress: 95,
+      createdAt: '2026-12-28T00:00:00.000Z',
+      videoProgress: { stage: 'running', percent: 95 },
+    };
+    view.rerender(scene([job]));
+    expectStage('等待上游返回任务号');
+
+    const accepted = { ...job, platformJobId: 'upstream-current' };
+    view.rerender(scene([{ ...accepted, videoProgress: { stage: 'queued', percent: 0 } }]));
+    expectStage('上游排队中', 0);
+    for (const percent of [98, 1]) {
+      view.rerender(scene([{ ...accepted, videoProgress: { stage: 'running', percent } }]));
+      expectStage('生成中', percent);
+    }
+    view.rerender(scene([{ ...accepted, videoProgress: undefined }]));
+    expectStage('上游已受理');
+    view.rerender(scene([{ ...accepted, videoProgress: { stage: 'running', percent: 100 } }]));
+    expectStage('等待生成结果', 100);
+    view.rerender(scene([{ ...accepted, videoProgress: { stage: 'completed', percent: 100 } }]));
+    expectStage('归档中');
+    view.rerender(scene([{ ...accepted, status: 'archiving', videoProgress: undefined }]));
+    expectStage('归档中');
+    expect(screen.queryByRole('button', { name: '移除该视频记录' })).not.toBeInTheDocument();
   });
 
   it('shows Midjourney SWCP summary button on the main homepage composer when a Midjourney model is selected', async () => {

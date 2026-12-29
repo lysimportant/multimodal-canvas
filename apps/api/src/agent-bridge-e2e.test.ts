@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import type { FastifyInstance } from 'fastify';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -64,7 +64,11 @@ function startBridge(options: {
       FAKE_AGENT_PATH,
     ],
     {
-      env: { ...process.env, FAKE_AGENT_LOG: options.agentLog },
+      env: {
+        ...process.env,
+        CANVAS_AGENT_HOME: dirname(options.agentLog),
+        FAKE_AGENT_LOG: options.agentLog,
+      },
       stdio: ['ignore', 'pipe', 'pipe'],
     },
   );

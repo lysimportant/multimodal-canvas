@@ -21,6 +21,7 @@ import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { apiFetch } from '../auth-client';
 import { isImeKeyboardEvent, useImeDraft } from '../ime';
 import { AppLink, appPaths } from '../routing';
+import { videoGenerationPresentation } from '../run-update-utils';
 import { API_BASE_URL } from '../workspace/contracts';
 import { HomeComposerAssetPopover } from './HomeComposerAssetPopover';
 import { HomeComposerModelPopover } from './HomeComposerModelPopover';
@@ -47,16 +48,6 @@ const STATUS_LABELS: Record<HomeGenerationJob['status'], string> = {
   failed: '失败',
   cancelled: '已取消',
 };
-
-function isJobActive(status: HomeGenerationJob['status']): boolean {
-  return (
-    status === 'queued' ||
-    status === 'preparing' ||
-    status === 'running' ||
-    status === 'processing' ||
-    status === 'cancel_requested'
-  );
-}
 
 function buildReferenceToken(files: readonly HomeTempFile[], targetIndex: number): string {
   const target = files[targetIndex]!;
@@ -153,6 +144,7 @@ export function HomeDramaStudioView({
   const [referenceMode, setReferenceMode] = useState<'omni' | 'firstFrame'>('omni');
   const [assetPopoverOpen, setAssetPopoverOpen] = useState(false);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [submittingVideo, setSubmittingVideo] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -166,6 +158,13 @@ export function HomeDramaStudioView({
     () => videoJobs.find((job) => job.runId === selectedJobId) ?? videoJobs[0] ?? null,
     [selectedJobId, videoJobs],
   );
+  const activeProgress = submittingVideo
+    ? videoGenerationPresentation('preparing', undefined, undefined)
+    : videoGenerationPresentation(
+        activeJob?.status,
+        activeJob?.platformJobId,
+        activeJob?.videoProgress,
+      );
   const attachedAssetIds = useMemo(() => {
     const ids = new Set<string>();
     for (const file of imageStudio?.tempFiles ?? []) {
@@ -193,6 +192,7 @@ export function HomeDramaStudioView({
       return;
     }
     if (imageStudio.submitting) return;
+    setSubmittingVideo(true);
     void imageStudio
       .generateVideo({
         prompt,
@@ -203,7 +203,8 @@ export function HomeDramaStudioView({
       })
       .then((ok) => {
         if (ok) setSelectedJobId(null);
-      });
+      })
+      .finally(() => setSubmittingVideo(false));
   };
 
   const handleInsertRef = () => {
@@ -592,7 +593,40 @@ export function HomeDramaStudioView({
           </div>
 
           <div className="mc-drama-viewport">
-            {!activeJob ? (
+            {activeProgress ? (
+              <div className="mc-drama-progress-stage">
+                <Loader2 size={28} className="mc-home-spin" aria-hidden="true" />
+                <strong aria-live="polite">
+                  {activeProgress.label}
+                  {activeProgress.progress !== undefined ? ` ${activeProgress.progress}%` : ''}
+                </strong>
+                <progress
+                  className="mc-home-result-progress-track"
+                  style={{ accentColor: 'var(--mc-accent)' }}
+                  max={100}
+                  value={activeProgress.progress}
+                  aria-label="运行进度"
+                  aria-valuetext={
+                    activeProgress.progress === undefined
+                      ? `${activeProgress.label}，具体进度暂不可用`
+                      : undefined
+                  }
+                />
+                <p>{submittingVideo ? prompt : activeJob?.prompt}</p>
+                {!submittingVideo &&
+                  activeJob &&
+                  activeJob.status !== 'archiving' &&
+                  activeJob.videoProgress?.stage !== 'completed' && (
+                    <button
+                      type="button"
+                      className="mc-home-result-cancel"
+                      onClick={() => void imageStudio?.cancelJob(activeJob.runId)}
+                    >
+                      取消生成
+                    </button>
+                  )}
+              </div>
+            ) : !activeJob ? (
               <div className="mc-drama-empty-state">
                 <Clapperboard size={32} aria-hidden="true" />
                 <p>提交运镜提示词或首帧图像后在此预览播放</p>
@@ -630,28 +664,6 @@ export function HomeDramaStudioView({
                   </AppLink>
                 </div>
               </div>
-            ) : isJobActive(activeJob.status) ? (
-              <div className="mc-drama-progress-stage">
-                <Loader2 size={28} className="mc-home-spin" aria-hidden="true" />
-                <strong>
-                  {STATUS_LABELS[activeJob.status]}
-                  {activeJob.progress > 0 ? ` ${Math.round(activeJob.progress)}%` : ''}
-                </strong>
-                <div className="mc-home-result-progress-track">
-                  <div
-                    className="mc-home-result-progress-fill"
-                    style={{ width: `${Math.max(8, Math.min(100, activeJob.progress))}%` }}
-                  />
-                </div>
-                <p>{activeJob.prompt}</p>
-                <button
-                  type="button"
-                  className="mc-home-result-cancel"
-                  onClick={() => void imageStudio?.cancelJob(activeJob.runId)}
-                >
-                  取消生成
-                </button>
-              </div>
             ) : (
               <div className="mc-drama-empty-state is-error">
                 <p>
@@ -674,6 +686,11 @@ export function HomeDramaStudioView({
             <div className="mc-drama-history-bar" role="list" aria-label="视频生成历史">
               {videoJobs.map((job) => {
                 const selected = activeJob?.runId === job.runId;
+                const progress = videoGenerationPresentation(
+                  job.status,
+                  job.platformJobId,
+                  job.videoProgress,
+                );
                 return (
                   <div key={job.runId} className="mc-drama-history-item-wrap" role="listitem">
                     <button
@@ -683,14 +700,14 @@ export function HomeDramaStudioView({
                       onClick={() => setSelectedJobId(job.runId)}
                     >
                       <span className={`mc-home-result-status is-${job.status}`}>
-                        {STATUS_LABELS[job.status]}
+                        {progress?.label ?? STATUS_LABELS[job.status]}
                       </span>
                       <strong>{job.modelName}</strong>
                       <small>
                         {job.duration ? `${job.duration}s` : ''} {job.aspectRatio ?? ''}
                       </small>
                     </button>
-                    {!isJobActive(job.status) && (
+                    {!progress && (
                       <button
                         type="button"
                         className="mc-drama-history-remove"

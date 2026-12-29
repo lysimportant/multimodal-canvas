@@ -51,48 +51,110 @@ describe('节点媒体下载', () => {
   it('索引latestVersion冻结到同版原文件，不会下载随后变化的latest内容', async () => {
     const fetchMock = vi
       .fn()
-      .mockResolvedValue(new Response('original-v2', { headers: { 'content-type': 'image/png' } }));
+      .mockResolvedValueOnce(Response.json({ url: '/v1/assets/asset-image/versions/2/content' }))
+      .mockResolvedValueOnce(
+        new Response('original-v2', { headers: { 'content-type': 'image/png' } }),
+      );
     vi.stubGlobal('fetch', fetchMock);
     await fetchNodeAssetDownload(makeAsset({ latestVersion: 2 }));
-    expect(String(fetchMock.mock.calls[0][0])).toContain(
-      '/v1/assets/asset-image/versions/2/content',
-    );
-    expect(String(fetchMock.mock.calls[0][0])).not.toContain('thumbnail');
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      'http://localhost:3000/v1/assets/asset-image/access-url',
+      'http://localhost:3000/v1/assets/asset-image/versions/2/content',
+    ]);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ version: 2 });
+    expect(new Headers(fetchMock.mock.calls[1][1].headers).has('X-Canvas-Download')).toBe(false);
   });
 
-  it('携带 API 会话下载指定版本并保留服务端文件名', async () => {
-    signIn();
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response('media', {
-        headers: {
-          'content-type': 'video/mp4',
-          'content-disposition': "attachment; filename*=UTF-8''%E8%A7%86%E9%A2%91.mp4",
-        },
-      }),
-    );
-    vi.stubGlobal('fetch', fetchMock);
-    const abort = new AbortController();
-    const result = await fetchNodeAssetDownload(
-      makeAsset({
-        mediaType: 'video',
-        mimeType: 'video/mp4',
-        contentUrl: '/v1/assets/asset-video/versions/3/content',
-      }),
-      abort.signal,
-    );
+  it.each([
+    { mediaType: 'video', mimeType: 'video/mp4' },
+    { mediaType: 'audio', mimeType: 'audio/mpeg' },
+  ] as const)(
+    '为索引中的 $mediaType 原件授权并回退到同一固定版本',
+    async ({ mediaType, mimeType }) => {
+      signIn();
+      const assetPath = `/v1/assets/asset-${mediaType}`;
+      const signedUrl = syntheticOssUrl();
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(grant(signedUrl))
+        .mockResolvedValueOnce(new Response(null, { status: 503 }))
+        .mockResolvedValueOnce(new Response('media', { headers: { 'content-type': mimeType } }));
+      vi.stubGlobal('fetch', fetchMock);
 
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toBe('http://localhost:3000/v1/assets/asset-video/versions/3/content');
-    expect(new Headers(init.headers).has('authorization')).toBe(false);
-    expect(init.credentials).toBe('include');
-    expect(init.signal?.aborted).toBe(false);
-    abort.abort();
-    expect(init.signal?.aborted).toBe(true);
-    expect(result.filename).toBe('视频.mp4');
-    expect(result.blob.size).toBe(5);
-    expect(result.blob.type).toBe('video/mp4');
-  });
+      const { blob } = await fetchNodeAssetDownload(
+        makeAsset({
+          id: `asset-${mediaType}`,
+          mediaType,
+          mimeType,
+          latestVersion: 2,
+          contentUrl: `${assetPath}/content`,
+        }),
+      );
+
+      expect(blob.type).toBe(mimeType);
+      expect(blob.size).toBe(5);
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+        `http://localhost:3000${assetPath}/access-url`,
+        signedUrl.href,
+        `http://localhost:3000${assetPath}/versions/2/content`,
+      ]);
+      expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ version: 2 });
+      expect(fetchMock.mock.calls[1][1].credentials).toBe('omit');
+      expect(fetchMock.mock.calls[2][1].credentials).toBe('include');
+      expect(new Headers(fetchMock.mock.calls[2][1].headers).has('X-Canvas-Download')).toBe(
+        mediaType === 'video',
+      );
+    },
+  );
+
+  it.each(['/v1/assets/asset-video/content', '/v1/assets/asset-video/versions/3/content'])(
+    '携带 API 会话和视频下载标记读取 %s，并保留服务端文件名',
+    async (contentUrl) => {
+      signIn();
+      const fixed = contentUrl.includes('/versions/');
+      const fetchMock = vi.fn();
+      if (fixed) fetchMock.mockResolvedValueOnce(Response.json({ url: contentUrl }));
+      fetchMock.mockResolvedValueOnce(
+        new Response('media', {
+          headers: {
+            'content-type': 'video/mp4',
+            'content-disposition': "attachment; filename*=UTF-8''%E8%A7%86%E9%A2%91.mp4",
+          },
+        }),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+      const abort = new AbortController();
+      const result = await fetchNodeAssetDownload(
+        makeAsset({
+          id: 'asset-video',
+          mediaType: 'video',
+          mimeType: 'video/mp4',
+          contentUrl,
+        }),
+        abort.signal,
+      );
+
+      expect(fetchMock).toHaveBeenCalledTimes(fixed ? 2 : 1);
+      if (fixed) {
+        expect(fetchMock.mock.calls[0][0]).toBe(
+          'http://localhost:3000/v1/assets/asset-video/access-url',
+        );
+        expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ version: 3 });
+      }
+      const [url, init] = fetchMock.mock.calls.at(-1)!;
+      expect(url).toBe(`http://localhost:3000${contentUrl}`);
+      const requestHeaders = new Headers(init.headers);
+      expect(requestHeaders.has('authorization')).toBe(false);
+      expect(requestHeaders.get('X-Canvas-Download')).toBe('1');
+      expect(init.credentials).toBe('include');
+      expect(init.signal?.aborted).toBe(false);
+      abort.abort();
+      expect(init.signal?.aborted).toBe(true);
+      expect(result.filename).toBe('视频.mp4');
+      expect(result.blob.size).toBe(5);
+      expect(result.blob.type).toBe('video/mp4');
+    },
+  );
 
   it.each([
     { mediaType: 'text', mimeType: 'text/plain', responseMime: '', extension: 'txt' },
@@ -116,6 +178,7 @@ describe('节点媒体下载', () => {
       vi.stubGlobal('fetch', fetchMock);
       const result = await fetchNodeAssetDownload(makeAsset({ mediaType, mimeType }));
 
+      expect(new Headers(fetchMock.mock.calls[0][1].headers).has('X-Canvas-Download')).toBe(false);
       expect(result.blob.type).toBe(responseMime);
       expect(result.mimeType).toBe(mimeType);
       expect(result.filename).toBe('original.bin');
@@ -193,17 +256,26 @@ function fixedAsset(overrides: Partial<Asset> = {}): Asset {
   return makeAsset({ id: fixedAssetId, contentUrl: fixedPath, ...overrides });
 }
 
-function syntheticOssUrl(region = 'hangzhou'): URL {
+function syntheticOssUrl(region = 'hongkong', signedAt = Date.now() - 2_000): URL {
   const url = new URL(`https://synthetic-bucket.s3.oss-cn-${region}.aliyuncs.com/local-fixture`);
+  const date = new Date(signedAt).toISOString().replace(/[:-]|\.\d{3}/g, '');
   url.search = new URLSearchParams({
     'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
-    'X-Amz-Credential': 'synthetic-key/20261225/test/s3/aws4_request',
-    'X-Amz-Date': '20261225T010000Z',
+    'X-Amz-Credential': `SyntheticAccess2026/${date.slice(0, 8)}/cn-${region}/s3/aws4_request`,
+    'X-Amz-Date': date,
     'X-Amz-Expires': '300',
     'X-Amz-SignedHeaders': 'host',
     'X-Amz-Signature': '0'.repeat(64),
   }).toString();
   return url;
+}
+
+function grant(signed: URL | string, overrides: Record<string, unknown> = {}): Response {
+  return Response.json({
+    url: String(signed),
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    ...overrides,
+  });
 }
 
 describe('固定第 1 版 OSS 原件下载', () => {
@@ -217,7 +289,7 @@ describe('固定第 1 版 OSS 原件下载', () => {
       const signedUrl = syntheticOssUrl(region).href;
       const fetchMock = vi
         .fn()
-        .mockResolvedValueOnce(Response.json({ url: signedUrl }))
+        .mockResolvedValueOnce(grant(signedUrl))
         .mockResolvedValueOnce(
           new Response('media', {
             headers: {
@@ -246,6 +318,8 @@ describe('固定第 1 版 OSS 原件下载', () => {
         referrerPolicy: 'no-referrer',
       });
       expect(new Headers(downloadInit.headers).has('authorization')).toBe(false);
+      expect(new Headers(grantInit.headers).has('X-Canvas-Download')).toBe(false);
+      expect(new Headers(downloadInit.headers).has('X-Canvas-Download')).toBe(false);
       expect(result.filename).toBe(filename);
       expect(result.blob.type).toBe(mimeType);
       expect(result.blob.size).toBe(5);
@@ -268,7 +342,7 @@ describe('固定第 1 版 OSS 原件下载', () => {
     signIn();
     const fetchMock = vi
       .fn()
-      .mockResolvedValueOnce(Response.json({ url }))
+      .mockResolvedValueOnce(grant(url))
       .mockResolvedValueOnce(new Response('media'));
     vi.stubGlobal('fetch', fetchMock);
 
@@ -288,7 +362,7 @@ describe('固定第 1 版 OSS 原件下载', () => {
       const signedUrl = syntheticOssUrl().href;
       const fetchMock = vi
         .fn()
-        .mockResolvedValueOnce(Response.json({ url: signedUrl }))
+        .mockResolvedValueOnce(grant(signedUrl))
         .mockResolvedValueOnce(new Response(null, { status }))
         .mockResolvedValueOnce(new Response('media'));
       vi.stubGlobal('fetch', fetchMock);
@@ -331,7 +405,7 @@ describe('固定第 1 版 OSS 原件下载', () => {
     );
     const fetchMock = vi
       .fn()
-      .mockResolvedValueOnce(Response.json({ url: signedUrl }))
+      .mockResolvedValueOnce(grant(signedUrl))
       .mockResolvedValueOnce(response)
       .mockResolvedValueOnce(new Response('version one'));
     vi.stubGlobal('fetch', fetchMock);
@@ -350,7 +424,7 @@ describe('固定第 1 版 OSS 原件下载', () => {
     const signedUrl = syntheticOssUrl().href;
     const fetchMock = vi
       .fn()
-      .mockResolvedValueOnce(Response.json({ url: signedUrl }))
+      .mockResolvedValueOnce(grant(signedUrl))
       .mockRejectedValueOnce(new TypeError(signedUrl))
       .mockResolvedValueOnce(new Response(null, { status: 500 }));
     vi.stubGlobal('fetch', fetchMock);
@@ -382,7 +456,7 @@ describe('固定第 1 版 OSS 原件下载', () => {
     const reason = new DOMException('Aborted', 'AbortError');
     const fetchMock = vi
       .fn()
-      .mockResolvedValueOnce(Response.json({ url: signedUrl }))
+      .mockResolvedValueOnce(grant(signedUrl))
       .mockImplementationOnce(() => {
         abort.abort(reason);
         return Promise.reject(reason);
@@ -399,7 +473,7 @@ describe('固定第 1 版 OSS 原件下载', () => {
     const signedUrl = syntheticOssUrl().href;
     const fetchMock = vi
       .fn()
-      .mockResolvedValueOnce(Response.json({ url: signedUrl }))
+      .mockResolvedValueOnce(grant(signedUrl))
       .mockImplementationOnce(() => {
         clearAuthSession();
         return Promise.resolve(new Response('media'));
@@ -413,10 +487,9 @@ describe('固定第 1 版 OSS 原件下载', () => {
 
   it.each([
     { asset: fixedAsset(), maxBytes: 10 },
-    { asset: fixedAsset({ contentUrl: fixedPath.replace('/1/', '/2/') }) },
     { asset: fixedAsset({ contentUrl: `${fixedPath}?v=opaque` }) },
     { asset: fixedAsset({ id: '4487fbfd-3a46-4a1b-a343-c4fce7abb74f' }) },
-    { asset: fixedAsset({ mediaType: 'audio' }) },
+    { asset: fixedAsset({ mediaType: 'text' }) },
   ])('非目标原件继续使用旧的 API 下载', async ({ asset, maxBytes }) => {
     const fetchMock = vi.fn().mockResolvedValueOnce(new Response('media'));
     vi.stubGlobal('fetch', fetchMock);
@@ -428,9 +501,7 @@ describe('固定第 1 版 OSS 原件下载', () => {
   });
 });
 
-describe('已授权的 R2 原画下载', () => {
-  const account = '0'.repeat(32);
-  const url = `https://${account}.r2.cloudflarestorage.com/fixture-bucket/local-fixture`;
+describe('已授权的香港 OSS 固定版本下载', () => {
   const videoPath = `/v1/assets/${fixedAssetId}/versions/3/content`;
   const video = fixedAsset({
     mediaType: 'video',
@@ -440,44 +511,36 @@ describe('已授权的 R2 原画下载', () => {
     contentUrl: videoPath,
   });
 
-  function signedR2Url(base = url, signedAt = Date.now() - 2_000): URL {
-    const result = new URL(base);
-    const date = new Date(signedAt).toISOString().replace(/[:-]|\.\d{3}/g, '');
-    result.search = new URLSearchParams({
-      'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
-      'X-Amz-Credential': `synthetic-key/${date.slice(0, 8)}/auto/s3/aws4_request`,
-      'X-Amz-Date': date,
-      'X-Amz-Expires': '300',
-      'X-Amz-SignedHeaders': 'host',
-      'X-Amz-Signature': '0'.repeat(64),
-    }).toString();
-    return result;
-  }
-
-  function grant(signed: URL | string, overrides: Record<string, unknown> = {}): Response {
-    return Response.json({
-      url: String(signed),
-      expiresAt: new Date(Date.now() + 60_000).toISOString(),
-      ...overrides,
-    });
-  }
-
   function imageResponse(): Response {
     return new Response('media', {
       headers: { 'content-type': 'image/png', 'content-length': '5' },
     });
   }
 
+  it('传入轻量播放地址时也只授权并下载该版本原件', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(grant(syntheticOssUrl(), { playback: 'preview' }))
+      .mockResolvedValueOnce(new Response('media', { headers: { 'content-type': 'video/mp4' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await fetchNodeAssetDownload({
+      ...video,
+      contentUrl: videoPath.replace('/content', '/preview?access_token=synthetic-preview'),
+    });
+    expect(result.blob.size).toBe(5);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      accessUrl,
+      `http://localhost:3000${videoPath}`,
+    ]);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ version: 3 });
+  });
+
   it.each([
-    { asset: fixedAsset(), version: 1, base: url },
-    {
-      asset: video,
-      version: 3,
-      base: `https://fixture-bucket.${account}.eu.r2.cloudflarestorage.com/local-fixture`,
-    },
-  ])('使用对应 v$version 授权直取完整原件并报告进度', async ({ asset, version, base }) => {
+    { asset: fixedAsset(), version: 1 },
+    { asset: video, version: 3 },
+  ])('使用对应 v$version 授权直取完整原件并报告进度', async ({ asset, version }) => {
     signIn();
-    const signed = signedR2Url(base);
+    const signed = syntheticOssUrl();
     const progress = vi.fn();
     const fetchMock = vi
       .fn()
@@ -514,8 +577,11 @@ describe('已授权的 R2 原画下载', () => {
   });
 
   it.each([
-    ['仿冒 R2 后缀', (signed: URL): string => (signed.hostname += '.example.test')],
-    ['无账户的 R2 主机名', (signed: URL): string => (signed.hostname = 'r2.cloudflarestorage.com')],
+    ['仿冒 OSS 后缀', (signed: URL): string => (signed.hostname += '.example.test')],
+    [
+      '没有桶的 OSS 主机名',
+      (signed: URL): string => (signed.hostname = 's3.oss-cn-hongkong.aliyuncs.com'),
+    ],
     ['非 HTTPS', (signed: URL): string => (signed.protocol = 'http:')],
     ['地址凭据', (signed: URL): string => (signed.username = 'synthetic-user')],
     ['非默认端口', (signed: URL): string => (signed.port = '8443')],
@@ -526,7 +592,7 @@ describe('已授权的 R2 原画下载', () => {
     ['畸形签发日期', (signed: URL) => signed.searchParams.set('X-Amz-Date', 'invalid')],
     ['畸形签名时长', (signed: URL) => signed.searchParams.set('X-Amz-Expires', '3e2')],
   ] as const)('拒绝包含%s的地址并回退', async (_label, change) => {
-    const signed = signedR2Url();
+    const signed = syntheticOssUrl();
     change(signed);
     const fetchMock = vi
       .fn()
@@ -543,10 +609,10 @@ describe('已授权的 R2 原画下载', () => {
   });
 
   it.each([
-    ['未给授权有效期', () => grant(signedR2Url(), { expiresAt: undefined })],
-    ['授权已过期', () => grant(signedR2Url(), { expiresAt: new Date(0).toISOString() })],
-    ['链接自身已过期', () => grant(signedR2Url(url, Date.now() - 301_000))],
-    ['签发的是预览', () => grant(signedR2Url(), { playback: 'preview' })],
+    ['未给授权有效期', () => grant(syntheticOssUrl(), { expiresAt: undefined })],
+    ['授权已过期', () => grant(syntheticOssUrl(), { expiresAt: new Date(0).toISOString() })],
+    ['链接自身已过期', () => grant(syntheticOssUrl('hongkong', Date.now() - 301_000))],
+    ['签发的是预览', () => grant(syntheticOssUrl(), { playback: 'preview' })],
   ] as const)('%s时回退固定版本', async (_label, response) => {
     const fetchMock = vi
       .fn()
@@ -579,12 +645,12 @@ describe('已授权的 R2 原画下载', () => {
           }),
         ),
     ],
-  ] as const)('R2 %s时只回退同版一次', async (_label, readR2) => {
-    const signed = signedR2Url();
+  ] as const)('OSS %s时只回退同版一次', async (_label, readOss) => {
+    const signed = syntheticOssUrl();
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(grant(signed))
-      .mockImplementationOnce(readR2)
+      .mockImplementationOnce(readOss)
       .mockResolvedValueOnce(imageResponse());
     vi.stubGlobal('fetch', fetchMock);
 
@@ -599,8 +665,8 @@ describe('已授权的 R2 原画下载', () => {
     expect(fetchMock.mock.calls[2][1].credentials).toBe('include');
   });
 
-  it('取消 R2 正文读取后不返回内容或开启回退', async () => {
-    const signed = signedR2Url();
+  it('取消 OSS 正文读取后不返回内容或开启回退', async () => {
+    const signed = syntheticOssUrl();
     const abort = new AbortController();
     const reason = new DOMException('用户取消', 'AbortError');
     const fetchMock = vi
@@ -737,6 +803,9 @@ describe('固定版本视频原件下载', () => {
     const { blob } = await fetchNodeAssetDownload(video, undefined, undefined, onProgress);
 
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([accessUrl, sourceUrl, videoUrl]);
+    expect(
+      fetchMock.mock.calls.map(([, init]) => new Headers(init.headers).get('X-Canvas-Download')),
+    ).toEqual([null, null, '1']);
     expect(onProgress.mock.calls.filter(([received]) => received === 0)).toEqual([
       [0, declared],
       [0, 5],
@@ -1010,11 +1079,35 @@ describe('固定版本视频原件下载', () => {
     }
   });
 
-  it('有处理大小限制的视频下载只读原固定版本 API', async () => {
+  it.each([
+    { contentUrl: versionPath, expectedUrl: videoUrl },
+    {
+      contentUrl: versionPath.replace('/versions/1', ''),
+      expectedUrl: videoUrl.replace('/versions/1', `/versions/${video.latestVersion}`),
+    },
+  ])(
+    '有处理大小限制时，以 $contentUrl 为来源也只读原固定版本 API',
+    async ({ contentUrl, expectedUrl }) => {
+      const fetchMock = vi.fn().mockResolvedValueOnce(streamedVideo('5'));
+      vi.stubGlobal('fetch', fetchMock);
+
+      await expect(fetchNodeAssetDownload({ ...video, contentUrl }, undefined, 4)).rejects.toThrow(
+        '视频过大',
+      );
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([expectedUrl]);
+      expect(new Headers(fetchMock.mock.calls[0][1].headers).has('X-Canvas-Download')).toBe(false);
+    },
+  );
+
+  it.each([
+    `https://cdn.example${versionPath}`,
+    versionPath.replace('/content', '/derivatives/poster'),
+  ])('请求 %s 时不添加视频原件下载标记', async (contentUrl) => {
     const fetchMock = vi.fn().mockResolvedValueOnce(streamedVideo('5'));
     vi.stubGlobal('fetch', fetchMock);
 
-    await expect(fetchNodeAssetDownload(video, undefined, 4)).rejects.toThrow('视频过大');
-    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([videoUrl]);
+    expect((await fetchNodeAssetDownload({ ...video, contentUrl })).blob.size).toBe(5);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(new Headers(fetchMock.mock.calls[0][1].headers).has('X-Canvas-Download')).toBe(false);
   });
 });

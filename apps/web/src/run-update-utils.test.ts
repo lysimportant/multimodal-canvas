@@ -1,15 +1,15 @@
 import { describe, expect, it } from 'vitest';
 
-import type { RunRecord } from '@multimodal-canvas/domain';
 import {
   hasRunRecordChanged,
   mergeRunUpdate,
   shouldApplyRunUpdate,
   shouldClearNodeStale,
+  type ClientRunRecord,
   type RunUpdate,
 } from './run-update-utils';
 
-function run(overrides: Partial<RunRecord> = {}): RunRecord {
+function run(overrides: Partial<ClientRunRecord> = {}): ClientRunRecord {
   return {
     id: 'run-1',
     projectId: 'project-1',
@@ -123,6 +123,62 @@ describe('run update ordering', () => {
         run({ status: 'queued', progress: 0, updatedAt: '2026-08-27T00:59:00.000Z' }),
       ),
     ).toBe(false);
+  });
+
+  it('updates and clears raw video progress across snapshotless SSE and REST polling', () => {
+    const current = run({
+      status: 'processing',
+      progress: 95,
+      platformJobId: 'video-task',
+      videoProgress: { stage: 'running', percent: 98 },
+      updatedAt: '2026-08-27T01:01:00.000Z',
+    });
+    const { snapshot: _snapshot, ...event } = run({
+      ...current,
+      videoProgress: { stage: 'running', percent: 1 },
+      updatedAt: '2026-08-27T01:02:00.000Z',
+    });
+    expect(shouldApplyRunUpdate(current, event)).toBe(true);
+    const merged = mergeRunUpdate(current, event);
+    expect(merged?.snapshot).toBe(current.snapshot);
+    expect(merged?.videoProgress).toEqual({ stage: 'running', percent: 1 });
+    expect(shouldApplyRunUpdate(merged, current)).toBe(false);
+
+    const noPercent = run({
+      status: 'processing',
+      progress: 95,
+      platformJobId: 'video-task',
+      videoProgress: { stage: 'running' },
+      updatedAt: event.updatedAt,
+    });
+    expect(shouldApplyRunUpdate(merged, noPercent)).toBe(true);
+    expect(hasRunRecordChanged(merged, noPercent, 'node-1')).toBe(true);
+    expect(mergeRunUpdate(merged, noPercent)?.videoProgress).toEqual({ stage: 'running' });
+
+    const { videoProgress: _videoProgress, ...legacyPoll } = noPercent;
+    expect(shouldApplyRunUpdate(merged, legacyPoll)).toBe(true);
+    const legacy = mergeRunUpdate(merged, legacyPoll);
+    expect(legacy?.videoProgress).toBeUndefined();
+    expect(legacy?.progress).toBe(95);
+    expect(hasRunRecordChanged(merged, legacy!, 'node-1')).toBe(true);
+  });
+
+  it('detects equal percentages across different video stages and accepts same-time decreases', () => {
+    const queued = run({ status: 'processing', videoProgress: { stage: 'queued', percent: 95 } });
+    const running = run({ ...queued, videoProgress: { stage: 'running', percent: 95 } });
+    expect(shouldApplyRunUpdate(queued, running)).toBe(true);
+    expect(hasRunRecordChanged(queued, running, 'node-1')).toBe(true);
+    expect(
+      hasRunRecordChanged(
+        running,
+        { ...running, videoProgress: { ...running.videoProgress!, stage: 'running' } },
+        'node-1',
+      ),
+    ).toBe(false);
+
+    const lower = run({ ...running, progress: 0, videoProgress: { stage: 'running', percent: 0 } });
+    expect(shouldApplyRunUpdate({ ...running, progress: 95 }, lower)).toBe(true);
+    expect(shouldApplyRunUpdate({ ...running, status: 'succeeded' }, lower)).toBe(false);
   });
 
   it('clears stale as soon as the node run succeeds, regardless of the saved revision', () => {

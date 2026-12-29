@@ -122,8 +122,10 @@ export class LocalUploadVolume {
       deleteBatch: remote.deleteBatch?.bind(remote),
       list: remote.list?.bind(remote),
       createPresignedGetUrl: remote.createPresignedGetUrl?.bind(remote),
+      presignUsesStoredContentType: remote.presignUsesStoredContentType,
       get: async (key) => (await local.get(key)) ?? remote.get(key),
-      head: async (key) => (await local.head(key)) ?? remote.head!(key),
+      head: async (key, signal) =>
+        (await local.head(key)) ?? (signal ? remote.head!(key, signal) : remote.head!(key)),
       exists: async (key) => (await local.exists(key)) || remote.exists!(key),
       open: async (key, range, size) =>
         (await local.open(key, range)) ?? remote.open!(key, range, size),

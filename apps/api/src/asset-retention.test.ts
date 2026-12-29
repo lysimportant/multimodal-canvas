@@ -256,12 +256,17 @@ describe('non-admin 21-day generated asset expiration and admin exemption', () =
     vi.useFakeTimers();
     vi.setSystemTime(nowMs);
     const blobStore = new MemoryBlobStore();
+    const bytes = Buffer.from('synthetic image');
+    for (const id of ['asset-1', 'asset-legacy', 'asset-expired', 'asset-admin']) {
+      await blobStore.put(`assets/${id}/v1`, bytes);
+    }
     const presign = vi.fn(async () => 'https://objects.example/signed');
     Object.assign(blobStore, { createPresignedGetUrl: presign });
     const findFirst = vi.fn(async () => ({
       id: 'asset-1',
       contentKey: 'assets/asset-1/v1',
       mimeType: 'image/png',
+      sizeBytes: BigInt(bytes.byteLength),
       metadata: expiredGeneratedMetadata,
     }));
     const store = new PrismaAssetStore({ asset: { findFirst } } as never, { blobStore });
@@ -278,6 +283,7 @@ describe('non-admin 21-day generated asset expiration and admin exemption', () =
       id: 'asset-legacy',
       contentKey: 'assets/asset-legacy/v1',
       mimeType: 'image/png',
+      sizeBytes: BigInt(bytes.byteLength),
       metadata: activeGeneratedMetadata,
       createdAt: new Date(activeGeneratedAt),
       owner: { role: 'USER' },
@@ -290,6 +296,7 @@ describe('non-admin 21-day generated asset expiration and admin exemption', () =
       id: 'asset-expired',
       contentKey: 'assets/asset-expired/v1',
       mimeType: 'image/png',
+      sizeBytes: BigInt(bytes.byteLength),
       metadata: expiredGeneratedMetadata,
       createdAt: new Date(expiredGeneratedAt),
       owner: { role: 'USER' },
@@ -302,6 +309,7 @@ describe('non-admin 21-day generated asset expiration and admin exemption', () =
       id: 'asset-admin',
       contentKey: 'assets/asset-admin/v1',
       mimeType: 'image/png',
+      sizeBytes: BigInt(bytes.byteLength),
       metadata: expiredGeneratedMetadata,
       createdAt: new Date(expiredGeneratedAt),
       owner: { role: 'ADMIN' },

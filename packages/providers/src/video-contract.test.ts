@@ -67,6 +67,99 @@ const completed = {
   metadata: { duration: 5, width: 640, height: 480, fps: 24, seed: 42 },
 };
 
+describe('New API 视频上游进度', () => {
+  it.each(['newapi-unified-v1', 'newapi-video-v1', 'legacy-v1'] as const)(
+    '%s 保留创建和各次查询的真实进度',
+    async (videoContract) => {
+      const identity =
+        videoContract === 'newapi-unified-v1' ? { task_id: 'task-1' } : { id: 'task-1' };
+      const replies = [
+        { status: 'queued', progress: 0 },
+        { status: 'in_progress', progress: 1 },
+        { status: 'in_progress', progress: 0.35 },
+        { status: 'in_progress', progress: 95 },
+        { status: 'in_progress', progress: '98%' },
+        { status: 'in_progress', progress: 100 },
+        { status: 'in_progress' },
+        { status: 'in_progress', progress: '' },
+        { status: 'in_progress', progress: -1 },
+        { status: 'in_progress', progress: 101 },
+        { status: 'in_progress', progress: 'busy' },
+        { status: 'completed', url: completed.url },
+      ];
+      const fetchImpl = vi.fn<typeof fetch>();
+      for (const reply of replies)
+        fetchImpl.mockResolvedValueOnce(jsonResponse({ ...identity, ...reply }));
+      const provider = new NewApiVideoProvider({
+        baseUrl: 'https://newapi.example/v1',
+        apiKey: 'synthetic-key',
+        videoContract,
+        fetchImpl,
+        pollIntervalMs: 0,
+        maxPollAttempts: replies.length - 1,
+      });
+      const onProviderJob = vi.fn<(update: ProviderJobUpdate) => void>();
+      const reportProgress = vi.fn();
+      const result = await provider.execute({
+        snapshot: videoSnapshot(),
+        onProviderJob,
+        reportProgress,
+      });
+
+      expect(onProviderJob.mock.calls.slice(1).map(([job]) => job.payload?.videoProgress)).toEqual([
+        { stage: 'queued', percent: 0 },
+        { stage: 'running', percent: 1 },
+        { stage: 'running', percent: 35 },
+        { stage: 'running', percent: 95 },
+        { stage: 'running', percent: 98 },
+        { stage: 'running', percent: 100 },
+        { stage: 'running' },
+        { stage: 'running' },
+        { stage: 'running' },
+        { stage: 'running' },
+        { stage: 'running' },
+        { stage: 'completed' },
+      ]);
+      expect(reportProgress.mock.calls).toEqual([[0], [1], [35], [95], [98], [100], [100]]);
+      expect(result.providerJob?.payload?.videoProgress).toEqual({ stage: 'completed' });
+    },
+  );
+
+  it.each(['newapi-video-v1', 'legacy-v1'] as const)(
+    '%s 查询缺少状态时只重查原任务，保留错误码和任务 ID',
+    async (contract) => {
+      const fetchImpl = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(jsonResponse({ id: 'task-1' }))
+        .mockImplementation(async () => jsonResponse({ id: 'task-1', progress: 98 }));
+      const onProviderJob = vi.fn<(update: ProviderJobUpdate) => void>();
+      const reportProgress = vi.fn();
+
+      await expect(
+        providerFor(fetchImpl, contract).execute({
+          snapshot: videoSnapshot(),
+          onProviderJob,
+          reportProgress,
+        }),
+      ).rejects.toMatchObject({
+        code: 'VIDEO_STATUS_MISSING',
+        platformJobId: 'task-1',
+        retryable: true,
+      });
+      expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(['POST', 'GET', 'GET']);
+      expect(fetchImpl.mock.calls.slice(1).map(([url]) => String(url))).toEqual([
+        'https://newapi.example/v1/videos/task-1',
+        'https://newapi.example/v1/videos/task-1',
+      ]);
+      expect(onProviderJob.mock.calls.map(([job]) => job.payload?.videoProgress)).toEqual([
+        undefined,
+        { stage: 'submitted' },
+      ]);
+      expect(reportProgress).not.toHaveBeenCalled();
+    },
+  );
+});
+
 describe('New API 视频结果只读恢复', () => {
   describe.each([
     ['newapi-unified-v1', 'legacy-v1', '/video/generations/task-1'],
@@ -676,6 +769,7 @@ describe('New API 官方统一视频合同', () => {
     [{ ...completed, task_id: 'different' }, 'VIDEO_TASK_ID_MISMATCH'],
     [{ ...completed, task_id: undefined }, 'VIDEO_TASK_ID_MISMATCH'],
     [{ ...completed, status: 'done' }, 'VIDEO_STATUS_UNKNOWN'],
+    [{ ...completed, status: undefined, progress: 98 }, 'VIDEO_STATUS_UNKNOWN'],
     [{ ...completed, url: undefined }, 'VIDEO_OUTPUT_URL_INVALID'],
     [{ ...completed, url: '/v1/videos/task-1/content' }, 'VIDEO_OUTPUT_URL_INVALID'],
     [{ ...completed, url: 'data:video/mp4;base64,AA==' }, 'VIDEO_OUTPUT_URL_INVALID'],
@@ -707,7 +801,7 @@ describe('New API 官方统一视频合同', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['cancelled', 'done', undefined])(
+  it.each(['cancelled', 'done', 123])(
     '创建返回未知状态 %s 仍保留已读到的 task_id，禁止自动重试',
     async (status) => {
       const fetchImpl = vi
@@ -724,6 +818,24 @@ describe('New API 官方统一视频合同', () => {
       expect(fetchImpl).toHaveBeenCalledTimes(1);
     },
   );
+
+  it('创建响应只返回 task_id 时保留 submitted 阶段并查询同一任务', async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ task_id: 'task-1' }))
+      .mockResolvedValueOnce(jsonResponse(completed));
+    const onProviderJob = vi.fn<(update: ProviderJobUpdate) => void>();
+    const reportProgress = vi.fn();
+    await providerFor(fetchImpl).execute({
+      snapshot: videoSnapshot(),
+      onProviderJob,
+      reportProgress,
+    });
+
+    expect(onProviderJob.mock.calls[1]?.[0].payload?.videoProgress).toEqual({ stage: 'submitted' });
+    expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(['POST', 'GET']);
+    expect(reportProgress).toHaveBeenCalledExactlyOnceWith(100);
+  });
 
   it('创建立即失败保留 task_id，错误与关联信息脱敏', async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
@@ -1075,6 +1187,144 @@ describe('New API 官方统一视频合同', () => {
 });
 
 describe('New API OpenAI /v1/videos 合同', () => {
+  describe('成功查询的 video_access', () => {
+    const directUrl = 'https://cdn.example/video.mp4';
+    const statusUrl = 'https://newapi.example/v1/videos/task-1';
+    const contentUrl = statusUrl + '/content';
+    const futureExpiry = '2099-01-01T00:00:00Z';
+
+    function recover(payload: Record<string, unknown>, videoContentDelivery?: 'url') {
+      const fetchImpl = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(jsonResponse({ id: 'task-1', status: 'completed', ...payload }))
+        .mockResolvedValueOnce(
+          new Response(Uint8Array.of(1, 2, 3), {
+            headers: { 'content-type': 'video/mp4' },
+          }),
+        );
+      const provider = new NewApiVideoProvider({
+        baseUrl: 'https://newapi.example/v1',
+        apiKey: 'synthetic-key',
+        videoContract: 'newapi-unified-v1',
+        fetchImpl,
+        pollIntervalMs: 0,
+        maxPollAttempts: 1,
+        videoContentDelivery,
+      });
+      const execution = provider.execute({
+        snapshot: videoSnapshot(),
+        resumeOnly: true,
+        providerJob: {
+          provider: 'newapi',
+          platformJobId: 'task-1',
+          payload: { contract: 'newapi-video-v1' },
+        },
+      });
+      return { execution, fetchImpl, provider };
+    }
+
+    it.each([
+      { url: directUrl, video_access: { mode: 'direct', url: directUrl } },
+      {
+        video_url: directUrl + '?exp=4070908800',
+        video_access: {
+          mode: 'direct',
+          url: directUrl + '?exp=4070908800',
+          expires_at: futureExpiry,
+        },
+      },
+    ])('使用同一查询已公开的直链，归档不携带鉴权', async (payload) => {
+      const { execution, fetchImpl, provider } = recover(payload);
+      await expect(execution).resolves.toMatchObject({
+        output: { mediaType: 'video', kind: 'url', url: payload.video_access.url },
+        providerJob: { platformJobId: 'task-1', status: 'succeeded' },
+      });
+      expect(fetchImpl).toHaveBeenCalledExactlyOnceWith(
+        statusUrl,
+        expect.objectContaining({ method: 'GET', redirect: 'error' }),
+      );
+      expect(provider.archiveContentHeaders(payload.video_access.url)).toBeUndefined();
+    });
+
+    it.each([
+      ['代理', { url: directUrl, video_access: { mode: 'proxy' } }],
+      ['非对象', { url: directUrl, video_access: null }],
+      ['未知模式', { url: directUrl, video_access: { mode: 'other', url: directUrl } }],
+      ['原响应未公开 URL', { video_access: { mode: 'direct', url: directUrl } }],
+      [
+        '地址不一致',
+        { url: directUrl, video_access: { mode: 'direct', url: 'https://cdn.example/other.mp4' } },
+      ],
+      [
+        '原有地址互相冲突',
+        {
+          url: directUrl,
+          video_url: 'https://cdn.example/other.mp4',
+          video_access: { mode: 'direct', url: directUrl },
+        },
+      ],
+      [
+        '明确已过期',
+        {
+          url: directUrl,
+          video_access: { mode: 'direct', url: directUrl, expires_at: '2020-01-01T00:00:00Z' },
+        },
+      ],
+      [
+        '无效日期',
+        {
+          url: directUrl,
+          video_access: { mode: 'direct', url: directUrl, expires_at: '2099-01-01' },
+        },
+      ],
+      ...[
+        'https://newapi.example/v1/videos/another-task/content',
+        'https://proxy.example/v1/videos/another-task/content',
+        'http://cdn.example/video.mp4',
+        'https://127.0.0.1/video.mp4',
+        'https://fixture-only@cdn.example/video.mp4',
+        directUrl + '?token=fixture-only',
+        directUrl + '?exp=1577836800',
+      ].map(
+        (url) =>
+          [url, { url, video_access: { mode: 'direct', url, expires_at: futureExpiry } }] as const,
+      ),
+    ] as const)('提示为 %s 时使用当前任务的标准鉴权地址', async (_label, payload) => {
+      const { execution, fetchImpl } = recover(payload);
+      await expect(execution).resolves.toMatchObject({
+        output: { mediaType: 'video', kind: 'base64', base64: 'AQID', mimeType: 'video/mp4' },
+      });
+      expect(fetchImpl.mock.calls.map(([url, init]) => [String(url), init?.method])).toEqual([
+        [statusUrl, 'GET'],
+        [contentUrl, 'GET'],
+      ]);
+      expect(fetchImpl).toHaveBeenLastCalledWith(
+        contentUrl,
+        expect.objectContaining({
+          redirect: 'error',
+          headers: expect.objectContaining({ authorization: 'Bearer synthetic-key' }),
+        }),
+      );
+    });
+
+    it('将代理地址交给流式归档时，忽略提示及旧响应中的替代地址', async () => {
+      const { execution, fetchImpl, provider } = recover(
+        {
+          url: 'https://newapi.example/v1/videos/another-task/content',
+          video_access: { mode: 'proxy', url: directUrl },
+        },
+        'url',
+      );
+      await expect(execution).resolves.toMatchObject({
+        output: { mediaType: 'video', kind: 'url', url: contentUrl },
+      });
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect(provider.archiveContentHeaders(contentUrl)).toEqual({
+        authorization: 'Bearer synthetic-key',
+      });
+    });
+  });
+
   it('接受 newapi-video-v1，拒绝未实现的 sora-v1', () => {
     expect(() => providerFor(vi.fn(), 'newapi-video-v1')).not.toThrow();
     expect(

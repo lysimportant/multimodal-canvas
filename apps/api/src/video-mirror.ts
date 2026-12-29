@@ -9,11 +9,14 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import type { AssetByteRange } from './asset-shares';
 
 export interface VideoMirror {
+  /** 主桶内生成原件没有副本标记，签发前仍须核实对象。 */
+  readonly primary?: true;
   sign(
     assetId: string,
     digest: string,
     sizeBytes: number,
     expiresIn: number,
+    imageMimeType?: string,
   ): Promise<string | undefined>;
 }
 
@@ -44,6 +47,12 @@ const digestPattern = '[a-f0-9]{64}';
 const assetIdRegex = new RegExp(`^${assetIdPattern}$`);
 const digestRegex = new RegExp(`^${digestPattern}$`);
 const mirrorSourceKeyRegex = new RegExp(`^${assetIdPattern}/v1-${digestPattern}$`);
+
+/** 香港图片签名只允许浏览器原生支持的栅格格式。 */
+export function hongKongMirrorImageMimeType(value: string | undefined): string | undefined {
+  const mimeType = value?.split(';', 1)[0]?.trim().toLowerCase();
+  return mimeType && /^image\/(?:png|jpeg|webp|gif|avif)$/.test(mimeType) ? mimeType : undefined;
+}
 
 function validChinaMirrorObject(
   id: string,
@@ -191,12 +200,27 @@ export function createChinaMediaMirror(env: NodeJS.ProcessEnv): ChinaMediaMirror
   };
 }
 
+/** 只向 API 提供主桶生成原件的短期读取能力，不注册副本写入或清理。 */
+export function createHongKongPrimaryReader(env: NodeJS.ProcessEnv): VideoMirror {
+  if (env.S3_REGION !== 'cn-hongkong' || !env.S3_BUCKET?.trim()) {
+    throw new Error('香港主桶区域或名称无效');
+  }
+  const { sign } = createHongKongClient(env, env.S3_BUCKET.trim());
+  return { primary: true, sign };
+}
+
 /** 专用私有桶。使用服务端固定地域，永不接受客户端传入的对象键、主机或凭据。 */
 export function createVideoMirror(
   env: NodeJS.ProcessEnv,
 ): (VideoMirror & { delete(key: string): Promise<void> }) | undefined {
   if (env.OSS_VIDEO_ENABLED !== 'true') return undefined;
-  const bucket = env.OSS_VIDEO_BUCKET?.trim();
+  return createHongKongClient(env, env.OSS_VIDEO_BUCKET?.trim());
+}
+
+function createHongKongClient(
+  env: NodeJS.ProcessEnv,
+  bucket: string | undefined,
+): VideoMirror & { delete(key: string): Promise<void> } {
   const accessKeyId = env.OSS_VIDEO_READ_KEY?.trim();
   const secretAccessKey = env.OSS_VIDEO_READ_SECRET?.trim();
   if (
@@ -231,15 +255,28 @@ export function createVideoMirror(
         throw new Error('香港副本删除失败，等待桶生命周期清理');
       }
     },
-    async sign(id, digest, sizeBytes, expiresIn) {
-      if (!/^[a-f0-9-]{36}$/.test(id) || !/^[a-f0-9]{64}$/.test(digest) || sizeBytes <= 0)
+    async sign(id, digest, sizeBytes, expiresIn, imageMimeType) {
+      const image =
+        imageMimeType === undefined ? undefined : hongKongMirrorImageMimeType(imageMimeType);
+      if (
+        !assetIdRegex.test(id) ||
+        !digestRegex.test(digest) ||
+        !Number.isSafeInteger(sizeBytes) ||
+        sizeBytes <= 0 ||
+        !Number.isSafeInteger(expiresIn) ||
+        expiresIn < 1 ||
+        expiresIn > 900 ||
+        (imageMimeType !== undefined && !image)
+      )
         return undefined;
       const target = { Bucket: bucket, Key: `${prefix}/${id}/v1-${digest}` };
       const head = await client.send(new HeadObjectCommand(target), {
         abortSignal: AbortSignal.timeout(1200),
       });
-      if (head.ContentLength !== sizeBytes || !head.ContentType?.startsWith('video/'))
-        return undefined;
+      const correctMediaType = image
+        ? hongKongMirrorImageMimeType(head.ContentType) === image
+        : head.ContentType?.startsWith('video/');
+      if (head.ContentLength !== sizeBytes || !correctMediaType) return undefined;
       return getSignedUrl(client, new GetObjectCommand(target), { expiresIn });
     },
   };

@@ -5,6 +5,76 @@ export type UploadMetadata = {
   sha256: string;
 };
 
+export type UploadTransferProgress =
+  { phase: 'transferring'; fraction: number | null } | { phase: 'confirming' };
+
+export type CanvasUploadProgress = {
+  phase: 'preparing' | 'transferring' | 'confirming' | 'settled';
+  percent: number | null;
+  confirmed: number;
+  failed: number;
+  total: number;
+};
+
+type FileUploadProgress = {
+  phase: UploadTransferProgress['phase'] | 'preparing' | 'confirmed' | 'failed';
+  size: number;
+  transferred: number;
+  lengthComputable: boolean;
+};
+
+/** 浏览器完成发送后，服务器仍需要确认资源已可用。 */
+export function uploadTransferProgress(event: ProgressEvent): UploadTransferProgress {
+  if (!event.lengthComputable || event.total <= 0) return { phase: 'transferring', fraction: null };
+  if (event.loaded >= event.total) return { phase: 'confirming' };
+  return { phase: 'transferring', fraction: event.loaded / event.total };
+}
+
+export function createCanvasUploadProgress(files: readonly Pick<File, 'size'>[]) {
+  const entries = files.map<FileUploadProgress>(({ size }) => ({
+    phase: 'preparing',
+    size,
+    transferred: 0,
+    lengthComputable: true,
+  }));
+
+  return {
+    update(index: number, progress: UploadTransferProgress | { phase: 'confirmed' | 'failed' }) {
+      const entry = entries[index];
+      if (progress.phase === 'transferring') {
+        if (entry.phase !== 'preparing' && entry.phase !== 'transferring') return;
+        entry.lengthComputable = progress.fraction !== null;
+        if (progress.fraction !== null)
+          entry.transferred = Math.max(entry.transferred, progress.fraction * entry.size);
+      } else if (progress.phase === 'confirming' || progress.phase === 'confirmed') {
+        entry.transferred = entry.size;
+      }
+      entry.phase = progress.phase;
+    },
+    get(): CanvasUploadProgress {
+      const total = entries.length;
+      const confirmed = entries.filter((entry) => entry.phase === 'confirmed').length;
+      const failed = entries.filter((entry) => entry.phase === 'failed').length;
+      const transmitting = entries.filter((entry) => entry.phase === 'transferring');
+      if (transmitting.length) {
+        const totalBytes = entries.reduce((sum, entry) => sum + entry.size, 0);
+        const transferred = entries.reduce((sum, entry) => sum + entry.transferred, 0);
+        const percent =
+          totalBytes && transmitting.every((entry) => entry.lengthComputable)
+            ? Math.min(99, Math.floor((transferred / totalBytes) * 100))
+            : null;
+        return { phase: 'transferring', percent, confirmed, failed, total };
+      }
+      const phase = entries.some((entry) => entry.phase === 'confirming')
+        ? 'confirming'
+        : confirmed + failed < total
+          ? 'preparing'
+          : 'settled';
+      return { phase, percent: null, confirmed, failed, total };
+    },
+  };
+}
+
 /** 单文件限制；在读取文件和计算摘要之前校验，避免大文件占用浏览器内存。 */
 export const MAX_UPLOAD_SIZE_BYTES = 512 * 1024 * 1024;
 export const UPLOAD_TIMEOUT_MS = 30 * 60 * 1000;
@@ -13,34 +83,6 @@ export function assertUploadSize(file: Pick<File, 'name' | 'size'>) {
   if (file.size > MAX_UPLOAD_SIZE_BYTES) {
     throw new Error(`${file.name} 超过单文件 512 MB 上传上限，请选择更小的文件`);
   }
-}
-
-export type UploadInitTurn = { wait: () => Promise<void>; release: () => void };
-
-/** 同一批按选择顺序调用初始化接口；读取和传输仍可并行。 */
-export function createUploadInitSequence(signal: AbortSignal) {
-  let previous = Promise.resolve();
-  const canceled = new Promise<void>((resolve) => {
-    signal.addEventListener('abort', () => resolve(), { once: true });
-  });
-
-  return (): UploadInitTurn => {
-    const before = previous;
-    let release!: () => void;
-    const started = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    // 提前失败的文件可以释放自己的位置，后续文件仍要等更早的文件。
-    previous = before.then(() => started);
-    return {
-      wait: async () => {
-        signal.throwIfAborted();
-        await Promise.race([before, canceled]);
-        signal.throwIfAborted();
-      },
-      release,
-    };
-  };
 }
 
 /** 文件按入队顺序开始，每次最多两个，在途文件合计不超过单文件内存预算。 */

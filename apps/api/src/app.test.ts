@@ -260,6 +260,15 @@ describe('OpenAPI endpoint', () => {
     expect(runSchema.additionalProperties).toBe(false);
     expect(runSchema.properties.providerJob).toBeUndefined();
     expect(runSchema.properties.platformJobId).toMatchObject({ type: 'string' });
+    expect(runSchema.required).not.toContain('videoProgress');
+    expect(runSchema.properties.videoProgress).toMatchObject({
+      required: ['stage'],
+      additionalProperties: false,
+      properties: {
+        stage: { enum: ['submitted', 'queued', 'running', 'completed'] },
+        percent: { type: 'number', minimum: 0, maximum: 100 },
+      },
+    });
     expect(runSchema.properties.nodeTimings).toMatchObject({
       type: 'object',
       additionalProperties: { additionalProperties: false },
@@ -3134,6 +3143,99 @@ describe('T15C credential and model resolution contracts', () => {
 });
 
 describe('project event stream', () => {
+  it('只公开目标视频的已验证进度，实时事件与运行详情采用相同字段', async () => {
+    const runService = new MemoryRunService();
+    const projects = new MemoryProjectStore();
+    const project = await projects.create({ name: 'Video progress' });
+    const streamApp = buildApp({ logger: false, projectStore: projects, runService });
+    const address = await streamApp.listen({ port: 0, host: '127.0.0.1' });
+    const controller = new AbortController();
+    try {
+      const stored = await runService.create(
+        createRunSnapshot(
+          project.id,
+          {
+            revision: 0,
+            nodes: [
+              {
+                id: 'video',
+                type: 'video',
+                position: { x: 0, y: 0 },
+                data: { label: 'Video', mode: 'generate', mediaType: 'video' },
+              },
+            ],
+            edges: [],
+          },
+          'video',
+        ),
+      );
+      const observed = {
+        ...stored,
+        status: 'processing' as const,
+        progress: 95,
+        providerJob: {
+          ...stored.providerJob!,
+          platformJobId: 'task',
+          payload: {
+            workflowNodeId: 'video',
+            videoProgress: { stage: 'running', percent: 35, internal: 'not-public' },
+          },
+        },
+      };
+      vi.spyOn(runService, 'listByProject').mockResolvedValue([observed]);
+      const getRun = vi.spyOn(runService, 'get').mockResolvedValue(observed);
+      const getPublicRun = async () => {
+        const response = await streamApp.inject({ method: 'GET', url: `/v1/runs/${stored.id}` });
+        expect(response.statusCode).toBe(200);
+        return response.json().run;
+      };
+      for (const [platformJobId, payload, expected] of [
+        [undefined, { videoProgress: { stage: 'running', percent: 95 } }, undefined],
+        ['task', { progress: 95 }, undefined],
+        ['task', { workflowNodeId: 'other', videoProgress: { stage: 'running' } }, undefined],
+        ['task', { videoProgress: { stage: 'invalid', percent: 50 } }, undefined],
+        ['task', { videoProgress: { stage: 'queued', percent: '0' } }, { stage: 'queued' }],
+        ['task', { videoProgress: { stage: 'running', percent: -1 } }, { stage: 'running' }],
+        [
+          'task',
+          { videoProgress: { stage: 'running', percent: 40.5 } },
+          { stage: 'running', percent: 40.5 },
+        ],
+      ] as const) {
+        getRun.mockResolvedValueOnce({
+          ...observed,
+          providerJob: { ...stored.providerJob!, platformJobId, payload },
+        });
+        expect((await getPublicRun()).videoProgress).toEqual(expected);
+      }
+      const otherMedia = structuredClone(observed);
+      otherMedia.snapshot.nodes[0]!.data.mediaType = 'image';
+      getRun.mockResolvedValueOnce(otherMedia);
+      expect((await getPublicRun()).videoProgress).toBeUndefined();
+      const rest = await getPublicRun();
+      expect(rest.progress).toBe(95);
+      expect(rest.videoProgress).toEqual({ stage: 'running', percent: 35 });
+      const response = await fetch(`${address}/v1/projects/${project.id}/events`, {
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(3000)]),
+      });
+      expect(response.status).toBe(200);
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let stream = '';
+      while (!stream.includes('event: run.updated') || !stream.endsWith('\n\n')) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        stream += decoder.decode(chunk.value, { stream: true });
+      }
+      await reader.cancel();
+      expect(stream).toContain(`event: run.updated\ndata: ${JSON.stringify(rest)}\n\n`);
+      expect(stream).not.toContain('not-public');
+    } finally {
+      controller.abort();
+      await streamApp.close();
+    }
+  });
+
   it('returns not found for an unknown project', async () => {
     const response = await app.inject({
       method: 'GET',
@@ -3298,6 +3400,10 @@ describe('webhook and run idempotency boundaries', () => {
           platformJobId: 'platform-webhook-app',
           status: 'submitted',
           progress: 5,
+          payload: {
+            workflowNodeId: 'node_webhook_app',
+            videoProgress: { stage: 'submitted', internal: 'not-public' },
+          },
         });
         signalProviderReady();
         await executorReleased;
@@ -3377,7 +3483,18 @@ describe('webhook and run idempotency boundaries', () => {
         payload: { projectId },
       });
       expect(created.statusCode).toBe(202);
+      expect(created.json().run.videoProgress).toBeUndefined();
       await providerReady;
+
+      const getPublicRun = async () => {
+        const response = await webhookApp.inject({
+          method: 'GET',
+          url: `/v1/runs/${created.json().run.id}`,
+        });
+        expect(response.statusCode).toBe(200);
+        return response.json().run;
+      };
+      expect((await getPublicRun()).videoProgress).toEqual({ stage: 'submitted' });
 
       const callback = await webhookApp.inject({
         method: 'POST',
@@ -3387,6 +3504,8 @@ describe('webhook and run idempotency boundaries', () => {
           taskId: 'platform-webhook-app',
           status: 'running',
           progress: 95,
+          videoProgress: { stage: 'completed', percent: 100 },
+          workflowNodeId: 'other',
           authorization: 'must-not-appear-in-run',
         },
       });
@@ -3425,6 +3544,7 @@ describe('webhook and run idempotency boundaries', () => {
       expect(current.json().run).toMatchObject({
         status: 'processing',
         progress: 95,
+        videoProgress: { stage: 'running', percent: 95 },
         platformJobId: 'platform-webhook-app',
         snapshot: { canvasRevision: 1, inputCount: 0, inputs: [] },
       });
@@ -3438,6 +3558,7 @@ describe('webhook and run idempotency boundaries', () => {
         expect.objectContaining({
           id: created.json().run.id,
           platformJobId: 'platform-webhook-app',
+          videoProgress: { stage: 'running', percent: 95 },
         }),
       ]);
       expect(history.json().runs[0].providerJob).toBeUndefined();
@@ -3457,6 +3578,44 @@ describe('webhook and run idempotency boundaries', () => {
         },
       });
       expect(JSON.stringify(current.json())).not.toContain('must-not-appear-in-run');
+      for (const [index, [data, expected]] of (
+        [
+          [
+            { status: 'queued', progress: 0 },
+            { stage: 'queued', percent: 0 },
+          ],
+          [
+            { status: 'in_progress', progress: '78%' },
+            { stage: 'running', percent: 78 },
+          ],
+          [
+            { status: 'running', progress: 0.35 },
+            { stage: 'running', percent: 35 },
+          ],
+          [{ status: 'running' }, { stage: 'running' }],
+          [{ status: 'running', progress: 101 }, { stage: 'running' }],
+          [
+            { status: 'running', progress: 100 },
+            { stage: 'running', percent: 100 },
+          ],
+        ] as const
+      ).entries()) {
+        const response = await webhookApp.inject({
+          method: 'POST',
+          url: '/v1/webhooks/newapi',
+          payload: {
+            eventId: `webhook-progress-${index}`,
+            taskId: 'platform-webhook-app',
+            data,
+            videoProgress: { stage: 'completed', percent: 100 },
+          },
+        });
+        expect(response.statusCode).toBe(202);
+        const run = await getPublicRun();
+        expect(run.status).toBe('processing');
+        expect(run.progress).toBeGreaterThanOrEqual(95);
+        expect(run.videoProgress).toEqual(expected);
+      }
     } finally {
       releaseExecutor();
       await webhookApp.close();

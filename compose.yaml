@@ -1,4 +1,4 @@
-# 默认 PostgreSQL、TLS Redis 和外部 R2；New API 必须独立部署。
+# 默认 PostgreSQL、TLS Redis 和外部对象存储；New API 必须独立部署。
 name: multimodal-canvas-app
 
 x-logging: &bounded-logging
@@ -21,24 +21,24 @@ x-runtime-environment: &runtime-environment
   WORKER_PROVIDER: newapi
   WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-20}
   NEW_API_TIMEOUT_MS: ${NEW_API_TIMEOUT_MS:-1800000}
-  S3_ENDPOINT: ${S3_ENDPOINT:?必须配置 Cloudflare R2 S3_ENDPOINT}
-  S3_BUCKET: ${S3_BUCKET:?必须配置已有 R2 S3_BUCKET}
+  S3_ENDPOINT: ${S3_ENDPOINT:?必须配置对象存储 S3_ENDPOINT}
+  S3_BUCKET: ${S3_BUCKET:?必须配置已有私有桶 S3_BUCKET}
   # 可选对象存储资产前缀（默认 assets）；多套环境共用同一桶时必须配置不同前缀隔离。
   S3_KEY_PREFIX: ${S3_KEY_PREFIX:-}
-  # 孤儿对象自动清理默认关闭，避免不同环境的数据库共用同一 R2 桶时互相误删 24 小时前对象；
+  # 孤儿对象自动清理默认关闭，避免不同环境的数据库共用同一桶时互相误删 24 小时前对象；
   # 仅在确认单一数据库独占当前桶/前缀时显式设为 true。
   ASSET_ORPHAN_PRUNE_ENABLED: ${ASSET_ORPHAN_PRUNE_ENABLED:-false}
-  S3_ACCESS_KEY: ${S3_ACCESS_KEY:?必须配置 R2 S3_ACCESS_KEY}
-  S3_SECRET_KEY: ${S3_SECRET_KEY:?必须配置 R2 S3_SECRET_KEY}
-  S3_REGION: auto
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:?必须配置 S3_ACCESS_KEY}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:?必须配置 S3_SECRET_KEY}
+  # 主存储使用香港 OSS 私有桶。
+  S3_REGION: ${S3_REGION:-cn-hongkong}
   S3_UPLOAD_MODE: proxy
-  # 预览默认仍由 API 代理：本机实测浏览器直连 R2 约 0.4-0.6MB/s，而 API 容器到 R2 约 3.3MB/s，
-  # 直连反而更慢（10MB 视频 12-21s vs 2.8-3.2s，11MB 图片 18.6s vs 3.7s）。
-  # 对象存储网络路径更好的部署可设 S3_DOWNLOAD_MODE=direct 打开预签名直连；前端会回退 proxy 签名地址。
-  S3_DOWNLOAD_MODE: ${S3_DOWNLOAD_MODE:-proxy}
+  # 默认以香港 OSS 公网端点签发下载 URL；需要经本站下载时设为 proxy。
+  S3_DOWNLOAD_MODE: ${S3_DOWNLOAD_MODE:-direct}
   RESULT_ASSET_S3_TIMEOUT_MS: ${RESULT_ASSET_S3_TIMEOUT_MS:-1800000}
   # 归档下载的空闲超时（毫秒）：只有连续这么久没有任何进展才中止，不限制总传输时长。
   RESULT_ASSET_DOWNLOAD_TIMEOUT_MS: ${RESULT_ASSET_DOWNLOAD_TIMEOUT_MS:-600000}
+  # 香港 OSS 保持为空，由 API 代理向 Provider 提供素材。
   S3_PROVIDER_ENDPOINT: ${S3_PROVIDER_ENDPOINT:-}
   AWS_REQUEST_CHECKSUM_CALCULATION: WHEN_REQUIRED
   AWS_RESPONSE_CHECKSUM_VALIDATION: WHEN_REQUIRED
@@ -144,12 +144,15 @@ services:
       <<: *runtime-environment
       UPLOAD_LOCAL_ROOT: /var/lib/canvas-uploads
       UPLOAD_LOCAL_FIRST: ${UPLOAD_LOCAL_FIRST:-true}
+      VIDEO_DOWNLOAD_LIMIT_ENABLED: ${VIDEO_DOWNLOAD_LIMIT_ENABLED:-true}
+      VIDEO_DOWNLOAD_SLOW_BPS: ${VIDEO_DOWNLOAD_SLOW_BPS:-524288}
+      VIDEO_DOWNLOAD_POOL_BPS: ${VIDEO_DOWNLOAD_POOL_BPS:-4194304}
       RESULT_MEDIA_CACHE_ROOT: /var/lib/canvas-results
       RESULT_CDN_HOSTS: ${RESULT_CDN_HOSTS:-}
       OSS_VIDEO_ENABLED: ${OSS_VIDEO_ENABLED:-false}
       OSS_VIDEO_BUCKET: ${OSS_VIDEO_BUCKET:-}
-      OSS_VIDEO_READ_KEY: ${OSS_VIDEO_READ_KEY:-}
-      OSS_VIDEO_READ_SECRET: ${OSS_VIDEO_READ_SECRET:-}
+      OSS_VIDEO_READ_KEY: ${OSS_VIDEO_READ_KEY:?必须配置 API 的 OSS_VIDEO_READ_KEY}
+      OSS_VIDEO_READ_SECRET: ${OSS_VIDEO_READ_SECRET:?必须配置 API 的 OSS_VIDEO_READ_SECRET}
       OSS_CN_ENABLED: ${OSS_CN_ENABLED:-false}
       OSS_CN_BUCKET: ${OSS_CN_BUCKET:-}
       OSS_CN_REGION: ${OSS_CN_REGION:-cn-hangzhou}
@@ -188,6 +191,9 @@ services:
       RESULT_CDN_HOSTS: ${RESULT_CDN_HOSTS:-}
       OSS_VIDEO_ENABLED: ${OSS_VIDEO_ENABLED:-false}
       OSS_VIDEO_BUCKET: ${OSS_VIDEO_BUCKET:-}
+      # Worker 使用独立主桶读凭据，副本凭据只用于写入及清理未提交对象。
+      OSS_VIDEO_READ_KEY: ${OSS_PRIMARY_READ_KEY:?必须配置 Worker 的 OSS_PRIMARY_READ_KEY}
+      OSS_VIDEO_READ_SECRET: ${OSS_PRIMARY_READ_SECRET:?必须配置 Worker 的 OSS_PRIMARY_READ_SECRET}
       OSS_VIDEO_WRITE_KEY: ${OSS_VIDEO_WRITE_KEY:-}
       OSS_VIDEO_WRITE_SECRET: ${OSS_VIDEO_WRITE_SECRET:-}
       OSS_CN_ENABLED: ${OSS_CN_ENABLED:-false}

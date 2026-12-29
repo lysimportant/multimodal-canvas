@@ -97,6 +97,53 @@ function harness() {
 }
 
 describe('Manju seedance-2.5 / newapi-video-v1', () => {
+  it.each(['output', 'data.output', 'preferred', 'same-origin'])(
+    '完成结果 %s 只将独立 HTTPS 视频地址交给归档器，保留原地址优先级',
+    async (shape) => {
+      const direct = 'https://media.example.com/clip.mp4?sign=synthetic&expires=1999999999';
+      const preferred = 'https://media.example.com/primary.mp4';
+      const output = { url: shape === 'same-origin' ? 'https://newapi.invalid/other' : direct };
+      const fetchImpl = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(Response.json({ id: 'task', status: 'queued' }))
+        .mockResolvedValueOnce(
+          Response.json({
+            id: 'task',
+            status: 'completed',
+            ...(shape === 'preferred' ? { url: preferred } : {}),
+            ...(shape === 'data.output' ? { data: { output } } : { output }),
+          }),
+        );
+      const provider = new NewApiVideoProvider({
+        baseUrl: 'https://newapi.invalid/v1',
+        apiKey: 'synthetic',
+        videoContract: 'newapi-video-v1',
+        videoContentDelivery: 'url',
+        fetchImpl,
+        pollIntervalMs: 0,
+        maxPollAttempts: 1,
+      });
+      const onProviderJob = vi.fn();
+      const execution = await provider.execute({
+        snapshot: snapshotFor(),
+        runId: 'manju-test',
+        onProviderJob,
+      });
+      const url =
+        shape === 'same-origin'
+          ? 'https://newapi.invalid/v1/videos/task/content'
+          : shape === 'preferred'
+            ? preferred
+            : direct;
+      expect(execution.output).toMatchObject({ kind: 'url', url });
+      expect(provider.archiveContentHeaders(direct)).toBeUndefined();
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      expect(
+        JSON.stringify([execution.result, execution.providerJob, onProviderJob.mock.calls]),
+      ).not.toContain(direct);
+    },
+  );
+
   it('长中文提示词只发送一次，按类型发送字符串数组并记录对应固定版本和顺序', async () => {
     const snapshot = snapshotFor();
     const prompt = '沿山路缓慢前行，远处云海逐渐散开。'.repeat(100) + '镜头停在山顶。';

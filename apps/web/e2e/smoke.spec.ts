@@ -948,9 +948,6 @@ function waitForCanvasResponse(page: Page, method: 'GET' | 'PATCH') {
 }
 
 async function openCanvasResourcePanel(page: Page, mobile = false) {
-  await page.addInitScript(() => {
-    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
-  });
   const loaded = waitForCanvasResponse(page, 'GET');
   await page.goto(projectPath);
   await loaded;
@@ -1039,6 +1036,8 @@ test.beforeEach(async ({ page, baseURL }) => {
   });
   await page.context().addInitScript(() => {
     // Playwright 为每个测试创建独立上下文；刷新时保留模型记忆等真实持久化行为。
+    // 这些用例模拟已完成引导的用户，避免首次访问的遮罩拦截画布操作。
+    window.localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
     // 私有画布验收使用模拟会话；所有 API 均由本文件拦截，不访问真实账户。
     window.localStorage.setItem(
       'multimodal-canvas:auth-session',
@@ -1076,6 +1075,8 @@ async function installPreviewControlsFixture(
       : mediaType === 'video'
         ? readFileSync(new URL('../public/demo/field-study.mp4', import.meta.url))
         : Buffer.from('独立的文本节点验收内容');
+  const assetPath = '/v1/assets/preview-controls-asset';
+  const versionPath = `${assetPath}/versions/1`;
   const asset: Asset = {
     id: 'preview-controls-asset',
     name: `${mediaType}-original`,
@@ -1084,7 +1085,7 @@ async function installPreviewControlsFixture(
     sizeBytes: body.length,
     status: 'ready',
     tags: [],
-    contentUrl: '/v1/assets/preview-controls-asset/content',
+    contentUrl: `${assetPath}/content`,
   };
   const canvas: CanvasDocument = {
     revision: 0,
@@ -1113,11 +1114,60 @@ async function installPreviewControlsFixture(
     if (route.request().method() === 'GET') await json(route, { canvas });
     else await route.fallback();
   });
-  await page.route('**/v1/assets', async (route) => json(route, { assets: [asset] }));
-  await page.route('**/v1/assets/preview-controls-asset/content**', async (route) => {
-    await route.fulfill({ contentType: mimeType, body });
+  await page.route(
+    (url) => url.pathname === '/v1/assets',
+    async (route) => {
+      if (route.request().method() === 'GET') await json(route, { assets: [asset] });
+      else await route.fallback();
+    },
+  );
+  await page.route(`**${assetPath}/versions`, async (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    await json(route, {
+      versions: [
+        {
+          id: `${asset.id}-1`,
+          assetId: asset.id,
+          version: 1,
+          contentUrl: `${versionPath}/content`,
+          createdAt: project.createdAt,
+          sizeBytes: asset.sizeBytes,
+        },
+      ],
+    });
   });
-  return { asset, body };
+  const contentPaths = [asset.contentUrl, `${versionPath}/content`];
+  await page.route(
+    (url) => contentPaths.includes(url.pathname),
+    async (route) => {
+      if (route.request().method() === 'GET') await route.fulfill({ contentType: mimeType, body });
+      else await route.fallback();
+    },
+  );
+  if (mediaType === 'image') {
+    const thumbnails = [
+      `${assetPath}/derivatives/thumbnail`,
+      `${versionPath}/derivatives/thumbnail`,
+    ];
+    await page.route(
+      (url) => thumbnails.includes(url.pathname),
+      async (route) => {
+        if (route.request().method() === 'GET')
+          await route.fulfill({ contentType: mimeType, body });
+        else await route.fallback();
+      },
+    );
+  } else if (mediaType === 'video') {
+    await page.route(
+      (url) => url.pathname === `${assetPath}/derivatives/poster`,
+      async (route) => {
+        if (route.request().method() === 'GET')
+          await route.fulfill({ contentType: 'image/jpeg', body: reviewPoster });
+        else await route.fallback();
+      },
+    );
+  }
+  return { asset, body, contentPaths };
 }
 
 test('节点操作改进：文本悬浮卡片随图标收缩并允许超出节点', async ({ page }, testInfo) => {
@@ -1260,12 +1310,20 @@ test('节点操作改进：资源图片节点首击输入再次预览', async ({
 
 for (const mediaType of ['image', 'video'] as const) {
   test(`节点操作改进：${mediaType}悬浮下载保存原始字节且不打开预览`, async ({ page }, testInfo) => {
-    const { body } = await installPreviewControlsFixture(page, mediaType);
+    const { body, contentPaths } = await installPreviewControlsFixture(page, mediaType);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(projectPath);
     const node = page.locator('.flow-generate-node');
     await expect(node.locator(mediaType === 'image' ? 'img' : 'video')).toBeVisible();
     await node.hover();
+    const originalDownloadHeaders: (string | undefined)[] = [];
+    if (mediaType === 'video') {
+      page.on('request', (request) => {
+        const { pathname, search } = new URL(request.url());
+        if (request.method() === 'GET' && !search && contentPaths.includes(pathname))
+          originalDownloadHeaders.push(request.headers()['x-canvas-download']);
+      });
+    }
     const downloadEvent = page.waitForEvent('download');
     await node.getByRole('button', { name: /^下载/ }).click();
     const download = await downloadEvent;
@@ -1275,6 +1333,7 @@ for (const mediaType of ['image', 'video'] as const) {
     expect(readFileSync(saved).equals(body)).toBe(true);
     await expect(page.getByRole('dialog')).toHaveCount(0);
     if (mediaType === 'video') {
+      expect(originalDownloadHeaders).toEqual(['1']);
       await node.getByRole('button', { name: '播放视频', exact: true }).click();
       await expect
         .poll(() => node.locator('video').evaluate((video: HTMLVideoElement) => video.paused))
@@ -3718,9 +3777,6 @@ test('系统剪贴板是非法文本时回退到内存剪贴板', async ({ page 
  * 首选位置的空图片节点，用于验证碰撞定位不会重叠。
  */
 async function installImageEditFixture(page: Page, prompt = '换成夜景') {
-  await page.addInitScript(() =>
-    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done'),
-  );
   const mimeType = 'image/png';
   const asset: Asset = {
     id: 'image-edit-source-asset',

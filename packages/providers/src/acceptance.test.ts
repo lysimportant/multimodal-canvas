@@ -280,8 +280,11 @@ describe('Provider 本地契约验收', () => {
   it('进度回调异常保留已创建身份且脱敏', async () => {
     const fetchImpl = vi
       .fn<typeof fetch>()
-      .mockResolvedValue(jsonResponse({ request_id: 'created-job' }));
+      .mockResolvedValue(jsonResponse({ request_id: 'created-job', progress: 0 }));
     const onProviderJob = vi.fn();
+    const reportProgress = vi.fn(() => {
+      throw new Error('private callback data');
+    });
     const provider = new NewApiVideoProvider({
       baseUrl: 'https://newapi.example/v1',
       apiKey: 'synthetic-local',
@@ -291,9 +294,7 @@ describe('Provider 本地契约验收', () => {
       provider.execute({
         snapshot: snapshotFor('video'),
         onProviderJob,
-        reportProgress: () => {
-          throw new Error('private callback data');
-        },
+        reportProgress,
       }),
     ).rejects.toMatchObject({
       code: 'VIDEO_PROGRESS_FAILED',
@@ -304,6 +305,7 @@ describe('Provider 本地契约验收', () => {
     expect(onProviderJob).toHaveBeenCalledWith(
       expect.objectContaining({ platformJobId: 'created-job' }),
     );
+    expect(reportProgress).toHaveBeenCalledExactlyOnceWith(0);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 

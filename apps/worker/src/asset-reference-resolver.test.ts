@@ -49,6 +49,7 @@ vi.mock('bullmq', () => {
 });
 
 import {
+  createAssetReferenceResolverFromEnvironment,
   S3AssetReferenceBlobStore,
   StoredAssetReferenceResolver,
 } from './asset-reference-resolver';
@@ -82,6 +83,101 @@ function createRunWorker(options: Parameters<typeof createAuthorizedTestRunWorke
   return createAuthorizedTestRunWorker(options);
 }
 
+describe('S3 主存储素材读取', () => {
+  beforeEach(() => {
+    vi.stubEnv('DATABASE_URL', 'postgresql://test:test@127.0.0.1:1/test');
+    vi.stubEnv('S3_BUCKET', 'canvas-fixture');
+    vi.stubEnv('S3_REGION', 'cn-hongkong');
+    vi.stubEnv('S3_ACCESS_KEY', 'synthetic-write-key');
+    vi.stubEnv('S3_SECRET_KEY', 'synthetic-write-secret');
+    vi.stubEnv('OSS_VIDEO_READ_KEY', 'synthetic-read-key');
+    vi.stubEnv('OSS_VIDEO_READ_SECRET', 'synthetic-read-secret');
+    vi.stubEnv('S3_PROVIDER_ENDPOINT', undefined);
+    vi.stubEnv('RESULT_ASSET_MAX_BYTES', undefined);
+    vi.stubEnv('UPLOAD_LOCAL_ROOT', undefined);
+    vi.stubEnv('CANVAS_WEB_URL', undefined);
+  });
+
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([
+    'https://s3.oss-cn-hongkong.aliyuncs.com',
+    'https://s3.oss-cn-hongkong-internal.aliyuncs.com/',
+  ])('使用独立读取凭据和虚拟主机访问 %s', async (endpoint) => {
+    vi.stubEnv('S3_ENDPOINT', endpoint);
+    const { assetReferenceResolver, close } = createAssetReferenceResolverFromEnvironment();
+    try {
+      const store = (assetReferenceResolver as StoredAssetReferenceResolver)[
+        'blobStore'
+      ] as S3AssetReferenceBlobStore;
+      const { config } = store['client'];
+      expect(config.forcePathStyle).toBe(false);
+      await expect(config.responseChecksumValidation()).resolves.toBe('WHEN_REQUIRED');
+      await expect(config.credentials()).resolves.toMatchObject({
+        accessKeyId: 'synthetic-read-key',
+        secretAccessKey: 'synthetic-read-secret',
+      });
+      expect(store.createProviderGetUrl).toBeUndefined();
+    } finally {
+      await close?.();
+    }
+  });
+
+  it('保留独立 Provider 端点的路径寻址', async () => {
+    vi.stubEnv('S3_ENDPOINT', 'https://s3.oss-cn-hongkong.aliyuncs.com');
+    vi.stubEnv('S3_PROVIDER_ENDPOINT', 'https://objects.example.com');
+    const { assetReferenceResolver, close } = createAssetReferenceResolverFromEnvironment();
+    try {
+      const store = (assetReferenceResolver as StoredAssetReferenceResolver)[
+        'blobStore'
+      ] as S3AssetReferenceBlobStore;
+      const url = new URL(
+        (await store.createProviderGetUrl?.('fixtures/image.png', {
+          expiresIn: 30,
+          contentType: 'image/png',
+        })) ?? '',
+      );
+      expect(url.origin).toBe('https://objects.example.com');
+      expect(url.pathname).toBe('/canvas-fixture/fixtures/image.png');
+    } finally {
+      await close?.();
+    }
+  });
+
+  it.each([
+    ['cn-hongkong', 'https://s3.oss-cn-hongkong.aliyuncs.com.example.test'],
+    ['cn-other', 'https://s3.oss-cn-hongkong.aliyuncs.com'],
+  ])('保留其他配置 %s %s 的读取行为', async (region, endpoint) => {
+    vi.stubEnv('S3_REGION', region);
+    vi.stubEnv('S3_ENDPOINT', endpoint);
+    const { assetReferenceResolver, close } = createAssetReferenceResolverFromEnvironment();
+    try {
+      const store = (assetReferenceResolver as StoredAssetReferenceResolver)[
+        'blobStore'
+      ] as S3AssetReferenceBlobStore;
+      const { config } = store['client'];
+      expect(config.forcePathStyle).toBe(true);
+      await expect(config.credentials()).resolves.toMatchObject({
+        accessKeyId: 'synthetic-write-key',
+        secretAccessKey: 'synthetic-write-secret',
+      });
+    } finally {
+      await close?.();
+    }
+  });
+
+  it.each(['OSS_VIDEO_READ_KEY', 'OSS_VIDEO_READ_SECRET'])(
+    '需要完整的香港读取凭据 %s',
+    (missingVariable) => {
+      vi.stubEnv('S3_ENDPOINT', 'https://s3.oss-cn-hongkong.aliyuncs.com');
+      vi.stubEnv(missingVariable, '');
+      expect(createAssetReferenceResolverFromEnvironment).toThrow(
+        '香港 OSS 主存储需要完整的读取凭据',
+      );
+    },
+  );
+});
+
 describe('本地上传原件读取', () => {
   const key = 'uploads/frozen-v2';
   const content = Buffer.from([0, 127, 255]);
@@ -103,9 +199,9 @@ describe('本地上传原件读取', () => {
     send.mockClear();
     vi.spyOn(S3Client.prototype, 'send').mockImplementation(send as unknown as S3Client['send']);
     s3 = new S3AssetReferenceBlobStore('canvas', {
-      endpoint: 'https://account.r2.cloudflarestorage.com',
+      endpoint: 'https://storage.example.test',
       providerEndpoint: 'https://objects.example.com',
-      region: 'auto',
+      region: 'us-east-1',
       accessKeyId: 'synthetic-access-key',
       secretAccessKey: 'synthetic-secret-key',
       forcePathStyle: true,
@@ -707,9 +803,9 @@ describe('StoredAssetReferenceResolver', () => {
 
   it('signs the frozen object key against the explicit public provider endpoint', async () => {
     const blobStore = new S3AssetReferenceBlobStore('canvas', {
-      endpoint: 'https://account.r2.cloudflarestorage.com',
+      endpoint: 'https://storage.example.test',
       providerEndpoint: 'https://objects.example.com',
-      region: 'auto',
+      region: 'us-east-1',
       accessKeyId: 'synthetic-access-key',
       secretAccessKey: 'synthetic-secret-key',
       forcePathStyle: true,

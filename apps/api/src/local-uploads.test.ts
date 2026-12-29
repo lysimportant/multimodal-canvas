@@ -124,7 +124,9 @@ async function fixture() {
   const put = vi.spyOn(remote, 'put');
   const get = vi.spyOn(remote, 'get');
   const head = vi.spyOn(remote, 'head');
-  const archiveUpload = vi.fn((key: string, data: Buffer) => remote.put(key, data));
+  const archiveUpload = vi.fn(
+    (key: string, data: Buffer, _signal?: AbortSignal, _mimeType?: string) => remote.put(key, data),
+  );
   const generator = {
     generate: vi.fn(async () => [
       { kind: 'thumbnail' as const, mimeType: 'image/jpeg', content: Buffer.from('thumb') },
@@ -173,7 +175,7 @@ async function fixture() {
 }
 
 describe('local upload lifecycle', () => {
-  it('keeps a freshly uploaded project image readable to the provider during a stalled and failed R2 PUT', async () => {
+  it('keeps a freshly uploaded project image readable to the provider during a stalled and failed storage PUT', async () => {
     const f = await fixture();
     vi.stubEnv('API_JWT_SECRET', randomUUID());
     const secret = randomUUID();
@@ -253,7 +255,7 @@ describe('local upload lifecycle', () => {
     }
   });
 
-  it('serves the same frozen provider reference before R2 archival and after cache eviction', async () => {
+  it('serves the same frozen provider reference before object storage archival and after cache eviction', async () => {
     const f = await fixture();
     const secret = randomUUID();
     vi.stubEnv('ASSET_ACCESS_URL_SECRET', secret);
@@ -350,7 +352,7 @@ describe('local upload lifecycle', () => {
     expect(await f.volume.objects.get(job.key)).toEqual(png);
   });
 
-  it('completes without R2 or FFmpeg, serves the signed fixed version and reopens after restart', async () => {
+  it('completes locally, serves the signed fixed version and reopens after restart', async () => {
     const f = await fixture();
     const app = buildApp({
       logger: false,
@@ -427,9 +429,9 @@ describe('local upload lifecycle', () => {
       await new UploadArchiver({ ...f.options, volume: restarted }).run();
       expect(f.warn).not.toHaveBeenCalled();
       expect(await restarted.pendingIds()).toEqual([]);
-      expect(f.archiveUpload.mock.calls.map(([key]) => key)).toEqual([
-        job.key,
-        job.key + '.derivatives/thumbnail',
+      expect(f.archiveUpload.mock.calls.map(([key, , , mimeType]) => [key, mimeType])).toEqual([
+        [job.key, 'image/png'],
+        [job.key + '.derivatives/thumbnail', 'image/jpeg'],
       ]);
       expect((await reopened.getDerivative(asset.id, 'thumbnail'))?.content.toString()).toBe(
         'thumb',
@@ -653,6 +655,11 @@ describe('local upload lifecycle', () => {
     expect(await f.volume.pendingIds()).toEqual([id]);
     await archiver.run();
     expect(f.generator.generate).toHaveBeenCalledTimes(1);
+    expect(f.archiveUpload.mock.calls.map(([key, , , mimeType]) => [key, mimeType])).toEqual([
+      [job.key, 'image/png'],
+      [job.key, 'image/png'],
+      [job.key + '.derivatives/thumbnail', 'image/jpeg'],
+    ]);
     expect(await f.volume.pendingIds()).toEqual([]);
     await f.volume.sweep(now + UPLOAD_CACHE_MS - 1);
     expect(await f.volume.objects.exists(job.key)).toBe(true);
@@ -749,7 +756,7 @@ describe('local upload lifecycle', () => {
     }
   });
 
-  it('validates single-part R2 objects without a full GET or a second PUT after restart', async () => {
+  it('validates single-part stored objects without a full GET or a second PUT after restart', async () => {
     const remote = new S3BlobStore('test');
     const missing = { $metadata: { httpStatusCode: 404 } };
     const verified = {

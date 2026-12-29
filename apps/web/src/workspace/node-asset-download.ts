@@ -18,6 +18,7 @@ import {
   cacheDownloadedVideo,
   hasReplayOriginal,
   noteUpstreamFailure,
+  ossMediaReadExpiry,
   upstreamUnavailable,
   videoCacheGeneration,
 } from './video-replay';
@@ -37,19 +38,6 @@ const mediaExtensions: Readonly<Record<string, string>> = {
   'video/x-matroska': 'mkv',
 };
 
-const assetUuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
-const ossDownloadHost =
-  /^[a-z\d][a-z\d-]{1,61}[a-z\d]\.s3\.oss-cn-(?:hangzhou|hongkong)\.aliyuncs\.com$/;
-const r2DownloadHost =
-  /^(?:[a-z\d][a-z\d-]{1,61}[a-z\d]\.)?[a-f\d]{32}\.(?:(?:eu|fedramp)\.)?r2\.cloudflarestorage\.com$/;
-const sigV4Params = [
-  'X-Amz-Algorithm',
-  'X-Amz-Credential',
-  'X-Amz-Date',
-  'X-Amz-Expires',
-  'X-Amz-SignedHeaders',
-  'X-Amz-Signature',
-] as const;
 const publicDownloadHost = /^(?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)+[a-z][a-z\d-]{0,62}$/;
 const localDownloadHost = /\.(?:arpa|home|internal|invalid|lan|local|localdomain|localhost|onion)$/;
 const VIDEO_DOWNLOAD_FIRST_BYTE_TIMEOUT_MS = 3_000;
@@ -61,9 +49,10 @@ type DirectDownload = { response: Response; blob: Blob; cached?: true };
 /**
  * 下载节点当前回显的资产或版本，复用 API 会话认证与已有文件名处理。
  * 仅 API 同源地址接收 Bearer；CDN、data 和 blob 地址不携带认证信息。
- * 固定原件可使用已签发的 R2 地址，第 1 版沿用 OSS 授权，视频也可使用上游原件地址。
+ * 固定版本优先使用已授权的 OSS 原件或上游原件地址，直连失败由本站读取同版。
  * @param inputAsset 当前回显资产；contentUrl 已指向来源、手动替换或指定结果版本。
  * @param signal 节点切换或卸载时取消请求。
+ * @param maxBytes 本地加工时的读取上限。未指定上限的视频原件下载向本站 API 明示下载用途。
  * @param onProgress 每次响应都从 0 开始报告字节数，响应未提供总量时省略 total。
  * @returns 文件内容与安全文件名，交由已有浏览器下载工具保存。
  * @throws 地址无效、网络失败、HTTP 失败、内容为空或请求取消时拒绝。
@@ -76,7 +65,7 @@ export async function fetchNodeAssetDownload(
 ): Promise<ProjectExportDownload> {
   const asset = resolveOriginalImageAsset(inputAsset);
   if (!asset.contentUrl) throw new Error('暂无可下载内容');
-  const contentUrl = resolveUploadUrl(asset.contentUrl, API_BASE_URL);
+  let contentUrl = resolveUploadUrl(asset.contentUrl, API_BASE_URL);
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(contentUrl, window.location.href);
@@ -92,11 +81,44 @@ export async function fetchNodeAssetDownload(
   }
 
   const apiContent = isApiOriginUrl(contentUrl, API_BASE_URL, window.location.href);
+  const assetPath = `/v1/assets/${encodeURIComponent(asset.id)}`;
+  const previewVersion = /\/versions\/([1-9]\d*)\/preview$/.exec(parsedUrl.pathname)?.[1];
+  const { latestVersion } = asset;
+  let originalVersion: number | string | undefined;
+  if (apiContent && asset.mediaType === 'video' && previewVersion) {
+    const previewPath = new URL(
+      resolveUploadUrl(`${assetPath}/versions/${previewVersion}/preview`, API_BASE_URL),
+      window.location.href,
+    ).pathname;
+    if (parsedUrl.pathname !== previewPath) throw new Error('下载地址无效');
+    originalVersion = previewVersion;
+  } else if (
+    apiContent &&
+    (asset.mediaType === 'video' || asset.mediaType === 'audio') &&
+    latestVersion !== undefined &&
+    Number.isSafeInteger(latestVersion) &&
+    latestVersion > 0 &&
+    latestVersion <= 2147483647 &&
+    !parsedUrl.search &&
+    !parsedUrl.hash &&
+    parsedUrl.pathname ===
+      new URL(resolveUploadUrl(`${assetPath}/content`, API_BASE_URL), window.location.href).pathname
+  ) {
+    // 资源索引给出当前版本，原件地址仍可变。授权与回退都使用打开素材时的版本。
+    originalVersion = latestVersion;
+  }
+  if (originalVersion !== undefined) {
+    contentUrl = resolveUploadUrl(`${assetPath}/versions/${originalVersion}/content`, API_BASE_URL);
+    parsedUrl = new URL(contentUrl, window.location.href);
+  }
   const immutableVersionedImage =
     apiContent &&
     asset.mediaType === 'image' &&
     /\/v1\/assets\/[^/]+\/versions\/[1-9]\d*\/content(?:$|\?)/.test(contentUrl);
-  const assetPath = `/v1/assets/${encodeURIComponent(asset.id)}`;
+  const downloadVideoOriginal =
+    asset.mediaType === 'video' &&
+    maxBytes === undefined &&
+    /\/v1\/assets\/[^/]+(?:\/versions\/[1-9]\d*)?\/content$/.test(parsedUrl.pathname);
   const versionMatch = /\/versions\/([1-9]\d*)\/content$/.exec(parsedUrl.pathname);
   const version = Number(versionMatch?.[1]);
   const fixedVersion =
@@ -112,9 +134,7 @@ export async function fetchNodeAssetDownload(
       ).pathname;
   const useOssDownload =
     fixedVersion &&
-    version === 1 &&
-    (asset.mediaType === 'image' || asset.mediaType === 'video') &&
-    assetUuid.test(asset.id);
+    (asset.mediaType === 'image' || asset.mediaType === 'video' || asset.mediaType === 'audio');
   const useUpstreamDownload =
     fixedVersion &&
     asset.mediaType === 'video' &&
@@ -148,7 +168,11 @@ export async function fetchNodeAssetDownload(
       (apiContent
         ? await apiFetch(
             contentUrl,
-            { cache: immutableVersionedImage ? 'force-cache' : 'no-store', signal },
+            {
+              cache: immutableVersionedImage ? 'force-cache' : 'no-store',
+              ...(downloadVideoOriginal ? { headers: { 'X-Canvas-Download': '1' } } : {}),
+              signal,
+            },
             { expectedAuthGeneration: authGeneration },
           )
         : await fetch(contentUrl, {
@@ -247,8 +271,8 @@ async function tryDirectDownload({
 }): Promise<DirectDownload | undefined> {
   let currentUpstream: string | undefined;
   async function download(
-    activeSignal?: AbortSignal,
-    resetTimeout?: (durationMs?: number) => void,
+    activeSignal: AbortSignal,
+    resetTimeout: (durationMs?: number) => void,
   ): Promise<DirectDownload | undefined> {
     async function attempt<T>(request: () => Promise<T>): Promise<T | undefined> {
       assertDownloadActive(authGeneration, activeSignal);
@@ -299,24 +323,20 @@ async function tryDirectDownload({
         };
       }
     }
-    const storage = upstream
-      ? undefined
-      : parseStorageDownloadUrl(body?.url, apiOrigin, {
-          useOssDownload,
-          r2ExpiresAt: expiresAt,
-        });
     const signedUrl = upstream
       ? useUpstreamDownload && expiresAt > Date.now()
         ? parseUpstreamDownloadUrl(body?.url, apiOrigin)
         : undefined
-      : storage?.url;
+      : useOssDownload
+        ? parseOssDownloadUrl(body?.url, apiOrigin, expiresAt)
+        : undefined;
     if (!signedUrl) return undefined;
     if (upstream) {
       if (upstreamUnavailable(signedUrl)) return undefined;
       currentUpstream = signedUrl;
     }
 
-    resetTimeout?.(upstream ? VIDEO_DOWNLOAD_FIRST_BYTE_TIMEOUT_MS : undefined);
+    resetTimeout(VIDEO_DOWNLOAD_FIRST_BYTE_TIMEOUT_MS);
     const response = await attempt(() =>
       fetch(signedUrl, {
         cache: 'no-store',
@@ -331,12 +351,10 @@ async function tryDirectDownload({
       return undefined;
     }
     const responseMime = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
-    const verifyOriginal = upstream || storage?.source === 'r2';
     if (
       response.redirected ||
       response.status !== 200 ||
-      (verifyOriginal &&
-        responseMime &&
+      (responseMime &&
         responseMime !== 'application/octet-stream' &&
         !responseMime.startsWith(`${mediaType}/`))
     ) {
@@ -346,29 +364,25 @@ async function tryDirectDownload({
       return undefined;
     }
     const blob = await attempt(() =>
-      verifyOriginal || resetTimeout || onProgress
-        ? readDownload(response, {
-            signal: activeSignal,
-            checkLength: verifyOriginal,
-            onProgress: (received, total) => {
-              assertDownloadActive(authGeneration, activeSignal);
-              // 响应头触发的零进度不能延长上游首字节等待。
-              if (!upstream || received > 0) resetTimeout?.();
-              onProgress?.(received, total);
-            },
-          })
-        : response.blob(),
+      readDownload(response, {
+        signal: activeSignal,
+        checkLength: true,
+        onProgress: (received, total) => {
+          assertDownloadActive(authGeneration, activeSignal);
+          // 响应头触发的零进度不能延长首字节等待。
+          if (received > 0) resetTimeout();
+          onProgress?.(received, total);
+        },
+      }),
     );
-    if (verifyOriginal && (!blob?.size || (expectedSize && blob.size !== expectedSize))) {
+    if (!blob?.size || (expectedSize && blob.size !== expectedSize)) {
       if (upstream) noteUpstreamFailure(signedUrl);
       return undefined;
     }
-    return blob?.size ? { response, blob } : undefined;
+    return { response, blob };
   }
 
-  if (!useUpstreamDownload) return download(signal);
-
-  // 首个上游字节有独立限时，其后只按空闲时间超时。账户切换及用户取消立即结束操作。
+  // 直连首字节有独立限时，其后按空闲时间超时。账户切换及用户取消立即结束操作。
   assertDownloadActive(authGeneration, signal);
   const controller = new AbortController();
   const activeSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
@@ -426,11 +440,7 @@ function parseUpstreamDownloadUrl(value: unknown, apiOrigin: string): string | u
   return url.href;
 }
 
-function parseStorageDownloadUrl(
-  value: unknown,
-  apiOrigin: string,
-  { useOssDownload, r2ExpiresAt }: { useOssDownload: boolean; r2ExpiresAt: number },
-): { url: string; source: 'oss' | 'r2' } | undefined {
+function parseOssDownloadUrl(value: unknown, apiOrigin: string, expiresAt: number) {
   if (typeof value !== 'string') return undefined;
   let url: URL;
   try {
@@ -438,62 +448,8 @@ function parseStorageDownloadUrl(
   } catch {
     return undefined;
   }
-  const params = url.searchParams;
-  if (
-    url.protocol !== 'https:' ||
-    url.origin === apiOrigin ||
-    url.origin === window.location.origin ||
-    url.username ||
-    url.password ||
-    url.port ||
-    url.hash ||
-    url.pathname === '/' ||
-    params.get('X-Amz-Algorithm') !== 'AWS4-HMAC-SHA256' ||
-    !params.get('X-Amz-Credential') ||
-    !params.get('X-Amz-Date') ||
-    !params.get('X-Amz-Expires') ||
-    !params.get('X-Amz-SignedHeaders') ||
-    !/^[a-f\d]{64}$/i.test(params.get('X-Amz-Signature') ?? '')
-  ) {
-    return undefined;
-  }
-  if (useOssDownload && ossDownloadHost.test(url.hostname)) return { url: url.href, source: 'oss' };
-
-  const now = Date.now();
-  if (
-    !r2DownloadHost.test(url.hostname) ||
-    url.href.includes('#') ||
-    !(r2ExpiresAt > now) ||
-    sigV4Params.some((name) => params.getAll(name).length !== 1) ||
-    !validR2PresignExpiry(params, now)
-  ) {
-    return undefined;
-  }
-  return { url: url.href, source: 'r2' };
-}
-
-/** 校验 R2 GET 签名的必要字段和失效时间，签名真实性由 R2 验证。 */
-function validR2PresignExpiry(params: URLSearchParams, now: number): boolean {
-  const date = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(
-    params.get('X-Amz-Date') ?? '',
-  );
-  const credentialDate = /^[^/\s]+\/(\d{8})\/[a-z\d-]+\/s3\/aws4_request$/.exec(
-    params.get('X-Amz-Credential') ?? '',
-  )?.[1];
-  const ttl = params.get('X-Amz-Expires') ?? '';
-  if (
-    !date ||
-    credentialDate !== date[0].slice(0, 8) ||
-    params.get('X-Amz-SignedHeaders') !== 'host' ||
-    !/^[1-9]\d{0,5}$/.test(ttl) ||
-    Number(ttl) > 604_800
-  ) {
-    return false;
-  }
-  const [, year, month, day, hour, minute, second] = date;
-  const signedIso = `${year}-${month}-${day}T${hour}:${minute}:${second}.000Z`;
-  const signedAt = Date.parse(signedIso);
-  return signedAt + Number(ttl) * 1000 > now && new Date(signedAt).toISOString() === signedIso;
+  if (url.origin === apiOrigin || url.origin === window.location.origin) return;
+  if (ossMediaReadExpiry(url, expiresAt) !== undefined) return url.href;
 }
 
 /** 按流读取素材并按响应报告进度，处理类操作可进一步限制大小。 */

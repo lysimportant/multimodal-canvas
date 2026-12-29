@@ -1,7 +1,35 @@
 import type { RunRecord } from '@multimodal-canvas/domain';
 
-/** Public run DTO adds the safe upstream identity without exposing Provider payloads. */
-export type ClientRunRecord = RunRecord & { platformJobId?: string };
+/** Public run DTO adds the upstream identity and video status without exposing Provider payloads. */
+export type ClientRunRecord = RunRecord & {
+  platformJobId?: string;
+  videoProgress?: { stage: 'submitted' | 'queued' | 'running' | 'completed'; percent?: number };
+};
+
+export function videoGenerationPresentation(
+  status: RunRecord['status'] | undefined,
+  upstreamTaskId: string | undefined,
+  videoProgress: ClientRunRecord['videoProgress'],
+) {
+  if (status === 'archiving') return { label: '归档中', progress: undefined };
+  if (status === 'cancel_requested') return { label: '取消中', progress: undefined };
+  const locallyQueued = status === 'queued' || status === 'preparing';
+  if (!locallyQueued && status !== 'running' && status !== 'processing') return undefined;
+  if (locallyQueued && (!upstreamTaskId || !videoProgress)) {
+    return { label: status === 'queued' ? '排队中' : '准备中', progress: undefined };
+  }
+  if (!upstreamTaskId) {
+    return { label: '等待上游返回任务号', progress: undefined };
+  }
+  if (videoProgress?.stage === 'completed') return { label: '归档中', progress: undefined };
+  const percent = videoProgress?.percent;
+  const progress =
+    typeof percent === 'number' && percent >= 0 && percent <= 100 ? percent : undefined;
+  if (progress === 100) return { label: '等待生成结果', progress };
+  if (videoProgress?.stage === 'queued') return { label: '上游排队中', progress };
+  if (videoProgress?.stage === 'running') return { label: '生成中', progress };
+  return { label: '上游已受理', progress };
+}
 
 /**
  * Live SSE events carry the same public record as REST, including the summarized
@@ -38,8 +66,10 @@ export function mergeRunUpdate(
   } else {
     result = incoming.result ?? current.result;
   }
+  // An accepted update reports the latest video observation. Omission clears stale progress.
+  const { videoProgress: _previousVideoProgress, ...currentWithoutVideoProgress } = current;
   return {
-    ...current,
+    ...currentWithoutVideoProgress,
     ...incoming,
     snapshot: incoming.snapshot ?? current.snapshot,
     ...(result ? { result } : {}),
@@ -60,7 +90,10 @@ const statusRank: Record<RunRecord['status'], number> = {
 };
 
 /** Keep late SSE/poll/history responses from replacing a newer node run. */
-export function shouldApplyRunUpdate(current: RunRecord | undefined, incoming: RunUpdate): boolean {
+export function shouldApplyRunUpdate(
+  current: ClientRunRecord | undefined,
+  incoming: RunUpdate,
+): boolean {
   if (!current) return true;
   if (current.id !== incoming.id) {
     const createdOrder = timestamp(incoming.createdAt) - timestamp(current.createdAt);
@@ -71,6 +104,10 @@ export function shouldApplyRunUpdate(current: RunRecord | undefined, incoming: R
 
   const updatedOrder = timestamp(incoming.updatedAt) - timestamp(current.updatedAt);
   if (updatedOrder !== 0) return updatedOrder > 0;
+  // Upstream video percentages can move backward even when both observations share a timestamp.
+  if (current.videoProgress || incoming.videoProgress) {
+    return statusRank[incoming.status] >= statusRank[current.status];
+  }
   if (incoming.progress !== current.progress) return incoming.progress > current.progress;
   return statusRank[incoming.status] >= statusRank[current.status];
 }
@@ -125,6 +162,8 @@ export function hasRunRecordChanged(
     current.updatedAt !== next.updatedAt ||
     current.error !== next.error ||
     current.platformJobId !== next.platformJobId ||
+    current.videoProgress?.stage !== next.videoProgress?.stage ||
+    current.videoProgress?.percent !== next.videoProgress?.percent ||
     current.providerJob?.id !== next.providerJob?.id ||
     current.providerJob?.platformJobId !== next.providerJob?.platformJobId ||
     current.providerJob?.status !== next.providerJob?.status ||

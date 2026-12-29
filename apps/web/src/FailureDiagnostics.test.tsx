@@ -13,6 +13,7 @@ import {
   getArchiveFailureDetails,
   getFailureDiagnosticDetails,
   getRunReferenceInputs,
+  isUnknownVideoSubmission,
 } from './FailureDiagnostics';
 
 function syntheticApiKey(...segments: string[]): string {
@@ -300,6 +301,63 @@ describe('FailureDiagnostics', () => {
     expect(references).toHaveTextContent('图片 · v3');
     // 非图片输入不进入参考素材列表。
     expect(references).not.toHaveTextContent('提示词文本');
+  });
+
+  const videoCreationError =
+    '视频创建失败（HTTP 520）。 错误代码：fail_to_fetch_task。 供应商返回：invalid response from upstream';
+
+  it.each([
+    ['historical error text', { error: videoCreationError }],
+    [
+      'public error code',
+      {
+        error: 'invalid response from upstream',
+        errorCode: 'VIDEO_SUBMISSION_UNKNOWN',
+      },
+    ],
+    [
+      'internal send status',
+      {
+        error: 'invalid response from upstream',
+        providerJob: { id: 'local_job_1', payload: { sendStatus: 'unknown' } },
+      },
+    ],
+  ])('shows unconfirmed acceptance for video creation failures using %s', (_, evidence) => {
+    const run = makeRun({ ...evidence, retryable: false });
+    render(<FailureDiagnostics run={run} onRetry={vi.fn()} />);
+
+    expect(screen.getByRole('alert')).toHaveTextContent(evidence.error);
+    expect(screen.getByTestId('failure-diagnostics-failure-stage')).toHaveTextContent(
+      '上游视频创建',
+    );
+    expect(screen.getByTestId('failure-diagnostics-send-status')).toHaveTextContent(
+      '受理情况未确认',
+    );
+    expect(screen.getByText(/请先核对原任务状态/)).toBeInTheDocument();
+    expect(screen.queryByText(/请检查模型和输入后重新运行/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '重试' })).not.toBeInTheDocument();
+  });
+
+  it('keeps the platform task ID authoritative over the old creation error', () => {
+    const run = makeRun({
+      error: videoCreationError,
+      errorCode: 'VIDEO_SUBMISSION_UNKNOWN',
+      platformJobId: 'actual_task_123456',
+      providerJob: { id: 'local_job_1', payload: { sendStatus: 'unknown' } },
+    });
+
+    expect(classifyRunFailureStage(run)).toBe('上游生成任务');
+    expect(describeRunSendStatus(run)).toBe("已提交（上游任务 'actual_task_'）");
+    expect(isUnknownVideoSubmission(run)).toBe(false);
+  });
+
+  it('keeps a clear video creation rejection in the parameter stage', () => {
+    const run = makeRun({
+      error:
+        '视频创建失败（HTTP 400）。 错误代码：invalid_request_error。 供应商返回：invalid resolution',
+    });
+
+    expect(classifyRunFailureStage(run)).toBe('上游参数校验');
   });
 
   it('shows the provider job id and generation task stage for provider failures', () => {

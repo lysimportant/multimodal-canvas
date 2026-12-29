@@ -26,7 +26,7 @@ function input(
   };
 }
 
-const task = (status: string, extra: Record<string, unknown> = {}) =>
+const task = (status: string | undefined, extra: Record<string, unknown> = {}) =>
   Response.json({ id: 'task-video-1', status, ...extra });
 
 function setup(responses: Response[], snapshotOverrides: Record<string, unknown> = {}) {
@@ -47,6 +47,68 @@ function setup(responses: Response[], snapshotOverrides: Record<string, unknown>
 }
 
 describe('GlobalStore 视频异步合同', () => {
+  it('按每次上游回执转发阶段和真实进度，省略缺失或无效数字', async () => {
+    const current = setup([
+      task('queued', { progress: 0 }),
+      task('processing', { progress: 1 }),
+      task('processing', { progress: '35%' }),
+      task('processing', { progress: 98 }),
+      task('processing'),
+      task('processing', { progress: null }),
+      task('processing', { progress: ' ' }),
+      task('processing', { progress: 101 }),
+      task('completed', { result_url: 'https://cdn.example/result.mp4' }),
+    ]);
+    const reportProgress = vi.fn();
+    const output = await current.provider.execute({ ...current.request, reportProgress });
+
+    const persisted = (current.request.onProviderJob as ReturnType<typeof vi.fn>).mock.calls;
+    expect(persisted.slice(1).map(([job]) => job.payload.videoProgress)).toEqual([
+      { stage: 'queued', percent: 0 },
+      { stage: 'running', percent: 1 },
+      { stage: 'running', percent: 35 },
+      { stage: 'running', percent: 98 },
+      { stage: 'running' },
+      { stage: 'running' },
+      { stage: 'running' },
+      { stage: 'running' },
+      { stage: 'completed' },
+    ]);
+    expect(reportProgress.mock.calls).toEqual([[0], [1], [35], [98], [100]]);
+    expect(output.providerJob?.payload?.videoProgress).toEqual({ stage: 'completed' });
+  });
+
+  it('只返回任务 ID 的创建响应先写入 submitted 再查询原任务', async () => {
+    const current = setup([
+      task(undefined),
+      task('completed', { result_url: 'https://cdn.example/result.mp4' }),
+    ]);
+    const reportProgress = vi.fn();
+    await current.provider.execute({ ...current.request, reportProgress });
+
+    const persisted = (current.request.onProviderJob as ReturnType<typeof vi.fn>).mock.calls;
+    expect(persisted[1]?.[0].payload.videoProgress).toEqual({ stage: 'submitted' });
+    expect(current.fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(['POST', 'GET']);
+    expect(reportProgress).toHaveBeenCalledExactlyOnceWith(100);
+  });
+
+  it('查询响应缺少状态时保留原错误且不发布进度或重新提交', async () => {
+    const current = setup([task('queued'), task(undefined, { progress: 98 })]);
+    const reportProgress = vi.fn();
+
+    await expect(current.provider.execute({ ...current.request, reportProgress })).rejects.toThrow(
+      'GlobalStore 视频返回未知任务状态',
+    );
+    const persisted = (current.request.onProviderJob as ReturnType<typeof vi.fn>).mock.calls;
+    expect(persisted).toHaveLength(2);
+    expect(persisted[1]?.[0]).toMatchObject({
+      platformJobId: 'task-video-1',
+      payload: { videoProgress: { stage: 'queued' } },
+    });
+    expect(current.fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(['POST', 'GET']);
+    expect(reportProgress).not.toHaveBeenCalled();
+  });
+
   it('只发文档字段 duration，轮询完成后返回 URL 供 Worker 归档', async () => {
     const current = setup(
       [
@@ -364,6 +426,7 @@ describe('GlobalStore 视频异步合同', () => {
           phase: 'failed',
           modelAlias: 'sd_2.0_special',
           providerStatus: 'failed',
+          videoProgress: { stage: 'submitted' },
         },
       }),
     );

@@ -20,14 +20,25 @@ function report(value: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify({ pid: process.pid, ...value })}\n`);
 }
 
+const loopback = new Set(['127.0.0.1', 'localhost', '[::1]']);
+
 /** 运行一个 API/Worker 生命周期；只有故障注入角色会故意跳过清理并退出。 */
 async function main(): Promise<void> {
   const databaseUrl = required('TEST_DATABASE_URL');
-  const schema = new URL(databaseUrl).searchParams.get('schema');
-  if (!schema || !/^mc_test_[a-f0-9]{24}$/.test(schema)) {
-    throw new Error('workflow fixture requires its isolated test schema');
+  const database = new URL(databaseUrl);
+  const schema = database.searchParams.get('schema');
+  if (
+    !schema ||
+    !/^mc_test_[a-f0-9]{24}$/.test(schema) ||
+    !['postgres:', 'postgresql:'].includes(database.protocol) ||
+    !loopback.has(database.hostname) ||
+    !/(?:^|[_-])(?:test|ci)(?:$|[_-])/i.test(database.pathname.slice(1))
+  ) {
+    throw new Error('workflow fixture requires an isolated loopback test database and schema');
   }
   const redisUrl = new URL(required('TEST_REDIS_URL'));
+  if (!['redis:', 'rediss:'].includes(redisUrl.protocol) || !loopback.has(redisUrl.hostname))
+    throw new Error('workflow fixture requires loopback TEST_REDIS_URL');
   const queueName = required('TEST_WORKFLOW_QUEUE');
   if (!queueName.startsWith('mc-integration-')) throw new Error('unsafe test queue');
   const sourceNodeId = `source-${queueName}`;
@@ -40,19 +51,63 @@ async function main(): Promise<void> {
     ...(redisUrl.password ? { password: decodeURIComponent(redisUrl.password) } : {}),
     ...(redisUrl.protocol === 'rediss:' ? { tls: {} } : {}),
   };
-  const storageOptions = {
-    endpoint: required('TEST_S3_ENDPOINT'),
-    region: required('TEST_S3_REGION'),
-    accessKeyId: required('TEST_S3_ACCESS_KEY'),
-    secretAccessKey: required('TEST_S3_SECRET_KEY'),
-    forcePathStyle: true,
-  };
+  const endpoint = required('TEST_S3_ENDPOINT');
+  const region = required('TEST_S3_REGION');
+  const storage = new URL(endpoint);
+  const localStorage =
+    loopback.has(storage.hostname) && ['http:', 'https:'].includes(storage.protocol);
+  const hongKong =
+    storage.origin === 'https://s3.oss-cn-hongkong.aliyuncs.com' &&
+    region === 'cn-hongkong' &&
+    process.env.TEST_S3_CONFIRMED_ISOLATED === 'true';
+  if (
+    (!localStorage && !hongKong) ||
+    storage.username ||
+    storage.password ||
+    storage.search ||
+    storage.hash ||
+    storage.pathname !== '/'
+  )
+    throw new Error('workflow fixture requires loopback or confirmed test Hong Kong OSS');
   const bucket = required('TEST_S3_BUCKET');
   const keyPrefix = required('TEST_S3_PREFIX');
-  if (!keyPrefix.endsWith(`/${schema}/${queueName}`)) throw new Error('unsafe test prefix');
+  if (
+    !/(?:^|[_-])(?:test|ci|integration)(?:$|[_-])/i.test(bucket) ||
+    /(?:^|[_-])(?:prod|production)(?:$|[_-])/i.test(bucket) ||
+    bucket === process.env.S3_BUCKET?.trim()
+  )
+    throw new Error('workflow fixture requires a separate TEST_S3_BUCKET');
+  if (
+    !keyPrefix.endsWith(`/${schema}/${queueName}`) ||
+    !/^(?:test|ci|integration)\/[A-Za-z0-9][A-Za-z0-9_-]*(?:\/[A-Za-z0-9][A-Za-z0-9_-]*)*$/.test(
+      keyPrefix,
+    )
+  )
+    throw new Error('unsafe test prefix');
+  const writeCredentials = {
+    accessKeyId: required('TEST_S3_ACCESS_KEY'),
+    secretAccessKey: required('TEST_S3_SECRET_KEY'),
+  };
+  const readCredentials = hongKong
+    ? {
+        accessKeyId: required('TEST_S3_READ_ACCESS_KEY'),
+        secretAccessKey: required('TEST_S3_READ_SECRET_KEY'),
+      }
+    : writeCredentials;
+  if (hongKong && readCredentials.accessKeyId === writeCredentials.accessKeyId)
+    throw new Error('workflow fixture requires separate Hong Kong OSS read and write accounts');
+  const storageOptions = { endpoint, region, forcePathStyle: !hongKong };
   const prisma = new PrismaClient({ datasources: { db: { url: databaseUrl } } });
-  const blobStore = new S3BlobStore(bucket, storageOptions);
-  const assetStore = new PrismaAssetStore(prisma, { blobStore, keyPrefix });
+  const blobStore = new S3BlobStore(bucket, {
+    ...storageOptions,
+    ...readCredentials,
+    ...(hongKong ? { writeCredentials } : {}),
+  });
+  const assetStore = new PrismaAssetStore(prisma, {
+    blobStore,
+    keyPrefix,
+    mediaKeyLayout: hongKong,
+  });
   const projectStore = new PrismaProjectStore(prisma);
   const persistence = new PrismaRunPersistence(prisma);
   const runService = new BullMqRunService({ connection, queueName, persistence });
@@ -148,8 +203,12 @@ async function main(): Promise<void> {
     process.env.S3_BUCKET = bucket;
     process.env.S3_ENDPOINT = storageOptions.endpoint;
     process.env.S3_REGION = storageOptions.region;
-    process.env.S3_ACCESS_KEY = storageOptions.accessKeyId;
-    process.env.S3_SECRET_KEY = storageOptions.secretAccessKey;
+    process.env.S3_ACCESS_KEY = writeCredentials.accessKeyId;
+    process.env.S3_SECRET_KEY = writeCredentials.secretAccessKey;
+    if (hongKong) {
+      process.env.OSS_VIDEO_READ_KEY = readCredentials.accessKeyId;
+      process.env.OSS_VIDEO_READ_SECRET = readCredentials.secretAccessKey;
+    }
     const workerModule = new URL('../../../worker/src/index.ts', import.meta.url).href;
     const persistenceModule = new URL('../../../worker/src/prisma-persistence.ts', import.meta.url)
       .href;
@@ -164,8 +223,13 @@ async function main(): Promise<void> {
     const { PrismaResultAssetArchiver, WorkerS3BlobStore } = await import(archiverModule);
     const assetReferences = createAssetReferenceResolverFromEnvironment();
     const archiver = new PrismaResultAssetArchiver(prisma, {
-      blobStore: new WorkerS3BlobStore(bucket, storageOptions),
+      blobStore: new WorkerS3BlobStore(bucket, {
+        ...storageOptions,
+        ...writeCredentials,
+        ...(hongKong ? { requestChecksumCalculation: 'WHEN_REQUIRED' } : {}),
+      }),
       keyPrefix,
+      mediaKeyLayout: hongKong,
     });
     let observed: Record<string, unknown> = {};
     const { worker, queue } = createRunWorker({

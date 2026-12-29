@@ -40,6 +40,20 @@ function thumb() {
     },
   });
 }
+
+function syntheticOssDownloadUrl(): string {
+  const url = new URL('https://synthetic-bucket.s3.oss-cn-hongkong.aliyuncs.com/original');
+  const date = new Date(Date.now() - 2000).toISOString().replace(/[:-]|\.\d{3}/g, '');
+  url.search = new URLSearchParams({
+    'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
+    'X-Amz-Credential': `SyntheticAccess2026/${date.slice(0, 8)}/cn-hongkong/s3/aws4_request`,
+    'X-Amz-Date': date,
+    'X-Amz-Expires': '300',
+    'X-Amz-SignedHeaders': 'host',
+    'X-Amz-Signature': '0'.repeat(64),
+  }).toString();
+  return url.href;
+}
 beforeEach(() => {
   auth.persistAuthSession({
     user: {
@@ -108,8 +122,14 @@ describe('缩略图展示与原文件隔离', () => {
 
   it('卡片只请求小图，首次Dialog预览与下载使用同一版本原文件', async () => {
     const originalUrl = `http://localhost:3000${asset.contentUrl}`;
+    const signedUrl = syntheticOssDownloadUrl();
     const fetch = vi.spyOn(auth, 'apiFetch').mockImplementation(async (url) => {
       if (String(url).endsWith('/derivatives/thumbnail')) return thumb();
+      if (String(url).endsWith('/access-url'))
+        return Response.json({
+          url: signedUrl,
+          expiresAt: new Date(Date.now() + 60000).toISOString(),
+        });
       if (url === originalUrl)
         return new Response('original-png-bytes', {
           headers: {
@@ -119,6 +139,18 @@ describe('缩略图展示与原文件隔离', () => {
         });
       throw new Error(`非预期测试请求 ${url}`);
     });
+    const originalBytes = new Uint8Array(asset.sizeBytes).fill(0);
+    originalBytes.set(new TextEncoder().encode('original-png-bytes'));
+    const directFetch = vi.fn().mockResolvedValue(
+      new Response(originalBytes, {
+        headers: {
+          'content-type': 'image/png',
+          'content-length': String(originalBytes.byteLength),
+          'content-disposition': 'attachment; filename="original.png"',
+        },
+      }),
+    );
+    vi.stubGlobal('fetch', directFetch);
     const save = vi.spyOn(exports, 'downloadProjectExport').mockImplementation(() => {});
     const natural = vi.fn();
     render(
@@ -156,12 +188,22 @@ describe('缩略图展示与原文件隔离', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: '下载原文件' }));
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
     expect(fetch).toHaveBeenCalledTimes(3);
-    expect(fetch).toHaveBeenNthCalledWith(3, originalUrl, fixedOriginalRequest, {
-      expectedAuthGeneration: undefined,
-    });
+    expect(fetch).toHaveBeenNthCalledWith(
+      3,
+      'http://localhost:3000/v1/assets/thumbnail-view/access-url',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ version: 2 }) }),
+      expect.anything(),
+    );
+    expect(directFetch).toHaveBeenCalledExactlyOnceWith(
+      signedUrl,
+      expect.objectContaining({ credentials: 'omit', redirect: 'error' }),
+    );
     expect(save.mock.calls[0][0].filename).toBe('original.png');
     expect(save.mock.calls[0][0].blob.type).toBe('image/png');
-    await expect(readBlobText(save.mock.calls[0][0].blob)).resolves.toBe('original-png-bytes');
+    expect(save.mock.calls[0][0].blob.size).toBe(asset.sizeBytes);
+    await expect(readBlobText(save.mock.calls[0][0].blob)).resolves.toBe(
+      'original-png-bytes' + '\0'.repeat(asset.sizeBytes - 'original-png-bytes'.length),
+    );
   });
   it('同版本节点和资源栏共享展示图，卸载其中一个保留另一张', async () => {
     const fetch = vi.spyOn(auth, 'apiFetch').mockImplementation(async () => thumb());

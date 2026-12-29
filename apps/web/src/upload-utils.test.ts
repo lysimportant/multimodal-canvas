@@ -4,13 +4,14 @@ import {
   assertUploadSize,
   buildUploadCompletePayload,
   buildUploadInitPayload,
+  createCanvasUploadProgress,
   createCanvasUploadQueue,
-  createUploadInitSequence,
   isApiOriginUrl,
   resolveCompleteUrl,
   resolveUploadUrl,
   sha256Hex,
   uploadFailureMessage,
+  uploadTransferProgress,
   MAX_UPLOAD_SIZE_BYTES,
   UPLOAD_TIMEOUT_MS,
 } from './upload-utils';
@@ -108,6 +109,35 @@ describe('upload protocol helpers', () => {
   });
 });
 
+describe('canvas upload progress', () => {
+  it('weights transmission by file size and leaves failed files unconfirmed', () => {
+    const progress = createCanvasUploadProgress([{ size: 2 }, { size: 8 }]);
+    expect(progress.get()).toMatchObject({ phase: 'preparing', confirmed: 0, failed: 0 });
+    progress.update(0, { phase: 'failed' });
+    progress.update(1, { phase: 'transferring', fraction: 0.5 });
+    expect(progress.get()).toEqual({
+      phase: 'transferring',
+      percent: 40,
+      confirmed: 0,
+      failed: 1,
+      total: 2,
+    });
+    progress.update(1, { phase: 'confirming' });
+    expect(progress.get()).toMatchObject({ phase: 'confirming', percent: null, confirmed: 0 });
+    progress.update(1, { phase: 'confirmed' });
+    expect(progress.get()).toMatchObject({ phase: 'settled', confirmed: 1, failed: 1 });
+  });
+
+  it('keeps unknown transfer lengths indeterminate', () => {
+    const progress = createCanvasUploadProgress([{ size: 12 }]);
+    progress.update(
+      0,
+      uploadTransferProgress({ lengthComputable: false, loaded: 3, total: 0 } as ProgressEvent),
+    );
+    expect(progress.get()).toMatchObject({ phase: 'transferring', percent: null });
+  });
+});
+
 function pendingUpload() {
   let resolve!: (result: string) => void;
   let reject!: (error: Error) => void;
@@ -119,25 +149,6 @@ function pendingUpload() {
 }
 
 describe('canvas upload queue', () => {
-  it('cancels an upload waiting for an earlier init even if an intermediate file already failed', async () => {
-    const controller = new AbortController();
-    const reserve = createUploadInitSequence(controller.signal);
-    const first = reserve();
-    const failed = reserve();
-    const last = reserve();
-    failed.release();
-
-    const ready = vi.fn();
-    const result = last.wait().then(ready);
-    const reason = new DOMException('合成取消', 'AbortError');
-    const canceled = expect(result).rejects.toBe(reason);
-    await first.wait();
-    controller.abort(reason);
-    await canceled;
-    expect(ready).not.toHaveBeenCalled();
-    first.release();
-  });
-
   it('starts at most two files and releases a slot when either file fails', async () => {
     const enqueue = createCanvasUploadQueue();
     const { signal } = new AbortController();

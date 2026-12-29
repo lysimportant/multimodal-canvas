@@ -26,6 +26,7 @@ import {
   type PromptOptimizationRequest,
 } from '../prompt-skills';
 import { useCustomGroupsModelQuery, usePlatformModelCatalogQuery } from '../query/models';
+import type { ClientRunRecord } from '../run-update-utils';
 import { useCustomApiGroupsStore } from '../state/workspace-preferences';
 import {
   assertUploadSize,
@@ -78,6 +79,8 @@ export type HomeGenerationJob = {
   duration?: number;
   status: RunRecord['status'];
   progress: number;
+  platformJobId?: string;
+  videoProgress?: ClientRunRecord['videoProgress'];
   error?: string;
   resultAsset?: Asset;
   createdAt: string;
@@ -233,6 +236,12 @@ function buildResultAssetFromRun(
 
 function isTerminalStatus(status: RunRecord['status']): boolean {
   return status === 'succeeded' || status === 'failed' || status === 'cancelled';
+}
+
+function homeVideoProgress(run: ClientRunRecord, previousPlatformJobId?: string) {
+  const platformJobId =
+    run.platformJobId?.trim() || run.providerJob?.platformJobId?.trim() || previousPlatformJobId;
+  return { platformJobId, videoProgress: platformJobId ? run.videoProgress : undefined };
 }
 
 function makeUniqueId(prefix: string, seqRef: { current: number }): string {
@@ -735,9 +744,13 @@ export function useHomeImageStudio({
             schedulePoll(runId, prompt, authGeneration, mediaType);
             return;
           }
-          const payload = (await response.json().catch(() => ({}))) as { run?: RunRecord };
+          const payload = (await response.json().catch(() => ({}))) as { run?: ClientRunRecord };
           const run = payload.run;
           if (!run || !mountedRef.current || getAuthSessionGeneration() !== authGeneration) return;
+          if (mediaType === 'video' && run.id !== runId) {
+            schedulePoll(runId, prompt, authGeneration, mediaType);
+            return;
+          }
 
           const resultAsset =
             run.status === 'succeeded'
@@ -751,6 +764,7 @@ export function useHomeImageStudio({
                     status: run.status,
                     progress: run.progress,
                     error: run.error,
+                    ...(mediaType === 'video' ? homeVideoProgress(run, job.platformJobId) : {}),
                     ...(resultAsset ? { resultAsset } : {}),
                   }
                 : job,
@@ -1187,7 +1201,7 @@ export function useHomeImageStudio({
           },
         });
         const runResult = (await runResponse.json().catch(() => ({}))) as {
-          run?: RunRecord;
+          run?: ClientRunRecord;
           error?: string;
         };
         if (!runResponse.ok || !runResult.run) {
@@ -1212,6 +1226,7 @@ export function useHomeImageStudio({
           duration,
           status: run.status,
           progress: run.progress,
+          ...homeVideoProgress(run),
           error: run.error,
           resultAsset,
           createdAt: run.createdAt ?? new Date().toISOString(),

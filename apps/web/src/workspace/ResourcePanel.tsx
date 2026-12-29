@@ -34,6 +34,7 @@ import type { Asset } from '@multimodal-canvas/domain';
 import { useImeDraft } from '../ime';
 import { useWorkspacePreferences } from '../state/workspace-preferences';
 import type { ProjectAssetPagination } from '../use-project-assets';
+import type { CanvasUploadProgress } from '../upload-utils';
 import { AssetPreview, AssetViewerDialog } from './AssetPreview';
 import { AssetGenerationHistory } from './AssetGenerationHistory';
 import { useMobileWorkspace } from './MobileWorkspacePanel';
@@ -46,23 +47,38 @@ import { mediaLabels, type AssetFilter } from './contracts';
 import './CompactSelect.css';
 import './ResourcePanel.css';
 
-type UploadProgressStore = StoreApi<number | null>;
+type UploadProgressStore = StoreApi<CanvasUploadProgress | null>;
 
 const quickResourceFilters = ['all', 'image', 'video', 'audio', 'text'] as const;
 
-/** 只有这一小块订阅百分比，上传时不重新创建资源卡片和媒体预览。 */
+const uploadPhaseLabels: Record<CanvasUploadProgress['phase'], string> = {
+  preparing: '正在准备上传',
+  transferring: '正在传输',
+  confirming: '正在确认资源',
+  settled: '上传结束',
+};
+
+/** 只有这一小块订阅上传状态，资源卡片和媒体预览无需重新渲染。 */
 function UploadProgress({ progress }: { progress: UploadProgressStore }) {
   const value = useStore(progress);
   if (value === null) return null;
   return (
     <div className="upload-progress" role="status">
       <div className="upload-progress-label">
-        <span>上传中</span>
-        <span>{value}%</span>
+        <span>{uploadPhaseLabels[value.phase]}</span>
+        {value.percent !== null && <span>{value.percent}%</span>}
       </div>
-      <div className="upload-progress-track">
-        <span style={{ width: `${value}%` }} />
-      </div>
+      {value.percent !== null && (
+        <div className="upload-progress-track" aria-hidden="true">
+          <span style={{ width: `${value.percent}%` }} />
+        </div>
+      )}
+      {(value.total > 1 || value.failed > 0) && (
+        <div className="upload-progress-counts">
+          已确认 {value.confirmed}/{value.total}
+          {value.failed > 0 && ` · ${value.failed} 个失败`}
+        </div>
+      )}
     </div>
   );
 }

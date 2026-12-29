@@ -6,8 +6,8 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      r2_integration:
-        description: 使用专用测试 R2 bucket 执行真实存储集成（会写入并清理测试对象）
+      oss_integration:
+        description: 使用香港 OSS 专用测试桶执行真实存储集成（会写入并清理测试对象）
         type: boolean
         default: false
 
@@ -56,7 +56,7 @@ jobs:
         run: |
           pnpm test:runtime
           pnpm exec turbo run test --force --concurrency=1 --continue=dependencies-successful -- --maxWorkers=1 --minWorkers=1
-      - name: 本地 PostgreSQL、R2 必选、OSS 读写隔离、密钥持久化和代理日志回归
+      - name: 本地 PostgreSQL、OSS 读写隔离、密钥持久化和代理日志回归
         run: node --test scripts/docker/*.test.mjs
       - name: 开发设施配置检查（仅使用合成密码）
         env:
@@ -74,11 +74,11 @@ jobs:
       - name: 未执行的外部验收说明
         if: ${{ always() }}
         run: |
-          echo '常规 CI 不使用真实 R2 或 New API；不能视为登录、供应商生成或生产验收。' >> "$GITHUB_STEP_SUMMARY"
+          echo '常规 CI 使用合成存储和 Provider；真实 OSS、New API 登录、供应商生成及生产部署未验收。' >> "$GITHUB_STEP_SUMMARY"
 
-  r2_integration:
-    name: 显式 R2 集成验收
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.r2_integration }}
+  oss_integration:
+    name: 显式香港 OSS 集成验收
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.oss_integration }}
     runs-on: ubuntu-latest
     env:
       WORKER_PROVIDER: mock
@@ -87,13 +87,15 @@ jobs:
       WEB_PORT: '5173'
       TEST_DATABASE_URL: postgresql://ci_user:ci_password@127.0.0.1:5432/multimodal_canvas_ci?schema=public
       TEST_REDIS_URL: redis://127.0.0.1:6379/15
-      TEST_REDIS_NAMESPACE: canvas-r2-ci-${{ github.run_id }}-${{ github.run_attempt }}
-      TEST_S3_ENDPOINT: ${{ secrets.TEST_R2_ENDPOINT }}
-      TEST_S3_BUCKET: ${{ secrets.TEST_R2_BUCKET }}
-      TEST_S3_ACCESS_KEY: ${{ secrets.TEST_R2_ACCESS_KEY }}
-      TEST_S3_SECRET_KEY: ${{ secrets.TEST_R2_SECRET_KEY }}
-      TEST_S3_REGION: auto
-      TEST_S3_PREFIX: integration/ci/${{ github.run_id }}/${{ github.run_attempt }}
+      TEST_REDIS_NAMESPACE: canvas-oss-ci-${{ github.run_id }}-${{ github.run_attempt }}
+      TEST_S3_ENDPOINT: https://s3.oss-cn-hongkong.aliyuncs.com
+      TEST_S3_BUCKET: ${{ secrets.TEST_OSS_BUCKET }}
+      TEST_S3_ACCESS_KEY: ${{ secrets.TEST_OSS_WRITE_ACCESS_KEY }}
+      TEST_S3_SECRET_KEY: ${{ secrets.TEST_OSS_WRITE_SECRET_KEY }}
+      TEST_S3_READ_ACCESS_KEY: ${{ secrets.TEST_OSS_READ_ACCESS_KEY }}
+      TEST_S3_READ_SECRET_KEY: ${{ secrets.TEST_OSS_READ_SECRET_KEY }}
+      TEST_S3_REGION: cn-hongkong
+      TEST_S3_PREFIX: integration/oss-ci/${{ github.run_id }}/${{ github.run_attempt }}
       TEST_S3_CONFIRMED_ISOLATED: 'true'
       AWS_REQUEST_CHECKSUM_CALCULATION: WHEN_REQUIRED
       AWS_RESPONSE_CHECKSUM_VALIDATION: WHEN_REQUIRED
@@ -127,15 +129,21 @@ jobs:
         with:
           node-version: 24.12.0
           cache: pnpm
-      - name: 确认专用 R2 测试配置
+      - name: 确认香港 OSS 专用测试配置
         run: |
           node --input-type=module <<'NODE'
-          for (const name of ['TEST_S3_ENDPOINT', 'TEST_S3_BUCKET', 'TEST_S3_ACCESS_KEY', 'TEST_S3_SECRET_KEY']) {
+          for (const name of ['TEST_S3_BUCKET', 'TEST_S3_ACCESS_KEY', 'TEST_S3_SECRET_KEY', 'TEST_S3_READ_ACCESS_KEY', 'TEST_S3_READ_SECRET_KEY']) {
             if (!process.env[name]?.trim()) throw new Error(`缺少 ${name}，未运行外部验收。`);
           }
-          const endpoint = new URL(process.env.TEST_S3_ENDPOINT);
-          if (endpoint.protocol !== 'https:' || !endpoint.hostname.endsWith('.r2.cloudflarestorage.com')) {
-            throw new Error('测试对象存储必须为 Cloudflare R2。');
+          const bucket = process.env.TEST_S3_BUCKET.trim();
+          if (!/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket) ||
+              !/(?:^|-)(?:test|ci|integration)(?:$|-)/.test(bucket) ||
+              /(?:^|-)(?:prod|production)(?:$|-)/.test(bucket) ||
+              bucket === process.env.S3_BUCKET?.trim()) {
+            throw new Error('TEST_S3_BUCKET 必须为独立的香港 OSS 测试桶。');
+          }
+          if (process.env.TEST_S3_READ_ACCESS_KEY.trim() === process.env.TEST_S3_ACCESS_KEY.trim()) {
+            throw new Error('香港 OSS 测试桶必须使用独立读写账户。');
           }
           NODE
       - name: 安装、生成与构建
@@ -150,7 +158,7 @@ jobs:
           DATABASE_URL="$TEST_DATABASE_URL" pnpm db:validate
           DATABASE_URL="$TEST_DATABASE_URL" pnpm exec prisma migrate deploy
           DATABASE_URL="$TEST_DATABASE_URL" pnpm exec prisma migrate status
-      - name: 数据、队列与真实 R2 集成
+      - name: 数据、队列与真实香港 OSS 集成
         run: >-
           pnpm --filter @multimodal-canvas/api test:integration --maxWorkers=1 --minWorkers=1
           --reporter=default --reporter=json --outputFile=../../test-results/ci/integration.json
@@ -174,12 +182,12 @@ jobs:
             assert.equal(report.numPassedTests, report.numTotalTests);
           }
           NODE
-          echo '本轮执行专用 R2 集成；未执行真实 New API 登录、模型生成或生产部署。' >> "$GITHUB_STEP_SUMMARY"
-      - name: 保存 R2 验收报告
+          echo '本轮执行香港 OSS 专用测试桶验收。真实 New API 登录、模型生成和生产部署未验收。' >> "$GITHUB_STEP_SUMMARY"
+      - name: 保存香港 OSS 验收报告
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: r2-integration-${{ github.run_id }}-${{ github.run_attempt }}
+          name: oss-integration-${{ github.run_id }}-${{ github.run_attempt }}
           path: test-results/ci/*.json
           if-no-files-found: warn
           retention-days: 7

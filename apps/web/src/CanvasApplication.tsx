@@ -153,13 +153,15 @@ import {
   assertUploadSize,
   buildUploadCompletePayload,
   buildUploadInitPayload,
+  type CanvasUploadProgress,
+  createCanvasUploadProgress,
   createCanvasUploadQueue,
-  createUploadInitSequence,
   resolveCompleteUrl,
   resolveUploadUrl,
   sha256Hex,
-  type UploadInitTurn,
+  type UploadTransferProgress,
   uploadFailureMessage,
+  uploadTransferProgress,
   UPLOAD_TIMEOUT_MS,
 } from './upload-utils';
 import { createUniqueNodeLabel } from './app-contract-utils';
@@ -765,28 +767,26 @@ function buildEmptyNodeRuntimeState(input: {
 
 async function uploadAsset(
   file: File,
-  onProgress: (progress: number) => void,
+  onProgress: (progress: UploadTransferProgress) => void,
   projectId: string,
   authGeneration: number,
   {
     signal,
-    initTurn,
     projectMultipart,
   }: {
     signal?: AbortSignal;
-    initTurn?: UploadInitTurn;
     projectMultipart?: boolean;
   } = {},
 ) {
   assertUploadSize(file);
+  if (!file.size) throw new Error(`${file.name} 文件为空，请重新选择`);
   try {
     if (projectMultipart && file.type.startsWith('image/')) {
       signal?.throwIfAborted();
-      if (!file.size) throw new Error(`${file.name} 文件为空，请重新选择`);
       const form = new FormData();
       form.append('file', file);
       const timeout = AbortSignal.timeout(UPLOAD_TIMEOUT_MS);
-      const pending = apiFetch(
+      const response = await apiFetch(
         `${API_BASE_URL}/v1/assets/uploads/project/${encodeURIComponent(projectId)}`,
         {
           method: 'POST',
@@ -795,11 +795,9 @@ async function uploadAsset(
         },
         {
           expectedAuthGeneration: authGeneration,
-          onUploadProgress: (fraction) => onProgress(Math.round(fraction * 95)),
+          onUploadProgress: onProgress,
         },
       );
-      initTurn?.release();
-      const response = await pending;
       const result = (await response.json().catch(() => null)) as {
         asset?: unknown;
         error?: string;
@@ -815,10 +813,9 @@ async function uploadAsset(
         !parsed.data.latestVersion
       )
         throw new Error(`${file.name} 上传响应异常，请刷新资源库确认`);
-      onProgress(100);
       return parsed.data;
     }
-    return await performUploadAsset(file, onProgress, projectId, authGeneration, signal, initTurn);
+    return await performUploadAsset(file, onProgress, projectId, authGeneration, signal);
   } catch (error) {
     if (error instanceof Error && error.name === 'TimeoutError') {
       throw new Error(`${file.name} 上传超时，请检查网络后重试`);
@@ -829,11 +826,10 @@ async function uploadAsset(
 
 async function performUploadAsset(
   file: File,
-  onProgress: (progress: number) => void,
+  onProgress: (progress: UploadTransferProgress) => void,
   projectId: string,
   authGeneration: number,
   signal?: AbortSignal,
-  initTurn?: UploadInitTurn,
 ) {
   signal?.throwIfAborted();
   const sha256 = await file.arrayBuffer().then((content) => {
@@ -852,8 +848,7 @@ async function performUploadAsset(
     sizeBytes: file.size,
     sha256,
   };
-  if (initTurn) await initTurn.wait();
-  const initRequest = apiFetch(
+  const initResponse = await apiFetch(
     `${API_BASE_URL}/v1/assets/uploads/init`,
     {
       method: 'POST',
@@ -863,8 +858,6 @@ async function performUploadAsset(
     },
     { expectedAuthGeneration: authGeneration },
   );
-  initTurn?.release();
-  const initResponse = await initRequest;
   const initResult = (await initResponse.json().catch(() => ({}))) as {
     uploadId?: string;
     uploadUrl?: string;
@@ -889,9 +882,8 @@ async function performUploadAsset(
     request.withCredentials = true;
     request.timeout = UPLOAD_TIMEOUT_MS;
     request.setRequestHeader('content-type', 'application/octet-stream');
-    request.upload.onprogress = (event) => {
-      if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 90));
-    };
+    request.upload.onprogress = (event) => onProgress(uploadTransferProgress(event));
+    request.upload.onload = () => onProgress({ phase: 'confirming' });
     request.onerror = () => reject(new Error(`${file.name} 上传请求失败`));
     request.ontimeout = () => reject(new Error(`${file.name} 上传超时，请检查网络后重试`));
     if (signal) {
@@ -910,9 +902,10 @@ async function performUploadAsset(
         reject(new Error(uploadFailureMessage(file.name, request.status)));
         return;
       }
-      onProgress(90);
+      onProgress({ phase: 'confirming' });
       resolve();
     };
+    onProgress({ phase: 'transferring', fraction: 0 });
     request.send(file);
   });
 
@@ -931,14 +924,16 @@ async function performUploadAsset(
     { expectedAuthGeneration: authGeneration },
   );
   const completeResult = (await completeResponse.json().catch(() => ({}))) as {
-    asset?: Asset;
+    asset?: unknown;
     error?: string;
   };
   if (!completeResponse.ok || !completeResult.asset) {
     throw new Error(uploadFailureMessage(file.name, completeResponse.status, completeResult.error));
   }
-  onProgress(100);
-  return completeResult.asset;
+  const parsed = assetSchema.safeParse(completeResult.asset);
+  if (!parsed.success || parsed.data.status !== 'ready' || parsed.data.sizeBytes !== file.size)
+    throw new Error(`${file.name} 上传响应异常，请刷新资源库确认`);
+  return parsed.data;
 }
 
 type WorkspaceAppProps = {
@@ -1028,12 +1023,12 @@ function WorkspaceAppContent({
     [authUser?.id, initialProject.id, assets, handleSearchProjectResources],
   );
   // 进度只交给资源栏订阅，不让每个网络事件重新渲染画布和全部节点。
-  const [uploadProgress] = useState(() => createStore<number | null>(() => null));
+  const [uploadProgress] = useState(() => createStore<CanvasUploadProgress | null>(() => null));
   const multipartProjectRef = useRef<string | null>(null);
   const [pendingCanvasUploads, setPendingCanvasUploads] = useState<PendingCanvasUpload[]>([]);
   const pendingCanvasUploadsRef = useRef<PendingCanvasUpload[]>([]);
   const activeUploadSourcesRef = useRef(new Map<string, string>());
-  const canvasAssetUploadsRef = useRef(new Map<AbortController, number>());
+  const canvasAssetUploadsRef = useRef(new Map<AbortController, CanvasUploadProgress>());
   const [enqueueCanvasUpload] = useState(createCanvasUploadQueue);
   const setNoticeState = useAppNotice();
   const setNotice: Dispatch<SetStateAction<{ kind: 'error' | 'success'; message: string } | null>> =
@@ -3964,69 +3959,79 @@ function WorkspaceAppContent({
   );
 
   /** 上传与进度绑定发起时的画布和认证代次，切换后只清理对应任务。 */
-  const beginCanvasAssetUpload = useCallback(() => {
-    if (!isCanvasReady || isProjectLoading || !projectId || projectId !== initialProject.id)
-      throw new Error('画布尚未就绪，请稍后上传');
-    const scope = {
-      lifecycle: runPollingLifecycleRef.current,
-      authGeneration: getAuthSessionGeneration(),
-      projectId,
-    };
-    const controller = new AbortController();
-    const nextInitTurn = createUploadInitSequence(controller.signal);
-    const uploads = canvasAssetUploadsRef.current;
-    const isCurrent = () => isOperationCurrent(scope) && !controller.signal.aborted;
-    const requireCurrent = () => {
-      if (!isCurrent()) throw new Error('项目或账号已切换，请重新上传');
-    };
-    const updateProgress = (progress: number) => {
-      if (!isCurrent()) return;
-      uploads.set(controller, progress);
-      uploadProgress.setState(uploads.values().next().value ?? null);
-    };
-    requireCurrent();
-    updateProgress(0);
-    return {
-      isCurrent,
-      requireCurrent,
-      updateProgress,
-      upload: (file: File, onProgress = updateProgress) => {
-        const initTurn = nextInitTurn();
-        return enqueueCanvasUpload(file, controller.signal, () => {
-          requireCurrent();
-          return uploadAsset(file, onProgress, projectId, scope.authGeneration, {
-            signal: controller.signal,
-            initTurn,
-            projectMultipart: multipartProjectRef.current === projectId,
-          }).then((asset) => {
+  const beginCanvasAssetUpload = useCallback(
+    (files: readonly File[]) => {
+      if (!isCanvasReady || isProjectLoading || !projectId || projectId !== initialProject.id)
+        throw new Error('画布尚未就绪，请稍后上传');
+      const scope = {
+        lifecycle: runPollingLifecycleRef.current,
+        authGeneration: getAuthSessionGeneration(),
+        projectId,
+      };
+      const controller = new AbortController();
+      const progress = createCanvasUploadProgress(files);
+      const uploads = canvasAssetUploadsRef.current;
+      const isCurrent = () => isOperationCurrent(scope) && !controller.signal.aborted;
+      const requireCurrent = () => {
+        if (!isCurrent()) throw new Error('项目或账号已切换，请重新上传');
+      };
+      const publishProgress = () => {
+        if (!isCurrent()) return;
+        uploads.set(controller, progress.get());
+        uploadProgress.setState(uploads.values().next().value ?? null);
+      };
+      requireCurrent();
+      publishProgress();
+      return {
+        isCurrent,
+        requireCurrent,
+        upload: async (index: number) => {
+          const file = files[index];
+          const report = (stage: UploadTransferProgress | { phase: 'confirmed' | 'failed' }) => {
+            progress.update(index, stage);
+            publishProgress();
+          };
+          try {
+            const asset = await enqueueCanvasUpload(file, controller.signal, async () => {
+              requireCurrent();
+              return uploadAsset(file, report, projectId, scope.authGeneration, {
+                signal: controller.signal,
+                projectMultipart: multipartProjectRef.current === projectId,
+              });
+            });
             requireCurrent();
             primeUploadedImageThumbnail(asset, file, scope.authGeneration);
+            report({ phase: 'confirmed' });
             return asset;
-          });
-        }).finally(initTurn.release);
-      },
-      finish: () => {
-        uploads.delete(controller);
-        if (!isCurrent()) return;
-        uploadProgress.setState(uploads.values().next().value ?? null);
-      },
-    };
-  }, [
-    enqueueCanvasUpload,
-    initialProject.id,
-    isCanvasReady,
-    isOperationCurrent,
-    isProjectLoading,
-    projectId,
-    uploadProgress,
-  ]);
+          } catch (error) {
+            report({ phase: 'failed' });
+            throw error;
+          }
+        },
+        finish: () => {
+          uploads.delete(controller);
+          if (!isCurrent()) return;
+          uploadProgress.setState(uploads.values().next().value ?? null);
+        },
+      };
+    },
+    [
+      enqueueCanvasUpload,
+      initialProject.id,
+      isCanvasReady,
+      isOperationCurrent,
+      isProjectLoading,
+      projectId,
+      uploadProgress,
+    ],
+  );
 
   /** 编辑器继续绑定其参考资料，来源节点加入画布时保留当前选中项。 */
   const uploadProjectAsset = useCallback(
     async (file: File) => {
-      const operation = beginCanvasAssetUpload();
+      const operation = beginCanvasAssetUpload([file]);
       try {
-        const asset = await operation.upload(file);
+        const asset = await operation.upload(0);
         operation.requireCurrent();
         upsertAssets([asset]);
         rememberHistory();
@@ -4059,7 +4064,7 @@ function WorkspaceAppContent({
       let operation: ReturnType<typeof beginCanvasAssetUpload> | undefined;
       const added = new Map<string, string>();
       try {
-        const activeOperation = beginCanvasAssetUpload();
+        const activeOperation = beginCanvasAssetUpload(files);
         operation = activeOperation;
         setNotice(null);
         const slots = planUploads(files, position);
@@ -4068,20 +4073,10 @@ function WorkspaceAppContent({
         if (!position) setShowMobileResources(false);
         const sourceIds: string[] = [];
         let batchHistory: CanvasSnapshot | undefined;
-        const progressByFile = files.map(() => 0);
-        let totalProgress = 0;
-        const updateFileProgress = (index: number, progress: number) => {
-          if (progress <= progressByFile[index]) return;
-          totalProgress += progress - progressByFile[index];
-          progressByFile[index] = progress;
-          activeOperation.updateProgress(Math.floor(totalProgress / files.length));
-        };
         const results = await Promise.allSettled(
-          files.map(async (file, index) => {
+          slots.map(async (slot, index) => {
             try {
-              const asset = await activeOperation.upload(file, (progress) =>
-                updateFileProgress(index, progress),
-              );
+              const asset = await activeOperation.upload(index);
               activeOperation.requireCurrent();
               if (deletedAssetIdsRef.current.has(asset.id) || added.has(asset.id)) return asset;
               upsertAssets([asset]);
@@ -4094,16 +4089,15 @@ function WorkspaceAppContent({
               const before = sourceIds
                 .slice(index + 1)
                 .find((id) => id && nodesRef.current.some((node) => node.id === id));
-              const nodeId = addUploadedSource(asset, slots[index], before);
+              const nodeId = addUploadedSource(asset, slot, before);
               sourceIds[index] = nodeId;
               added.set(asset.id, nodeId);
               activeUploadSourcesRef.current.set(asset.id, nodeId);
               return asset;
             } finally {
-              updateFileProgress(index, 100);
               if (activeOperation.isCurrent()) {
                 pendingCanvasUploadsRef.current = pendingCanvasUploadsRef.current.filter(
-                  (entry) => entry !== slots[index],
+                  (entry) => entry !== slot,
                 );
                 setPendingCanvasUploads(pendingCanvasUploadsRef.current);
               }
@@ -4504,12 +4498,24 @@ function WorkspaceAppContent({
       syncNodeLocks();
       try {
         const pending = pendingUploads.get(nodeId);
+        const projectMultipart = multipartProjectRef.current === projectId;
+        const transferCeiling = projectMultipart && file.type.startsWith('image/') ? 95 : 90;
         const asset =
           pending?.file === originalFile
             ? pending.asset
-            : await uploadAsset(file, reportProgress, projectId, scope.authGeneration, {
-                projectMultipart: multipartProjectRef.current === projectId,
-              });
+            : await uploadAsset(
+                file,
+                (progress) =>
+                  reportProgress(
+                    progress.phase === 'confirming'
+                      ? transferCeiling
+                      : Math.round((progress.fraction ?? 0) * transferCeiling),
+                  ),
+                projectId,
+                scope.authGeneration,
+                { projectMultipart },
+              );
+        if (pending?.file !== originalFile) reportProgress(100);
         if (!isOperationCurrent(scope)) throw new Error('已离开项目，上传资源已保留在资源库');
         primeUploadedImageThumbnail(asset, file, scope.authGeneration);
         pendingUploads.set(nodeId, { file: originalFile, asset });

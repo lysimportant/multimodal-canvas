@@ -31,6 +31,36 @@ function makeAsset(overrides: Partial<Asset> = {}): Asset {
   };
 }
 
+/** 使用合成会话和香港 OSS 签名地址验证固定版本下载，不访问真实存储。 */
+function signInForOriginalDownload(): void {
+  persistAuthSession({
+    accessToken: 'synthetic-original-download-test',
+    tokenType: 'Bearer',
+    expiresIn: 3600,
+    expiresAt: new Date(Date.now() + 3600000).toISOString(),
+    user: {
+      id: 'original-download-user',
+      email: 'original-download@example.test',
+      role: 'user',
+      createdAt: '2026-01-01',
+    },
+  });
+}
+
+function syntheticOssDownloadUrl(): string {
+  const url = new URL('https://synthetic-bucket.s3.oss-cn-hongkong.aliyuncs.com/original');
+  const date = new Date(Date.now() - 2000).toISOString().replace(/[:-]|\.\d{3}/g, '');
+  url.search = new URLSearchParams({
+    'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
+    'X-Amz-Credential': `SyntheticAccess2026/${date.slice(0, 8)}/cn-hongkong/s3/aws4_request`,
+    'X-Amz-Date': date,
+    'X-Amz-Expires': '300',
+    'X-Amz-SignedHeaders': 'host',
+    'X-Amz-Signature': '0'.repeat(64),
+  }).toString();
+  return url.href;
+}
+
 /**
  * 模拟图片舞台的实际布局与尺寸观察，避免使用窗口尺寸代替 Dialog 内部可用空间。
  * @param width 初始可用宽度，单位为 CSS 像素。
@@ -1124,20 +1154,30 @@ describe('AssetViewerDialog 原文件下载', () => {
   ] as const)(
     '$mediaType 下载版本原文件而非预览地址，保留文件名、MIME 和全部字节',
     async ({ mediaType, mimeType, filename }) => {
+      signInForOriginalDownload();
       const asset = makeAsset({
         mediaType,
         mimeType,
         contentUrl: '/v1/assets/asset_1/versions/3/content',
       });
       const bytes = new Uint8Array([0, 255, 137, 80, 78, 71, 13, 10, 0, 254]);
-      const fetchMock = vi.fn().mockResolvedValue(
-        new Response(bytes, {
-          headers: {
-            'content-type': mimeType,
-            'content-disposition': 'attachment; filename="' + filename + '"',
-          },
-        }),
-      );
+      const signedUrl = syntheticOssDownloadUrl();
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const requestUrl = String(input);
+        if (requestUrl.endsWith('/access-url'))
+          return Response.json({
+            url: signedUrl,
+            expiresAt: new Date(Date.now() + 60000).toISOString(),
+          });
+        if (requestUrl === signedUrl || requestUrl.endsWith('/content'))
+          return new Response(bytes, {
+            headers: {
+              'content-type': mimeType,
+              'content-disposition': 'attachment; filename="' + filename + '"',
+            },
+          });
+        throw new Error(`非预期合成下载请求：${requestUrl}`);
+      });
       vi.stubGlobal('fetch', fetchMock);
       const fetchDownload = vi.spyOn(downloads, 'fetchNodeAssetDownload');
       const saveDownload = vi.spyOn(exports, 'downloadProjectExport').mockImplementation(() => {});
@@ -1158,10 +1198,11 @@ describe('AssetViewerDialog 原文件下载', () => {
         expect.any(AbortSignal),
         ...(mediaType === 'video' ? [undefined, expect.any(Function)] : []),
       );
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(fetchMock.mock.calls[0][0]).toBe(
-        'http://localhost:3000/v1/assets/asset_1/versions/3/content',
+      expect(fetchMock).toHaveBeenCalledWith(
+        'http://localhost:3000/v1/assets/asset_1/access-url',
+        expect.objectContaining({ method: 'POST', body: JSON.stringify({ version: 3 }) }),
       );
+      expect(fetchMock).toHaveBeenCalledWith(signedUrl, expect.anything());
       const saved = saveDownload.mock.calls[0][0];
       expect(saved.filename).toBe(filename);
       expect(saved.blob.type).toBe(mimeType);

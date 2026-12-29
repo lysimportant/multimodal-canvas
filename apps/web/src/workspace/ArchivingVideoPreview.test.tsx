@@ -71,18 +71,40 @@ it.each(['expired', 'local', 'insecure', 'denied', 'unsupported'])(
   },
 );
 
-it.each(['account', 'error', 'expiry'])('退出、临时流错误和过期撤销播放入口 %s', async (reason) => {
+it('退出账号撤销临时播放入口', async () => {
   vi.useFakeTimers();
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(ticket()));
   render(preview());
   await act(() => vi.advanceTimersByTimeAsync(0));
   fireEvent.click(screen.getByRole('button', { name: '提前播放' }));
   const video = screen.getByLabelText('视频临时预览');
-  if (reason === 'account') act(() => clearAuthSession());
-  if (reason === 'error') fireEvent.error(video);
-  if (reason === 'expiry') await act(() => vi.advanceTimersByTimeAsync(60000));
+  act(() => clearAuthSession());
   expect(video).not.toBeInTheDocument();
   expect(screen.queryByRole('button')).toBeNull();
+});
+
+it.each(['error', 'expiry'])('归档期间临时流 %s 时撤销旧路径并获取新票据', async (reason) => {
+  vi.useFakeTimers();
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce(ticket())
+    .mockResolvedValueOnce(ticket('https://media.example.com/clip-renewed.mp4', 120000));
+  vi.stubGlobal('fetch', fetcher);
+  render(preview());
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  fireEvent.click(screen.getByRole('button', { name: '提前播放' }));
+  const first = screen.getByLabelText('视频临时预览');
+  const path = first.getAttribute('src');
+  if (reason === 'error') fireEvent.error(first);
+  else await act(() => vi.advanceTimersByTimeAsync(60000));
+  expect(first).not.toBeInTheDocument();
+  expect(fetcher).toHaveBeenCalledOnce();
+  await act(() => vi.advanceTimersByTimeAsync(800));
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(screen.getByLabelText('视频临时预览')).not.toHaveAttribute('src', path);
+  expect(fetcher.mock.calls.every(([url]) => String(url).endsWith('/job-a/video-preview'))).toBe(
+    true,
+  );
 });
 
 it('归档先结束则取消请求，不接受迟到的票据', async () => {
@@ -98,5 +120,41 @@ it('归档先结束则取消请求，不接受迟到的票据', async () => {
   view.rerender(preview(false));
   expect(fetcher.mock.calls[0][1].signal.aborted).toBe(true);
   await act(async () => finish(ticket()));
+  expect(view.container).toBeEmptyDOMElement();
+});
+
+it('后台运行超过退避窗口后继续低频查票', async () => {
+  vi.useFakeTimers();
+  const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 404 }));
+  vi.stubGlobal('fetch', fetcher);
+  render(preview());
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  for (const delay of [800, 1600, 3200, 6400, 12000, 20000, 20000]) {
+    await act(() => vi.advanceTimersByTimeAsync(delay));
+  }
+  expect(fetcher).toHaveBeenCalledTimes(8);
+  await act(() => vi.advanceTimersByTimeAsync(19999));
+  expect(fetcher).toHaveBeenCalledTimes(8);
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(fetcher).toHaveBeenCalledTimes(9);
+});
+
+it('超过两分钟的票据允许完整播放，归档结束后正常交接', async () => {
+  vi.useFakeTimers();
+  const fetcher = vi
+    .fn()
+    .mockResolvedValue(ticket('https://bucket.s3.us-east-1.amazonaws.com/video.mp4', 1800000));
+  vi.stubGlobal('fetch', fetcher);
+  const view = render(preview());
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  fireEvent.click(screen.getByRole('button', { name: '提前播放' }));
+  const video = screen.getByLabelText('视频临时预览');
+  await act(() => vi.advanceTimersByTimeAsync(120001));
+  expect(video).toBeInTheDocument();
+  view.rerender(preview(false));
+  expect(video).toBeInTheDocument();
+  await act(() => vi.advanceTimersByTimeAsync(1000000));
+  fireEvent.ended(video);
+  expect(video).not.toBeInTheDocument();
   expect(view.container).toBeEmptyDOMElement();
 });

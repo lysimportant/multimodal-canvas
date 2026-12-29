@@ -40,6 +40,14 @@ const assetContentReadParameters = [
   },
 ] as const;
 
+const videoDownloadParameter = {
+  name: 'X-Canvas-Download',
+  in: 'header',
+  required: false,
+  description: '已登录客户端主动下载视频原件时发送，供本站按账号调度带宽。授权和版本校验不变。',
+  schema: { type: 'string', enum: ['1'] },
+} as const;
+
 /** GET/HEAD 成功响应均使用对象的实际字节长度。 */
 const assetContentReadHeaders = {
   'Accept-Ranges': { schema: { type: 'string', enum: ['bytes'] } },
@@ -772,6 +780,17 @@ const runSchema = {
       ],
     },
     progress: { type: 'integer', minimum: 0, maximum: 100 },
+    videoProgress: {
+      type: 'object',
+      description:
+        '当前视频任务的上游阶段和百分比。缺少 percent 表示上游未提供有效数值，100 也不代表归档成功。',
+      additionalProperties: false,
+      required: ['stage'],
+      properties: {
+        stage: { type: 'string', enum: ['submitted', 'queued', 'running', 'completed'] },
+        percent: { type: 'number', minimum: 0, maximum: 100 },
+      },
+    },
     attempt: { type: 'integer', minimum: 1 },
     provider: { type: 'string' },
     modelAlias: { type: 'string' },
@@ -1425,7 +1444,7 @@ export const openApiDocument = {
         },
         responses: {
           '201': response(
-            'Asset available. Preview generation and R2 archival may still be pending.',
+            'Asset available. Preview generation and object storage archival may still be pending.',
             envelope('asset', assetSchema),
           ),
           '507': response('Upload volume full (upload_storage_full)', errorSchema),
@@ -1532,7 +1551,7 @@ export const openApiDocument = {
         },
         responses: {
           '201': response(
-            'Asset available. Preview generation and R2 archival may still be pending.',
+            'Asset available. Preview generation and object storage archival may still be pending.',
             envelope('asset', assetSchema),
           ),
           '400': response('Integrity validation failed', errorSchema),
@@ -1617,7 +1636,7 @@ export const openApiDocument = {
     '/v1/assets/{assetId}/content': {
       get: {
         tags: ['assets'],
-        parameters: assetContentReadParameters,
+        parameters: [...assetContentReadParameters, videoDownloadParameter],
         responses: {
           '200': {
             description: '当前资源内容；支持单段 Range，直接流式读取对象。',
@@ -1648,6 +1667,8 @@ export const openApiDocument = {
     '/v1/assets/{assetId}/access-url': {
       post: {
         tags: ['assets'],
+        description:
+          '优先使用合格的生成视频固定首版上游链接。香港主桶启用 direct 时，按已授权的实际版本键签发原件和可用的轻量预览，各地区均可使用。对象尚在本地暂存或签名不可用时返回短期 API 链接。',
         parameters: [{ $ref: '#/components/parameters/AssetId' }],
         requestBody: {
           required: false,
@@ -2242,6 +2263,7 @@ export const openApiDocument = {
         tags: ['assets'],
         parameters: [
           ...assetContentReadParameters,
+          videoDownloadParameter,
           {
             name: 'version',
             in: 'path',

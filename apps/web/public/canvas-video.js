@@ -23,12 +23,42 @@ async function play(event) {
       client.postMessage(
         {
           type: 'canvas-video-read',
+          nativePreview: event.request.mode === 'no-cors',
           path: new URL(event.request.url).pathname,
           range: event.request.headers.get('range'),
         },
         [port2],
       );
     });
+    if (response.previewUrl && event.request.mode === 'no-cors') {
+      // 仅将不透明响应交给发起请求的视频元素，不读取或持久化内容。
+      const url = new URL(response.previewUrl);
+      if (
+        url.protocol !== 'https:' ||
+        url.origin === self.location.origin ||
+        !url.hostname.includes('.') ||
+        /(?:\d|\.local|\.internal|\.localhost)\.?$/i.test(url.hostname) ||
+        url.username ||
+        url.password ||
+        url.port ||
+        url.hash
+      )
+        return new Response(null, { status: 403 });
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 15000);
+      try {
+        return await fetch(url, {
+          mode: 'no-cors',
+          credentials: 'omit',
+          redirect: 'error',
+          referrerPolicy: 'no-referrer',
+          cache: 'no-store',
+          signal: AbortSignal.any([controller.signal, event.request.signal]),
+        });
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
     return new Response(response.body, { status: response.status, headers: response.headers });
   } finally {
     port1.close();

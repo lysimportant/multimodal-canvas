@@ -1001,12 +1001,19 @@ export function createRunWorker(options: {
           throw error;
         }
       };
+      const targetIsVideo = executionSnapshot.nodes.some(
+        (node) =>
+          node.id === executionSnapshot.targetNodeId &&
+          node.data.mode !== 'source' &&
+          node.data.mediaType === 'video',
+      );
       const initialProviderJobBase = sanitizeProviderJobRecord({
         ...(immutableProviderJob ??
           createProviderJobRecord(initialData.runId, initialData.provider)),
         ...(recoveredProviderJob?.platformJobId && !immutableProviderJob?.platformJobId
           ? {
               platformJobId: recoveredProviderJob.platformJobId,
+              ...(targetIsVideo ? { progress: recoveredProviderJob.progress } : {}),
               payload: recoveredProviderJob.payload,
             }
           : {}),
@@ -1025,6 +1032,18 @@ export function createRunWorker(options: {
         (initialData.retryOf ? undefined : immutableData.workflowState) ?? recoveredWorkflowState,
       );
       const executionOrder = workflowExecutionOrder(executionSnapshot);
+      const executableNodes = executionOrder.filter((node) => node.data.mode !== 'source');
+      const videoWorkflow = executableNodes.some((node) => node.data.mediaType === 'video');
+      const maxNodeProgress = videoWorkflow ? 99 : 100;
+      const providerNodeCount = Math.max(1, executableNodes.length);
+      // 视频工作流从 0 开始按节点均分进度。归档完成后才发布 100。
+      const workflowProgressAt = (nodeIndex: number, nodeProgress: number) => {
+        const fraction = (nodeIndex + nodeProgress / 100) / providerNodeCount;
+        return Math.min(
+          99,
+          videoWorkflow ? Math.round(fraction * 100) : 80 + Math.round(fraction * 19),
+        );
+      };
       // 节点进入待执行状态的时刻只在本进程记录，等它真正开始执行时再落库：
       // 从未执行的节点不会留下任何时间条目，界面显示「未记录」。
       const queuedAtByNode = new Map<string, string>();
@@ -1452,9 +1471,24 @@ export function createRunWorker(options: {
           );
         }
       };
-      const targetWorkflowProviderJob =
-        workflowNodeState(workflowState, executionSnapshot.targetNodeId)?.providerJob ??
-        initialProviderJob;
+      const targetWorkflowState = workflowNodeState(workflowState, executionSnapshot.targetNodeId);
+      let targetWorkflowProviderJob = targetWorkflowState?.providerJob ?? initialProviderJob;
+      if (
+        targetIsVideo &&
+        targetWorkflowState &&
+        targetWorkflowProviderJob.status !== 'succeeded'
+      ) {
+        targetWorkflowProviderJob = {
+          ...targetWorkflowProviderJob,
+          progress: targetWorkflowProviderJob.platformJobId?.trim()
+            ? Math.min(99, targetWorkflowProviderJob.progress)
+            : 0,
+        };
+        workflowState = replaceWorkflowNodeState(workflowState, {
+          ...targetWorkflowState,
+          providerJob: targetWorkflowProviderJob,
+        });
+      }
       const initializedData = readJobData();
       await job.updateData({
         ...initializedData,
@@ -1462,6 +1496,18 @@ export function createRunWorker(options: {
         workflowState,
       });
       await persistProviderJob(targetWorkflowProviderJob);
+      let currentOverallProgress = videoWorkflow
+        ? workflowProgressAt(
+            0,
+            executableNodes.reduce((progress, node) => {
+              const state = workflowNodeState(workflowState, node.id);
+              if (state?.status === 'succeeded') return progress + 100;
+              if (state?.providerJob?.platformJobId?.trim())
+                return progress + Math.min(99, state.providerJob.progress);
+              return progress;
+            }, 0),
+          )
+        : 80;
 
       // 本次进程累计的节点生命周期时间：只保留每个字段最早的时刻，重放、轮询和
       // Worker 重启都不会重置开始时间，也不会移动已经写入的终态时间。
@@ -1488,7 +1534,7 @@ export function createRunWorker(options: {
             : {
                 ...currentProviderJob,
                 status: status === 'queued' ? 'queued' : 'running',
-                progress,
+                progress: videoWorkflow ? currentProviderJob.progress : progress,
                 payload: workflowProviderPayload(
                   executionSnapshot.targetNodeId,
                   currentProviderJob.payload,
@@ -1569,7 +1615,7 @@ export function createRunWorker(options: {
         const providerJob: ProviderJob = {
           ...(data.providerJob ?? createProviderJobRecord(data.runId, data.provider)),
           status: terminalStatus,
-          progress,
+          progress: videoWorkflow ? (data.providerJob?.progress ?? 0) : progress,
           payload: workflowProviderPayload(
             executionSnapshot.targetNodeId,
             data.providerJob?.payload,
@@ -1612,7 +1658,7 @@ export function createRunWorker(options: {
           cancelledActiveProviderJob = {
             ...currentActiveProviderJob,
             status: terminalStatus,
-            progress,
+            progress: videoWorkflow ? currentActiveProviderJob.progress : progress,
             payload: workflowProviderPayload(
               activeNodeId,
               currentActiveProviderJob.payload,
@@ -1651,11 +1697,12 @@ export function createRunWorker(options: {
         };
       };
 
-      for (const [status, progress] of [
+      for (const [status, lifecycleProgress] of [
         ['preparing', 10],
         ['running', 45],
         ['processing', 80],
       ] as const) {
+        const progress = videoWorkflow ? currentOverallProgress : lifecycleProgress;
         if (!(await update(status, progress))) {
           return markCancelled(progress);
         }
@@ -1663,7 +1710,7 @@ export function createRunWorker(options: {
       }
 
       if (await cancellationRequested()) {
-        return markCancelled(80);
+        return markCancelled(currentOverallProgress);
       }
 
       const executionData = readJobData();
@@ -1676,16 +1723,10 @@ export function createRunWorker(options: {
       let activeProviderJob: ProviderJob | undefined;
       let activeArchiveFinalizationPending = false;
       let activeArchivePhase = false;
-      let currentOverallProgress = 80;
       try {
         assertWorkflowModelAliases(executionSnapshot);
         if (await refreshRetrieveOnly())
           assertRetrieveOnlyWorkflow(readJobData().workflowState ?? workflowState);
-        const executableNodes = workflowExecutionOrder(executionSnapshot).filter(
-          (node) => node.data.mode !== 'source',
-        );
-        const providerNodeCount = Math.max(1, executableNodes.length);
-
         for (let nodeIndex = 0; nodeIndex < executableNodes.length; nodeIndex += 1) {
           const node = executableNodes[nodeIndex];
           if (!node) continue;
@@ -1753,10 +1794,7 @@ export function createRunWorker(options: {
             currentWorkflowState,
             node.id,
           );
-          const nodeStartProgress = Math.min(
-            99,
-            80 + Math.round((nodeIndex / providerNodeCount) * 19),
-          );
+          const nodeStartProgress = workflowProgressAt(nodeIndex, 0);
           currentOverallProgress = Math.max(currentOverallProgress, nodeStartProgress);
           const localProviderJob = createWorkflowProviderJobRecord(
             currentData.runId,
@@ -1766,6 +1804,11 @@ export function createRunWorker(options: {
           );
           const existingNodeProviderJob = nodeState.providerJob;
           const stagedResult = stagedResults.get(node.id);
+          const videoNode = node.data.mediaType === 'video';
+          const existingProgress =
+            videoNode && !existingNodeProviderJob?.platformJobId?.trim()
+              ? 0
+              : (existingNodeProviderJob?.progress ?? 0);
           const executionContract = executionSnapshot.executionBindings?.[node.id]?.contract;
           const image2proNode = isImage2proImageNode(executionSnapshot, node.id);
           const now = new Date().toISOString();
@@ -1775,7 +1818,9 @@ export function createRunWorker(options: {
               ? { platformJobId: existingNodeProviderJob.platformJobId }
               : {}),
             status: 'running',
-            progress: Math.max(nodeStartProgress, existingNodeProviderJob?.progress ?? 0),
+            progress: videoWorkflow
+              ? Math.min(99, existingProgress)
+              : Math.max(nodeStartProgress, existingProgress),
             payload: workflowProviderPayload(
               node.id,
               {
@@ -2053,6 +2098,24 @@ export function createRunWorker(options: {
             !stagedResult && ((await refreshRetrieveOnly()) || resumeSubmittedImage2pro);
           if (resumeOnly)
             assertRetrieveOnlyWorkflow(readJobData().workflowState ?? currentWorkflowState);
+          const publishNodeProgress = async (
+            nodeProgress: number,
+            updatedAt: string,
+            videoProgressChanged = false,
+          ) => {
+            const progress = Math.max(
+              currentOverallProgress,
+              workflowProgressAt(nodeIndex, nodeProgress),
+            );
+            if (videoWorkflow && progress === currentOverallProgress && !videoProgressChanged)
+              return;
+            await job.updateProgress({
+              status: 'processing',
+              progress,
+              updatedAt,
+            } satisfies WorkerProgress);
+            currentOverallProgress = progress;
+          };
           const returned =
             stagedResult?.execution ??
             (await executeProviderWithCancellation(
@@ -2098,7 +2161,7 @@ export function createRunWorker(options: {
                   const { payload: rawPayload, ...safeUpdate } = update;
                   const updateProgress =
                     typeof update.progress === 'number' && Number.isFinite(update.progress)
-                      ? Math.max(0, Math.min(100, Math.round(update.progress)))
+                      ? Math.max(0, Math.min(maxNodeProgress, Math.round(update.progress)))
                       : currentNodeProviderJob.progress;
                   const merged: ProviderJob = {
                     ...currentNodeProviderJob,
@@ -2109,7 +2172,12 @@ export function createRunWorker(options: {
                     provider: currentNodeProviderJob.provider,
                     createdAt: currentNodeProviderJob.createdAt,
                     status: update.status ?? currentNodeProviderJob.status,
-                    progress: Math.max(currentNodeProviderJob.progress, updateProgress),
+                    progress:
+                      videoNode &&
+                      !update.platformJobId?.trim() &&
+                      !currentNodeProviderJob.platformJobId?.trim()
+                        ? 0
+                        : Math.max(currentNodeProviderJob.progress, updateProgress),
                     payload: workflowProviderPayload(
                       node.id,
                       rawPayload === undefined
@@ -2192,28 +2260,52 @@ export function createRunWorker(options: {
                     false,
                     flushNodeTimings(),
                   );
+                  const previousVideoProgress = sanitizeVideoProgress(
+                    currentNodeProviderJob.payload?.videoProgress,
+                  );
                   Object.assign(providerJob, merged);
+                  if (videoWorkflow) {
+                    const videoProgress = sanitizeVideoProgress(merged.payload?.videoProgress);
+                    const videoProgressChanged =
+                      previousVideoProgress?.stage !== videoProgress?.stage ||
+                      previousVideoProgress?.percent !== videoProgress?.percent;
+                    try {
+                      await publishNodeProgress(
+                        merged.progress,
+                        merged.updatedAt,
+                        videoProgressChanged,
+                      );
+                    } catch {
+                      runLogger.warn('供应商进度未同步到队列，继续保留已持久化的任务状态');
+                    }
+                  }
                 },
                 reportProgress: async (progress) => {
-                  if (cancellationSignal.aborted) return;
-                  const providerProgress = Math.max(0, Math.min(100, Math.round(progress)));
-                  // Divide the final 19% across provider-backed DAG nodes and
-                  // reserve 100 until every output has been archived.
-                  const lifecycleProgress = Math.min(
-                    99,
-                    80 +
-                      Math.round(((nodeIndex + providerProgress / 100) / providerNodeCount) * 19),
+                  if (cancellationSignal.aborted || !Number.isFinite(progress)) return;
+                  const providerProgress = Math.max(
+                    0,
+                    Math.min(maxNodeProgress, Math.round(progress)),
                   );
-                  currentOverallProgress = Math.max(currentOverallProgress, lifecycleProgress);
                   const progressData = readJobData();
                   let progressWorkflowState =
                     progressData.workflowState ??
                     createInitialWorkflowState(executionSnapshot, progressData.providerJob);
                   const progressState = workflowNodeState(progressWorkflowState, node.id);
                   const currentNodeProviderJob = progressState?.providerJob ?? providerJob;
+                  if (
+                    videoNode &&
+                    currentData.provider === 'newapi' &&
+                    !currentNodeProviderJob.platformJobId?.trim()
+                  )
+                    return;
                   const progressedProviderJob: ProviderJob = {
                     ...currentNodeProviderJob,
-                    progress: Math.max(currentNodeProviderJob.progress, lifecycleProgress),
+                    progress: Math.max(
+                      currentNodeProviderJob.progress,
+                      videoWorkflow
+                        ? providerProgress
+                        : workflowProgressAt(nodeIndex, providerProgress),
+                    ),
                     payload: workflowProviderPayload(
                       node.id,
                       currentNodeProviderJob.payload,
@@ -2238,11 +2330,10 @@ export function createRunWorker(options: {
                       ? { providerJob: progressedProviderJob }
                       : { providerJob: progressData.providerJob }),
                   });
-                  await job.updateProgress({
-                    status: 'processing',
-                    progress: currentOverallProgress,
-                    updatedAt: progressedProviderJob.updatedAt,
-                  } satisfies WorkerProgress);
+                  await publishNodeProgress(
+                    videoWorkflow ? progressedProviderJob.progress : providerProgress,
+                    progressedProviderJob.updatedAt,
+                  );
                   await persistProviderJob(progressedProviderJob);
                   await persistRun('processing', progressedProviderJob);
                 },
@@ -2269,9 +2360,12 @@ export function createRunWorker(options: {
             id: providerJob.id,
             provider: providerJob.provider,
             status: 'running',
-            progress: Math.max(
-              activeProviderJob?.progress ?? providerJob.progress,
-              providerMetadata.progress ?? 0,
+            progress: Math.min(
+              maxNodeProgress,
+              Math.max(
+                activeProviderJob?.progress ?? providerJob.progress,
+                providerMetadata.progress ?? 0,
+              ),
             ),
             payload: workflowProviderPayload(
               node.id,
@@ -2703,7 +2797,7 @@ export function createRunWorker(options: {
           );
           currentOverallProgress = Math.max(
             currentOverallProgress,
-            Math.min(99, 80 + Math.round(((nodeIndex + 1) / providerNodeCount) * 19)),
+            workflowProgressAt(nodeIndex, 100),
           );
           await job.updateProgress({
             status: 'processing',
@@ -2779,11 +2873,13 @@ export function createRunWorker(options: {
           workflowState: completedWorkflowState,
         });
         await persistProviderJob(finalProviderJob);
-        await job.updateProgress({
-          status: 'processing',
-          progress: 100,
-          updatedAt: finalProviderJob.updatedAt,
-        } satisfies WorkerProgress);
+        if (!videoWorkflow) {
+          await job.updateProgress({
+            status: 'processing',
+            progress: 100,
+            updatedAt: finalProviderJob.updatedAt,
+          } satisfies WorkerProgress);
+        }
         // A successful result is externally visible only after its final run
         // state and result have been durably persisted.
         await persistRun('succeeded', finalProviderJob, finalResult, undefined, true);
@@ -3041,7 +3137,9 @@ export function createRunWorker(options: {
             : {
                 ...(failedData.providerJob ?? initialProviderJob),
                 status: 'failed',
-                progress: Math.max(failedData.providerJob?.progress ?? 0, currentOverallProgress),
+                progress: videoWorkflow
+                  ? (failedData.providerJob?.progress ?? 0)
+                  : Math.max(failedData.providerJob?.progress ?? 0, currentOverallProgress),
                 payload: workflowProviderPayload(
                   executionSnapshot.targetNodeId,
                   {
@@ -3176,6 +3274,7 @@ export function sanitizeProviderJobPayload(value: unknown): Record<string, unkno
     'modelAlias',
     'providerStatus',
     'progress',
+    'videoProgress',
     'status',
     'code',
     'errorCode',
@@ -3221,6 +3320,11 @@ export function sanitizeProviderJobPayload(value: unknown): Record<string, unkno
       if (statusResponse) output.statusResponse = statusResponse;
       continue;
     }
+    if (key === 'videoProgress') {
+      const progress = sanitizeVideoProgress(raw);
+      if (progress) output.videoProgress = progress;
+      continue;
+    }
     if (key === 'usage') {
       const usage = sanitizeProviderUsage(raw);
       if (usage) output.usage = usage;
@@ -3248,6 +3352,19 @@ export function sanitizeProviderJobPayload(value: unknown): Record<string, unkno
     if (scalar !== undefined) output[key] = scalar;
   }
   return Object.keys(output).length > 0 ? output : undefined;
+}
+
+function sanitizeVideoProgress(value: unknown) {
+  if (!isRecord(value)) return undefined;
+  const { stage, percent } = value;
+  if (stage !== 'submitted' && stage !== 'queued' && stage !== 'running' && stage !== 'completed')
+    return undefined;
+  return {
+    stage,
+    ...(typeof percent === 'number' && Number.isFinite(percent) && percent >= 0 && percent <= 100
+      ? { percent }
+      : {}),
+  };
 }
 
 /** 归档失败历史只接受 ISO-8601 UTC 毫秒时间戳（与 `Date#toISOString` 输出一致）。 */

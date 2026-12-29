@@ -7,8 +7,8 @@ import {
 const signedUrl =
   'https://canvas.example.com/v1/provider-assets/asset/versions/2/content?access_token=synthetic-secret';
 
-const r2SignedUrl =
-  'https://b0ed4b98deadbeef.r2.cloudflarestorage.com/canvas/assets/frozen-v2' +
+const storageSignedUrl =
+  'https://fixture-bucket.s3.oss-cn-hongkong.aliyuncs.com/assets/picture/frozen-v2' +
   '?X-Amz-Credential=synthetic-access-key&X-Amz-Signature=synthetic-signature&X-Amz-Expires=3600';
 
 afterEach(() => vi.useRealTimers());
@@ -213,11 +213,11 @@ describe('Provider 素材公网预检', () => {
 
   it('错误消息只保留脱敏主机名，不泄漏签名查询、路径或凭据', async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockRejectedValue(fetchFailure('ECONNREFUSED'));
-    const error = await createProviderAssetPreflight(fetchImpl)(r2SignedUrl, 'image').catch(
+    const error = await createProviderAssetPreflight(fetchImpl)(storageSignedUrl, 'image').catch(
       (error) => error,
     );
     expect(error.message).toContain('网络连接失败');
-    expect(error.message).toContain('素材主机 b0ed4b98deadbeef.r2.cloudflarestorage.com');
+    expect(error.message).toContain('素材主机 fixture-bucket.s3.oss-cn-hongkong.aliyuncs.com');
     expect(error.message).toContain('错误 ECONNREFUSED');
     expect(error.message).not.toMatch(/https:|X-Amz|synthetic-access-key|synthetic-signature/);
     expect(error.message).not.toContain('/');

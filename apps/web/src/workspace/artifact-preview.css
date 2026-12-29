@@ -366,7 +366,10 @@
   overflow: auto;
 }
 .artifact-preview-video-player .media-preview-player-stage > video {
-  height: 100%;
+  height: auto;
+  max-height: 100%;
+  max-width: 100%;
+  width: auto;
 }
 .artifact-preview-viewer-audio,
 .artifact-preview-viewer-text,

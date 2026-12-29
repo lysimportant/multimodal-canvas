@@ -3,6 +3,8 @@ import { reportRequestPrompt } from './index.js';
 import type { NewApiProviderRequest, ProviderExecution, ProviderJobUpdate } from './index.js';
 import type { GlobalStoreImageProviderOptions } from './globalstore-image.js';
 import { normalizeGlobalStoreBaseUrl } from './globalstore-image.js';
+import { parseVideoProgress, videoProgressSnapshot } from './video-progress.js';
+import type { VideoProgress } from './video-progress.js';
 
 const contract = GLOBALSTORE_VIDEO_CONTRACT;
 
@@ -213,23 +215,27 @@ export class GlobalStoreVideoProvider {
     const persist = async (
       phase: string,
       status: ProviderJobUpdate['status'],
-      progress: number,
+      videoProgress?: VideoProgress,
     ) => {
+      const progress = phase === 'completed' ? 100 : videoProgress?.percent;
       const job: ProviderJobUpdate = {
         provider: 'globalstore',
         ...(id ? { platformJobId: id } : {}),
         status,
-        progress,
+        ...(phase === 'submitting' ? { progress: 0 } : progress !== undefined ? { progress } : {}),
         payload: {
           contract,
           phase,
           modelAlias: snapshot.modelAlias,
           ...(phase === 'failed' ? { providerStatus: 'failed' } : {}),
+          ...(videoProgress ? { videoProgress } : {}),
         },
       };
       await onProviderJob(job);
       return job;
     };
+    const persistActiveTask = (phase: 'submitted' | 'polling', progress: VideoProgress) =>
+      persist(phase, progress.stage === 'completed' ? 'submitted' : progress.stage, progress);
 
     const json = async (
       url: string,
@@ -264,6 +270,7 @@ export class GlobalStoreVideoProvider {
     };
 
     let task: Record<string, unknown>;
+    let fromCreation = !id;
     check();
     if (!id) {
       if (request.resumeOnly || request.providerJob?.payload?.phase)
@@ -373,7 +380,7 @@ export class GlobalStoreVideoProvider {
         resources: [],
       });
       check();
-      await persist('submitting', 'queued', 0);
+      await persist('submitting', 'queued');
       check();
       // Finish the POST after cancellation so an accepted task ID is persisted before exiting.
       task = await json(
@@ -384,7 +391,7 @@ export class GlobalStoreVideoProvider {
       if (typeof task.id !== 'string' || !task.id.trim() || task.id.length > 256)
         throw new Error('GlobalStore 视频创建响应缺少有效任务 ID，拒绝自动重试');
       id = task.id;
-      await persist('submitted', 'queued', 0);
+      await persistActiveTask('submitted', readGlobalStoreVideoProgress(task));
       check();
     } else {
       task = await json(
@@ -397,15 +404,16 @@ export class GlobalStoreVideoProvider {
     while (true) {
       check();
       if (task.id !== id) throw new Error('GlobalStore 视频返回任务身份不匹配');
+      const videoProgress = readGlobalStoreVideoProgress(task);
       if (task.status === 'failed') {
-        await persist('failed', 'failed', 0);
+        await persist('failed', 'failed', videoProgress);
         throw new Error('GlobalStore 视频任务失败，请在供应商后台查看详情');
       }
       if (task.status === 'completed') {
         const rawUrl = task.result_url ?? task.video_url;
         if (typeof rawUrl !== 'string') throw new Error('GlobalStore 完成视频任务缺少结果地址');
         const url = publicHttpsUrl(rawUrl);
-        const providerJob = await persist('completed', 'succeeded', 100);
+        const providerJob = await persist('completed', 'succeeded', videoProgress);
         await request.reportProgress?.(100);
         return {
           result: {
@@ -425,22 +433,32 @@ export class GlobalStoreVideoProvider {
           providerJob,
         };
       }
-      if (task.status !== 'queued' && task.status !== 'processing')
+      const missingCreationStatus = fromCreation && task.status == null;
+      if (!missingCreationStatus && task.status !== 'queued' && task.status !== 'processing')
         throw new Error('GlobalStore 视频返回未知任务状态');
-      const progress =
-        typeof task.progress === 'number' && Number.isFinite(task.progress)
-          ? Math.max(0, Math.min(99, Math.floor(task.progress)))
-          : 0;
-      await persist('polling', task.status === 'queued' ? 'queued' : 'running', progress);
-      await request.reportProgress?.(progress);
+      if (!fromCreation) {
+        await persistActiveTask('polling', videoProgress);
+      }
+      if (videoProgress.percent !== undefined)
+        await request.reportProgress?.(videoProgress.percent);
       await delay(this.options.pollIntervalMs ?? 5_000, pollingSignal);
       task = await json(
         `${this.base}/tasks/${encodeURIComponent(id!)}`,
         { method: 'GET' },
         pollingSignal,
       );
+      fromCreation = false;
     }
   }
+}
+
+function readGlobalStoreVideoProgress(task: Record<string, unknown>): VideoProgress {
+  const status = typeof task.status === 'string' ? task.status : undefined;
+  const supportedStatus = status && ['queued', 'processing', 'completed'].includes(status);
+  return videoProgressSnapshot(
+    supportedStatus ? status : undefined,
+    parseVideoProgress(task.progress),
+  );
 }
 
 function normalizeDuration(value: unknown): number {

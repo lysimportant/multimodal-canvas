@@ -17,11 +17,15 @@ import {
   normalizeProviderAssetEndpoint,
   type CredentialEncryptionKeyring,
 } from '@multimodal-canvas/credential-crypto';
+import {
+  parseVideoPresignExpiry,
+  parseVideoExpiration,
+  videoPreviewLimits,
+} from '@multimodal-canvas/domain';
 
 const TTL_MS = 12 * 60 * 60 * 1000;
 const MAX_FILE_BYTES = 256 * 1024 * 1024;
 const MAX_TICKET_BYTES = 16 * 1024;
-const RUN_VIDEO_PREVIEW_TTL_MS = 2 * 60 * 1000;
 const MAX_TICKETS = 16_384;
 const NO_TICKET_EXPIRY_MTIME = 1000;
 const DEFAULT_MAX_BYTES = 2 * 1024 * 1024 * 1024;
@@ -127,7 +131,10 @@ export class ResultMediaCache {
   }
 
   /** 只接收归档器已经通过公网校验、原地址下载成功且没有附加请求头的地址。 */
-  cdnCandidate(downloadedUrl: URL): CdnCandidate | undefined {
+  cdnCandidate(
+    downloadedUrl: URL,
+    purpose: 'asset' | 'preview' = 'asset',
+  ): CdnCandidate | undefined {
     const url = downloadedUrl.toString();
     if (!this.keyring || this.cdnHosts?.has('off') || url.includes('#')) return undefined;
     const hostname = normalizeHostname(downloadedUrl.hostname);
@@ -152,6 +159,15 @@ export class ResultMediaCache {
       return undefined;
     }
     const createdAt = Date.now();
+    if (purpose === 'preview') {
+      const limits = videoPreviewLimits(downloadedUrl, createdAt);
+      if (!limits) return;
+      return { url, createdAt, expiresAt: Math.min(createdAt + limits.ttl, limits.expiresAt) };
+    }
+    if (downloadedUrl.searchParams.has('X-Amz-Algorithm')) {
+      const expiresAt = parseVideoPresignExpiry(downloadedUrl, createdAt);
+      return expiresAt === undefined ? undefined : { url, createdAt, expiresAt };
+    }
     let providerExpiresAt = Infinity;
     let hasSignature = false;
     const seen = new Set<string>();
@@ -160,7 +176,7 @@ export class ResultMediaCache {
       if (seen.has(name)) return undefined;
       seen.add(name);
       if (EXPIRY_KEYS.has(name)) {
-        const expiry = parseExpiry(value);
+        const expiry = parseVideoExpiration(value);
         if (expiry === undefined || expiry <= createdAt) return undefined;
         providerExpiresAt = Math.min(providerExpiresAt, expiry);
       } else if (
@@ -193,10 +209,8 @@ export class ResultMediaCache {
 
   /** The temporary grant authenticates an in-progress transfer, not an archived digest. */
   writeRunVideoPreview(identity: RunVideoPreviewIdentity, candidate: CdnCandidate): Promise<void> {
-    const expiresAt = Math.min(
-      candidate.createdAt + RUN_VIDEO_PREVIEW_TTL_MS,
-      candidate.expiresAt ?? Infinity,
-    );
+    const { expiresAt } = candidate;
+    if (expiresAt === null) return Promise.resolve();
     return this.writeTicket(
       JSON.stringify(['run-video-preview', identity.runId, identity.attempt, identity.archiveId]),
       { purpose: 'canvas-run-video-preview-v1', ...identity, ...candidate, expiresAt },
@@ -460,14 +474,4 @@ function readHosts(values: readonly (string | undefined)[]): string[] {
       return [];
     }
   });
-}
-
-function parseExpiry(value: string): number | undefined {
-  if (/^\d{10}$/.test(value)) return Number(value) * 1000;
-  if (/^\d{13}$/.test(value)) return Number(value);
-  if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/i.test(value)) {
-    return undefined;
-  }
-  const timestamp = Date.parse(value);
-  return Number.isFinite(timestamp) ? timestamp : undefined;
 }

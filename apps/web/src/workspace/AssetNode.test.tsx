@@ -111,6 +111,7 @@ vi.mock('../export-utils', async (importOriginal) => ({
 import type { NodeProps } from '@xyflow/react';
 import type { Asset, RunRecord } from '@multimodal-canvas/domain';
 import type { AssetFlowNode, FlowEdge } from '../canvas-utils';
+import type { ClientRunRecord } from '../run-update-utils';
 import { downloadProjectExport } from '../export-utils';
 import { fetchNodeAssetDownload } from './node-asset-download';
 import * as auth from '../auth-client';
@@ -2598,7 +2599,20 @@ describe('AssetNode result presentation', () => {
     ['audio', 'running'],
     ['video', 'processing'],
   ] as const)('%s 节点在 %s 阶段显示静态生成卡片和真实进度', (mediaType, runStatus) => {
-    renderNode(makeNode({ mediaType, runStatus, runProgress: 48 }));
+    const videoRun =
+      mediaType === 'video'
+        ? ({
+            id: 'run-video',
+            status: runStatus,
+            progress: 48,
+            platformJobId: 'upstream-video',
+            videoProgress: { stage: 'running', percent: 48 },
+          } as ClientRunRecord)
+        : undefined;
+    const node = makeNode({ mediaType, runStatus, runProgress: 48, runId: videoRun?.id });
+    renderNode(node, undefined, undefined, undefined, false, undefined, undefined, {
+      runs: videoRun ? { [node.id]: videoRun } : undefined,
+    });
 
     const card = screen.getByRole('status');
     expect(card).toHaveClass('flow-node-generation-card');
@@ -2613,6 +2627,220 @@ describe('AssetNode result presentation', () => {
     );
     expect(card.querySelector('.flow-node-progress-fill')).toHaveStyle({ width: '48%' });
     expect(screen.queryByLabelText('运行成功')).not.toBeInTheDocument();
+  });
+
+  it('视频只在本次运行获得任务号后显示已受理及有效进度', async () => {
+    const node = makeNode({ mediaType: 'video' });
+    const oldRun = {
+      id: 'old-video-run',
+      status: 'failed',
+      progress: 95,
+      platformJobId: 'old-video-task',
+    } as ClientRunRecord;
+    const runControlStore = createNodeRunControlStore();
+    const onStop = vi.fn();
+    const scene = (data: AssetFlowNode['data'], run?: ClientRunRecord) => (
+      <NodeRunControlStoreContext.Provider value={runControlStore}>
+        <NodeStopContext.Provider value={onStop}>
+          <NodeRunContext.Provider value={run ? { [node.id]: run } : null}>
+            <AssetNode {...({ id: node.id, data } as NodeProps<AssetFlowNode>)} />
+          </NodeRunContext.Provider>
+        </NodeStopContext.Provider>
+      </NodeRunControlStoreContext.Provider>
+    );
+    const expectIndeterminateStage = (stage: string) => {
+      const card = within(screen.getByRole('status'));
+      expect(card.getByText(stage)).toHaveClass('flow-node-generation-label');
+      expect(screen.getByLabelText(stage)).toBeInTheDocument();
+      expect(card.queryByLabelText(/^运行进度 \d+%$/)).not.toBeInTheDocument();
+      const progress = card.getByRole('progressbar', { name: '运行进度' });
+      expect(progress).not.toHaveAttribute('aria-valuenow');
+      expect(progress).toHaveAttribute('aria-valuetext', `${stage}，具体进度暂不可用`);
+      expect(progress).toHaveClass('is-indeterminate');
+    };
+
+    runControlStore.set(node.id, { stoppable: true, stopRequested: false, submitting: true });
+    const oldData = {
+      ...node.data,
+      runId: oldRun.id,
+      runStatus: oldRun.status,
+      runProgress: oldRun.progress,
+      upstreamTaskId: oldRun.platformJobId,
+    };
+    const view = render(scene(oldData, oldRun));
+    expectIndeterminateStage('准备中');
+    expect(screen.getByRole('button', { name: '停止' })).toBeEnabled();
+
+    const queuedRun = { id: 'current-video-run', status: 'queued', progress: 0 } as ClientRunRecord;
+    const currentData = { ...oldData, runId: queuedRun.id };
+    view.rerender(scene({ ...currentData, runStatus: 'queued' }, queuedRun));
+    expectIndeterminateStage('排队中');
+
+    const preparingRun = { ...queuedRun, status: 'preparing' } as const;
+    view.rerender(scene({ ...currentData, runStatus: 'preparing' }, preparingRun));
+    expectIndeterminateStage('准备中');
+
+    const waitingData = { ...currentData, runStatus: 'running' } as const;
+    view.rerender(scene(waitingData, oldRun));
+    expectIndeterminateStage('等待上游返回任务号');
+    const waitingRun = {
+      ...queuedRun,
+      status: 'running',
+      progress: 95,
+      videoProgress: { stage: 'running', percent: 95 },
+    } as const;
+    view.rerender(scene(waitingData, waitingRun));
+    expectIndeterminateStage('等待上游返回任务号');
+    expect(screen.getByRole('button', { name: '停止' })).toBeEnabled();
+    await userEvent.click(screen.getByRole('button', { name: '查看节点信息' }));
+    const info = within(screen.getByRole('dialog', { name: '节点信息' }));
+    expect(info.getByText('上游任务 ID').nextElementSibling).toHaveTextContent('尚未返回');
+    expect(info.getByText('运行', { selector: 'dt' }).nextElementSibling).toHaveTextContent(
+      '等待上游返回任务号',
+    );
+
+    const { videoProgress: _unconfirmedProgress, ...legacyRun } = waitingRun;
+    const acceptedRun = { ...legacyRun, platformJobId: 'current-video-task' };
+    view.rerender(scene(waitingData, acceptedRun));
+    expectIndeterminateStage('上游已受理');
+    expect(screen.queryByRole('button', { name: '停止' })).not.toBeInTheDocument();
+    expect(info.getByText('上游任务 ID').nextElementSibling).toHaveTextContent(
+      'current-video-task',
+    );
+
+    const processingRun = {
+      ...waitingRun,
+      status: 'processing',
+      progress: 48,
+      videoProgress: { stage: 'running', percent: 48 },
+      providerJob: {
+        id: 'video-provider-job',
+        provider: 'video-provider',
+        platformJobId: 'current-video-task',
+        status: 'running',
+        progress: 48,
+        createdAt: '2026-12-28T00:00:00.000Z',
+        updatedAt: '2026-12-28T00:00:00.000Z',
+      },
+    } as const;
+    view.rerender(scene({ ...currentData, runStatus: 'processing' }, processingRun));
+    const card = within(screen.getByRole('status'));
+    expect(card.getByText('生成中')).toHaveClass('flow-node-generation-label');
+    expect(screen.getByLabelText('生成中')).toBeInTheDocument();
+    expect(card.getByRole('progressbar', { name: '运行进度' })).toHaveAttribute(
+      'aria-valuenow',
+      '48',
+    );
+    expect(card.getByLabelText('运行进度 48%')).toHaveTextContent('48%');
+  });
+
+  it('视频以实时阶段和原始百分比为准，进度回落、缺失和归档都会更新', () => {
+    const node = makeNode({ mediaType: 'video', runProgress: 95 });
+    const base = {
+      id: 'run-video-progress',
+      status: 'processing',
+      progress: 95,
+      platformJobId: 'video-task',
+    } as ClientRunRecord;
+    const scene = (run: ClientRunRecord) => (
+      <NodeRunContext.Provider value={{ [node.id]: run }}>
+        <AssetNode
+          {...({
+            id: node.id,
+            data: { ...node.data, runId: run.id, runStatus: run.status },
+          } as NodeProps<AssetFlowNode>)}
+        />
+      </NodeRunContext.Provider>
+    );
+    const check = (label: string, percent?: number) => {
+      const card = within(screen.getByRole('status'));
+      expect(card.getByText(label)).toHaveClass('flow-node-generation-label');
+      expect(screen.getByLabelText(label)).toBeInTheDocument();
+      expect(screen.queryByLabelText('运行成功')).not.toBeInTheDocument();
+      const progress = card.getByRole('progressbar', { name: '运行进度' });
+      if (percent === undefined) {
+        expect(progress).not.toHaveAttribute('aria-valuenow');
+        expect(progress).toHaveClass('is-indeterminate');
+        expect(card.queryByLabelText(/^运行进度 \d+%$/)).not.toBeInTheDocument();
+      } else {
+        expect(progress).toHaveAttribute('aria-valuenow', String(percent));
+        expect(card.getByLabelText(`运行进度 ${percent}%`)).toHaveTextContent(`${percent}%`);
+      }
+    };
+
+    const view = render(scene({ ...base, videoProgress: { stage: 'submitted' } }));
+    check('上游已受理');
+    view.rerender(
+      scene({ ...base, status: 'queued', videoProgress: { stage: 'queued', percent: 0 } }),
+    );
+    check('上游排队中', 0);
+    for (const percent of [0, 1, 95, 98, 1]) {
+      view.rerender(scene({ ...base, videoProgress: { stage: 'running', percent } }));
+      check('生成中', percent);
+    }
+    view.rerender(scene({ ...base, videoProgress: { stage: 'running' } }));
+    check('生成中');
+    view.rerender(scene(base));
+    check('上游已受理');
+
+    view.rerender(scene({ ...base, videoProgress: { stage: 'running', percent: 100 } }));
+    check('等待生成结果', 100);
+    view.rerender(scene({ ...base, videoProgress: { stage: 'completed', percent: 100 } }));
+    check('归档中');
+    view.rerender(
+      scene({ ...base, status: 'archiving', videoProgress: { stage: 'completed', percent: 100 } }),
+    );
+    check('归档中');
+    view.rerender(scene({ ...base, status: 'archiving' }));
+    check('归档中');
+    view.rerender(
+      scene({
+        ...base,
+        status: 'cancel_requested',
+        videoProgress: { stage: 'running', percent: 95 },
+      }),
+    );
+    check('取消中');
+  });
+
+  it('视频查找原资源时隐藏百分比，恢复操作结束后再次显示实时进度', async () => {
+    const node = makeNode({ mediaType: 'video', runId: 'run-recover-video', runProgress: 95 });
+    const record = {
+      id: node.data.runId,
+      platformJobId: 'upstream-recover-video',
+      videoProgress: { stage: 'running', percent: 98 },
+    } as ClientRunRecord;
+    let finishRecovery: () => void = () => {};
+    const onRecover = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finishRecovery = resolve;
+        }),
+    );
+    const scene = (status: 'failed' | 'processing') => (
+      <NodeRecoverContext.Provider value={onRecover}>
+        <NodeRunContext.Provider value={{ [node.id]: { ...record, status } }}>
+          <AssetNode
+            {...({
+              id: node.id,
+              data: { ...node.data, runStatus: status, upstreamTaskId: record.platformJobId },
+            } as NodeProps<AssetFlowNode>)}
+          />
+        </NodeRunContext.Provider>
+      </NodeRecoverContext.Provider>
+    );
+    const view = render(scene('failed'));
+    await userEvent.click(screen.getByRole('button', { name: '获取资源' }));
+    expect(onRecover).toHaveBeenCalledExactlyOnceWith(node.id);
+
+    view.rerender(scene('processing'));
+    const card = within(screen.getByRole('status'));
+    expect(card.getByText('获取原任务资源中…')).toBeInTheDocument();
+    expect(card.getByRole('progressbar', { name: '运行进度' })).not.toHaveAttribute(
+      'aria-valuenow',
+    );
+    await act(async () => finishRecovery());
+    expect(card.getByLabelText('运行进度 98%')).toBeInTheDocument();
   });
 
   it('取消请求保持独立状态，未提供百分比时显示不确定加载条', () => {
@@ -2700,13 +2928,16 @@ describe('AssetNode result presentation', () => {
 
   it('将状态未知的失败视频人工操作标为创建新视频，普通失败仍保留重试生成', async () => {
     const onRetry = vi.fn().mockResolvedValue(undefined);
+    const originalError = '视频提交结果未知';
+    const hint = '上游是否受理尚未确认，请先核对原任务，避免重复计费。';
     const node = makeNode({
       mediaType: 'video',
+      runId: 'run_unknown_video',
       runStatus: 'failed',
-      runError: '视频提交结果未知',
+      runError: originalError,
     });
     const run = {
-      id: 'run_unknown_video',
+      id: node.data.runId,
       status: 'failed',
       errorCode: 'api_error',
       providerJob: {
@@ -2716,29 +2947,36 @@ describe('AssetNode result presentation', () => {
     const view = renderNode(node, onRetry, undefined, undefined, false, undefined, undefined, {
       runs: { [node.id]: run },
     });
-
-    await userEvent.click(screen.getByRole('button', { name: '创建新视频' }));
-    await waitFor(() => expect(onRetry).toHaveBeenCalledExactlyOnceWith(node.id));
-    view.rerender(
+    const scene = (record: RunRecord) => (
       <NodeRetryContext.Provider value={onRetry}>
-        <NodeRunContext.Provider
-          value={{
-            [node.id]: {
-              ...run,
-              errorCode: 'rate_limit',
-              providerJob: {
-                ...(run as unknown as { providerJob: Record<string, unknown> }).providerJob,
-                platformJobId: 'platform-known-task',
-              },
-            } as unknown as RunRecord,
-          }}
-        >
+        <NodeRunContext.Provider value={{ [node.id]: record }}>
           <AssetNode
             {...({ id: node.id, data: node.data, selected: false } as NodeProps<AssetFlowNode>)}
           />
         </NodeRunContext.Provider>
-      </NodeRetryContext.Provider>,
+      </NodeRetryContext.Provider>
     );
+
+    expect(screen.getByRole('alert')).toHaveTextContent(`${hint}${originalError}`);
+    expect(screen.getByTitle(originalError)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: '创建新视频' }));
+    await waitFor(() => expect(onRetry).toHaveBeenCalledExactlyOnceWith(node.id));
+
+    view.rerender(scene({ ...run, id: 'previous-run' }));
+    expect(screen.getByRole('alert')).toHaveTextContent(originalError);
+    expect(screen.getByRole('alert')).not.toHaveTextContent(hint);
+
+    view.rerender(
+      scene({
+        ...run,
+        errorCode: 'rate_limit',
+        providerJob: {
+          ...run.providerJob,
+          platformJobId: 'platform-known-task',
+        },
+      } as RunRecord),
+    );
+    expect(screen.getByRole('alert')).not.toHaveTextContent(hint);
     expect(screen.getByRole('button', { name: '重试生成' })).toBeInTheDocument();
   });
 

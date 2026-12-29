@@ -56,7 +56,7 @@ function runFixture(status: string, recoverableVideo: boolean): FixtureRun {
   };
 }
 
-/** 返回合成 JSON，不读取 API、数据库、R2 或供应商。 */
+/** 返回合成 JSON，测试与真实 API、数据库、对象存储和供应商隔离。 */
 async function json(route: Route, body: unknown, status = 200) {
   await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
 }
@@ -131,6 +131,8 @@ async function installFixture(page: Page, initialRun: FixtureRun) {
       });
     if (method === 'GET' && path === '/v1/auth/me')
       return json(route, { user: admin, expiresAt: '2099-01-01T00:00:00.000Z' });
+    if (method === 'GET' && path === '/v1/account/newapi')
+      return json(route, { account: { status: 'unlinked', groups: [], links: {} } });
     if (method === 'GET' && path === '/v1/projects') return json(route, { projects: [] });
     if (method === 'GET' && path === '/v1/admin/resource-groups')
       return json(route, {

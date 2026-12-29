@@ -2,6 +2,7 @@ export { requestNewApiVideoRefund, videoRefundMessage } from './video-refund.js'
 export type { VideoRefundReason, VideoRefundStatus } from './video-refund.js';
 
 import { createHash } from 'node:crypto';
+import { isIP } from 'node:net';
 import type {
   FrozenPromptMention,
   ImageEditCapability,
@@ -55,15 +56,19 @@ import {
   yuanliuVideoContractForModel,
   resolveYuanliuVideoParameters,
   moonVideoContractForModel,
+  parseVideoExpiration,
   type MoonVideoModelContract,
 } from '@multimodal-canvas/domain';
 import { isGlobalStoreVideoModel } from './globalstore-video.js';
+import { parseVideoProgress, videoProgressSnapshot } from './video-progress.js';
 
 export type ProviderName = 'mock' | 'newapi' | 'globalstore';
 export { GlobalStoreImageProvider, normalizeGlobalStoreBaseUrl } from './globalstore-image.js';
 export type { GlobalStoreImageProviderOptions } from './globalstore-image.js';
 export { GlobalStoreVideoProvider } from './globalstore-video.js';
 export { verifyNewApiExecutionAuthority } from './newapi-authority';
+export { parseVideoProgress, videoProgressSnapshot };
+export type { VideoProgress } from './video-progress.js';
 
 /** 服务端冻结权限按 New API 受理合同传递；上游在预扣与供应商 POST 前比对。 */
 export function newApiExecutionHeaders(
@@ -1837,8 +1842,8 @@ export type NewApiVideoProviderOptions = NewApiProviderOptions & {
 /** 已解析的视频查询结果；媒体元数据只保留已确认的数值字段。 */
 type VideoPollResult = {
   status: 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled';
-  providerStatus: string;
-  progress: number;
+  providerStatus?: string;
+  progress?: number;
   payload: Record<string, unknown>;
   outputUrl?: string;
   error?: string;
@@ -2199,12 +2204,15 @@ export class NewApiVideoProvider {
       creationPayload = submission.payload;
       initialPhase = 'submitted';
     }
+    const creationState = creationPayload
+      ? readNewApiVideoState(creationPayload, unified)
+      : undefined;
     const initialPayload = videoJobPayloadSummary(
       contract,
       initialPhase,
       snapshot.modelAlias,
-      undefined,
-      undefined,
+      creationState?.providerStatus,
+      creationState?.progress,
       undefined,
       requestIds,
     );
@@ -2212,7 +2220,7 @@ export class NewApiVideoProvider {
       provider: 'newapi',
       platformJobId,
       status: 'submitted',
-      progress: Math.max(5, existingProviderJob?.progress ?? 0),
+      ...(creationState?.progress !== undefined ? { progress: creationState.progress } : {}),
       payload: initialPayload,
     };
     try {
@@ -2226,23 +2234,19 @@ export class NewApiVideoProvider {
         retryable: false,
       });
     }
-    await reportVideoProgress(reportProgress, submittedProviderJob.progress ?? 5, platformJobId);
     throwIfProviderSignalAborted(signal, platformJobId);
 
-    if (creationPayload) {
+    if (creationPayload && creationState) {
       submissionUsage = parseProviderUsage(creationPayload);
       let unifiedCreation: VideoPollResult | undefined;
       if (unified) {
         try {
-          unifiedCreation = parseUnifiedVideoPollResult(creationPayload, [this.apiKey]);
+          unifiedCreation = parseUnifiedVideoPollResult(creationPayload, [this.apiKey], true);
         } catch (error) {
           throw videoJobError(error, platformJobId, initialPayload, [this.apiKey]);
         }
       }
-      const creationStatus = normalizeErrorField(
-        creationPayload.status ??
-          (isRecord(creationPayload.data) ? creationPayload.data.status : undefined),
-      )?.toLowerCase();
+      const creationStatus = creationState.providerStatus;
       if (
         creationStatus &&
         ['failed', 'error', 'expired', 'cancelled', 'canceled'].includes(creationStatus)
@@ -2275,6 +2279,9 @@ export class NewApiVideoProvider {
             },
           );
         }
+      } else {
+        await reportVideoProgress(reportProgress, creationState.progress, platformJobId);
+        throwIfProviderSignalAborted(signal, platformJobId);
       }
     }
 
@@ -2346,7 +2353,7 @@ export class NewApiVideoProvider {
           lastPoll.status === 'succeeded' ? 'completed' : 'polling',
           snapshot.modelAlias,
           lastPoll.providerStatus,
-          lastPoll.status === 'succeeded' ? 100 : lastPoll.progress,
+          lastPoll.progress,
           lastPoll.mediaMetadata,
           requestIds,
         );
@@ -2363,7 +2370,11 @@ export class NewApiVideoProvider {
                   : lastPoll.status === 'pending'
                     ? 'submitted'
                     : 'running',
-            progress: lastPoll.status === 'succeeded' || recheckFailure ? 99 : lastPoll.progress,
+            ...(lastPoll.status === 'succeeded' || recheckFailure
+              ? { progress: 99 }
+              : lastPoll.progress !== undefined
+                ? { progress: lastPoll.progress }
+                : {}),
             payload: statusPayload,
           });
         } catch {
@@ -2475,7 +2486,7 @@ export class NewApiVideoProvider {
               'completed',
               snapshot.modelAlias,
               lastPoll.providerStatus,
-              100,
+              lastPoll.progress,
               undefined,
               requestIds,
             ),
@@ -2503,7 +2514,7 @@ export class NewApiVideoProvider {
               'completed',
               snapshot.modelAlias,
               lastPoll.providerStatus,
-              100,
+              lastPoll.progress,
               lastPoll.mediaMetadata,
               requestIds,
             ),
@@ -2512,8 +2523,7 @@ export class NewApiVideoProvider {
         };
       }
 
-      const progress = Math.max(5, Math.min(95, lastPoll.progress));
-      await reportVideoProgress(reportProgress, progress, platformJobId);
+      await reportVideoProgress(reportProgress, lastPoll.progress, platformJobId);
       throwIfProviderSignalAborted(signal, platformJobId);
     }
 
@@ -2542,7 +2552,18 @@ export class NewApiVideoProvider {
     contract: FrozenVideoContract = 'legacy-v1',
   ): Promise<VideoProviderOutput> {
     throwIfProviderSignalAborted(signal, platformJobId);
-    const rawUrl = poll.outputUrl;
+    let rawUrl = poll.outputUrl;
+    if (contract === 'newapi-video-v1' && Object.hasOwn(poll.payload, 'video_access')) {
+      rawUrl = this.directVideoAccessUrl(poll);
+    } else if (contract === 'newapi-video-v1' && !rawUrl) {
+      // 兼容仅返回 output.url 的完成响应。不能据此向新的同源路径发送凭据。
+      const data = isRecord(poll.payload.data) ? poll.payload.data : undefined;
+      const output = isRecord(poll.payload.output) ? poll.payload.output : data?.output;
+      const candidate = isRecord(output) ? normalizeErrorField(output.url) : undefined;
+      if (candidate && /^https:\/\//i.test(candidate) && !this.isProtectedProviderUrl(candidate)) {
+        rawUrl = providerRemoteUrl(candidate);
+      }
+    }
     if (contract === 'newapi-unified-v1' && (!rawUrl || !providerRemoteUrl(rawUrl))) {
       throw new NewApiProviderError('New API 统一视频完成响应缺少有效资源 URL', {
         code: 'VIDEO_OUTPUT_URL_INVALID',
@@ -2614,6 +2635,66 @@ export class NewApiVideoProvider {
       mimeType: content.mimeType,
       format: formatFromMimeType(content.mimeType) ?? 'mp4',
     };
+  }
+
+  /** 直链提示只能选择当前查询已有的外部地址。否则使用固定任务的鉴权内容路由。 */
+  private directVideoAccessUrl(poll: VideoPollResult): string | undefined {
+    const access = poll.payload.video_access;
+    if (!isRecord(access) || access.mode !== 'direct' || !nonEmptyString(access.url)) return;
+    const candidate = access.url;
+    const existingUrls = [poll.payload.url, poll.payload.video_url].filter(nonEmptyString);
+    if (
+      existingUrls.length === 0 ||
+      existingUrls.some((url) => url !== candidate) ||
+      poll.outputUrl !== candidate ||
+      !/^https:\/\/[^/@?#]+(?:[/?#]|$)/i.test(candidate) ||
+      /[\s\\#]/.test(candidate) ||
+      candidate.endsWith('?')
+    ) {
+      return;
+    }
+
+    const remoteUrl = providerRemoteUrl(candidate);
+    if (!remoteUrl || this.isProtectedProviderUrl(remoteUrl)) return;
+    const url = new URL(remoteUrl);
+    const hostname = url.hostname.replace(/\.$/, '').replace(/^\[|\]$/g, '');
+    if (
+      url.port ||
+      !hostname.includes('.') ||
+      isIP(hostname) ||
+      /(?:^|\.)(?:localhost|local|internal|lan|home\.arpa)$/i.test(hostname)
+    ) {
+      return;
+    }
+    let path: string;
+    try {
+      path = decodeURIComponent(url.pathname);
+    } catch {
+      return;
+    }
+    if (/\/v1\/(?:videos|tasks)\//i.test(path)) return;
+
+    const now = Date.now();
+    if (
+      access.expires_at !== undefined &&
+      (typeof access.expires_at !== 'string' ||
+        !access.expires_at.includes('T') ||
+        (parseVideoExpiration(access.expires_at) ?? 0) <= now)
+    ) {
+      return;
+    }
+    const query = [...url.searchParams];
+    if (
+      query.length > 1 ||
+      query.some(
+        ([key, value]) =>
+          !['exp', 'Expires', 'expires_at'].includes(key) ||
+          (parseVideoExpiration(value) ?? 0) <= now,
+      )
+    ) {
+      return;
+    }
+    return remoteUrl;
   }
 
   private protectedContentUrl(platformJobId: string, rawUrl?: string): string {
@@ -3124,9 +3205,10 @@ function throwIfProviderSignalAborted(
 /** 本地进度回调失败必须保留已知平台身份，且不能触发重新创建上游任务。 */
 async function reportVideoProgress(
   reportProgress: MockProviderRequest['reportProgress'],
-  progress: number,
+  progress: number | undefined,
   platformJobId: string,
 ): Promise<void> {
+  if (progress === undefined) return;
   try {
     await reportProgress?.(progress);
   } catch {
@@ -3178,12 +3260,19 @@ function videoJobPayloadSummary(
   mediaMetadata?: Record<string, number>,
   requestIds: NewApiRequestIds = {},
 ): Record<string, unknown> {
+  const statuses = contract === 'newapi-unified-v1' ? unifiedVideoStatuses : legacyVideoStatuses;
+  const knownStatus =
+    providerStatus && Object.prototype.hasOwnProperty.call(statuses, providerStatus)
+      ? providerStatus
+      : undefined;
+  const videoProgress = videoProgressSnapshot(knownStatus, progress);
   return {
     contract,
     phase,
     modelAlias,
-    ...(providerStatus ? { providerStatus } : {}),
-    ...(progress !== undefined ? { progress } : {}),
+    ...(knownStatus ? { providerStatus: knownStatus } : {}),
+    ...(phase === 'completed' ? { progress: 100 } : progress !== undefined ? { progress } : {}),
+    ...(phase !== 'submitting' ? { videoProgress } : {}),
     ...(mediaMetadata ? { mediaMetadata } : {}),
     ...(requestIds.requestId ? { requestId: requestIds.requestId } : {}),
     ...(requestIds.newApiRequestId ? { newApiRequestId: requestIds.newApiRequestId } : {}),
@@ -3271,25 +3360,56 @@ function unifiedVideoPayload(
   return payload;
 }
 
+const unifiedVideoStatuses = {
+  queued: 'pending',
+  in_progress: 'running',
+  completed: 'succeeded',
+  failed: 'failed',
+} as const;
+
+const legacyVideoStatuses = {
+  ...unifiedVideoStatuses,
+  pending: 'pending',
+  submitted: 'pending',
+  running: 'running',
+  processing: 'running',
+  done: 'succeeded',
+  succeeded: 'succeeded',
+  error: 'failed',
+  expired: 'failed',
+  cancelled: 'cancelled',
+  canceled: 'cancelled',
+} as const;
+
+function readNewApiVideoState(payload: Record<string, unknown>, unified: boolean) {
+  const data = !unified && isRecord(payload.data) ? payload.data : undefined;
+  const status = normalizeErrorField(payload.status ?? data?.status);
+  return {
+    providerStatus: unified ? status : status?.toLowerCase(),
+    progress: parseVideoProgress(payload.progress ?? data?.progress, true),
+  };
+}
+
 /** 严格读取官方通用视频状态、URL、格式与数值元数据，拒绝混入其他协议的状态别名。 */
 function parseUnifiedVideoPollResult(
   payload: Record<string, unknown>,
   sensitiveValues: readonly string[],
+  allowMissingStatus = false,
 ): VideoPollResult {
-  const providerStatus = normalizeErrorField(payload.status);
-  const statuses = {
-    queued: 'pending',
-    in_progress: 'running',
-    completed: 'succeeded',
-    failed: 'failed',
-  } as const;
-  if (!providerStatus || !Object.prototype.hasOwnProperty.call(statuses, providerStatus)) {
+  const { providerStatus, progress } = readNewApiVideoState(payload, true);
+  if (
+    providerStatus
+      ? !Object.prototype.hasOwnProperty.call(unifiedVideoStatuses, providerStatus)
+      : !(allowMissingStatus && payload.status == null)
+  ) {
     throw new NewApiProviderError('New API 统一视频响应状态无法识别', {
       code: 'VIDEO_STATUS_UNKNOWN',
       retryable: false,
     });
   }
-  const status = statuses[providerStatus as keyof typeof statuses];
+  const status = providerStatus
+    ? unifiedVideoStatuses[providerStatus as keyof typeof unifiedVideoStatuses]
+    : 'pending';
   const outputFormat = normalizeErrorField(payload.format);
   if (payload.format !== undefined && !outputFormat)
     throw new NewApiProviderError('New API 统一视频输出格式无效', {
@@ -3313,7 +3433,7 @@ function parseUnifiedVideoPollResult(
   return {
     status,
     providerStatus,
-    progress: status === 'succeeded' ? 100 : 0,
+    progress,
     payload,
     ...(nonEmptyString(payload.url) ? { outputUrl: payload.url.trim() } : {}),
     ...(outputFormat ? { outputFormat } : {}),
@@ -4351,20 +4471,6 @@ function extractVideoRequestId(payload: Record<string, unknown>): string | undef
   return undefined;
 }
 
-/** 把供应商进度规范成 0-100 的整数；数字小数按比例换算，字符串按百分数或 0-100 原值读取。 */
-function normalizeVideoProgress(value: unknown): number {
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    return Math.round(Math.max(0, Math.min(100, value <= 1 ? value * 100 : value)));
-  }
-  if (typeof value === 'string') {
-    const parsed = Number(value.trim().replace(/%$/, ''));
-    if (Number.isFinite(parsed)) {
-      return Math.round(Math.max(0, Math.min(100, parsed)));
-    }
-  }
-  return 0;
-}
-
 function videoTerminalFailureMessage(
   terminal: { error?: string; status: string; providerStatus?: string; progress?: number },
   platformJobId: string | undefined,
@@ -4397,7 +4503,7 @@ function parseVideoPollResult(
     : data && isRecord(data.video)
       ? data.video
       : undefined;
-  const providerStatus = normalizeErrorField(payload.status ?? data?.status)?.toLowerCase();
+  const { providerStatus, progress } = readNewApiVideoState(payload, false);
   if (!providerStatus) {
     throw new NewApiProviderError('New API 视频状态响应缺少 status', {
       code: 'VIDEO_STATUS_MISSING',
@@ -4414,7 +4520,6 @@ function parseVideoPollResult(
       data?.download_url ??
       data?.url,
   );
-  const progress = normalizeVideoProgress(payload.progress ?? data?.progress);
   const errorDetails = extractProviderError(payload, sensitiveValues);
   const error =
     errorDetails.message ??
@@ -4424,58 +4529,22 @@ function parseVideoPollResult(
     );
   const usage = parseProviderUsage(payload);
 
-  if (['done', 'succeeded', 'completed'].includes(providerStatus)) {
-    return {
-      status: 'succeeded',
-      providerStatus,
-      progress: 100,
-      payload,
-      ...(outputUrl ? { outputUrl } : {}),
-      ...(usage ? { usage } : {}),
-    };
+  if (!Object.prototype.hasOwnProperty.call(legacyVideoStatuses, providerStatus)) {
+    throw new NewApiProviderError(`New API 返回未知视频状态：${providerStatus}`, {
+      code: 'VIDEO_STATUS_UNKNOWN',
+      retryable: true,
+    });
   }
-  if (['failed', 'error', 'expired'].includes(providerStatus)) {
-    return {
-      status: 'failed',
-      providerStatus,
-      progress,
-      payload,
-      ...(error ? { error } : {}),
-      ...(usage ? { usage } : {}),
-    };
-  }
-  if (['cancelled', 'canceled'].includes(providerStatus)) {
-    return {
-      status: 'cancelled',
-      providerStatus,
-      progress,
-      payload,
-      ...(error ? { error } : {}),
-      ...(usage ? { usage } : {}),
-    };
-  }
-  if (['pending', 'queued', 'submitted'].includes(providerStatus)) {
-    return {
-      status: 'pending',
-      providerStatus,
-      progress,
-      payload,
-      ...(usage ? { usage } : {}),
-    };
-  }
-  if (['running', 'processing', 'in_progress'].includes(providerStatus)) {
-    return {
-      status: 'running',
-      providerStatus,
-      progress,
-      payload,
-      ...(usage ? { usage } : {}),
-    };
-  }
-  throw new NewApiProviderError(`New API 返回未知视频状态：${providerStatus}`, {
-    code: 'VIDEO_STATUS_UNKNOWN',
-    retryable: true,
-  });
+  const status = legacyVideoStatuses[providerStatus as keyof typeof legacyVideoStatuses];
+  return {
+    status,
+    providerStatus,
+    progress,
+    payload,
+    ...(status === 'succeeded' && outputUrl ? { outputUrl } : {}),
+    ...((status === 'failed' || status === 'cancelled') && error ? { error } : {}),
+    ...(usage ? { usage } : {}),
+  };
 }
 
 /**

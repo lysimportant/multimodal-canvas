@@ -1,6 +1,7 @@
 import { synchronizeServerClock } from './server-clock';
 import { createOperationLogId, recordOperationLog } from './operation-log';
 import { AUTH_ERROR_MESSAGES, isAuthErrorCode, type AuthErrorCode } from './auth-errors';
+import { uploadTransferProgress, type UploadTransferProgress } from './upload-utils';
 
 /** 当前会话可公开的用户资料；不包含密码、验证码或密钥。 */
 export type AuthUser = {
@@ -209,7 +210,7 @@ function postFormWithProgress(
   body: FormData,
   headers: HeadersInit | undefined,
   signal: AbortSignal,
-  onProgress: (fraction: number) => void,
+  onProgress: (progress: UploadTransferProgress) => void,
 ): Promise<Response> {
   return new Promise((resolve, reject) => {
     signal.throwIfAborted();
@@ -217,13 +218,13 @@ function postFormWithProgress(
     request.open('POST', url.href);
     request.withCredentials = true;
     new Headers(headers).forEach((value, key) => request.setRequestHeader(key, value));
-    request.upload.onprogress = (event) => {
-      if (event.lengthComputable && event.total > 0) onProgress(event.loaded / event.total);
-    };
+    request.upload.onprogress = (event) => onProgress(uploadTransferProgress(event));
+    request.upload.onload = () => onProgress({ phase: 'confirming' });
     const abort = () => request.abort();
     request.onabort = () => reject(signal.reason ?? new DOMException('上传已取消', 'AbortError'));
     request.onerror = () => reject(new Error('上传请求失败，请检查网络'));
     request.onload = () => {
+      if (request.status >= 200 && request.status < 300) onProgress({ phase: 'confirming' });
       const responseHeaders = new Headers();
       for (const line of request.getAllResponseHeaders().split(/\r?\n/)) {
         const match = /^(content-type|x-server-time):\s*(.+)$/i.exec(line);
@@ -242,6 +243,7 @@ function postFormWithProgress(
     };
     signal.addEventListener('abort', abort, { once: true });
     request.onloadend = () => signal.removeEventListener('abort', abort);
+    onProgress({ phase: 'transferring', fraction: 0 });
     request.send(body);
   });
 }
@@ -366,8 +368,8 @@ export async function apiFetch(
     skipUnauthorized?: boolean;
     /** 发起操作时的 getAuthSessionGeneration()；正常令牌续期不改变此代次。 */
     expectedAuthGeneration?: number;
-    /** 只用于项目文件的 multipart POST，按实际传输字节报告 0 至 1 的进度。 */
-    onUploadProgress?: (fraction: number) => void;
+    /** 只用于项目文件的 multipart POST，报告传输进度和等待服务器确认。 */
+    onUploadProgress?: (progress: UploadTransferProgress) => void;
     /** 可选画布操作身份，用来把用户触发与实际请求及返回状态关联起来。 */
     logContext?: {
       requestId?: string;

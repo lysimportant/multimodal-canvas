@@ -75,7 +75,7 @@ afterEach(() => {
 });
 
 describe('视频 Dialog 本地缓存', () => {
-  it('从普通素材切到生成视频直接申请原画，用户切换时才请求轻量版', async () => {
+  it('从普通素材切到生成视频仍先申请轻量版，用户切换时才请求原画', async () => {
     const requests: unknown[] = [];
     const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body));
@@ -94,15 +94,44 @@ describe('视频 Dialog 本地缓存', () => {
     const video = () => screen.getByRole('dialog').querySelector('video');
     await waitFor(() => expect(video()).toHaveAttribute('src', 'https://assets.example/light.mp4'));
     view.rerender(<AssetViewerDialog asset={generated} open onOpenChange={vi.fn()} />);
-    await waitFor(() => expect(video()).toHaveAttribute('src', 'https://assets.example/full.mp4'));
-    expect(requests).toEqual([{ version: 4, playback: 'preview' }, { version: 4 }]);
-    fireEvent.click(await screen.findByRole('button', { name: '切换轻量预览' }));
     await waitFor(() => expect(video()).toHaveAttribute('src', 'https://assets.example/light.mp4'));
+    await waitFor(() => expect(requests).toHaveLength(2));
+    fireEvent.click(await screen.findByRole('button', { name: '切换原画' }));
+    await waitFor(() => expect(video()).toHaveAttribute('src', 'https://assets.example/full.mp4'));
     expect(requests).toEqual([
       { version: 4, playback: 'preview' },
-      { version: 4 },
       { version: 4, playback: 'preview' },
+      { version: 4 },
     ]);
+  });
+
+  it('轻量视频无法解码时自动请求同版原画', async () => {
+    const calls: unknown[] = [];
+    vi.stubGlobal('fetch', async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      calls.push(body);
+      return Response.json(
+        body.playback === 'preview'
+          ? { url: 'https://assets.example/broken-preview.mp4', playback: 'preview' }
+          : { url: 'https://assets.example/original.mp4' },
+      );
+    });
+    const { container } = render(
+      <AssetPreview
+        asset={{ ...videoAsset('bad-preview'), metadata: { generated: true } }}
+        mode="content"
+      />,
+    );
+    const video = container.querySelector('video')!;
+    await waitFor(() =>
+      expect(video).toHaveAttribute('src', 'https://assets.example/broken-preview.mp4'),
+    );
+    Object.defineProperty(video, 'error', { value: { code: 3 } });
+    fireEvent.error(video);
+    await waitFor(() =>
+      expect(video).toHaveAttribute('src', 'https://assets.example/original.mp4'),
+    );
+    expect(calls).toEqual([{ version: 4, playback: 'preview' }, { version: 4 }]);
   });
 
   it.each([20, 0])(

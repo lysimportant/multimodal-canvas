@@ -21,7 +21,7 @@ function required(name: string): string {
   return value;
 }
 
-/** 数据库限制回环；R2 需明确隔离确认、测试 bucket 和独立对象前缀。 */
+/** 数据库限制回环，香港 OSS 需要独立的测试桶、前缀和读写凭据。 */
 type MediaConfiguration = Record<
   | 'TEST_DATABASE_URL'
   | 'TEST_S3_ENDPOINT'
@@ -31,13 +31,13 @@ type MediaConfiguration = Record<
   | 'TEST_S3_SECRET_KEY'
   | 'TEST_S3_PREFIX',
   string
->;
+> & { readCredentials?: { accessKeyId: string; secretAccessKey: string } };
 
 /**
  * 检查真实媒体验收的目标边界，不建立连接。
  * @param environment 显式 TEST_* 配置；不读取生产数据库、存储凭据或环境文件。
  * @returns 通过检查的本机测试库和隔离对象存储配置。
- * @throws Error 缺项、非回环测试库、未确认的外部 R2、生产 bucket 或不安全前缀时失败。
+ * @throws Error 缺项、非回环测试库、未确认的香港 OSS、生产桶或不安全前缀时失败。
  */
 function readConfiguration(environment: NodeJS.ProcessEnv): MediaConfiguration {
   const configuration = {} as MediaConfiguration;
@@ -78,13 +78,12 @@ function readConfiguration(environment: NodeJS.ProcessEnv): MediaConfiguration {
   const loopback =
     ['http:', 'https:'].includes(storage.protocol) &&
     ['127.0.0.1', 'localhost', '[::1]'].includes(storage.hostname);
-  const isolatedR2 =
+  const isolatedOss =
     environment.TEST_S3_CONFIRMED_ISOLATED === 'true' &&
-    storage.protocol === 'https:' &&
-    storage.hostname.endsWith('.r2.cloudflarestorage.com') &&
-    configuration.TEST_S3_REGION === 'auto';
+    storage.origin === 'https://s3.oss-cn-hongkong.aliyuncs.com' &&
+    configuration.TEST_S3_REGION === 'cn-hongkong';
   if (
-    (!loopback && !isolatedR2) ||
+    (!loopback && !isolatedOss) ||
     storage.username ||
     storage.password ||
     storage.search ||
@@ -93,11 +92,13 @@ function readConfiguration(environment: NodeJS.ProcessEnv): MediaConfiguration {
     (!loopback && storage.port)
   ) {
     throw new Error(
-      'media acceptance TEST_S3_ENDPOINT requires loopback or confirmed test HTTPS R2',
+      'media acceptance TEST_S3_ENDPOINT requires loopback or confirmed test Hong Kong OSS',
     );
   }
   if (
     !/(?:^|[_-])(?:test|ci|integration)(?:$|[_-])/i.test(configuration.TEST_S3_BUCKET) ||
+    /(?:^|[_-])(?:prod|production)(?:$|[_-])/i.test(configuration.TEST_S3_BUCKET) ||
+    (isolatedOss && !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(configuration.TEST_S3_BUCKET)) ||
     environment.S3_BUCKET?.trim() === configuration.TEST_S3_BUCKET
   ) {
     throw new Error(
@@ -111,12 +112,22 @@ function readConfiguration(environment: NodeJS.ProcessEnv): MediaConfiguration {
   ) {
     throw new Error('media acceptance TEST_S3_PREFIX requires an isolated path without traversal');
   }
+  if (isolatedOss) {
+    const accessKeyId = environment.TEST_S3_READ_ACCESS_KEY?.trim();
+    const secretAccessKey = environment.TEST_S3_READ_SECRET_KEY?.trim();
+    if (!accessKeyId || !secretAccessKey || accessKeyId === configuration.TEST_S3_ACCESS_KEY) {
+      throw new Error(
+        'media acceptance TEST_S3_READ_ACCESS_KEY/TEST_S3_READ_SECRET_KEY require a separate reader',
+      );
+    }
+    configuration.readCredentials = { accessKeyId, secretAccessKey };
+  }
   return configuration;
 }
 
 /** 不启用真实验收时只运行隔离保护测试，绝不连接数据库或对象存储。 */
 const configuration = enabled ? readConfiguration(process.env) : undefined;
-const syntheticConfiguration: MediaConfiguration = {
+const syntheticConfiguration = {
   TEST_DATABASE_URL: 'postgresql://fixture:fixture@127.0.0.1/media_ci',
   TEST_S3_ENDPOINT: 'http://127.0.0.1:9000',
   TEST_S3_BUCKET: 'media-ci',
@@ -124,6 +135,14 @@ const syntheticConfiguration: MediaConfiguration = {
   TEST_S3_ACCESS_KEY: 'synthetic-media-access',
   TEST_S3_SECRET_KEY: 'synthetic-media-secret',
   TEST_S3_PREFIX: 'integration/media-ci',
+} satisfies MediaConfiguration;
+const syntheticOssConfiguration = {
+  ...syntheticConfiguration,
+  TEST_S3_ENDPOINT: 'https://s3.oss-cn-hongkong.aliyuncs.com',
+  TEST_S3_REGION: 'cn-hongkong',
+  TEST_S3_CONFIRMED_ISOLATED: 'true',
+  TEST_S3_READ_ACCESS_KEY: 'synthetic-media-reader',
+  TEST_S3_READ_SECRET_KEY: 'synthetic-media-read-secret',
 };
 
 describe('媒体验收隔离保护', () => {
@@ -134,35 +153,32 @@ describe('媒体验收隔离保护', () => {
     ).toThrow('TEST_DATABASE_URL');
   });
 
-  it('已确认的专用 R2 可通过检查，不建立连接', () => {
-    expect(
-      readConfiguration({
-        ...syntheticConfiguration,
-        TEST_S3_ENDPOINT: 'https://synthetic.eu.r2.cloudflarestorage.com',
-        TEST_S3_REGION: 'auto',
-        TEST_S3_CONFIRMED_ISOLATED: 'true',
-      }),
-    ).toMatchObject({ TEST_S3_PREFIX: 'integration/media-ci' });
+  it('已确认的香港 OSS 测试桶可通过检查，不建立连接', () => {
+    expect(readConfiguration(syntheticOssConfiguration)).toMatchObject({
+      TEST_S3_PREFIX: 'integration/media-ci',
+      readCredentials: { accessKeyId: 'synthetic-media-reader' },
+    });
   });
 
   it.each([
     { TEST_S3_CONFIRMED_ISOLATED: '' },
-    { TEST_S3_ENDPOINT: 'http://synthetic.r2.cloudflarestorage.com' },
+    { TEST_S3_ENDPOINT: 'http://s3.oss-cn-hongkong.aliyuncs.com' },
     { TEST_S3_ENDPOINT: 'https://storage.example.com' },
-    { TEST_S3_ENDPOINT: 'https://secret:password@synthetic.r2.cloudflarestorage.com' },
-    { TEST_S3_ENDPOINT: 'https://synthetic.r2.cloudflarestorage.com/bucket' },
+    { TEST_S3_ENDPOINT: 'https://synthetic:fixture@s3.oss-cn-hongkong.aliyuncs.com' },
+    { TEST_S3_ENDPOINT: 'https://s3.oss-cn-hongkong.aliyuncs.com/bucket' },
+    { TEST_S3_ENDPOINT: 'https://s3.oss-cn-hongkong-internal.aliyuncs.com' },
     { TEST_S3_REGION: 'us-east-1' },
     { TEST_S3_BUCKET: 'production' },
+    { TEST_S3_BUCKET: 'production-media-ci' },
     { S3_BUCKET: 'media-ci' },
+    { TEST_S3_READ_ACCESS_KEY: 'synthetic-media-access' },
+    { TEST_S3_READ_SECRET_KEY: '' },
     { TEST_S3_PREFIX: 'integration' },
     { TEST_S3_PREFIX: 'integration/../production' },
-  ])('未满足 R2 隔离条件时拒绝启动', (overrides) => {
+  ])('未满足香港 OSS 隔离条件时拒绝启动', (overrides) => {
     expect(() =>
       readConfiguration({
-        ...syntheticConfiguration,
-        TEST_S3_ENDPOINT: 'https://synthetic.r2.cloudflarestorage.com',
-        TEST_S3_REGION: 'auto',
-        TEST_S3_CONFIRMED_ISOLATED: 'true',
+        ...syntheticOssConfiguration,
         ...overrides,
       }),
     ).toThrow('TEST_S3_');
@@ -185,7 +201,15 @@ describe.skipIf(!enabled)('real media S3 and Prisma acceptance', () => {
   let directory: string;
   let worker: Record<string, any>;
   let outputs: Record<string, any>;
-  let storageOptions: Record<string, string | boolean>;
+  let storageOptions: {
+    endpoint: string;
+    region: string;
+    forcePathStyle: boolean;
+    accessKeyId: string;
+    secretAccessKey: string;
+    requestChecksumCalculation?: 'WHEN_REQUIRED';
+  };
+  const mediaKeyLayout = Boolean(configuration?.readCredentials);
   const projectId = randomUUID();
   const prefix = configuration ? `${configuration.TEST_S3_PREFIX}/media-ops/${randomUUID()}` : '';
   const writtenKeys = new Set<string>();
@@ -199,13 +223,25 @@ describe.skipIf(!enabled)('real media S3 and Prisma acceptance', () => {
     storageOptions = {
       endpoint,
       region: required('TEST_S3_REGION'),
-      forcePathStyle: true,
+      forcePathStyle: !mediaKeyLayout,
+      ...(mediaKeyLayout ? { requestChecksumCalculation: 'WHEN_REQUIRED' } : {}),
       accessKeyId: required('TEST_S3_ACCESS_KEY'),
       secretAccessKey: required('TEST_S3_SECRET_KEY'),
     };
     prisma = new PrismaClient({ datasources: { db: { url: database } } });
-    blobStore = new S3BlobStore(required('TEST_S3_BUCKET'), storageOptions);
-    assetStore = new PrismaAssetStore(prisma, { blobStore });
+    blobStore = new S3BlobStore(required('TEST_S3_BUCKET'), {
+      ...storageOptions,
+      ...(configuration!.readCredentials
+        ? {
+            ...configuration!.readCredentials,
+            writeCredentials: {
+              accessKeyId: required('TEST_S3_ACCESS_KEY'),
+              secretAccessKey: required('TEST_S3_SECRET_KEY'),
+            },
+          }
+        : {}),
+    });
+    assetStore = new PrismaAssetStore(prisma, { blobStore, keyPrefix: prefix, mediaKeyLayout });
     await prisma.project.create({ data: { id: projectId, name: '本地真实媒体验收' } });
     const archiverPath = new URL('../../worker/src/result-archiver.ts', import.meta.url).href;
     const outputPath = new URL('../../worker/src/result-output.ts', import.meta.url).href;
@@ -263,6 +299,7 @@ describe.skipIf(!enabled)('real media S3 and Prisma acceptance', () => {
       : new worker.WorkerS3BlobStore(required('TEST_S3_BUCKET'), storageOptions);
     return new worker.PrismaResultAssetArchiver(prisma, {
       keyPrefix: prefix,
+      mediaKeyLayout: mediaKeyLayout && !fileRoot,
       blobStore: {
         async put(key: string, content: Buffer, mimeType: string) {
           if (!fileRoot) writtenKeys.add(key);
@@ -456,9 +493,9 @@ describe.skipIf(!enabled)('real media S3 and Prisma acceptance', () => {
       projectId,
       keyPrefix: prefix,
       blobStore: {
-        async put(key, content) {
+        async put(key, content, mimeType) {
           writtenKeys.add(key);
-          await blobStore.put(key, content);
+          await blobStore.put(key, content, mimeType);
         },
         get: (key) => blobStore.get(key),
         delete: (key) => blobStore.delete(key),
@@ -480,7 +517,7 @@ describe.skipIf(!enabled)('real media S3 and Prisma acceptance', () => {
     const legacyKey = `${contentKey}/derivatives/thumbnail`;
     const newKey = `${contentKey}.derivatives/thumbnail`;
     writtenKeys.add(legacyKey);
-    await blobStore.put(legacyKey, legacyPreview.content);
+    await blobStore.put(legacyKey, legacyPreview.content, legacyPreview.mimeType);
     expect(
       (await assetStore.getDerivative(created.id, 'thumbnail', { projectId }))?.content.equals(
         legacyPreview.content,
@@ -499,7 +536,7 @@ describe.skipIf(!enabled)('real media S3 and Prisma acceptance', () => {
 
     const newPreview = Buffer.concat([legacyPreview.content, Buffer.from('\n')]);
     writtenKeys.add(newKey);
-    await blobStore.put(newKey, newPreview);
+    await blobStore.put(newKey, newPreview, legacyPreview.mimeType);
     expect(
       (await assetStore.getDerivative(created.id, 'thumbnail', { projectId }))?.content.equals(
         newPreview,

@@ -2689,3 +2689,4 @@ export * from './canvas-node-placement.js';
 export * from './canvas-operations.js';
 export * from './video-prompt-references.js';
 export * from './video-reference-capability.js';
+export * from './video-presign.js';

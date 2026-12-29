@@ -45,7 +45,11 @@ import {
   PrismaRunPersistence,
   type RequestPromptStore,
 } from './run-persistence';
-import type { RequestPromptCapture, ResolvedMention } from '@multimodal-canvas/providers';
+import type {
+  RequestPromptCapture,
+  ResolvedMention,
+  VideoProgress,
+} from '@multimodal-canvas/providers';
 
 // A tiny 1-second fragmented H.264 MP4 keeps the default provider useful in
 // local development without pretending that arbitrary text is a playable
@@ -147,6 +151,7 @@ export type ProviderWebhookUpdate = {
   platformJobId: string;
   status?: ProviderJob['status'];
   progress?: number;
+  videoProgress?: VideoProgress;
   payload?: Record<string, unknown>;
   error?: string;
 };
@@ -639,7 +644,17 @@ function applyProviderWebhookToRecord(
   const status = terminalProviderStatus ? currentStatus : requestedStatus;
   const progress =
     status === 'succeeded' || status === 'failed' || status === 'cancelled' ? 100 : update.progress;
-  const payload = sanitizeProviderPayload(update.payload);
+  let payload = sanitizeProviderPayload(update.payload);
+  if (
+    update.videoProgress &&
+    run.snapshot.nodes.some(
+      (node) => node.id === run.targetNodeId && node.data.mediaType === 'video',
+    )
+  ) {
+    // 回调不能指定本地节点或覆盖经过解析的进度，保留 Worker 绑定的节点。
+    const workflowNodeId = run.providerJob.payload?.workflowNodeId ?? run.targetNodeId;
+    payload = { ...payload, workflowNodeId, videoProgress: update.videoProgress };
+  }
   run.providerJob = mergeProviderJob(run.providerJob, {
     provider: update.provider,
     platformJobId: update.platformJobId,

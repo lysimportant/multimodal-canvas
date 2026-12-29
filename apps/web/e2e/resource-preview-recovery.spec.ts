@@ -17,7 +17,7 @@ const project = {
   updatedAt: '2026-10-11T08:01:00.000Z',
 };
 const frozenVersion = 2;
-const directOrigin = 'https://private-preview-r2.example.test';
+const directOrigin = 'https://private-preview.example.test';
 
 /** 生成两秒 PCM 静音 WAV，浏览器实际读取元数据而非模拟 loadedmetadata。 */
 function createSilentWav(): Buffer {
@@ -133,6 +133,7 @@ async function installFixture(
   nodeWidth = 360,
   upstream = false,
   videoPoster = poster,
+  previewAvailable = (_attempt: number) => true,
 ): Promise<PreviewFixture> {
   const frozenVersion = upstream ? 1 : 2;
   const asset: Asset = {
@@ -283,7 +284,8 @@ async function installFixture(
       fixture.authorizations.push(record);
       const attempt = fixture.authorizations.length;
       const source = record.body?.mode === 'proxy' ? '' : directOrigin;
-      const playbackPath = record.body?.playback === 'preview' ? previewPath : undefined;
+      const playbackPath =
+        record.body?.playback === 'preview' && previewAvailable(attempt) ? previewPath : undefined;
       if (upstream && source && !playbackPath)
         return json({
           source: 'upstream',
@@ -630,7 +632,14 @@ test.describe('生成视频上游直连', () => {
       await verifyArchivingPlayback(page, info);
     });
   }
-  async function verifyArchivingPlayback(page: Page, info: TestInfo) {
+  for (const host of ['media-edge.example.com', 'another-cdn.example.com']) {
+    test(`上游签名视频仅允许原生播放时也能提前观看，不向外发送凭据（${host}）`, async ({
+      page,
+    }, info) => {
+      await verifyArchivingPlayback(page, info, host);
+    });
+  }
+  async function verifyArchivingPlayback(page: Page, info: TestInfo, signedHost?: string) {
     const fixture = await installFixture(page, 'video', [], false, 360, true);
     const targetNodeId = 'recovery-node';
     const asset = fixture.asset;
@@ -722,7 +731,24 @@ test.describe('生成视频上游直连', () => {
       },
       { times: 1 },
     );
-    const upstream = 'https://media.example.com/early.mp4';
+    const base = 'https://' + (signedHost ?? 'media.example.com') + '/early.mp4';
+    const date = new Date(Date.now() - 5000)
+      .toISOString()
+      .replace(/[-:]/g, '')
+      .replace(/\.\d+Z$/, 'Z');
+    const upstream = signedHost
+      ? base +
+        '?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=' +
+        'ab'.repeat(16) +
+        '%2F' +
+        date.slice(0, 8) +
+        '%2Fauto%2Fs3%2Faws4_request' +
+        '&X-Amz-Date=' +
+        date +
+        '&X-Amz-Expires=86500&X-Amz-SignedHeaders=host&X-Amz-Signature=' +
+        'c'.repeat(64) +
+        '&response-content-disposition=inline%3B%20filename%3D%22clip.mp4%22'
+      : base;
     await page.route('**/v1/runs/early-video/video-preview', (route) => {
       expect(route.request().method()).toBe('POST');
       grants++;
@@ -734,9 +760,10 @@ test.describe('生成视频上游直连', () => {
         },
       });
     });
-    await page.route(upstream, async (route) => {
+    const serve = async (route: Route) => {
       reads++;
       const req = route.request();
+      expect(req.url()).toBe(upstream);
       for (const header of ['cookie', 'authorization', 'referer'])
         expect(await req.headerValue(header)).toBeNull();
       await fulfillMedia(
@@ -744,11 +771,26 @@ test.describe('生成视频上游直连', () => {
         asset,
         video,
         { method: req.method(), path: '/early.mp4', url: upstream, range: req.headers().range },
-        { 'access-control-allow-origin': '*', 'access-control-expose-headers': 'Content-Range' },
+        signedHost
+          ? {}
+          : {
+              'access-control-allow-origin': '*',
+              'access-control-expose-headers': 'Content-Range',
+            },
       );
-    });
+    };
+    await page.route(base + '**', serve);
+    if (signedHost) {
+      await page
+        .context()
+        .addCookies([
+          { name: 'test', value: 'synthetic', url: base, sameSite: 'None', secure: true },
+        ]);
+    }
+    await page.context().route(base + '**', serve);
     await page.goto('/projects/' + project.id);
     const node = page.locator('.react-flow__node[data-id="recovery-node"]');
+    await expect(node).toBeVisible({ timeout: 30_000 });
     const play = node.getByRole('button', { name: '提前播放' });
     await expect(play).toBeVisible();
     expect(reads).toBe(0);
@@ -757,10 +799,48 @@ test.describe('生成视频上游直连', () => {
     await play.click();
     const early = node.getByLabel('视频临时预览');
     await expect(early).toHaveAttribute('src', /^\/_canvas-video\//);
+    expect(await node.innerHTML()).not.toContain('X-Amz-');
     await expectDecodedMedia(early, 'video');
     await expect
       .poll(() => early.evaluate((el: HTMLVideoElement) => el.currentTime))
       .toBeGreaterThan(0);
+    if (!signedHost) {
+      // 短视频可能已经完全缓冲，用播放器的同一条临时路由模拟一次非零起点的定位。
+      const worker = page.context().serviceWorkers()[0];
+      const segment = await worker.evaluate(
+        async (path) => {
+          const scope = globalThis as unknown as {
+            clients: {
+              matchAll(options: {
+                type: 'window';
+              }): Promise<Array<Pick<MessagePort, 'postMessage'>>>;
+            };
+          };
+          const [client] = await scope.clients.matchAll({ type: 'window' });
+          const { port1, port2 } = new MessageChannel();
+          try {
+            const ready = new Promise<{ status: number; body: ReadableStream<Uint8Array> }>(
+              (resolve) => {
+                port1.onmessage = ({ data }) => resolve(data);
+              },
+            );
+            client.postMessage(
+              { type: 'canvas-video-read', nativePreview: true, path, range: 'bytes=8-23' },
+              [port2],
+            );
+            const result = await ready;
+            return {
+              status: result.status,
+              bytes: Array.from(new Uint8Array(await new Response(result.body).arrayBuffer())),
+            };
+          } finally {
+            port1.close();
+          }
+        },
+        await early.getAttribute('src'),
+      );
+      expect(segment).toEqual({ status: 206, bytes: Array.from(video.subarray(8, 24)) });
+    }
     const original = await early.elementHandle();
     done = true;
     complete();
@@ -777,7 +857,7 @@ test.describe('生成视频上游直连', () => {
     expect(fixture.errors).toEqual([]);
   }
   test('悬停只预授权，点击后立即反馈，实际开始播放才撤下提示', async ({ page }, info) => {
-    const fixture = await installFixture(page, 'video', [], true, 240, true);
+    const fixture = await installFixture(page, 'video', [], false, 240, true);
     let release!: () => void;
     const hold = new Promise<void>((resolve) => {
       release = resolve;
@@ -840,7 +920,9 @@ test.describe('生成视频上游直连', () => {
       await expect(controls).toBeVisible();
       const tip = await status.boundingBox();
       expect(tip!.y + tip!.height).toBeLessThanOrEqual((await controls.boundingBox())!.y);
-      expect(fixture.authorizations.map(({ body }) => body)).toEqual([{ version: 1 }]);
+      expect(fixture.authorizations.map(({ body }) => body)).toEqual([
+        { version: 1, playback: 'preview' },
+      ]);
       await node.screenshot({ path: info.outputPath('loading-video.png') });
     } finally {
       release();
@@ -863,7 +945,16 @@ test.describe('生成视频上游直连', () => {
   });
 
   test('原画在两个位置耗尽缓冲后只切一次轻量版，从停顿处继续播放', async ({ page }) => {
-    const fixture = await installFixture(page, 'video', [], true, 360, true);
+    const fixture = await installFixture(
+      page,
+      'video',
+      [],
+      true,
+      360,
+      true,
+      poster,
+      (attempt) => attempt > 1,
+    );
     const cdn = 'https://media.example.com/preview.mp4';
     await page.route(cdn, (route) =>
       route.fulfill({
@@ -928,7 +1019,7 @@ test.describe('生成视频上游直连', () => {
       .poll(() => media.evaluate((player: HTMLVideoElement) => player.currentTime))
       .toBeGreaterThan(second);
     expect(fixture.authorizations.map(({ body }) => body)).toEqual([
-      { version: 1 },
+      { version: 1, playback: 'preview' },
       { version: 1, playback: 'preview' },
     ]);
     expect(fixture.errors).toEqual([]);
@@ -996,8 +1087,8 @@ test.describe('生成视频上游直连', () => {
       expect(cancel[0]).toBeGreaterThan(2200);
       expect(cancel[0]).toBeLessThan(3500);
       expect(fixture.authorizations.map(({ body }) => body)).toEqual([
-        { version: 1 },
-        { version: 1, mode: 'proxy' },
+        { version: 1, playback: 'preview' },
+        { version: 1, playback: 'preview', mode: 'proxy' },
       ]);
       expect(
         fixture.requests.filter(
@@ -1016,7 +1107,16 @@ test.describe('生成视频上游直连', () => {
   }
 
   test('画布播完后授权过期，重新点击播放只续签、不重传视频', async ({ page }) => {
-    const fixture = await installFixture(page, 'video', [], true, 360, true);
+    const fixture = await installFixture(
+      page,
+      'video',
+      [],
+      true,
+      360,
+      true,
+      poster,
+      (attempt) => attempt > 3,
+    );
     const reads: RequestRecord[] = [];
     await page.route('https://media.example.com/preview.mp4', async (route) => {
       const request = route.request();
@@ -1059,8 +1159,8 @@ test.describe('生成视频上游直连', () => {
       .toBeGreaterThan(0);
     expect(await media.getAttribute('src')).not.toEqual(firstPath);
     expect(fixture.authorizations.map(({ body }) => body)).toEqual([
-      { version: 1 },
-      { version: 1 },
+      { version: 1, playback: 'preview' },
+      { version: 1, playback: 'preview' },
     ]);
     expect(reads).toHaveLength(1);
     expect(fixture.requests.filter(({ path }) => path === fixture.asset.contentUrl)).toHaveLength(
@@ -1077,7 +1177,7 @@ test.describe('生成视频上游直连', () => {
     await expectDecodedMedia(media, 'video');
     await expect(media).toHaveJSProperty('paused', false);
     expect(fixture.authorizations).toHaveLength(3);
-    expect(fixture.authorizations[2].body).toEqual({ version: 1 });
+    expect(fixture.authorizations[2].body).toEqual({ version: 1, playback: 'preview' });
     expect(reads).toHaveLength(1);
     expect(
       await page.evaluate(() => performance.getEntriesByName('canvas.video.disk').length),
@@ -1112,8 +1212,8 @@ test.describe('生成视频上游直连', () => {
       .toBeGreaterThan(0);
     expect(attempts).toBe(1);
     expect(fixture.authorizations.map(({ body }) => body)).toEqual([
-      { version: 1 },
-      { version: 1, mode: 'proxy' },
+      { version: 1, playback: 'preview' },
+      { version: 1, playback: 'preview', mode: 'proxy' },
     ]);
     expect(
       fixture.requests.some(

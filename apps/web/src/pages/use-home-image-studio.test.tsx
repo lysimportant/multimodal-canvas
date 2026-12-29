@@ -101,6 +101,7 @@ describe('useHomeImageStudio hook', () => {
   afterEach(() => {
     cleanup();
     clearAuthSession();
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -340,7 +341,7 @@ describe('useHomeImageStudio hook', () => {
     }
   });
 
-  it('submits a 45s video generation job into videoJobs without mixing into image jobs', async () => {
+  it('submits a 45s video job and polls the current upstream progress without changing image jobs', async () => {
     persistAuthSession({
       user: {
         id: 'user-1',
@@ -353,6 +354,26 @@ describe('useHomeImageStudio hook', () => {
     });
 
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    const observations = [
+      { id: 'previous-run', status: 'succeeded', videoProgress: { stage: 'completed' } },
+      { videoProgress: { stage: 'running', percent: 98 } },
+      { videoProgress: { stage: 'running', percent: 1 } },
+      { videoProgress: { stage: 'running' } },
+      {},
+      { status: 'archiving', videoProgress: { stage: 'completed', percent: 100 } },
+      {
+        status: 'succeeded',
+        result: {
+          asset: {
+            assetId: 'asset-vid-1',
+            version: 1,
+            mimeType: 'video/mp4',
+            sizeBytes: 9876,
+            contentUrl: '/v1/assets/asset-vid-1/versions/1/content',
+          },
+        },
+      },
+    ];
     const fetcher = vi.fn<typeof fetch>(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       const path = new URL(url, 'http://localhost:3000').pathname;
@@ -394,21 +415,19 @@ describe('useHomeImageStudio hook', () => {
               id: 'run-vid-1',
               projectId: 'proj-wb-vid',
               targetNodeId: path.split('/')[3],
-              status: 'succeeded',
-              progress: 100,
-              result: {
-                asset: {
-                  assetId: 'asset-vid-1',
-                  version: 1,
-                  mimeType: 'video/mp4',
-                  sizeBytes: 9876,
-                  contentUrl: '/v1/assets/asset-vid-1/versions/1/content',
-                },
-              },
+              status: 'processing',
+              progress: 95,
+              platformJobId: 'provider-video-1',
+              videoProgress: { stage: 'queued', percent: 0 },
             },
           },
           202,
         );
+      }
+      if (path === '/v1/runs/run-vid-1' && method === 'GET') {
+        return jsonResponse({
+          run: { id: 'run-vid-1', status: 'processing', progress: 95, ...observations.shift() },
+        });
       }
       return jsonResponse({ error: `unexpected ${method} ${path}` }, 404);
     });
@@ -419,6 +438,7 @@ describe('useHomeImageStudio hook', () => {
     });
 
     await waitFor(() => expect(result.current.videoModels).toHaveLength(1));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
     act(() => {
       result.current.attachExistingAsset({
@@ -450,6 +470,29 @@ describe('useHomeImageStudio hook', () => {
     expect(result.current.jobs).toHaveLength(0);
     expect(result.current.videoJobs).toHaveLength(1);
     expect(result.current.videoJobs?.[0]?.duration).toBe(45);
+    expect(result.current.videoJobs?.[0]).toMatchObject({
+      platformJobId: 'provider-video-1',
+      videoProgress: { stage: 'queued', percent: 0 },
+    });
+
+    const nextPoll = () => act(() => vi.advanceTimersByTimeAsync(2000));
+    await nextPoll();
+    expect(result.current.videoJobs?.[0]).toMatchObject({
+      status: 'processing',
+      videoProgress: { stage: 'queued', percent: 0 },
+    });
+    for (const percent of [98, 1]) {
+      await nextPoll();
+      expect(result.current.videoJobs?.[0]?.videoProgress).toEqual({ stage: 'running', percent });
+    }
+    await nextPoll();
+    expect(result.current.videoJobs?.[0]?.videoProgress).toEqual({ stage: 'running' });
+    await nextPoll();
+    expect(result.current.videoJobs?.[0]?.videoProgress).toBeUndefined();
+    await nextPoll();
+    expect(result.current.videoJobs?.[0]?.status).toBe('archiving');
+    await nextPoll();
+    expect(result.current.videoJobs?.[0]?.status).toBe('succeeded');
     expect(result.current.videoJobs?.[0]?.resultAsset?.mediaType).toBe('video');
 
     const runCall = calls.find(

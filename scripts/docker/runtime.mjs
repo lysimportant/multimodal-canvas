@@ -14,7 +14,7 @@ function configurationError(variable) {
   return error;
 }
 
-/** 必须使用已有 R2 bucket 的 S3 API；不创建 bucket，也不允许改回本地对象存储。 */
+/** 使用已有的香港 OSS 私有桶和 S3 兼容 API，运行时不创建桶。 */
 function storageEnvironment(environment) {
   const storage = {};
   for (const name of ['S3_ENDPOINT', 'S3_BUCKET', 'S3_ACCESS_KEY', 'S3_SECRET_KEY']) {
@@ -22,31 +22,43 @@ function storageEnvironment(environment) {
     if (!value) throw configurationError(name);
     storage[name] = value;
   }
-  let endpoint;
-  try {
-    endpoint = new URL(storage.S3_ENDPOINT);
-  } catch {
-    throw configurationError('S3_ENDPOINT');
-  }
+  const region = environment.S3_REGION || 'cn-hongkong';
+  if (region !== 'cn-hongkong') throw configurationError('S3_REGION');
   if (
-    endpoint.protocol !== 'https:' ||
-    !endpoint.hostname.endsWith('.r2.cloudflarestorage.com') ||
-    endpoint.username ||
-    endpoint.password ||
-    endpoint.port ||
-    endpoint.search ||
-    endpoint.hash ||
-    endpoint.pathname !== '/'
+    !/^https:\/\/s3\.oss-cn-hongkong(?:-internal)?\.aliyuncs\.com\/?$/i.test(storage.S3_ENDPOINT)
   ) {
     throw configurationError('S3_ENDPOINT');
   }
-  if (environment.S3_REGION && environment.S3_REGION !== 'auto') {
-    throw configurationError('S3_REGION');
+  if (!/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(storage.S3_BUCKET)) {
+    throw configurationError('S3_BUCKET');
+  }
+
+  if (environment.S3_PROVIDER_ENDPOINT?.trim()) throw configurationError('S3_PROVIDER_ENDPOINT');
+  if ((environment.S3_UPLOAD_MODE || 'proxy') !== 'proxy') {
+    throw configurationError('S3_UPLOAD_MODE');
+  }
+  const downloadMode = environment.S3_DOWNLOAD_MODE || 'direct';
+  if (downloadMode !== 'direct' && downloadMode !== 'proxy') {
+    throw configurationError('S3_DOWNLOAD_MODE');
+  }
+  for (const [enabled, bucket] of [
+    ['OSS_VIDEO_ENABLED', 'OSS_VIDEO_BUCKET'],
+    ['OSS_CN_ENABLED', 'OSS_CN_BUCKET'],
+  ]) {
+    if (
+      environment[enabled]?.trim().toLowerCase() === 'true' &&
+      environment[bucket]?.trim() === storage.S3_BUCKET
+    ) {
+      throw configurationError(bucket);
+    }
   }
   return {
     ...storage,
-    S3_REGION: 'auto',
-    // R2 不支持 SDK 默认附加校验和，仅按操作合同启用。
+    S3_REGION: region,
+    S3_PROVIDER_ENDPOINT: '',
+    S3_UPLOAD_MODE: 'proxy',
+    S3_DOWNLOAD_MODE: downloadMode,
+    // S3 兼容接口仅按操作合同启用校验和。
     AWS_REQUEST_CHECKSUM_CALCULATION: 'WHEN_REQUIRED',
     AWS_RESPONSE_CHECKSUM_VALIDATION: 'WHEN_REQUIRED',
   };
@@ -77,8 +89,8 @@ function databaseUrl(environment, secret) {
 /**
  * 加载稳定密钥并生成 API、Worker 与 migrate 共用的生产环境。
  * @param {{ environment?: NodeJS.ProcessEnv, directory?: string }} options 测试可使用合成环境和临时密钥目录。
- * @returns {Promise<NodeJS.ProcessEnv>} 仅返回内存配置，不写入环境文件；R2 的 region 为 auto。
- * @throws {Error} R2 配置、连接串或持久密钥缺失/损坏时拒绝启动，不生成替代密钥。
+ * @returns {Promise<NodeJS.ProcessEnv>} 仅返回内存配置，不写入环境文件。
+ * @throws {Error} 对象存储配置、连接串或持久密钥无效时拒绝启动。
  */
 export async function runtimeEnvironment({
   environment = process.env,
@@ -129,7 +141,7 @@ function probe(host, port, encrypted = false) {
  * 在正式进程启动前等待数据库、TLS Redis 和 API（仅 Worker）。
  * @param {string} service api、worker 或 migrate；迁移仅依赖数据库。
  * @param {NodeJS.ProcessEnv} environment runtimeEnvironment 返回的实际连接配置。
- * @returns {Promise<void>} 依赖可达后完成；不迁移数据库、不创建任务、不请求 R2。
+ * @returns {Promise<void>} 依赖可达后完成；不迁移数据库、不创建任务、不访问对象存储。
  * @throws {Error} 三分钟内未就绪时失败，由 Compose 的重启策略决定后续处理。
  */
 export async function waitForDependencies(service, environment) {

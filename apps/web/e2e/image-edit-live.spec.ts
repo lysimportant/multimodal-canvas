@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
  * 真实栈图片编辑验收（一次性手动入口）。
  *
  * 与 smoke.spec.ts 不同，本文件不 Mock `/v1/**`：它直接使用运行中的 compose 栈、
- * 真实 Postgres/R2、真实 Provider 凭据。仅在操作者显式授权上游请求后手动运行，
+ * 真实 Postgres、对象存储和 Provider 凭据。仅在操作者显式授权上游请求后手动运行，
  * 每次运行最多产生一次 `/v1/images/edits` 请求，不自动重试。
  *
  * 运行方式：

@@ -4755,8 +4755,13 @@ describe('NewApiVideoProvider', () => {
       provider: 'newapi',
       platformJobId: 'failed-at-create',
       status: 'submitted',
-      progress: 5,
-      payload: { contract: 'legacy-v1', phase: 'submitted', modelAlias: 'grok-imagine-video-1.5' },
+      payload: {
+        contract: 'legacy-v1',
+        phase: 'submitted',
+        modelAlias: 'grok-imagine-video-1.5',
+        providerStatus: 'failed',
+        videoProgress: { stage: 'submitted' },
+      },
     });
   });
 
@@ -5577,15 +5582,17 @@ describe('NewApiVideoProvider', () => {
         kind: 'url',
         url: 'https://cdn.example/resumed.mp4',
       });
-      expect(onProviderJob).toHaveBeenNthCalledWith(
-        1,
-        expect.objectContaining({
-          platformJobId: 'already-created',
-          status: 'submitted',
-          progress: 35,
-          payload: expect.objectContaining({ phase: 'resumed' }),
-        }),
-      );
+      expect(onProviderJob).toHaveBeenNthCalledWith(1, {
+        provider: 'newapi',
+        platformJobId: 'already-created',
+        status: 'submitted',
+        payload: {
+          contract,
+          phase: 'resumed',
+          modelAlias: model,
+          videoProgress: { stage: 'submitted' },
+        },
+      });
     },
   );
 

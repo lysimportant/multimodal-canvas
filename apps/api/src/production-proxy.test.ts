@@ -29,12 +29,14 @@ const configurationVariables = [
   'TEST_S3_PREFIX',
 ] as const;
 
-/** 数据库和 Redis 限本机；存储可显式使用专用 R2 测试 bucket。 */
-type EntryConfiguration = Record<(typeof configurationVariables)[number], string>;
+/** 数据库和 Redis 限本机，香港 OSS 使用专用测试桶及独立读写凭据。 */
+type EntryConfiguration = Record<(typeof configurationVariables)[number], string> & {
+  readCredentials?: { accessKeyId: string; secretAccessKey: string };
+};
 
 /**
  * 校验隔离依赖；错误只包含变量名，不输出 URL 或凭据。
- * @throws 缺配置、非隔离数据库/队列、未确认 R2 或不安全对象前缀时拒绝运行。
+ * @throws 缺配置、非隔离数据库/队列、未确认香港 OSS 或不安全对象前缀时拒绝运行。
  */
 function readConfiguration(environment: NodeJS.ProcessEnv): EntryConfiguration {
   const configuration = {} as EntryConfiguration;
@@ -73,13 +75,12 @@ function readConfiguration(environment: NodeJS.ProcessEnv): EntryConfiguration {
     throw new Error('隔离入口验收 TEST_S3_ENDPOINT 不是有效 URL');
   }
   const loopback = storage.protocol === 'http:' && storage.hostname === '127.0.0.1';
-  const isolatedR2 =
+  const isolatedOss =
     environment.TEST_S3_CONFIRMED_ISOLATED === 'true' &&
-    storage.protocol === 'https:' &&
-    storage.hostname.endsWith('.r2.cloudflarestorage.com') &&
-    configuration.TEST_S3_REGION === 'auto';
+    storage.origin === 'https://s3.oss-cn-hongkong.aliyuncs.com' &&
+    configuration.TEST_S3_REGION === 'cn-hongkong';
   if (
-    (!loopback && !isolatedR2) ||
+    (!loopback && !isolatedOss) ||
     storage.username ||
     storage.password ||
     storage.search ||
@@ -87,10 +88,12 @@ function readConfiguration(environment: NodeJS.ProcessEnv): EntryConfiguration {
     storage.pathname !== '/' ||
     (!loopback && storage.port)
   ) {
-    throw new Error('隔离入口验收 TEST_S3_ENDPOINT 必须为回环服务或已确认的专用 HTTPS R2');
+    throw new Error('隔离入口验收 TEST_S3_ENDPOINT 必须为回环服务或已确认的香港 OSS 测试端点');
   }
   if (
     !/(?:^|[_-])(?:test|ci|integration)(?:$|[_-])/i.test(configuration.TEST_S3_BUCKET) ||
+    /(?:^|[_-])(?:prod|production)(?:$|[_-])/i.test(configuration.TEST_S3_BUCKET) ||
+    (isolatedOss && !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(configuration.TEST_S3_BUCKET)) ||
     environment.S3_BUCKET?.trim() === configuration.TEST_S3_BUCKET
   ) {
     throw new Error('隔离入口验收 TEST_S3_BUCKET 必须使用独立 test/ci/integration bucket');
@@ -102,6 +105,16 @@ function readConfiguration(environment: NodeJS.ProcessEnv): EntryConfiguration {
   ) {
     throw new Error('隔离入口验收 TEST_S3_PREFIX 必须为独立测试路径，不允许空值或路径跳转');
   }
+  if (isolatedOss) {
+    const accessKeyId = environment.TEST_S3_READ_ACCESS_KEY?.trim();
+    const secretAccessKey = environment.TEST_S3_READ_SECRET_KEY?.trim();
+    if (!accessKeyId || !secretAccessKey || accessKeyId === configuration.TEST_S3_ACCESS_KEY) {
+      throw new Error(
+        '隔离入口验收 TEST_S3_READ_ACCESS_KEY/TEST_S3_READ_SECRET_KEY 必须使用独立读账户',
+      );
+    }
+    configuration.readCredentials = { accessKeyId, secretAccessKey };
+  }
   return configuration;
 }
 
@@ -110,7 +123,7 @@ const configuration =
   process.env.REQUIRE_PRODUCTION_ENTRY === 'true' ? readConfiguration(process.env) : undefined;
 
 /** 只含本机地址和合成值，用于隔离保护测试，不建立服务连接。 */
-const syntheticConfiguration: EntryConfiguration = {
+const syntheticConfiguration = {
   TEST_DATABASE_URL: 'postgresql://fixture:fixture@127.0.0.1/entry_ci',
   TEST_REDIS_URL: 'redis://127.0.0.1:6379/15',
   TEST_S3_ENDPOINT: 'http://127.0.0.1:9000',
@@ -119,6 +132,14 @@ const syntheticConfiguration: EntryConfiguration = {
   TEST_S3_ACCESS_KEY: 'synthetic-entry-access',
   TEST_S3_SECRET_KEY: 'synthetic-entry-secret',
   TEST_S3_PREFIX: 'integration/entry-ci',
+} satisfies EntryConfiguration;
+const syntheticOssConfiguration = {
+  ...syntheticConfiguration,
+  TEST_S3_ENDPOINT: 'https://s3.oss-cn-hongkong.aliyuncs.com',
+  TEST_S3_REGION: 'cn-hongkong',
+  TEST_S3_CONFIRMED_ISOLATED: 'true',
+  TEST_S3_READ_ACCESS_KEY: 'synthetic-entry-reader',
+  TEST_S3_READ_SECRET_KEY: 'synthetic-entry-read-secret',
 };
 
 describe('生产入口验收隔离保护', () => {
@@ -138,34 +159,31 @@ describe('生产入口验收隔离保护', () => {
     expect(() => readConfiguration({ ...syntheticConfiguration, [name]: value })).toThrow(name);
   });
 
-  it('显式确认的专用 R2 与测试前缀通过配置检查，不建立连接', () => {
-    expect(
-      readConfiguration({
-        ...syntheticConfiguration,
-        TEST_S3_ENDPOINT: 'https://synthetic.r2.cloudflarestorage.com',
-        TEST_S3_REGION: 'auto',
-        TEST_S3_CONFIRMED_ISOLATED: 'true',
-      }),
-    ).toMatchObject({ TEST_S3_PREFIX: 'integration/entry-ci' });
+  it('显式确认的香港 OSS 测试配置通过检查，不建立连接', () => {
+    expect(readConfiguration(syntheticOssConfiguration)).toMatchObject({
+      TEST_S3_PREFIX: 'integration/entry-ci',
+      readCredentials: { accessKeyId: 'synthetic-entry-reader' },
+    });
   });
 
   it.each([
     { TEST_S3_CONFIRMED_ISOLATED: '' },
-    { TEST_S3_ENDPOINT: 'http://synthetic.r2.cloudflarestorage.com' },
+    { TEST_S3_ENDPOINT: 'http://s3.oss-cn-hongkong.aliyuncs.com' },
     { TEST_S3_ENDPOINT: 'https://storage.example.com' },
-    { TEST_S3_ENDPOINT: 'https://secret:password@synthetic.r2.cloudflarestorage.com' },
-    { TEST_S3_ENDPOINT: 'https://synthetic.r2.cloudflarestorage.com/bucket' },
+    { TEST_S3_ENDPOINT: 'https://synthetic:fixture@s3.oss-cn-hongkong.aliyuncs.com' },
+    { TEST_S3_ENDPOINT: 'https://s3.oss-cn-hongkong.aliyuncs.com/bucket' },
+    { TEST_S3_ENDPOINT: 'https://s3.oss-cn-hongkong.aliyuncs.com.example.test' },
     { TEST_S3_REGION: 'us-east-1' },
+    { TEST_S3_BUCKET: 'production-entry-ci' },
+    { TEST_S3_READ_ACCESS_KEY: '' },
+    { TEST_S3_READ_ACCESS_KEY: 'synthetic-entry-access' },
     { TEST_S3_PREFIX: 'integration' },
     { TEST_S3_PREFIX: 'integration/../production' },
     { S3_BUCKET: 'entry-ci' },
-  ])('R2 隔离条件缺失时阻断，不回显配置', (overrides) => {
+  ])('香港 OSS 隔离条件缺失时阻断，不回显配置', (overrides) => {
     expect(() =>
       readConfiguration({
-        ...syntheticConfiguration,
-        TEST_S3_ENDPOINT: 'https://synthetic.r2.cloudflarestorage.com',
-        TEST_S3_REGION: 'auto',
-        TEST_S3_CONFIRMED_ISOLATED: 'true',
+        ...syntheticOssConfiguration,
         ...overrides,
       }),
     ).toThrow('TEST_S3_');
@@ -349,6 +367,13 @@ describe.skipIf(!configuration)('隔离 HTTPS 代理到真实生产模式 API', 
       S3_REGION: configuration!.TEST_S3_REGION,
       S3_ACCESS_KEY: configuration!.TEST_S3_ACCESS_KEY,
       S3_SECRET_KEY: configuration!.TEST_S3_SECRET_KEY,
+      S3_KEY_PREFIX: `${configuration!.TEST_S3_PREFIX}/entry/${schemaName}`,
+      ...(configuration!.readCredentials
+        ? {
+            OSS_VIDEO_READ_KEY: configuration!.readCredentials.accessKeyId,
+            OSS_VIDEO_READ_SECRET: configuration!.readCredentials.secretAccessKey,
+          }
+        : {}),
       AWS_REQUEST_CHECKSUM_CALCULATION: 'WHEN_REQUIRED',
       AWS_RESPONSE_CHECKSUM_VALIDATION: 'WHEN_REQUIRED',
       API_HOST: '127.0.0.1',
@@ -626,5 +651,10 @@ describe.skipIf(!configuration)('隔离 HTTPS 代理到真实生产模式 API', 
     expect(apiLogs).not.toContain('wrong-entry-token');
     expect(apiLogs.includes(configuration!.TEST_S3_ACCESS_KEY)).toBe(false);
     expect(apiLogs.includes(configuration!.TEST_S3_SECRET_KEY)).toBe(false);
+    const reader = configuration!.readCredentials;
+    if (reader) {
+      expect(apiLogs.includes(reader.accessKeyId)).toBe(false);
+      expect(apiLogs.includes(reader.secretAccessKey)).toBe(false);
+    }
   });
 });

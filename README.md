@@ -11,7 +11,7 @@
 | New API             | 身份授权、分组和模型权限、能力判断、价格、预扣、计费及账单 |
 | PostgreSQL          | 用户映射、画布、资源元数据、Run 和执行授权                 |
 | Redis               | 队列与运行配置                                             |
-| Cloudflare R2       | 私有素材对象；部署必需，不使用 MinIO                       |
+| 香港 OSS            | 私有素材原件和派生文件的主存储                             |
 
 Canvas 不维护钱包、报价、预估费用或金额账本，也不按模型名或目录能力再次限制用户的时长、模式、数量、比例、分辨率和媒体引用。用户输入经对应协议转发，由 New API / 上游判断是否支持。登录、所有权、数据结构、资源版本、路径安全和发送防重仍由 Canvas 保证。
 
@@ -35,20 +35,24 @@ Canvas 不维护钱包、报价、预估费用或金额账本，也不按模型�
 
 需要 Docker Engine / Docker Desktop（Linux containers）与 Compose 2.24.4 或更高版本。应用镜像固定 Node 24.12.0 / pnpm 11.19.0；宿主机不必安装 Node。
 
-1. 创建私有 Cloudflare R2 bucket，为该 bucket 创建有对象读写权限的 API Token，取得 S3 endpoint、access key 和 secret key。
+1. 在中国香港地域创建私有 OSS 桶，准备下表所列的独立 RAM 读写凭据。
 2. 在独立的 New API 登记 Canvas 的 client、instance 与精确回调地址。
-3. 将 `.env.compose.example` 复制为 `.env.compose`，填写 R2 和 New API 配置。真实配置不能提交到 Git。
+3. 将 `.env.compose.example` 或 `.env.compose.server.example` 复制为私有 `.env.compose`，填写 OSS 和 New API 配置。
 
 必填配置：
 
-| 变量                             | 含义                                            |
-| -------------------------------- | ----------------------------------------------- |
-| `S3_ENDPOINT`                    | `https://<account-id>.r2.cloudflarestorage.com` |
-| `S3_BUCKET`                      | 已存在的私有 R2 bucket                          |
-| `S3_ACCESS_KEY`、`S3_SECRET_KEY` | 限定该 bucket 的对象读写凭据                    |
-| `NEW_API_ISSUER`                 | 浏览器和 API/Worker 均可访问的 New API 来源     |
+| 变量                                              | 含义                                                                                                                          |
+| ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `S3_ENDPOINT`                                     | `https://s3.oss-cn-hongkong.aliyuncs.com`，可访问 OSS 香港内网的服务也可用 `https://s3.oss-cn-hongkong-internal.aliyuncs.com` |
+| `S3_BUCKET`                                       | 已存在的香港 OSS 私有桶                                                                                                       |
+| `S3_ACCESS_KEY`、`S3_SECRET_KEY`                  | API 上传与 Worker 归档使用的主桶写入和清理权限                                                                                |
+| `OSS_VIDEO_READ_KEY`、`OSS_VIDEO_READ_SECRET`     | API 读取主桶、核对对象和签发短期 GET 所用的凭据。启用地区副本时按需授予对应副本读取与清理权限                                 |
+| `OSS_PRIMARY_READ_KEY`、`OSS_PRIMARY_READ_SECRET` | Compose 仅将这组独立主桶读凭据传给 Worker，用于读取冻结素材                                                                   |
+| `NEW_API_ISSUER`                                  | 浏览器和 API、Worker 均可访问的 New API 来源                                                                                  |
 
-`S3_REGION=auto`；R2 所需的 AWS 附加校验和选项由运行配置设置为 `WHEN_REQUIRED`。上传与下载经 API，不能把长期 R2 密钥交给浏览器。bucket 必须预先创建，启动不会修改 Cloudflare 账户或设置。
+Docker 固定使用 `S3_REGION=cn-hongkong`，并设置 S3 兼容校验和选项为 `WHEN_REQUIRED`。上传经 API 代理。下载默认 `S3_DOWNLOAD_MODE=direct`，API 核对账号与固定版本后签发香港 OSS 公网短期 GET 地址，即使服务端走内网端点也是如此。`S3_DOWNLOAD_MODE=proxy` 关闭通用主桶签发。单次访问可传 `mode: "proxy"` 强制本站代理。长期 RAM 凭据只在服务端使用。直连需要为实际画布 HTTPS 来源配置桶 CORS，允许 GET、HEAD、Range 和 If-Range，并暴露 Content-Range、Content-Length、Content-Disposition、ETag 和 Accept-Ranges。
+
+新对象按媒体类型写到 `S3_KEY_PREFIX`（默认 `assets`）下的 `picture/`、`video/`、`audio/` 等目录，新派生文件使用对应原件的 `.derivatives/` 旁路目录。历史资源仍按数据库登记的对象键读取。切换主桶前须确保目标桶可按原键读取既有原件和派生文件。
 
 ### 生成资源保留期
 
@@ -56,15 +60,16 @@ Canvas 不维护钱包、报价、预估费用或金额账本，也不按模型�
 
 ### 手动上传与服务器磁盘
 
-Compose 默认启用 `UPLOAD_LOCAL_FIRST=true`，使用代理上传和独立命名卷 `local_uploads`。API 以读写方式挂载，Worker 以只读方式挂载。两者的 `UPLOAD_LOCAL_ROOT` 均为 `/var/lib/canvas-uploads`。当前支持同一主机、单 API 实例和支持硬链接的持久卷。非 Compose 环境默认保持原有行为，启用时需要显式设置上述两个变量、`S3_UPLOAD_MODE=proxy` 及 R2 配置，并确保两个服务能看到同一卷。
+Compose 默认启用 `UPLOAD_LOCAL_FIRST=true`，使用代理上传和独立命名卷 `local_uploads`。API 以读写方式挂载，Worker 以只读方式挂载。两者的 `UPLOAD_LOCAL_ROOT` 均为 `/var/lib/canvas-uploads`。当前支持同一主机、单 API 实例和支持硬链接的持久卷。非 Compose 环境启用时要显式设置上述两个变量、`S3_UPLOAD_MODE=proxy` 及香港 OSS 配置，并确保两个服务能看到同一卷。
 
 - 已登录用户打开画布时，若 API 启用了本地优先上传，画布响应会带上 `imageUploadMode: "project-multipart"`。Web 通过一次 `POST /v1/assets/uploads/project/:projectId` 发送单张图片（FormData 的 `file` 字段），省去浏览器预读、计算摘要和创建上传会话。未声明此能力的服务以及其他文件类型沿用分阶段上传。失败不会自动切换协议重发。
 - API 校验项目归属、文件类型和大小，计算 SHA-256，将文件与待归档记录持久化到卷，提交资产和固定版本后返回。常见静态 PNG、JPEG 和 WebP 直接从文件头读取尺寸，无法可靠识别时回退到已配置的 ffprobe。原件此时即可预览、分享、下载和引用，无需等待远端归档和缩略图生成。
 - 画布选图或拖入后先显示临时预览。每个文件经服务器确认就按预留位置加入画布，可立即连线。符合缓存条件的图片（单张不超过 8 MiB）优先复用本地文件显示，临时地址不写入项目。批量上传最多同时传输两个文件，在途合计不超过 512 MiB，传输中仍可继续选择文件。同批节点保留选择顺序，期间没有其他编辑时可一次撤销。失败文件不生成节点。
-- API 后台任务生成缩略图、视频封面或音频波形，并将原件按原有对象键写入私有 R2。原件先核对数据库中的 SHA-256，R2 单次 PUT 使用 Content-MD5 和 HEAD 长度、ETag 复核。重启时重新扫描 `pending/`，同键已核验的对象无需再次上传。R2 不可用时保留本地原件并退避重试，最长间隔 15 分钟。预览解码失败不会阻止原件归档。
-- API 和 Worker 优先读取卷中对应固定版本的文件。本地命中时下载和供应商 URL 使用本站签名路径，远程模型仍需要可公网访问的 HTTPS 站点。验证归档成功后继续保留本地缓存 24 小时，随后定期回收。缓存缺失时回退 R2。生成结果、既有 R2 素材及已签出的直传会话保持原流程。
+- 分阶段上传先创建会话，再上传内容并调用 `POST /v1/assets/uploads/complete`。API 核对会话归属、项目、文件类型、长度与 SHA-256，完成资产和版本提交后确认上传。
+- API 后台任务生成缩略图、视频封面或音频波形，并按已登记的对象键归档到香港 OSS。归档先核对原件的 SHA-256，单次 PUT 使用 Content-MD5，再通过 HEAD 核对长度和 ETag。重启后重新扫描 `pending/`，复用同键且已核验的对象。OSS 不可用时保留本地原件并退避重试，最长间隔 15 分钟。预览解码失败不阻止原件归档。
+- API 和 Worker 优先读取卷中对应固定版本的文件。本地命中时通过本站访问。确认 OSS 归档成功后，本地缓存继续保留 24 小时，随后定期回收。本地缓存缺失时按固定版本读取香港 OSS。
 - 上线前确认卷可写、磁盘可用空间和备份策略。监控卷占用、`pending/` 中任务的数量与最早时间，以及 API 日志中的 `upload_archive_pending`、`upload_scan_failed` 和 `upload_cache_sweep_failed`。磁盘满时上传返回 507。未归档文件只有卷上的副本，须将该卷与数据库一起备份，不能随容器重建而删除。每套数据库、桶和对象前缀应独占自己的上传卷。
-- 停用时在部署环境设置 `UPLOAD_LOCAL_FIRST=false` 并更新 API。新上传恢复原路径，现有会话和待归档任务继续使用卷。回退到不支持本地卷的版本前，确认没有进行中的本地上传、`pending/` 已清空且 R2 可以读取原件。保留命名卷。本次变更不需要数据库迁移。
+- 停用时在部署环境设置 `UPLOAD_LOCAL_FIRST=false` 并更新 API。新上传走分阶段路径，现有会话和待归档任务继续使用卷。回退到不支持本地卷的版本前，确认没有进行中的本地上传、`pending/` 已清空且香港 OSS 可以读取原件。保留命名卷。
 
 ### 账号与站点
 
@@ -125,27 +130,45 @@ docker compose --env-file .env.compose --profile server build
 docker compose --env-file .env.compose --profile server up -d --no-build --wait
 ```
 
-New API 回调应匹配公网 HTTPS 来源。供应商媒体引用通过本站短时签名 API 读取 R2 冻结版本，公网网关须支持 GET / HEAD / Range，并隐藏日志中的签名参数；不要求公开 bucket。localhost 素材不能直接供远端供应商读取。
+New API 回调应匹配公网 HTTPS 来源。`S3_PROVIDER_ENDPOINT` 留空，供应商通过本站短期签名 API 读取冻结版本，无需开放私有桶。公网网关须支持 GET、HEAD 和 Range，隐藏日志中的签名参数。远端供应商需要可访问的 `CANVAS_WEB_URL`。
 
-### 可选香港 OSS 视频副本
+### 可选 OSS 地区副本
 
-两个 Compose 样例均默认设置 `OSS_VIDEO_ENABLED=false`，使用私有桶 `canvas-media-hk-120928` 作为 `OSS_VIDEO_BUCKET`，四个凭据字段留空。启用时，在部署使用的私有 `.env.compose` 中设置 `OSS_VIDEO_ENABLED=true`，并分别填写 API 的 `OSS_VIDEO_READ_KEY`、`OSS_VIDEO_READ_SECRET` 与 Worker 的 `OSS_VIDEO_WRITE_KEY`、`OSS_VIDEO_WRITE_SECRET`。
-
-R2 继续作为主存储，保留现有 `S3_*` 和 New API 配置。桶权限、可信地区请求头、验收与回退步骤见 [香港 OSS 视频副本](docs/video-mirror.md)。
+香港和杭州副本默认关闭，启用时使用与主桶不同的私有桶。副本写入和清理未提交对象使用仅传给 Worker 的 `OSS_VIDEO_WRITE_KEY`、`OSS_VIDEO_WRITE_SECRET`。API 仍使用独立读凭据。桶权限、选路和停用步骤见 [OSS 生成原件副本](docs/video-mirror.md)。
 
 ### 资源回显
 
-生成视频的播放与下载使用固定版本。画布先取封面，默认播放原画。授权后先查本页缓存和浏览器 IndexedDB，未命中再读取网络。符合条件的首版原画优先走上游 CDN，过期或无法使用时走地区副本或自有存储。已有轻量版时可手动切换。上传视频和复刻来源沿用原来的预览策略。R2 仍为主存储，归档成功条件不变。
+#### 视频先看，后台保存
+
+上游提供可独立读取的视频直链时，Worker 校验公网地址、HTTPS 响应和视频类型，写入首个非空数据块后发布加密的临时播放票据，继续用同一条流归档。画布中可见的视频节点向 `POST /v1/runs/:runId/video-preview` 申请播放地址，仅项目所有者在当前归档尝试中可以获取。点击“提前播放”后浏览器从上游取片。即使用户关闭画布，Worker 仍会继续保存。没有合格直链、浏览器不支持或临时播放失败时，等待正常归档，不向浏览器转交 New API 请求头。
+
+`newapi-video-v1` 查询存在 `video_access` 时，仅使用同时出现在原响应中且符合校验的 `direct` 地址。收到 `proxy`、提示无效或直链过期时，Worker 走当前任务的鉴权 `/content`。旧查询缺少该字段时沿用原解析。
+
+临时预览不生成素材版本，不写入画布或原画缓存。普通临时票据最长 2 分钟，有可识别截止时间的签名视频最长 30 分钟，上游更早到期时以该时间为准。只有私有主存储和素材记录写入成功后，才可按正式版本下载、分享或复用。归档完成不会主动切断正在播放的临时视频。临时授权到期、退出或切换账号会停止预览。
+
+Worker 和 API 的 `RESULT_CDN_HOSTS` 均留空时，所有插件共用公网 HTTPS 直链检查，无需逐个登记域名。配置逗号分隔的精确主机名可限定来源，填 `off` 可关闭上游授权。两端设置应一致。更新 Worker、API 和 Web 后对新任务生效。上游只返回任务编号或需要 New API 鉴权的内容地址时，画布仍等待归档。
+
+临时预览支持纯路径、常见媒体参数、`sig`、`sign`、`signature` 和 S3 SigV4 GET。SigV4 的签名头限 `host`，可附带合规的 `response-content-disposition`、`x-id=GetObject`。上游在读取时验证签名。拒绝过期、重复参数、未知参数、登录凭据及私有存储地址。不要记录或转发签名链接。画布停止授权后，已经拿到原链接的人仍可能在上游到期前访问视频。
+
+新版 Service Worker 从头播放临时视频时使用浏览器原生播放器，不要求上游向页面脚本开放跨域读取。跳到尚未缓冲的位置需要上游支持跨域分段读取，否则可能需要等待正式归档。请求不携带 Cookie、授权头或来源页。旧页面可能需要关闭站点标签页后重新打开。此路径只供临时播放使用。上游提供对象存储地址并不保证已命中 CDN 缓存。
+
+#### 已归档素材
+
+在单 API 实例内，Web 为登录用户从本站下载视频原件的 GET 请求添加 `X-Canvas-Download: 1`。按开始传输的顺序，前两个活跃账号不设应用层速率上限。同一账号只占一个位置，最后一条下载流结束或断开后，后续账号按顺序自动提速。其余账号立即开始传输，平分合计带宽上限，每个账号的多路下载共享该账号的额度。
+
+默认单账号上限 `VIDEO_DOWNLOAD_SLOW_BPS=524288`（512 KiB/s），低速账号合计上限 `VIDEO_DOWNLOAD_POOL_BPS=4194304`（4 MiB/s），单位均为字节每秒。API 使用正整数，超过 100 MiB/s 或配置无效时回到默认值。设置 `VIDEO_DOWNLOAD_LIMIT_ENABLED=false` 并更新 API 可关闭调度。上述设置不影响播放、缓存命中、外部 CDN 和对象存储直连。未携带标记的旧客户端沿用原行为。此机制不预留物理带宽，多实例之间也不会共享名额。
+
+生成视频的播放与下载使用固定版本。画布先取封面，点击播放时优先请求同版轻量预览。轻量预览缺失或无法播放时可读同版原画，支持手动切换画质。原画授权后可先查本页缓存和浏览器 IndexedDB，未命中再走合格的上游直链或香港 OSS。下载始终使用同版原件，可复用已授权的完整缓存。直连失败时由本站鉴权读取同版资源。
 
 - 生成视频节点进入视口时，页面可以提前启动视频转发和打开本地缓存库。鼠标在播放或放大按钮停留 180 毫秒，或键盘聚焦后停留同样时间，才预先申请同版授权。点击前不读取视频正文。点击后复用授权，节点显示加载状态，直到开始播放。
 - 上游视频播放请求等待响应头和首个数据块的总时限为 2.5 秒，播放中请求下一块的等待时限为 5 秒。上游下载请求等首个数据块最多 3 秒，此后空闲超时为 15 秒。超时中止上游读取，回退到本站同版资源。浏览器性能面板中的 `canvas.video.click-to-playing` 记录节点最近一次点击到触发 `playing` 事件的耗时。
 
 - Compose 使用独立命名卷 `result_media_cache`。Worker 读写，API 只读，现有上传卷权限不变。非 Compose 部署需要给两端设置相同的 `RESULT_MEDIA_CACHE_ROOT` 绝对路径并挂载同一专用目录。未设置则禁用此卷及其 CDN 票据。只支持单 Worker 写入。无需迁移或回填历史素材。
-- Worker 复用已归档的图片和视频原件、缩略图、封面及轻量预览。缓存单文件最多 256 MiB，总量最多 2 GiB，按写入时间淘汰，最多保留 12 小时。后台清理间隔 5 分钟，读侧到期即失效。缓存丢失、已满或写入失败不影响归档。该卷不可替代 R2 备份。
-- 上游视频仅在 Worker 完成公网校验和匿名 HTTPS 下载后才有资格直连。新加密票据绑定资产、首版和原件摘要，在共享卷的 `tickets/` 目录独立保存，最多 16,384 份、每份最多 16 KiB。优先清理过期票据，再按写入顺序淘汰。API 兼容原位置的 v1 票据，旧票据仍按原期限失效。只有重新归档的结果才会产生新票据。已发出的外部链接仍由上游控制，Canvas 无法撤销。不要记录或转发这些地址。
-- Worker 和 API 的 `RESULT_CDN_HOSTS` 需一致。留空时允许通过检查的纯路径地址（保守保留 12 小时）和只带可识别有效期的链接。新票据按上游声明的最早有效期截止，重播不续期。填写逗号分隔的精确主机名后，只允许这些主机，可接受有明确期限的 `sign` 或 `signature`，且无查询参数的纯路径不再设本地时间上限。只加入确认允许长期直连、同一地址内容不可变的可信 CDN。填 `off` 关闭上游授权。需要凭据、内部改写、携带未知参数的来源仍使用自有存储。
-- CDN 需要支持浏览器匿名跨域 GET、Range 和 Content-Range 响应头。无法读取时客户端回退本站同版资源。播放和下载在当前页面共享最近 128 个失败地址，遇到 403、404、410 跳过该地址，暂时网络错误冷却 60 秒。新地址可直接使用，刷新或切换账号后重新判断。本站拒绝授权时停止。
-- `POST /v1/assets/:assetId/access-url` 指定 `version` 申请原画，合格的首版原画返回 `source: "upstream"`。同版存在轻量预览描述时还会返回 `previewAvailable: true`，用户选择轻量时再传 `playback: "preview"`。使用 `mode: "proxy"` 可强制本站代理。授权到期取现有短期授权时限和上游票据期限中较早者。浏览器仅向本站发送会话凭据。
+- Worker 复用已归档的图片和视频原件、缩略图、封面及轻量预览。缓存单文件最多 256 MiB，总量最多 2 GiB，按写入时间淘汰，最多保留 12 小时。后台清理间隔 5 分钟，读侧到期即失效。缓存丢失、已满或写入失败不影响归档。主桶仍须单独备份。
+- 归档完成后，Worker 将合格直链的加密票据绑定到素材、首版和原件摘要，与临时票据一起保存在共享卷的 `tickets/` 目录，最多 16,384 份、每份最多 16 KiB。优先清理过期票据，再按写入顺序淘汰。API 兼容原位置的 v1 票据，旧票据仍按原期限失效且不支持 SigV4。历史素材不会自动补发。不要记录或转发这些地址。
+- 正式素材在 `RESULT_CDN_HOSTS` 留空时支持通过检查的纯路径地址（保留 12 小时）、只有有效期参数的直链及合规的 SigV4 直链。新票据以上游最早有效期为准，重播不续期。配置名单后只允许列出的主机，还可接受有明确期限的 `sign` 或 `signature`，且无查询参数的纯路径不再设本地时间上限。仅把允许长期直连且同一地址内容不可变的可信 CDN 加入名单。只符合临时预览条件的地址不会用于正式素材授权。
+- 正式素材的上游播放、缓存和下载需要 CDN 支持浏览器匿名跨域 GET、Range 和 Content-Range 响应头。无法读取时客户端回退本站同版资源。播放和下载在当前页面共享最近 128 个失败地址，遇到 403、404、410 跳过该地址，暂时网络错误冷却 60 秒。新地址可直接使用，刷新或切换账号后重新判断。本站拒绝授权时停止。
+- `POST /v1/assets/:assetId/access-url` 指定 `version`，传 `playback: "preview"` 请求轻量版，省略则申请原件。合格的上游首版原件返回 `source: "upstream"`。使用 `mode: "proxy"` 可为本次访问强制本站代理。授权到期取本站授权时限和上游票据期限中较早者。浏览器仅向本站发送会话凭据。
 - 同源 HTTPS 或 localhost 下，浏览器按需注册 `/canvas-video.js`，仅处理本站 `/_canvas-video/` 下的随机视频入口。播放器与缓存共享一次读取，连续分段收齐后才可复用。本页复用缓存目标总量 256 MiB。较大的原画通过浏览器 Blob 分块暂存，每页一次最多组装一份，完成后直接写磁盘。轻量版与原画隔离。下载先重新授权，可复用完整原画，未命中时显示已收字节或进度，接收完毕后由浏览器保存。禁用 Service Worker 或不支持可转移流时仍支持原有播放路径。
 - 浏览器将完整原画保存在单独的 IndexedDB 库 `multimodal-canvas-video-cache`，刷新后重新授权可复用。新写入不按时间过期，旧记录保留原期限。单片最多 512 MiB，桌面最多 10 GiB、移动设备最多 2 GiB。能获取配额时扣除同源其他占用，另预留配额的 10%（最多 1 GiB）。优先淘汰最久未使用的视频。浏览器也可能回收站点存储，存储不可用或原件超限时仍可播放。
 - 在“设置 → 视频缓存”查看本机用量和当前上限，或单独清理本机视频缓存。缓存键按账号、角色、接口、固定版本和画质隔离，存储键摘要及视频数据，不保存临时地址。换号和退出时清理视频缓存，画布草稿独立保存。
@@ -155,7 +178,7 @@ R2 继续作为主存储，保留现有 `S3_*` 和 New API 配置。桶权限、
 
 资源预览默认居中且最大不超过视口宽高的四分之三。图片保持完整比例，大图只缩小到可用区域，小图不自动放大；节点右下角预览入口不会改变节点外框尺寸。
 
-原文件与固定版本内容接口支持 GET / HEAD 和单段 `Range`，返回实际长度及 `Accept-Ranges: bytes`；范围读取返回 206，非法或多段范围返回 416。R2 内容按需流式读取，HEAD 不下载完整对象。`POST /v1/assets/:assetId/access-url` 可传 `mode: "proxy"` 强制使用短期签名代理，省略时仍遵循部署下载方式；所有权和冻结版本校验保持生效。
+原文件与固定版本内容接口支持 GET、HEAD 和单段 `Range`，返回实际长度及 `Accept-Ranges: bytes`。范围读取返回 206，非法或多段范围返回 416。API 按需流式读取香港 OSS 对象，HEAD 只查询元数据。
 
 ### 视频任务取消与取回
 
@@ -182,7 +205,7 @@ pnpm build
 pnpm exec turbo run dev --parallel --env-mode=loose
 ```
 
-先安全注入 `.env.example` 所列环境变量。开发入口不自动加载根 `.env`；`--env-mode=loose` 只透传进程已有变量，不启动数据库、Redis 或 R2。`pnpm db:generate` 不迁移数据库。开发 API 默认 3000、Web 默认 5173，单独启动 Web 使用 `pnpm --filter @multimodal-canvas/web dev`。
+先安全注入 `.env.example` 所列环境变量。开发入口不自动加载根 `.env`。`--env-mode=loose` 只透传进程已有变量，数据库、Redis 和香港 OSS 需自行准备。`pnpm db:generate` 不迁移数据库。开发 API 默认 3000、Web 默认 5173，单独启动 Web 使用 `pnpm --filter @multimodal-canvas/web dev`。
 
 常规检查：
 
@@ -195,13 +218,14 @@ pnpm build:runtime
 git diff --check
 ```
 
-Docker 入口与配置另做 Compose 渲染、Node 测试和脚本语法检查。设施集成只用明确的 `TEST_DATABASE_URL`、`TEST_REDIS_URL` 和测试专属 R2 bucket/prefix，不对生产对象执行测试清理。没有真实 R2 / New API 的测试结果，不能称为这些环境已验收。
+Docker 入口与配置另做 Compose 渲染、Node 测试和脚本语法检查。设施集成只用明确的 `TEST_DATABASE_URL`、`TEST_REDIS_URL` 和测试专属 OSS 桶或前缀。真实 OSS 和 New API 的连通性、权限与读写需要在对应部署环境另行验收。
 
 ## 数据、更新与回退
 
 - `.env*`、密钥、上传素材、`.data` 和本地验收文件不进入 Git。
-- 本轮重配不会停止旧容器，也不会删除 PostgreSQL、Redis、对象存储或密钥卷，不会迁移 R2 对象。旧素材必须先确认导入或备份方案，不能用删除旧卷代替迁移。
-- 更新前记录提交和镜像，停止写入并一致备份数据库、Redis、上传卷 `local_uploads`、R2 对象与加密密钥。密钥丢失后不能仅靠数据库恢复凭据。
+- 切换主存储前单独规划对象复制和回退。按数据库登记的键核对目标桶中的原件及派生文件，并抽查长度、内容摘要和固定版本读取，确认可用后再切换。
+- 更新前记录提交和镜像，停止写入并一致备份数据库、Redis、上传卷 `local_uploads`、主桶对象与加密密钥。数据库和应用加密密钥须成对保留。
+- `ASSET_ORPHAN_PRUNE_ENABLED` 默认关闭。只允许在单一数据库独占其活动对象前缀、且已核实恢复方案时启用。备份放在独立桶或活动 `S3_KEY_PREFIX` 之外的隔离前缀，禁止把隔离备份放进应用回收或生命周期删除的范围。
 - 保留已发布 `prisma/migrations`。当前 Prisma Client 不包含旧费用字段和金额账本；既有数据库中的历史表/列保留，不自动执行 DROP。未来创建迁移时必须核对差异，不能让自动生成的迁移悄悄删除旧记录。
 - Git 回退只能恢复源码与配置，不能撤销数据库迁移、恢复对象或更换过的密钥。回退应用前先核对数据兼容性，不运行 `down -v` 或 volume prune。
 - 旧部署文档、验收检查点和方案已从工作区移除；历史记录可用 `git show 43d86c2:<path>` 查看，不代表当前部署能力。

@@ -133,14 +133,14 @@ export class UploadArchiver {
     const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(30 * 60_000)]);
     // 归档与生成预览可并行，但必须等两个操作均结束后再允许同一任务重试。
     const [original, generated] = await Promise.allSettled([
-      remote.archiveUpload(job.key, content, signal),
+      remote.archiveUpload(job.key, content, signal, asset.mimeType),
       previewTask,
     ]);
     const preview = generated.status === 'fulfilled' ? generated.value : undefined;
     let archived = original.status === 'fulfilled' && generated.status === 'fulfilled';
     if (archived && preview) {
       try {
-        await remote.archiveUpload(preview.key, preview.content, signal);
+        await remote.archiveUpload(preview.key, preview.content, signal, preview.mimeType);
       } catch {
         archived = false;
       }
@@ -174,10 +174,17 @@ export class UploadArchiver {
     const key = job.key + '.derivatives/' + kind;
     const metadata = record(rawMetadata);
     const derivatives = record(metadata.derivatives);
-    const digest = record(derivatives[kind]).sha256;
+    const stored = record(derivatives[kind]);
+    const digest = stored.sha256;
     if (digest) {
       const content = await volume.objects.get(key);
-      if (content && sha256(content) === digest) return { key, content };
+      if (content && sha256(content) === digest) {
+        return {
+          key,
+          content,
+          mimeType: typeof stored.mimeType === 'string' ? stored.mimeType : undefined,
+        };
+      }
     }
     if (!generator) return;
     // 编解码失败只影响可重建的预览，绝不能阻止原件归档。
@@ -205,6 +212,6 @@ export class UploadArchiver {
       },
     });
     if (!changed.count) throw new Error('asset changed during preview generation');
-    return { key, content: derivative.content };
+    return { key, content: derivative.content, mimeType: derivative.mimeType };
   }
 }

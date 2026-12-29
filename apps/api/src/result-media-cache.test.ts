@@ -73,6 +73,29 @@ async function writeTicket(
   );
 }
 
+function signedVideoUrl(base: string, signedAt = Date.now() - 10_000, lifetime = 86500) {
+  const date = new Date(signedAt)
+    .toISOString()
+    .replace(/[-:]/g, '')
+    .replace(/\.\d+Z$/, 'Z');
+  return (
+    base +
+    '?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=' +
+    'ab'.repeat(16) +
+    '%2F' +
+    date.slice(0, 8) +
+    '%2Fauto%2Fs3%2Faws4_request' +
+    '&X-Amz-Date=' +
+    date +
+    '&X-Amz-Expires=' +
+    lifetime +
+    '&X-Amz-SignedHeaders=host' +
+    '&X-Amz-Signature=' +
+    'c'.repeat(64) +
+    '&response-content-disposition=inline%3B%20filename%3D%22clip.mp4%22'
+  );
+}
+
 function authorization(id = ownerId) {
   return {
     authorization: `Bearer ${signHs256Jwt({ sub: id, exp: Math.floor(Date.now() / 1000) + 3600 }, jwtSecret)}`,
@@ -250,7 +273,7 @@ async function runPreviewFixture() {
     .mockImplementation(async (id) => (id === runId ? structuredClone(run) : undefined));
   const cache = new ResultMediaCache(root, {
     keyring,
-    environment: { RESULT_CDN_HOSTS: 'media.example.com' },
+    environment: {},
   });
   const application = buildApp({
     logger: false,
@@ -290,6 +313,70 @@ async function runPreviewFixture() {
 }
 
 describe('archiving run video preview', () => {
+  it('accepts common temporary signatures without host registration and filters credentials', async () => {
+    const { issue, writeRunTicket } = await runPreviewFixture();
+    const expiry = Date.now() + 30_000;
+    for (const name of ['sign', 'Signature', 'sig']) {
+      const url =
+        'https://' +
+        name.toLowerCase() +
+        '.example.com/clip.mp4?' +
+        name +
+        '=fixture%2Bvalue&expires=' +
+        expiry +
+        '&quality=hd';
+      await writeRunTicket({ url });
+      expect((await issue()).json()).toEqual({
+        source: 'upstream',
+        url,
+        expiresAt: new Date(expiry).toISOString(),
+      });
+    }
+    for (const query of [
+      'sig=x&session=y',
+      'sig=x&api_key=y',
+      'sig=x&authorization=y',
+      'sig=x&access_token=y',
+      'sig=x&cookie=y',
+      'sig=x&sign=y',
+      'sig=x&expires=1000000000',
+      'sig=x&X-Amz-Signature=x',
+      'sig=x&sig=y',
+      'sig=x&expires=invalid',
+      'token=x',
+      'unknown=x',
+    ]) {
+      await writeRunTicket({ url: upstreamUrl + '?' + query });
+      expect((await issue()).statusCode).toBe(404);
+    }
+  });
+
+  it('grants an exact S3-style URL after two minutes and bounds it by both deadlines', async () => {
+    const { issue, writeRunTicket } = await runPreviewFixture();
+    const signedAt = Math.floor(Date.now() / 1000) * 1000 - 360_000;
+    const createdAt = signedAt + 10_000;
+    const expiresAt = createdAt + 1_800_000;
+    const url = signedVideoUrl(upstreamUrl, signedAt, 420);
+    await writeRunTicket({ url, createdAt, expiresAt });
+    const allowed = await issue();
+    expect(allowed.headers['cache-control']).toBe('private, no-store');
+    expect(allowed.json()).toEqual({
+      source: 'upstream',
+      url,
+      expiresAt: new Date(signedAt + 420_000).toISOString(),
+    });
+    expect((await issue(authorization(otherOwnerId))).statusCode).toBe(404);
+    for (const overrides of [
+      { url: signedVideoUrl(upstreamUrl, signedAt, 300) },
+      { url: url + '&X-Amz-Security-Token=synthetic' },
+      { url: url.replace('media.example.com', 'media.internal') },
+      { expiresAt: expiresAt + 1 },
+    ]) {
+      await writeRunTicket({ url, createdAt, expiresAt, ...overrides });
+      expect((await issue()).statusCode).toBe(404);
+    }
+  });
+
   it('issues only for the signed-in project owner before an asset exists', async () => {
     const { application, issue, writeRunTicket, run, runPath } = await runPreviewFixture();
     const expiredOrMissing = await issue();
@@ -523,7 +610,7 @@ describe('result media cache', () => {
       url: nativeUrl,
       previewAvailable: true,
     });
-    expect(head).not.toHaveBeenCalled();
+    expect(head).toHaveBeenCalledExactlyOnceWith(key, undefined);
   });
 
   it('stops before a version lookup on an ownership conflict', async () => {
@@ -665,6 +752,35 @@ describe('result media cache', () => {
       source: 'upstream',
       expiresAt: new Date(shortExpiry).toISOString(),
     });
+  });
+
+  it('limits presigned asset access to verified v2 tickets and falls back on mismatch', async () => {
+    const { issue } = await fixture();
+    const url = signedVideoUrl(upstreamUrl);
+    await writeTicket({ url });
+    expect((await issue({ version: 1 })).json()).toMatchObject({ url: nativeUrl });
+    const other = 'https://second.example.com/output.mp4';
+    await writeTicket({ url: other }, 'v2');
+    expect((await issue({ version: 1 })).json()).toMatchObject({ url: other, source: 'upstream' });
+    const otherSigned = signedVideoUrl(other) + '&x-id=GetObject';
+    await writeTicket({ url: otherSigned }, 'v2');
+    expect((await issue({ version: 1 })).json()).toMatchObject({
+      url: otherSigned,
+      source: 'upstream',
+    });
+    await writeTicket({ url }, 'v2');
+    expect((await issue({ version: 1 })).json()).toMatchObject({ url, source: 'upstream' });
+    for (const environment of [
+      { RESULT_CDN_HOSTS: 'off' },
+      { RESULT_CDN_HOSTS: 'other.example.com' },
+      { S3_ENDPOINT: upstreamUrl },
+      { NEW_API_ISSUER: upstreamUrl },
+    ]) {
+      const cache = new ResultMediaCache(root, { keyring, environment });
+      expect(await cache.upstreamVideo(assetId, async () => sha256(original))).toBeUndefined();
+    }
+    await writeTicket({ url, sha256: sha256('different') }, 'v2');
+    expect((await issue({ version: 1 })).json()).toMatchObject({ url: nativeUrl });
   });
 
   it('accepts an unlimited plain URL only for an explicitly allowed host', async () => {

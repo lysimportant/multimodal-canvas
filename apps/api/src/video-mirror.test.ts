@@ -2,7 +2,11 @@ import { PassThrough, Readable } from 'node:stream';
 import { buffer } from 'node:stream/consumers';
 import { S3Client } from '@aws-sdk/client-s3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createChinaMediaMirror, createVideoMirror } from './video-mirror';
+import {
+  createChinaMediaMirror,
+  createHongKongPrimaryReader,
+  createVideoMirror,
+} from './video-mirror';
 
 const id = '123e4567-e89b-42d3-a456-426614174000';
 const digest = 'd'.repeat(64);
@@ -16,7 +20,24 @@ const env = {
   OSS_VIDEO_READ_SECRET: 'synthetic',
 };
 
-describe('香港 OSS 私有视频', () => {
+describe('香港 OSS 私有媒体', () => {
+  it('主桶使用固定公网域名签名，不暴露副本清理能力', async () => {
+    vi.spyOn(S3Client.prototype, 'send').mockResolvedValue({
+      ContentType: 'video/mp4',
+      ContentLength: 42,
+    } as never);
+    const reader = createHongKongPrimaryReader({
+      ...env,
+      S3_REGION: 'cn-hongkong',
+      OSS_VIDEO_ENABLED: 'false',
+    });
+    expect(reader.primary).toBe(true);
+    expect(reader).not.toHaveProperty('delete');
+    const url = new URL((await reader.sign(id, digest, 42, 120))!);
+    expect(url.hostname).toBe('fixture-primary.s3.oss-cn-hongkong.aliyuncs.com');
+    expect(url.pathname).toBe(`/${key}`);
+    expect(() => createHongKongPrimaryReader(env)).toThrow('区域');
+  });
   afterEach(() => vi.restoreAllMocks());
   it('仅检查元数据，签名绑定香港桶、原始版本和有效期，不获取正文', async () => {
     const send = vi
@@ -30,6 +51,33 @@ describe('香港 OSS 私有视频', () => {
     expect(send).toHaveBeenCalledTimes(1);
     expect(send.mock.calls[0][0].constructor.name).toBe('HeadObjectCommand');
     expect(await mirror.sign(id, digest, 41, 120)).toBeUndefined();
+  });
+  it('为安全图片类型复用现有私有桶、原件键和只读元数据检查', async () => {
+    const send = vi
+      .spyOn(S3Client.prototype, 'send')
+      .mockResolvedValue({ ContentType: 'Image/WebP; charset=binary', ContentLength: 42 } as never);
+    const mirror = createVideoMirror(env)!;
+
+    const url = new URL((await mirror.sign(id, digest, 42, 120, 'image/webp'))!);
+    expect(url.hostname).toBe('fixture-hk.s3.oss-cn-hongkong.aliyuncs.com');
+    expect(url.pathname).toBe(`/${key}`);
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][0].constructor.name).toBe('HeadObjectCommand');
+  });
+  it('拒绝危险类型、元数据不匹配和无效大小', async () => {
+    const send = vi.spyOn(S3Client.prototype, 'send');
+    const mirror = createVideoMirror(env)!;
+    await expect(mirror.sign(id, digest, 42, 120, 'image/svg+xml')).resolves.toBeUndefined();
+    await expect(mirror.sign(id, digest, 0, 120, 'image/png')).resolves.toBeUndefined();
+    expect(send).not.toHaveBeenCalled();
+    send
+      .mockResolvedValueOnce({ ContentType: 'image/png', ContentLength: 41 } as never)
+      .mockResolvedValueOnce({ ContentType: 'image/jpeg', ContentLength: 42 } as never)
+      .mockResolvedValueOnce({ ContentType: 'image/svg+xml', ContentLength: 42 } as never);
+    for (let i = 0; i < 3; i++) {
+      await expect(mirror.sign(id, digest, 42, 120, 'image/png')).resolves.toBeUndefined();
+    }
+    expect(send).toHaveBeenCalledTimes(3);
   });
   it('仅清理当前前缀的副本，不动预览和其他环境的对象', async () => {
     const send = vi.spyOn(S3Client.prototype, 'send').mockResolvedValue({} as never);

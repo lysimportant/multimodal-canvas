@@ -11,11 +11,19 @@ import { registerCanvasAgentRoutes, isAgentRequestAllowed } from './canvas-agent
 import { registerAgentBridgeRoutes, closeAllBridgeConnections } from './agent-bridge-routes';
 import { AssetThumbnailService, sendAssetThumbnail } from './asset-thumbnails';
 import type { ResultMediaCache } from './result-media-cache';
+import { VideoDownloadLimiter } from './video-download-limiter';
+import { hongKongMirrorImageMimeType } from './video-mirror';
+import { Readable } from 'node:stream';
 import multipart from '@fastify/multipart';
 import cors from '@fastify/cors';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createProviderAssetUrlSignerFromEnvironment } from '@multimodal-canvas/credential-crypto';
+import {
+  parseVideoProgress,
+  videoProgressSnapshot,
+  type VideoProgress,
+} from '@multimodal-canvas/providers';
 
 import {
   createAssetAccessToken,
@@ -494,6 +502,8 @@ type PublicRunFields = {
   targetNodeId: string;
   status: RunRecord['status'];
   progress: number;
+  /** 当前目标视频的最新上游回执，独立于工作流总进度。 */
+  videoProgress?: VideoProgress;
   attempt: number;
   provider: string;
   modelAlias: string;
@@ -1620,6 +1630,24 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   const sseRateLimitPerMinute = parsePositiveInt(process.env.API_SSE_RATE_LIMIT_PER_MINUTE) ?? 30;
   const rateLimitWindowMs = 60_000;
   const rateLimiter: RateLimiter = options.rateLimiter ?? new MemoryRateLimiter();
+  const videoDownloads =
+    process.env.VIDEO_DOWNLOAD_LIMIT_ENABLED === 'false'
+      ? undefined
+      : new VideoDownloadLimiter({
+          slowBytesPerSecond: parseByteLimit(process.env.VIDEO_DOWNLOAD_SLOW_BPS, 512 * 1024),
+          slowPoolBytesPerSecond: parseByteLimit(
+            process.env.VIDEO_DOWNLOAD_POOL_BPS,
+            4 * 1024 * 1024,
+          ),
+        });
+  // 仅标记本站主动下载。播放、公开链接和供应商读取不参与账号排队。
+  function videoDownloadFor(request: FastifyRequest) {
+    if (!videoDownloads || request.headers['x-canvas-download'] !== '1' || request.method !== 'GET')
+      return;
+    const principal = requestPrincipals.get(request);
+    if (!principal?.userId || principal.method === 'anonymous') return;
+    return { limiter: videoDownloads, accountId: principal.userId };
+  }
   const sseMaxBytes = parseByteLimit(process.env.API_SSE_MAX_BYTES, DEFAULT_SSE_MAX_BYTES);
   const sseMaxEventBytes = Math.min(
     parseByteLimit(process.env.API_SSE_MAX_EVENT_BYTES, DEFAULT_SSE_MAX_EVENT_BYTES),
@@ -5261,15 +5289,17 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
 
       const expiresIn = result.data.expiresInSeconds ?? 300;
       const expiresAt = Date.now() + expiresIn * 1000;
+      const proxyRequested = result.data.mode === 'proxy';
+      const useNativeUrl = !proxyRequested && s3DownloadMode === 'direct';
       const playback = result.data.playback;
       const playbackVersion = fixedVersion ?? asset.latestVersion;
       let versionRecord: Promise<AssetVersionRecord | undefined> | undefined;
-      const readFixedVersion = () =>
+      const readPlaybackVersion = () =>
         (versionRecord ??= existingVersion
           ? Promise.resolve(existingVersion)
           : assetStore
               .listVersions(asset.id, scope)
-              .then((versions) => versions.find((version) => version.version === fixedVersion)));
+              .then((versions) => versions.find((version) => version.version === playbackVersion)));
       const issue = async (
         url: string,
         quality: 'preview' | 'original' = 'original',
@@ -5277,7 +5307,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       ) => {
         const version =
           quality === 'original' && generatedVideo && fixedVersion !== undefined
-            ? await readFixedVersion().catch(() => undefined)
+            ? await readPlaybackVersion().catch(() => undefined)
             : undefined;
         return reply.header('cache-control', 'private, no-store').send({
           url,
@@ -5294,10 +5324,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           .getVideoPreviewSource?.(asset.id, playbackVersion, scope)
           .catch(() => undefined);
         if (preview) {
-          const direct =
-            s3DownloadMode === 'direct' && result.data.mode !== 'proxy'
-              ? await preview.sign?.(expiresIn).catch(() => undefined)
-              : undefined;
+          const direct = useNativeUrl
+            ? await preview.sign?.(expiresIn).catch(() => undefined)
+            : undefined;
           if (direct) return issue(direct, 'preview');
           const token = createAssetAccessToken(
             {
@@ -5316,60 +5345,91 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       }
       if (
         options.resultMediaCache &&
-        result.data.mode !== 'proxy' &&
+        !proxyRequested &&
         fixedVersion === 1 &&
         !result.data.derivative &&
         generatedVideo
       ) {
-        const upstream = await options.resultMediaCache.upstreamVideo(
-          asset.id,
-          async () => (await readFixedVersion())?.sha256,
-        );
+        const upstream = await options.resultMediaCache
+          .upstreamVideo(asset.id, async () => (await readPlaybackVersion())?.sha256)
+          .catch(() => undefined);
         if (upstream && Math.min(expiresAt, upstream.expiresAt) > Date.now()) {
           return issue(upstream.url, 'original', upstream.expiresAt);
         }
       }
-      const mirrored = chinaOriginal(asset, result.data.version, request.headers['cf-ipcountry']);
-      if (
-        options.chinaMediaMirror &&
-        mirrored &&
-        result.data.mode !== 'proxy' &&
-        !result.data.derivative
-      ) {
+      // 香港主桶的直连按已持久化的版本键签发，区域副本路由适用于其余下载场景。
+      const useMirror =
+        !proxyRequested &&
+        !result.data.derivative &&
+        !(useNativeUrl && options.videoMirror?.primary);
+      const country = request.headers['cf-ipcountry'];
+      const mirrored = useMirror ? chinaOriginal(asset, fixedVersion, country) : undefined;
+      if (options.chinaMediaMirror && mirrored) {
         const url = await options.chinaMediaMirror
           .sign(asset.id, mirrored.digest, asset.sizeBytes, expiresIn, mirrored.type)
           .catch(() => undefined);
         if (url) return issue(url);
       }
+      const hongKongMirror = useMirror ? options.videoMirror : undefined;
+      const hongKongImageMimeType =
+        asset.mediaType === 'image' &&
+        (country === undefined || country === 'CN') &&
+        (hongKongMirror?.primary || asset.metadata?.imageMirror === 'hk-v1')
+          ? hongKongMirrorImageMimeType(asset.mimeType)
+          : undefined;
       if (
-        options.videoMirror &&
-        request.headers['cf-ipcountry'] === 'CN' &&
-        result.data.mode !== 'proxy' &&
-        !result.data.derivative &&
-        asset.mediaType === 'video' &&
+        hongKongMirror &&
+        (hongKongImageMimeType || (country === 'CN' && generatedVideo)) &&
         asset.status === 'ready' &&
         asset.latestVersion === 1 &&
         (result.data.version ?? 1) === 1 &&
         asset.metadata?.generated === true &&
-        asset.metadata?.videoMirror === 'hk-v1' &&
         asset.sha256 &&
         /^[0-9a-f]{64}$/.test(asset.sha256)
       ) {
-        const url = await options.videoMirror
-          .sign(asset.id, asset.sha256, asset.sizeBytes, expiresIn)
-          .catch(() => undefined);
-        if (url) return issue(url);
+        // 旧记录可能只在首版保存香港标记。确认标记和当前原件指向同一批字节。
+        const version =
+          !hongKongMirror.primary &&
+          !hongKongImageMimeType &&
+          asset.metadata.videoMirror === undefined
+            ? await readPlaybackVersion().catch(() => undefined)
+            : undefined;
+        if (
+          hongKongMirror.primary ||
+          hongKongImageMimeType ||
+          asset.metadata.videoMirror === 'hk-v1' ||
+          (version?.metadata?.videoMirror === 'hk-v1' &&
+            version.assetId === asset.id &&
+            version.sha256 === asset.sha256 &&
+            version.sizeBytes === asset.sizeBytes)
+        ) {
+          const signed = hongKongImageMimeType
+            ? hongKongMirror.sign(
+                asset.id,
+                asset.sha256,
+                asset.sizeBytes,
+                expiresIn,
+                hongKongImageMimeType,
+              )
+            : hongKongMirror.sign(asset.id, asset.sha256, asset.sizeBytes, expiresIn);
+          const url = await signed.catch(() => undefined);
+          if (url) return issue(url);
+        }
       }
-      if (s3DownloadMode === 'direct' && result.data.mode !== 'proxy') {
-        const nativeUrl = await assetStore.createPresignedGetUrl?.(
-          request.params.assetId,
-          {
-            ...(result.data.version !== undefined ? { version: result.data.version } : {}),
-            ...(result.data.derivative !== undefined ? { derivative: result.data.derivative } : {}),
-            expiresIn,
-          },
-          scope,
-        );
+      if (useNativeUrl) {
+        const nativeUrl = await assetStore
+          .createPresignedGetUrl?.(
+            asset.id,
+            {
+              ...(fixedVersion !== undefined ? { version: fixedVersion } : {}),
+              ...(result.data.derivative !== undefined
+                ? { derivative: result.data.derivative }
+                : {}),
+              expiresIn,
+            },
+            scope,
+          )
+          .catch(() => undefined);
         if (nativeUrl) return issue(nativeUrl);
       }
       const token = createAssetAccessToken(
@@ -5415,11 +5475,25 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         const asset = await assetStore.getMetadata(request.params.assetId, scope);
         if (!asset) return reply.code(404).send({ error: 'asset not found' });
         const source = await assetStore.getContentSource(request.params.assetId, scope);
-        return sendAssetContent(request, reply, source, asset.mimeType, 'asset not found');
+        return sendAssetContent(
+          request,
+          reply,
+          source,
+          asset.mimeType,
+          'asset not found',
+          videoDownloadFor(request),
+        );
       }
       const asset = await assetStore.get(request.params.assetId, scope);
       if (!asset) return reply.code(404).send({ error: 'asset not found' });
-      return sendAssetContent(request, reply, asset.content, asset.mimeType, 'asset not found');
+      return sendAssetContent(
+        request,
+        reply,
+        asset.content,
+        asset.mimeType,
+        'asset not found',
+        videoDownloadFor(request),
+      );
     },
   });
 
@@ -5575,6 +5649,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         source,
         asset.mimeType,
         'asset version not found',
+        videoDownloadFor(request),
         cacheControl,
       );
     },
@@ -5869,6 +5944,7 @@ async function sendAssetContent(
   content: AssetContentSource | Buffer | undefined,
   mimeType: string,
   notFoundError: string,
+  download?: { limiter: VideoDownloadLimiter; accountId: string },
   cacheControl = 'private, no-store',
 ) {
   if (content === undefined) return reply.code(404).send({ error: notFoundError });
@@ -5878,7 +5954,7 @@ async function sendAssetContent(
   if (range === null) {
     return reply.code(416).header('content-range', `bytes */${sizeBytes}`).send();
   }
-  const payload =
+  let payload =
     request.method === 'HEAD'
       ? undefined
       : Buffer.isBuffer(content)
@@ -5888,6 +5964,10 @@ async function sendAssetContent(
         : await content.open(range ?? undefined);
   if (request.method !== 'HEAD' && payload === undefined) {
     return reply.code(404).send({ error: notFoundError });
+  }
+  if (payload && download && mimeType.startsWith('video/')) {
+    const stream = Buffer.isBuffer(payload) ? Readable.from([payload]) : payload;
+    payload = download.limiter.wrap(download.accountId, stream);
   }
   reply.type(mimeType);
   if (range) {
@@ -6204,12 +6284,12 @@ function parseNewApiWebhook(body: Record<string, unknown>): ProviderWebhookUpdat
   )?.trim();
   if (!platformJobId) return undefined;
 
-  const status = normalizeWebhookProviderStatus(
-    firstWebhookString(candidates, ['status', 'state', 'phase', 'event', 'type']),
-  );
-  const progress = parseWebhookProgress(
-    firstWebhookValue(candidates, ['progress', 'percentage', 'percent']),
-  );
+  const rawStatus = firstWebhookString(candidates, ['status', 'state', 'phase', 'event', 'type']);
+  const status = normalizeWebhookProviderStatus(rawStatus);
+  const rawProgress = firstWebhookValue(candidates, ['progress', 'percentage', 'percent']);
+  const progress = parseWebhookProgress(rawProgress);
+  const videoStatus =
+    status === 'submitted' && /queue|waiting/i.test(rawStatus ?? '') ? 'queued' : status;
   const error = firstWebhookString(candidates, [
     'errorMessage',
     'error_message',
@@ -6221,6 +6301,7 @@ function parseNewApiWebhook(body: Record<string, unknown>): ProviderWebhookUpdat
     platformJobId,
     ...(status ? { status } : {}),
     ...(progress !== undefined ? { progress } : {}),
+    videoProgress: videoProgressSnapshot(videoStatus, parseVideoProgress(rawProgress, true)),
     payload: body,
     ...(error && (status === 'failed' || status === 'cancelled') ? { error } : {}),
   };
@@ -6296,14 +6377,40 @@ function verifyWebhookSignature(
   return safeEqual(normalized, expected);
 }
 
+function publicVideoProgress(run: RunRecord): VideoProgress | undefined {
+  const job = run.providerJob;
+  const payload = job?.payload;
+  const value = payload?.videoProgress;
+  if (
+    !job?.platformJobId?.trim() ||
+    !isRecord(value) ||
+    (payload?.workflowNodeId !== undefined && payload.workflowNodeId !== run.targetNodeId) ||
+    run.snapshot.targetNodeId !== run.targetNodeId ||
+    !run.snapshot.nodes.some(
+      (node) => node.id === run.targetNodeId && node.data.mediaType === 'video',
+    )
+  ) {
+    return undefined;
+  }
+  // 只投影本次任务的已知字段，禁止回传整个 Provider 载荷或从本地进度推断。
+  const { stage, percent } = value;
+  if (stage !== 'submitted' && stage !== 'queued' && stage !== 'running' && stage !== 'completed')
+    return undefined;
+  return typeof percent === 'number' && Number.isFinite(percent) && percent >= 0 && percent <= 100
+    ? { stage, percent }
+    : { stage };
+}
+
 function toPublicRunRecord(run: RunRecord): PublicRunRecord {
   const result = run.result;
+  const videoProgress = publicVideoProgress(run);
   return {
     id: run.id,
     projectId: run.projectId,
     targetNodeId: run.targetNodeId,
     status: run.status,
     progress: run.progress,
+    ...(videoProgress ? { videoProgress } : {}),
     attempt: run.attempt,
     provider: run.provider,
     modelAlias: run.modelAlias,

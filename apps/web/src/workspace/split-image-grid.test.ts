@@ -1,5 +1,6 @@
 import type { Asset } from '@multimodal-canvas/domain';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { clearAuthSession, persistAuthSession } from '../auth-client';
 import { fetchNodeAssetDownload } from './node-asset-download';
 import { splitImageGrid } from './split-image-grid';
 
@@ -18,6 +19,35 @@ const asset: Asset = {
 };
 const source = new Blob(['grid'], { type: 'image/jpeg' });
 const download = vi.mocked(fetchNodeAssetDownload);
+
+function signInForSplitDownload(): void {
+  persistAuthSession({
+    accessToken: 'synthetic-split-download-test',
+    tokenType: 'Bearer',
+    expiresIn: 3600,
+    expiresAt: new Date(Date.now() + 3600000).toISOString(),
+    user: {
+      id: 'split-download-user',
+      email: 'split-download@example.test',
+      role: 'user',
+      createdAt: '2026-01-01',
+    },
+  });
+}
+
+function syntheticOssDownloadUrl(): string {
+  const url = new URL('https://synthetic-bucket.s3.oss-cn-hongkong.aliyuncs.com/original');
+  const date = new Date(Date.now() - 2000).toISOString().replace(/[:-]|\.\d{3}/g, '');
+  url.search = new URLSearchParams({
+    'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
+    'X-Amz-Credential': `SyntheticAccess2026/${date.slice(0, 8)}/cn-hongkong/s3/aws4_request`,
+    'X-Amz-Date': date,
+    'X-Amz-Expires': '300',
+    'X-Amz-SignedHeaders': 'host',
+    'X-Amz-Signature': '0'.repeat(64),
+  }).toString();
+  return url.href;
+}
 
 function mockBrowser(width: number, height: number) {
   const close = vi.fn();
@@ -47,6 +77,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  clearAuthSession();
   vi.unstubAllGlobals();
 });
 
@@ -93,20 +124,30 @@ describe('splitImageGrid', () => {
     [asset.contentUrl, 3],
     ['/v1/assets/grid-test/content', 9],
   ])('下载 %s 对应的第 %i 版原文件', async (contentUrl, version) => {
+    signInForSplitDownload();
     const realDownload =
       await vi.importActual<typeof import('./node-asset-download')>('./node-asset-download');
     download.mockImplementationOnce(realDownload.fetchNodeAssetDownload);
-    vi.mocked(fetch).mockResolvedValueOnce(
-      new Response('grid', { headers: { 'content-type': 'image/jpeg' } }),
-    );
+    const signedUrl = syntheticOssDownloadUrl();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({ url: signedUrl, expiresAt: new Date(Date.now() + 60000).toISOString() }),
+      )
+      .mockResolvedValueOnce(
+        new Response('grid', {
+          headers: { 'content-type': 'image/jpeg', 'content-length': String(source.size) },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
     mockBrowser(2, 2);
 
     await expect(splitImageGrid({ ...asset, contentUrl })).resolves.toHaveLength(4);
 
-    expect(fetch).toHaveBeenCalledExactlyOnceWith(
-      expect.stringMatching(`/v1/assets/grid-test/versions/${version}/content$`),
-      expect.anything(),
-    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0][0]).toBe('http://localhost:3000/v1/assets/grid-test/access-url');
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ version });
+    expect(fetchMock.mock.calls[1][0]).toBe(signedUrl);
   });
 
   it('拒绝非图片和已取消操作，均不会开始下载', async () => {

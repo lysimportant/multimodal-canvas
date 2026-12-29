@@ -829,7 +829,9 @@ export class S3AssetReferenceBlobStore implements AssetReferenceBlobStore {
       accessKeyId?: string;
       secretAccessKey?: string;
       forcePathStyle?: boolean;
+      responseChecksumValidation?: 'WHEN_REQUIRED';
       providerEndpoint?: string;
+      providerForcePathStyle?: boolean;
     } = {},
   ) {
     if (!bucket.trim()) throw new Error('S3 bucket is required');
@@ -850,12 +852,21 @@ export class S3AssetReferenceBlobStore implements AssetReferenceBlobStore {
     this.client = new S3Client({
       ...shared,
       ...(options.endpoint ? { endpoint: options.endpoint } : {}),
+      ...(options.responseChecksumValidation
+        ? { responseChecksumValidation: options.responseChecksumValidation }
+        : {}),
     });
     const providerEndpoint = options.providerEndpoint
       ? normalizeProviderAssetEndpoint(options.providerEndpoint)
       : undefined;
     if (providerEndpoint) {
-      const providerClient = new S3Client({ ...shared, endpoint: providerEndpoint });
+      const providerClient = new S3Client({
+        ...shared,
+        endpoint: providerEndpoint,
+        ...(options.providerForcePathStyle === undefined
+          ? {}
+          : { forcePathStyle: options.providerForcePathStyle }),
+      });
       this.providerClient = providerClient;
       this.createProviderGetUrl = async (key, signingOptions) =>
         getSignedUrl(
@@ -960,16 +971,32 @@ export function createAssetReferenceResolverFromEnvironment(): {
   const configuredMaxBytes = process.env.RESULT_ASSET_MAX_BYTES;
   const maxBytes =
     configuredMaxBytes === undefined ? undefined : positiveByteLimit(Number(configuredMaxBytes));
-  const prisma = new PrismaClient();
   const bucket = process.env.S3_BUCKET;
+  const endpoint = process.env.S3_ENDPOINT;
+  const region = process.env.S3_REGION;
+  const hongKongOss =
+    region === 'cn-hongkong' &&
+    /^https:\/\/s3\.oss-cn-hongkong(?:-internal)?\.aliyuncs\.com\/?$/i.test(endpoint ?? '');
+  const accessKeyId = hongKongOss
+    ? process.env.OSS_VIDEO_READ_KEY?.trim()
+    : process.env.S3_ACCESS_KEY;
+  const secretAccessKey = hongKongOss
+    ? process.env.OSS_VIDEO_READ_SECRET?.trim()
+    : process.env.S3_SECRET_KEY;
+  if (bucket && hongKongOss && (!accessKeyId || !secretAccessKey)) {
+    throw new Error('香港 OSS 主存储需要完整的读取凭据');
+  }
+  const prisma = new PrismaClient();
   const blobStore: AssetReferenceBlobStore = bucket
     ? new S3AssetReferenceBlobStore(bucket, {
-        endpoint: process.env.S3_ENDPOINT,
-        region: process.env.S3_REGION,
-        accessKeyId: process.env.S3_ACCESS_KEY,
-        secretAccessKey: process.env.S3_SECRET_KEY,
-        forcePathStyle: Boolean(process.env.S3_ENDPOINT),
+        endpoint,
+        region,
+        accessKeyId,
+        secretAccessKey,
+        forcePathStyle: Boolean(endpoint) && !hongKongOss,
+        ...(hongKongOss ? { responseChecksumValidation: 'WHEN_REQUIRED' } : {}),
         providerEndpoint: process.env.S3_PROVIDER_ENDPOINT?.trim() || undefined,
+        providerForcePathStyle: Boolean(endpoint),
       })
     : new FileAssetReferenceBlobStore(process.env.ASSET_STORAGE_ROOT ?? '.data/assets');
   const resolver = new StoredAssetReferenceResolver(

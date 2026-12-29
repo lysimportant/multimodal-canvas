@@ -85,6 +85,7 @@ import {
   type ButtonProps,
 } from '@multimodal-canvas/ui';
 import type { AssetFlowNode } from '../canvas-utils';
+import { videoGenerationPresentation, type ClientRunRecord } from '../run-update-utils';
 import { isImeKeyboardEvent } from '../ime';
 import { NodeHandles, videoInputRoleLabel } from '../NodeHandles';
 import { AssetPreview, type AssetPreviewLoadState } from './AssetPreview';
@@ -1093,7 +1094,29 @@ export function AssetNode({
       ? 'cancel_requested'
       : 'preparing'
     : data.runStatus;
-  const effectiveRunProgress = isLocallySubmitting ? undefined : data.runProgress;
+  // 节点缓存可能暂时保留上一次的任务号和进度，本次运行的记录才是受理依据。
+  const currentVideoRun =
+    data.mediaType === 'video' && !isLocallySubmitting && currentRun?.id === data.runId
+      ? (currentRun as ClientRunRecord | undefined)
+      : undefined;
+  const currentVideoUpstreamTaskId =
+    currentVideoRun?.platformJobId?.trim() || currentVideoRun?.providerJob?.platformJobId?.trim();
+  const videoGeneration =
+    data.mediaType === 'video'
+      ? videoGenerationPresentation(
+          effectiveRunStatus,
+          currentVideoUpstreamTaskId,
+          currentVideoRun?.videoProgress,
+        )
+      : undefined;
+  const displayedUpstreamTaskId = videoGeneration
+    ? currentVideoUpstreamTaskId
+    : data.upstreamTaskId;
+  const effectiveRunProgress = videoGeneration
+    ? videoGeneration.progress
+    : isLocallySubmitting
+      ? undefined
+      : data.runProgress;
   const effectiveRunError = isLocallySubmitting ? undefined : data.runError;
   const batchContext = useContext(GenerationBatchViewContext);
   const batchView = batchContext.views.get(id);
@@ -1574,6 +1597,8 @@ export function AssetNode({
     effectiveRunStatus === 'failed' &&
     currentRun !== undefined &&
     isUnknownVideoSubmission(currentRun);
+  const showUnconfirmedVideoSubmission =
+    createsNewVideo && currentVideoRun?.status === 'failed' && !currentVideoUpstreamTaskId;
   const canRecover =
     Boolean(recoverNode) &&
     data.mode !== 'source' &&
@@ -2056,7 +2081,8 @@ export function AssetNode({
         : presentationState === 'missing'
           ? 'missing'
           : undefined;
-  const statusTooltip = nodeStatusTooltip(effectiveRunStatus, statusArtifactState);
+  const statusTooltip =
+    videoGeneration?.label ?? nodeStatusTooltip(effectiveRunStatus, statusArtifactState);
   const nodeStatePresentationState =
     presentationState === 'preview' &&
     (effectiveRunStatus === 'failed' || effectiveRunStatus === 'cancelled')
@@ -2066,7 +2092,8 @@ export function AssetNode({
     <NodeStateContent
       state={nodeStatePresentationState}
       status={effectiveRunStatus}
-      progress={effectiveRunProgress}
+      videoGenerationLabel={videoGeneration?.label}
+      progress={data.mediaType === 'video' && isRecovering ? undefined : effectiveRunProgress}
       error={effectiveRunError}
       canRetry={
         canRetry &&
@@ -2078,13 +2105,14 @@ export function AssetNode({
       isRetrying={isRetrying}
       retryError={retryError}
       createsNewVideo={createsNewVideo}
+      showUnconfirmedVideoSubmission={showUnconfirmedVideoSubmission}
       onRetry={() => void handleRetry()}
       isRecovering={isRecovering}
       recoverError={recoverError}
       onRecover={() => void handleRecover()}
       stoppable={
         Boolean(stopNode) &&
-        !data.upstreamTaskId &&
+        !displayedUpstreamTaskId &&
         (runControl.stoppable || isNodeRunning(effectiveRunStatus))
       }
       stopRequested={runControl.stopRequested || effectiveRunStatus === 'cancel_requested'}
@@ -2412,7 +2440,11 @@ export function AssetNode({
                   }`}
                   tabIndex={0}
                 >
-                  <RunStatusIcon status={effectiveRunStatus} artifactState={statusArtifactState} />
+                  <RunStatusIcon
+                    status={effectiveRunStatus}
+                    artifactState={statusArtifactState}
+                    videoGenerationLabel={videoGeneration?.label}
+                  />
                   <NodeFloatingActionLabel>{statusTooltip}</NodeFloatingActionLabel>
                 </span>
               </NodeFloatingHint>
@@ -3020,7 +3052,11 @@ export function AssetNode({
               <span
                 className={`flow-node-status ${effectivePreviewLoadState === 'error' || presentationState === 'missing' ? 'is-error' : ''}`}
               >
-                <RunStatusIcon status={effectiveRunStatus} artifactState={statusArtifactState} />
+                <RunStatusIcon
+                  status={effectiveRunStatus}
+                  artifactState={statusArtifactState}
+                  videoGenerationLabel={videoGeneration?.label}
+                />
               </span>
             </>
           )}
@@ -3157,17 +3193,22 @@ export function AssetNode({
               </div>
               <div>
                 <dt>运行</dt>
-                <dd>{effectiveRunStatus ? runStatusLabel(effectiveRunStatus) : '未运行'}</dd>
+                <dd>
+                  {videoGeneration?.label ??
+                    (effectiveRunStatus ? runStatusLabel(effectiveRunStatus) : '未运行')}
+                </dd>
               </div>
               <div>
                 <dt>任务 ID</dt>
                 <dd>{data.runId ?? '未记录'}</dd>
               </div>
-              {(data.mediaType === 'video' || Boolean(data.upstreamTaskId)) &&
+              {(data.mediaType === 'video' || Boolean(displayedUpstreamTaskId)) &&
               data.mode !== 'source' ? (
                 <div>
                   <dt>上游任务 ID</dt>
-                  <dd>{data.upstreamTaskId ? <code>{data.upstreamTaskId}</code> : '尚未返回'}</dd>
+                  <dd>
+                    {displayedUpstreamTaskId ? <code>{displayedUpstreamTaskId}</code> : '尚未返回'}
+                  </dd>
                 </div>
               ) : null}
               {canRecover ? (
@@ -3329,9 +3370,7 @@ export function AssetNode({
         <div className="flow-node-preview flow-node-summary" aria-label={`节点摘要：${data.label}`}>
           <Icon size={28} strokeWidth={1.7} aria-hidden="true" />
           <span className="flow-node-summary-label">{data.label}</span>
-          <span className="flow-node-summary-status">
-            {nodeStatusTooltip(effectiveRunStatus, statusArtifactState)}
-          </span>
+          <span className="flow-node-summary-status">{statusTooltip}</span>
         </div>
       ) : presentationState === 'preview' && previewAsset ? (
         <div
@@ -3549,6 +3588,7 @@ export function AssetNode({
 function NodeStateContent({
   state,
   status,
+  videoGenerationLabel,
   progress,
   error,
   canRetry,
@@ -3556,6 +3596,7 @@ function NodeStateContent({
   isRetrying,
   retryError,
   createsNewVideo,
+  showUnconfirmedVideoSubmission,
   onRetry,
   isRecovering,
   recoverError,
@@ -3569,6 +3610,7 @@ function NodeStateContent({
 }: {
   state: NodePresentationState;
   status?: RunStatus;
+  videoGenerationLabel?: string;
   progress?: number;
   error?: string;
   canRetry: boolean;
@@ -3576,6 +3618,7 @@ function NodeStateContent({
   isRetrying: boolean;
   retryError: string | null;
   createsNewVideo: boolean;
+  showUnconfirmedVideoSubmission: boolean;
   onRetry: () => void;
   isRecovering: boolean;
   recoverError: string | null;
@@ -3593,7 +3636,7 @@ function NodeStateContent({
       ? '获取原任务资源中…'
       : status === 'archiving' || status === 'cancel_requested'
         ? runStatusLabel(status)
-        : '生成中';
+        : (videoGenerationLabel ?? '生成中');
     const normalizedProgress =
       typeof progress === 'number' && Number.isFinite(progress)
         ? Math.min(100, Math.max(0, progress))
@@ -3610,16 +3653,21 @@ function NodeStateContent({
             <span className="flow-node-generation-label">{label}</span>
           </div>
           <div className="flow-node-generation-progress">
-            <div className="flow-node-generation-progress-meta">
-              <span className="flow-node-generation-progress-caption">
-                {normalizedProgress === undefined ? '处理中' : '任务进度'}
-              </span>
-              {normalizedProgress !== undefined ? (
-                <span className="flow-node-progress" aria-label={`运行进度 ${normalizedProgress}%`}>
-                  {normalizedProgress}%
+            {normalizedProgress !== undefined || !videoGenerationLabel ? (
+              <div className="flow-node-generation-progress-meta">
+                <span className="flow-node-generation-progress-caption">
+                  {normalizedProgress === undefined ? '处理中' : '任务进度'}
                 </span>
-              ) : null}
-            </div>
+                {normalizedProgress !== undefined ? (
+                  <span
+                    className="flow-node-progress"
+                    aria-label={`运行进度 ${normalizedProgress}%`}
+                  >
+                    {normalizedProgress}%
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
             <div
               className={`flow-node-progress-track${normalizedProgress === undefined ? ' is-indeterminate' : ''}`}
               role="progressbar"
@@ -3628,7 +3676,9 @@ function NodeStateContent({
               aria-valuemax={100}
               aria-valuenow={normalizedProgress}
               aria-valuetext={
-                normalizedProgress === undefined ? '处理中，具体进度暂不可用' : undefined
+                normalizedProgress === undefined
+                  ? `${videoGenerationLabel ? label : '处理中'}，具体进度暂不可用`
+                  : undefined
               }
             >
               <span
@@ -3678,6 +3728,12 @@ function NodeStateContent({
         }
         title={
           <span className="flow-node-state-message" title={message}>
+            {state === 'failed' && showUnconfirmedVideoSubmission ? (
+              <>
+                上游是否受理尚未确认，请先核对原任务，避免重复计费。
+                <br />
+              </>
+            ) : null}
             {message}
           </span>
         }
@@ -3773,9 +3829,11 @@ function nodeStatusTooltip(status?: RunStatus, artifactState?: AssetPreviewLoadS
 function RunStatusIcon({
   status,
   artifactState,
+  videoGenerationLabel,
 }: {
   status?: RunStatus;
   artifactState?: AssetPreviewLoadState;
+  videoGenerationLabel?: string;
 }) {
   if (artifactState === 'error') return <X size={16} aria-label="产物加载失败" />;
   if (artifactState === 'missing') return <TriangleAlert size={16} aria-label="产物不可用" />;
@@ -3785,7 +3843,7 @@ function RunStatusIcon({
   if (status === 'succeeded') return <Check size={16} aria-label="运行成功" />;
   if (status === 'failed' || status === 'cancelled') return <X size={16} aria-label="运行失败" />;
   if (status === 'cancel_requested') {
-    return <Clock3 size={16} aria-label="等待运行" />;
+    return <Clock3 size={16} aria-label={videoGenerationLabel ?? '等待运行'} />;
   }
   if (status === 'archiving') {
     return <LoaderCircle className="spin" size={16} aria-label="归档中" />;
@@ -3796,7 +3854,9 @@ function RunStatusIcon({
     status === 'running' ||
     status === 'processing'
   ) {
-    return <LoaderCircle className="spin" size={16} aria-label="请求中" />;
+    return (
+      <LoaderCircle className="spin" size={16} aria-label={videoGenerationLabel ?? '请求中'} />
+    );
   }
   return <Circle size={14} aria-label="未运行" />;
 }

@@ -69,6 +69,17 @@
   flex: 0 0 auto;
 }
 
+.resource-drawer .upload-progress-label:last-child {
+  margin-bottom: 0;
+}
+
+.resource-drawer .upload-progress-counts {
+  color: var(--mc-text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  margin-top: 5px;
+}
+
 .resource-quick-filters {
   display: grid;
   gap: 4px;

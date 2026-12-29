@@ -39,6 +39,29 @@ afterEach(async () => {
   await rm(workspace, { recursive: true, force: true });
 });
 
+function signedVideoUrl(base: string, signedAt = Date.now() - 10_000, lifetime = 86500) {
+  const date = new Date(signedAt)
+    .toISOString()
+    .replace(/[-:]/g, '')
+    .replace(/\.\d+Z$/, 'Z');
+  return (
+    base +
+    '?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=' +
+    'ab'.repeat(16) +
+    '%2F' +
+    date.slice(0, 8) +
+    '%2Fauto%2Fs3%2Faws4_request' +
+    '&X-Amz-Date=' +
+    date +
+    '&X-Amz-Expires=' +
+    lifetime +
+    '&X-Amz-SignedHeaders=host' +
+    '&X-Amz-Signature=' +
+    'c'.repeat(64) +
+    '&response-content-disposition=inline%3B%20filename%3D%22clip.mp4%22'
+  );
+}
+
 function digest(value: string | Buffer): string {
   return createHash('sha256').update(value).digest('hex');
 }
@@ -173,6 +196,41 @@ describe('ResultMediaCache', () => {
     expect(cache.cdnCandidate(url)).toBeUndefined();
   });
 
+  it('accepts signed GETs from new public hosts by default and respects explicit restrictions', () => {
+    const base = 'https://cdn.media.com/video.mp4';
+    const url = new URL(signedVideoUrl(base));
+    for (const options of [
+      { cdnHosts: 'media.com' },
+      { cdnHosts: 'off' },
+      { cdnHosts: 'other.media.com' },
+      { storageUrls: ['https://media.com'] },
+      { excludedUrls: [base] },
+    ]) {
+      expect(
+        new ResultMediaCache(cacheRoot, { keyring, ...options }).cdnCandidate(url),
+      ).toBeUndefined();
+    }
+    const cache = new ResultMediaCache(cacheRoot, { keyring });
+    const listed = new ResultMediaCache(cacheRoot, {
+      keyring,
+      cdnHosts: ' CDN.media.com, second.media.com ',
+    });
+    expect(listed.cdnCandidate(url)?.url).toBe(url.href);
+    expect(cache.cdnCandidate(url)?.url).toBe(url.href);
+    const other = new URL('https://unrelated.media.com/video.mp4');
+    const plain = cache.cdnCandidate(other)!;
+    expect(plain.expiresAt).toBe(plain.createdAt + TTL_MS);
+    const otherSigned = new URL(signedVideoUrl(other.href) + '&x-id=GetObject');
+    expect(cache.cdnCandidate(otherSigned)?.url).toBe(otherSigned.href);
+    expect(listed.cdnCandidate(otherSigned)).toBeUndefined();
+    expect(cache.cdnCandidate(new URL(base + '?access=synthetic'))).toBeUndefined();
+    expect(cache.cdnCandidate(new URL(base + '?sig=synthetic'))).toBeUndefined();
+    expect(
+      cache.cdnCandidate(new URL(signedVideoUrl(base, Date.now() - 70_000, 60))),
+    ).toBeUndefined();
+    expect(cache.cdnCandidate(new URL(url.href + '&other=value'))).toBeUndefined();
+  });
+
   it('retains long-lived and indefinite tickets through media TTL and quota eviction', async () => {
     const createdAt = Date.now();
     vi.spyOn(Date, 'now').mockReturnValue(createdAt);
@@ -254,6 +312,24 @@ describe('ResultMediaCache', () => {
       storageUrls: ['https://storage.media.com'],
     });
     expect(cache.cdnCandidate(new URL(value))).toBeUndefined();
+    expect(cache.cdnCandidate(new URL(value), 'preview')).toBeUndefined();
+  });
+
+  it('isolates temporary query permissions from permanent tickets and respects host policy', () => {
+    const url = new URL('https://other.media.com/clip.mp4?sig=fixture&quality=hd');
+    const cache = new ResultMediaCache(cacheRoot, { keyring });
+    expect(cache.cdnCandidate(url, 'preview')?.url).toBe(url.href);
+    expect(cache.cdnCandidate(url)).toBeUndefined();
+    for (const options of [
+      { cdnHosts: 'off' },
+      { cdnHosts: 'cdn.media.com' },
+      { storageUrls: ['https://media.com'] },
+      { excludedUrls: [url.href] },
+    ]) {
+      expect(
+        new ResultMediaCache(cacheRoot, { keyring, ...options }).cdnCandidate(url, 'preview'),
+      ).toBeUndefined();
+    }
   });
 
   it('disables unconfigured caching and supports turning off only tickets', async () => {
@@ -269,69 +345,92 @@ describe('ResultMediaCache', () => {
 });
 
 describe('result archiving cache integration', () => {
-  it('publishes an encrypted run preview while the original transfer is still open', async () => {
-    const blobStore = mockBlobStore();
-    const writeVersion = vi.fn();
-    const cache = new ResultMediaCache(cacheRoot, { keyring });
-    const url = 'https://cdn.media.com/video.mp4';
-    let finishTransfer!: () => void;
-    const source = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(sourceContent.subarray(0, 8));
-        finishTransfer = () => {
-          controller.enqueue(sourceContent.subarray(8));
-          controller.close();
-        };
-      },
-    });
-    const archiver = new PrismaResultAssetArchiver(mockPrisma(writeVersion), {
-      blobStore,
-      resultMediaCache: cache,
-      archiveDirectory: workspace,
-      strictDns: true,
-      lookupHost: async () => [{ address: '8.8.8.8', family: 4 }],
-      fetchImpl: vi.fn().mockResolvedValue(
+  it.each(['plain', 'presigned', 'temporary'])(
+    'publishes an encrypted %s run preview while the original transfer is still open',
+    async (sourceType) => {
+      const blobStore = mockBlobStore();
+      const writeVersion = vi.fn();
+      const presigned = sourceType === 'presigned';
+      const cache = new ResultMediaCache(cacheRoot, { keyring });
+      const base = 'https://cdn.media.com/video.mp4';
+      const url = presigned
+        ? signedVideoUrl(base)
+        : sourceType === 'temporary'
+          ? 'https://new-cdn.media.com/clip.mp4?sig=synthetic&format=mp4'
+          : base;
+      let finishTransfer!: () => void;
+      const source = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(sourceContent.subarray(0, 8));
+          finishTransfer = () => {
+            controller.enqueue(sourceContent.subarray(8));
+            controller.close();
+          };
+        },
+      });
+      const fetchImpl = vi.fn().mockResolvedValue(
         new Response(source, {
           headers: { 'content-type': 'video/mp4', 'content-length': String(sourceContent.length) },
         }),
-      ),
-    });
-    const request = archiveRequest('video');
-    const videoPreview = { attempt: 2, archiveId: previewArchiveId };
-    const publish = vi.spyOn(cache, 'writeRunVideoPreview');
-    const archive = archiver.archive({
-      ...request,
-      videoPreview,
-      archiveInput: { mediaType: 'video', mimeType: 'video/mp4', contentUrl: url },
-    });
-    try {
-      await expect.poll(() => publish.mock.calls.length).toBe(1);
-      await publish.mock.results[0]?.value;
-      const ticketKey = JSON.stringify([
-        'run-video-preview',
-        request.runId,
-        videoPreview.attempt,
-        videoPreview.archiveId,
-      ]);
-      const ciphertext = await readFile(ticketPath(ticketKey), 'utf8');
-      expect(ciphertext).not.toContain(url);
-      const ticket = JSON.parse(keyring.decrypt(ciphertext).plaintext);
-      expect(ticket).toMatchObject({
-        purpose: 'canvas-run-video-preview-v1',
-        runId: request.runId,
-        ...videoPreview,
+      );
+      const archiver = new PrismaResultAssetArchiver(mockPrisma(writeVersion), {
+        blobStore,
+        resultMediaCache: cache,
+        archiveDirectory: workspace,
+        strictDns: true,
+        lookupHost: async () => [{ address: '8.8.8.8', family: 4 }],
+        fetchImpl,
+      });
+      const request = archiveRequest('video');
+      const videoPreview = { attempt: 2, archiveId: previewArchiveId };
+      const publish = vi.spyOn(cache, 'writeRunVideoPreview');
+      const archive = archiver.archive({
+        ...request,
+        videoPreview,
+        archiveInput: { mediaType: 'video', mimeType: 'video/mp4', contentUrl: url },
+      });
+      try {
+        await expect.poll(() => publish.mock.calls.length).toBe(1);
+        await publish.mock.results[0]?.value;
+        const ticketKey = JSON.stringify([
+          'run-video-preview',
+          request.runId,
+          videoPreview.attempt,
+          videoPreview.archiveId,
+        ]);
+        const ciphertext = await readFile(ticketPath(ticketKey), 'utf8');
+        expect(ciphertext).not.toContain(url);
+        const ticket = JSON.parse(keyring.decrypt(ciphertext).plaintext);
+        expect(ticket).toMatchObject({
+          purpose: 'canvas-run-video-preview-v1',
+          runId: request.runId,
+          ...videoPreview,
+          url,
+        });
+        expect(ticket.expiresAt - ticket.createdAt).toBe(presigned ? 1_800_000 : 120_000);
+        expect(blobStore.putFile).not.toHaveBeenCalled();
+        expect(writeVersion).not.toHaveBeenCalled();
+      } finally {
+        finishTransfer();
+        await archive;
+        await archiver.waitForBackgroundTasks();
+      }
+      expect(await archive).toMatchObject({ version: 1, sha256: digest(sourceContent) });
+      expect(fetchImpl).toHaveBeenCalledOnce();
+      const saved = await archive;
+      if (sourceType === 'temporary') {
+        await expect(access(ticketPath(saved!.assetId))).rejects.toMatchObject({ code: 'ENOENT' });
+        return;
+      }
+      const encrypted = await readFile(ticketPath(saved!.assetId), 'utf8');
+      expect(JSON.parse(keyring.decrypt(encrypted).plaintext)).toMatchObject({
+        purpose: 'canvas-video-cdn-v2',
+        version: 1,
+        sha256: digest(sourceContent),
         url,
       });
-      expect(ticket.expiresAt - ticket.createdAt).toBe(120_000);
-      expect(blobStore.putFile).not.toHaveBeenCalled();
-      expect(writeVersion).not.toHaveBeenCalled();
-    } finally {
-      finishTransfer();
-      await archive;
-      await archiver.waitForBackgroundTasks();
-    }
-    expect(await archive).toMatchObject({ version: 1, sha256: digest(sourceContent) });
-  });
+    },
+  );
 
   it('caches the full original key and thumbnail after primary archive commit', async () => {
     const blobStore = mockBlobStore();

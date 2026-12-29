@@ -375,8 +375,8 @@ function requiresAssetAuthorization(asset: Asset): boolean {
   return Boolean(readAuthSession()) && isApiAsset(asset);
 }
 
-/** 在播放或预览入口显示交互意图时提前申请同版原画授权。点击前不获取媒体正文。 */
-function useVideoIntent(asset: Asset, enabled: boolean) {
+/** 在播放入口显示交互意图时提前申请当前画质的同版授权。点击前不获取媒体正文。 */
+function useVideoIntent(asset: Asset, enabled: boolean, playback: AssetPlayback) {
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const lease = useRef<ReturnType<typeof acquireAssetAccessUrl> | undefined>(undefined);
   const stop = useCallback(() => {
@@ -388,7 +388,7 @@ function useVideoIntent(asset: Asset, enabled: boolean) {
   useEffect(() => {
     if (enabled && requiresAssetAuthorization(asset)) warmVideoReplay();
     return stop;
-  }, [enabled, asset.id, asset.contentUrl, stop]);
+  }, [enabled, asset.id, asset.contentUrl, playback, stop]);
 
   const schedule = () => {
     if (!enabled || timer.current || lease.current || document.hidden) return;
@@ -401,7 +401,7 @@ function useVideoIntent(asset: Asset, enabled: boolean) {
         !requiresAssetAuthorization(asset)
       )
         return;
-      const request = assetAccessUrlRequest(asset);
+      const request = assetAccessUrlRequest(asset, false, playback);
       if (!request.reusable) return;
       const pending = acquireAssetAccessUrl(asset, request);
       lease.current = pending;
@@ -714,7 +714,7 @@ export function AssetPreview({
       downloadNode={downloadNode}
       canvasNode={canvasNode}
       inlineVideoControls={inlineVideoControls}
-      preferOriginalVideo={preferOriginalVideo || asset.metadata?.generated === true}
+      preferOriginalVideo={preferOriginalVideo && !canvasNode}
       kind={kind}
       src={src}
       isThumbnail={!!thumbnailSource}
@@ -1306,8 +1306,7 @@ export function AssetViewerDialog({
         ])
       : '';
   const [choice, setChoice] = useState<{ identity: string; playback: VideoPlaybackMode }>();
-  const localPlayback =
-    choice?.identity === videoIdentity ? choice.playback : generated ? 'original' : 'preview';
+  const localPlayback = choice?.identity === videoIdentity ? choice.playback : 'preview';
   const [previewIdentity, setPreviewIdentity] = useState<string>();
   const [localSwitchingPlayback, setLocalSwitchingPlayback] = useState(false);
   const selectedPlayback = onPlaybackChange ? (controlledPlayback ?? 'preview') : localPlayback;
@@ -1381,7 +1380,17 @@ export function AssetViewerDialog({
     else {
       setLocalSwitchingPlayback(true);
       setChoice({ identity: videoIdentity, playback: next });
+      if (next === selectedPlayback && next !== actualPlayback)
+        setReloadKey((current) => current + 1);
     }
+  };
+  const recoverVideo = (mediaErrorCode?: number) => {
+    if (access.recover(mediaErrorCode)) return true;
+    if (mediaErrorCode !== 1 && selectedPlayback === 'preview' && actualPlayback === 'preview') {
+      changePlayback('original');
+      return true;
+    }
+    return false;
   };
   useEffect(() => {
     if (!onPlaybackChange && (access.playback === 'preview' || access.previewAvailable))
@@ -1693,7 +1702,7 @@ export function AssetViewerDialog({
               kind={kind}
               src={resolvedSrc ?? ''}
               name={asset.name}
-              onMediaError={borrowedVideo ? onSharedVideoError : access.recover}
+              onMediaError={borrowedVideo ? onSharedVideoError : recoverVideo}
               onRetry={borrowedVideo ? onSharedVideoRetry : retry}
               onRefreshExpiredSource={
                 borrowedVideo ? onSharedVideoRefreshExpired : access.refreshIfExpired
@@ -1859,7 +1868,8 @@ function MediaArtifactPreview({
   const previewAvailable = streamHasPreview || hadPreview;
   const intent = useVideoIntent(
     asset,
-    kind === 'video' && preferOriginalVideo && deferVideo && visible && !videoRequested,
+    kind === 'video' && deferVideo && visible && !videoRequested,
+    selectedPlayback,
   );
   const { stop: stopVideoIntent } = intent;
   useEffect(() => {
@@ -1919,7 +1929,7 @@ function MediaArtifactPreview({
   const advancedSinceWait = useRef(false);
   const requestPlaybackChange = (next: VideoPlaybackMode, automatic = false) => {
     automaticQuality.current = false;
-    if (next === selectedPlayback) return;
+    if (next === selectedPlayback && next === actualPlayback) return;
     const video = videoRef.current;
     // 对话框的手动画质操作由 MediaPreviewPlayer 自己恢复进度。自动降档由节点统一处理。
     if (video && (!viewerOpen || automatic)) {
@@ -1931,7 +1941,8 @@ function MediaArtifactPreview({
     }
     setPlaybackError(undefined);
     setSwitchingPlayback(true);
-    setSelectedPlayback(next);
+    if (next === selectedPlayback) setAttempt((current) => current + 1);
+    else setSelectedPlayback(next);
   };
   useEffect(() => {
     if (streamHasPreview) setHadPreview(true);
@@ -2019,6 +2030,18 @@ function MediaArtifactPreview({
   const markError = (mediaErrorCode?: number) => {
     const recovering = (kind === 'video' ? stream.recover : onMediaError)?.(mediaErrorCode);
     if (!recovering) {
+      if (
+        kind === 'video' &&
+        mediaErrorCode !== 1 &&
+        selectedPlayback === 'preview' &&
+        actualPlayback === 'preview' &&
+        !switchingPlayback
+      ) {
+        pendingPlay.current =
+          requested && (videoPlaying || videoWaiting || clickedAt.current !== undefined);
+        requestPlaybackChange('original', true);
+        return true;
+      }
       setLoadState('error');
       setVideoWaiting(false);
     } else if (kind === 'video' && (!deferVideo || visible) && !document.hidden) {
@@ -2035,6 +2058,7 @@ function MediaArtifactPreview({
         requested && (videoPlaying || videoWaiting || clickedAt.current !== undefined);
       setVideoWaiting(pendingPlay.current);
     }
+    return Boolean(recovering);
   };
   const retryVideo = () => {
     pendingPlay.current = !viewerOpen;
@@ -2271,7 +2295,6 @@ function MediaArtifactPreview({
             !automaticQuality.current ||
             !previewAvailable ||
             actualPlayback !== 'original' ||
-            selectedPlayback !== 'original' ||
             switchingPlayback ||
             playbackTransition ||
             !Number.isFinite(video.duration) ||
@@ -2501,7 +2524,7 @@ function MediaArtifactPreview({
               : undefined
           }
           onSharedVideoRetry={retryVideo}
-          onSharedVideoError={stream.recover}
+          onSharedVideoError={markError}
           onSharedVideoRefreshExpired={stream.refreshIfExpired}
           sharedVideoError={streamError}
           src={isThumbnail ? undefined : streamUrl}

@@ -1,16 +1,20 @@
 import { createHash } from 'node:crypto';
 import type { Stats } from 'node:fs';
-import { lstat, open, type FileHandle } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { lstat, open, realpath, type FileHandle } from 'node:fs/promises';
+import { relative, resolve } from 'node:path';
 import {
   normalizeProviderAssetEndpoint,
   type CredentialEncryptionKeyring,
 } from '@multimodal-canvas/credential-crypto';
+import {
+  parseVideoPresignExpiry,
+  parseVideoExpiration,
+  videoPreviewLimits,
+} from '@multimodal-canvas/domain';
 import { z } from 'zod';
 import type { AssetContentSource } from './assets';
 
 const CACHE_TTL_MS = 12 * 60 * 60 * 1000;
-const RUN_VIDEO_PREVIEW_TTL_MS = 2 * 60 * 1000;
 const MAX_TICKET_BYTES = 16 * 1024;
 const digestPattern = /^[a-f0-9]{64}$/;
 const expirationKeys = new Set(['expires', 'expire', 'expiry', 'expiration', 'expiresat', 'exp']);
@@ -147,13 +151,13 @@ export class ResultMediaCache {
         ticket.attempt !== attempt ||
         ticket.archiveId !== archiveId ||
         ticket.createdAt > now ||
-        ticket.expiresAt <= ticket.createdAt ||
-        ticket.expiresAt > ticket.createdAt + RUN_VIDEO_PREVIEW_TTL_MS
+        ticket.expiresAt <= now
       ) {
         return undefined;
       }
-      const checkedUrl = this.checkUpstreamUrl(ticket.url, ticket.createdAt, 'v2');
-      if (!checkedUrl) return undefined;
+      const checkedUrl = this.checkUpstreamUrl(ticket.url, ticket.createdAt, 'preview');
+      if (!checkedUrl?.ttl || ticket.expiresAt > ticket.createdAt + checkedUrl.ttl)
+        return undefined;
       const expiresAt = Math.min(ticket.expiresAt, checkedUrl.expiresAt);
       return expiresAt > now ? { url: ticket.url, expiresAt } : undefined;
     } catch {
@@ -227,8 +231,8 @@ export class ResultMediaCache {
   private checkUpstreamUrl(
     raw: string,
     createdAt: number,
-    format: TicketFormat,
-  ): { expiresAt: number; permanent: boolean } | undefined {
+    format: TicketFormat | 'preview',
+  ): { expiresAt: number; permanent: boolean; ttl?: number } | undefined {
     const authority = /^https:\/\/([^/?#]+)(?:[/?#]|$)/i.exec(raw)?.[1];
     if (!authority || authority.includes('@') || /[\s\\#]/.test(raw)) return undefined;
     const url = new URL(raw);
@@ -246,6 +250,15 @@ export class ResultMediaCache {
     ) {
       return undefined;
     }
+    if (format === 'preview') {
+      const limits = videoPreviewLimits(url, createdAt);
+      return limits && { ...limits, permanent: false };
+    }
+    if (url.searchParams.has('X-Amz-Algorithm')) {
+      if (format !== 'v2') return undefined;
+      const expiresAt = parseVideoPresignExpiry(url, createdAt);
+      return expiresAt === undefined ? undefined : { expiresAt, permanent: false };
+    }
     let expiration = Infinity;
     let latestExpiration = -Infinity;
     let hasSignature = false;
@@ -255,7 +268,7 @@ export class ResultMediaCache {
       if (seen.has(key)) return undefined;
       seen.add(key);
       if (expirationKeys.has(key)) {
-        const expiresAt = parseAbsoluteExpiration(value);
+        const expiresAt = parseVideoExpiration(value);
         if (expiresAt === undefined || expiresAt <= createdAt) return undefined;
         expiration = Math.min(expiration, expiresAt);
         latestExpiration = Math.max(latestExpiration, expiresAt);
@@ -292,6 +305,10 @@ async function openTicketFile(
     if (!rootInfo.isDirectory()) return undefined;
     const directoryInfo = directory === root ? rootInfo : await lstat(directory);
     if (!directoryInfo.isDirectory()) return undefined;
+    // Windows 上还要核对解析后的路径，避免将指向其他目录的 junction 当成票据目录。
+    if (process.platform === 'win32' && relative(directory, await realpath(directory))) {
+      return undefined;
+    }
     handle = await openMatchingFile(resolve(directory, fileName));
     if (!handle) return undefined;
     const currentRoot = await lstat(root);
@@ -324,16 +341,6 @@ function readHosts(names: string[], environment?: CdnOptions['environment']): st
       return [];
     }
   });
-}
-
-function parseAbsoluteExpiration(value: string): number | undefined {
-  if (/^\d{10}$/.test(value)) return Number(value) * 1000;
-  if (/^\d{13}$/.test(value)) return Number(value);
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(value)) {
-    return undefined;
-  }
-  const timestamp = Date.parse(value);
-  return Number.isFinite(timestamp) ? timestamp : undefined;
 }
 
 async function matchingFile(path: string, expectedSize?: number): Promise<Stats | undefined> {

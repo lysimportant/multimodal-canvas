@@ -1,4 +1,4 @@
-# 源码开发的数据库与队列；对象存储只使用外部 R2，New API 另行部署。
+# 源码开发的数据库与队列；对象存储使用外部私有桶，New API 另行部署。
 name: multimodal-canvas-dev
 services:
   postgres:

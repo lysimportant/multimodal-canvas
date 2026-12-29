@@ -1,4 +1,4 @@
-/** 使用合成变量检查 Compose 的本地数据库、R2、OSS 权限隔离和稳定密钥；不启动业务设施。 */
+/** 使用合成变量检查 Compose 的本地数据库、OSS 权限隔离和稳定密钥；不启动业务设施。 */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
@@ -35,10 +35,14 @@ const environment = {
   DOCKER_HOST: 'unix:///synthetic-canvas-test/nonexistent.sock',
   COMPOSE_DISABLE_ENV_FILE: '1',
   COMPOSE_PROFILES: '',
-  S3_ENDPOINT: 'https://synthetic-account.r2.cloudflarestorage.com',
+  S3_ENDPOINT: 'https://s3.oss-cn-hongkong.aliyuncs.com',
   S3_BUCKET: 'synthetic-canvas',
   S3_ACCESS_KEY: 'synthetic-access-key',
   S3_SECRET_KEY: 'synthetic-secret-key',
+  OSS_VIDEO_READ_KEY: 'synthetic-api-read-key',
+  OSS_VIDEO_READ_SECRET: 'synthetic-api-read-secret',
+  OSS_PRIMARY_READ_KEY: 'synthetic-worker-read-key',
+  OSS_PRIMARY_READ_SECRET: 'synthetic-worker-read-secret',
   NEW_API_ISSUER: 'https://newapi.example.com',
   NEW_API_CLIENT_ID: 'canvas',
   NEW_API_INSTANCE_ID: 'main',
@@ -61,7 +65,7 @@ function compose({ profile, values = {} } = {}) {
   );
 }
 
-test('默认栈仅含应用、数据库、队列和一次性初始化/迁移，R2 配置必须存在', () => {
+test('默认栈仅含应用、数据库、队列和一次性初始化/迁移，对象存储配置必须存在', () => {
   const configuration = compose({ values: { CANVAS_WEB_URL: 'http://localhost:8080' } });
   assert.deepEqual(Object.keys(configuration.services).sort(), [
     'api',
@@ -78,13 +82,17 @@ test('默认栈仅含应用、数据库、队列和一次性初始化/迁移，R
     'S3_BUCKET',
     'S3_ACCESS_KEY',
     'S3_SECRET_KEY',
+    'OSS_VIDEO_READ_KEY',
+    'OSS_VIDEO_READ_SECRET',
+    'OSS_PRIMARY_READ_KEY',
+    'OSS_PRIMARY_READ_SECRET',
     'NEW_API_ISSUER',
   ]) {
     assert.throws(() => compose({ values: { [name]: '' } }));
   }
 });
 
-test('部署固定持久执行和 New API，R2 region/校验和与代理素材配置一致', () => {
+test('部署固定持久执行和 New API，香港 OSS 默认直连下载并经本站供应素材', () => {
   const configuration = compose();
   for (const service of ['api', 'worker', 'migrate']) {
     const runtime = configuration.services[service].environment;
@@ -92,11 +100,12 @@ test('部署固定持久执行和 New API，R2 region/校验和与代理素材�
     assert.equal(runtime.RUN_SERVICE, 'bullmq');
     assert.equal(runtime.WORKER_PROVIDER, 'newapi');
     assert.equal(runtime.S3_ENDPOINT, environment.S3_ENDPOINT);
-    assert.equal(runtime.S3_REGION, 'auto');
+    assert.equal(runtime.S3_REGION, 'cn-hongkong');
     assert.equal(runtime.AWS_REQUEST_CHECKSUM_CALCULATION, 'WHEN_REQUIRED');
     assert.equal(runtime.AWS_RESPONSE_CHECKSUM_VALIDATION, 'WHEN_REQUIRED');
     assert.equal(runtime.S3_UPLOAD_MODE, 'proxy');
-    assert.equal(runtime.S3_DOWNLOAD_MODE, 'proxy');
+    assert.equal(runtime.S3_DOWNLOAD_MODE, 'direct');
+    assert.equal(runtime.S3_PROVIDER_ENDPOINT, '');
     assert.equal(runtime.FFMPEG_ENABLED, 'true');
     assert.equal(runtime.FFPROBE_ENABLED, 'true');
     assert.equal(runtime.NEW_API_REDIRECT_URI, 'http://localhost:8080/v1/auth/newapi/callback');
@@ -116,6 +125,43 @@ test('部署固定持久执行和 New API，R2 region/校验和与代理素材�
     'service_completed_successfully',
   );
   assert.equal(configuration.services.worker.depends_on.api.condition, 'service_healthy');
+});
+
+test('Compose 将香港 OSS 内网端点和可选下载代理传递给 API、Worker 和 migrate', () => {
+  const endpoint = 'https://s3.oss-cn-hongkong-internal.aliyuncs.com';
+  const configuration = compose({
+    values: {
+      S3_ENDPOINT: endpoint,
+      S3_DOWNLOAD_MODE: 'proxy',
+      OSS_PRIMARY_READ_KEY: 'synthetic-oss-reader',
+      OSS_PRIMARY_READ_SECRET: 'synthetic-oss-secret',
+    },
+  });
+  assert.equal(
+    configuration.services.worker.environment.OSS_VIDEO_READ_KEY,
+    'synthetic-oss-reader',
+  );
+  assert.equal(
+    configuration.services.worker.environment.OSS_VIDEO_READ_SECRET,
+    'synthetic-oss-secret',
+  );
+  assert.equal(
+    configuration.services.api.environment.OSS_VIDEO_READ_KEY,
+    environment.OSS_VIDEO_READ_KEY,
+  );
+  assert.equal(
+    configuration.services.api.environment.OSS_VIDEO_READ_SECRET,
+    environment.OSS_VIDEO_READ_SECRET,
+  );
+  assert.equal(configuration.services.migrate.environment.OSS_VIDEO_READ_KEY, undefined);
+  for (const service of ['api', 'worker', 'migrate']) {
+    const runtime = configuration.services[service].environment;
+    assert.equal(runtime.S3_REGION, 'cn-hongkong');
+    assert.equal(runtime.S3_ENDPOINT, endpoint);
+    assert.equal(runtime.S3_UPLOAD_MODE, 'proxy');
+    assert.equal(runtime.S3_DOWNLOAD_MODE, 'proxy');
+    assert.equal(runtime.S3_PROVIDER_ENDPOINT, '');
+  }
 });
 
 test('只有 Web 发布回环端口；数据与稳定密钥卷名称保持原部署兼容', () => {
@@ -236,19 +282,19 @@ test('默认使用本地 PostgreSQL，外部 DATABASE_URL 不改变数据库或�
   }
 });
 
-test('OSS 视频副本默认关闭，未提供凭据仍可解析配置', () => {
+test('OSS 副本默认关闭，Compose 只传递主桶读写凭据', () => {
   const { services } = compose();
   for (const name of ['api', 'worker']) {
     const runtime = services[name].environment;
     assert.equal(runtime.OSS_VIDEO_ENABLED, 'false');
     assert.equal(runtime.OSS_CN_ENABLED, 'false');
-    for (const key of ['READ_KEY', 'READ_SECRET', 'WRITE_KEY', 'WRITE_SECRET']) {
+    for (const key of ['WRITE_KEY', 'WRITE_SECRET']) {
       assert.ok(!runtime[`OSS_VIDEO_${key}`], `${name} 不应含默认 OSS 凭据`);
     }
   }
 });
 
-test('启用 OSS 后仅 API 取得读凭据、Worker 取得写凭据，其他服务均无 OSS 凭据', () => {
+test('启用 OSS 副本后仅 API 收到副本读凭据，Worker 保留独立主桶读凭据', () => {
   const read = {
     OSS_VIDEO_READ_KEY: 'synthetic-read-id',
     OSS_VIDEO_READ_SECRET: 'synthetic-read-secret',
@@ -266,7 +312,16 @@ test('启用 OSS 后仅 API 取得读凭据、Worker 取得写凭据，其他服
   const { services } = compose({ profile: 'server', values: { ...shared, ...read, ...write } });
   assert.ok(services.api && services.worker && services.gateway);
   for (const [name, service] of Object.entries(services)) {
-    const expected = name === 'api' ? read : name === 'worker' ? write : {};
+    const expected =
+      name === 'api'
+        ? read
+        : name === 'worker'
+          ? {
+              ...write,
+              OSS_VIDEO_READ_KEY: environment.OSS_PRIMARY_READ_KEY,
+              OSS_VIDEO_READ_SECRET: environment.OSS_PRIMARY_READ_SECRET,
+            }
+          : {};
     const runtime = service.environment ?? {};
     if (name === 'api' || name === 'worker') {
       assert.equal(runtime.OSS_VIDEO_ENABLED, shared.OSS_VIDEO_ENABLED);
@@ -282,7 +337,7 @@ test('启用 OSS 后仅 API 取得读凭据、Worker 取得写凭据，其他服
     const serialized = JSON.stringify(service);
     for (const [key, value] of Object.entries({ ...read, ...write })) {
       assert.equal(runtime[key], expected[key], `${name} 的 ${key} 映射错误`);
-      if (!(key in expected)) {
+      if (expected[key] !== value) {
         assert.ok(!serialized.includes(value), `${name} 泄露了 ${key}`);
       }
     }

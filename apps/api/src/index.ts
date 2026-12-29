@@ -1,6 +1,6 @@
 import { buildApp } from './app';
 import { isAbsolute } from 'node:path';
-import { createChinaMediaMirror, createVideoMirror } from './video-mirror';
+import { createChinaMediaMirror, createVideoMirror, type VideoMirror } from './video-mirror';
 import { ResultMediaCache } from './result-media-cache';
 import { FilePromptSkillStore, PrismaPromptSkillStore } from './prompt-skill-store';
 import { PrismaClient } from '@prisma/client';
@@ -12,7 +12,13 @@ import { NewApiAccountService } from './newapi-account-service';
 import { NewApiAccountSettings } from './newapi-account-settings';
 import { AuthService, PERSISTENT_SESSION_TTL_SECONDS } from './auth-service';
 import type { NewApiVideoContract } from '@multimodal-canvas/providers';
-import { FileSystemBlobStore, MemoryAssetStore, PrismaAssetStore, S3BlobStore } from './assets';
+import {
+  FileSystemBlobStore,
+  isHongKongOssStorage,
+  MemoryAssetStore,
+  PrismaAssetStore,
+  S3BlobStore,
+} from './assets';
 import { FileProjectStore, PrismaProjectStore } from './projects';
 import { BullMqRunService, MemoryRunService, redisConnectionFromUrl } from './runs';
 import { PrismaWebhookEventStore } from './webhooks';
@@ -29,6 +35,21 @@ import { assertApiStartupConfiguration } from './startup-config';
 import { resolveS3DownloadMode, resolveS3UploadMode } from './upload-transport';
 
 assertApiStartupConfiguration();
+
+const s3Endpoint = process.env.S3_ENDPOINT;
+const s3Region = process.env.S3_REGION;
+const hongKongOss = isHongKongOssStorage(s3Region, s3Endpoint);
+const s3AccessKey = process.env.S3_ACCESS_KEY;
+const s3SecretKey = process.env.S3_SECRET_KEY;
+const ossReadKey = hongKongOss ? process.env.OSS_VIDEO_READ_KEY?.trim() : undefined;
+const ossReadSecret = hongKongOss ? process.env.OSS_VIDEO_READ_SECRET?.trim() : undefined;
+if (
+  hongKongOss &&
+  process.env.S3_BUCKET &&
+  (!ossReadKey || !ossReadSecret || !s3AccessKey?.trim() || !s3SecretKey?.trim())
+) {
+  throw new Error('香港 OSS 主存储需要完整的独立读写凭据');
+}
 
 /** 上传传输方式在客户端初始化前完成校验。 */
 const s3UploadMode = resolveS3UploadMode(process.env.S3_UPLOAD_MODE);
@@ -134,11 +155,14 @@ const localBlobStore = prisma
 const blobStore = prisma
   ? process.env.S3_BUCKET
     ? new S3BlobStore(process.env.S3_BUCKET, {
-        endpoint: process.env.S3_ENDPOINT,
-        region: process.env.S3_REGION,
-        accessKeyId: process.env.S3_ACCESS_KEY,
-        secretAccessKey: process.env.S3_SECRET_KEY,
-        forcePathStyle: Boolean(process.env.S3_ENDPOINT),
+        endpoint: s3Endpoint,
+        region: s3Region,
+        accessKeyId: hongKongOss ? ossReadKey : s3AccessKey,
+        secretAccessKey: hongKongOss ? ossReadSecret : s3SecretKey,
+        ...(hongKongOss && s3AccessKey && s3SecretKey
+          ? { writeCredentials: { accessKeyId: s3AccessKey, secretAccessKey: s3SecretKey } }
+          : {}),
+        forcePathStyle: Boolean(s3Endpoint) && !hongKongOss,
       })
     : localBlobStore
   : undefined;
@@ -175,8 +199,22 @@ const assetStore = prisma
           }
         : {}),
       ...(s3KeyPrefix ? { keyPrefix: s3KeyPrefix } : {}),
+      mediaKeyLayout: Boolean(process.env.S3_BUCKET) && hongKongOss,
     })
   : new MemoryAssetStore();
+const hongKongPrimaryReader: VideoMirror | undefined =
+  hongKongOss && blobStore instanceof S3BlobStore && assetStore instanceof PrismaAssetStore
+    ? {
+        primary: true,
+        sign(assetId, sha256, sizeBytes, expiresIn, imageMimeType) {
+          return assetStore.createPresignedGetUrl(assetId, {
+            version: 1,
+            expiresIn,
+            expectedGeneratedOriginal: { sha256, sizeBytes, imageMimeType },
+          });
+        },
+      }
+    : undefined;
 const uploadSessionStore = prisma
   ? new PrismaUploadSessionStore(prisma, {
       blobStore: blobStore!,
@@ -207,7 +245,7 @@ const app = buildApp({
   authService,
   promptSkillStore,
   s3DownloadMode,
-  videoMirror,
+  videoMirror: hongKongPrimaryReader ?? videoMirror,
   chinaMediaMirror,
   resultMediaCache,
   runService,

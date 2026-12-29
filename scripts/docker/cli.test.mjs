@@ -18,10 +18,14 @@ async function fixture(t, { withOverride = false } = {}) {
   await writeFile(
     join(directory, '.env.compose'),
     [
-      'S3_ENDPOINT=https://synthetic.r2.cloudflarestorage.com',
+      'S3_ENDPOINT=https://s3.oss-cn-hongkong.aliyuncs.com',
       'S3_BUCKET=synthetic-canvas',
       'S3_ACCESS_KEY=synthetic-access-key',
       'S3_SECRET_KEY=synthetic-secret-key',
+      'OSS_VIDEO_READ_KEY=synthetic-api-read-key',
+      'OSS_VIDEO_READ_SECRET=synthetic-api-read-secret',
+      'OSS_PRIMARY_READ_KEY=synthetic-worker-read-key',
+      'OSS_PRIMARY_READ_SECRET=synthetic-worker-read-secret',
       'NEW_API_ISSUER=https://newapi.example.test',
       'NEW_API_CLIENT_ID=canvas',
       'NEW_API_INSTANCE_ID=main',

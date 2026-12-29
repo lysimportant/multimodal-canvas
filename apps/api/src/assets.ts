@@ -14,7 +14,7 @@ import {
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
-import { PrismaClient, Prisma } from '@prisma/client';
+import { PrismaClient, Prisma, type MediaType as PrismaMediaType } from '@prisma/client';
 import type { Asset, AssetStatus, MediaType } from '@multimodal-canvas/domain';
 import type { AssetByteRange } from './asset-shares';
 import type { LocalUploadVolume } from './local-uploads';
@@ -34,6 +34,8 @@ export type AssetEvictionResult = { evicted: number; bytes: number };
 export type AssetContentSource = {
   /** 完整对象的实际长度，单位为字节。 */
   sizeBytes: number;
+  /** 对象存储返回的类型，用于无法覆盖响应头的直签。 */
+  contentType?: string;
   /** 优先使用 Worker 已完成的本地归档，未命中时走原存储。 */
   cached?: true;
   /** 打开完整对象或闭区间内容流；对象已删除时返回 undefined，传输错误抛出。 */
@@ -49,7 +51,7 @@ type BlobDeleteFailure = { key: string; error: unknown };
 
 /** Object storage boundary used by asset metadata stores. */
 export interface BlobStore {
-  put(key: string, content: Buffer): Promise<void>;
+  put(key: string, content: Buffer, contentType?: string): Promise<void>;
   get(key: string): Promise<Buffer | undefined>;
   delete(key: string): Promise<void>;
   /** 删除指定键并报告未能删除的对象。 */
@@ -57,7 +59,10 @@ export interface BlobStore {
   /** 可选的无内容存在性检查；只有对象缺失返回 false，权限及传输错误必须抛出。 */
   exists?(key: string): Promise<boolean>;
   /** 查询对象实际长度；缺失返回 undefined，其它存储错误抛出。 */
-  head?(key: string): Promise<{ sizeBytes: number } | undefined>;
+  head?(
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<{ sizeBytes: number; contentType?: string } | undefined>;
   /** 按闭区间打开对象流；expectedSize 用于核对 HEAD 与 GET 是否仍指向同一内容。 */
   open?(key: string, range?: AssetByteRange, expectedSize?: number): Promise<Readable | undefined>;
   /** Optional native short-lived GET URL (for example an S3 presigned URL). */
@@ -65,6 +70,8 @@ export interface BlobStore {
     key: string,
     options?: { expiresIn?: number; contentType?: string },
   ): Promise<string>;
+  /** 读取签名采用对象已存的响应类型，需要先核对 HEAD。 */
+  readonly presignUsesStoredContentType?: boolean;
   /** 可选的对象列举能力，供孤儿回收使用；不支持时回收器直接跳过。 */
   list?(prefix: string): AsyncIterable<BlobObjectInfo>;
 }
@@ -73,6 +80,15 @@ type BlobDeletionStore = Pick<BlobStore, 'delete' | 'deleteBatch'>;
 
 const S3_DELETE_BATCH_SIZE = 1000;
 const BLOB_DELETE_CONCURRENCY = 16;
+const HONG_KONG_OSS_READ_ENDPOINT = 'https://s3.oss-cn-hongkong.aliyuncs.com';
+const HONG_KONG_OSS_READ_TIMEOUT_MS = 1200;
+
+export function isHongKongOssStorage(region?: string, endpoint?: string): boolean {
+  return (
+    region === 'cn-hongkong' &&
+    /^https:\/\/s3\.oss-cn-hongkong(?:-internal)?\.aliyuncs\.com\/?$/i.test(endpoint ?? '')
+  );
+}
 
 async function deleteBlobsIndividually(
   store: Pick<BlobStore, 'delete'>,
@@ -115,9 +131,19 @@ export async function uploadDigest(content: Buffer, algorithm: 'sha256' | 'md5')
   return hash.digest();
 }
 
-/** S3-compatible object storage adapter (works with R2 in development). */
+/** S3-compatible object storage adapter. */
 export class S3BlobStore implements BlobStore {
   private readonly client: S3Client;
+  private readonly writer?: S3Client;
+  private readonly readSigner?: S3Client;
+
+  private get writeClient(): S3Client {
+    return this.writer ?? this.client;
+  }
+
+  get presignUsesStoredContentType(): boolean {
+    return this.readSigner !== undefined;
+  }
 
   constructor(
     private readonly bucket: string,
@@ -127,30 +153,70 @@ export class S3BlobStore implements BlobStore {
       accessKeyId?: string;
       secretAccessKey?: string;
       forcePathStyle?: boolean;
+      writeCredentials?: { accessKeyId: string; secretAccessKey: string };
     } = {},
   ) {
     if (!bucket.trim()) throw new Error('S3 bucket is required');
-    this.client = new S3Client({
+    const readCredentials =
+      options.accessKeyId && options.secretAccessKey
+        ? { accessKeyId: options.accessKeyId, secretAccessKey: options.secretAccessKey }
+        : undefined;
+    const shared = {
       region: options.region ?? 'us-east-1',
       ...(options.endpoint ? { endpoint: options.endpoint } : {}),
       ...(options.forcePathStyle === undefined ? {} : { forcePathStyle: options.forcePathStyle }),
-      ...(options.accessKeyId && options.secretAccessKey
-        ? {
-            credentials: {
-              accessKeyId: options.accessKeyId,
-              secretAccessKey: options.secretAccessKey,
-            },
-          }
-        : {}),
+    };
+    this.client = new S3Client({
+      ...shared,
+      ...(readCredentials ? { credentials: readCredentials } : {}),
     });
+    if (isHongKongOssStorage(options.region, options.endpoint)) {
+      if (
+        !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket) ||
+        !readCredentials?.accessKeyId.trim() ||
+        !readCredentials.secretAccessKey.trim()
+      ) {
+        throw new Error('香港 OSS 主存储需要私有桶及独立读取凭据');
+      }
+      this.readSigner = new S3Client({
+        region: 'cn-hongkong',
+        endpoint: HONG_KONG_OSS_READ_ENDPOINT,
+        forcePathStyle: false,
+        responseChecksumValidation: 'WHEN_REQUIRED',
+        credentials: readCredentials,
+      });
+    }
+    if (options.writeCredentials) {
+      if (
+        !options.writeCredentials.accessKeyId.trim() ||
+        !options.writeCredentials.secretAccessKey.trim()
+      )
+        throw new Error('missing object storage write credentials');
+      this.writer = new S3Client({ ...shared, credentials: options.writeCredentials });
+    }
   }
 
-  async put(key: string, content: Buffer) {
-    await this.client.send(new PutObjectCommand({ Bucket: this.bucket, Key: key, Body: content }));
+  async put(key: string, content: Buffer, contentType?: string) {
+    const mimeType = this.presignUsesStoredContentType
+      ? validStorageContentType(contentType)
+      : undefined;
+    await this.writeClient.send(
+      new PutObjectCommand({
+        Bucket: this.bucket,
+        Key: key,
+        Body: content,
+        ...(mimeType ? { ContentType: mimeType } : {}),
+      }),
+    );
   }
 
-  /** 单次 PUT 由 R2 验证 Content-MD5。中断恢复时先核对同键对象，不重复传输已写完的原件。 */
-  async archiveUpload(key: string, content: Buffer, signal: AbortSignal): Promise<void> {
+  /** 单次 PUT 由对象存储验证 Content-MD5。中断恢复时先核对同键对象，不重复传输已写完的原件。 */
+  async archiveUpload(
+    key: string,
+    content: Buffer,
+    signal: AbortSignal,
+    contentType?: string,
+  ): Promise<void> {
     const digest = await uploadDigest(content, 'md5');
     const target = { Bucket: this.bucket, Key: key };
     const verified = async () => {
@@ -170,8 +236,16 @@ export class S3BlobStore implements BlobStore {
       }
     };
     if (await verified()) return;
-    await this.client.send(
-      new PutObjectCommand({ ...target, Body: content, ContentMD5: digest.toString('base64') }),
+    const mimeType = this.presignUsesStoredContentType
+      ? validStorageContentType(contentType)
+      : undefined;
+    await this.writeClient.send(
+      new PutObjectCommand({
+        ...target,
+        Body: content,
+        ContentMD5: digest.toString('base64'),
+        ...(mimeType ? { ContentType: mimeType } : {}),
+      }),
       { abortSignal: signal },
     );
     if (!(await verified())) throw new Error('uploaded object verification failed');
@@ -191,15 +265,22 @@ export class S3BlobStore implements BlobStore {
   }
 
   /** 用 S3 HEAD 取得实际对象长度，不下载内容。 */
-  async head(key: string): Promise<{ sizeBytes: number } | undefined> {
+  async head(
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<{ sizeBytes: number; contentType?: string } | undefined> {
     try {
       const response = await this.client.send(
         new HeadObjectCommand({ Bucket: this.bucket, Key: key }),
+        signal ? { abortSignal: signal } : undefined,
       );
       if (!Number.isSafeInteger(response.ContentLength) || response.ContentLength! < 0) {
         throw new Error('S3 object length is unavailable');
       }
-      return { sizeBytes: response.ContentLength! };
+      return {
+        sizeBytes: response.ContentLength!,
+        ...(response.ContentType ? { contentType: response.ContentType } : {}),
+      };
     } catch (error) {
       if (isS3NotFound(error)) return undefined;
       throw error;
@@ -247,10 +328,12 @@ export class S3BlobStore implements BlobStore {
   }
 
   async delete(key: string) {
-    await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }));
+    await this.writeClient.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }));
   }
 
   async deleteBatch(keys: readonly string[]): Promise<BlobDeleteFailure[]> {
+    // 香港 OSS 按单个对象授权清理，避开批量删除的额外校验和要求。
+    if (this.writer) return deleteBlobsIndividually(this, keys);
     const failures: BlobDeleteFailure[] = [];
     for (let offset = 0; offset < keys.length; offset += S3_DELETE_BATCH_SIZE) {
       const batch = keys.slice(offset, offset + S3_DELETE_BATCH_SIZE);
@@ -329,7 +412,7 @@ export class S3BlobStore implements BlobStore {
       Key: key,
       ...(options.contentType ? { ContentType: options.contentType } : {}),
     });
-    return getSignedUrl(this.client, command, { expiresIn: options.expiresIn ?? 900 });
+    return getSignedUrl(this.writeClient, command, { expiresIn: options.expiresIn ?? 900 });
   }
 
   async createPresignedGetUrl(
@@ -339,9 +422,14 @@ export class S3BlobStore implements BlobStore {
     const command = new GetObjectCommand({
       Bucket: this.bucket,
       Key: key,
-      ...(options.contentType ? { ResponseContentType: options.contentType } : {}),
+      // 香港 OSS 拒绝在短期 GET 链接中覆盖响应 Content-Type。
+      ...(!this.presignUsesStoredContentType && options.contentType
+        ? { ResponseContentType: options.contentType }
+        : {}),
     });
-    return getSignedUrl(this.client, command, { expiresIn: options.expiresIn ?? 300 });
+    return getSignedUrl(this.readSigner ?? this.client, command, {
+      expiresIn: options.expiresIn ?? 300,
+    });
   }
 }
 
@@ -1323,11 +1411,13 @@ export type PrismaAssetStoreOptions = {
   localUploads?: LocalUploadVolume;
   blobStore?: BlobStore;
   resultMediaCache?: ResultMediaCache;
-  /** 删除资产时一并清理的辅助对象存储（例如配置 R2 时同步删除本地遗留副本）。 */
+  /** 删除资产时一并清理辅助对象存储及本地遗留副本。 */
   secondaryBlobStores?: readonly BlobDeletionStore[];
   projectId?: string;
   ownerId?: string;
   keyPrefix?: string;
+  /** 新写入按媒体分类，已有资产和版本始终从各行的 contentKey 读取。 */
+  mediaKeyLayout?: boolean;
   contentUrl?: (assetId: string) => string;
 };
 
@@ -1335,11 +1425,13 @@ export type PrismaAssetStoreOptions = {
 export class PrismaAssetStore implements AssetStore {
   private readonly localUploads?: LocalUploadVolume;
   private readonly blobStore: BlobStore;
+  private readonly primaryBlobStore: BlobStore;
   private readonly resultMediaCache?: ResultMediaCache;
   private readonly secondaryBlobStores: readonly BlobDeletionStore[];
   private readonly projectId?: string;
   private readonly ownerId?: string;
   private readonly keyPrefix: string;
+  private readonly mediaKeyLayout: boolean;
   private readonly contentUrl: (assetId: string) => string;
 
   async missingStoredAssetIds(ids: readonly string[]): Promise<string[]> {
@@ -1365,8 +1457,8 @@ export class PrismaAssetStore implements AssetStore {
       : optionsOrBlobStore;
     this.localUploads = options.localUploads;
     this.resultMediaCache = options.resultMediaCache;
-    const primary = options.blobStore ?? new MemoryBlobStore();
-    this.blobStore = this.localUploads?.readThrough(primary) ?? primary;
+    this.primaryBlobStore = options.blobStore ?? new MemoryBlobStore();
+    this.blobStore = this.localUploads?.readThrough(this.primaryBlobStore) ?? this.primaryBlobStore;
     this.secondaryBlobStores = [
       ...(options.secondaryBlobStores ?? []),
       ...(this.localUploads ? [this.localUploads.objects] : []),
@@ -1374,6 +1466,7 @@ export class PrismaAssetStore implements AssetStore {
     this.projectId = options.projectId;
     this.ownerId = options.ownerId;
     this.keyPrefix = trimPrefix(options.keyPrefix ?? 'assets');
+    this.mediaKeyLayout = options.mediaKeyLayout ?? false;
     this.contentUrl = options.contentUrl ?? ((assetId) => `/v1/assets/${assetId}/content`);
   }
 
@@ -1496,7 +1589,7 @@ export class PrismaAssetStore implements AssetStore {
     const hash =
       input.localUpload?.verifiedSha256 ??
       (await uploadDigest(input.content, 'sha256')).toString('hex');
-    const contentKey = this.versionKey(id, 1);
+    const contentKey = this.versionKey(id, 1, input.mediaType);
     const derivatives = mapDerivativeInputs(id, input.derivatives);
     const derivedMetadata = metadataWithDerivatives(input.metadata, derivatives, id);
     const assetMetadata = withLatestVersionMetadata(derivedMetadata, 1);
@@ -1505,12 +1598,13 @@ export class PrismaAssetStore implements AssetStore {
         if (!this.localUploads || derivatives.length) throw new Error('invalid local upload');
         await this.localUploads.stage(id, contentKey, input.content, input.localUpload.uploadId);
       } else {
-        await this.blobStore.put(contentKey, input.content);
+        await this.blobStore.put(contentKey, input.content, input.mimeType);
       }
       for (const derivative of derivatives) {
         await this.blobStore.put(
           this.derivativeKey(contentKey, derivative.kind),
           derivative.content,
+          derivative.mimeType,
         );
       }
       const row = await this.prisma.$transaction(async (transaction) => {
@@ -1988,9 +2082,13 @@ export class PrismaAssetStore implements AssetStore {
       content: Buffer.from(input.content),
       ...(input.generator ? { generator: input.generator } : {}),
     };
-    // 即时缩略图已在内存缓存。本地原件的预览由后台统一写回，避免读请求等待 R2。
+    // 即时缩略图已在内存缓存，本地原件的预览由后台写回对象存储。
     if (await this.localUploads?.objects.exists(row.contentKey)) return undefined;
-    await this.blobStore.put(this.derivativeKey(row.contentKey, kind), derivative.content);
+    await this.blobStore.put(
+      this.derivativeKey(row.contentKey, kind),
+      derivative.content,
+      derivative.mimeType,
+    );
     await this.prisma.asset.update({
       where: { id },
       data: {
@@ -2058,7 +2156,7 @@ export class PrismaAssetStore implements AssetStore {
   ): Promise<AssetVersionRecord | undefined> {
     const existing = await this.prisma.asset.findFirst({
       where: { id: assetId, ...this.scopeWhere(scope) },
-      select: { id: true, metadata: true },
+      select: { id: true, metadata: true, mediaType: true, mimeType: true },
     });
     if (!existing) return undefined;
     const latest = await this.prisma.assetVersion.findFirst({
@@ -2068,8 +2166,8 @@ export class PrismaAssetStore implements AssetStore {
     });
     const version = (latest?.version ?? 0) + 1;
     const hash = sha256(input.content);
-    const contentKey = this.versionKey(assetId, version);
-    await this.blobStore.put(contentKey, input.content);
+    const contentKey = this.versionKey(assetId, version, existing.mediaType);
+    await this.blobStore.put(contentKey, input.content, existing.mimeType);
     try {
       const row = await this.prisma.$transaction(async (transaction) => {
         const created = await transaction.assetVersion.create({
@@ -2194,28 +2292,35 @@ export class PrismaAssetStore implements AssetStore {
       !/^[a-f0-9]{64}$/.test(preview.sha256)
     )
       return undefined;
-    const key = this.derivativeKey(row.contentKey, 'preview');
-    const source = await this.blobContentSource(key, preview.sizeBytes);
-    if (!source || source.sizeBytes !== preview.sizeBytes) return undefined;
-    return {
-      ...source,
-      ...(this.blobStore.createPresignedGetUrl
-        ? {
-            sign: async (expiresIn: number) => {
-              if (
-                source.cached &&
-                (await this.blobStore.head?.(key))?.sizeBytes !== source.sizeBytes
-              ) {
-                return undefined;
-              }
-              return this.blobStore.createPresignedGetUrl!(key, {
-                expiresIn,
-                contentType: 'video/mp4',
-              });
-            },
-          }
-        : {}),
-    };
+    const presigner = this.primaryBlobStore.createPresignedGetUrl;
+    for (const key of this.derivativeReadKeys(row.contentKey, 'preview')) {
+      const source = await this.blobContentSource(key, preview.sizeBytes);
+      if (!source) continue;
+      if (source.sizeBytes !== preview.sizeBytes) return undefined;
+      return {
+        ...source,
+        ...(presigner
+          ? {
+              sign: async (expiresIn: number) => {
+                if (await this.localUploads?.objects.exists(key)) return undefined;
+                const object = source.cached ? await this.primaryBlobStore.head?.(key) : source;
+                if (
+                  object?.sizeBytes !== source.sizeBytes ||
+                  (this.primaryBlobStore.presignUsesStoredContentType &&
+                    !matchesStoredMimeType(object.contentType, 'video/mp4'))
+                ) {
+                  return undefined;
+                }
+                return presigner.call(this.primaryBlobStore, key, {
+                  expiresIn,
+                  contentType: 'video/mp4',
+                });
+              },
+            }
+          : {}),
+      };
+    }
+    return undefined;
   }
 
   /** 查询选定对象的长度并延迟打开流；旧 BlobStore 沿用完整 Buffer，存储错误不回退。 */
@@ -2243,6 +2348,7 @@ export class PrismaAssetStore implements AssetStore {
       return info
         ? {
             sizeBytes: info.sizeBytes,
+            ...(info.contentType ? { contentType: info.contentType } : {}),
             open: async (range) => this.blobStore.open!(key, range, info.sizeBytes),
           }
         : undefined;
@@ -2259,16 +2365,38 @@ export class PrismaAssetStore implements AssetStore {
   /** 为授权范围内的源版本或实际存在的预览签名；预览支持新旧布局，错误保持显式。 */
   async createPresignedGetUrl(
     assetId: string,
-    options: { version?: number; derivative?: string; expiresIn: number },
+    options: {
+      version?: number;
+      derivative?: string;
+      expiresIn: number;
+      /** 香港原件回调仅可对路由已经核验并授权的生成首版签名。 */
+      expectedGeneratedOriginal?: { sha256: string; sizeBytes: number; imageMimeType?: string };
+    },
     scope: AssetScope = {},
   ): Promise<string | undefined> {
-    const presigner = this.blobStore.createPresignedGetUrl;
-    if (!presigner) return undefined;
+    const presigner = this.primaryBlobStore.createPresignedGetUrl;
+    const usesStoredContentType = this.primaryBlobStore.presignUsesStoredContentType;
+    const expected = options.expectedGeneratedOriginal;
+    if (
+      !presigner ||
+      !Number.isSafeInteger(options.expiresIn) ||
+      options.expiresIn < 1 ||
+      (options.version !== undefined &&
+        (!Number.isSafeInteger(options.version) ||
+          options.version < 1 ||
+          options.version > 2147483647 ||
+          options.derivative !== undefined)) ||
+      (expected && options.version !== 1)
+    )
+      return undefined;
     const asset = await this.prisma.asset.findFirst({
       where: { id: assetId, ...this.scopeWhere(scope) },
       select: {
         contentKey: true,
         mimeType: true,
+        sizeBytes: true,
+        status: true,
+        sha256: true,
         metadata: true,
         createdAt: true,
         owner: { select: { role: true } },
@@ -2277,38 +2405,80 @@ export class PrismaAssetStore implements AssetStore {
     if (!asset || isExpiredPrismaRow(asset)) return undefined;
     let key = asset.contentKey;
     let contentType = asset.mimeType;
+    let sizeBytes = Number(asset.sizeBytes);
     if (options.version !== undefined) {
       const version = await this.prisma.assetVersion.findFirst({
         where: { assetId, version: options.version },
-        select: { contentKey: true },
+        select: { contentKey: true, sizeBytes: true, sha256: true },
       });
       if (!version) return undefined;
+      if (
+        expected &&
+        (asset.status !== 'READY' ||
+          asRecord(asset.metadata)?.generated !== true ||
+          asset.contentKey !== version.contentKey ||
+          asset.sha256 !== expected.sha256 ||
+          version.sha256 !== expected.sha256 ||
+          sizeBytes !== expected.sizeBytes ||
+          Number(version.sizeBytes) !== expected.sizeBytes ||
+          !matchesGeneratedOriginalMime(contentType, expected.imageMimeType))
+      )
+        return undefined;
       key = version.contentKey;
+      sizeBytes = Number(version.sizeBytes);
     } else if (options.derivative !== undefined) {
       if (!isSafeDerivativeKind(options.derivative)) return undefined;
       const metadata = asRecord(asset.metadata);
       const descriptor = asRecord(asRecord(metadata?.derivatives)?.[options.derivative]);
       if (!descriptor?.mimeType) return undefined;
       contentType = String(descriptor.mimeType);
-      let existingKey: string | undefined;
+      const expectedDerivativeSize =
+        typeof descriptor.sizeBytes === 'number' ? descriptor.sizeBytes : undefined;
       for (const candidate of this.derivativeReadKeys(key, options.derivative)) {
-        const exists = this.blobStore.exists
-          ? await this.blobStore.exists(candidate)
-          : (await this.blobStore.get(candidate)) !== undefined;
-        if (exists) {
-          existingKey = candidate;
-          break;
+        if (await this.localUploads?.objects.exists(candidate)) return undefined;
+        if (expectedDerivativeSize !== undefined || usesStoredContentType) {
+          const object = await this.nativeObjectInfo(candidate);
+          if (!object) continue;
+          if (
+            (expectedDerivativeSize !== undefined && object.sizeBytes !== expectedDerivativeSize) ||
+            (usesStoredContentType && !matchesStoredMimeType(object.contentType, contentType))
+          )
+            return undefined;
+        } else if (!(await this.blobExists(candidate, this.primaryBlobStore))) {
+          continue;
         }
+        return presigner.call(this.primaryBlobStore, candidate, {
+          expiresIn: options.expiresIn,
+          contentType,
+        });
       }
-      if (!existingKey) return undefined;
-      key = existingKey;
+      return undefined;
     }
-    if (!Number.isFinite(options.expiresIn) || options.expiresIn < 1) return undefined;
+    if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 0) return undefined;
     if (await this.localUploads?.objects.exists(key)) return undefined;
-    return presigner.call(this.blobStore, key, {
+    const object = await this.nativeObjectInfo(
+      key,
+      expected ? AbortSignal.timeout(HONG_KONG_OSS_READ_TIMEOUT_MS) : undefined,
+    );
+    if (
+      object?.sizeBytes !== sizeBytes ||
+      (usesStoredContentType && !matchesStoredMimeType(object.contentType, contentType)) ||
+      (expected && !matchesGeneratedOriginalMime(object.contentType, expected.imageMimeType))
+    )
+      return undefined;
+    return presigner.call(this.primaryBlobStore, key, {
       expiresIn: options.expiresIn,
       contentType,
     });
+  }
+
+  private async nativeObjectInfo(
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<{ sizeBytes: number; contentType?: string } | undefined> {
+    if (this.primaryBlobStore.head) return this.primaryBlobStore.head(key, signal);
+    const content = await this.primaryBlobStore.get(key);
+    return content && { sizeBytes: content.byteLength };
   }
 
   /** 对互斥且有序的分区计数并取页；原始 scope 去重与已授权项目查询共用同一页边界。 */
@@ -2461,8 +2631,15 @@ export class PrismaAssetStore implements AssetStore {
     return latest?.version;
   }
 
-  private versionKey(assetId: string, version: number): string {
-    return `${this.keyPrefix}/${assetId}/v${version}`;
+  private versionKey(
+    assetId: string,
+    version: number,
+    mediaType: MediaType | PrismaMediaType,
+  ): string {
+    if (!this.mediaKeyLayout) return `${this.keyPrefix}/${assetId}/v${version}`;
+    const type = mediaType.toLowerCase();
+    const directory = type === 'image' ? 'picture' : type;
+    return `${this.keyPrefix}/${directory}/${assetId}/v${version}`;
   }
 
   /** 新派生文件写入源文件的旁路目录，源对象键和内容不变。 */
@@ -2476,10 +2653,8 @@ export class PrismaAssetStore implements AssetStore {
   }
 
   /** 优先调用存储的无内容检查；旧 BlobStore 才回退读取，以保持兼容。 */
-  private async blobExists(key: string): Promise<boolean> {
-    return this.blobStore.exists
-      ? this.blobStore.exists(key)
-      : (await this.blobStore.get(key)) !== undefined;
+  private async blobExists(key: string, store: BlobStore = this.blobStore): Promise<boolean> {
+    return store.exists ? store.exists(key) : (await store.get(key)) !== undefined;
   }
 }
 
@@ -2647,6 +2822,33 @@ function isBlobStore(value: PrismaAssetStoreOptions | BlobStore): value is BlobS
 
 function toPrismaMediaType(mediaType: MediaType): 'TEXT' | 'IMAGE' | 'AUDIO' | 'VIDEO' {
   return mediaType.toUpperCase() as 'TEXT' | 'IMAGE' | 'AUDIO' | 'VIDEO';
+}
+
+function matchesGeneratedOriginalMime(
+  value: string | undefined,
+  imageMimeType: string | undefined,
+): boolean {
+  const mimeType = value?.split(';', 1)[0]?.trim().toLowerCase();
+  return imageMimeType ? mimeType === imageMimeType : mimeType?.startsWith('video/') === true;
+}
+
+function normalizedMimeType(value: string | undefined): string | undefined {
+  const type = value?.split(';', 1)[0]?.trim().toLowerCase();
+  return type && /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/.test(type)
+    ? type
+    : undefined;
+}
+
+function validStorageContentType(value: string | undefined): string | undefined {
+  const contentType = value?.trim();
+  return contentType && !/[^\x20-\x7e]/.test(contentType) && normalizedMimeType(contentType)
+    ? contentType
+    : undefined;
+}
+
+function matchesStoredMimeType(actual: string | undefined, expected: string): boolean {
+  const type = normalizedMimeType(expected);
+  return type !== undefined && normalizedMimeType(actual) === type;
 }
 
 function isExpiredPrismaRow(
