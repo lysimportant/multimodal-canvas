@@ -14,7 +14,7 @@ body {
 
 body {
   color: #181713;
-  font-family: "Noto Sans SC", "Microsoft YaHei UI", sans-serif;
+  font-family: 'Noto Sans SC', 'Microsoft YaHei UI', sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -40,7 +40,7 @@ body {
   align-items: center;
   gap: 8px;
   color: #57574f;
-  font-family: "Bahnschrift", "Noto Sans SC", sans-serif;
+  font-family: 'Bahnschrift', 'Noto Sans SC', sans-serif;
   font-size: 11px;
   font-weight: 500;
   letter-spacing: 0.18em;
@@ -71,7 +71,7 @@ body {
 .head-row h1 {
   margin: 0;
   color: #171612;
-  font-family: "Noto Serif SC", "Noto Sans SC", serif;
+  font-family: 'Noto Serif SC', 'Noto Sans SC', serif;
   font-size: 51px;
   font-weight: 800;
   letter-spacing: 0.008em;
@@ -113,7 +113,7 @@ body {
 
 .date {
   color: #777268;
-  font-family: "Bahnschrift", sans-serif;
+  font-family: 'Bahnschrift', sans-serif;
   font-size: 11px;
   font-weight: 500;
   letter-spacing: 0.1em;
@@ -171,7 +171,7 @@ body {
     0 4px 14px rgba(0, 0, 0, 0.5),
     0 0 0 3px rgba(255, 100, 127, 0.15);
   color: #210911;
-  font-family: "Bahnschrift", sans-serif;
+  font-family: 'Bahnschrift', sans-serif;
   font-size: 13px;
   font-weight: 700;
   line-height: 1;
@@ -197,7 +197,7 @@ body {
 
 .notes-en {
   color: #ad3d53;
-  font-family: "Bahnschrift", sans-serif;
+  font-family: 'Bahnschrift', sans-serif;
   font-size: 10.5px;
   font-weight: 600;
   letter-spacing: 0.18em;
@@ -233,7 +233,7 @@ body {
   background: linear-gradient(135deg, #ff9d64 0%, #ff5581 64%, #f0449a 100%);
   box-shadow: 0 3px 9px -3px rgba(156, 49, 77, 0.62);
   color: #260b13;
-  font-family: "Bahnschrift", sans-serif;
+  font-family: 'Bahnschrift', sans-serif;
   font-size: 13px;
   font-weight: 700;
   line-height: 1;
@@ -275,7 +275,7 @@ body {
 
 .flow-en {
   color: #ad3d53;
-  font-family: "Bahnschrift", sans-serif;
+  font-family: 'Bahnschrift', sans-serif;
   font-weight: 600;
   letter-spacing: 0.18em;
 }
@@ -289,8 +289,7 @@ body {
   padding: 0 25px;
   border-radius: 18px;
   background:
-    radial-gradient(340px 100px at 8% 0%, rgba(255, 108, 125, 0.14), transparent 68%),
-    #171815;
+    radial-gradient(340px 100px at 8% 0%, rgba(255, 108, 125, 0.14), transparent 68%), #171815;
   box-shadow:
     0 16px 28px -20px rgba(31, 27, 20, 0.65),
     inset 0 1px 0 rgba(255, 255, 255, 0.055);
@@ -316,7 +315,7 @@ body {
   border-radius: 8px;
   background: rgba(255, 108, 128, 0.11);
   color: #ff9d9f;
-  font-family: "Bahnschrift", sans-serif;
+  font-family: 'Bahnschrift', sans-serif;
   font-size: 10px;
   font-weight: 600;
   letter-spacing: 0.04em;
@@ -353,7 +352,7 @@ body {
 
 .flow-arrow {
   color: #6c6a66;
-  font-family: "Bahnschrift", sans-serif;
+  font-family: 'Bahnschrift', sans-serif;
   font-size: 17px;
   font-weight: 300;
   line-height: 1;
@@ -389,7 +388,7 @@ body {
   align-items: center;
   gap: 5px;
   color: #66645b;
-  font-family: "Noto Sans SC", sans-serif;
+  font-family: 'Noto Sans SC', sans-serif;
   font-size: 9.5px;
   letter-spacing: 0.07em;
 }
