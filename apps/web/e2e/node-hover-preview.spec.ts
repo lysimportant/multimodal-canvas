@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { CanvasDocument, RequestPromptRecord } from '@multimodal-canvas/domain';
 import { openNodeMedia } from './node-media.helpers';
@@ -177,6 +178,8 @@ async function installFixture(
       errors.push('阻止未声明的写请求：' + method + ' ' + path);
       return route.fulfill({ status: 405, body: '隔离测试禁止生成或上传' });
     }
+    if (method === 'GET' && path === '/v1/account/newapi')
+      return json(route, { account: { status: 'active', groups: [], credits: 120 } });
     if (path === '/v1/auth/me') {
       return json(route, {
         user: {
@@ -313,12 +316,25 @@ async function installFixture(
   return errors;
 }
 
+async function selectImageResult(node: Locator) {
+  const image = node.locator('.flow-node-preview img.artifact-preview-media');
+  const toolbar = node.getByRole('group', { name: '节点操作：图片结果' });
+  await image.hover();
+  await expect(node).not.toHaveClass(/\bselected\b/);
+  await expect(toolbar).toBeHidden();
+  await image.click();
+  await expect(node).toHaveClass(/\bselected\b/);
+  await expect(toolbar).toBeVisible();
+  await expect(node.page().getByRole('dialog')).toHaveCount(0);
+  return toolbar;
+}
+
 for (const viewport of [
   { width: 1366, height: 900 },
   { width: 1920, height: 1080 },
   { width: 1024, height: 768 },
 ]) {
-  test(`${viewport.width}x${viewport.height} 节点悬浮计时只显示完整秒数且终态冻结`, async ({
+  test(`${viewport.width}x${viewport.height} 选中节点的操作卡计时只显示完整秒数且终态冻结`, async ({
     page,
   }, testInfo) => {
     await page.setViewportSize(viewport);
@@ -327,8 +343,7 @@ for (const viewport of [
     const node = page.locator('.react-flow__node[data-id="image-result"]');
     await expect(node).toBeVisible({ timeout: 15_000 });
     const bounds = await node.boundingBox();
-    await node.hover({ position: { x: 16, y: 16 } });
-    const toolbar = node.getByRole('group', { name: '节点操作：图片结果' });
+    const toolbar = await selectImageResult(node);
     const duration = toolbar.locator('.node-duration-badge');
     await expect(duration).toHaveText('耗时 12秒');
     await expect(duration).toHaveAttribute('title', '耗时 12秒');
@@ -352,7 +367,7 @@ for (const viewport of [
     expect(errors).toEqual([]);
   });
 
-  test(`${viewport.width}x${viewport.height} 悬浮卡片直接展示提示词耗时，资源预览放大居中`, async ({
+  test(`${viewport.width}x${viewport.height} 选中节点可查看耗时和提示词，引用预览放大居中`, async ({
     page,
   }, testInfo) => {
     await page.setViewportSize(viewport);
@@ -361,27 +376,25 @@ for (const viewport of [
     const node = page.locator('.react-flow__node[data-id="image-result"]');
     await expect(node).toBeVisible({ timeout: 15_000 });
     const before = await node.boundingBox();
-    await node.hover({ position: { x: 16, y: 16 } });
-    const toolbar = node.getByRole('group', { name: '节点操作：图片结果' });
+    const editor = page.locator('.node-quick-editor');
+    await expect(editor).toHaveCount(0);
+    const toolbar = await selectImageResult(node);
+    await expect(editor).toBeVisible();
     await expect(toolbar.getByText('12秒')).toBeVisible();
-    const trigger = toolbar.getByRole('button', { name: '查看生成提示词：图片结果' });
-    await expect(trigger).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath('node-toolbar.png') });
+    await toolbar.getByRole('button', { name: '查看节点信息' }).click();
+    const info = page.getByRole('dialog', { name: '节点信息', exact: true });
+    await expect(info.getByText('12秒')).toBeVisible();
+    const trigger = info.getByRole('button', { name: '查看生成提示词：图片结果' });
+    await expect(trigger).toBeVisible();
     await trigger.click();
     const prompt = page.getByRole('dialog', { name: '生成提示词', exact: true });
     await expect(prompt).toBeVisible();
     await expect(prompt.locator('.request-prompt-text')).toHaveText(record.parts[0]!.text);
-    await expect(page.locator('.node-quick-editor')).toHaveCount(0);
+    await expect(editor).toHaveCount(1);
     await prompt.getByRole('button', { name: '关闭生成提示词' }).click();
-    await node.hover({ position: { x: 16, y: 16 } });
-    await toolbar.getByRole('button', { name: '查看节点信息' }).click();
-    const info = page.getByRole('dialog', { name: '节点信息', exact: true });
-    await expect(info.getByText('12秒')).toBeVisible();
-    await expect(info.getByRole('button', { name: '查看生成提示词：图片结果' })).toBeVisible();
     await info.getByRole('button', { name: '关闭节点信息' }).click();
 
-    const editor = page.locator('.node-quick-editor');
-    if (!(await editor.isVisible())) await node.locator('.flow-node-preview').click();
     await expect(editor).toBeVisible();
     const token = editor.locator('.resource-mention-token');
     const tokenBounds = await token.boundingBox();
@@ -476,17 +489,16 @@ for (const viewport of [
     }));
     expect(pixels.width).toBeLessThan(3840);
     await expect(node.locator('.flow-node-download-feedback')).toHaveCount(0);
-    await node.hover({ position: { x: 16, y: 16 } });
-    await node.getByRole('button', { name: '查看节点信息', exact: true }).click();
+    const toolbar = await selectImageResult(node);
+    await toolbar.getByRole('button', { name: '查看节点信息', exact: true }).click();
     const information = page.getByRole('dialog', { name: '节点信息', exact: true });
     await expect(information).toContainText(
       `实际 ${pixels.width}×${pixels.height}，未达到所选 3840×2160`,
     );
     await information.getByRole('button', { name: '关闭节点信息', exact: true }).click();
     const before = await node.boundingBox();
-    await node.hover({ position: { x: 16, y: 16 } });
     const pending = page.waitForEvent('download');
-    await node.getByRole('button', { name: '下载图片', exact: true }).click();
+    await toolbar.getByRole('button', { name: '下载图片', exact: true }).click();
     const downloaded = await pending;
     const path = await downloaded.path();
     expect(path).not.toBeNull();
@@ -591,16 +603,43 @@ async function imageGeometry(image: Locator) {
   });
 }
 
+/** 对照 Mock 原图的尺寸和完整字节，区分结果图及引用图。 */
+async function expectOriginalImage(
+  image: Locator,
+  original: Buffer,
+  size: { width: number; height: number },
+) {
+  await expect(image).toHaveAttribute('src', /^blob:/);
+  await expect
+    .poll(() =>
+      image.evaluate((element: HTMLImageElement) => ({
+        width: element.naturalWidth,
+        height: element.naturalHeight,
+      })),
+    )
+    .toEqual(size);
+  const hash = await image.evaluate(async (element: HTMLImageElement) => {
+    const source = new URL(element.currentSrc);
+    if (source.protocol !== 'blob:') throw new Error('原图未使用浏览器内的 Blob');
+    const response = await fetch(source);
+    if (!response.ok) throw new Error(`原图 Blob 读取失败：${response.status}`);
+    const bytes = await response.arrayBuffer();
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+    return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  });
+  expect(hash).toBe(createHash('sha256').update(original).digest('hex'));
+}
+
 /** 校验物理屏幕像素比例，100% 的 CSS 宽高为原图 / DPR；quarterTurn 表示宽高因 90/270 度旋转而互换。 */
-async function expectPixelScale(image: Locator, scale: number, quarterTurn = false) {
-  await expect(image).toHaveAttribute(
-    'src',
-    /\/v1\/assets\/(?:result-image|reference-image)\/versions\/1\/content$/,
-  );
+async function expectPixelScale(
+  image: Locator,
+  scale: number,
+  quarterTurn = false,
+  size = { width: 3840, height: 2160 },
+) {
+  await expect(image).toHaveAttribute('src', /^blob:/);
   const intrinsic = await imageGeometry(image);
-  expect([intrinsic.naturalWidth, intrinsic.naturalHeight]).toEqual(
-    intrinsic.src.includes('/reference-image/') ? [1200, 1600] : [3840, 2160],
-  );
+  expect([intrinsic.naturalWidth, intrinsic.naturalHeight]).toEqual([size.width, size.height]);
   await expect
     .poll(async () => (await imageGeometry(image)).cssWidth)
     .toBeCloseTo((intrinsic.naturalWidth * scale) / intrinsic.devicePixelRatio, 0);
@@ -626,7 +665,11 @@ async function expectPixelScale(image: Locator, scale: number, quarterTurn = fal
 }
 
 /** 按当前舞台和原图计算真实适配比例，并校验绘制尺寸及一位小数读数。 */
-async function expectFitted(viewer: Locator, quarterTurn = false) {
+async function expectFitted(
+  viewer: Locator,
+  quarterTurn = false,
+  size?: { width: number; height: number },
+) {
   const stage = viewer.locator('.artifact-preview-image-stage');
   const image = stage.locator('img');
   await expect(viewer.getByRole('button', { name: '原图 1:1', exact: true })).toBeEnabled();
@@ -650,7 +693,7 @@ async function expectFitted(viewer: Locator, quarterTurn = false) {
       Number.parseFloat((await viewer.getByLabel('图片缩放比例', { exact: true }).textContent())!),
     )
     .toBeCloseTo(Math.round(scale * 1000) / 10, 1);
-  await expectPixelScale(image, scale, quarterTurn);
+  await expectPixelScale(image, scale, quarterTurn, size);
   return scale;
 }
 
@@ -675,8 +718,7 @@ async function openHdViewer(page: Page, viewport: { width: number; height: numbe
   const stage = viewer.locator('.artifact-preview-image-stage');
   const image = stage.locator('img');
   await expect(image).toBeVisible();
-  await expect.poll(async () => (await imageGeometry(image)).naturalWidth).toBe(3840);
-  expect((await imageGeometry(image)).naturalHeight).toBe(2160);
+  await expectOriginalImage(image, images.result, images.resultSize);
   await expect(viewer.locator('output[aria-label="图片缩放比例"]')).toBeVisible();
   await expect(stage.locator('.artifact-preview-image-content > img')).toHaveCount(1);
   await expect(stage.locator('canvas')).toHaveCount(0);
@@ -813,7 +855,7 @@ for (const viewport of [
       expect((await imageGeometry(image)).src).toBe(source);
       await viewer.getByRole('button', { name: '关闭预览', exact: true }).click();
       await expect(viewer).toBeHidden();
-      await node.hover({ position: { x: 16, y: 16 } });
+      await expect(node).toHaveClass(/\bselected\b/);
       const nodePending = page.waitForEvent('download');
       await node.getByRole('button', { name: '下载图片', exact: true }).click();
       const nodeDownload = await nodePending;
@@ -865,14 +907,12 @@ for (const viewport of [
       const reference = page.getByRole('dialog', { name: '产品图', exact: true });
       await expect(reference).toBeVisible();
       const referenceImage = reference.locator('.artifact-preview-image-content > img');
-      await expect.poll(async () => (await imageGeometry(referenceImage)).naturalHeight).toBe(1600);
-      expect((await imageGeometry(referenceImage)).naturalWidth).toBe(1200);
-      expect((await imageGeometry(referenceImage)).src).toContain('/reference-image/');
+      await expectOriginalImage(referenceImage, state.images.reference, state.images.referenceSize);
       expect((await imageGeometry(referenceImage)).matrix).toEqual({ a: 1, b: 0, c: 0, d: 1 });
-      await expectFitted(reference);
+      await expectFitted(reference, false, state.images.referenceSize);
       await expect(reference.getByRole('button', { name: '铺满窗口', exact: true })).toBeVisible();
       await reference.getByRole('button', { name: '原图 1:1', exact: true }).click();
-      await expectPixelScale(referenceImage, 1);
+      await expectPixelScale(referenceImage, 1, false, state.images.referenceSize);
       const referencePending = page.waitForEvent('download');
       await reference.getByRole('button', { name: '下载原文件', exact: true }).click();
       expect(readFileSync((await (await referencePending).path())!)).toEqual(
@@ -887,9 +927,8 @@ for (const viewport of [
       await node.hover({ position: { x: 16, y: 16 } });
       await openNodeMedia(node);
       await expect(viewer).toBeVisible();
+      await expectOriginalImage(image, state.images.result, state.images.resultSize);
       await expectFitted(viewer);
-      expect((await imageGeometry(image)).naturalWidth).toBe(3840);
-      expect((await imageGeometry(image)).src).toContain('/result-image/');
       expect((await imageGeometry(image)).matrix).toEqual({ a: 1, b: 0, c: 0, d: 1 });
       await expect(viewer.getByRole('button', { name: '铺满窗口', exact: true })).toBeVisible();
       await expectNodeUnchanged(page, state);

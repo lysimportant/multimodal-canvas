@@ -1,7 +1,10 @@
 import { expect, test } from '@playwright/test';
 import { installFixture, project } from './image-thumbnail-cache.helpers';
 
-test('桌面未选中节点悬停显示操作卡，跨过间隙仍可查看信息', async ({ page, baseURL }, testInfo) => {
+test('桌面悬停未选中节点不显示操作卡，选中后跨过间隙可查看信息', async ({
+  page,
+  baseURL,
+}, testInfo) => {
   const viewport = { width: 1440, height: 900 };
   await page.setViewportSize(viewport);
   const fixture = await installFixture(page, baseURL, {
@@ -28,6 +31,7 @@ test('桌面未选中节点悬停显示操作卡，跨过间隙仍可查看信�
   const controls = body.locator('.flow-node-floating-controls');
   const infoButton = controls.getByRole('button', { name: '查看节点信息', exact: true });
   const info = page.getByRole('dialog', { name: '节点信息', exact: true });
+  const editor = page.locator('.node-quick-editor');
   await expect(body).toBeVisible();
   const pane = page.locator('.react-flow__pane');
   const blank = await pane.evaluate((element) => {
@@ -45,17 +49,24 @@ test('桌面未选中节点悬停显示操作卡，跨过间隙仍可查看信�
   if (!nodeBox) throw new Error('无法读取节点的初始位置和尺寸');
 
   const expectUnchanged = async () => {
-    await expect(node).not.toHaveClass(/\bselected\b/);
-    await expect(body).not.toHaveClass(/\bis-selected\b/);
-    await expect(page.locator('.node-quick-editor')).toHaveCount(0);
     await expect(page.getByRole('textbox', { name: '编辑节点名称', exact: true })).toHaveCount(0);
     expect(await node.boundingBox()).toEqual(nodeBox);
     expect(fixture.counts()).toEqual({ canvasWrites: 0, blockedRequests: 0 });
     expect(fixture.canvas()).toEqual(originalCanvas);
   };
 
+  const expectUnselected = async () => {
+    await expect(node).not.toHaveClass(/\bselected\b/);
+    await expect(body).not.toHaveClass(/\bis-selected\b/);
+    await expect(controls).toBeHidden();
+    await expect(editor).toHaveCount(0);
+    await expectUnchanged();
+  };
+
   const hoverThroughGap = async () => {
     await body.hover();
+    await expect(node).toHaveClass(/\bselected\b/);
+    await expect(body).toHaveClass(/\bis-selected\b/);
     await expect(controls).toBeVisible();
     await expect(controls).toHaveCSS('opacity', '1');
     await expect(infoButton).toBeEnabled();
@@ -88,12 +99,16 @@ test('桌面未选中节点悬停显示操作卡，跨过间隙仍可查看信�
     await expectUnchanged();
   };
 
+  await body.hover();
+  await expectUnselected();
+  await body.click();
+  await expect(editor).toBeVisible();
   await hoverThroughGap();
   await expect(controls.getByRole('button', { name: '停用节点' })).toBeEnabled();
   await expect(body.locator('.flow-node-side-controls')).toHaveCount(0);
-  await page.screenshot({ path: testInfo.outputPath('gray-hover.png'), animations: 'disabled' });
+  await page.screenshot({ path: testInfo.outputPath('gray-selected.png'), animations: 'disabled' });
   await page.mouse.move(blank.x, blank.y, { steps: 6 });
-  await expect(controls).toBeHidden();
+  await expect(controls).toBeVisible();
   await expectUnchanged();
 
   await hoverThroughGap();
@@ -101,5 +116,9 @@ test('桌面未选中节点悬停显示操作卡，跨过间隙仍可查看信�
   await expect(info).toBeVisible();
   await expect(info.getByText(originalCanvas.nodes[0]!.data.label, { exact: true })).toBeVisible();
   await expectUnchanged();
+  await info.getByRole('button', { name: '关闭节点信息', exact: true }).click();
+  await page.mouse.click(blank.x, blank.y);
+  await body.hover();
+  await expectUnselected();
   expect(fixture.errors).toEqual([]);
 });

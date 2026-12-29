@@ -102,7 +102,7 @@ for (const width of [320, 390, 600]) {
   });
 }
 
-test('手机面板支持键盘关闭，桌面悬停和选中显示对应操作，切回手机保持收起', async ({ page }) => {
+test('手机面板支持键盘关闭，桌面悬停隐藏操作栏、选中显示，切回手机保持收起', async ({ page }) => {
   const node = page.locator('.react-flow__node[data-id="thumb-node-0"]');
   const trigger = node.getByRole('button', { name: '节点操作：图片 00', exact: true });
   await trigger.focus();
@@ -129,12 +129,12 @@ test('手机面板支持键盘关闭，桌面悬停和选中显示对应操作�
   await preview.hover();
   await expect(node).not.toHaveClass(/\bselected\b/);
   await expect(shortcuts).toHaveCount(0);
-  await expect(toolbar).toBeVisible();
-  await expect(toolbar.getByRole('button', { name: '查看节点信息' })).toBeEnabled();
+  await expect(toolbar).toBeHidden();
 
   await preview.click();
   await expect(node).toHaveClass(/\bselected\b/);
   await expect(toolbar).toBeVisible();
+  await expect(toolbar.getByRole('button', { name: '查看节点信息' })).toBeEnabled();
   await expect(shortcuts).toHaveCount(0);
   for (const name of [
     '查看节点信息',

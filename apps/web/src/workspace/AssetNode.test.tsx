@@ -784,7 +784,7 @@ describe('AssetNode result presentation', () => {
       </div>,
     );
 
-    fireEvent.mouseEnter(container.querySelector('.flow-asset-node')!);
+    fireEvent.focus(container.querySelector('.flow-asset-node')!);
     const toolbar = within(screen.getByRole('group', { name: '节点操作：文案生成' }));
     const toggleButton = toolbar.getByRole('button', { name: '停用节点' });
     expect(toggleButton).toHaveTextContent('停用');
@@ -1160,7 +1160,7 @@ describe('AssetNode result presentation', () => {
     expect(screen.getByRole('button', { name: '重试生成' })).toBeInTheDocument();
   });
 
-  it('运行节点仅在悬停或聚焦显示操作卡时订阅执行时钟，隐藏后及时释放', () => {
+  it('运行节点悬停不订阅执行时钟，聚焦显示操作卡时订阅并在失焦时释放', () => {
     const interval = vi.spyOn(window, 'setInterval');
     const clearInterval = vi.spyOn(window, 'clearInterval');
     const { container } = renderNode(
@@ -1172,15 +1172,15 @@ describe('AssetNode result presentation', () => {
     const asset = container.querySelector('.flow-asset-node')!;
     expect(interval).not.toHaveBeenCalled();
     fireEvent.mouseEnter(asset);
-    expect(interval).toHaveBeenCalledTimes(1);
+    expect(interval).not.toHaveBeenCalled();
     fireEvent.mouseLeave(asset);
-    expect(clearInterval).toHaveBeenCalledTimes(1);
+    expect(clearInterval).not.toHaveBeenCalled();
     fireEvent.focus(screen.getByRole('button', { name: '查看节点信息' }));
-    expect(interval).toHaveBeenCalledTimes(2);
+    expect(interval).toHaveBeenCalledTimes(1);
     fireEvent.blur(screen.getByRole('button', { name: '查看节点信息' }), {
       relatedTarget: document.body,
     });
-    expect(clearInterval).toHaveBeenCalledTimes(2);
+    expect(clearInterval).toHaveBeenCalledTimes(1);
     interval.mockRestore();
     clearInterval.mockRestore();
   });
@@ -1452,7 +1452,8 @@ describe('AssetNode result presentation', () => {
     expect(toolbar?.style.getPropertyValue('--flow-node-inverse-zoom')).toBe('4');
   });
 
-  it('悬停未选中节点时显示操作卡并随视口平移重新约束，移出后停止测量', () => {
+  it('悬停未选中节点时不会启动操作卡测量或观察视口变化', () => {
+    const observer = mockToolbarResizeObserver();
     const node = makeNode();
     const view = render(
       <div className="react-flow">
@@ -1468,18 +1469,17 @@ describe('AssetNode result presentation', () => {
     const measure = vi
       .spyOn(toolbar, 'getBoundingClientRect')
       .mockImplementation(() => toolbarRect(toolbar, 300, 80));
-    expect(asset).not.toHaveAttribute('data-toolbar-hovered');
     fireEvent.mouseEnter(asset);
-    expect(asset).toHaveAttribute('data-toolbar-hovered', 'true');
-    expect(measure).toHaveBeenCalled();
-    measure.mockClear();
-    updateViewport({ x: -180, y: -50 });
-    expect(measure).toHaveBeenCalled();
-    fireEvent.mouseLeave(asset);
     expect(asset).not.toHaveAttribute('data-toolbar-hovered');
-    measure.mockClear();
+    expect(measure).not.toHaveBeenCalled();
+    expect(observer.create).not.toHaveBeenCalled();
+    updateViewport({ x: -180, y: -50, zoom: 0.5 });
+    expect(measure).not.toHaveBeenCalled();
+    expect(observer.create).not.toHaveBeenCalled();
+    fireEvent.mouseLeave(asset);
     updateViewport({ x: -200, y: -60 });
     expect(measure).not.toHaveBeenCalled();
+    expect(observer.create).not.toHaveBeenCalled();
   });
 
   it.each(['focusWithin', 'selected'] as const)(
@@ -3638,7 +3638,7 @@ describe('画布选区模式', () => {
     ['offscreen', 2400, 1],
     ['compact', 100, 0.3],
   ] as const)(
-    '选区经过 %s 节点不强制挂载预览，离开选区后恢复单节点悬浮',
+    '选区经过 %s 节点不强制挂载预览，离开选区后悬停只恢复节点预览',
     async (detail, x, zoom) => {
       mockThumbnail(640, 480);
       viewportMock.zoom = zoom;
@@ -3687,8 +3687,9 @@ describe('画布选区模式', () => {
       );
       expect(thumbnails.acquireImageThumbnail).toHaveBeenCalledTimes(1);
       expect(shell).toHaveAttribute('data-render-detail', 'full');
-      expect(screen.getByRole('button', { name: '查看节点信息' })).toBeVisible();
+      expect(screen.queryByRole('group', { name: '节点操作：文案生成' })).toBeNull();
       fireEvent.focus(shell);
+      expect(screen.getByRole('button', { name: '查看节点信息' })).toBeVisible();
       fireEvent.mouseLeave(shell);
       expect(screen.getByRole('button', { name: '查看节点信息' })).toBeInTheDocument();
     },
@@ -3943,7 +3944,7 @@ describe('大画布按需显示', () => {
     expect(view.container.querySelector('.flow-node-floating-controls')).toBeNull();
   });
 
-  it('远景使用摘要，悬停恢复完整操作，隐藏控件不订阅每一级缩放', () => {
+  it('远景悬停恢复预览，聚焦显示完整操作，隐藏控件不订阅每一级缩放', () => {
     const node = makeNode();
     const onRender = vi.fn();
     const view = render(
@@ -3970,8 +3971,12 @@ describe('大画布按需显示', () => {
     expect(onRender).not.toHaveBeenCalled();
     fireEvent.mouseEnter(shell);
     expect(shell).toHaveAttribute('data-render-detail', 'full');
-    expect(screen.getByRole('button', { name: '查看节点信息' })).toBeVisible();
+    expect(screen.queryByRole('group', { name: '节点操作：文案生成' })).toBeNull();
+    onRender.mockClear();
+    updateViewport({ zoom: 0.32 });
+    expect(onRender).not.toHaveBeenCalled();
     fireEvent.focus(shell);
+    expect(screen.getByRole('button', { name: '查看节点信息' })).toBeVisible();
     fireEvent.mouseLeave(shell);
     expect(screen.getByRole('button', { name: '查看节点信息' })).toBeVisible();
     fireEvent.blur(shell, { relatedTarget: document.body });
@@ -4320,7 +4325,7 @@ describe('归档失败诊断', () => {
     expect(screen.getByRole('button', { name: '变体 V3' })).toBeDisabled();
   });
 
-  it('右侧放大与变体悬浮卡片支持 hover 与聚焦显示，生成按钮与象限同行，复用节点模型选择器', async () => {
+  it('右侧放大与变体卡片由聚焦或选中显示，生成按钮与象限同行，复用节点模型选择器', async () => {
     window.localStorage.removeItem('mc_mj_action_model_upscale');
     window.localStorage.removeItem('mc_mj_action_model_variation');
     try {
@@ -4392,27 +4397,31 @@ describe('归档失败诊断', () => {
         },
       );
 
-      // 未选中也未 hover 时不展示右侧悬浮卡片
       expect(screen.queryByRole('region', { name: 'Midjourney 放大卡片' })).toBeNull();
       expect(screen.queryByRole('region', { name: 'Midjourney 变体卡片' })).toBeNull();
 
-      // hover 未选中的 MJ 节点时直接显示统一右侧的放大与变体卡片，移开隐藏
       const user = userEvent.setup();
       const assetNodeEl = container.querySelector('.flow-asset-node')!;
       await user.hover(assetNodeEl);
-      const hoverDock = screen.getByRole('group', { name: 'Midjourney 放大与变体悬浮卡片' });
-      expect(hoverDock).toHaveClass('flow-node-mj-floating-dock');
-      expect(hoverDock).toContainElement(
-        screen.getByRole('region', { name: 'Midjourney 放大卡片' }),
-      );
-      expect(hoverDock).toContainElement(
-        screen.getByRole('region', { name: 'Midjourney 变体卡片' }),
-      );
-      await user.unhover(assetNodeEl);
+      expect(screen.queryByRole('group', { name: 'Midjourney 放大与变体悬浮卡片' })).toBeNull();
       expect(screen.queryByRole('region', { name: 'Midjourney 放大卡片' })).toBeNull();
       expect(screen.queryByRole('region', { name: 'Midjourney 变体卡片' })).toBeNull();
 
-      // 聚焦（选中）后展示右侧两张紧凑悬浮卡片
+      fireEvent.focus(assetNodeEl);
+      const focusDock = screen.getByRole('group', { name: 'Midjourney 放大与变体悬浮卡片' });
+      expect(focusDock).toHaveClass('flow-node-mj-floating-dock');
+      expect(focusDock).toContainElement(
+        screen.getByRole('region', { name: 'Midjourney 放大卡片' }),
+      );
+      expect(focusDock).toContainElement(
+        screen.getByRole('region', { name: 'Midjourney 变体卡片' }),
+      );
+      await user.unhover(assetNodeEl);
+      expect(focusDock).toBeInTheDocument();
+      fireEvent.blur(assetNodeEl, { relatedTarget: document.body });
+      expect(screen.queryByRole('region', { name: 'Midjourney 放大卡片' })).toBeNull();
+      expect(screen.queryByRole('region', { name: 'Midjourney 变体卡片' })).toBeNull();
+
       rerender(
         <AssetRetentionContext.Provider value={new Map()}>
           <NodeMidjourneyActionContext.Provider value={{ models, onAction }}>

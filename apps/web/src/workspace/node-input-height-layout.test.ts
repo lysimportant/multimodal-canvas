@@ -24,21 +24,19 @@ const nodeCss = readFileSync(
 
 // CSS 契约只覆盖尺寸边界；实际视口位置与滚动仍需浏览器视觉验收。
 describe('桌面节点输入区高度', () => {
-  it('隐藏操作栏跳过内部排版与绘制，桌面悬停、选中或键盘聚焦恢复内容', () => {
+  it('隐藏操作栏跳过内部排版与绘制，桌面选中或键盘聚焦恢复内容', () => {
     expect(nodeCss).toMatch(
       /\.flow-asset-node > \.flow-node-header\.flow-node-floating-controls \{[^}]*content-visibility: hidden;[^}]*visibility: hidden;/,
     );
     expect(nodeCss).not.toContain('.flow-asset-node:hover > .flow-node-floating-controls');
-    expect(nodeCss).toContain(
-      ".flow-asset-node[data-toolbar-hovered='true'] > .flow-node-floating-controls, .flow-asset-node.is-selected > .flow-node-floating-controls",
-    );
+    expect(nodeCss).not.toContain('data-toolbar-hovered');
     expect(nodeCss).toMatch(
       /\.flow-asset-node\.is-selected > \.flow-node-floating-controls, \.flow-asset-node:focus-within > \.flow-node-floating-controls, \.react-flow__node:focus > \.flow-asset-node > \.flow-node-floating-controls \{[^}]*content-visibility: visible;[^}]*visibility: visible;/,
     );
     expect(nodeCss).not.toMatch(/\.react-flow__node \{[^}]*content-visibility:/);
   });
 
-  it('选区模式覆盖悬停、选中与焦点的操作栏显示，不隐藏节点或预览', () => {
+  it('选区模式覆盖选中与焦点的操作栏显示，不隐藏节点或预览', () => {
     const parentSelector =
       '.canvas-area.is-selection-mode .flow-asset-node > .flow-node-header.flow-node-floating-controls';
     const isolatedSelector =

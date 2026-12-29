@@ -21,7 +21,7 @@ const previewRules = Array.from(
 );
 const nodeRadius = 'var(--flow-node-corner-radius, 14px)';
 
-describe('节点边角', () => {
+describe('节点样式', () => {
   let fixture: HTMLDivElement;
   let style: HTMLStyleElement;
 
@@ -213,6 +213,31 @@ describe('节点边角', () => {
       }
     },
   );
+
+  it('节点悬停时顶部浮动栏保持隐藏，选中或外层节点聚焦时显示', () => {
+    fixture.innerHTML = `
+      <div class="react-flow__node" tabindex="0">
+        <div class="flow-asset-node" data-test-hover>
+          <div class="flow-node-header flow-node-floating-controls"></div>
+        </div>
+      </div>`;
+    const wrapper = fixture.querySelector<HTMLElement>('.react-flow__node')!;
+    const node = fixture.querySelector('.flow-asset-node')!;
+    const toolbar = fixture.querySelector('.flow-node-floating-controls')!;
+
+    expect(getComputedStyle(toolbar).visibility).toBe('hidden');
+    node.classList.add('is-selected');
+    expect(getComputedStyle(toolbar).visibility).toBe('visible');
+    node.classList.remove('is-selected');
+    wrapper.focus();
+    expect(document.activeElement).toBe(wrapper);
+    expect(getComputedStyle(toolbar).visibility).toBe('visible');
+    wrapper.blur();
+    expect(document.activeElement).toBe(document.body);
+    // JSDOM 在失焦后保留了计算样式缓存，修改测试属性触发重新计算。
+    toolbar.setAttribute('data-test-style-refresh', '');
+    expect(getComputedStyle(toolbar).visibility).toBe('hidden');
+  });
 });
 
 describe('asset node floating controls CSS contracts', () => {
@@ -260,13 +285,14 @@ describe('asset node floating controls CSS contracts', () => {
     expect(normalizedCss).toMatch(
       /\.flow-asset-node > \.flow-node-header\.flow-node-floating-controls \{[^}]*bottom: calc\(100% \+ 44px \* var\(--flow-node-inverse-zoom, 1\)\);/,
     );
-    expect(normalizedCss).toMatch(/\.flow-node-floating-controls::after \{[^}]*height: 11px;/);
-    expect(normalizedCss).toContain(
-      ".flow-asset-node[data-toolbar-hovered='true'] > .flow-node-floating-controls::after { height: clamp(0px, 45px - var(--flow-node-toolbar-shift-y, 0px), 45px);",
-    );
     expect(normalizedCss).toMatch(
       /\.flow-node-header\.flow-node-floating-controls:has\(\s*> \[data-node-action='capture-frame'\]\[aria-expanded='true'\]\s*\) \{[^}]*z-index: 8;/,
     );
+  });
+
+  it('顶部工具栏及右侧 Midjourney 卡片没有跨间隙的鼠标命中区', () => {
+    expect(normalizedCss).not.toContain('.flow-node-floating-controls::after');
+    expect(normalizedCss).not.toContain('.flow-node-mj-floating-dock::before');
   });
 
   it('节点外框创建时就存在，选中只换颜色并贴边加光圈', () => {

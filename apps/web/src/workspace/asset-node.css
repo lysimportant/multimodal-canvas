@@ -701,7 +701,7 @@ button.flow-node-external-label-text:focus-visible {
   padding: 8px;
 }
 
-/* 反向缩放保持屏幕尺寸；透明底部连通节点与悬浮栏，不参与节点尺寸计算。 */
+/* 反向缩放保持屏幕尺寸，操作栏独立于节点尺寸计算。 */
 /* 不可见操作栏保留 DOM 与状态，但跳过子树排版和绘制；节点外框、端口不受影响。 */
 .flow-asset-node > .flow-node-header.flow-node-floating-controls {
   align-items: stretch;
@@ -746,20 +746,6 @@ button.flow-node-external-label-text:focus-visible {
   }
 }
 
-.flow-node-floating-controls::after {
-  content: '';
-  height: 11px;
-  left: 0;
-  position: absolute;
-  top: 100%;
-  width: 100%;
-}
-
-/* 只有从节点移向操作卡时才接通间隙。卡片避让视口顶部时，命中区同步缩短。 */
-.flow-asset-node[data-toolbar-hovered='true'] > .flow-node-floating-controls::after {
-  height: clamp(0px, 45px - var(--flow-node-toolbar-shift-y, 0px), 45px);
-}
-
 .flow-node-floating-duration .node-duration-badge {
   font-size: 13px;
   font-variant-numeric: tabular-nums;
@@ -773,7 +759,6 @@ button.flow-node-external-label-text:focus-visible {
   width: 18px;
 }
 
-.flow-asset-node[data-toolbar-hovered='true'] > .flow-node-floating-controls,
 .flow-asset-node.is-selected > .flow-node-floating-controls,
 .flow-asset-node:focus-within > .flow-node-floating-controls,
 .react-flow__node:focus > .flow-asset-node > .flow-node-floating-controls {
@@ -1570,15 +1555,6 @@ button.flow-node-external-label-text:focus-visible {
   transform-origin: top left;
   width: 264px;
   z-index: 9;
-}
-
-.flow-node-mj-floating-dock::before {
-  content: '';
-  height: 100%;
-  position: absolute;
-  right: 100%;
-  top: 0;
-  width: 14px;
 }
 
 .flow-node-mj-card {

@@ -1174,7 +1174,7 @@ export function AssetNode({
   const [renameOpen, setRenameOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const [retentionOpen, setRetentionOpen] = useState(false);
-  const [hovered, setHovered] = useState(false);
+  const [previewHovered, setPreviewHovered] = useState(false);
   const [focusWithin, setFocusWithin] = useState(false);
   const [mjCardMenusOpen, setMjCardMenusOpen] = useState<{ upscale: boolean; variation: boolean }>({
     upscale: false,
@@ -1184,7 +1184,7 @@ export function AssetNode({
   const [previewInteracting, setPreviewInteracting] = useState(false);
   /** 框选经过节点不强制挂载重内容；实际编辑草稿、播放器和原图 Dialog 仍保留。 */
   const keepDetail = Boolean(
-    (!selectionMode && (selected || hovered || focusWithin || mjCardMenuOpen)) ||
+    (!selectionMode && (selected || focusWithin || mjCardMenuOpen)) ||
     previewInteracting ||
     mobileActionsOpen ||
     infoOpen ||
@@ -1200,7 +1200,7 @@ export function AssetNode({
     quickEditorNodeId === id,
   );
   const renderDetail = useStore((state) =>
-    !largeCanvas || keepDetail
+    !largeCanvas || keepDetail || (!selectionMode && !mobile && previewHovered)
       ? 'full'
       : getNodeRenderDetail(state, {
           x: positionAbsoluteX ?? 0,
@@ -1209,12 +1209,12 @@ export function AssetNode({
           height: height ?? 160,
         }),
   );
-  /** 选区模式和隐藏悬浮栏保持固定视口快照，不因 hover、focus 或 selected 以外的状态恢复逐帧测量。 */
+  /** 选区模式及隐藏的操作栏使用固定视口快照，减少画布移动时的测量。 */
   const controlsVisible =
     !selectionMode &&
-    (mobile ? renderDetail === 'full' : Boolean(hovered || focusWithin || selected)) &&
+    (mobile ? renderDetail === 'full' : Boolean(focusWithin || selected)) &&
     !batchView?.hidden;
-  const mjHoverZoomActive =
+  const mjCardMenuZoomActive =
     !selectionMode && !mobile && !batchView?.hidden && data.mediaType === 'image' && mjCardMenuOpen;
   useEffect(() => {
     if (!controlsVisible && mjMenuOpen) setMjMenuOpen(false);
@@ -1232,7 +1232,7 @@ export function AssetNode({
       [
         controlsVisible && !mobile ? state.transform[0] : 0,
         controlsVisible && !mobile ? state.transform[1] : 0,
-        controlsVisible || mjHoverZoomActive ? state.transform[2] : 1,
+        controlsVisible || mjCardMenuZoomActive ? state.transform[2] : 1,
       ] as const,
     (previous, next) =>
       previous[0] === next[0] && previous[1] === next[1] && previous[2] === next[2],
@@ -2132,7 +2132,6 @@ export function AssetNode({
       data-batch-root={batchView?.rootNodeId}
       data-render-detail={renderDetail}
       data-selection-mode={selectionMode}
-      data-toolbar-hovered={(hovered && !mobile && controlsVisible) || undefined}
       data-preview-fitted={horizontallyFitted || verticallyFitted || undefined}
       data-preview-compact-controls={compactVideoControls || undefined}
       style={
@@ -2144,10 +2143,10 @@ export function AssetNode({
           : undefined
       }
       onMouseEnter={() => {
-        if (!selectionMode && !mobile) setHovered(true);
+        if (largeCanvas && !selectionMode && !mobile) setPreviewHovered(true);
       }}
       onMouseLeave={() => {
-        if (hovered) setHovered(false);
+        if (previewHovered) setPreviewHovered(false);
       }}
       onFocusCapture={() => setFocusWithin(true)}
       onBlurCapture={(event) => {
@@ -3067,7 +3066,7 @@ export function AssetNode({
       !selectionMode &&
       !mobile &&
       !batchView?.hidden &&
-      (selected || hovered || focusWithin || mjCardMenuOpen) ? (
+      (selected || focusWithin || mjCardMenuOpen) ? (
         <MidjourneyFloatingCards
           mode={mjActions.mode}
           {...(mjActions.mode === 'quadrant' ? { quadrantIndex: mjActions.index } : {})}
