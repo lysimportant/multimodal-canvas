@@ -17,6 +17,20 @@ async function center(locator: Locator) {
   return { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
 }
 
+/** 从实际渲染的加号读取圆心，透明拖线热区在动画期间保持不动。 */
+async function markerCenter(handle: Locator) {
+  return handle.evaluate((element: HTMLElement) => {
+    const bounds = element.getBoundingClientRect();
+    const marker = getComputedStyle(element, '::after');
+    const matrix = new DOMMatrixReadOnly(marker.transform);
+    const zoom = bounds.width / element.offsetWidth;
+    return {
+      x: bounds.x + bounds.width / 2 + (matrix.e + parseFloat(marker.width) / 2) * zoom,
+      y: bounds.y + bounds.height / 2 + (matrix.f + parseFloat(marker.height) / 2) * zoom,
+    };
+  });
+}
+
 /** 圆标由伪元素绘制，隐藏时仍保留可供连线定位的 DOM 几何。 */
 async function expectMarkerVisibility(handle: Locator, visible: boolean) {
   await expect
@@ -143,9 +157,70 @@ async function beginConnection(page: Page, handle: Locator, start?: { x: number;
   await page.mouse.move(point.x + 30, point.y, { steps: 3 });
   const preview = page.locator('.react-flow__connectionline .canvas-flow-edge-path');
   await expect(preview).toBeAttached();
-  await expectEndpoint(preview, anchor, false);
+  await expectEndpoint(preview, await markerCenter(handle), false);
   return preview;
 }
+
+test.describe('端口动画', () => {
+  test.use({ connectedEdge: true, contextOptions: { reducedMotion: 'no-preference' } });
+
+  test('两端静止贴边，外移、中途折返与收回时线头紧跟加号', async ({ page, scenario }) => {
+    const now = Date.now();
+    await page.clock.install({ time: new Date(now) });
+    await page.goto(`/projects/${connectedIds.project}`);
+    const path = page.locator('.react-flow__edge .canvas-flow-edge-path');
+    const source = page.locator(`.react-flow__node[data-id="${connectedIds.source}"]`);
+    const target = page.locator(`.react-flow__node[data-id="${connectedIds.target}"]`);
+    await expect(source).toBeVisible({ timeout: 30_000 });
+    await expect(path).toHaveCount(1);
+    const image = source.locator('.flow-node-preview img').first();
+    await expect(image).toBeVisible();
+    await page.mouse.move(0, 0);
+    await page.clock.pauseAt(new Date(now + 60_000));
+    await page.clock.runFor(200);
+
+    for (const [node, side] of [
+      [source, 'right'],
+      [target, 'left'],
+    ] as const) {
+      const input = side === 'left';
+      const handle = node.locator(`.flow-node-handle--${side}`);
+      const frame = (await (input ? node.locator('.flow-asset-node') : image).boundingBox())!;
+      const borderX = input ? frame.x : frame.x + frame.width;
+      const hot = await center(handle);
+      const sample = async () => {
+        const point = await markerCenter(handle);
+        const tip = await endpoint(path, input);
+        expect(Math.hypot(tip.x - point.x, tip.y - point.y)).toBeLessThanOrEqual(1.5);
+        expect(Math.abs(point.y - frame.y - frame.height / 2)).toBeLessThanOrEqual(1.5);
+        return (point.x - borderX) * (input ? -1 : 1);
+      };
+      const rest = await sample();
+      expect(Math.abs(rest)).toBeLessThanOrEqual(1.5);
+      const card = await center(node);
+      await page.mouse.move(card.x, card.y);
+      await page.clock.runFor(48);
+      const part = await sample();
+      expect(part).toBeGreaterThan(rest + 1);
+      expect(part).toBeLessThan(Math.abs(hot.x - borderX) - 1);
+      await page.mouse.move(0, 0);
+      await page.clock.runFor(48);
+      const returning = await sample();
+      expect(returning).toBeLessThan(part);
+      expect(returning).toBeGreaterThan(rest);
+      await page.mouse.move(card.x, card.y);
+      await page.clock.runFor(200);
+      expect(await sample()).toBeCloseTo(Math.abs(hot.x - borderX), 1);
+      await expectPortMarker(handle, true);
+      await page.mouse.move(0, 0);
+      await page.clock.runFor(200);
+      expect(await sample()).toBeCloseTo(rest, 1);
+      await expectMarkerVisibility(handle, false);
+    }
+    expect(scenario.writes).toHaveLength(0);
+    expect(scenario.submissions).toEqual([]);
+  });
+});
 
 for (const viewport of [
   { width: 1440, height: 900 },
@@ -202,7 +277,7 @@ for (const viewport of [
       await page.mouse.up();
       const settled = page.locator('.react-flow__edge .canvas-flow-edge-path');
       await expect(settled).toHaveCount(1);
-      await expectEndpoint(settled, await center(output), false);
+      await expectEndpoint(settled, await markerCenter(output), false);
       await expectEndpoint(settled, inputPoint);
       expect(await target.boundingBox()).toEqual(dimensions);
       await page.keyboard.press('Control+s');
@@ -285,13 +360,13 @@ for (const viewport of [
         await picker.getByRole('menuitem', { name: /^尾帧/ }).click();
         const settled = page.locator('.react-flow__edge .canvas-flow-edge-path');
         await expect(settled).toHaveCount(1);
-        await expectEndpoint(settled, await center(output), false);
-        await expectEndpoint(settled, lastPoint);
+        await expectEndpoint(settled, await markerCenter(output), false);
+        await expectEndpoint(settled, await markerCenter(input));
         await page.keyboard.press('Control+s');
         await expect.poll(() => scenario.canvas().edges[0]?.targetHandle).toBe('input:lastFrame');
         await page.reload();
         await expect(settled).toHaveCount(1);
-        await expectEndpoint(settled, await center(input));
+        await expectEndpoint(settled, await markerCenter(input));
         await page.screenshot({
           path: testInfo.outputPath('role-magnet-settled.png'),
           fullPage: true,
@@ -522,7 +597,7 @@ test.describe('移动端两个连接位置', () => {
     await page.mouse.up();
     const settled = page.locator('.react-flow__edge .canvas-flow-edge-path');
     await expect(settled).toHaveCount(1);
-    await expectEndpoint(settled, await center(sourceOutput), false);
+    await expectEndpoint(settled, await markerCenter(sourceOutput), false);
     await expectEndpoint(settled, inputPoint);
     await page.screenshot({ path: testInfo.outputPath('two-handles-mobile.png'), fullPage: true });
     expect(scenario.submissions).toEqual([]);

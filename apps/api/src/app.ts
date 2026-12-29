@@ -82,7 +82,10 @@ import {
 } from './run-persistence';
 import {
   canvasDocumentSchema,
+  getEffectivePromptDocument,
   getExecutionPromptDocument,
+  isVideoUpscaleModel,
+  withVideoPromptAffixes,
   buildVideoRecreationPrompt,
   createPromptOptimizationCanvas,
   getVideoRecreationIssue,
@@ -3852,14 +3855,14 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         targetNodeId: request.params.nodeId,
         runService,
       });
-      const canvasForRun = videoInputs.canvas;
+      const inputCanvas = videoInputs.canvas;
       // 只检查实际执行的复刻节点；已有资产的来源节点不重新生成。
-      const recreationNodeIds = getRunSnapshotIncludedNodeIds(canvasForRun, request.params.nodeId);
-      for (const node of canvasForRun.nodes) {
+      const executionNodeIds = getRunSnapshotIncludedNodeIds(inputCanvas, request.params.nodeId);
+      for (const node of inputCanvas.nodes) {
         const config = node.data.videoRecreation;
         if (
           !config ||
-          !recreationNodeIds.has(node.id) ||
+          !executionNodeIds.has(node.id) ||
           isRunAssetSource(node, request.params.nodeId)
         )
           continue;
@@ -3966,11 +3969,10 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           });
         }
       }
-      const target = canvasForRun.nodes.find((node) => node.id === request.params.nodeId);
       const projectDefaults = await projectStore.getModelDefaults(body.projectId, scope);
       const modelResolution = await resolveRunNodeModels({
         settingsStore,
-        canvas: canvasForRun,
+        canvas: inputCanvas,
         targetNodeId: request.params.nodeId,
         ...(body.modelAlias ? { requestModelAlias: body.modelAlias } : {}),
         ...(body.credentialId ? { credentialId: body.credentialId } : {}),
@@ -3978,6 +3980,41 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         allowVirtualMockModels: providerName === 'mock' && process.env.NODE_ENV !== 'production',
         requireCredentialReferences: providerName === 'newapi',
       });
+      // 显式提交的文档已经是完整请求。直接运行画布及执行上游节点时，先拼接再冻结引用位置。
+      const canvasForRun = {
+        ...inputCanvas,
+        nodes: inputCanvas.nodes.map((node) => {
+          const { data } = node;
+          const isTarget = node.id === request.params.nodeId;
+          if (
+            data.mediaType !== 'video' ||
+            !(data.videoPromptPrefix?.trim() || data.videoPromptSuffix?.trim()) ||
+            !executionNodeIds.has(node.id) ||
+            isRunAssetSource(node, request.params.nodeId) ||
+            (isTarget && body.promptDocument) ||
+            isVideoUpscaleModel(modelResolution.nodeModelAliases[node.id] ?? data.modelAlias)
+          )
+            return node;
+          const prompt =
+            (isTarget ? body.parameters?.prompt : undefined) ?? data.parameters?.prompt;
+          const document = getEffectivePromptDocument({
+            promptDocument: data.promptDocument,
+            prompt: typeof prompt === 'string' && prompt.trim() ? prompt : data.prompt,
+          });
+          try {
+            return {
+              ...node,
+              data: { ...data, promptDocument: withVideoPromptAffixes(document, data) },
+            };
+          } catch (error) {
+            throw new RunServiceError(
+              'invalid_target',
+              error instanceof Error ? error.message : '无法合并视频提示词',
+            );
+          }
+        }),
+      };
+      const target = canvasForRun.nodes.find((node) => node.id === request.params.nodeId);
       validateRunImageParameters({
         canvas: canvasForRun,
         targetNodeId: request.params.nodeId,
@@ -4006,7 +4043,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         const config = node.data.videoRecreation;
         if (
           !config ||
-          !recreationNodeIds.has(node.id) ||
+          !executionNodeIds.has(node.id) ||
           isRunAssetSource(node, request.params.nodeId)
         )
           continue;
@@ -4092,7 +4129,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       }
       // 各执行节点只使用自己的模型编辑限制；字段缺失允许兼容接口处理，
       // 明确禁用仍在排队前拒绝。资产来源节点不触发 Provider 能力判断。
-      const includedNodeIds = getRunSnapshotIncludedNodeIds(canvasForRun, request.params.nodeId);
+      const includedNodeIds = executionNodeIds;
       const includedEdges = canvasForRun.edges.filter(
         (edge) => includedNodeIds.has(edge.sourceNodeId) && includedNodeIds.has(edge.targetNodeId),
       );

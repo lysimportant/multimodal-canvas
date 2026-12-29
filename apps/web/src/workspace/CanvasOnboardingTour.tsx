@@ -110,8 +110,7 @@ export function CanvasOnboardingTour({
               ）并拖动鼠标左键即可框选多个节点，选中后可在上方批量操作条一键新建分组、整体拖动或删除。
             </div>
             <div style={{ fontSize: 12, color: 'var(--mc-text-muted)' }}>
-              提示：按住 <kbd style={kbdStyle}>Ctrl</kbd> + 鼠标左键拖动
-              即可快速选多，松开鼠标自动恢复画布平移。
+              从选框或分组右侧的「＋」拖到目标节点即可批量连线。双击画布空白处或节点可打开操作菜单。
             </div>
           </div>
         ),

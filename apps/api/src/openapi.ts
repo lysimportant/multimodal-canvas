@@ -463,6 +463,8 @@ const nodeSchema = {
         stale: { type: 'boolean' },
         prompt: { type: 'string' },
         promptDocument: { $ref: '#/components/schemas/PromptDocument' },
+        videoPromptPrefix: { type: 'string', description: '视频执行时添加在提示词正文前的文字。' },
+        videoPromptSuffix: { type: 'string', description: '视频执行时添加在提示词正文后的文字。' },
         promptSkillId: { type: 'string', minLength: 1, maxLength: 80 },
         parameters: { type: 'object', additionalProperties: true },
         inferenceStrength: { type: 'string', minLength: 1 },

@@ -464,8 +464,7 @@ async function fitCanvas(page: Page) {
   const bounds = await pane.boundingBox();
   if (!bounds) throw new Error('画布尚未取得可操作范围');
   // 左上角为资源抽屉，右下空白区避开抽屉、节点和底部工具栏。
-  await pane.click({
-    button: 'right',
+  await pane.dblclick({
     position: { x: bounds.width - 72, y: bounds.height - 144 },
   });
   await page.getByRole('menuitem', { name: '自动适配缩放', exact: true }).click();
@@ -632,8 +631,9 @@ test('连入资源别名通过 PATCH 保存并刷新恢复，revision 递增且�
   const target = write.body.nodes.find((node) => node.id === 'node-a')!;
   expect(target.data.resourceRefs).toEqual([
     {
-      id: 'connected:reference-image',
+      id: 'connected:source:source-image:reference-image',
       assetId: 'reference-image',
+      assetVersion: 1,
       mediaType: 'image',
       name: '窗边参考',
     },

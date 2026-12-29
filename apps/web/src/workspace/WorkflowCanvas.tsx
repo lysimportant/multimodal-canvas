@@ -103,6 +103,7 @@ import {
 } from './node-run-control';
 import type { ClearActionCounts } from './ClearCanvasMenu';
 import { CanvasGroupLayer } from './CanvasGroupLayer';
+import { BatchOutputContext, batchOutputs } from './BatchOutputHandles';
 import { useCanvasPageZoomLock } from './use-canvas-page-zoom-lock';
 import {
   NodeResizeContext,
@@ -185,7 +186,6 @@ import {
 /** 缺省目录保持引用稳定，空画布拖动时不会使参数表单失去缓存。 */
 const EMPTY_ASSETS: readonly Asset[] = [];
 
-type CanvasContextMouseEvent = MouseEvent | ReactMouseEvent<Element>;
 type ConnectionStartSnapshot = OnConnectStartParams & {
   selectedSourceIds?: readonly string[];
   selectedSources?: readonly AssetFlowNode[];
@@ -199,7 +199,7 @@ function withConnectionSources(
   return selectedSourceIds ? { ...connection, selectedSourceIds } : connection;
 }
 
-const NATIVE_CONTEXT_MENU_SELECTOR = [
+const INTERACTIVE_TARGET_SELECTOR = [
   'textarea',
   'input',
   'select',
@@ -211,7 +211,7 @@ const NATIVE_CONTEXT_MENU_SELECTOR = [
 ].join(',');
 
 const CLICK_FOCUS_EXCLUDED_TARGET = [
-  NATIVE_CONTEXT_MENU_SELECTOR,
+  INTERACTIVE_TARGET_SELECTOR,
   '[role="button"], [role="link"], [role="slider"], [role="switch"]',
   'label, summary, .nodrag, .nopan, .nowheel',
   '.react-flow__handle, .react-flow__resize-control, .react-flow__edge, .react-flow__node-toolbar',
@@ -286,19 +286,7 @@ const FLOW_PRO_OPTIONS = { hideAttribution: true };
 /** 画布连线使用带路径形态与特效的默认边，几何与叠加层都由偏好驱动。 */
 const canvasEdgeTypes = { default: FlowingCanvasEdge };
 
-function shouldKeepNativeContextMenu(target: EventTarget | null) {
-  return (
-    target instanceof Element &&
-    Boolean(
-      target.closest(
-        NATIVE_CONTEXT_MENU_SELECTOR +
-          ',[role="textbox"],[role="combobox"],[role="dialog"],.ant-modal',
-      ),
-    )
-  );
-}
-
-/** 读取右键触发时当前选中的文字，供自定义右键菜单提供复制功能。 */
+/** 读取菜单打开时当前选中的文字，供复制操作使用。 */
 function readSelectedText(): string {
   if (typeof window === 'undefined') return '';
   const active = document.activeElement;
@@ -313,7 +301,7 @@ function readSelectedText(): string {
   return window.getSelection()?.toString().trim() ?? '';
 }
 
-/** 读取右键命中元素最近的超链接地址。 */
+/** 读取菜单命中元素最近的超链接地址。 */
 function readContextLinkUrl(target: EventTarget | null): string | undefined {
   if (!(target instanceof Element)) return undefined;
   const anchor = target.closest<HTMLAnchorElement>('a[href]');
@@ -419,6 +407,7 @@ export type WorkflowCanvasProps = {
     nodeId?: string,
     selection?: ResourceMentionSelection,
   ) => void;
+  onVideoPromptAffixChange?: (side: 'prefix' | 'suffix', value: string, nodeId?: string) => void;
   /** 自动匹配命中画布节点后，原子关联来源节点连线并保存更新后的文档。 */
   onApplyAutoMatchReferences?: (
     document: PromptDocument,
@@ -624,6 +613,7 @@ function WorkflowCanvasSession({
   onRecoverNode,
   onPromptChange,
   onPromptDocumentChange,
+  onVideoPromptAffixChange,
   onApplyAutoMatchReferences,
   onResolveCanvasAssetVersions,
   onConnectedResourceRename,
@@ -769,7 +759,7 @@ function WorkflowCanvasSession({
   selectedNodeIdRef.current = selectedNode?.id ?? null;
   /** 发生节点拖动后关闭提示词输入框，松手不再自动弹出，直到用户再次点击节点聚焦时才重新打开。 */
   const [editorClosedByDrag, setEditorClosedByDrag] = useState(false);
-  /** 右键选中节点时不弹出下方提示词输入面板，直到用户左键点击节点才恢复。 */
+  /** 菜单选中节点时不弹出下方提示词输入面板，直到用户再点击节点才恢复。 */
   const suppressQuickEditorOnSelectRef = useRef<string | null>(null);
   /** 抑制拖拽松手瞬间可能紧随其后的尾随 click，避免把刚关闭的提示词框再次弹开。 */
   const suppressNextNodeClickRef = useRef(false);
@@ -999,7 +989,7 @@ function WorkflowCanvasSession({
       if (
         !canvas ||
         target?.closest(
-          NATIVE_CONTEXT_MENU_SELECTOR + ',[role="menu"],[role="dialog"],[role="listbox"]',
+          INTERACTIVE_TARGET_SELECTOR + ',[role="menu"],[role="dialog"],[role="listbox"]',
         ) ||
         (!canvas.contains(target) && !(target === document.body && pointerInsideCanvas.current))
       )
@@ -1184,7 +1174,7 @@ function WorkflowCanvasSession({
     isDragSelectionActive ||
     selectedResourceNodes.length > 1 ||
     contextMenu?.kind === 'selection';
-  /** 菜单打开后仍读取实时节点，避免恢复/SSE 更新被右键快照遮住。 */
+  /** 菜单打开后仍读取实时节点，避免恢复/SSE 更新被打开时的快照遮住。 */
   const currentContextMenu =
     contextMenu?.kind === 'node'
       ? {
@@ -1235,17 +1225,38 @@ function WorkflowCanvasSession({
     },
     [onEdgesChange],
   );
-  /** 多选优先，否则从组内任一成员起拖都带上全组。组选中时成员本身并不带 selected。 */
-  const handleConnectStart = useCallback<OnConnectStart>((_event, params) => {
+  const outputs = useMemo(
+    () =>
+      referenceTargetId || isDragSelectionActive || (!groups.length && selectedNodeIds.size < 2)
+        ? null
+        : batchOutputs(batchProjection.nodes, groups),
+    [referenceTargetId, isDragSelectionActive, groups, selectedNodeIds, batchProjection.nodes],
+  );
+  /** 显式分组端口仅连接该组。节点自己的端口仍按多选优先、否则整组的规则起拖。 */
+  const handleConnectStart = useCallback<OnConnectStart>((event, params) => {
     clickFocusPress.current = null;
     connectionStartRef.current = params;
     const { nodeId } = params;
     if (params.handleType !== 'source' || !nodeId) return;
     const { nodes, batchViews, groups } = nodeActionsRef.current;
-    const visible = nodes.filter((node) => !node.hidden && !batchViews.get(node.id)?.hidden);
+    const visible = nodes.filter(
+      (node) => !node.hidden && node.connectable !== false && !batchViews.get(node.id)?.hidden,
+    );
+    const output =
+      event?.target instanceof Element
+        ? event.target.closest<HTMLElement>('[data-batch-output]')
+        : null;
+    // 归还快捷键焦点，否则拖完后 Ctrl+Z 会被当作按钮内的键盘操作。
+    if (output) canvasAreaRef.current?.focus({ preventScroll: true });
+    const outputGroup = output?.dataset.outputGroup;
     let selectedSources = visible.filter((node) => node.selected);
-    if (selectedSources.length < 2 || !selectedSources.some((node) => node.id === nodeId)) {
+    if (
+      outputGroup ||
+      selectedSources.length < 2 ||
+      !selectedSources.some((node) => node.id === nodeId)
+    ) {
       const group = groups.find((candidate) => candidate.nodeIds.includes(nodeId));
+      if (outputGroup && group?.id !== outputGroup) return;
       if (!group) return;
       const members = new Set(group.nodeIds);
       selectedSources = visible.filter((node) => members.has(node.id));
@@ -1447,6 +1458,8 @@ function WorkflowCanvasSession({
           : undefined;
         const line = {
           ...props,
+          fromNodeId: props.fromNode.id,
+          toNodeId: snapped ? nodeId : undefined,
           toX: snapped?.x ?? pointer.x,
           toY: snapped?.y ?? pointer.y,
           toPosition: snapped?.position ?? props.toPosition,
@@ -1470,6 +1483,7 @@ function WorkflowCanvasSession({
             <FlowingConnectionLine
               key={source.id}
               {...line}
+              fromNodeId={source.id}
               fromX={from.x}
               fromY={from.y}
               fromPosition={from.position}
@@ -1994,17 +2008,30 @@ function WorkflowCanvasSession({
     [onCanvasDrop, screenToFlowPosition],
   );
 
-  const getReturnFocusTarget = useCallback((event: CanvasContextMouseEvent) => {
+  const getReturnFocusTarget = useCallback((target: EventTarget | null) => {
     const activeElement = document.activeElement;
     if (activeElement instanceof HTMLElement && activeElement !== document.body) {
       return activeElement;
     }
-    return event.currentTarget instanceof HTMLElement ? event.currentTarget : canvasAreaRef.current;
+    return target instanceof HTMLElement && target.hasAttribute('tabindex')
+      ? target
+      : canvasAreaRef.current;
   }, []);
 
-  const handlePaneContextMenu = useCallback(
-    (event: CanvasContextMouseEvent) => {
-      if (shouldKeepNativeContextMenu(event.target)) return;
+  const canOpenDoubleClickMenu = useCallback(
+    (event: ReactMouseEvent) =>
+      event.button === 0 &&
+      !event.defaultPrevented &&
+      !hasClickFocusModifier(event) &&
+      !referenceTargetRef.current &&
+      !tabSelectionActiveRef.current &&
+      !selectionGesture.current &&
+      !flowStore.getState().userSelectionActive,
+    [flowStore],
+  );
+
+  const openPaneMenu = useCallback(
+    (event: ReactMouseEvent, focusTarget: EventTarget | null) => {
       event.preventDefault();
       event.stopPropagation();
       const selectedText = readSelectedText();
@@ -2015,7 +2042,7 @@ function WorkflowCanvasSession({
         count: selectedResourceNodes.length,
         clientPosition: { x: event.clientX, y: event.clientY },
         flowPosition: screenToFlowPosition({ x: event.clientX, y: event.clientY }),
-        returnFocusTo: getReturnFocusTarget(event),
+        returnFocusTo: getReturnFocusTarget(focusTarget),
         ...(selectedText ? { selectedText } : {}),
         ...(linkUrl ? { linkUrl } : {}),
       });
@@ -2028,18 +2055,48 @@ function WorkflowCanvasSession({
     ],
   );
 
-  const handleNodeContextMenu = useCallback(
-    (event: CanvasContextMouseEvent, node: AssetFlowNode) => {
-      if (shouldKeepNativeContextMenu(event.target)) return;
+  /** React Flow 只提供节点双击回调，空白和选区从根元素接收冒泡的事件。 */
+  const handlePaneDoubleClick = useCallback(
+    (event: ReactMouseEvent<HTMLDivElement>) => {
+      const { target } = event;
+      if (
+        canOpenDoubleClickMenu(event) &&
+        target instanceof Element &&
+        target.matches('.react-flow__pane, .react-flow__nodesselection-rect') &&
+        event.currentTarget.contains(target)
+      ) {
+        openPaneMenu(event, target);
+      }
+    },
+    [canOpenDoubleClickMenu, openPaneMenu],
+  );
+
+  const handleNodeDoubleClick = useCallback(
+    (event: ReactMouseEvent, node: AssetFlowNode) => {
+      const { target } = event;
+      if (
+        !canOpenDoubleClickMenu(event) ||
+        !(target instanceof Element) ||
+        target.closest('[role="dialog"], .ant-modal') ||
+        !event.currentTarget.contains(target) ||
+        (!target.matches('.artifact-preview-node-media') &&
+          (isCanvasShortcutTarget(target) || getClickFocusNode(target) !== event.currentTarget))
+      ) {
+        return;
+      }
+      if (node.selected && selectedResourceNodes.length > 1 && onAddSelectionGenerateNode) {
+        // 第一次点击可能已打开成员编辑器，进入选区菜单时收起，避免挡住连线目标。
+        setEditorClosedByDrag(true);
+        openPaneMenu(event, event.currentTarget);
+        return;
+      }
+      // 复刻节点的第二次点击负责打开独立对话框。
+      if (node.data.videoRecreation || node.data.videoRecreationDraft) return;
       event.preventDefault();
       event.stopPropagation();
       focusedRecreationNodeRef.current = null;
-      if (node.selected && selectedResourceNodes.length > 1 && onAddSelectionGenerateNode) {
-        handlePaneContextMenu(event);
-        return;
-      }
       const selectedText = readSelectedText();
-      const linkUrl = readContextLinkUrl(event.target);
+      const linkUrl = readContextLinkUrl(target);
       suppressQuickEditorOnSelectRef.current = node.id;
       setEditorClosedByDrag(true);
       nodeActionsRef.current.onNodeSelect(node);
@@ -2047,14 +2104,15 @@ function WorkflowCanvasSession({
         kind: 'node',
         clientPosition: { x: event.clientX, y: event.clientY },
         node,
-        returnFocusTo: getReturnFocusTarget(event),
+        returnFocusTo: getReturnFocusTarget(event.currentTarget),
         ...(selectedText ? { selectedText } : {}),
         ...(linkUrl ? { linkUrl } : {}),
       });
     },
     [
+      canOpenDoubleClickMenu,
       getReturnFocusTarget,
-      handlePaneContextMenu,
+      openPaneMenu,
       selectedResourceNodes.length,
       onAddSelectionGenerateNode,
     ],
@@ -2294,6 +2352,11 @@ function WorkflowCanvasSession({
                   : onPromptDocumentChange(document, editorNode.id)
             : undefined
         }
+        onVideoPromptAffixChange={
+          onVideoPromptAffixChange
+            ? (side, value) => onVideoPromptAffixChange(side, value, editorNode.id)
+            : undefined
+        }
         onApplyAutoMatchReferences={
           onApplyAutoMatchReferences
             ? (document, sourceNodeIds) =>
@@ -2447,6 +2510,7 @@ function WorkflowCanvasSession({
     referenceMessageApi,
     onPromptChange,
     onPromptDocumentChange,
+    onVideoPromptAffixChange,
     onApplyAutoMatchReferences,
     onResolveCanvasAssetVersions,
     onUploadResource,
@@ -2474,7 +2538,7 @@ function WorkflowCanvasSession({
     }),
     [onSplitImage, onCaptureFrame, onExtractAudio, onTrimAudio],
   );
-  return (
+  const canvas = (
     <section
       ref={canvasAreaRef}
       className={`canvas-area${quickEditorNode ? ' has-quick-editor' : ''}${draggingNodeIdsKey !== '[]' ? ' is-node-dragging' : ''}${viewportMoving.current ? ' is-viewport-moving' : ''}${tabSelectionActive ? ' is-tab-selecting' : ''}${selectionOnDrag ? ' is-pointer-selecting' : ''}${suppressNodeInteractions ? ' is-selection-mode' : ''}${referenceTargetId ? ' is-reference-picking' : ''}`}
@@ -2524,9 +2588,6 @@ function WorkflowCanvasSession({
         clickFocusPress.current = null;
       }}
       onPointerCancel={cancelSelectionGesture}
-      onContextMenu={(event) => {
-        if (!shouldKeepNativeContextMenu(event.target)) event.preventDefault();
-      }}
     >
       {background === 'image' && <CanvasBackgroundImage />}
       {referenceMessageHolder}
@@ -2746,9 +2807,8 @@ function WorkflowCanvasSession({
                                                       onDrop={handleDrop}
                                                       onDragOver={handleDragOver}
                                                       onNodeClick={handleNodeClick}
-                                                      onNodeContextMenu={handleNodeContextMenu}
-                                                      onPaneContextMenu={handlePaneContextMenu}
-                                                      onSelectionContextMenu={handlePaneContextMenu}
+                                                      onNodeDoubleClick={handleNodeDoubleClick}
+                                                      onDoubleClick={handlePaneDoubleClick}
                                                       selectionKeyCode={null}
                                                       selectionOnDrag={selectionOnDrag}
                                                       selectionMode={SelectionMode.Partial}
@@ -2764,6 +2824,7 @@ function WorkflowCanvasSession({
                                                       defaultViewport={initialViewport}
                                                       fitView={!initialViewport}
                                                       zoomOnPinch
+                                                      zoomOnDoubleClick={false}
                                                       minZoom={FIT_VIEW_MIN_ZOOM}
                                                       maxZoom={CANVAS_MAX_ZOOM}
                                                       fitViewOptions={FLOW_FIT_VIEW_OPTIONS}
@@ -2955,6 +3016,7 @@ function WorkflowCanvasSession({
       )}
     </section>
   );
+  return <BatchOutputContext.Provider value={outputs}>{canvas}</BatchOutputContext.Provider>;
 }
 
 /** 视口坐标仅向组区域层广播，平移不重渲染画布全部节点和菜单。 */

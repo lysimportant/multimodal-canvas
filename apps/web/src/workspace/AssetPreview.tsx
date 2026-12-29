@@ -1998,6 +1998,10 @@ function MediaArtifactPreview({
   }, [viewerOpen, kind, deferVideo, failedInline, stopVideoIntent]);
   /** 记录按下时是否已打开节点编辑器，避免选中节点的同步更新吞掉第一次点击。 */
   const previewPress = useRef<PreviewPress | null>(null);
+  const previewTimer = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    return () => window.clearTimeout(previewTimer.current);
+  }, [src, mediaClickPreviewEnabled]);
   /** 播放策略或解码器拒绝播放时保留原因，并允许用户再次尝试。 */
   const [playbackError, setPlaybackError] = useState<string>();
 
@@ -2121,15 +2125,19 @@ function MediaArtifactPreview({
     pendingPlay.current = false;
     if (!document.hidden) toggleVideoPlayback();
   }, [streamUrl, viewerOpen]);
-  const openViewer = (event: { preventDefault(): void; stopPropagation(): void }) => {
-    event.preventDefault();
-    event.stopPropagation();
+  const showViewer = () => {
+    window.clearTimeout(previewTimer.current);
     pendingPlay.current = false;
     setVideoWaiting(false);
     clickedAt.current = undefined;
     focusInlinePlayback.current = false;
     if (kind === 'video') setRequested(true);
     setViewerOpen(true);
+  };
+  const openViewer = (event: { preventDefault(): void; stopPropagation(): void }) => {
+    event.preventDefault();
+    event.stopPropagation();
+    showViewer();
   };
   const trackMediaPress = (event: ReactPointerEvent<PreviewMediaElement>) => {
     const press = previewPress.current;
@@ -2207,6 +2215,16 @@ function MediaArtifactPreview({
         onClick: (event: ReactMouseEvent<PreviewMediaElement>) => {
           const press = previewPress.current;
           previewPress.current = null;
+          // 桌面双击留给画布菜单，触屏和键盘仍直接预览。
+          const mouseClick =
+            canvasMedia &&
+            event.detail > 0 &&
+            'pointerType' in event.nativeEvent &&
+            event.nativeEvent.pointerType === 'mouse';
+          if (mouseClick) {
+            window.clearTimeout(previewTimer.current);
+            if (event.detail > 1) return;
+          }
           const enabled = press?.enabled ?? mediaClickPreviewEnabled;
           if (!enabled) return;
           if (
@@ -2214,7 +2232,13 @@ function MediaArtifactPreview({
             (!mediaClickPreviewEnabled || hasPreviewModifier(event) || (!press && event.detail > 0))
           )
             return;
-          openViewer(event);
+          if (mouseClick) {
+            event.preventDefault();
+            event.stopPropagation();
+            previewTimer.current = window.setTimeout(showViewer, 300);
+          } else {
+            openViewer(event);
+          }
         },
       }
     : undefined;

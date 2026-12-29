@@ -167,6 +167,8 @@ DSH 报 `server is disconnected` 时，通常是配置档中仍是已停止或�
 
 `create_node` 省略 `width` / `height` 时，服务端按 `data.parameters.aspectRatio` 推导画布卡片尺寸（如 9:16 → 236×420、16:9 → 520×293）；未声明可用比例时才回退图片/视频 400×266、文字/音频 320×200。显示尺寸写在 `node.width` / `node.height`，不要放进 `data`；不要再显式传 230×216 之类的正方形默认值。
 
+视频节点在编辑器中配置的 `data.videoPromptPrefix` 和 `data.videoPromptSuffix` 独立于正文保存。运行视频生成节点时，`run_node` 按前置、正文、后置的顺序用换行拼接，跳过空段。前后段只作为文字，编辑正文时不要重复添加。视频超分不使用这两段。
+
 `run_node` 返回任务而不阻塞等待视频完成。同一次逻辑提交重发复用同一 `idempotencyKey`；状态未知先查询原 run，不换键盲重试。用户再次明确下令后的新逻辑生成使用新键，仍复用原节点；修改配置本身不授权再次生成。
 
 ### 单命令单次生成与原节点复用

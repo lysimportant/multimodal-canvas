@@ -43,8 +43,18 @@ export function nodePromptText(data: { prompt?: string; promptDocument?: PromptD
  * @param data 节点 data。
  * @returns 去掉空白后仍有内容时为 true。
  */
-export function nodeHasPrompt(data: { prompt?: string; promptDocument?: PromptDocument }): boolean {
-  return Boolean(nodePromptText(data).trim());
+export function nodeHasPrompt(data: {
+  prompt?: string;
+  promptDocument?: PromptDocument;
+  mediaType?: AssetFlowNode['data']['mediaType'];
+  videoPromptPrefix?: string;
+  videoPromptSuffix?: string;
+}): boolean {
+  return Boolean(
+    nodePromptText(data).trim() ||
+    (data.mediaType === 'video' &&
+      (data.videoPromptPrefix?.trim() || data.videoPromptSuffix?.trim())),
+  );
 }
 
 /**
@@ -66,7 +76,7 @@ export function canForkNewNode(node: AssetFlowNode): boolean {
 }
 
 /**
- * 子节点从父节点继承的生成配置，不含产物字段、提示词和资源引用。
+ * 子节点从父节点继承的生成配置和视频前后段。产物、提示词正文和资源引用另行处理。
  * 图片尺寸转为明确 size；不改父节点，模型尺寸范围仍在生成前校验。
  * @param data 父节点 data。
  * @returns 可写入 createGenerateNode 的覆盖字段。
@@ -87,6 +97,12 @@ export function inheritedGenerateData(data: AssetFlowNode['data']): Partial<Asse
     ...(data.credentialId ? { credentialId: data.credentialId } : {}),
     ...(parameters ? { parameters } : {}),
     ...(data.inferenceStrength ? { inferenceStrength: data.inferenceStrength } : {}),
+    ...(data.mediaType === 'video' && data.videoPromptPrefix?.trim()
+      ? { videoPromptPrefix: data.videoPromptPrefix }
+      : {}),
+    ...(data.mediaType === 'video' && data.videoPromptSuffix?.trim()
+      ? { videoPromptSuffix: data.videoPromptSuffix }
+      : {}),
   };
 }
 

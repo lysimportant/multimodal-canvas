@@ -1717,13 +1717,54 @@ describe('NodeQuickEditor', () => {
     expect(onGenerationCountChange).not.toHaveBeenCalled();
   });
 
+  it('独立粘贴前置提示词，取消或切换节点都不提交临时文字', async () => {
+    const user = userEvent.setup();
+    const onVideoPromptAffixChange = vi.fn();
+    const props = makeProps({ node: videoNode, onVideoPromptAffixChange });
+    const view = renderRaw(<NodeQuickEditor {...props} />);
+    const trigger = screen.getByRole('button', { name: '前置提示词' });
+    await user.click(trigger);
+    const input = await screen.findByRole('textbox', { name: '前置提示词' });
+    await user.click(input);
+    await user.paste('镜头稳定\n保持色温');
+    expect(input).toHaveValue('镜头稳定\n保持色温');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(onVideoPromptAffixChange).toHaveBeenCalledWith('prefix', '镜头稳定\n保持色温');
+    expect(props.onPromptChange).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '后置提示词' }));
+    const suffix = await screen.findByRole('textbox', { name: '后置提示词' });
+    await user.click(suffix);
+    await user.paste('取消这段');
+    await user.click(screen.getByRole('button', { name: '取消' }));
+    await user.click(trigger);
+    view.rerender(<NodeQuickEditor {...props} node={{ ...videoNode, id: 'other' }} />);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(onVideoPromptAffixChange).toHaveBeenCalledTimes(1);
+  });
+
+  it('只有后置提示词也可生成，图片和视频超分不显示前后段', () => {
+    const node = {
+      ...videoNode,
+      data: { ...videoNode.data, modelAlias: 'minimax-h3', prompt: '', videoPromptSuffix: '结束' },
+    };
+    const props = makeProps({ node, onVideoPromptAffixChange: vi.fn() });
+    const view = renderRaw(<NodeQuickEditor {...props} />);
+    expect(screen.getByRole('button', { name: '生成' })).toBeEnabled();
+    expect(screen.getByText('2 字')).toBeInTheDocument();
+    for (const other of [imageNode, { ...node, data: { ...node.data, modelAlias: '视频超分' } }]) {
+      view.rerender(<NodeQuickEditor {...props} node={other} />);
+      expect(screen.queryByRole('button', { name: /[前后]置提示词/ })).not.toBeInTheDocument();
+    }
+  });
+
   it.each(['快捷', '完整'] as const)(
-    '%s视频编辑器忙碌时禁用自动引用和生成',
+    '%s视频编辑器忙碌时禁用前后段、自动引用和生成',
     async (presentation) => {
       const user = userEvent.setup();
       const props = makeProps({
         node: videoNode,
         busy: true,
+        onVideoPromptAffixChange: vi.fn(),
         onPromptDocumentChange: vi.fn(),
       });
       renderRaw(<NodeQuickEditor {...props} />);
@@ -1734,6 +1775,8 @@ describe('NodeQuickEditor', () => {
       const run = screen.getByRole('button', { name: '生成中' });
       const toolbar = within(run.closest<HTMLElement>('.node-quick-editor-run-group')!);
       const autoMatch = toolbar.getByRole('button', { name: '自动引用' });
+      expect(toolbar.getByRole('button', { name: '前置提示词' })).toBeDisabled();
+      expect(toolbar.getByRole('button', { name: '后置提示词' })).toBeDisabled();
       expect(autoMatch).toBeDisabled();
       expect(run).toBeDisabled();
       await user.click(autoMatch);

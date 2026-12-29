@@ -15,6 +15,7 @@ import {
   type CanvasEdgePathStyle,
 } from './canvas-edge-appearance';
 import { CanvasEdgeEffectOverlay } from './CanvasEdgeEffectOverlay';
+import { useNodeHandleInset } from './node-handle-motion';
 
 /** 与透明端口 CSS 命中区域直径保持一致，用于把落定连线从外沿收到圆心。 */
 export const FLOW_HANDLE_SIZE = 18;
@@ -69,6 +70,13 @@ export function centerHandlePoint(x: number, y: number, position: Position) {
   }
 }
 
+/** 透明热区留在边界，可见锚点沿水平方向向节点内移动。 */
+function insetHandleX(x: number, position: Position, inset: number) {
+  if (position === Position.Left) return x + inset;
+  if (position === Position.Right) return x - inset;
+  return x;
+}
+
 /** 基础路径的类名；`marching` 直接改造基础路径，因此把动画类名挂在同一元素上。 */
 function baseEdgeClassName(
   effect: CanvasEdgeEffect,
@@ -102,22 +110,36 @@ export const FlowingCanvasEdge = memo(function FlowingCanvasEdge({
 }: EdgeProps) {
   const { pathStyle, effect } = useCanvasEdgeAppearance();
   const connectedSelected = useCanvasEdgeSelectionEmphasis(source, target);
+  const sourceInset = useNodeHandleInset(source);
+  const targetInset = useNodeHandleInset(target);
   /** 选择、颜色或特效改变不影响几何，只在端点或路径形态改变时重新求解。 */
   const { path, minLength } = useMemo(() => {
     const start = centerHandlePoint(sourceX, sourceY, sourcePosition);
     const end = centerHandlePoint(targetX, targetY, targetPosition);
+    const startX = insetHandleX(start.x, sourcePosition, sourceInset);
+    const endX = insetHandleX(end.x, targetPosition, targetInset);
     return {
       path: resolveEdgePath(pathStyle, {
-        sourceX: start.x,
+        sourceX: startX,
         sourceY: start.y,
-        targetX: end.x,
+        targetX: endX,
         targetY: end.y,
         sourcePosition,
         targetPosition,
       }),
-      minLength: Math.hypot(end.x - start.x, end.y - start.y),
+      minLength: Math.hypot(endX - startX, end.y - start.y),
     };
-  }, [pathStyle, sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition]);
+  }, [
+    pathStyle,
+    sourceX,
+    sourceY,
+    targetX,
+    targetY,
+    sourcePosition,
+    targetPosition,
+    sourceInset,
+    targetInset,
+  ]);
 
   return (
     <>
@@ -139,8 +161,8 @@ export const FlowingCanvasEdge = memo(function FlowingCanvasEdge({
 });
 
 /**
- * 拖拽连线预览。xyflow 对预览端点已经使用 `center = true`，不能再内收，
- * 否则会从圆心再往节点内偏移，松手后还会和落定边跳点。
+ * 拖拽连线预览。xyflow 已经提供起点热区圆心，吸附圆心由调用方提供。
+ * 只偏移属于节点的端点，使路径跟随可见锚点；未吸附的端点跟随鼠标。
  * 路径形态与特效由调用方注入；从输入端反向拖线时交换端点，仍保持源到目标的方向。
  * @param props React Flow 连接线参数与当前连接线外观。
  * @param props.fromHandle 拖线起点锚点；未传时按源端拖线处理，传入 target 时反转几何方向。
@@ -154,6 +176,8 @@ export function FlowingConnectionLine({
   fromPosition,
   toPosition,
   fromHandle,
+  fromNodeId,
+  toNodeId,
   pathStyle,
   effect,
 }: Pick<
@@ -161,14 +185,20 @@ export function FlowingConnectionLine({
   'fromX' | 'fromY' | 'toX' | 'toY' | 'fromPosition' | 'toPosition'
 > &
   Partial<Pick<ConnectionLineComponentProps, 'fromHandle'>> & {
+    fromNodeId?: string;
+    toNodeId?: string;
     pathStyle: CanvasEdgePathStyle;
     effect: CanvasEdgeEffect;
   }) {
   const fromTarget = fromHandle?.type === 'target';
+  const fromInset = useNodeHandleInset(fromNodeId);
+  const toInset = useNodeHandleInset(toNodeId);
+  const fromAnchorX = insetHandleX(fromX, fromPosition, fromInset);
+  const toAnchorX = insetHandleX(toX, toPosition, toInset);
   const path = resolveEdgePath(pathStyle, {
-    sourceX: fromTarget ? toX : fromX,
+    sourceX: fromTarget ? toAnchorX : fromAnchorX,
     sourceY: fromTarget ? toY : fromY,
-    targetX: fromTarget ? fromX : toX,
+    targetX: fromTarget ? fromAnchorX : toAnchorX,
     targetY: fromTarget ? fromY : toY,
     sourcePosition: fromTarget ? toPosition : fromPosition,
     targetPosition: fromTarget ? fromPosition : toPosition,

@@ -7,6 +7,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
+import { NodeHandleMotionProvider } from './node-handle-motion';
 
 /** 连接线路径形态；只影响几何，不改变画布边的 ID、顺序、端口和 DAG。 */
 export type CanvasEdgePathStyle = 'bezier' | 'smoothstep' | 'straight';
@@ -174,7 +175,7 @@ export function CanvasEdgeAppearanceProvider({
   return (
     <CanvasEdgeAppearanceContext.Provider value={appearance}>
       <CanvasEdgeSelectedNodesStoreContext.Provider value={store}>
-        {children}
+        <NodeHandleMotionProvider>{children}</NodeHandleMotionProvider>
       </CanvasEdgeSelectedNodesStoreContext.Provider>
     </CanvasEdgeAppearanceContext.Provider>
   );

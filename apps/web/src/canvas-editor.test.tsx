@@ -157,7 +157,8 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     onNodesChange,
     onEdgesChange,
     onNodeClick,
-    onNodeContextMenu,
+    onNodeDoubleClick,
+    onDoubleClick,
     onNodeMouseEnter,
     onNodeMouseLeave,
     onPaneClick,
@@ -181,7 +182,8 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     onNodesChange?: (changes: Array<Record<string, unknown>>) => void;
     onEdgesChange?: (changes: Array<Record<string, unknown>>) => void;
     onNodeClick?: (event: unknown, node: unknown) => void;
-    onNodeContextMenu?: (event: unknown, node: unknown) => void;
+    onNodeDoubleClick?: (event: unknown, node: unknown) => void;
+    onDoubleClick?: React.MouseEventHandler<HTMLDivElement>;
     onNodeMouseEnter?: (event: unknown, node: unknown) => void;
     onNodeMouseLeave?: (event: unknown, node: unknown) => void;
     onPaneClick?: () => void;
@@ -240,12 +242,18 @@ vi.mock('@xyflow/react', async (importOriginal) => {
 
     return (
       <flowContext.Provider value={{ connectHandle }}>
-        <div data-testid="rf__wrapper" className="react-flow" role="application">
-          <button
-            type="button"
+        <div
+          data-testid="rf__wrapper"
+          className="react-flow"
+          role="application"
+          onDoubleClick={onDoubleClick}
+        >
+          <div
             className="react-flow__pane"
             aria-label="画布空白"
+            tabIndex={0}
             onClick={(event) => {
+              if (event.target !== event.currentTarget) return;
               if (pending) {
                 Object.defineProperty(document, 'elementsFromPoint', {
                   configurable: true,
@@ -257,63 +265,69 @@ vi.mock('@xyflow/react', async (importOriginal) => {
               }
               onPaneClick?.();
             }}
-          />
-          <div className="react-flow__nodes">
-            {nodes.map((node) => {
-              const NodeComponent = nodeTypes[node.type ?? 'default'];
-              if (!NodeComponent) return null;
-              return (
-                <div
-                  key={node.id}
-                  data-testid="flow-node"
-                  data-node-id={node.id}
-                  data-id={node.id}
-                  className="react-flow__node"
-                  onMouseEnter={(event) => onNodeMouseEnter?.(event, node)}
-                  onMouseLeave={(event) => onNodeMouseLeave?.(event, node)}
-                  onContextMenu={(event) => onNodeContextMenu?.(event, node)}
-                  onClick={(event) => {
-                    onNodeClick?.(event, node);
-                    onNodesChange?.([
-                      ...nodes
-                        .filter((item) => item.id !== node.id && item.selected)
-                        .map((item) => ({ type: 'select', id: item.id, selected: false })),
-                      { type: 'select', id: node.id, selected: true },
-                    ]);
-                  }}
-                >
-                  <nodeContext.Provider value={node.id}>
-                    <NodeComponent
-                      id={node.id}
-                      data={node.data}
-                      selected={Boolean(node.selected)}
-                    />
-                  </nodeContext.Provider>
-                </div>
-              );
-            })}
-          </div>
-          <div className="react-flow__edges">
-            {edges.map((edge) => (
-              <div
-                key={edge.id}
-                data-testid="flow-edge"
-                data-edge-id={edge.id}
-                data-source={edge.source}
-                data-target={edge.target}
-                data-target-handle={edge.targetHandle ?? ''}
-                data-selected={edge.selected ? 'true' : 'false'}
-                onClick={() => onEdgesChange?.([{ type: 'select', id: edge.id, selected: true }])}
-                onDoubleClick={(event) => {
-                  event.stopPropagation();
-                  const retained = edges.find((candidate) => candidate.id !== edge.id);
-                  onEdgesChange?.([
-                    { type: 'remove', id: edge.id },
-                    ...(retained ? [{ type: 'select', id: retained.id, selected: true }] : []),
-                  ]);
-                }}
-              />
-            ))}
+          >
+            <div className="react-flow__viewport">
+              <div className="react-flow__nodes">
+                {nodes.map((node) => {
+                  const NodeComponent = nodeTypes[node.type ?? 'default'];
+                  if (!NodeComponent) return null;
+                  return (
+                    <div
+                      key={node.id}
+                      data-testid="flow-node"
+                      data-node-id={node.id}
+                      data-id={node.id}
+                      className="react-flow__node"
+                      onMouseEnter={(event) => onNodeMouseEnter?.(event, node)}
+                      onMouseLeave={(event) => onNodeMouseLeave?.(event, node)}
+                      onDoubleClick={(event) => onNodeDoubleClick?.(event, node)}
+                      onClick={(event) => {
+                        onNodeClick?.(event, node);
+                        onNodesChange?.([
+                          ...nodes
+                            .filter((item) => item.id !== node.id && item.selected)
+                            .map((item) => ({ type: 'select', id: item.id, selected: false })),
+                          { type: 'select', id: node.id, selected: true },
+                        ]);
+                      }}
+                    >
+                      <nodeContext.Provider value={node.id}>
+                        <NodeComponent
+                          id={node.id}
+                          data={node.data}
+                          selected={Boolean(node.selected)}
+                        />
+                      </nodeContext.Provider>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="react-flow__edges">
+                {edges.map((edge) => (
+                  <div
+                    key={edge.id}
+                    data-testid="flow-edge"
+                    className="react-flow__edge"
+                    data-edge-id={edge.id}
+                    data-source={edge.source}
+                    data-target={edge.target}
+                    data-target-handle={edge.targetHandle ?? ''}
+                    data-selected={edge.selected ? 'true' : 'false'}
+                    onClick={() =>
+                      onEdgesChange?.([{ type: 'select', id: edge.id, selected: true }])
+                    }
+                    onDoubleClick={(event) => {
+                      event.stopPropagation();
+                      const retained = edges.find((candidate) => candidate.id !== edge.id);
+                      onEdgesChange?.([
+                        { type: 'remove', id: edge.id },
+                        ...(retained ? [{ type: 'select', id: retained.id, selected: true }] : []),
+                      ]);
+                    }}
+                  />
+                ))}
+              </div>
+            </div>
           </div>
           {children}
         </div>
@@ -848,7 +862,7 @@ function setMobileViewport() {
 }
 
 async function openNodeMenu(node: HTMLElement) {
-  fireEvent.contextMenu(node, { clientX: 250, clientY: 200 });
+  fireEvent.doubleClick(node, { button: 0, detail: 2, clientX: 250, clientY: 200 });
   return screen.findByRole('menu');
 }
 
@@ -1512,7 +1526,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     expect(prompt).toHaveValue('写一段产品介绍');
 
     fireEvent.mouseLeave(node!);
-    await user.click(screen.getByRole('button', { name: '画布空白' }));
+    await user.click(screen.getByLabelText('画布空白'));
     await waitFor(() =>
       expect(screen.queryByLabelText('文字生成节点生成设置')).not.toBeInTheDocument(),
     );
@@ -1728,7 +1742,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     await user.keyboard('{Enter}');
     await waitFor(() => expect(findNodeByLabel('中文标题')).toBeTruthy());
 
-    await user.click(screen.getByRole('button', { name: '画布空白' }));
+    await user.click(screen.getByLabelText('画布空白'));
     fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
     expect(findNodeByLabel('文字生成节点')).toBeTruthy();
   });
@@ -1856,7 +1870,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     await user.click(within(editor).getByRole('button', { name: '生成' }));
     await waitFor(() => expect(attempts).toBe(1));
     expect(flowNodes()).toHaveLength(3);
-    await user.click(screen.getByRole('button', { name: '画布空白' }));
+    await user.click(screen.getByLabelText('画布空白'));
     fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
     await screen.findByText(/正在运行或保存，暂不能撤销此操作/);
     expect(flowNodes()).toHaveLength(3);
@@ -2794,7 +2808,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     await waitFor(() => expect(flowNodes()).toHaveLength(1));
     const source = findNodeByLabel('图片生成节点')!;
     await user.click(handleFor(source, 'output:image'));
-    await user.click(screen.getByRole('button', { name: '画布空白' }));
+    await user.click(screen.getByLabelText('画布空白'));
 
     expect(await screen.findByRole('menu', { name: '选择要创建的节点' })).toBeInTheDocument();
     await user.click(screen.getByRole('menuitem', { name: '图生图' }));
@@ -2817,7 +2831,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     await user.click(screen.getByRole('button', { name: '新建图片生成节点' }));
     const source = findNodeByLabel('图片生成节点')!;
     await user.click(handleFor(source, 'output:image'));
-    await user.click(screen.getByRole('button', { name: '画布空白' }));
+    await user.click(screen.getByLabelText('画布空白'));
     await user.click(await screen.findByRole('menuitem', { name: '全能参考' }));
 
     const created = await waitFor(() => {
@@ -2843,7 +2857,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     await user.click(screen.getByRole('button', { name: '新建图片生成节点' }));
     const source = findNodeByLabel('图片生成节点')!;
     await user.click(handleFor(source, 'output:image'));
-    await user.click(screen.getByRole('button', { name: '画布空白' }));
+    await user.click(screen.getByLabelText('画布空白'));
     await user.click(await screen.findByRole('menuitem', { name: '视频首帧' }));
 
     const created = await waitFor(() => {
@@ -2998,7 +3012,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     );
     await user.click(handleFor(findNodeByLabel('拖线图片')!, 'output:image'));
     const dropPosition = { x: 420, y: 360 };
-    fireEvent.click(screen.getByRole('button', { name: '画布空白' }), {
+    fireEvent.click(screen.getByLabelText('画布空白'), {
       clientX: dropPosition.x,
       clientY: dropPosition.y,
     });
@@ -3082,7 +3096,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const { user } = await renderCanvas();
     fireEvent.keyDown(window, { key: 'a', ctrlKey: true });
     await user.click(handleFor(findNodeByLabel('待生成')!, 'output:image'));
-    await user.click(screen.getByRole('button', { name: '画布空白' }));
+    await user.click(screen.getByLabelText('画布空白'));
     await user.click(await screen.findByRole('menuitem', { name: '全能参考（2 个来源）' }));
     await waitFor(() => expect(canvas.edges).toHaveLength(2));
     expect(canvas.edges.map((edge) => edge.sourceNodeId)).toEqual(['photo', 'upstream']);
@@ -3103,7 +3117,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
       expect(flowNodes().filter((node) => node.querySelector('.is-selected'))).toHaveLength(2),
     );
     await user.click(handleFor(findNodeByLabel('可用图片')!, 'output:image'));
-    await user.click(screen.getByRole('button', { name: '画布空白' }));
+    await user.click(screen.getByLabelText('画布空白'));
     await user.click(await screen.findByRole('menuitem', { name: '全能参考（2 个来源）' }));
 
     await waitFor(() =>
@@ -3129,7 +3143,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
       expect(flowNodes().filter((node) => node.querySelector('.is-selected'))).toHaveLength(2),
     );
     await user.click(handleFor(findNodeByLabel('有效图片')!, 'output:image'));
-    await user.click(screen.getByRole('button', { name: '画布空白' }));
+    await user.click(screen.getByLabelText('画布空白'));
     await user.click(await screen.findByRole('menuitem', { name: '全能参考（2 个来源）' }));
 
     await waitFor(() =>
@@ -3206,7 +3220,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     ).toBeNull();
   });
 
-  it('无提示词时通过节点右键修改图片只创建引用草稿，不发运行请求', async () => {
+  it('无提示词时通过节点双击菜单修改图片只创建引用草稿，不发运行请求', async () => {
     canvas.nodes = [versionedSourceNode('reference', 'reference.png', 'image')];
     const { user } = await renderCanvas();
     const source = findNodeByLabel('reference.png')!;
@@ -3375,7 +3389,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
       return created!.position;
     });
 
-    await user.click(screen.getByRole('button', { name: '画布空白' }));
+    await user.click(screen.getByLabelText('画布空白'));
     const sourceAfter = findNodeByLabel('reference.png')!;
     await user.click(sourceAfter);
     await fillSelectedPrompt(user, '第二次修改');
@@ -3469,7 +3483,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     expect(within(editor).getByRole('textbox', { name: '图片修改要求' })).toHaveValue('');
     expect(nodeRunRequestCounts.size).toBe(0);
 
-    await user.click(screen.getByRole('button', { name: '画布空白' }));
+    await user.click(screen.getByLabelText('画布空白'));
     await waitFor(() =>
       expect(screen.queryByRole('region', { name: /图片修改设置$/ })).not.toBeInTheDocument(),
     );

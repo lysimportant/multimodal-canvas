@@ -83,6 +83,21 @@ describe('fork-generate-node', () => {
     expect(nodeHasPrompt({ prompt: '夜景' })).toBe(true);
   });
 
+  it('视频分叉继承提示词前后段，正文留给单次运行', () => {
+    const segments = { videoPromptPrefix: '开场', videoPromptSuffix: '收尾' };
+    const data = {
+      label: '视频',
+      mediaType: 'video' as const,
+      mode: 'generate' as const,
+      ...segments,
+      prompt: '',
+    };
+    expect(nodeHasPrompt(data)).toBe(true);
+    expect(inheritedGenerateData(data)).toMatchObject(segments);
+    expect(inheritedGenerateData(data)).not.toHaveProperty('prompt');
+    expect(nodeHasPrompt({ ...data, mediaType: 'image' })).toBe(false);
+  });
+
   it('继承模型和参数，不带提示词和产物字段', () => {
     const inherited = inheritedGenerateData({
       label: '产品主图',

@@ -61,6 +61,7 @@ import {
   videoModeLabels,
   videoModes,
   videoPromptTokenFamilyForModel,
+  withVideoPromptAffixes,
 } from '@multimodal-canvas/domain';
 import { renderPromptDocument } from '@multimodal-canvas/domain';
 import {
@@ -82,6 +83,7 @@ import {
   midjourneySummary,
 } from './MidjourneyAdjuster';
 import { VideoPromptPreview } from './VideoPromptPreview';
+import { VideoPromptAffixes } from './VideoPromptAffixes';
 import { VideoRecreationPanel } from './VideoRecreationPanel';
 import { VideoRecreationSourcePicker } from './VideoRecreationSourcePicker';
 import { recreationGenerationIssue } from './video-recreation-node';
@@ -163,6 +165,7 @@ export type NodeQuickEditorProps = {
   onPromptChange?: (value: string) => void;
   /** 保存节点的结构化提示词文档。 */
   onPromptDocumentChange?: (document: PromptDocument, selection?: ResourceMentionSelection) => void;
+  onVideoPromptAffixChange?: (side: 'prefix' | 'suffix', value: string) => void;
   /** 自动匹配命中画布其他节点时，原子关联来源节点连线并保存更新后的文档。 */
   onApplyAutoMatchReferences?: (document: PromptDocument, sourceNodeIds: readonly string[]) => void;
   /** 自动匹配遇到页外缺版本的画布来源节点时，按需读取并补齐其最新版本。 */
@@ -372,6 +375,7 @@ export function NodeQuickEditor({
   runControlStore,
   onPromptChange,
   onPromptDocumentChange,
+  onVideoPromptAffixChange,
   onApplyAutoMatchReferences,
   onResolveCanvasAssetVersions,
   onUploadResource,
@@ -901,11 +905,27 @@ export function NodeQuickEditor({
         : effectivePrompt,
     [promptDraft, node.id, effectivePrompt],
   );
-  const promptCount = useMemo(() => promptCharacterCount(draftText), [draftText]);
+  const videoPrompt = node.data.mediaType === 'video' && !videoUpscale;
+  const preview = useMemo(() => {
+    try {
+      const document = videoPrompt
+        ? withVideoPromptAffixes(currentPromptDocument, node.data)
+        : currentPromptDocument;
+      return { document };
+    } catch (error) {
+      return {
+        document: currentPromptDocument,
+        issue: error instanceof Error ? error.message : '无法合并视频提示词',
+      };
+    }
+  }, [videoPrompt, currentPromptDocument, node.data]);
+  const countedText =
+    preview.document === currentPromptDocument ? draftText : renderPromptDocument(preview.document);
+  const promptCount = useMemo(() => promptCharacterCount(countedText), [countedText]);
   const mjPersonalization = showMidjourney
     ? midjourneyPersonalizationNotice(draftText, parameters.midjourney)
     : undefined;
-  const hasPrompt = Boolean(effectivePrompt.trim());
+  const hasPrompt = nodeHasPrompt(node.data);
   /** 图片编辑必须由用户写明修改意图，不能靠连线输入代替提示词。 */
   const imageEditPromptRequired = Boolean(imageEditSource);
   const hasRunnableParameters = videoUpscale
@@ -924,6 +944,7 @@ export function NodeQuickEditor({
     : undefined;
   const recreationIssue = videoUpscale ? undefined : recreationGenerationIssue(node.data);
   const mediaParameterIssue =
+    preview.issue ??
     recreationIssue ??
     imageOutputParameterIssue ??
     durationIssue ??
@@ -1685,8 +1706,15 @@ export function NodeQuickEditor({
     <div className="node-quick-editor-controls">
       {!videoUpscale && <span className="node-quick-editor-prompt-count">{promptCount} 字</span>}
       <div className="node-quick-editor-run-group">
-        {node.data.mediaType === 'video' && !videoUpscale && (
+        {videoPrompt && (
           <>
+            <VideoPromptAffixes
+              key={node.id}
+              prefix={node.data.videoPromptPrefix}
+              suffix={node.data.videoPromptSuffix}
+              disabled={busy || !enabled || !onVideoPromptAffixChange}
+              onChange={onVideoPromptAffixChange}
+            />
             <Tooltip
               title="按当前节点与画布节点名称自动匹配提示词，插入引用并关联对应画布节点"
               placement="top"
@@ -1703,8 +1731,9 @@ export function NodeQuickEditor({
               </Button>
             </Tooltip>
             <VideoPromptPreview
-              key={node.id}
-              document={currentPromptDocument}
+              key={`preview-${node.id}`}
+              document={preview.document}
+              projectionError={preview.issue}
               context={{
                 modelAlias: node.data.modelAlias,
                 videoMode: node.data.videoMode,
@@ -1789,7 +1818,7 @@ export function NodeQuickEditor({
                         ? '请先选择本人可用的分组模型'
                         : generationCountIssue || durationIssue || mediaParameterIssue
                           ? (generationCountIssue ?? durationIssue ?? mediaParameterIssue)
-                          : !nodeHasPrompt(node.data)
+                          : !hasPrompt
                             ? '请先填写提示词'
                             : mediaParameterIssue
                               ? mediaParameterIssue
@@ -1808,7 +1837,7 @@ export function NodeQuickEditor({
                     !onRunNewNode ||
                     !currentModel ||
                     Boolean(generationCountIssue || durationIssue || mediaParameterIssue) ||
-                    !nodeHasPrompt(node.data) ||
+                    !hasPrompt ||
                     Boolean(mediaParameterIssue)
                   }
                 >

@@ -1,0 +1,315 @@
+.node-quick-editor-run-group .video-prompt-affix-trigger.ant-btn {
+  position: relative;
+  flex-shrink: 0;
+  gap: 5px;
+  height: 36px;
+  padding: 4px 8px;
+  color: var(--mc-text-muted);
+  font-size: 11px;
+}
+
+.node-quick-editor-run-group .video-prompt-affix-trigger.ant-btn:not(:disabled):focus-visible {
+  outline: 2px solid var(--affix-focus-color, var(--mc-text-muted));
+  outline-offset: 2px;
+}
+
+.node-quick-editor-run-group .video-prompt-affix-trigger.ant-btn:not(:disabled)::after {
+  position: absolute;
+  inset-block-start: 4px;
+  inset-inline-end: 4px;
+  border-radius: 50%;
+  pointer-events: none;
+  content: '';
+}
+
+.node-quick-editor-run-group
+  .video-prompt-affix-trigger.ant-btn:not([data-has-content]):not(:disabled) {
+  --affix-blue: #21b7e5;
+  --affix-violet: #8956ff;
+  --affix-pink: #e452ad;
+  --affix-tint: 19%;
+  --affix-icon: #6638c4;
+  --affix-sheen: rgb(255 255 255 / 76%);
+  --affix-glow-violet: rgb(143 75 250 / 32%);
+  --affix-glow-blue: rgb(28 172 222 / 24%);
+  --affix-glow-size: 7px;
+  --affix-focus-color: var(--mc-accent-strong);
+
+  isolation: isolate;
+  overflow: hidden;
+  box-shadow:
+    0 0 var(--affix-glow-size) var(--affix-glow-violet),
+    0 2px var(--affix-glow-size) var(--affix-glow-blue);
+  font-weight: 600;
+  animation:
+    video-prompt-affix-flow 4.8s ease-in-out infinite alternate,
+    video-prompt-affix-glow 2.4s ease-in-out infinite alternate;
+  transition: transform 160ms ease;
+}
+
+:is([data-theme='dark'], [data-theme='midnight'], [data-theme='gray'])
+  .node-quick-editor-run-group
+  .video-prompt-affix-trigger.ant-btn:not([data-has-content]):not(:disabled) {
+  --affix-blue: #4cd4fc;
+  --affix-violet: #a17bff;
+  --affix-pink: #f27bc8;
+  --affix-tint: 23%;
+  --affix-icon: #b8a2ff;
+  --affix-sheen: rgb(189 226 255 / 28%);
+  --affix-glow-violet: rgb(161 123 255 / 38%);
+  --affix-glow-blue: rgb(76 212 252 / 27%);
+}
+
+.node-quick-editor-run-group
+  .video-prompt-affix-trigger.ant-btn:not([data-has-content]):not(:disabled),
+.node-quick-editor-run-group
+  .video-prompt-affix-trigger.ant-btn:not([data-has-content]):not(:disabled):is(
+    :hover,
+    :focus-visible
+  ) {
+  border: 1px solid transparent;
+  background:
+    linear-gradient(
+        115deg,
+        color-mix(in srgb, var(--mc-surface), var(--affix-blue) var(--affix-tint)),
+        color-mix(in srgb, var(--mc-surface), var(--affix-violet) var(--affix-tint)),
+        color-mix(in srgb, var(--mc-surface), var(--affix-pink) var(--affix-tint))
+      )
+      8% 50% / 220% 180% padding-box,
+    linear-gradient(115deg, var(--affix-blue), var(--affix-violet) 50%, var(--affix-pink)) 8% 50% /
+      220% 180% border-box;
+  color: var(--mc-text-strong);
+}
+
+.node-quick-editor-run-group
+  .video-prompt-affix-trigger.ant-btn:not([data-has-content]):not(:disabled):is(
+    :hover,
+    :focus-visible
+  ) {
+  --affix-glow-size: 11px;
+
+  transform: translateY(-1px);
+}
+
+.node-quick-editor-run-group
+  .video-prompt-affix-trigger.ant-btn:not([data-has-content]):not(:disabled)
+  > svg {
+  color: var(--affix-icon);
+  filter: drop-shadow(0 0 3px var(--affix-glow-violet));
+}
+
+.node-quick-editor-run-group
+  .video-prompt-affix-trigger.ant-btn:not([data-has-content]):not(:disabled)::before {
+  position: absolute;
+  z-index: -1;
+  inset-block: -40%;
+  left: -52%;
+  width: 44%;
+  background: linear-gradient(90deg, transparent, var(--affix-sheen), transparent);
+  opacity: 0;
+  pointer-events: none;
+  content: '';
+  animation: video-prompt-affix-sweep 4.8s ease-in-out infinite;
+}
+
+.node-quick-editor-run-group
+  .video-prompt-affix-trigger.ant-btn[data-affix-side='suffix']:not([data-has-content]):not(
+    :disabled
+  )::before {
+  animation-delay: 760ms;
+}
+
+.node-quick-editor-run-group
+  .video-prompt-affix-trigger.ant-btn:not([data-has-content]):not(:disabled)::after {
+  width: 5px;
+  height: 5px;
+  background: radial-gradient(
+    circle at 30% 25%,
+    #f5faff,
+    var(--affix-blue) 45%,
+    var(--affix-violet)
+  );
+  box-shadow:
+    0 0 5px var(--affix-violet),
+    0 0 7px var(--affix-blue);
+  animation: video-prompt-affix-sparkle 1.8s ease-in-out infinite alternate;
+}
+
+.node-quick-editor-run-group .video-prompt-affix-trigger.ant-btn[data-has-content]:not(:disabled) {
+  border-color: color-mix(in srgb, var(--mc-border) 78%, transparent);
+  background: color-mix(in srgb, var(--mc-surface-soft) 72%, transparent);
+  box-shadow: none;
+  color: var(--mc-text-muted);
+  font-weight: 400;
+  animation: none;
+  transform: none;
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease;
+}
+
+.node-quick-editor-run-group
+  .video-prompt-affix-trigger.ant-btn[data-has-content]:not(:disabled):is(:hover, :focus-visible) {
+  border-color: var(--mc-border-strong);
+  background: var(--mc-surface-muted);
+  box-shadow: none;
+  color: var(--mc-text);
+}
+
+.node-quick-editor-run-group
+  .video-prompt-affix-trigger.ant-btn[data-has-content]:not(:disabled)
+  > svg {
+  opacity: 0.72;
+}
+
+.node-quick-editor-run-group
+  .video-prompt-affix-trigger.ant-btn[data-has-content]:not(:disabled)::after {
+  width: 4px;
+  height: 4px;
+  background: color-mix(in srgb, var(--mc-text-muted) 46%, transparent);
+  box-shadow: none;
+}
+
+.node-quick-editor-run-group .video-prompt-affix-trigger.ant-btn:disabled {
+  border-color: var(--mc-border);
+  background: var(--mc-surface-muted);
+  box-shadow: none;
+  color: var(--mc-text-muted);
+  opacity: 0.62;
+  animation: none;
+  transform: none;
+  transition: none;
+}
+
+.node-quick-editor-run-group
+  .video-prompt-affix-trigger.ant-btn[data-has-content]:not(:disabled)::before,
+.node-quick-editor-run-group .video-prompt-affix-trigger.ant-btn:disabled::before,
+.node-quick-editor-run-group .video-prompt-affix-trigger.ant-btn:disabled::after {
+  content: none;
+}
+
+@keyframes video-prompt-affix-flow {
+  to {
+    background-position:
+      92% 50%,
+      92% 50%;
+  }
+}
+
+@keyframes video-prompt-affix-glow {
+  to {
+    box-shadow:
+      0 0 calc(var(--affix-glow-size) + 5px) 1px var(--affix-glow-violet),
+      0 2px calc(var(--affix-glow-size) + 5px) 1px var(--affix-glow-blue);
+  }
+}
+
+@keyframes video-prompt-affix-sweep {
+  0% {
+    opacity: 0;
+    transform: translateX(0) skewX(-24deg);
+  }
+
+  12% {
+    opacity: 1;
+  }
+
+  30%,
+  100% {
+    opacity: 0;
+    transform: translateX(410%) skewX(-24deg);
+  }
+}
+
+@keyframes video-prompt-affix-sparkle {
+  from {
+    opacity: 0.58;
+    transform: scale(0.82);
+  }
+
+  to {
+    opacity: 1;
+    transform: scale(1.12);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .node-quick-editor-run-group .video-prompt-affix-trigger.ant-btn[data-affix-state]:not(:disabled),
+  .node-quick-editor-run-group
+    .video-prompt-affix-trigger.ant-btn[data-affix-state]:not(:disabled)::after {
+    animation: none;
+    transition: none;
+  }
+
+  .node-quick-editor-run-group
+    .video-prompt-affix-trigger.ant-btn:not([data-has-content]):not(:disabled)::before {
+    content: none;
+    animation: none;
+    transition: none;
+  }
+
+  .node-quick-editor-run-group
+    .video-prompt-affix-trigger.ant-btn:not([data-has-content]):not(:disabled):is(
+      :hover,
+      :focus-visible
+    ) {
+    transform: none;
+  }
+}
+
+.video-prompt-affix-preview {
+  max-inline-size: min(250px, calc(100vw - 48px));
+  max-block-size: min(200px, 40dvh);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  overscroll-behavior: contain;
+}
+
+.ant-modal-root .ant-modal.video-prompt-affix-dialog.ui-dialog {
+  width: min(540px, calc(100vw - 32px));
+  max-width: 100%;
+  max-height: calc(100dvh - 32px);
+  padding-block-end: 20px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--mc-surface, #fff);
+}
+
+.video-prompt-affix-editor {
+  display: grid;
+  gap: 12px;
+}
+
+.video-prompt-affix-editor h2 {
+  margin: 0;
+  font-size: 17px;
+}
+
+.video-prompt-affix-editor .ui-textarea {
+  max-height: 60dvh;
+  resize: vertical;
+}
+
+.video-prompt-affix-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.video-prompt-affix-clear {
+  margin-inline-end: auto;
+}
+
+@container node-quick-editor-footer (max-width: 500px) {
+  .node-quick-editor-run-group .video-prompt-affix-trigger.ant-btn {
+    width: 32px;
+    padding: 0;
+  }
+
+  .video-prompt-affix-label {
+    display: none;
+  }
+}

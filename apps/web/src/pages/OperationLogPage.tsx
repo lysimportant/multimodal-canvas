@@ -48,7 +48,7 @@ const triggerLabels: Record<string, string> = {
   'canvas-control': '画布操作按钮',
   'quick-editor': '节点内生成按钮',
   'quick-editor-new-node': '节点内生成到新节点',
-  'context-menu': '右键菜单',
+  'context-menu': '画布菜单',
   retry: '重新生成',
   'command-palette': '命令面板',
   'keyboard-shortcut': '键盘快捷键',

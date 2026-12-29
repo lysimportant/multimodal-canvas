@@ -1,0 +1,41 @@
+.canvas-batch-outputs {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.canvas-batch-outputs .canvas-batch-output {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  box-sizing: border-box;
+  transform: translate(-50%, -50%);
+  right: auto;
+  color: var(--mc-surface);
+  background: var(--mc-accent);
+  border: 2px solid var(--mc-surface);
+  box-shadow: 0 1px 5px color-mix(in srgb, var(--mc-shadow) 50%, transparent);
+  touch-action: none;
+  user-select: none;
+}
+
+.canvas-batch-output[data-leader]::before {
+  content: '';
+  position: absolute;
+  right: calc(100% + 2px);
+  width: 10px;
+  height: 2px;
+  background: var(--mc-accent);
+  pointer-events: none;
+}
+
+.canvas-batch-output > svg {
+  pointer-events: none;
+}
+
+.canvas-batch-output:is(:hover, :focus-visible, .clickconnecting, .connectingfrom) {
+  background: var(--mc-accent-strong);
+  outline: 3px solid var(--mc-focus);
+}

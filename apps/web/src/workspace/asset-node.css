@@ -97,10 +97,6 @@
     z-index: 2147483647 !important;
   }
 
-  .react-flow__node:not(.is-generation-batch-hidden) > .flow-asset-node:hover {
-    --flow-node-handle-marker-opacity: 1;
-  }
-
   /* 禁用输入仍保持不可命中；让卡片接收这侧圆标和间隙的悬停。 */
   .react-flow__node:not(.is-generation-batch-hidden)
     > .flow-asset-node:has(> .flow-node-handle--left[aria-disabled='true'])::before {
@@ -148,7 +144,7 @@
   inset: -4px -5px -4px -19px;
 }
 
-/* 圆形标记与原端口共用命中目标，连接锚点和长条热区仍由 Handle 本身决定。 */
+/* 圆标和连线端点共用位移，长条热区由固定的 Handle 及其 ::before 提供。 */
 .flow-asset-node .flow-node-handle::after {
   background:
     linear-gradient(currentColor, currentColor) center / 10px 2px no-repeat,
@@ -161,12 +157,21 @@
   content: '';
   height: 22px;
   left: 50%;
-  opacity: var(--flow-node-handle-marker-opacity, 0);
-  pointer-events: inherit;
+  opacity: var(--flow-node-handle-marker-opacity, var(--flow-node-handle-motion-opacity, 0));
+  pointer-events: none;
   position: absolute;
   top: 50%;
-  transform: translate(-50%, -50%);
+  transform: translate(
+    calc(
+      -50% + var(--flow-node-handle-marker-direction, 1) * var(--flow-node-handle-marker-inset, 0px)
+    ),
+    -50%
+  );
   width: 22px;
+}
+
+.flow-asset-node .flow-node-handle--right::after {
+  --flow-node-handle-marker-direction: -1;
 }
 
 .flow-asset-node .flow-node-handle:not([aria-disabled='true']):hover::after {

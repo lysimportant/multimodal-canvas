@@ -39,6 +39,7 @@ describe('画布 MCP 工具契约', () => {
       openWorldHint: true,
     });
     for (const name of ['run_node', 'apply_canvas_operations']) {
+      expect(byName.get(name)?.description).toContain('videoPromptPrefix 和 videoPromptSuffix');
       expect(byName.get(name)?.description).toContain('每条明确生成命令只生成一次');
       expect(byName.get(name)?.description).toContain('不新建“修正版/重试版”生成节点');
       expect(byName.get(name)?.description).toContain('成功或失败后停止');
@@ -661,6 +662,16 @@ describe('画布 MCP 视频参考与人物风格边界', () => {
     await expect(executeCanvasTool('run_node', run, disabled)).rejects.toMatchObject({
       code: 'image_reference_required',
     });
+  });
+
+  it.each(['videoPromptPrefix', 'videoPromptSuffix'])('视频运行也检查独立的 %s', async (field) => {
+    const context = contextFor(
+      canvas([{ ...video, data: { ...video.data, [field]: '真实人体' } }]),
+    );
+    await expect(executeCanvasTool('run_node', run, context)).rejects.toMatchObject({
+      code: 'restricted_person_style',
+    });
+    expect(context.invoke).toHaveBeenCalledTimes(1);
   });
 
   it('生成图片参考本身可以运行，受限旧提示词则在运行时拦截', async () => {

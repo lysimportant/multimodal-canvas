@@ -3,6 +3,7 @@ import { zodToJsonSchema } from 'zod-to-json-schema';
 import {
   canvasOperationsSchema,
   getExecutionPromptDocument,
+  isVideoUpscaleModel,
   isCanvasNodeEnabled,
   targetPortRolesForNode,
   type CanvasDocument,
@@ -51,6 +52,10 @@ function promptStrings(data: Partial<CanvasNode['data']>, effective = false): st
   };
   if (!effective || data.promptDocument === undefined) collect(data.prompt);
   collect(data.promptDocument?.blocks);
+  if (data.mediaType === 'video' && !isVideoUpscaleModel(data.modelAlias)) {
+    collect(data.videoPromptPrefix);
+    collect(data.videoPromptSuffix);
+  }
   collect(data.resourceRefs?.filter((ref) => ref.attached));
   collect(data.parameters);
   if (

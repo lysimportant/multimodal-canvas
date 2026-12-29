@@ -417,6 +417,12 @@ async function installConnectedFixture(
       if (version !== 1) return block(route, '未声明的模拟视频版本：' + version);
       return json(route, { url: videoAsset.contentUrl });
     }
+    if (
+      submittedRun &&
+      method === 'GET' &&
+      path === `/v1/assets/${videoAsset.id}/derivatives/poster`
+    )
+      return route.fulfill({ contentType: 'image/jpeg', body: imageBytes });
     if (submittedRun && method === 'GET' && path === videoAsset.contentUrl)
       return route.fulfill({ contentType: 'video/mp4', body: videoBytes });
     if (

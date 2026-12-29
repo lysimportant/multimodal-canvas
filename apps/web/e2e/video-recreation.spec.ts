@@ -519,9 +519,9 @@ async function fixture(
   };
 }
 /**
- * 从画布空白处右键菜单创建空草稿，点击节点后在专用 Dialog 绑定来源；历史回显另验证冻结版本入口。
+ * 双击画布空白处，从菜单创建空草稿，点击节点后在专用 Dialog 绑定来源；历史回显另验证冻结版本入口。
  * @param page 已安装隔离 API Mock 的浏览器页面。
- * @param fromFrozenSource 是否从保存了旧版本的视频节点创建，默认走右键菜单草稿流程。
+ * @param fromFrozenSource 是否从保存了旧版本的视频节点创建，默认从画布菜单创建草稿。
  * @returns 已绑定来源的复刻节点；不执行分析或生成。
  */
 async function createNode(page: Page, fromFrozenSource = false) {
@@ -567,14 +567,15 @@ async function clickRecreationNode(page: Page, node: Locator) {
 }
 /** 从画布空白处打开菜单，不触发创建或模型请求。 */
 async function openRecreationEntry(page: Page) {
-  await clickEmptyPane(page, 'right');
+  const point = await findEmptyPanePoint(page);
+  await page.mouse.dblclick(point.x, point.y);
   return page
     .getByRole('menu', { name: '画布操作', exact: true })
     .getByRole('menuitem', { name: '新建短视频复刻节点', exact: true });
 }
-/** 在当前视口实际可点到的画布空白处取消选择或打开右键菜单。 */
-async function clickEmptyPane(page: Page, button: 'left' | 'right' = 'left') {
-  const point = await page.locator('.react-flow__pane').evaluate((pane) => {
+/** 寻找当前视口内没有节点或面板遮挡的画布坐标。 */
+async function findEmptyPanePoint(page: Page) {
+  return page.locator('.react-flow__pane').evaluate((pane) => {
     const bounds = pane.getBoundingClientRect();
     for (const yRatio of [0.2, 0.35, 0.5, 0.65, 0.8]) {
       for (const xRatio of [0.8, 0.65, 0.5, 0.35, 0.2]) {
@@ -585,7 +586,6 @@ async function clickEmptyPane(page: Page, button: 'left' | 'right' = 'left') {
     }
     throw new Error('当前视口没有可点击的画布空白位置');
   });
-  await page.mouse.click(point.x, point.y, { button });
 }
 /** 只点击重开既有节点的专用 Dialog，不重新绑定、分析或生成。 */
 async function openRecreation(page: Page, id: string) {
@@ -866,7 +866,7 @@ for (const viewport of [
       viewport.width +
       '×' +
       viewport.height +
-      ' 空白处右键建草稿、节点专用三栏 Dialog 和明确分析生成',
+      ' 双击空白处建草稿、节点专用三栏 Dialog 和明确分析生成',
     async ({ page }, info) => {
       await page.setViewportSize(viewport);
       const ctx = await fixture(page);
@@ -948,15 +948,19 @@ for (const viewport of [
       const player = dialog.locator('.video-recreation-source-preview video');
       await expect(player).toHaveAttribute('controls');
       await expect(player).toHaveAttribute('src', /\/v1\/assets\/clip\/versions\/2\/content$/);
+      // 播放器按需加载。先触发本地样片播放，再核实绑定版本的元数据可读。
+      await player.evaluate((element) => (element as HTMLVideoElement).play());
       await expect
         .poll(() => player.evaluate((element) => (element as HTMLVideoElement).readyState))
         .toBeGreaterThanOrEqual(1);
+      await player.evaluate((element) => (element as HTMLVideoElement).pause());
       const layoutPath = info.outputPath('recreation-dialog-layout.json');
       writeFileSync(layoutPath, JSON.stringify({ viewport, draftLayout, boundLayout }, null, 2));
       await info.attach('复刻三栏边界', { path: layoutPath, contentType: 'application/json' });
       await dialog.getByRole('button', { name: '关闭编辑器', exact: true }).click();
       await expect(dialog).toBeHidden();
-      await clickEmptyPane(page);
+      const point = await findEmptyPanePoint(page);
+      await page.mouse.click(point.x, point.y);
       await page.mouse.move(0, 0);
       await expect(node).not.toHaveClass(/\bselected\b/);
       expect(await node.evaluate((element) => element.matches(':hover'))).toBe(false);
@@ -981,10 +985,13 @@ for (const viewport of [
           return true;
         }),
       ).toBe(true);
-      await expect(node.locator('.flow-node-preview video')).toHaveAttribute(
-        'src',
-        /\/v1\/assets\/clip\/versions\/2\/content$/,
-      );
+      // 画布仅展示封面，点击节点内的播放按钮后才绑定视频地址。
+      const inlineVideo = node.locator('.flow-node-preview video');
+      await expect(inlineVideo).toHaveAttribute('preload', 'none');
+      await node.getByRole('button', { name: '播放视频', exact: true }).click();
+      await expect(inlineVideo).toHaveAttribute('src', /\/v1\/assets\/clip\/versions\/2\/content$/);
+      await inlineVideo.evaluate((element) => (element as HTMLVideoElement).pause());
+      await page.mouse.move(0, 0);
       const deselectedSize = await node.boundingBox();
       expect(deselectedSize?.width).toBeCloseTo(size!.width, 0);
       expect(deselectedSize?.height).toBeCloseTo(size!.height, 0);

@@ -573,8 +573,11 @@ async function dragNode(
   expect(after.height).toBeCloseTo(before.height, 2);
 }
 
-for (const scenario of ['group', 'selection', 'large-group', 'large-selection'] as const) {
-  test(`批量连线 ${scenario} 真实拖动时按顺序写入所有来源并可一次撤销`, async ({
+const batchScenarios = ['group', 'selection', 'large-group', 'large-selection'] as const;
+for (const { scenario, entry } of batchScenarios.flatMap((scenario) =>
+  ['member', 'frame'].map((entry) => ({ scenario, entry })),
+)) {
+  test(`批量连线 ${scenario} ${entry} 真实拖动时按顺序写入所有来源并可一次撤销`, async ({
     page,
     baseURL,
   }) => {
@@ -614,7 +617,11 @@ for (const scenario of ['group', 'selection', 'large-group', 'large-selection'] 
         'rgba(0, 0, 0, 0)',
       );
     }
-    const handle = source.locator('.flow-node-handle--right');
+    const selection = scenario.endsWith('selection');
+    const frame = page.locator(`[data-batch-output="${selection ? 'selection' : 'group'}"]`);
+    await expect(frame).toBeVisible();
+    await expect(frame).toHaveAccessibleName(new RegExp(`${count} 个节点$`));
+    const handle = entry === 'frame' ? frame : source.locator('.flow-node-handle--right');
     await handle.hover();
     const box = await handle.boundingBox();
     const end = scenario === 'group' ? await target.boundingBox() : undefined;
@@ -682,6 +689,118 @@ for (const scenario of ['group', 'selection', 'large-group', 'large-selection'] 
     await expectIsolation(fixture);
   });
 }
+
+test('分组内多选部分图片时，两个独立加号分别只连接选区和全组', async ({ page, baseURL }) => {
+  await page.setViewportSize({ width: 1440, height: 920 });
+  const fixture = await installFixture(page, baseURL, 'group');
+  await page.addInitScript(() =>
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done'),
+  );
+  await page.goto(`/projects/${project.id}`);
+  const group = page.locator('[data-batch-output="group"]');
+  const selection = page.locator('[data-batch-output="selection"]');
+  await expect(group).toBeVisible();
+  await expect(selection).toHaveCount(0);
+  const imagesInGroup = page.locator('.react-flow__node-image');
+  await imagesInGroup.first().click({ modifiers: ['Control'] });
+  await imagesInGroup.last().click({ modifiers: ['Control'] });
+  await expect(selection).toHaveAccessibleName('连接选中的 2 个节点');
+  await expect(group).toHaveAccessibleName(/3 个节点/);
+  const target = page.locator(`.react-flow__node[data-id="${nodeId}"]`);
+  for (const [port, indices] of [
+    [selection, [0, 2]],
+    [group, [0, 1, 2]],
+  ] as const) {
+    await expect(page.locator('.react-flow__node.selected')).toHaveCount(2);
+    await port.dragTo(target, { steps: 12 });
+    await expect
+      .poll(() => fixture.canvas().edges.map((edge) => [edge.sourceNodeId, edge.targetNodeId]))
+      .toEqual(indices.map((i) => [images[i]!.id, nodeId]));
+    await page.keyboard.press('Control+z');
+    await expect.poll(() => fixture.canvas().edges).toEqual([]);
+  }
+  await expectIsolation(fixture);
+});
+
+test('双击已选图片打开节点菜单，重新聚焦后仍可单击预览', async ({ page, baseURL }) => {
+  await page.setViewportSize({ width: 1440, height: 920 });
+  const fixture = await installFixture(page, baseURL, 'group');
+  await page.addInitScript(() =>
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done'),
+  );
+  await page.goto(`/projects/${project.id}`);
+  const node = page.locator('.react-flow__node-image').first();
+  const image = node.locator('.flow-node-preview img');
+  await image.click();
+  await expect(node).toHaveClass(/\bselected\b/);
+  await image.dblclick();
+  const menu = page.getByRole('menu', { name: /节点操作$/ });
+  await expect(menu).toBeVisible();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeHidden();
+  await expect(page.locator('.node-quick-editor')).toBeHidden();
+  await image.click();
+  await expect(page.locator('.node-quick-editor')).toBeVisible();
+  await image.click();
+  await expect(page.getByRole('dialog').locator('.artifact-preview-image-stage')).toBeVisible();
+  await expectIsolation(fixture);
+});
+
+test('多选成员双击打开选区菜单，退出后键盘启动选区连线', async ({ page, baseURL }) => {
+  await page.setViewportSize({ width: 1440, height: 920 });
+  const fixture = await installFixture(page, baseURL, 'group');
+  await page.addInitScript(() =>
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done'),
+  );
+  await page.goto(`/projects/${project.id}`);
+  const members = page.locator('.react-flow__node-image');
+  await members.first().click({ modifiers: ['Control'] });
+  await members.last().click({ modifiers: ['Control'] });
+  await members.first().dblclick();
+  const menu = page.getByRole('menu', { name: '引用选中节点新建' });
+  await expect(menu).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeHidden();
+  await expect(page.locator('.node-quick-editor')).toBeHidden();
+  const port = page.getByRole('button', { name: '连接选中的 2 个节点' });
+  await port.press('Enter');
+  await page.locator(`.react-flow__node[data-id="${nodeId}"] .flow-node-handle--left`).click();
+  await expect
+    .poll(() => fixture.canvas().edges.map((edge) => edge.sourceNodeId))
+    .toEqual([images[0]!.id, images[2]!.id]);
+  await expectIsolation(fixture);
+});
+
+test('窄屏全选时分组和选区连接点均可见且能独立命中', async ({ page, baseURL }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const fixture = await installFixture(page, baseURL, 'group');
+  await page.addInitScript(() =>
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done'),
+  );
+  await page.goto(`/projects/${project.id}`);
+  const group = page.locator('[data-batch-output="group"]');
+  await expect(group).toBeVisible();
+  await page.keyboard.press('Control+a');
+  const selection = page.locator('[data-batch-output="selection"]');
+  await expect(selection).toHaveAccessibleName('连接选中的 4 个节点');
+  for (const count of [4, 3]) {
+    if (count === 3) {
+      await page
+        .locator(`.react-flow__node[data-id="${nodeId}"]`)
+        .click({ modifiers: ['Control'] });
+    }
+    await expect(selection).toHaveAccessibleName(`连接选中的 ${count} 个节点`);
+    for (const port of [group, selection]) {
+      await expect(port).toBeInViewport({ ratio: 1 });
+      await port.click({ trial: true });
+    }
+    const a = (await group.boundingBox())!;
+    const b = (await selection.boundingBox())!;
+    expect(Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y))).toBeGreaterThanOrEqual(a.width);
+  }
+  await expectIsolation(fixture);
+});
 
 test('手动缩放超过 200% 后刷新仍恢复自选视口', async ({ page, baseURL }) => {
   const fixture = await installFixture(page, baseURL, 'group');

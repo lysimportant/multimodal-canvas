@@ -1,5 +1,5 @@
 import { Handle, Position } from '@xyflow/react';
-import type { CSSProperties } from 'react';
+import { useMemo, type CSSProperties } from 'react';
 import {
   targetPortRolesForMediaType,
   targetPortRolesForVideoMode,
@@ -8,6 +8,7 @@ import {
   type PortRole,
   type VideoMode,
 } from '@multimodal-canvas/domain';
+import { restingNodeHandleInset, useNodeHandleInset } from './workspace/node-handle-motion';
 
 export type NodeHandleSide = 'left' | 'right';
 
@@ -18,10 +19,15 @@ const sidePositions: Record<NodeHandleSide, Position> = {
   left: Position.Left,
 };
 
-const sideOffset = 'calc(var(--flow-node-preview-inset-x, 0px) - 22px)';
+const sideOffset = `calc(var(--flow-node-preview-inset-x, 0px) - ${restingNodeHandleInset}px)`;
 const centeredSideStyles: Record<NodeHandleSide, CSSProperties> = {
   right: { top: '50%', right: sideOffset, transform: 'translate(50%, -50%)' },
   left: { top: '50%', left: sideOffset, transform: 'translate(-50%, -50%)' },
+};
+const semanticInputStyle: CSSProperties = {
+  ...centeredSideStyles.left,
+  opacity: 0,
+  pointerEvents: 'none',
 };
 
 export const inputRoleLabels: Record<PortRole, string> = {
@@ -121,6 +127,7 @@ export function getNodeHandleLayout(
 }
 
 type NodeHandlesProps = {
+  nodeId?: string;
   mediaType: MediaType;
   mode: NodeMode;
   videoMode?: VideoMode;
@@ -164,8 +171,16 @@ function nodeHandleDescription(
  * 主端口的圆形标记与全高热区共用一个 Handle，React Flow 可测量画面两侧的锚点。
  * 语义输入仅供已有连线定位，不参与拖拽和吸附，避免抢占左侧通用输入。
  */
-export function NodeHandles({ mediaType, mode, videoMode, modelAlias }: NodeHandlesProps) {
-  const layout = getNodeHandleLayout(mediaType, mode, { videoMode, modelAlias });
+export function NodeHandles({ nodeId, mediaType, mode, videoMode, modelAlias }: NodeHandlesProps) {
+  const layout = useMemo(
+    () => getNodeHandleLayout(mediaType, mode, { videoMode, modelAlias }),
+    [mediaType, mode, videoMode, modelAlias],
+  );
+  const markerInset = useNodeHandleInset(nodeId);
+  const markerStyle = {
+    '--flow-node-handle-marker-inset': `${markerInset}px`,
+    '--flow-node-handle-motion-opacity': 1 - markerInset / restingNodeHandleInset,
+  };
 
   return (
     <>
@@ -179,7 +194,7 @@ export function NodeHandles({ mediaType, mode, videoMode, modelAlias }: NodeHand
           id={handle.id}
           title={nodeHandleDescription(handle, mode, videoMode)}
           aria-disabled={handle.isConnectable ? undefined : true}
-          style={centeredSideStyles[handle.side]}
+          style={{ ...centeredSideStyles[handle.side], ...markerStyle }}
           isConnectable={handle.isConnectable}
         />
       ))}
@@ -192,7 +207,7 @@ export function NodeHandles({ mediaType, mode, videoMode, modelAlias }: NodeHand
           position={Position.Left}
           id={`input:${role}`}
           title={videoInputRoleLabel(role, videoMode)}
-          style={{ ...centeredSideStyles.left, opacity: 0, pointerEvents: 'none' }}
+          style={semanticInputStyle}
           isConnectable={false}
         />
       ))}

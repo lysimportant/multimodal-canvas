@@ -21,6 +21,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { AssetFlowNode } from '../canvas-utils';
 import { getNodeHandleLayout } from '../NodeHandles';
+import { NodeHandleMotionProvider } from './node-handle-motion';
 import { FlowingCanvasEdge } from './FlowingCanvasEdge';
 import { CANVAS_MAX_ZOOM } from './canvas-click-focus';
 import { CanvasEdgeAppearanceProvider } from './canvas-edge-appearance';
@@ -140,6 +141,8 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     onNodeMouseEnter,
     onNodeMouseLeave,
     onNodeContextMenu,
+    onNodeDoubleClick,
+    onDoubleClick,
     onPaneClick,
     onMoveStart,
     onMove,
@@ -162,6 +165,7 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     edgeTypes,
     minZoom,
     maxZoom,
+    zoomOnDoubleClick,
     fitView,
     defaultViewport,
     fitViewOptions,
@@ -181,6 +185,8 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     onNodeMouseEnter?: (event: React.MouseEvent, node: AssetFlowNode) => void;
     onNodeMouseLeave?: (event: React.MouseEvent, node: AssetFlowNode) => void;
     onNodeContextMenu?: (event: React.MouseEvent, node: AssetFlowNode) => void;
+    onNodeDoubleClick?: (event: React.MouseEvent, node: AssetFlowNode) => void;
+    onDoubleClick?: React.MouseEventHandler<HTMLDivElement>;
     onPaneClick?: () => void;
     onMoveStart?: () => void;
     onMove?: OnMove;
@@ -208,6 +214,7 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     isValidConnection?: IsValidConnection;
     minZoom?: number;
     maxZoom?: number;
+    zoomOnDoubleClick?: boolean;
     fitView?: boolean;
     defaultViewport?: Viewport;
     fitViewOptions?: { minZoom?: number };
@@ -216,6 +223,7 @@ vi.mock('@xyflow/react', async (importOriginal) => {
   }) {
     reactFlowMock.storeProps = {
       maxZoom,
+      zoomOnDoubleClick,
       onNodesChange,
       onConnect,
       onConnectEnd,
@@ -251,6 +259,8 @@ vi.mock('@xyflow/react', async (importOriginal) => {
           reactFlowMock.domNode = element;
         }}
         data-testid="react-flow"
+        className="react-flow"
+        onDoubleClick={onDoubleClick}
         data-default-edge-animated={String(Boolean(defaultEdgeOptions?.animated))}
         data-default-edge-type={defaultEdgeOptions?.type ?? ''}
         data-edge-types={Object.keys(edgeTypes ?? {}).join(',')}
@@ -265,38 +275,59 @@ vi.mock('@xyflow/react', async (importOriginal) => {
           data-testid="canvas-pane"
           className="react-flow__pane"
           tabIndex={0}
-          onClick={onPaneClick}
-          onContextMenu={onPaneContextMenu}
-        />
-        <div data-testid="canvas-selection" onContextMenu={onSelectionContextMenu} />
-        {nodes.map((node) => {
-          const NodeComponent =
-            reactFlowMock.nodeProbe ?? (node.type ? nodeTypes?.[node.type] : undefined);
-          return (
-            <div
-              key={node.id}
-              data-testid={`canvas-node-${node.id}`}
-              data-id={node.id}
-              className={`react-flow__node${(node.draggable ?? nodesDraggable ?? true) ? ' nopan' : ''}`}
-              tabIndex={0}
-              onClick={(event) => onNodeClick?.(event, node)}
-              onMouseEnter={(event) => onNodeMouseEnter?.(event, node)}
-              onMouseLeave={(event) => onNodeMouseLeave?.(event, node)}
-              onContextMenu={(event) => onNodeContextMenu?.(event, node)}
-            >
-              {NodeComponent ? (
-                <NodeComponent
-                  id={node.id}
-                  data={node.data}
-                  selected={node.selected}
-                  {...(reactFlowMock.nodeProbe ? { node, onNodeClick, onNodeContextMenu } : {})}
-                />
-              ) : (
-                node.data.label
-              )}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) onPaneClick?.();
+          }}
+          onContextMenu={(event) => {
+            if (event.target !== event.currentTarget) return;
+            if (Array.isArray(panOnDrag) && panOnDrag.includes(2)) event.preventDefault();
+            else onPaneContextMenu?.(event);
+          }}
+        >
+          <div className="react-flow__viewport">
+            <div className="react-flow__nodes">
+              {nodes.map((node) => {
+                const NodeComponent =
+                  reactFlowMock.nodeProbe ?? (node.type ? nodeTypes?.[node.type] : undefined);
+                return (
+                  <div
+                    key={node.id}
+                    data-testid={`canvas-node-${node.id}`}
+                    data-id={node.id}
+                    className={`react-flow__node${(node.draggable ?? nodesDraggable ?? true) ? ' nopan' : ''}`}
+                    tabIndex={0}
+                    onClick={(event) => onNodeClick?.(event, node)}
+                    onMouseEnter={(event) => onNodeMouseEnter?.(event, node)}
+                    onMouseLeave={(event) => onNodeMouseLeave?.(event, node)}
+                    onContextMenu={(event) => onNodeContextMenu?.(event, node)}
+                    onDoubleClick={(event) => onNodeDoubleClick?.(event, node)}
+                  >
+                    {NodeComponent ? (
+                      <NodeComponent
+                        id={node.id}
+                        data={node.data}
+                        selected={node.selected}
+                        {...(reactFlowMock.nodeProbe ? { node, onNodeClick } : {})}
+                      />
+                    ) : (
+                      node.data.label
+                    )}
+                  </div>
+                );
+              })}
             </div>
-          );
-        })}
+          </div>
+          {nodes.some((node) => node.selected) && (
+            <div className="react-flow__nodesselection react-flow__container nopan">
+              <div
+                data-testid="canvas-selection"
+                className="react-flow__nodesselection-rect"
+                tabIndex={-1}
+                onContextMenu={onSelectionContextMenu}
+              />
+            </div>
+          )}
+        </div>
         {children}
       </div>
     );
@@ -712,7 +743,7 @@ describe('WorkflowCanvas context menu', () => {
 
     await user.click(screen.getByRole('button', { name: '停止生成' }));
     expect(onStopNode).toHaveBeenCalledExactlyOnceWith(node.id);
-    fireEvent.contextMenu(screen.getByTestId(`canvas-node-${node.id}`), {
+    fireEvent.doubleClick(screen.getByTestId(`canvas-node-${node.id}`), {
       clientX: 160,
       clientY: 130,
     });
@@ -722,11 +753,11 @@ describe('WorkflowCanvas context menu', () => {
     expect(props.onRunNode).not.toHaveBeenCalled();
   });
 
-  it('空白处右键在对应画布坐标创建复刻节点，不要求先选择来源或调用生成', async () => {
+  it('双击空白处在对应画布坐标创建复刻节点，不要求先选择来源或调用生成', async () => {
     const props = createProps({ onRecreateVideo: vi.fn() });
     render(<WorkflowCanvas {...props} />);
     expect(screen.queryByRole('button', { name: '短视频复刻' })).not.toBeInTheDocument();
-    fireEvent.contextMenu(screen.getByTestId('canvas-pane'), { clientX: 460, clientY: 280 });
+    fireEvent.doubleClick(screen.getByTestId('canvas-pane'), { clientX: 460, clientY: 280 });
     await userEvent.click(screen.getByRole('menuitem', { name: '新建短视频复刻节点' }));
     expect(props.onRecreateVideo).toHaveBeenCalledExactlyOnceWith(undefined, { x: 360, y: 230 });
     expect(props.onRunNode).not.toHaveBeenCalled();
@@ -899,8 +930,8 @@ describe('WorkflowCanvas context menu', () => {
     render(<WorkflowCanvas {...createProps()} />);
     expect(screen.getByTestId('react-flow')).toHaveAttribute('data-library-delete-key', 'null');
   });
-  it.each(['textarea', 'select', '真实提示词正文'] as const)(
-    'keeps the native context menu for a %s inside a node',
+  it.each(['textarea', 'input', 'select', 'button', 'a', 'video', '真实提示词正文'] as const)(
+    '保留节点内部 %s 的原生双击和右键行为',
     (tagName) => {
       const props = createProps({ nodes: [generateNode] });
       render(<WorkflowCanvas {...props} />);
@@ -917,59 +948,69 @@ describe('WorkflowCanvas context menu', () => {
       } else {
         node.append(interactiveControl);
       }
-      const contextEvent = new MouseEvent('contextmenu', {
-        bubbles: true,
-        cancelable: true,
-        clientX: 140,
-        clientY: 120,
-      });
-
-      interactiveControl.dispatchEvent(contextEvent);
-
-      expect(contextEvent.defaultPrevented).toBe(false);
+      expect(fireEvent.contextMenu(interactiveControl, { button: 2 })).toBe(true);
+      expect(fireEvent.doubleClick(interactiveControl, { button: 0, detail: 2 })).toBe(true);
       expect(props.onNodeSelect).not.toHaveBeenCalled();
       expect(screen.queryByRole('menu')).not.toBeInTheDocument();
     },
   );
 
-  it('opens at the click and creates nodes at the converted flow position', async () => {
+  it.each(['canvas-pane', 'canvas-node-node-source', 'canvas-selection'])(
+    '%s 保留原生右键行为，且仅左键双击能打开画布菜单',
+    (entry) => {
+      const nodes = [sourceNode, generateNode].map((node) => ({ ...node, selected: true }));
+      const props = createProps({ nodes, onAddSelectionGenerateNode: vi.fn() });
+      render(<WorkflowCanvas {...props} />);
+      const target = screen.getByTestId(entry);
+
+      expect(fireEvent.contextMenu(target, { button: 2 })).toBe(true);
+      expect(fireEvent.doubleClick(target, { button: 1, detail: 2 })).toBe(true);
+      expect(fireEvent.doubleClick(target, { button: 2, detail: 2 })).toBe(true);
+      expect(props.onNodeSelect).not.toHaveBeenCalled();
+      expect(props.onClearNodeSelection).not.toHaveBeenCalled();
+      expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+    },
+  );
+
+  it('opens at the double-click position without zooming and uses converted flow positions', async () => {
     const user = userEvent.setup();
     const props = createProps();
     render(<WorkflowCanvas {...props} />);
     const pane = screen.getByTestId('canvas-pane');
-    const contextEvent = new MouseEvent('contextmenu', {
-      bubbles: true,
-      cancelable: true,
-      clientX: 320,
-      clientY: 210,
-    });
+    fireEvent.click(pane, { button: 0, detail: 1 });
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+    expect(reactFlowMock.storeProps.zoomOnDoubleClick).toBe(false);
+    await user.pointer([
+      { target: pane, coords: { clientX: 320, clientY: 210 } },
+      '[MouseLeft][MouseLeft]',
+    ]);
 
-    pane.dispatchEvent(contextEvent);
-
-    expect(contextEvent.defaultPrevented).toBe(true);
     const menu = await screen.findByRole('menu', { name: '画布操作' });
     expectContextMenuAnchor(menu, { x: 320, y: 210 });
-    await user.click(screen.getByRole('menuitem', { name: '创建图片生成节点' }));
+    const createImage = within(menu).getByRole('menuitem', { name: '创建图片生成节点' });
+    expect(fireEvent.contextMenu(createImage, { button: 2 })).toBe(true);
+    expect(props.onAddGenerateNode).not.toHaveBeenCalled();
+    await user.click(createImage);
     expect(props.onAddGenerateNode).toHaveBeenCalledWith('image', { x: 220, y: 160 });
     expect(screen.queryByRole('menu', { name: '画布操作' })).not.toBeInTheDocument();
 
-    fireEvent.contextMenu(pane, { clientX: 260, clientY: 180 });
+    fireEvent.doubleClick(pane, { clientX: 260, clientY: 180 });
     expect(screen.queryByRole('menuitem', { name: '创建视频转换节点' })).not.toBeInTheDocument();
     await user.click(screen.getByRole('menuitem', { name: '创建视频生成节点' }));
     expect(props.onAddGenerateNode).toHaveBeenCalledWith('video', { x: 160, y: 130 });
 
-    fireEvent.contextMenu(pane, { clientX: 260, clientY: 180 });
+    fireEvent.doubleClick(pane, { clientX: 260, clientY: 180 });
     await user.click(screen.getByRole('menuitem', { name: '上传资源' }));
     expect(props.onRequestUpload).toHaveBeenCalledTimes(1);
   });
 
-  it('selects a right-clicked node and exposes run, enable and delete actions', async () => {
+  it('selects a double-clicked node and exposes run, enable and delete actions', async () => {
     const user = userEvent.setup();
     const props = createProps({ nodes: [sourceNode, generateNode] });
     render(<WorkflowCanvas {...props} />);
     const source = screen.getByTestId(`canvas-node-${sourceNode.id}`);
 
-    fireEvent.contextMenu(source, { clientX: 140, clientY: 120 });
+    await user.dblClick(source);
 
     expect(props.onNodeSelect).toHaveBeenCalledWith(sourceNode);
     expect(screen.getByRole('menuitem', { name: '开始生成' })).not.toHaveAttribute(
@@ -978,16 +1019,16 @@ describe('WorkflowCanvas context menu', () => {
     );
     await user.click(screen.getByRole('menuitem', { name: '开始生成' }));
     expect(props.onRunNode).toHaveBeenCalledWith(sourceNode);
-    fireEvent.contextMenu(source, { clientX: 140, clientY: 120 });
+    fireEvent.doubleClick(source, { clientX: 140, clientY: 120 });
     await user.click(screen.getByRole('menuitem', { name: '停用节点' }));
     expect(props.onNodeEnabledChange).toHaveBeenCalledWith(sourceNode.id, false);
 
     const generate = screen.getByTestId(`canvas-node-${generateNode.id}`);
-    fireEvent.contextMenu(generate, { clientX: 160, clientY: 130 });
+    fireEvent.doubleClick(generate, { clientX: 160, clientY: 130 });
     await user.click(screen.getByRole('menuitem', { name: '开始生成' }));
     expect(props.onRunNode).toHaveBeenCalledWith(generateNode);
 
-    fireEvent.contextMenu(generate, { clientX: 160, clientY: 130 });
+    fireEvent.doubleClick(generate, { clientX: 160, clientY: 130 });
     await user.click(screen.getByRole('menuitem', { name: '删除节点' }));
     expect(props.onDeleteNode).toHaveBeenCalledWith(generateNode.id);
   });
@@ -999,7 +1040,7 @@ describe('WorkflowCanvas context menu', () => {
     const props = createProps({ nodes: [generateNode], selectedNode: generateNode });
     render(<WorkflowCanvas {...props} />);
 
-    fireEvent.contextMenu(screen.getByTestId(`canvas-node-${generateNode.id}`), {
+    fireEvent.doubleClick(screen.getByTestId(`canvas-node-${generateNode.id}`), {
       clientX: 140,
       clientY: 120,
     });
@@ -1014,7 +1055,7 @@ describe('WorkflowCanvas context menu', () => {
 
     reactFlowMock.setCenter.mockClear();
     reactFlowMock.getZoom.mockReturnValue(1.5);
-    fireEvent.contextMenu(screen.getByTestId(`canvas-node-${generateNode.id}`), {
+    fireEvent.doubleClick(screen.getByTestId(`canvas-node-${generateNode.id}`), {
       clientX: 140,
       clientY: 120,
     });
@@ -1036,7 +1077,7 @@ describe('WorkflowCanvas context menu', () => {
     );
     const pane = screen.getByTestId('canvas-pane');
     pane.focus();
-    fireEvent.contextMenu(pane, { clientX: 180, clientY: 140 });
+    fireEvent.doubleClick(pane, { clientX: 180, clientY: 140 });
 
     const textItem = await screen.findByRole('menuitem', { name: '创建文字生成节点' });
     // Menu 按 offsetParent 判断可见性；只补布局输入，不手动设置焦点。
@@ -1056,7 +1097,7 @@ describe('WorkflowCanvas context menu', () => {
     expect(screen.queryByRole('menu', { name: '画布操作' })).not.toBeInTheDocument();
     await waitFor(() => expect(pane).toHaveFocus());
 
-    fireEvent.contextMenu(pane, { clientX: 180, clientY: 140 });
+    fireEvent.doubleClick(pane, { clientX: 180, clientY: 140 });
     await user.click(screen.getByRole('button', { name: '画布外部' }));
     expect(screen.queryByRole('menu', { name: '画布操作' })).not.toBeInTheDocument();
   });
@@ -1090,13 +1131,13 @@ describe('WorkflowCanvas context menu', () => {
     });
     render(<WorkflowCanvas {...props} />);
     const target = screen.getByTestId(`canvas-node-${node.id}`);
-    fireEvent.contextMenu(target);
+    fireEvent.doubleClick(target);
     await user.click(screen.getByRole('menuitem', { name: '生成到新节点' }));
     expect(props.onRunNode).toHaveBeenCalledWith(node, 'newNode');
-    fireEvent.contextMenu(target);
+    fireEvent.doubleClick(target);
     await user.click(screen.getByRole('menuitem', { name: '修改图片' }));
     expect(props.onEditImage).toHaveBeenCalledWith(node.id);
-    fireEvent.contextMenu(target);
+    fireEvent.doubleClick(target);
     await user.click(screen.getByRole('menuitem', { name: '为选中节点创建分组' }));
     expect(props.onCreateGroup).toHaveBeenCalledTimes(1);
     await user.click(within(target).getByRole('button', { name: '查看节点信息' }));
@@ -1107,7 +1148,7 @@ describe('WorkflowCanvas context menu', () => {
     expect(props.onOpenRequestPrompt).toHaveBeenCalledExactlyOnceWith(node.id);
   });
 
-  it('A 的本地锁不禁用 B 的快捷编辑器或右键生成，同节点两个入口保持一致', async () => {
+  it('A 的本地锁不禁用 B 的快捷编辑器或菜单生成，同节点两个入口保持一致', async () => {
     const a: AssetFlowNode = {
       ...generateNode,
       id: 'a',
@@ -1144,7 +1185,7 @@ describe('WorkflowCanvas context menu', () => {
     expect(screen.getByRole('button', { name: '新节点' })).toBeEnabled();
     await userEvent.click(screen.getByRole('button', { name: '生成' }));
     expect(props.onRunNode).toHaveBeenLastCalledWith(b, 'sameNode');
-    fireEvent.contextMenu(screen.getByTestId('canvas-node-b'));
+    fireEvent.doubleClick(screen.getByTestId('canvas-node-b'));
     for (const name of ['开始生成', '生成到新节点']) {
       expect(screen.getByRole('menuitem', { name })).not.toHaveAttribute('aria-disabled', 'true');
     }
@@ -1153,7 +1194,7 @@ describe('WorkflowCanvas context menu', () => {
     view.rerender(<WorkflowCanvas {...props} selectedNode={a} />);
     expect(screen.getByRole('button', { name: '生成中' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '新节点' })).toBeDisabled();
-    fireEvent.contextMenu(screen.getByTestId('canvas-node-a'));
+    fireEvent.doubleClick(screen.getByTestId('canvas-node-a'));
     for (const name of ['开始生成', '生成到新节点']) {
       expect(screen.getByRole('menuitem', { name })).toHaveAttribute('aria-disabled', 'true');
     }
@@ -1202,7 +1243,7 @@ describe('WorkflowCanvas context menu', () => {
           name: '生成',
         }),
       ).toBeEnabled();
-      fireEvent.contextMenu(target);
+      fireEvent.doubleClick(target);
       expect(screen.queryByRole('region', { name: settingsName })).not.toBeInTheDocument();
       const active = { ...node, data: { ...node.data, runStatus: status } };
       act(() =>
@@ -1235,7 +1276,7 @@ describe('WorkflowCanvas context menu', () => {
       else expect(stopButton).toBeEnabled();
       expect(settings.queryByRole('button', { name: '新节点' })).not.toBeInTheDocument();
 
-      fireEvent.contextMenu(target);
+      fireEvent.doubleClick(target);
       const completed = { ...node, data: { ...node.data, runStatus: 'succeeded' as const } };
       act(() => nodeRunControlStore.clear(node.id));
       view.rerender(<WorkflowCanvas {...props} nodes={[completed]} selectedNode={completed} />);
@@ -1458,7 +1499,7 @@ describe('WorkflowCanvas context menu', () => {
     });
     render(<WorkflowCanvas {...props} />);
     const target = screen.getByTestId(`canvas-node-${node.id}`);
-    fireEvent.contextMenu(target);
+    fireEvent.doubleClick(target);
     expect(screen.queryByRole('menuitem', { name: '开始生成' })).not.toBeInTheDocument();
     expect(screen.queryByRole('menuitem', { name: '生成到新节点' })).not.toBeInTheDocument();
     for (const name of ['停止生成', '修改图片']) {
@@ -1496,7 +1537,7 @@ describe('WorkflowCanvas context menu', () => {
     });
     render(<WorkflowCanvas {...props} />);
     const pane = screen.getByTestId('canvas-pane');
-    fireEvent.contextMenu(pane);
+    fireEvent.doubleClick(pane);
     expect(screen.getByRole('menuitem', { name: '重做' })).toHaveAttribute('aria-disabled', 'true');
     await user.click(screen.getByRole('menuitem', { name: '重做' }));
     expect(props.onRedoCanvas).not.toHaveBeenCalled();
@@ -1507,19 +1548,19 @@ describe('WorkflowCanvas context menu', () => {
       ['清理空节点', props.onClearEmptyNodes],
       ['清空画布', props.onClearCanvas],
     ] as const) {
-      fireEvent.contextMenu(pane);
+      fireEvent.doubleClick(pane);
       await user.click(screen.getByRole('menuitem', { name }));
       expect(callback).toHaveBeenCalledTimes(1);
       expect(screen.queryByRole('menu', { name: '画布操作' })).not.toBeInTheDocument();
     }
   });
 
-  it('窗口缩放时锚点约束到视口，新节点仍使用冻结右键坐标', async () => {
+  it('窗口缩放时锚点约束到视口，新节点仍使用原双击坐标', async () => {
     const user = userEvent.setup();
     const props = createProps();
     const clickPosition = { x: window.innerWidth, y: window.innerHeight };
     render(<WorkflowCanvas {...props} />);
-    fireEvent.contextMenu(screen.getByTestId('canvas-pane'), {
+    fireEvent.doubleClick(screen.getByTestId('canvas-pane'), {
       clientX: clickPosition.x,
       clientY: clickPosition.y,
     });
@@ -1877,9 +1918,7 @@ describe('WorkflowCanvas context menu', () => {
     const view = render(<WorkflowCanvas {...props} />);
     const canvas = screen.getByRole('region', { name: '工作流画布' });
     const canvasNode = screen.getByTestId(`canvas-node-${generateNode.id}`);
-    const viewport = document.createElement('div');
-    viewport.className = 'react-flow__viewport';
-    canvas.append(viewport);
+    const viewport = canvasNode.closest<HTMLElement>('.react-flow__viewport')!;
     vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue(createMockRect(0, 80, 1024, 680));
     const nodeBounds = vi
       .spyOn(canvasNode, 'getBoundingClientRect')
@@ -1940,9 +1979,7 @@ describe('WorkflowCanvas context menu', () => {
     const view = render(<WorkflowCanvas {...props} />);
     const canvas = screen.getByRole('region', { name: '工作流画布' });
     const canvasNode = screen.getByTestId(`canvas-node-${generateNode.id}`);
-    const viewport = document.createElement('div');
-    viewport.className = 'react-flow__viewport';
-    canvas.append(viewport);
+    const viewport = canvasNode.closest<HTMLElement>('.react-flow__viewport')!;
     vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue(createMockRect(0, 80, 1024, 680));
     const nodeBounds = vi
       .spyOn(canvasNode, 'getBoundingClientRect')
@@ -2294,9 +2331,10 @@ describe('WorkflowCanvas 主体磁吸连接', () => {
       videoMode: node.data.videoMode,
       modelAlias: node.data.modelAlias,
     });
+    // React Flow 测量固定热区，静止时圆标与线头从热区向内收 22px。
     const positions = {
-      right: { x: width - 9, y: height / 2 - 9, position: Position.Right },
-      left: { x: -9, y: height / 2 - 9, position: Position.Left },
+      right: { x: width + 22 - 9, y: height / 2 - 9, position: Position.Right },
+      left: { x: -22 - 9, y: height / 2 - 9, position: Position.Left },
     };
     const handles: Handle[] = [
       ...layout.visible.map((handle) => ({
@@ -2370,6 +2408,7 @@ describe('WorkflowCanvas 主体磁吸连接', () => {
       <svg>
         <Preview {...props} />
       </svg>,
+      { wrapper: NodeHandleMotionProvider },
     );
   }
 
@@ -2418,9 +2457,9 @@ describe('WorkflowCanvas 主体磁吸连接', () => {
             id="settled-magnet"
             source={source.id}
             target={target.id}
-            sourceX={229}
+            sourceX={251}
             sourceY={80}
-            targetX={391}
+            targetX={369}
             targetY={180}
             sourcePosition={Position.Right}
             targetPosition={Position.Left}
@@ -3588,9 +3627,7 @@ describe('WorkflowCanvas 拖动时关闭编辑器', () => {
     const view = render(<WorkflowCanvas {...props} />);
     const canvas = screen.getByRole('region', { name: '工作流画布' });
     const canvasNode = screen.getByTestId('canvas-node-' + generateNode.id);
-    const viewport = document.createElement('div');
-    viewport.className = 'react-flow__viewport';
-    canvas.append(viewport);
+    const viewport = canvasNode.closest<HTMLElement>('.react-flow__viewport')!;
     vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue(createMockRect(0, 80, 1024, 680));
     let nodeRect = createMockRect(380, 150, 180, 80);
     const nodeBounds = vi
@@ -3830,7 +3867,7 @@ describe('WorkflowCanvas 选区资源入口', () => {
     for (const modifier of ['shiftKey', 'ctrlKey', 'metaKey', 'altKey', 'isComposing'])
       expect(fireEvent.keyDown(canvas, { key: 'Tab', [modifier]: true })).toBe(true);
     expect(fireEvent.keyDown(document.body, { key: 'Tab' })).toBe(true);
-    fireEvent.contextMenu(screen.getByTestId('canvas-pane'));
+    fireEvent.doubleClick(screen.getByTestId('canvas-pane'));
     const menu = await screen.findByRole('menu');
     expect(fireEvent.keyDown(menu, { key: 'Tab' })).toBe(true);
     expect(canvas).not.toHaveClass('is-tab-selecting');
@@ -3982,12 +4019,20 @@ describe('WorkflowCanvas 选区资源入口', () => {
   });
 
   it.each(['canvas-selection', 'canvas-pane', 'canvas-node-node-source'])(
-    '从 %s 右键新建保留多选，并使用菜单的画布坐标',
+    '从 %s 双击新建保留多选，并使用菜单的画布坐标',
     async (entry) => {
       const nodes = [sourceNode, generateNode].map((node) => ({ ...node, selected: true }));
       const props = createProps({ nodes, onAddSelectionGenerateNode: vi.fn() });
       render(<WorkflowCanvas {...props} />);
-      fireEvent.contextMenu(screen.getByTestId(entry), { clientX: 720, clientY: 410 });
+      const target = screen.getByTestId(entry);
+      if (entry === 'canvas-selection') {
+        await userEvent.pointer([
+          { target, coords: { clientX: 720, clientY: 410 } },
+          '[MouseLeft][MouseLeft]',
+        ]);
+      } else {
+        fireEvent.doubleClick(target, { clientX: 720, clientY: 410 });
+      }
       expect(await screen.findByRole('menu', { name: '引用选中节点新建' })).toBeInTheDocument();
       expect(screen.getByText('引用选中的 2 个节点新建（保留选区）')).toBeInTheDocument();
       fireEvent.click(screen.getByRole('menuitem', { name: '引用选区新建图片节点' }));
@@ -4000,7 +4045,7 @@ describe('WorkflowCanvas 选区资源入口', () => {
     },
   );
 
-  it('点击已有多选成员不塌缩选区，右键其他节点仍按原单节点合同选择', async () => {
+  it('点击已有多选成员保留选区，双击其他节点按单节点菜单选择', async () => {
     const nodes = [
       { ...sourceNode, selected: true },
       { ...generateNode, selected: true },
@@ -4012,7 +4057,7 @@ describe('WorkflowCanvas 选区资源入口', () => {
       screen.getByTestId('canvas-node-' + sourceNode.id).querySelector('.flow-asset-node')!,
     );
     expect(props.onNodeSelect).toHaveBeenCalledWith(nodes[0]);
-    fireEvent.contextMenu(screen.getByTestId('canvas-node-other'));
+    fireEvent.doubleClick(screen.getByTestId('canvas-node-other'));
     expect(
       await screen.findByRole('menu', { name: sourceNode.data.label + '节点操作' }),
     ).toBeInTheDocument();
@@ -4027,7 +4072,7 @@ describe('WorkflowCanvas 选区资源入口', () => {
     }));
     const props = createProps({ nodes, onAddSelectionGenerateNode: vi.fn() });
     const view = render(<WorkflowCanvas {...props} />);
-    fireEvent.contextMenu(screen.getByTestId('canvas-pane'));
+    fireEvent.doubleClick(screen.getByTestId('canvas-pane'));
     expect(await screen.findByText('引用选中的 1 个节点新建（保留选区）')).toBeInTheDocument();
     view.rerender(
       <WorkflowCanvas {...props} nodes={nodes.map((node) => ({ ...node, selected: false }))} />,

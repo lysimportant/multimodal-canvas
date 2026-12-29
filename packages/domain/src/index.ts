@@ -313,6 +313,8 @@ export const promptBlockSchema = z.discriminatedUnion('type', [
   promptMentionSchema,
 ]);
 
+const maxPromptBlocks = 2_000;
+
 /**
  * 版本化提示词文档。块顺序就是文字和资源提及的渲染顺序。
  * 文档必须至少包含一个块；提及 ID 只要求在当前文档内唯一。
@@ -320,7 +322,7 @@ export const promptBlockSchema = z.discriminatedUnion('type', [
 export const promptDocumentSchema = z
   .object({
     version: z.literal(1),
-    blocks: z.array(promptBlockSchema).min(1).max(2_000),
+    blocks: z.array(promptBlockSchema).min(1).max(maxPromptBlocks),
   })
   .strip()
   .superRefine((document, context) => {
@@ -437,6 +439,50 @@ export function getEffectivePromptDocument(input: {
     version: 1,
     blocks: [{ type: 'text', text: input.prompt ?? '' }],
   };
+}
+
+/** 给视频执行文档加上节点的首尾文字，保存的正文与资源提及保持独立。 */
+export function withVideoPromptAffixes(
+  document: PromptDocument,
+  data: {
+    videoPromptPrefix?: string;
+    videoPromptSuffix?: string;
+    resourceRefs?: readonly NodeResourceRef[];
+  },
+): PromptDocument {
+  const prefix = data.videoPromptPrefix?.trim();
+  const suffix = data.videoPromptSuffix?.trim();
+  if (!prefix && !suffix) return document;
+
+  const hasBody = document.blocks.some((block) =>
+    block.type === 'text' ? block.text.trim().length > 0 : !block.executionOnly,
+  );
+  const blocks: PromptDocument['blocks'] = [];
+  if (prefix) blocks.push({ type: 'text', text: hasBody || suffix ? `${prefix}\n` : prefix });
+  for (const block of document.blocks) {
+    blocks.push(!hasBody && block.type === 'text' && block.text ? { ...block, text: '' } : block);
+  }
+  if (suffix) blocks.push({ type: 'text', text: hasBody ? `\n${suffix}` : suffix });
+  if (blocks.length + (data.resourceRefs?.length ?? 0) <= maxPromptBlocks)
+    return { ...document, blocks };
+
+  // 仅在接近协议上限时合并相邻文本，绝不裁掉引用或改写原文档。
+  const compact: PromptDocument = { ...document, blocks: [] };
+  for (const block of blocks) {
+    const last = compact.blocks.at(-1);
+    if (last?.type === 'text' && block.type === 'text') {
+      compact.blocks[compact.blocks.length - 1] = { type: 'text', text: last.text + block.text };
+    } else compact.blocks.push(block);
+  }
+  try {
+    promptDocumentSchema.parse(compact);
+    getExecutionPromptDocument({ promptDocument: compact, resourceRefs: data.resourceRefs });
+  } catch (error) {
+    if (error instanceof z.ZodError && error.issues.some((issue) => issue.code === 'too_big'))
+      throw new Error(`合并前后提示词和引用后超过 ${maxPromptBlocks} 个内容块，请精简后再生成。`);
+    throw error;
+  }
+  return compact;
 }
 
 /** 已写入运行快照的图片编辑限制；旧快照缺省图片上限时按实际模型解析。 */
@@ -1008,8 +1054,12 @@ export const nodeDataSchema = z.object({
   /** 明确重新生成的运行 ID；界面只允许该运行成功后替换手动输出，失败仍保留资产。 */
   manualOutputRunId: z.string().trim().min(1).optional(),
   prompt: z.string().trim().optional(),
-  /** 版本化提示词文档；存在时它是唯一执行来源，旧 prompt 仅作兼容字段。 */
+  /** 版本化提示词正文；存在时旧 prompt 仅作兼容字段。 */
   promptDocument: promptDocumentSchema.optional(),
+  /** 视频执行时添加在提示词正文前的文字。 */
+  videoPromptPrefix: z.string().optional(),
+  /** 视频执行时添加在提示词正文后的文字。 */
+  videoPromptSuffix: z.string().optional(),
   /** 节点选中的提示词技能；仅显式优化时使用，普通生成不自动执行。 */
   promptSkillId: z.string().trim().min(1).max(80).optional(),
   /**

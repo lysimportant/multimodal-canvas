@@ -88,6 +88,7 @@ import type { AssetFlowNode } from '../canvas-utils';
 import { videoGenerationPresentation, type ClientRunRecord } from '../run-update-utils';
 import { isImeKeyboardEvent } from '../ime';
 import { NodeHandles, videoInputRoleLabel } from '../NodeHandles';
+import { BatchOutputHandles } from './BatchOutputHandles';
 import { AssetPreview, type AssetPreviewLoadState } from './AssetPreview';
 import { ArchivingVideoPreview } from './ArchivingVideoPreview';
 import { AssetShareButton, resolveAssetShareVersion } from './AssetShareButton';
@@ -101,6 +102,7 @@ import { mediaIcons, mediaLabels, modeLabels, type ModelEntry } from './contract
 import { NodeDurationBadge, useSharedNodeClock } from './NodeDurationBadge';
 import { GenerationBatchViewContext } from './generation-batch-view';
 import { getNodeInfoTimes } from './node-info';
+import { useNodeHandleMotion } from './node-handle-motion';
 import { useNodeRunRecord } from './node-run-context';
 import {
   FailureDiagnostics,
@@ -1064,6 +1066,7 @@ export function AssetNode({
   height,
 }: NodeProps<AssetFlowNode>) {
   const mobile = useMobileWorkspace();
+  const setHandleExpanded = useNodeHandleMotion(id);
   const [mobileActionsOpen, setMobileActionsOpen] = useState(false);
   const largeCanvas = useContext(CanvasPerformanceContext);
   const selectionMode = useContext(CanvasSelectionModeContext);
@@ -2148,6 +2151,12 @@ export function AssetNode({
       onMouseLeave={() => {
         if (previewHovered) setPreviewHovered(false);
       }}
+      onPointerEnter={(event) => {
+        if (event.pointerType !== 'touch') setHandleExpanded(true);
+      }}
+      onPointerLeave={(event) => {
+        if (event.pointerType !== 'touch') setHandleExpanded(false);
+      }}
       onFocusCapture={() => setFocusWithin(true)}
       onBlurCapture={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
@@ -2275,7 +2284,9 @@ export function AssetNode({
           <span className="flow-node-external-label-text">{data.label}</span>
         )}
       </div>
+      <BatchOutputHandles nodeId={id} mediaType={data.mediaType} />
       <NodeHandles
+        nodeId={id}
         mediaType={data.mediaType}
         mode={data.mode}
         videoMode={data.videoMode}

@@ -1800,12 +1800,13 @@ test('外观入口的六种主题同步到组件库模型选项且不撑大节�
   expect(fixture.errors).toEqual([]);
 });
 
-test('组件库右键菜单避开 PC 视口边缘，窗口缩放后仍可见可取消', async ({ page, baseURL }) => {
+test('双击打开的组件库菜单避开 PC 视口边缘，窗口缩放后仍可见可取消', async ({ page, baseURL }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const fixture = await installFixture(page, baseURL);
   await page.goto('/projects/' + project.id);
   await expect(page.locator('.react-flow__pane')).toBeVisible();
-  await page.mouse.click(1435, 700, { button: 'right' });
+  await expect(page.locator('.react-flow__node').first()).toBeVisible();
+  await page.locator('.react-flow__pane').dblclick({ position: { x: 1435, y: 700 } });
   const menu = page.getByRole('menu', { name: '画布操作' });
   await expect(menu).toBeVisible();
   /** 测量组件库定位后的菜单，而非没有布局的测试环境里的锚点。 */

@@ -3932,7 +3932,7 @@ for (const viewport of [
     const sourceBoxBefore = await sourceNode.boundingBox();
     const blockerBoxBefore = await blockerNode.boundingBox();
 
-    await sourceNode.click({ button: 'right' });
+    await original.dblclick();
     const edit = page.getByRole('menuitem', { name: '修改图片' });
     await expect(edit).toBeVisible();
     await expect(edit).toBeEnabled();

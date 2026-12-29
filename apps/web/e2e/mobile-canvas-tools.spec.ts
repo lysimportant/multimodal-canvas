@@ -497,7 +497,7 @@ test('桌面底栏节点工具、命令面板和节点复制文本互不干扰',
       },
     });
   });
-  await page.locator('.react-flow__node[data-id="thumb-node-1"]').click({ button: 'right' });
+  await page.locator('.react-flow__node[data-id="thumb-node-1"]').dblclick();
   await page.getByRole('menuitem', { name: '复制文本', exact: true }).click();
   await expect(page.locator('body')).toHaveAttribute(
     'data-fixture-copy',

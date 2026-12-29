@@ -52,7 +52,7 @@ import './canvas-context-menu.css';
 
 type ContextMessage = ReturnType<typeof AntApp.useApp>['message'];
 
-/** 右键菜单的来源上下文；坐标与返回焦点共同冻结到本次打开时。 */
+/** 菜单的来源上下文；坐标与返回焦点共同冻结到本次打开时。 */
 export type CanvasContextMenuTarget =
   | {
       kind: 'canvas';
@@ -311,7 +311,6 @@ export function CanvasContextMenu(props: CanvasContextMenuProps) {
             ]
           : items,
         selectable: false,
-        onContextMenu: (event) => event.preventDefault(),
         onPointerDown: (event) => event.stopPropagation(),
         onKeyDown: (event) => {
           // 关闭原因决定画布是否恢复原焦点，不接管菜单的方向键导航。
@@ -696,7 +695,7 @@ function visibleTextEchoNode(node: AssetFlowNode): AssetFlowNode | undefined {
       };
 }
 
-/** 解析右键「在新标签页打开」目标地址：优先链接，其次节点资产内容地址，最后回退当前页。 */
+/** 解析「在新标签页打开」目标地址：优先链接，其次节点资产内容地址，最后回退当前页。 */
 function resolveNodeOpenUrl(node: AssetFlowNode, linkUrl?: string): string {
   if (linkUrl) return linkUrl;
   const rawContentUrl = nodeEchoContentUrl(node);

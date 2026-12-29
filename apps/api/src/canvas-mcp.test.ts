@@ -75,6 +75,7 @@ describe('画布无状态 Streamable HTTP MCP', () => {
     expect(client.getServerVersion()).toEqual({ name: 'multimodal-canvas', version: '1.0.0' });
     expect(client.getServerCapabilities()).toMatchObject({ tools: { listChanged: false } });
     expect(client.getInstructions()).toContain('run_node 必须携带唯一幂等键');
+    expect(client.getInstructions()).toContain('videoPromptPrefix 和 videoPromptSuffix');
     expect(client.getInstructions()).toContain('本项目已确认女主的固定版本及其可见风格规格');
     expect(client.getInstructions()).toContain('visualStyleReview.nodes');
     expect(client.getInstructions()).toContain('不自动绑定为其他角色的身份输入');

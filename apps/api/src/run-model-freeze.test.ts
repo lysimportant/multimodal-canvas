@@ -1,6 +1,10 @@
 import { MemoryAiSettingsStore } from './fixtures/memory-ai-settings';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { CanvasDocument } from '@multimodal-canvas/domain';
+import {
+  getEffectivePromptDocument,
+  renderPromptDocument,
+  type CanvasDocument,
+} from '@multimodal-canvas/domain';
 
 import { buildApp } from './fixtures/test-app';
 import { MemoryProjectStore } from './projects';
@@ -144,6 +148,40 @@ describe('per-node run model snapshots', () => {
   afterEach(async () => {
     await Promise.all(apps.splice(0).map((app) => app.close()));
     vi.unstubAllEnvs();
+  });
+
+  it.each([
+    ['已保存正文', {}, '开场\n正文\n收尾'],
+    ['请求覆盖纯文本', { parameters: { prompt: '临时正文' } }, '开场\n临时正文\n收尾'],
+    [
+      '完整文档',
+      { promptDocument: getEffectivePromptDocument({ prompt: '开场\n草稿\n收尾' }) },
+      '开场\n草稿\n收尾',
+    ],
+  ] as const)('视频运行按顺序拼接一次，保留画布原文：%s', async (_name, request, expected) => {
+    const projectStore = new MemoryProjectStore();
+    const settingsStore = new MemoryAiSettingsStore('video-prompt-affixes');
+    settingsStore.replaceModels([model('request-video', 'video')]);
+    const runService = new MemoryRunService();
+    const app = buildApp({ logger: false, projectStore, settingsStore, runService });
+    apps.push(app);
+    const video = workflowCanvas().nodes.find((node) => node.id === 'node_video')!;
+    video.data = {
+      ...video.data,
+      prompt: '正文',
+      videoPromptPrefix: '开场',
+      videoPromptSuffix: '收尾',
+    };
+    const projectId = await createProject(app, { revision: 0, nodes: [video], edges: [] });
+    const submitted = await app.inject({
+      method: 'POST',
+      url: '/v1/nodes/node_video/runs',
+      payload: { projectId, modelAlias: 'request-video', ...request },
+    });
+    expect(submitted.statusCode).toBe(202);
+    const run = await runService.get(submitted.json().run.id);
+    expect(renderPromptDocument(run!.snapshot.nodes[0]!.data.promptDocument!)).toBe(expected);
+    expect((await projectStore.getCanvas(projectId))!.nodes[0]!.data).toEqual(video.data);
   });
 
   it('freezes every executable node in a cross-media closure with the documented priority', async () => {

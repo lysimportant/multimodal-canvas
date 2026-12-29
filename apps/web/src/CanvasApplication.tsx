@@ -112,6 +112,8 @@ import {
   videoRecreationConfigSchema,
   isPortConnectionAllowed,
   isVideoUpscaleModel,
+  getEffectivePromptDocument,
+  withVideoPromptAffixes,
   getNodeGenerationCount,
   isValidGenerationCount,
   renderPromptDocument,
@@ -4791,7 +4793,7 @@ function WorkspaceAppContent({
   /**
    * 用实时可见选区的真实资产新建引用节点，不触发运行或改变来源选择。
    * @param mediaType 目标生成类型；模型默认值沿用普通新建流程。
-   * @param position 框选松手或右键菜单所在画布位置。
+   * @param position 框选松手或打开画布菜单时的画布位置。
    * 资源、版本或连线无效时整次拒绝；新节点和所有来源边共用一次撤销。
    */
   const handleAddSelectionGenerateNode = useCallback(
@@ -5406,6 +5408,26 @@ function WorkspaceAppContent({
       await saveCanvas();
     },
     [projectId, isNodeBusy, rememberHistory, saveCanvas, updateNodeDataAndMarkDownstreamStale],
+  );
+
+  /** 独立保存视频提示词的前段或后段。 */
+  const updateVideoPromptAffix = useCallback(
+    (side: 'prefix' | 'suffix', value: string, nodeId?: string) => {
+      const targetNodeId = nodeId ?? effectiveSelectedNodeId;
+      if (!targetNodeId) return;
+      const current = nodesRef.current.find((node) => node.id === targetNodeId);
+      if (current?.data.mediaType !== 'video') return;
+      const field = side === 'prefix' ? 'videoPromptPrefix' : 'videoPromptSuffix';
+      const nextValue = value.trim() ? value : undefined;
+      if (current.data[field] === nextValue) return;
+      rememberHistory();
+      canvasDirtyRef.current = true;
+      updateNodeDataAndMarkDownstreamStale(targetNodeId, (data) => ({
+        ...data,
+        [field]: nextValue,
+      }));
+    },
+    [effectiveSelectedNodeId, rememberHistory, updateNodeDataAndMarkDownstreamStale],
   );
 
   /** 保存结构化提示词，并同步维护旧节点仍读取的纯文本派生字段。 */
@@ -7259,18 +7281,25 @@ function WorkspaceAppContent({
         await saveCanvas();
         if (!isOperationCurrent(operation)) return;
         const plannedRequests = targets.map((target) => {
-          const promptDocument = projectConnectedPromptDocument(
+          const bodyText = promptOverride?.prompt ?? target.data.prompt;
+          const projected = projectConnectedPromptDocument(
             {
-              prompt: promptOverride?.prompt ?? target.data.prompt,
+              prompt: bodyText,
               promptDocument: promptOverride?.promptDocument ?? target.data.promptDocument,
             },
             collectConnectedPromptAssets(target.id, nodesRef.current, edgesRef.current, assets),
           );
-          const prompt = (
-            promptDocument
-              ? renderPromptDocument(promptDocument)
-              : (promptOverride?.prompt ?? target.data.prompt)
-          )?.trim();
+          // 只对正文恢复旧别名。附加文字仅写入本次请求，不能回填到编辑器。
+          const promptDocument =
+            target.data.mediaType === 'video' &&
+            !videoUpscale &&
+            (target.data.videoPromptPrefix?.trim() || target.data.videoPromptSuffix?.trim())
+              ? withVideoPromptAffixes(
+                  projected ?? getEffectivePromptDocument({ prompt: bodyText }),
+                  target.data,
+                )
+              : projected;
+          const prompt = (promptDocument ? renderPromptDocument(promptDocument) : bodyText)?.trim();
           const inferenceStrength = target.data.inferenceStrength;
           const parameters = videoUpscale
             ? {}
@@ -8989,6 +9018,7 @@ function WorkspaceAppContent({
             onRetryNode={retryNodeFromCanvas}
             onRecoverNode={recoverNodeRun}
             onPromptDocumentChange={updateSelectedPromptDocument}
+            onVideoPromptAffixChange={updateVideoPromptAffix}
             onApplyAutoMatchReferences={handleApplyAutoMatchReferences}
             onResolveCanvasAssetVersions={handleResolveCanvasAssetVersions}
             onConnectedResourceRename={renameConnectedResource}

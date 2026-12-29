@@ -696,8 +696,7 @@ for (const viewport of desktopViewports) {
       const pane = page.locator('.react-flow__pane');
       const bounds = await pane.boundingBox();
       expect(bounds).not.toBeNull();
-      await pane.click({
-        button: 'right',
+      await pane.dblclick({
         position: { x: bounds!.width - 32, y: bounds!.height - 120 },
       });
       const menu = page.getByRole('menu', { name: '画布操作', exact: true });

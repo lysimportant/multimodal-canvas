@@ -1,5 +1,6 @@
 import '@testing-library/jest-dom/vitest';
 import * as edgeAppearance from './canvas-edge-appearance';
+import { NodeHandleMotionProvider } from './node-handle-motion';
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -46,7 +47,7 @@ const edgeParams = {
   targetPosition: Position.Bottom,
 };
 
-/** 按 xyflow 内建实现计算落定边的期望路径，先圆心内收再求解。 */
+/** 本例起点在左侧，静止时从热区向内收 22px，底部终点不横移。 */
 function settledPath(pathStyle: CanvasEdgePathStyle) {
   const source = centerHandlePoint(
     edgeParams.sourceX,
@@ -59,7 +60,7 @@ function settledPath(pathStyle: CanvasEdgePathStyle) {
     edgeParams.targetPosition,
   );
   return resolveEdgePath(pathStyle, {
-    sourceX: source.x,
+    sourceX: source.x + 22,
     sourceY: source.y,
     targetX: target.x,
     targetY: target.y,
@@ -441,6 +442,8 @@ describe('FlowingConnectionLine', () => {
       <svg>
         <g data-testid="forward">
           <FlowingConnectionLine
+            fromNodeId="a"
+            toNodeId="b"
             fromX={source.x}
             fromY={source.y}
             toX={target.x}
@@ -453,6 +456,8 @@ describe('FlowingConnectionLine', () => {
         </g>
         <g data-testid="reverse">
           <FlowingConnectionLine
+            fromNodeId="b"
+            toNodeId="a"
             fromX={target.x}
             fromY={target.y}
             toX={source.x}
@@ -465,6 +470,7 @@ describe('FlowingConnectionLine', () => {
           />
         </g>
       </svg>,
+      { wrapper: NodeHandleMotionProvider },
     );
 
     expect(container.querySelectorAll('.canvas-edge-meteor-head')).toHaveLength(2);

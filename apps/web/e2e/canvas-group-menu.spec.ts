@@ -362,14 +362,65 @@ test('组内空白与悬浮栏可拖动，成员和端口仍可交互，解散�
   expect(fixture.errors).toEqual([]);
 });
 
+test('画布和节点保留浏览器右键菜单，双击空白处打开操作菜单且不缩放', async ({ page }) => {
+  await page.setViewportSize({ width: 1366, height: 900 });
+  const fixture = await installFixture(page);
+  const canvas = page.locator('.react-flow__pane');
+  const canvasBounds = (await canvas.boundingBox())!;
+  const blank = { x: canvasBounds.width - 32, y: canvasBounds.height - 120 };
+  const node = page.locator('.react-flow__node[data-id="text-member"]');
+  const menus = await page.evaluateHandle(() => {
+    const events: { defaultPrevented: boolean; isTrusted: boolean; target: string | null }[] = [];
+    window.addEventListener('contextmenu', (event) => {
+      const target = event.target as Element;
+      events.push({
+        defaultPrevented: event.defaultPrevented,
+        isTrusted: event.isTrusted,
+        target:
+          target.closest('.react-flow__node')?.getAttribute('data-id') ??
+          (target.matches('.react-flow__pane') ? 'pane' : null),
+      });
+      // 先记录应用处理后的状态，再阻止浏览器自身的菜单弹出。
+      event.preventDefault();
+    });
+    return events;
+  });
+
+  await canvas.click({ button: 'right', position: blank });
+  await node.click({ button: 'right' });
+  expect(await menus.jsonValue()).toEqual([
+    { defaultPrevented: false, isTrusted: true, target: 'pane' },
+    { defaultPrevented: false, isTrusted: true, target: 'text-member' },
+  ]);
+  const menu = page.getByRole('menu', { name: '画布操作', exact: true });
+  await expect(menu).toHaveCount(0);
+  await expect(page.getByRole('menu', { name: '文字成员节点操作', exact: true })).toHaveCount(0);
+
+  const viewport = page.locator('.react-flow__viewport');
+  const transform = await viewport.evaluate((element) => getComputedStyle(element).transform);
+  await canvas.dblclick({ position: blank });
+  await expect(menu).toBeVisible();
+  // React Flow 的双击缩放在动画帧中更新视口。
+  const transformAfterClick = await viewport.evaluate(async (element) => {
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    );
+    return getComputedStyle(element).transform;
+  });
+  expect(transformAfterClick).toBe(transform);
+  expect(fixture.errors).toEqual([]);
+});
+
 for (const viewport of [
   { width: 1366, height: 900 },
   { width: 1920, height: 1080 },
 ]) {
-  test(`${viewport.width} 竖向右键菜单、键盘关闭、新建空组可拖动`, async ({ page }, testInfo) => {
+  test(`${viewport.width} 双击打开竖向菜单、键盘关闭、新建空组可拖动`, async ({
+    page,
+  }, testInfo) => {
     await page.setViewportSize(viewport);
     const fixture = await installFixture(page);
-    await page.mouse.click(viewport.width - 32, viewport.height - 120, { button: 'right' });
+    await page.mouse.dblclick(viewport.width - 32, viewport.height - 120);
     const menu = page.getByRole('menu', { name: '画布操作' });
     await expect(menu).toBeVisible();
     // 同一帧读取所有矩形，避免菜单入场动画让相邻边界取自不同帧。
@@ -421,13 +472,13 @@ for (const viewport of [
   { width: 1920, height: 1080 },
   { width: 768, height: 950 },
 ]) {
-  test(`${viewport.width} 右键复制节点后可单次撤销`, async ({ page }) => {
+  test(`${viewport.width} 双击打开菜单复制节点后可单次撤销`, async ({ page }) => {
     await page.setViewportSize(viewport);
     const fixture = await installFixture(page);
     const original = initialCanvas.nodes[0]!;
     const nodes = page.locator('.react-flow__node');
     const selected = page.locator('.react-flow__node.selected');
-    await nodes.filter({ hasText: original.data.label }).click({ button: 'right' });
+    await nodes.filter({ hasText: original.data.label }).dblclick();
 
     const menu = page.getByRole('menu', { name: `${original.data.label}节点操作` });
     await menu.getByRole('menuitem', { name: '复制节点', exact: true }).click();
@@ -456,7 +507,7 @@ for (const viewport of [
   });
 }
 
-test('右键复制保留有序入边和固定引用，保存后单次撤销恢复原图', async ({ page }) => {
+test('双击打开菜单复制节点，保留有序入边和固定引用，保存后单次撤销恢复原图', async ({ page }) => {
   await page.setViewportSize({ width: 1920, height: 1080 });
   const source = structuredClone(initialCanvas);
   const textNode = source.nodes[0]!;
@@ -536,7 +587,7 @@ test('右键复制保留有序入边和固定引用，保存后单次撤销恢�
 
   const fixture = await installFixture(page, source, [asset]);
   const nodes = page.locator('.react-flow__node');
-  await nodes.filter({ hasText: original.data.label }).click({ button: 'right' });
+  await nodes.filter({ hasText: original.data.label }).dblclick();
   const menu = page.getByRole('menu', { name: `${original.data.label}节点操作` });
   await menu.getByRole('menuitem', { name: '复制节点', exact: true }).click();
   await expect(nodes).toHaveCount(source.nodes.length + 1);
