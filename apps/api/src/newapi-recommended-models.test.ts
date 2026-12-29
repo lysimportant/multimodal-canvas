@@ -55,4 +55,27 @@ describe('accountCatalogSchema recommended fields', () => {
     expect(parsed.models[1]?.recommended_order).toBeUndefined();
     expect(parsed.models[1]?.pricing_summary).toBeUndefined();
   });
+
+  it('保留目录顶层 catalog_version 与模型 maintenance 字段', () => {
+    const parsed = accountCatalogSchema.parse({
+      catalog_version: 'abc123def456',
+      models: [
+        {
+          id: 'maint-video',
+          media_type: 'video',
+          contract: 'newapi-video-v1',
+          available: false,
+          unavailable_reason: 'model_maintenance',
+          maintenance: true,
+        },
+      ],
+    });
+    expect(parsed.catalog_version).toBe('abc123def456');
+    expect(parsed.models[0]).toMatchObject({
+      id: 'maint-video',
+      available: false,
+      unavailable_reason: 'model_maintenance',
+      maintenance: true,
+    });
+  });
 });

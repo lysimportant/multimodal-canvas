@@ -44,6 +44,7 @@ export type ModelCatalogEntry = {
   unavailableReason?: string;
   recommended?: boolean;
   recommendedOrder?: number;
+  maintenance?: boolean;
   pricingSummary?: {
     billingMode: string;
     headline: string;

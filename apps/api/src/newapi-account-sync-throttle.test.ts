@@ -384,4 +384,37 @@ describe('New API 登录检查节流同步', () => {
       expect(account).toHaveBeenCalledTimes(3);
     },
   );
+
+  it('status 检测到 catalog_version 或分组变化时自动触发去重全量同步', async () => {
+    let clock = now;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    let version = 'ver-1';
+    const { service, synchronize, account } = createService({
+      localGroups: [],
+      account: async () => ({
+        user: { id: 'external-1' },
+        grant_id: 'grant-1',
+        groups: [],
+        credits: 200,
+        catalog_version: version,
+      }),
+    });
+
+    const first = await service.status('user-1', { refreshCredits: true });
+    expect(first.catalogVersion).toBe('ver-1');
+    expect(synchronize).not.toHaveBeenCalled();
+
+    // 版本未变化时不触发全量同步
+    clock += 10_000;
+    await service.status('user-1', { refreshCredits: true });
+    expect(synchronize).not.toHaveBeenCalled();
+
+    // 上游目录版本变化时触发全量同步
+    clock += 10_000;
+    version = 'ver-2';
+    await service.status('user-1', { refreshCredits: true });
+    expect(synchronize).toHaveBeenCalledTimes(1);
+    expect(synchronize).toHaveBeenCalledWith('user-1');
+    expect(account).toHaveBeenCalledTimes(3);
+  });
 });

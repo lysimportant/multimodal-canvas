@@ -86,8 +86,14 @@ export function HomeComposerModelPopover({
     });
   }, [groupFilter, models, query]);
 
+  const selectedMaintenance = Boolean(
+    selectedModel &&
+    (selectedModel.maintenance || selectedModel.unavailableReason === 'model_maintenance'),
+  );
   const triggerText = selectedModel
-    ? selectedModel.name
+    ? selectedMaintenance
+      ? `${selectedModel.name}（维护中）`
+      : selectedModel.name
     : loading
       ? '加载模型…'
       : error
@@ -232,13 +238,18 @@ export function HomeComposerModelPopover({
               {filteredModels.map((model) => {
                 const key = modelSelectionKey(model);
                 const active = key === selectedModelKey;
+                const maintenance = Boolean(
+                  model.maintenance || model.unavailableReason === 'model_maintenance',
+                );
                 return (
                   <div key={key} role="listitem">
                     <button
                       type="button"
-                      className={`mc-home-model-item${active ? ' is-active' : ''}`}
+                      disabled={maintenance}
+                      className={`mc-home-model-item${active ? ' is-active' : ''}${maintenance ? ' is-maintenance' : ''}`}
                       aria-pressed={active}
                       onClick={() => {
+                        if (maintenance) return;
                         onSelectModel(key);
                         setOpen(false);
                       }}
@@ -251,6 +262,7 @@ export function HomeComposerModelPopover({
                             推荐
                           </span>
                         )}
+                        {maintenance && <span className="mc-home-model-maintenance">维护中</span>}
                       </span>
                       <span className="mc-home-model-item-meta">
                         {model.group && (

@@ -359,4 +359,49 @@ describe('自动更新积分', () => {
     view.unmount();
     client.clear();
   });
+
+  it('轮询发现 catalogVersion 变化时自动刷新模型目录且不额外 POST sync', async () => {
+    const { client, onError, wrapper } = setup();
+    let version = 'v1';
+    let modelName = 'model-v1';
+    vi.mocked(apiFetch).mockImplementation(async (url) =>
+      String(url).endsWith('/v1/models')
+        ? Response.json({
+            models: [{ id: modelName, mediaTypes: ['video'], group: 'new-group' }],
+          })
+        : Response.json({ account: { ...account, credits: 100, catalogVersion: version } }),
+    );
+    const view = renderHook(
+      () => {
+        useAutomaticAccountSync('user-a', true, onError);
+        return usePlatformModelCatalogQuery('user-a');
+      },
+      { wrapper },
+    );
+    const modelKey = modelCatalogQueryKeyFor(undefined, 'user-a');
+    const modelCalls = () =>
+      vi.mocked(apiFetch).mock.calls.filter(([url]) => String(url).endsWith('/v1/models'));
+    await tick();
+    expect((client.getQueryData(modelKey) as Array<{ id: string }> | undefined)?.[0]?.id).toBe(
+      'model-v1',
+    );
+    expect(syncCalls()).toHaveLength(1);
+    const baselineModelCalls = modelCalls().length;
+
+    // 仅积分变化不重拉模型目录
+    await tick(5_000);
+    expect(modelCalls()).toHaveLength(baselineModelCalls);
+
+    // 目录版本变化立即刷新模型目录
+    version = 'v2';
+    modelName = 'model-v2';
+    await tick(5_000);
+    expect((client.getQueryData(modelKey) as Array<{ id: string }> | undefined)?.[0]?.id).toBe(
+      'model-v2',
+    );
+    expect(modelCalls()).toHaveLength(baselineModelCalls + 1);
+    expect(syncCalls()).toHaveLength(1);
+    view.unmount();
+    client.clear();
+  });
 });

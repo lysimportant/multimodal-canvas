@@ -65,6 +65,8 @@ export const newApiAccountStateSchema = z.object({
   groups: z.array(z.string().min(1)).max(1024),
   /** 上游按 1 元 = 100 积分投影的当前剩余积分，可含小数；公开展示由服务层取整。 */
   credits: z.number().finite().optional(),
+  /** 上游模型目录版本摘要，变化时画布会立即增量同步目录。 */
+  catalog_version: z.string().min(1).max(128).optional(),
 });
 
 /** 同组管理关系只能恢复原令牌；权限修订不包含余额和价格变动。 */
@@ -80,6 +82,7 @@ export const newApiManagedGroupSchema = z.object({
 
 /** 目录合同不依赖 Canvas 人民币换算字段；available=false 始终不可执行。 */
 export const accountCatalogSchema = z.object({
+  catalog_version: z.string().min(1).max(128).optional(),
   models: z
     .array(
       z.object({
@@ -94,6 +97,7 @@ export const accountCatalogSchema = z.object({
         input_media_types: z.array(z.enum(['text', 'image', 'audio', 'video'])).optional(),
         recommended: z.boolean().optional(),
         recommended_order: z.number().int().nonnegative().optional(),
+        maintenance: z.boolean().optional(),
         pricing_summary: z
           .object({
             billing_mode: z.string().min(1),

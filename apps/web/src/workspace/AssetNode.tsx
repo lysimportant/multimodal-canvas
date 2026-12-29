@@ -332,6 +332,8 @@ function formatModelUnavailableReason(reason?: string): string {
       return '未声明图片端点';
     case 'model_disabled':
       return '模型已停用';
+    case 'model_maintenance':
+      return '维护中';
     case 'invalid_model_id':
       return '模型 ID 无效';
     default:
@@ -346,6 +348,9 @@ function buildMidjourneyModelOptions(
   if (models.length === 0) return [{ value: '', label: '暂无可用模型', disabled: true }];
   const toOption = (model: ModelEntry, groupLabel: string): QuickOption => {
     const groupText = model.group ?? model.credentialLabel ?? '未知分组';
+    const maintenance = Boolean(
+      model.maintenance || model.unavailableReason === 'model_maintenance',
+    );
     return {
       value: modelOptionValue({
         modelAlias: model.id,
@@ -357,6 +362,7 @@ function buildMidjourneyModelOptions(
       groupLabel,
       filterGroup: groupText,
       ...(model.recommended ? { recommended: true } : {}),
+      ...(maintenance ? { maintenance: true, disabled: true } : {}),
       ...(model.pricingSummary ? { pricingSummary: model.pricingSummary } : {}),
       ...(model.available === false
         ? { description: formatModelUnavailableReason(model.unavailableReason) }

@@ -2723,6 +2723,80 @@ export const openApiDocument = {
         },
       },
     },
+    '/v1/projects/{projectId}/assistant/turns': {
+      post: {
+        tags: ['assistant'],
+        summary: '发起单轮画布内置助手流式对话（NDJSON）',
+        parameters: [{ $ref: '#/components/parameters/ProjectId' }],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: { type: 'object', additionalProperties: false },
+            },
+          },
+        },
+        responses: {
+          '200': {
+            description: 'NDJSON 事件流，或重复且已终态轮次的 JSON 摘要',
+            content: {
+              'application/x-ndjson': { schema: { type: 'string' } },
+              'application/json': { schema: { type: 'object' } },
+            },
+          },
+          '400': response('请求参数无效', errorSchema),
+          '401': response('未登录', errorSchema),
+          '403': response('无权访问项目', errorSchema),
+          '409': response('模型失效、轮次冲突或会话繁忙', errorSchema),
+          '503': response('助手功能关闭或防重服务不可用', errorSchema),
+        },
+      },
+    },
+    '/v1/projects/{projectId}/assistant/turns/{turnId}': {
+      get: {
+        tags: ['assistant'],
+        summary: '只读查询助手轮次状态、requestIds 与 runIds',
+        parameters: [
+          { $ref: '#/components/parameters/ProjectId' },
+          { name: 'turnId', in: 'path', required: true, schema: { type: 'string', minLength: 1 } },
+        ],
+        responses: {
+          '200': response('轮次公开状态', { type: 'object' }),
+          '401': response('未登录', errorSchema),
+          '403': response('无权访问项目', errorSchema),
+          '404': response('未找到轮次记录', errorSchema),
+        },
+      },
+    },
+    '/v1/projects/{projectId}/assistant/receipts/{requestId}': {
+      get: {
+        tags: ['assistant'],
+        summary: '只读代查 New API 对话请求公开结算回执',
+        parameters: [
+          { $ref: '#/components/parameters/ProjectId' },
+          {
+            name: 'requestId',
+            in: 'path',
+            required: true,
+            schema: { type: 'string', minLength: 1, maxLength: 64 },
+          },
+          {
+            name: 'credentialId',
+            in: 'query',
+            required: true,
+            schema: { type: 'string', format: 'uuid' },
+          },
+        ],
+        responses: {
+          '200': response('上游公开回执', { type: 'object' }),
+          '400': response('参数无效', errorSchema),
+          '401': response('未登录', errorSchema),
+          '403': response('无权访问项目', errorSchema),
+          '404': response('回执或分组凭据不存在', errorSchema),
+          '502': response('上游回执状态未知', errorSchema),
+        },
+      },
+    },
   },
   components: {
     responses: {
@@ -3002,6 +3076,7 @@ export const openApiDocument = {
           contract: { type: 'string' },
           available: { type: 'boolean' },
           unavailableReason: { type: 'string' },
+          maintenance: { type: 'boolean' },
           capabilities: { type: 'object', additionalProperties: true },
           limitations: { type: 'object', additionalProperties: true },
           refreshedAt: { type: 'string', format: 'date-time' },

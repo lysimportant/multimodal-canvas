@@ -11,6 +11,7 @@ export type NewApiAccount = {
   displayName?: string;
   status: string;
   syncedAt?: string;
+  catalogVersion?: string;
   error?: string;
   credits?: number;
   groups: Array<{
@@ -199,6 +200,46 @@ const CREDITS_REFRESH_MS = 5_000;
 const CREDITS_RESUME_COALESCE_MS = 200;
 const MAX_CREDITS_RETRY_MS = 60_000;
 
+function hasAccountCatalogChanged(
+  previous: NewApiAccount | undefined,
+  next: NewApiAccount,
+): boolean {
+  if (!previous) return false;
+  if (previous.issuer !== next.issuer || previous.externalUserId !== next.externalUserId) {
+    return false;
+  }
+  if (
+    previous.catalogVersion !== undefined &&
+    next.catalogVersion !== undefined &&
+    previous.catalogVersion !== next.catalogVersion
+  ) {
+    return true;
+  }
+  if (
+    previous.syncedAt !== undefined &&
+    next.syncedAt !== undefined &&
+    previous.syncedAt !== next.syncedAt
+  ) {
+    return true;
+  }
+  if (previous.groups.length !== next.groups.length) return true;
+  for (let i = 0; i < next.groups.length; i += 1) {
+    const prevGroup = previous.groups[i];
+    const nextGroup = next.groups[i];
+    if (
+      !prevGroup ||
+      !nextGroup ||
+      prevGroup.group !== nextGroup.group ||
+      prevGroup.status !== nextGroup.status ||
+      prevGroup.modelCount !== nextGroup.modelCount ||
+      prevGroup.credentialVersion !== nextGroup.credentialVersion
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** 页面只保留一个积分刷新计时器。手动同步、查询和即时刷新共享账号缓存。 */
 function useAutomaticCreditsRefresh(
   client: QueryClient,
@@ -244,6 +285,7 @@ function useAutomaticCreditsRefresh(
       try {
         if (syncing) await syncing;
         else {
+          let catalogChanged = false;
           await client.fetchQuery({
             queryKey: key,
             staleTime: 0,
@@ -266,9 +308,11 @@ function useAutomaticCreditsRefresh(
                   }
                   if (account.status === 'active' && account.credits === undefined) {
                     failed = true;
+                    catalogChanged = hasAccountCatalogChanged(previous, account);
                     return { ...account, credits: previous.credits };
                   }
                 }
+                catalogChanged = hasAccountCatalogChanged(previous, account);
                 return account;
               } catch (error) {
                 failed = true;
@@ -283,6 +327,12 @@ function useAutomaticCreditsRefresh(
               }
             },
           });
+          if (catalogChanged && current()) {
+            void client.invalidateQueries({
+              queryKey: [...modelCatalogQueryKey, userId],
+              refetchType: 'active',
+            });
+          }
         }
       } catch {
         failed = true;

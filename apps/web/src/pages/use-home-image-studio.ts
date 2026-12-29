@@ -153,15 +153,26 @@ export function modelSelectionKey(model: Pick<ModelEntry, 'id' | 'credentialId'>
   return `${model.credentialId ?? ''}\u0000${model.id}`;
 }
 
-/** 按媒体类型筛选可用模型，按推荐置顶 → 分组 → 名称排序（与画布选模规则一致）。 */
+function isMaintenanceModel(model: Pick<ModelEntry, 'maintenance' | 'unavailableReason'>): boolean {
+  return Boolean(model.maintenance || model.unavailableReason === 'model_maintenance');
+}
+
+/** 按媒体类型筛选可用模型，按推荐置顶 → 分组 → 名称排序（与画布选模规则一致），维护中模型保留可见并排在末尾。 */
 export function sortModelsByMediaType(
   models: readonly ModelEntry[],
   mediaType: 'text' | 'image' | 'video',
 ): ModelEntry[] {
   return models
-    .filter((model) => model.mediaTypes.includes(mediaType) && model.availability !== 'unavailable')
+    .filter(
+      (model) =>
+        model.mediaTypes.includes(mediaType) &&
+        (model.availability !== 'unavailable' || isMaintenanceModel(model)),
+    )
     .slice()
     .sort((a, b) => {
+      const aMaint = isMaintenanceModel(a) ? 1 : 0;
+      const bMaint = isMaintenanceModel(b) ? 1 : 0;
+      if (aMaint !== bMaint) return aMaint - bMaint;
       const aRec = a.recommended === true ? 0 : 1;
       const bRec = b.recommended === true ? 0 : 1;
       if (aRec !== bRec) return aRec - bRec;
@@ -440,7 +451,7 @@ export function useHomeImageStudio({
       const matched = models.find((item) => modelSelectionKey(item) === selectedKeyState);
       if (matched) return matched;
     }
-    return models[0] ?? null;
+    return models.find((item) => !isMaintenanceModel(item)) ?? models[0] ?? null;
   }, [models, selectedKeyState]);
 
   const selectedModelKey = selectedModel ? modelSelectionKey(selectedModel) : undefined;
@@ -472,7 +483,7 @@ export function useHomeImageStudio({
       const matched = videoModels.find((item) => modelSelectionKey(item) === selectedVideoKeyState);
       if (matched) return matched;
     }
-    return videoModels[0] ?? null;
+    return videoModels.find((item) => !isMaintenanceModel(item)) ?? videoModels[0] ?? null;
   }, [selectedVideoKeyState, videoModels]);
 
   const selectedVideoModelKey = selectedVideoModel
@@ -504,7 +515,7 @@ export function useHomeImageStudio({
       const matched = textModels.find((item) => modelSelectionKey(item) === selectedTextKeyState);
       if (matched) return matched;
     }
-    return textModels[0] ?? null;
+    return textModels.find((item) => !isMaintenanceModel(item)) ?? textModels[0] ?? null;
   }, [selectedTextKeyState, textModels]);
 
   const selectedTextModelKey = selectedTextModel ? modelSelectionKey(selectedTextModel) : undefined;
@@ -832,6 +843,10 @@ export function useHomeImageStudio({
         setSubmitError('请先选择一个可用的图片模型（或前往设置配置模型连接）');
         return false;
       }
+      if (isMaintenanceModel(selectedModel)) {
+        setSubmitError('该模型正在维护中，请切换其他模型');
+        return false;
+      }
       const finalPrompt = [prompt.trim(), styleLabel?.trim()].filter(Boolean).join('，');
       if (!finalPrompt) {
         setSubmitError('请输入画面提示词后再生成');
@@ -1039,6 +1054,10 @@ export function useHomeImageStudio({
       }
       if (!selectedVideoModel) {
         setSubmitError('请先选择一个可用的视频模型（或前往设置配置模型连接）');
+        return false;
+      }
+      if (isMaintenanceModel(selectedVideoModel)) {
+        setSubmitError('该模型正在维护中，请切换其他模型');
         return false;
       }
       const trimmedPrompt = prompt.trim();

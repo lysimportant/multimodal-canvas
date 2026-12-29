@@ -433,4 +433,31 @@ describe('NodeQuickEditor model search & recommended pinning', () => {
     expect(popup).toBeInTheDocument();
     expect(popup?.querySelector('.node-parameter-two-col')).toBeInTheDocument();
   });
+
+  it('维护中模型保留可见、展示维护中徽标且禁用选择', () => {
+    const models: ModelEntry[] = [
+      ...sampleModels,
+      {
+        id: 'maint-video',
+        name: 'maint-video',
+        mediaTypes: ['video'],
+        credentialId: credA,
+        group: '灵动分组',
+        available: false,
+        unavailableReason: 'model_maintenance',
+        maintenance: true,
+      },
+    ];
+    renderEditor(vi.fn(), models);
+
+    const trigger = screen.getByRole('combobox', { name: /模型：normal-a/ });
+    fireEvent.mouseDown(trigger);
+
+    const popup = document.querySelector('.node-parameter-options') as HTMLElement;
+    const optionEl = within(popup)
+      .getByText('maint-video')
+      .closest('.ant-select-item-option') as HTMLElement;
+    expect(optionEl).toHaveAttribute('aria-disabled', 'true');
+    expect(within(optionEl).getAllByText('维护中').length).toBeGreaterThanOrEqual(1);
+  });
 });

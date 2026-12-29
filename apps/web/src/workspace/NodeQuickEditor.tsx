@@ -266,6 +266,7 @@ export type QuickOption = MediaOption & {
   filterGroup?: string;
   trailingLabel?: string;
   recommended?: boolean;
+  maintenance?: boolean;
   pricingSummary?: ModelPricingSummary;
 };
 
@@ -2789,7 +2790,9 @@ export function NodeParameterSelect({
     : undefined;
   const hoveredPricing = hoveredOption?.pricingSummary;
   const selectionLabel = selected
-    ? [selected.label, selected.trailingLabel].filter(Boolean).join(' · ')
+    ? [selected.label, selected.maintenance ? '维护中' : undefined, selected.trailingLabel]
+        .filter(Boolean)
+        .join(' · ')
     : placeholder;
   const entries = options.map((option) => ({
     ...option,
@@ -3027,6 +3030,9 @@ export function NodeParameterSelect({
                         优先推荐
                       </span>
                     )}
+                    {hoveredOption.maintenance && (
+                      <span className="node-parameter-maintenance-badge">维护中</span>
+                    )}
                   </div>
                   <span className="node-parameter-price-mode">{hoveredPricing.billingMode}</span>
                 </div>
@@ -3059,11 +3065,15 @@ export function NodeParameterSelect({
         )}
         optionRender={(option) => (
           <span
-            className={
-              option.data.recommended
-                ? 'node-parameter-option node-parameter-option-recommended'
-                : 'node-parameter-option'
-            }
+            className={[
+              'node-parameter-option',
+              option.data.recommended && !option.data.maintenance
+                ? 'node-parameter-option-recommended'
+                : '',
+              option.data.maintenance ? 'node-parameter-option-maintenance' : '',
+            ]
+              .filter(Boolean)
+              .join(' ')}
             onMouseEnter={() => {
               const optionValue =
                 typeof option.data.value === 'string' ? option.data.value : undefined;
@@ -3079,6 +3089,9 @@ export function NodeParameterSelect({
                     <ThumbsUp size={10} aria-hidden="true" />
                     优先推荐
                   </span>
+                )}
+                {option.data.maintenance && (
+                  <span className="node-parameter-maintenance-badge">维护中</span>
                 )}
               </span>
               {showOptionValue && option.data.value !== option.data.label && (
@@ -3657,6 +3670,10 @@ function normalizeInferenceMap(value: Record<string, unknown>): MediaOption[] {
   }));
 }
 
+function isMaintenanceModel(model: Pick<ModelEntry, 'maintenance' | 'unavailableReason'>): boolean {
+  return Boolean(model.maintenance || model.unavailableReason === 'model_maintenance');
+}
+
 /** 按节点媒体类型展示目录，保留已保存但目录缺失的精确模型身份。 */
 function buildModelOptions(
   models: ModelEntry[],
@@ -3684,6 +3701,7 @@ function buildModelOptions(
       return left.name.localeCompare(right.name);
     });
   for (const model of recommendedModels) {
+    const maintenance = isMaintenanceModel(model);
     options.push({
       value: modelOptionValue({
         modelAlias: model.id,
@@ -3692,16 +3710,18 @@ function buildModelOptions(
       label: model.name,
       searchText: model.id,
       trailingLabel: model.group ?? model.credentialLabel,
-      description: model.group ?? model.credentialLabel,
+      description: maintenance ? '维护中' : (model.group ?? model.credentialLabel),
       groupLabel: '优先推荐',
       filterGroup: model.group ?? model.credentialLabel ?? '未知分组',
       recommended: true,
+      ...(maintenance ? { maintenance: true, disabled: true } : {}),
       ...(model.pricingSummary ? { pricingSummary: model.pricingSummary } : {}),
     });
   }
   const regularModels = visibleModels.filter((model) => !model.recommended);
   for (const group of groupModelsByCredential(regularModels)) {
     for (const model of group.models) {
+      const maintenance = isMaintenanceModel(model);
       options.push({
         value: modelOptionValue({
           modelAlias: model.id,
@@ -3712,6 +3732,7 @@ function buildModelOptions(
         trailingLabel: model.group ?? model.credentialLabel,
         groupLabel: group.label,
         filterGroup: group.label,
+        ...(maintenance ? { maintenance: true, disabled: true, description: '维护中' } : {}),
         ...(model.pricingSummary ? { pricingSummary: model.pricingSummary } : {}),
       });
     }

@@ -46,6 +46,8 @@
 		header @index Cache-Control no-cache
 		@share path /share /share/ /share/index.html
 		header @share Cache-Control no-cache
+		@version path /version.json
+		header @version Cache-Control "no-cache, no-store, must-revalidate"
 		file_server
 	}
 }

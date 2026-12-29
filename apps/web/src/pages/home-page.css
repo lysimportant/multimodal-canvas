@@ -3320,6 +3320,31 @@
   color: #fcd34d;
 }
 
+.mc-home-model-maintenance {
+  align-items: center;
+  background: rgb(239 68 68 / 12%);
+  border: 1px solid rgb(239 68 68 / 32%);
+  border-radius: 999px;
+  color: #b91c1c;
+  display: inline-flex;
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  padding: 0 5px;
+}
+
+:is([data-theme='dark'], [data-theme='midnight']) .mc-home-model-maintenance {
+  background: rgb(248 113 113 / 14%);
+  border-color: rgb(248 113 113 / 35%);
+  color: #fca5a5;
+}
+
+.mc-home-model-item.is-maintenance {
+  cursor: not-allowed;
+  opacity: 0.72;
+}
+
 .mc-home-model-item-meta {
   align-items: center;
   display: inline-flex;

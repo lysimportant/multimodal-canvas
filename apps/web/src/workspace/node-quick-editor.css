@@ -1247,6 +1247,35 @@
   color: #fcd34d;
 }
 
+.node-parameter-option-maintenance strong {
+  color: #b91c1c;
+}
+
+:is([data-theme='dark'], [data-theme='midnight']) .node-parameter-option-maintenance strong {
+  color: #fca5a5;
+}
+
+.node-parameter-maintenance-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.32);
+  color: #b91c1c;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+:is([data-theme='dark'], [data-theme='midnight']) .node-parameter-maintenance-badge {
+  background: rgba(248, 113, 113, 0.14);
+  border-color: rgba(248, 113, 113, 0.35);
+  color: #fca5a5;
+}
+
 .node-parameter-options.ant-select-dropdown {
   overflow: visible !important;
 }

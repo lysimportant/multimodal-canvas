@@ -27,6 +27,7 @@ import {
   type StoredAuthSession,
 } from './auth-client';
 import { recordOperationLog } from './operation-log';
+import { AppUpdatePrompt } from './startup/AppUpdatePrompt';
 import { RouteLoadBoundary, RouteLoading } from './startup/RouteFallback';
 import { SessionLoading } from './startup/SessionLoading';
 import { useWorkspacePreferences } from './state/workspace-preferences';
@@ -355,6 +356,7 @@ export function App() {
       <AntdApp component={false}>
         <AppQueryProvider>
           <ThemeExposure />
+          <AppUpdatePrompt />
           {route.id === 'share' ? (
             <RouteLoadBoundary>
               <PublicAssetSharePage

@@ -43,6 +43,8 @@ export class NewApiAccountService {
     string,
     { grantId: string; credits: number; fetchedAt: number }
   >();
+  private readonly catalogVersionState = new Map<string, { grantId: string; version: string }>();
+  private readonly catalogSyncs = new Map<string, Promise<void>>();
 
   get globalStore() {
     return new GlobalStoreAccount(this.options.prisma, this.options.keyring);
@@ -188,6 +190,7 @@ export class NewApiAccountService {
       { maxWait: 30_000, timeout: 30_000 },
     );
     this.creditsCache.delete(identity.userId);
+    this.catalogVersionState.delete(identity.userId);
     try {
       await this.synchronize(identity.userId);
     } catch (error) {
@@ -310,10 +313,28 @@ export class NewApiAccountService {
     const upstream = new Set(state.groups.filter((group) => group !== '神秘分组'));
     const local = await this.options.prisma.newApiGroupBinding.findMany({
       where: { identityId: identity.id, group: { not: '神秘分组' }, status: { not: 'removed' } },
-      select: { group: true },
+      select: { group: true, catalog: true },
     });
-    if (local.length === upstream.size && local.every(({ group }) => upstream.has(group)))
+    const knownVersion =
+      (this.catalogVersionState.get(userId)?.grantId === identity.grantId
+        ? this.catalogVersionState.get(userId)?.version
+        : undefined) ?? extractStoredCatalogVersion(local);
+    const versionChanged = Boolean(
+      state.catalog_version && knownVersion && knownVersion !== state.catalog_version,
+    );
+    if (
+      !versionChanged &&
+      local.length === upstream.size &&
+      local.every(({ group }) => upstream.has(group))
+    ) {
+      if (state.catalog_version) {
+        this.catalogVersionState.set(userId, {
+          grantId: identity.grantId,
+          version: state.catalog_version,
+        });
+      }
       return false;
+    }
     await this.synchronize(userId);
     return true;
   }
@@ -332,6 +353,12 @@ export class NewApiAccountService {
     if (state.user.id !== identity.externalUserId || state.grant_id !== identity.grantId)
       throw new NewApiAccountError('identity_changed', 'New API 账号已变化，请重新登录', 401);
     this.recordCredits(userId, identity.grantId, state.credits);
+    if (state.catalog_version) {
+      this.catalogVersionState.set(userId, {
+        grantId: identity.grantId,
+        version: state.catalog_version,
+      });
+    }
     if (!(await this.isSynchronizationCurrent(identity, synchronizedAt)))
       return this.status(userId);
     await this.persistVerifiedGrantExpiry(identity, state.expires_at, synchronizedAt);
@@ -878,17 +905,41 @@ export class NewApiAccountService {
     return this.options.client.startTopUpPayment(token, channel, body);
   }
 
+  private synchronizeCatalogIfNeeded(userId: string): Promise<void> {
+    const existing = this.catalogSyncs.get(userId);
+    if (existing) return existing;
+    const pending = this.synchronize(userId)
+      .then(() => undefined)
+      .finally(() => {
+        if (this.catalogSyncs.get(userId) === pending) this.catalogSyncs.delete(userId);
+      });
+    this.catalogSyncs.set(userId, pending);
+    return pending;
+  }
+
   /** 本人分组状态的公开投影；不返回 grant、Key、指纹、尾号或管理地址。 */
   async status(
     userId: string,
     options?: { refreshCredits?: boolean; forceRefreshCredits?: boolean },
   ) {
-    const identity = await this.identity(userId);
+    let identity = await this.identity(userId);
     let cached = this.creditsCache.get(userId);
     if (cached && cached.grantId !== identity.grantId) {
       this.creditsCache.delete(userId);
       cached = undefined;
     }
+    if (this.catalogVersionState.get(userId)?.grantId !== identity.grantId) {
+      this.catalogVersionState.delete(userId);
+    }
+    let groups = await this.options.prisma.newApiGroupBinding.findMany({
+      where: {
+        identityId: identity.id,
+        group: { not: '神秘分组' },
+        status: { not: 'removed' },
+      },
+      include: { credential: true, rotations: { where: { completedAt: null } } },
+      orderBy: { group: 'asc' },
+    });
     if (
       options?.refreshCredits &&
       identity.status === 'active' &&
@@ -902,20 +953,45 @@ export class NewApiAccountService {
         if (state.user.id === identity.externalUserId && state.grant_id === identity.grantId) {
           this.recordCredits(userId, identity.grantId, state.credits);
           cached = this.creditsCache.get(userId);
+          const upstreamGroups = new Set(state.groups.filter((group) => group !== '神秘分组'));
+          const groupsChanged =
+            identity.syncedAt !== null &&
+            (groups.length !== upstreamGroups.size ||
+              !groups.every((item) => upstreamGroups.has(item.group)));
+          const knownVersion =
+            this.catalogVersionState.get(userId)?.version ?? extractStoredCatalogVersion(groups);
+          const versionChanged = Boolean(
+            state.catalog_version && knownVersion && knownVersion !== state.catalog_version,
+          );
+          if (groupsChanged || versionChanged) {
+            try {
+              await this.synchronizeCatalogIfNeeded(userId);
+              identity = await this.identity(userId);
+              groups = await this.options.prisma.newApiGroupBinding.findMany({
+                where: {
+                  identityId: identity.id,
+                  group: { not: '神秘分组' },
+                  status: { not: 'removed' },
+                },
+                include: { credential: true, rotations: { where: { completedAt: null } } },
+                orderBy: { group: 'asc' },
+              });
+            } catch {
+              // 目录同步失败不阻塞积分展示，保留本地已验证分组状态。
+            }
+          } else if (state.catalog_version) {
+            this.catalogVersionState.set(userId, {
+              grantId: identity.grantId,
+              version: state.catalog_version,
+            });
+          }
         }
       } catch {
         // 积分仅作展示投影，上游瞬态不可用时回退最近一次同一授权的缓存值，不阻塞账号状态读取。
       }
     }
-    const groups = await this.options.prisma.newApiGroupBinding.findMany({
-      where: {
-        identityId: identity.id,
-        group: { not: '神秘分组' },
-        status: { not: 'removed' },
-      },
-      include: { credential: true, rotations: { where: { completedAt: null } } },
-      orderBy: { group: 'asc' },
-    });
+    const catalogVersion =
+      this.catalogVersionState.get(userId)?.version ?? extractStoredCatalogVersion(groups);
     const user = await this.options.prisma.user.findUniqueOrThrow({ where: { id: userId } });
     return {
       issuer: identity.issuer,
@@ -924,6 +1000,7 @@ export class NewApiAccountService {
       status: identity.status,
       syncedAt: identity.syncedAt?.toISOString(),
       error: identity.syncError ?? undefined,
+      ...(catalogVersion ? { catalogVersion } : {}),
       ...(cached && cached.grantId === identity.grantId ? { credits: cached.credits } : {}),
       groups: groups.map((group) => ({
         group: group.group,
@@ -934,9 +1011,9 @@ export class NewApiAccountService {
           group.upstreamTokenId &&
           group.credentialRevision &&
           (group.status === 'missing' ||
-            group.rotations.some((operation) => operation.kind === 'repair')),
+            (group.rotations ?? []).some((operation) => operation.kind === 'repair')),
         ),
-        repairPending: group.rotations.some((operation) => operation.kind === 'repair'),
+        repairPending: (group.rotations ?? []).some((operation) => operation.kind === 'repair'),
         status: group.status,
         error: group.error ?? undefined,
         modelCount: parseCatalog(group.catalog).length,
@@ -1018,6 +1095,9 @@ export class NewApiAccountService {
             ...(model.recommended ? { recommended: true } : {}),
             ...(typeof model.recommended_order === 'number'
               ? { recommendedOrder: model.recommended_order }
+              : {}),
+            ...(model.maintenance || model.unavailable_reason === 'model_maintenance'
+              ? { maintenance: true }
               : {}),
             ...(model.pricing_summary
               ? {
@@ -1131,6 +1211,8 @@ export class NewApiAccountService {
       if (!modelAlias || binding.credential!.version !== reference.credentialVersion)
         throw new NewApiAccountError('credential_changed', '分组凭据版本已变化，请重新选择', 409);
       const model = parseCatalog(binding.catalog).find((entry) => entry.id === modelAlias);
+      if (model?.maintenance || model?.unavailable_reason === 'model_maintenance')
+        throw new NewApiAccountError('model_maintenance', '该模型正在维护中，暂时无法生成', 503);
       const defaultContract =
         node.data.mediaType === 'video'
           ? (process.env.NEW_API_VIDEO_CONTRACT ?? 'newapi-video-v1')
@@ -1394,6 +1476,7 @@ export class NewApiAccountService {
   /** 撤销立即使本地会话和未发送执行失效；远端失败保留错误以便重试原撤销。 */
   async revoke(userId: string): Promise<void> {
     this.creditsCache.delete(userId);
+    this.catalogVersionState.delete(userId);
     const identity = await this.options.prisma.newApiIdentity.findUnique({ where: { userId } });
     if (
       !identity ||
@@ -1684,4 +1767,19 @@ function loginReturnPath(value: string | undefined, webUrl: string): string {
 function parseCatalog(value: unknown) {
   const parsed = accountCatalogSchema.safeParse(value);
   return parsed.success ? parsed.data.models : [];
+}
+
+/** 仅当全部已同步分组记录了相同的上游目录版本时返回该版本。 */
+function extractStoredCatalogVersion(
+  groups: ReadonlyArray<{ catalog?: unknown }>,
+): string | undefined {
+  let shared: string | undefined;
+  for (const group of groups) {
+    const parsed = accountCatalogSchema.safeParse(group.catalog);
+    const version = parsed.success ? parsed.data.catalog_version : undefined;
+    if (!version) return undefined;
+    if (shared === undefined) shared = version;
+    else if (shared !== version) return undefined;
+  }
+  return shared;
 }

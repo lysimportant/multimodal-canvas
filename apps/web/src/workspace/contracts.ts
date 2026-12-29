@@ -74,6 +74,8 @@ export type ModelEntry = {
   recommended?: boolean;
   /** New API 推荐置顶顺序（越小越靠前）。 */
   recommendedOrder?: number;
+  /** New API 管理员标记的维护状态，展示为维护中且不可提交新请求。 */
+  maintenance?: boolean;
   /** New API 当前分组折后参考价摘要，供选模 Hover 展示。 */
   pricingSummary?: ModelPricingSummary;
 };
