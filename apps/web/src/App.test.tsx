@@ -4131,6 +4131,35 @@ describe('App 组件库迁移', () => {
     expect(view.canvas?.nodes[0]?.data.runStatus).toBe('succeeded');
   });
 
+  it('遗留空全能参考视频节点重试时直接拦截且不发送运行请求', async () => {
+    const emptyVideo: CanvasDocument['nodes'][number] = {
+      id: 'video-node',
+      type: 'video',
+      position: { x: 100, y: 100 },
+      data: {
+        label: '修改 视频生成节点 39',
+        mode: 'generate',
+        mediaType: 'video',
+        videoMode: 'omni_reference',
+        modelAlias: 'video-h3',
+      },
+    };
+    canvas = { revision: 1, nodes: [emptyVideo], edges: [] };
+    projectRuns = [videoRunRecord({ error: '生成超时，请重新提交' })];
+    await renderCanvas(1);
+    await waitFor(() => expect(view.canvas?.nodes[0]?.data.runStatus).toBe('failed'));
+
+    await expect(view.canvas!.onRetryNode('video-node')).rejects.toThrow(
+      '当前节点没有保存提示词或参考素材，请先补充提示词或参考图后再生成',
+    );
+    expect(
+      fetchMock.mock.calls.filter(
+        ([url, init]) =>
+          init?.method === 'POST' && String(url).endsWith('/v1/nodes/video-node/runs'),
+      ),
+    ).toHaveLength(0);
+  });
+
   it('状态未知的失败视频使用当前内容创建一次新 Run，内容不同时不弹确认', async () => {
     canvas = { revision: 1, nodes: [videoNode('video-node', 'video-h3')], edges: [] };
     projectRuns = [

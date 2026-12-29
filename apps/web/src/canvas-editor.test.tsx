@@ -2944,6 +2944,102 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     expect(within(childEditor).getByRole('combobox', { name: '生成模式：全能参考' })).toBeEnabled();
   });
 
+  it('视频新节点持久保存提示词与参考资源，失败重试仍带完整全能参考引用', async () => {
+    additionalModelFixtures = [
+      {
+        id: 'video-test-model',
+        name: '视频测试模型',
+        mediaTypes: ['video'],
+        group: 'default',
+        credentialId: modelCredentialId,
+      },
+    ];
+    const promptDocument = {
+      version: 1 as const,
+      blocks: [
+        { type: 'text' as const, text: '让角色 ' },
+        {
+          type: 'mention' as const,
+          mentionId: 'role-mention',
+          assetId: 'asset-reference',
+          assetVersion: 1,
+          label: 'reference.png',
+          mediaType: 'image' as const,
+          inline: true as const,
+        },
+        { type: 'text' as const, text: ' 缓慢转身' },
+      ],
+    };
+    const resourceRefs = [
+      {
+        id: 'attached:asset-reference',
+        assetId: 'asset-reference',
+        assetVersion: 1,
+        mediaType: 'image' as const,
+        name: '角色参考',
+        attached: true,
+      },
+    ];
+    const source: CanvasDocument['nodes'][number] = {
+      id: 'fork-omni-video',
+      type: 'video',
+      position: { x: 40, y: 40 },
+      data: {
+        label: '视频生成节点 39',
+        mediaType: 'video',
+        mode: 'generate',
+        modelAlias: 'video-test-model',
+        credentialId: modelCredentialId,
+        videoMode: 'omni_reference',
+        prompt: '让角色  缓慢转身',
+        promptDocument,
+        resourceRefs,
+        assetId: 'asset-fork-omni-video',
+        contentUrl: '/v1/assets/asset-fork-omni-video/versions/1/content',
+        mimeType: 'video/mp4',
+      },
+    };
+    canvas = { revision: 1, nodes: [source], edges: [] };
+    projectRuns = [createRestoredRun(source)];
+    defaultNodeRunOverride = { status: 'failed', error: '生成超时，请重新提交' };
+    const { user } = await renderCanvas();
+
+    await user.click(findNodeByLabel('视频生成节点 39')!);
+    const sourceEditor = await screen.findByRole('region', { name: /生成设置$/ });
+    await waitFor(() =>
+      expect(within(sourceEditor).getByRole('button', { name: '新节点' })).toBeEnabled(),
+    );
+    await user.click(within(sourceEditor).getByRole('button', { name: '新节点' }));
+
+    const child = await waitFor(() => {
+      const node = canvas.nodes.find((candidate) => candidate.id !== source.id);
+      expect(node).toBeDefined();
+      expect(nodeRunRequestCounts.get(node!.id)).toBe(1);
+      return node!;
+    });
+    expect(child.data.videoMode).toBe('omni_reference');
+    expect(child.data.promptDocument).toEqual(promptDocument);
+    expect(child.data.prompt).toBe('让角色  缓慢转身');
+    expect(child.data.resourceRefs).toEqual(resourceRefs);
+    expect(lastNodeRunBody(child.id).promptDocument).toEqual(promptDocument);
+
+    await waitFor(() => {
+      const childElement = findNodeByLabel(child.data.label);
+      expect(within(childElement!).getByRole('alert')).toHaveTextContent('生成超时，请重新提交');
+    });
+
+    defaultNodeRunOverride = undefined;
+    nodeRunOverrides.set(child.id, { status: 'succeeded' });
+    const childElement = findNodeByLabel(child.data.label)!;
+    await user.click(within(childElement).getByRole('button', { name: '重试生成' }));
+
+    await waitFor(() => expect(nodeRunRequestCounts.get(child.id)).toBe(2));
+    expect(lastNodeRunBody(child.id).promptDocument).toEqual(promptDocument);
+    expect(lastNodeRunBody(child.id).promptDocument).not.toBeUndefined();
+    expect(runPromptOf(child.id)).toContain('让角色');
+    expect(runPromptOf(child.id)).not.toBe(child.data.label);
+  });
+
   it('分组拖线可连接已有视频节点，重复连接不新增边，一次撤销保留原分组', async () => {
     const sources = [
       versionedSourceNode('drag-image', '组内图片', 'image', 7),

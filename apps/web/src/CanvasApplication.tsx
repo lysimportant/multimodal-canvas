@@ -100,6 +100,7 @@ import {
   type CanvasGroup,
   type MediaType,
   type NodeMode,
+  type NodeResourceRef,
   type PromptDocument,
   type PromptMention,
   type PromptSkill,
@@ -122,6 +123,7 @@ import {
   nodeResourceRefSchema,
   resolveImageOutputParameters,
   normalizeImageOutputParameters,
+  readMidjourneyOperation,
   midjourneyModelAction,
   CANVAS_NODE_CARD_GAP,
   CANVAS_NODE_VERTICAL_GAP,
@@ -7056,6 +7058,7 @@ function WorkspaceAppContent({
           };
           const extraEdges: FlowEdge[] = [];
 
+          let frameNode: AssetFlowNode | undefined;
           if (mediaType === 'image') {
             const imageEditSource = freezeImageEditSource(source);
             if (!imageEditSource) {
@@ -7064,8 +7067,73 @@ function WorkspaceAppContent({
             }
             extraData.imageEditSource = imageEditSource;
           } else if (mediaType === 'video') {
+            frameNode = findReadyFinalFrameImageNode(
+              source,
+              nodesRef.current,
+              runRecordsRef.current[source.id],
+            );
+            const sourceConnectedAssets = collectConnectedPromptAssets(
+              source.id,
+              nodesRef.current,
+              edgesRef.current,
+              assetsRef.current,
+            );
+            const sourcePromptDocument = projectConnectedPromptDocument(
+              {
+                prompt: source.data.prompt,
+                promptDocument: source.data.promptDocument,
+              },
+              sourceConnectedAssets,
+            );
             extraData.completionAction = 'none';
             extraData.videoMode = 'omni_reference';
+            if (sourcePromptDocument) {
+              extraData.promptDocument = structuredClone(sourcePromptDocument);
+              extraData.prompt = renderPromptDocument(sourcePromptDocument);
+            } else if (source.data.prompt !== undefined) {
+              extraData.prompt = source.data.prompt;
+            }
+            const mentionKeys = new Set<string>();
+            for (const block of sourcePromptDocument?.blocks ?? []) {
+              if (block.type === 'mention') {
+                mentionKeys.add(JSON.stringify([block.assetId, block.assetVersion]));
+              }
+            }
+            const seenRefKeys = new Set<string>();
+            const videoResourceRefs: NodeResourceRef[] = [];
+            for (const ref of source.data.resourceRefs ?? []) {
+              const key = JSON.stringify([ref.assetId, ref.assetVersion]);
+              if (ref.attached === true || mentionKeys.has(key)) {
+                videoResourceRefs.push(structuredClone(ref));
+                seenRefKeys.add(key);
+              }
+            }
+            if (source.data.videoMode === 'omni_reference') {
+              for (const input of sourceConnectedAssets) {
+                if (input.versionUnavailable || !input.sourceNodeId) continue;
+                if (frameNode && input.sourceNodeId === frameNode.id) continue;
+                const key = JSON.stringify([input.id, input.assetVersion]);
+                if (!seenRefKeys.has(key) && !mentionKeys.has(key)) {
+                  videoResourceRefs.push({
+                    id: createConnectedResourceReferenceId(input.sourceNodeId, input.id),
+                    assetId: input.id,
+                    mediaType: input.mediaType,
+                    name:
+                      input.referenceName ??
+                      input.sourceDisplayName ??
+                      defaultResourceDisplayName(input.name),
+                    ...(input.assetVersion !== undefined
+                      ? { assetVersion: input.assetVersion }
+                      : {}),
+                    attached: true,
+                  });
+                  seenRefKeys.add(key);
+                }
+              }
+            }
+            if (videoResourceRefs.length > 0) {
+              extraData.resourceRefs = videoResourceRefs;
+            }
           }
 
           const child = createGenerateNode(mediaType, position, extraData);
@@ -7105,11 +7173,6 @@ function WorkspaceAppContent({
               animated: true,
             });
           } else if (mediaType === 'video') {
-            const frameNode = findReadyFinalFrameImageNode(
-              source,
-              nodesRef.current,
-              runRecordsRef.current[source.id],
-            );
             if (frameNode) {
               const connection = buildConnectedGenerateNodeConnection(
                 {
@@ -7162,7 +7225,12 @@ function WorkspaceAppContent({
               ? { kind: 'error', message: `已创建新节点；${preferredModelNotice}` }
               : { kind: 'success', message: `已创建${child.data.label}并开始生成` },
           );
-          await runNode(child, 'sameNode', runPromptOverride, operation);
+          await runNode(
+            child,
+            'sameNode',
+            mediaType === 'video' ? undefined : runPromptOverride,
+            operation,
+          );
         } catch (error) {
           setNotice({
             kind: 'error',
@@ -7981,6 +8049,27 @@ function WorkspaceAppContent({
       const previousRun = runRecordsRef.current[nodeId];
       const node = nodesRef.current.find((candidate) => candidate.id === nodeId);
       if (!previousRun || !node) throw new Error('没有可重试的运行记录');
+      const hasSavedPrompt =
+        nodeHasPrompt(node.data) ||
+        (typeof node.data.parameters?.prompt === 'string' &&
+          node.data.parameters.prompt.trim().length > 0);
+      const hasConnectedInput = edgesRef.current.some((edge) => edge.target === node.id);
+      const hasAttachedResource = Boolean(node.data.resourceRefs?.some((ref) => ref.attached));
+      const isVideoUpscale =
+        node.data.mediaType === 'video' && isVideoUpscaleModel(node.data.modelAlias);
+      const isMidjourneyOp = Boolean(readMidjourneyOperation(node.data.parameters));
+      if (node.data.imageEditSource && !hasSavedPrompt) {
+        throw new Error('请先填写图片修改要求后再重试');
+      }
+      if (
+        !isVideoUpscale &&
+        !isMidjourneyOp &&
+        !hasSavedPrompt &&
+        !hasConnectedInput &&
+        !hasAttachedResource
+      ) {
+        throw new Error('当前节点没有保存提示词或参考素材，请先补充提示词或参考图后再生成');
+      }
 
       // 配置修改后不能继续复用旧 Run 的冻结绑定；重新走当前节点入口，
       // 让服务端基于最新画布、模型和凭据创建新的不可变快照。
