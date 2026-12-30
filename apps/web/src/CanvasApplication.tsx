@@ -168,7 +168,11 @@ import {
   uploadTransferProgress,
   UPLOAD_TIMEOUT_MS,
 } from './upload-utils';
-import { createUniqueNodeLabel } from './app-contract-utils';
+import {
+  createIncrementedNodeLabel,
+  createUniqueNodeLabel,
+  resolveCatalogCredentialIdForSelection,
+} from './app-contract-utils';
 import {
   getNextElevatedNodeZIndex,
   getNodePlacementRightOf,
@@ -1253,7 +1257,11 @@ function WorkspaceAppContent({
   const persistenceRef = useRef(new CanvasPersistence());
   /** NodeResizer 的连续 dimensions 事件属于同一条历史。 */
   const resizingNodeIdsRef = useRef(new Set<string>());
-  const clipboardRef = useRef<CanvasClipboard | null>(null);
+  const clipboardRef = useRef<{
+    clipboard: CanvasClipboard;
+    authUserId?: string;
+    credentialByNodeId: Map<string, string>;
+  } | null>(null);
   const [nodes, setNodes, applyNodesChange] = useNodesState<AssetFlowNode>([]);
   /** 画布外同步新增节点后下发给画布的聚焦请求；requestId 递增触发一次聚焦。 */
   const [revealNodesRequest, setRevealNodesRequest] = useState<{
@@ -3657,6 +3665,16 @@ function WorkspaceAppContent({
       const inheritedSelection = Boolean(
         overrideModelAlias || configuredSelection || previous?.modelAlias,
       );
+      if (selection?.modelAlias && !selection.credentialId) {
+        const resolvedCredentialId = resolveCatalogCredentialIdForSelection(
+          modelCatalog,
+          mediaType,
+          selection.modelAlias,
+        );
+        if (resolvedCredentialId) {
+          selection = { ...selection, credentialId: resolvedCredentialId };
+        }
+      }
       if (
         selection &&
         !modelCatalog.some(
@@ -3716,6 +3734,9 @@ function WorkspaceAppContent({
               ? { inferenceStrength: previous.inferenceStrength }
               : {}),
             ...(dataOverrides ?? {}),
+            ...(selection?.credentialId && !overrideCredentialId
+              ? { credentialId: selection.credentialId }
+              : {}),
             ...(mediaType === 'video'
               ? { videoMode: dataOverrides?.videoMode ?? ('omni_reference' as const) }
               : {}),
@@ -6138,17 +6159,50 @@ function WorkspaceAppContent({
   );
 
   const pasteClipboardIntoCanvas = useCallback(
-    (clipboard: CanvasClipboard, action: '粘贴节点' | '复制节点') => {
+    (
+      clipboard: CanvasClipboard,
+      action: '粘贴节点' | '复制节点',
+      preservedCredentials?: ReadonlyMap<string, string>,
+    ) => {
       if (clipboard.nodes.length === 0) return;
       const pasted = pasteCanvasClipboard(clipboard);
-      // 剪贴板不携带 URL，按当前项目资产恢复素材预览。
-      const hydratedNodes = pasted.nodes.map((node) => {
+      const occupiedLabels = new Set(nodesRef.current.map((candidate) => candidate.data.label));
+      // 剪贴板不携带 URL 或凭据；按当前项目资产恢复预览，并递增节点名称、保留/唯一补齐有效分组凭据。
+      const hydratedNodes = pasted.nodes.map((node, index) => {
+        const nextLabel = createIncrementedNodeLabel(node.data.label, occupiedLabels);
+        occupiedLabels.add(nextLabel);
+        const sourceNodeId = clipboard.nodes[index]?.id ?? '';
+        const preferredCredentialId = preservedCredentials?.get(sourceNodeId)?.trim();
+        let nextCredentialId = node.data.credentialId;
+        if (
+          preferredCredentialId &&
+          (modelCatalog.length === 0 ||
+            !node.data.modelAlias ||
+            resolveCatalogCredentialIdForSelection(
+              modelCatalog,
+              node.data.mediaType,
+              node.data.modelAlias,
+              preferredCredentialId,
+            ) === preferredCredentialId)
+        ) {
+          nextCredentialId = preferredCredentialId;
+        } else if (!nextCredentialId && node.data.modelAlias) {
+          nextCredentialId = resolveCatalogCredentialIdForSelection(
+            modelCatalog,
+            node.data.mediaType,
+            node.data.modelAlias,
+          );
+        }
         const assetId = node.data.assetId;
         const asset = assetId ? assets.find((candidate) => candidate.id === assetId) : undefined;
-        if (!asset) return node;
         return {
           ...node,
-          data: { ...node.data, contentUrl: asset.contentUrl, mimeType: asset.mimeType },
+          data: {
+            ...node.data,
+            label: nextLabel,
+            ...(nextCredentialId ? { credentialId: nextCredentialId } : {}),
+            ...(asset ? { contentUrl: asset.contentUrl, mimeType: asset.mimeType } : {}),
+          },
         };
       });
       rememberHistory();
@@ -6160,26 +6214,28 @@ function WorkspaceAppContent({
         nodeTypes: hydratedNodes.map((node) => node.data.mediaType),
         count: hydratedNodes.length,
       });
-      setNodes((current) => {
-        const next = [...current.map((node) => ({ ...node, selected: false })), ...hydratedNodes];
-        // 整组复制会重建组与成员 ID；只复制部分成员时剪贴板不携带悬空归属。
-        const pastedGroups = pasted.groups ?? [];
-        if (pastedGroups.length > 0) {
-          setGroups((currentGroups) =>
-            normalizeCanvasGroups(
-              [...currentGroups, ...pastedGroups],
-              next.map((node) => node.id),
-            ),
-          );
-        }
-        return next;
-      });
+      const nextNodes = [
+        ...nodesRef.current.map((node) => (node.selected ? { ...node, selected: false } : node)),
+        ...hydratedNodes,
+      ];
+      nodesRef.current = nextNodes;
+      setNodes(nextNodes);
+      // 整组复制会重建组与成员 ID；只复制部分成员时剪贴板不携带悬空归属。
+      const pastedGroups = pasted.groups ?? [];
+      if (pastedGroups.length > 0) {
+        setGroups((currentGroups) =>
+          normalizeCanvasGroups(
+            [...currentGroups, ...pastedGroups],
+            nextNodes.map((node) => node.id),
+          ),
+        );
+      }
       setEdges((current) => [...current, ...pasted.edges]);
       setSelectedGroupId(null);
       setSelectedNodeId(hydratedNodes[0]?.id ?? null);
       canvasDirtyRef.current = true;
     },
-    [assets, authUser?.id, initialProject.id, rememberHistory, setEdges, setNodes],
+    [assets, authUser?.id, initialProject.id, modelCatalog, rememberHistory, setEdges, setNodes],
   );
 
   const duplicateCanvasNode = useCallback(
@@ -6188,6 +6244,10 @@ function WorkspaceAppContent({
       const node = currentNodes.find((candidate) => candidate.id === nodeId);
       if (!node) return;
       const nodeIds = new Set(currentNodes.map((candidate) => candidate.id));
+      const preservedCredentials = new Map<string, string>();
+      if (typeof node.data.credentialId === 'string' && node.data.credentialId.trim()) {
+        preservedCredentials.set(node.id, node.data.credentialId.trim());
+      }
       // 画布内复制可引用原来源节点，系统剪贴板仍只携带选区内的边。
       const incomingEdges = edgesRef.current
         .filter(
@@ -6195,7 +6255,11 @@ function WorkspaceAppContent({
         )
         .map((edge) => ({ ...edge, selected: false }));
       const clipboard = copyCanvasSelection([node], [], nodeId);
-      pasteClipboardIntoCanvas({ ...clipboard, edges: incomingEdges }, '复制节点');
+      pasteClipboardIntoCanvas(
+        { ...clipboard, edges: incomingEdges },
+        '复制节点',
+        preservedCredentials,
+      );
     },
     [pasteClipboardIntoCanvas],
   );
@@ -6265,20 +6329,33 @@ function WorkspaceAppContent({
       }
       if (command && key === 'c') {
         const selectedGroup = groupsRef.current.find((group) => group.id === selectedGroupId);
+        const sourceNodes = selectedGroup
+          ? nodesRef.current.map((node) => ({
+              ...node,
+              selected: selectedGroup.nodeIds.includes(node.id),
+            }))
+          : nodesRef.current;
         const clipboard = copyCanvasSelection(
-          selectedGroup
-            ? nodesRef.current.map((node) => ({
-                ...node,
-                selected: selectedGroup.nodeIds.includes(node.id),
-              }))
-            : nodesRef.current,
+          sourceNodes,
           edgesRef.current,
           selectedNode?.id,
           groupsRef.current,
         );
         if (clipboard.nodes.length === 0) return;
         event.preventDefault();
-        clipboardRef.current = clipboard;
+        const credentialByNodeId = new Map<string, string>();
+        const sourceNodeById = new Map(sourceNodes.map((node) => [node.id, node]));
+        for (const copiedNode of clipboard.nodes) {
+          const originalCred = sourceNodeById.get(copiedNode.id)?.data.credentialId;
+          if (typeof originalCred === 'string' && originalCred.trim()) {
+            credentialByNodeId.set(copiedNode.id, originalCred.trim());
+          }
+        }
+        clipboardRef.current = {
+          clipboard,
+          authUserId: authUser?.id,
+          credentialByNodeId,
+        };
         const writeText = window.navigator.clipboard?.writeText;
         if (writeText) {
           void writeText
@@ -6290,7 +6367,8 @@ function WorkspaceAppContent({
       if (command && key === 'v') {
         event.preventDefault();
         void (async () => {
-          let clipboard = clipboardRef.current;
+          const saved = clipboardRef.current;
+          let clipboard = saved?.clipboard ?? null;
           const readText = window.navigator.clipboard?.readText;
           if (readText) {
             try {
@@ -6300,7 +6378,17 @@ function WorkspaceAppContent({
               // Browser clipboard permissions are optional; use the in-memory fallback.
             }
           }
-          if (clipboard) pasteClipboardIntoCanvas(clipboard, '粘贴节点');
+          if (!clipboard) return;
+          const matchesSaved =
+            Boolean(saved) &&
+            saved!.authUserId === authUser?.id &&
+            saved!.clipboard.nodes.length === clipboard.nodes.length &&
+            saved!.clipboard.nodes.every((node, index) => node.id === clipboard!.nodes[index]?.id);
+          pasteClipboardIntoCanvas(
+            clipboard,
+            '粘贴节点',
+            matchesSaved ? saved!.credentialByNodeId : undefined,
+          );
         })();
         return;
       }
@@ -6310,6 +6398,7 @@ function WorkspaceAppContent({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
+    authUser?.id,
     deleteCanvasSelection,
     pasteClipboardIntoCanvas,
     redoCanvas,
@@ -7352,6 +7441,13 @@ function WorkspaceAppContent({
             : target.data.mediaType === 'image'
               ? normalizeImageOutputParameters(target.data.parameters ?? {}, target.data.modelAlias)
               : (target.data.parameters ?? {});
+          const effectiveCredentialId =
+            target.data.credentialId ||
+            resolveCatalogCredentialIdForSelection(
+              modelCatalogRef.current,
+              target.data.mediaType,
+              target.data.modelAlias,
+            );
           return {
             path: `/v1/nodes/${target.id}/runs`,
             body: {
@@ -7359,7 +7455,7 @@ function WorkspaceAppContent({
               ...(target.data.modelAlias
                 ? {
                     modelAlias: target.data.modelAlias,
-                    ...(target.data.credentialId ? { credentialId: target.data.credentialId } : {}),
+                    ...(effectiveCredentialId ? { credentialId: effectiveCredentialId } : {}),
                   }
                 : {}),
               parameters: {

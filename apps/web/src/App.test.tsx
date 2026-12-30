@@ -6196,3 +6196,129 @@ describe('App 运行受理后的结果解绑', () => {
     });
   });
 });
+
+describe('复制节点与分叉分组凭据保留', () => {
+  it('复制视频生成节点 32 连续递增为 33、34，保留原分组 credentialId 并可直接提交生成', async () => {
+    const source: CanvasDocument['nodes'][number] = {
+      ...videoNode('video-32', 'seedance-2.5-official'),
+      data: {
+        ...videoNode('video-32', 'seedance-2.5-official').data,
+        label: '视频生成节点 32',
+        credentialId: 'cred-a',
+        prompt: '原镜头提示词',
+        assetId: 'asset-video-32',
+        contentUrl: '/v1/assets/asset-video-32/content',
+      },
+    };
+    canvas = { revision: 1, nodes: [source], edges: [] };
+    const baseApi = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+        'http://localhost:3000',
+      );
+      if (url.pathname === '/v1/models') {
+        return json({
+          models: [
+            {
+              id: 'seedance-2.5-official',
+              name: 'seedance-2.5-official',
+              mediaTypes: ['video'],
+              credentialId: 'cred-a',
+              group: '视频分组A',
+            },
+            {
+              id: 'seedance-2.5-official',
+              name: 'seedance-2.5-official',
+              mediaTypes: ['video'],
+              credentialId: 'cred-b',
+              group: '视频分组B',
+            },
+          ],
+        });
+      }
+      return baseApi(input, init);
+    });
+    await renderCanvas(0);
+    await waitFor(() => expect(view.canvas!.nodes).toHaveLength(1));
+
+    act(() => {
+      view.canvas!.onDuplicateNode!('video-32');
+      view.canvas!.onDuplicateNode!('video-32');
+    });
+
+    await waitFor(() => expect(view.canvas!.nodes).toHaveLength(3));
+    const copied33 = view.canvas!.nodes.find((node) => node.data.label === '视频生成节点 33');
+    const copied34 = view.canvas!.nodes.find((node) => node.data.label === '视频生成节点 34');
+    expect(copied33?.data.credentialId).toBe('cred-a');
+    expect(copied34?.data.credentialId).toBe('cred-a');
+
+    await act(async () => view.canvas!.onRunNode(copied33!, 'sameNode'));
+    const runPost = fetchMock.mock.calls.find(
+      ([url, init]) =>
+        init?.method === 'POST' && String(url).includes(`/v1/nodes/${copied33!.id}/runs`),
+    );
+    expect(runPost).toBeDefined();
+    expect(JSON.parse(String(runPost![1]!.body))).toMatchObject({
+      modelAlias: 'seedance-2.5-official',
+      credentialId: 'cred-a',
+    });
+  });
+
+  it('历史节点缺少 credentialId 时，分叉新节点在目录唯一匹配下自动补齐分组凭据', async () => {
+    const legacy: CanvasDocument['nodes'][number] = {
+      ...videoNode('legacy-video', 'unique-video'),
+      data: {
+        ...videoNode('legacy-video', 'unique-video').data,
+        label: '视频生成节点 10',
+        prompt: '旧节点提示词',
+        assetId: 'asset-legacy-video',
+        contentUrl: '/v1/assets/asset-legacy-video/content',
+      },
+    };
+    canvas = { revision: 1, nodes: [legacy], edges: [] };
+    projectRuns = [
+      videoRunRecord({
+        id: 'run-legacy-video',
+        targetNodeId: 'legacy-video',
+        modelAlias: 'unique-video',
+        status: 'succeeded',
+        error: undefined,
+      }),
+    ];
+    const baseApi = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+        'http://localhost:3000',
+      );
+      if (url.pathname === '/v1/models') {
+        return json({
+          models: [
+            {
+              id: 'unique-video',
+              name: 'unique-video',
+              mediaTypes: ['video'],
+              credentialId: 'cred-unique',
+              group: '唯一视频分组',
+            },
+          ],
+        });
+      }
+      return baseApi(input, init);
+    });
+    await renderCanvas(0);
+    await waitFor(() =>
+      expect(view.canvas!.nodes.find((node) => node.id === 'legacy-video')).toBeDefined(),
+    );
+    await act(async () =>
+      view.canvas!.onRunNode(
+        view.canvas!.nodes.find((node) => node.id === 'legacy-video')!,
+        'newNode',
+      ),
+    );
+    const child = view.canvas!.nodes.find((node) => node.id !== 'legacy-video');
+    expect(child?.data.modelAlias).toBe('unique-video');
+    expect(child?.data.credentialId).toBe('cred-unique');
+  });
+});
