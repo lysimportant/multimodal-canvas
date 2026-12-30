@@ -49,11 +49,21 @@ export type ModelPricingSummary = {
   note?: string;
 };
 
+/** New API 最近 1 小时模型运行指标快照。 */
+export type ModelMetrics1h = {
+  windowHours: number;
+  requestCount: number;
+  successRate: number;
+  avgLatencyMs: number;
+};
+
 export type ModelEntry = {
   id: string;
   /** New API 的原始分组标识；同名模型按此字段区分。 */
   group?: string;
   name: string;
+  /** 模型简介（来自 New API 模型目录 description）。 */
+  description?: string;
   mediaTypes: MediaType[];
   /** Models directory provider identifier, for example GlobalStore Model Center. */
   provider?: string;
@@ -76,6 +86,8 @@ export type ModelEntry = {
   recommendedOrder?: number;
   /** New API 管理员标记的维护状态，展示为维护中且不可提交新请求。 */
   maintenance?: boolean;
+  /** New API 最近 1 小时模型运行指标（请求数、成功率、平均耗时）。 */
+  metrics1h?: ModelMetrics1h;
   /** New API 当前分组折后参考价摘要，供选模 Hover 展示。 */
   pricingSummary?: ModelPricingSummary;
 };

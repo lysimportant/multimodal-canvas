@@ -14,7 +14,9 @@ const createNames = ['文字', '图片', '音频', '视频'].map((name) => `新�
 const uploadName = '上传资产';
 /** 手机平铺两组动作；桌面仅收纳节点动作。 */
 const nodeNames = ['新建分组', '整理画布节点', '清空', '画布撤销', '画布重做'];
-const systemNames = ['搜索', '自动适配缩放'];
+const hideEdgesName = '隐藏连线';
+const focusEdgeEffectName = '连线特效：仅聚焦节点（点击关闭）';
+const systemNames = [hideEdgesName, focusEdgeEffectName, '搜索', '自动适配缩放'];
 const actionNames = [...nodeNames, ...systemNames];
 const desktopNames = [...createNames, uploadName, '节点工具', ...systemNames];
 const removedTools = /鼠标选择模式|平移与框选|取消框选|短视频复刻/;
@@ -77,6 +79,28 @@ async function expectNoHorizontalOverflow(container: Locator) {
   await expect
     .poll(() => container.evaluate((element) => element.scrollWidth - element.clientWidth))
     .toBeLessThanOrEqual(1);
+}
+
+async function expectDefaultEdgeTools(container: Locator) {
+  const system = container.getByRole('group', { name: '系统组', exact: true });
+  const visibility = system.getByRole('button', { name: hideEdgesName, exact: true });
+  const effect = system.getByRole('button', { name: focusEdgeEffectName, exact: true });
+  await expect(visibility).toBeEnabled();
+  await expect(visibility).toHaveAttribute('aria-pressed', 'false');
+  await expect(effect).toBeEnabled();
+  await expect(effect).toHaveAttribute('aria-pressed', 'true');
+}
+
+/** 透明提示气泡也计入 scrollWidth，按按钮的实际边界检查胶囊。 */
+async function expectCapsuleButtonsContained(capsule: Locator) {
+  const contained = await capsule.evaluate((element) => {
+    const bounds = element.getBoundingClientRect();
+    return [...element.querySelectorAll('button')].every((button) => {
+      const rect = button.getBoundingClientRect();
+      return rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1;
+    });
+  });
+  expect(contained, '按钮不得溢出胶囊边界').toBe(true);
 }
 
 /** 读取真实布局矩形，避免仅凭 CSS 字符串判断手机定位。 */
@@ -147,15 +171,22 @@ async function expectClosedPhoneTools(page: Page) {
   await expect(arrow).toHaveAttribute('aria-expanded', 'false');
   await expect(page.getByRole('dialog', { name: '更多画布工具', exact: true })).toBeHidden();
   await expect(capsule).toBeInViewport({ ratio: 1 });
-  // 透明提示气泡也计入 scrollWidth；胶囊按可见按钮边界检查，页面仍检查真实横向溢出。
-  const contained = await capsule.evaluate((element) => {
-    const bounds = element.getBoundingClientRect();
-    return [...element.querySelectorAll('button')].every((button) => {
-      const rect = button.getBoundingClientRect();
-      return rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1;
-    });
-  });
-  expect(contained, '六个按钮不得溢出胶囊边界').toBe(true);
+  await expectCapsuleButtonsContained(capsule);
+  await expectNoHorizontalOverflow(page.locator('html'));
+}
+
+async function expectClosedDesktopTools(page: Page) {
+  const capsule = page.locator('.canvas-node-tools');
+  await expect(capsule.locator('button:visible')).toHaveCount(desktopNames.length);
+  await expect(capsule.getByRole('button', { name: removedTools })).toHaveCount(0);
+  for (const name of desktopNames) {
+    const action = capsule.getByRole('button', { name, exact: true });
+    await expect(action).toBeVisible();
+    await expect(action).toBeInViewport({ ratio: 1 });
+  }
+  await expectDefaultEdgeTools(capsule);
+  await expect(capsule).toBeInViewport({ ratio: 1 });
+  await expectCapsuleButtonsContained(capsule);
   await expectNoHorizontalOverflow(page.locator('html'));
 }
 
@@ -214,6 +245,7 @@ for (const viewport of phoneViewports) {
         await expect(action).toBeVisible();
         await expect(action).toBeInViewport({ ratio: 1 });
       }
+      await expectDefaultEdgeTools(popup);
       for (const name of createNames) {
         await expect(
           page.getByRole('group', { name: '创建节点', exact: true }).getByRole('button', {
@@ -252,18 +284,22 @@ for (const layout of ['手机', '桌面']) {
     await expect(create.getByRole('button', { name: uploadName, exact: true })).toHaveCount(0);
     await expect(upload).toHaveCount(1);
     await expect(upload).toBeInViewport({ ratio: 1 });
-    if (!mobile) {
+    const activateUpload = async () => {
+      if (mobile) return upload.click();
       await create.getByRole('button', { name: '新建视频生成节点', exact: true }).focus();
       await page.keyboard.press('Tab');
       await expect(upload).toBeFocused();
-    }
-    const [chooser] = await Promise.all([
-      page.waitForEvent('filechooser'),
-      mobile ? upload.click() : page.keyboard.press('Enter'),
-    ]);
-    expect(await chooser.element().evaluate((input) => !!input.closest('.resource-panel'))).toBe(
-      true,
-    );
+      await page.keyboard.press('Enter');
+    };
+    // 在键盘导航前订阅，给浏览器时间开启原生文件选择器事件拦截。
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser'), activateUpload()]);
+    expect(
+      await chooser
+        .element()
+        .evaluate(
+          (input) => input instanceof HTMLInputElement && !!input.closest('.resource-panel'),
+        ),
+    ).toBe(true);
     expect(chooser.isMultiple()).toBe(true);
     await expect(trigger).toHaveAttribute('aria-expanded', 'false');
     expect(workspace.counts().canvasWrites).toBe(writes);
@@ -431,7 +467,6 @@ test('桌面节点工具向上展开为一排，跨间隔及清空子菜单不�
 });
 
 test('桌面收纳节点工具，600px 及以下折叠，跨断点后重新进入默认关闭', async ({ page }) => {
-  const capsule = page.locator('.canvas-node-tools');
   const arrow = page.getByRole('button', { name: '更多画布工具', exact: true });
   const popup = page.getByRole('dialog', { name: '更多画布工具', exact: true });
   await arrow.click();
@@ -439,11 +474,7 @@ test('桌面收纳节点工具，600px 及以下折叠，跨断点后重新进�
   await page.setViewportSize({ width: 1440, height: 900 });
   await expect(popup).toBeHidden();
   await expect(arrow).toBeHidden();
-  await expect(capsule.locator('button:visible')).toHaveCount(desktopNames.length);
-  await expect(capsule.getByRole('button', { name: removedTools })).toHaveCount(0);
-  for (const name of desktopNames) {
-    await expect(capsule.getByRole('button', { name, exact: true })).toBeVisible();
-  }
+  await expectClosedDesktopTools(page);
   await page.setViewportSize({ width: 600, height: 900 });
   await expectClosedPhoneTools(page);
   await arrow.click();
@@ -451,7 +482,7 @@ test('桌面收纳节点工具，600px 及以下折叠，跨断点后重新进�
   await page.setViewportSize({ width: 601, height: 900 });
   await expect(popup).toBeHidden();
   await expect(arrow).toBeHidden();
-  await expect(capsule.locator('button:visible')).toHaveCount(desktopNames.length);
+  await expectClosedDesktopTools(page);
   await page.setViewportSize(phoneViewports[1]);
   await expectClosedPhoneTools(page);
 });
@@ -480,13 +511,16 @@ test('桌面底栏节点工具、命令面板和节点复制文本互不干扰',
   await expect(panel).toBeHidden();
   await expect(trigger).toBeFocused();
 
-  await search.press('Enter');
   const palette = page.getByRole('dialog', { name: '命令面板' });
-  await expect(palette.getByRole('searchbox')).toBeFocused();
-  await expect(panel).toBeHidden();
-  await page.keyboard.press('Escape');
-  await expect(palette).toBeHidden();
-  await expect(search).toBeFocused();
+  // 在弹窗刚取得焦点时立即退出，同时覆盖首次打开和再次打开。
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await search.press('Enter');
+    await expect(palette.getByRole('searchbox')).toBeFocused();
+    await expect(panel).toBeHidden();
+    await page.keyboard.press('Escape');
+    await expect(palette).toBeHidden();
+    await expect(search).toBeFocused();
+  }
   await page.evaluate(() => {
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,

@@ -44,19 +44,34 @@ export function useNodeCompletionSound(): (runId: string) => void {
 
     const active: CompletionSoundSession = { context: null, notifiedRunIds: new Set() };
     session.current = active;
-    const unlock = () => {
+    const ensureContext = () => {
       try {
-        const context = (active.context ??= new AudioContextClass());
-        if (context.state !== 'running') void context.resume().catch(() => undefined);
+        return (active.context ??= new AudioContextClass());
       } catch {
-        // 音频不可用时保留画布原有完成反馈。
+        return null;
       }
+    };
+    let idleHandle: number | undefined;
+    const prewarm = () => {
+      idleHandle = undefined;
+      ensureContext();
+    };
+    if (typeof window.requestIdleCallback === 'function')
+      idleHandle = window.requestIdleCallback(prewarm);
+    const unlock = () => {
+      if (idleHandle !== undefined && typeof window.cancelIdleCallback === 'function')
+        window.cancelIdleCallback(idleHandle);
+      idleHandle = undefined;
+      const context = ensureContext();
+      if (context && context.state !== 'running') void context.resume().catch(() => undefined);
     };
     window.addEventListener('pointerup', unlock, true);
     window.addEventListener('keydown', unlock, true);
     return () => {
       window.removeEventListener('pointerup', unlock, true);
       window.removeEventListener('keydown', unlock, true);
+      if (idleHandle !== undefined && typeof window.cancelIdleCallback === 'function')
+        window.cancelIdleCallback(idleHandle);
       session.current = null;
       try {
         if (active.context && active.context.state !== 'closed')

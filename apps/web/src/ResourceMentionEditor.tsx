@@ -732,6 +732,8 @@ export function ResourceMentionEditor({
     }
 
     const promotedKeys = new Set(matchedEntries.map((entry) => entry.key));
+    const filteredNodeEntries = nodeEntries.filter((entry) => !promotedKeys.has(entry.key));
+    for (const entry of filteredNodeEntries) promotedKeys.add(entry.key);
     let frequentEntries: SearchEntry[] = [];
     if (
       mentionUsage?.size &&
@@ -775,8 +777,8 @@ export function ResourceMentionEditor({
     const remainingProjectEntries = projectFiltered.filter((entry) => !promotedKeys.has(entry.key));
     return {
       matchedEntries,
+      nodeEntries: filteredNodeEntries,
       frequentEntries,
-      nodeEntries: nodeEntries.filter((entry) => !promotedKeys.has(entry.key)),
       canvasEntries: canvasEntries.filter((entry) => !promotedKeys.has(entry.key)),
       projectEntries: projectPreview
         ? remainingProjectEntries.slice(0, 10)
@@ -804,8 +806,8 @@ export function ResourceMentionEditor({
   const searchEntries = useMemo(
     () => [
       ...searchSections.matchedEntries,
-      ...searchSections.frequentEntries,
       ...searchSections.nodeEntries,
+      ...searchSections.frequentEntries,
       ...searchSections.canvasEntries,
       ...searchSections.projectEntries,
     ],
@@ -1838,9 +1840,9 @@ export function ResourceMentionEditor({
     </UiButton>
   );
 
-  const frequentStartIndex = searchSections.matchedEntries.length;
-  const nodeStartIndex = frequentStartIndex + searchSections.frequentEntries.length;
-  const canvasStartIndex = nodeStartIndex + searchSections.nodeEntries.length;
+  const nodeStartIndex = searchSections.matchedEntries.length;
+  const frequentStartIndex = nodeStartIndex + searchSections.nodeEntries.length;
+  const canvasStartIndex = frequentStartIndex + searchSections.frequentEntries.length;
   const projectStartIndex = canvasStartIndex + searchSections.canvasEntries.length;
 
   const pickerContent = (
@@ -1922,19 +1924,6 @@ export function ResourceMentionEditor({
                   )}
                 </>
               )}
-              {searchSections.frequentEntries.length > 0 && (
-                <>
-                  <div
-                    className={`resource-mention-group-label${frequentStartIndex > 0 ? ' has-divider' : ''}`}
-                    role="presentation"
-                  >
-                    常用
-                  </div>
-                  {searchSections.frequentEntries.map((entry, index) =>
-                    renderSearchOption(entry, frequentStartIndex + index),
-                  )}
-                </>
-              )}
               {searchSections.nodeEntries.length > 0 && (
                 <>
                   <div
@@ -1945,6 +1934,19 @@ export function ResourceMentionEditor({
                   </div>
                   {searchSections.nodeEntries.map((entry, index) =>
                     renderSearchOption(entry, nodeStartIndex + index),
+                  )}
+                </>
+              )}
+              {searchSections.frequentEntries.length > 0 && (
+                <>
+                  <div
+                    className={`resource-mention-group-label${frequentStartIndex > 0 ? ' has-divider' : ''}`}
+                    role="presentation"
+                  >
+                    常用
+                  </div>
+                  {searchSections.frequentEntries.map((entry, index) =>
+                    renderSearchOption(entry, frequentStartIndex + index),
                   )}
                 </>
               )}
@@ -2072,7 +2074,7 @@ export function ResourceMentionEditor({
       onDrop={handleDrop}
     >
       <div
-        className="resource-mention-strip nodrag nopan"
+        className={`resource-mention-strip nodrag nopan${resourceOnlyMediaType ? ' is-resource-only' : ''}`}
         aria-label="引用资源"
         onPointerDown={(event) => event.stopPropagation()}
         onMouseDown={(event) => event.stopPropagation()}
@@ -2081,7 +2083,7 @@ export function ResourceMentionEditor({
         <Tooltip title="上传引用资源或从项目选择" placement="top">
           <UiButton
             type="button"
-            className="resource-mention-thumb resource-mention-thumb-add"
+            className={`resource-mention-thumb resource-mention-thumb-add${resourceOnlyMediaType ? ' resource-mention-action-pill' : ''}`}
             aria-label="上传引用资源"
             disabled={disabled || uploading}
             onClick={() => {
@@ -2091,6 +2093,11 @@ export function ResourceMentionEditor({
             }}
           >
             <Plus size={16} aria-hidden="true" />
+            {resourceOnlyMediaType && (
+              <span className="resource-mention-action-label">
+                上传 / 选库{mediaLabels[resourceOnlyMediaType]}
+              </span>
+            )}
           </UiButton>
         </Tooltip>
         {onReferencePickToggle && (
@@ -2106,13 +2113,20 @@ export function ResourceMentionEditor({
           >
             <UiButton
               type="button"
-              className="resource-mention-thumb resource-mention-thumb-add resource-mention-reference-pick"
+              className={`resource-mention-thumb resource-mention-thumb-add resource-mention-reference-pick${resourceOnlyMediaType ? ' resource-mention-action-pill' : ''}`}
               aria-label="添加参考资料"
               aria-pressed={referencePickActive}
               disabled={disabled}
               onClick={onReferencePickToggle}
             >
               <FolderPlus size={18} aria-hidden="true" />
+              {resourceOnlyMediaType && (
+                <span className="resource-mention-action-label">
+                  {referencePickActive
+                    ? '完成点选'
+                    : `点选画布${mediaLabels[resourceOnlyMediaType]}`}
+                </span>
+              )}
             </UiButton>
           </Tooltip>
         )}
@@ -2139,7 +2153,7 @@ export function ResourceMentionEditor({
           return (
             <div
               key={item.key}
-              className={`resource-mention-thumb${unavailableReason ? ' is-missing' : ''}${draggedResourceKey === item.key ? ' is-reordering' : ''}`}
+              className={`resource-mention-thumb${resourceOnlyMediaType ? ' is-resource-card' : ''}${unavailableReason ? ' is-missing' : ''}${draggedResourceKey === item.key ? ' is-reordering' : ''}`}
               role="article"
               aria-label={`参考资源 ${index + 1}：${item.name}`}
               aria-description={
@@ -2212,12 +2226,29 @@ export function ResourceMentionEditor({
                   setResourceNameError(null);
                 }}
               >
-                <MentionPreview
-                  asset={unavailableReason ? undefined : item.asset}
-                  mediaType={item.mediaType}
-                  allowFrozenThumbnail={item.allowFrozenThumbnail}
-                  thumbnail
-                />
+                {resourceOnlyMediaType ? (
+                  <>
+                    <span className="resource-mention-card-thumb">
+                      <MentionPreview
+                        asset={unavailableReason ? undefined : item.asset}
+                        mediaType={item.mediaType}
+                        allowFrozenThumbnail={item.allowFrozenThumbnail}
+                        thumbnail
+                      />
+                    </span>
+                    <span className="resource-mention-card-meta">
+                      <strong>{item.name}</strong>
+                      {item.assetVersion !== undefined && <small>v{item.assetVersion}</small>}
+                    </span>
+                  </>
+                ) : (
+                  <MentionPreview
+                    asset={unavailableReason ? undefined : item.asset}
+                    mediaType={item.mediaType}
+                    allowFrozenThumbnail={item.allowFrozenThumbnail}
+                    thumbnail
+                  />
+                )}
               </UiButton>
               <span className="resource-mention-thumb-order" aria-label={`引用顺序 ${order}`}>
                 {order}

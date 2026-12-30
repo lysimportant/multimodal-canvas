@@ -47,14 +47,10 @@ import {
   readAuthSession,
   subscribeAuthSession,
 } from '../auth-client';
-import {
-  downloadProjectExport,
-  nodeDownloadFilename,
-  type NodeDownloadContext,
-} from '../export-utils';
+import { nodeDownloadFilename, type NodeDownloadContext } from '../export-utils';
 import { isApiOriginUrl, resolveUploadUrl } from '../upload-utils';
 import { API_BASE_URL } from './contracts';
-import { fetchNodeAssetDownload } from './node-asset-download';
+import { downloadNodeAsset } from './node-asset-download';
 import {
   prepareVideoReplay,
   upstreamUnavailable,
@@ -1479,18 +1475,13 @@ export function AssetViewerDialog({
     setIsDownloading(true);
     setDownloadError(null);
     try {
-      const download =
-        asset.mediaType === 'video'
-          ? await fetchNodeAssetDownload(
-              asset,
-              abort.signal,
-              undefined,
-              downloadProgress.start(abort.signal),
-            )
-          : await fetchNodeAssetDownload(asset, abort.signal);
-      if (!abort.signal.aborted) {
-        downloadProjectExport(downloadNode ? { ...download, node: downloadNode } : download);
-      }
+      await downloadNodeAsset(asset, {
+        ...(downloadNode ? { node: downloadNode } : {}),
+        signal: abort.signal,
+        ...(asset.mediaType === 'video'
+          ? { onProgress: downloadProgress.start(abort.signal) }
+          : {}),
+      });
     } catch (reason) {
       if (!abort.signal.aborted) {
         setDownloadError(reason instanceof Error ? reason.message : '下载失败，请重试');
@@ -2229,7 +2220,8 @@ function MediaArtifactPreview({
           if (!enabled) return;
           if (
             canvasMedia &&
-            (!mediaClickPreviewEnabled || hasPreviewModifier(event) || (!press && event.detail > 0))
+            (hasPreviewModifier(event) ||
+              (!press && (!mediaClickPreviewEnabled || event.detail > 0)))
           )
             return;
           if (mouseClick) {

@@ -13,13 +13,17 @@ import { NodeHandleMotionProvider } from './node-handle-motion';
 export type CanvasEdgePathStyle = 'bezier' | 'smoothstep' | 'straight';
 /** 连接线动态特效；`none` 表示保留静态基础路径。 */
 export type CanvasEdgeEffect = 'meteor' | 'marching' | 'breathe' | 'none';
+/** 连线特效触发模式：`focus` 仅选中/聚焦节点时播放，`always` 始终播放，`off` 关闭特效。 */
+export type CanvasEdgeEffectMode = 'focus' | 'always' | 'off';
 
-/** 连接线外观偏好；由 `edgePathStyle` 与 `edgeEffect` 两个互相独立的字段组成。 */
+/** 连接线外观偏好；由 `edgePathStyle`、`edgeEffect` 与 `effectMode` 组成。 */
 export type CanvasEdgeAppearance = {
   /** 路径形态。 */
   pathStyle: CanvasEdgePathStyle;
   /** 动态特效。 */
   effect: CanvasEdgeEffect;
+  /** 特效触发时机；省略时按既有 `always` 行为兼容独立边渲染与单测。 */
+  effectMode?: CanvasEdgeEffectMode;
 };
 
 /** 连接线外观默认值：标准曲线 + 流星鎏光，升级后保持原来的观感。 */

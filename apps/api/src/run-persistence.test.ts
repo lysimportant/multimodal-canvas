@@ -33,6 +33,9 @@ function createPersistence() {
   const findRun = vi.fn<(args: unknown) => Promise<unknown>>(async () => undefined);
   const findProviderJob = vi.fn<(args: unknown) => Promise<unknown>>(async () => undefined);
   const prisma = {
+    $queryRaw: vi.fn<
+      (query: TemplateStringsArray, ...values: unknown[]) => Promise<Array<{ id: string }>>
+    >(async () => []),
     run: {
       upsert: vi.fn(async (args) => args.create),
       update: vi.fn(async (args) => args.data),
@@ -769,6 +772,68 @@ describe('PrismaRunPersistence', () => {
       orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }],
       take: 200,
     });
+  });
+
+  it('按项目查找节点最新候选，保留并列记录且只读取候选正文', async () => {
+    const { prisma, persistence } = createPersistence();
+    const projectId = runSnapshot.projectId;
+    const excludedId = databaseRunId('run_with_queue_copy');
+    const tiedId = databaseRunId('run_tied_candidate');
+    const createdAt = new Date(runSnapshot.submittedAt);
+    prisma.$queryRaw.mockResolvedValue([{ id: runId }, { id: tiedId }]);
+    prisma.run.findMany.mockResolvedValue(
+      [runId, tiedId].map((id) => ({
+        id,
+        status: 'FAILED',
+        snapshot: runSnapshot,
+        providerJobs: [],
+        attempt: 2,
+        createdAt,
+        updatedAt: createdAt,
+      })),
+    );
+
+    const candidates = await persistence.listLatestRunCandidatesByProject(projectId, [excludedId]);
+
+    expect(candidates?.map((record) => ({ id: record.id, status: record.status }))).toEqual([
+      { id: runId, status: 'failed' },
+      { id: tiedId, status: 'failed' },
+    ]);
+    const [query, ...values] = prisma.$queryRaw.mock.calls[0]!;
+    const sql = query.join('?');
+    expect(sql).toContain("PARTITION BY r.snapshot->>'targetNodeId'");
+    expect(sql).toContain('ORDER BY r."createdAt" DESC, r.attempt DESC');
+    expect(sql).toContain('r."projectId" = ?::uuid');
+    expect(sql).toContain("r.snapshot->>'projectId' = ?");
+    expect(sql).toContain(
+      "NOT (r.snapshot ? 'reversePrompt' OR r.snapshot ? 'promptOptimization')",
+    );
+    expect(sql).toContain('WHERE ranked.candidate_rank = 1');
+    expect(sql).not.toContain(projectId);
+    expect(sql).not.toContain(excludedId);
+    expect(values).toEqual([projectId, projectId, JSON.stringify([excludedId])]);
+    expect(prisma.run.findMany).toHaveBeenCalledExactlyOnceWith({
+      where: { projectId, id: { in: [runId, tiedId] } },
+      include: { providerJobs: { orderBy: { updatedAt: 'desc' }, take: 1 } },
+    });
+  });
+
+  it('没有候选时跳过正文查询，候选不可恢复时通知调用方回退', async () => {
+    const { prisma, persistence } = createPersistence();
+    await expect(
+      persistence.listLatestRunCandidatesByProject(runSnapshot.projectId, []),
+    ).resolves.toEqual([]);
+    expect(prisma.run.findMany).not.toHaveBeenCalled();
+
+    prisma.$queryRaw.mockResolvedValue([{ id: runId }]);
+    await expect(
+      persistence.listLatestRunCandidatesByProject(runSnapshot.projectId, []),
+    ).resolves.toBeUndefined();
+
+    prisma.run.findMany.mockResolvedValue([{ id: runId, snapshot: { targetNodeId: 'legacy' } }]);
+    await expect(
+      persistence.listLatestRunCandidatesByProject(runSnapshot.projectId, []),
+    ).resolves.toBeUndefined();
   });
 
   it('recognizes only PostgreSQL UUID-shaped identifiers', () => {

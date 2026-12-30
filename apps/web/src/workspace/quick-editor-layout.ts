@@ -36,6 +36,8 @@ type LayoutInput = {
   editorHeight: number;
   /** 已确定逻辑宽度经面板显示倍率换算的屏幕宽度；缺省使用节点屏幕宽度的两倍。 */
   editorWidth?: number;
+  /** 上侧节点工具栏的屏幕避让高度；缺省使用 TOOLBAR_GAP。 */
+  topGap?: number;
   previous: QuickEditorPlacementState | null;
 };
 
@@ -79,6 +81,7 @@ export function getQuickEditorLayout({
   zoom,
   editorHeight,
   editorWidth,
+  topGap,
   previous,
 }: LayoutInput): LayoutResult | null {
   const availableWidth = bounds.right - bounds.left;
@@ -88,6 +91,7 @@ export function getQuickEditorLayout({
   const desiredWidth = Math.min(editorWidth ?? node.width * 2, availableWidth);
   const desiredHeight = Math.min(editorHeight, availableHeight);
   const gap = NODE_GAP * zoom;
+  const effectiveTopGap = Number.isFinite(topGap) && topGap! > 0 ? topGap! : TOOLBAR_GAP;
   const areas: Candidate[] = [
     {
       placement: 'below',
@@ -97,7 +101,7 @@ export function getQuickEditorLayout({
     {
       placement: 'above',
       width: desiredWidth,
-      maxHeight: Math.min(bounds.bottom, node.top - TOOLBAR_GAP) - bounds.top,
+      maxHeight: Math.min(bounds.bottom, node.top - effectiveTopGap) - bounds.top,
     },
   ];
   const candidates = areas.filter((candidate) => candidate.maxHeight > 0);
@@ -111,6 +115,7 @@ export function getQuickEditorLayout({
     bounds.right,
     bounds.top,
     bounds.bottom,
+    effectiveTopGap,
   ]
     .map((value) => Math.round(value * 1000) / 1000)
     .join(':');
@@ -135,9 +140,9 @@ export function getQuickEditorLayout({
       case 'above':
         return {
           left: centeredLeft,
-          top: node.top - TOOLBAR_GAP - maxHeight,
+          top: node.top - effectiveTopGap - maxHeight,
           position: -node.top,
-          overflow: bounds.top - (node.top - TOOLBAR_GAP - maxHeight),
+          overflow: bounds.top - (node.top - effectiveTopGap - maxHeight),
         };
     }
   };

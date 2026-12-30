@@ -672,6 +672,7 @@ export type AssetAccessTokenPayload = {
   resource: string;
   assetId: string;
   ownerId?: string;
+  downloadFilename?: string;
   expiresAt: number;
 };
 
@@ -716,6 +717,14 @@ export function verifyAssetAccessToken(
       return undefined;
     }
     if (parsed.ownerId !== undefined && typeof parsed.ownerId !== 'string') return undefined;
+    if (
+      parsed.downloadFilename !== undefined &&
+      (typeof parsed.downloadFilename !== 'string' ||
+        parsed.downloadFilename.length === 0 ||
+        parsed.downloadFilename.length > 255)
+    ) {
+      return undefined;
+    }
     return parsed;
   } catch {
     return undefined;

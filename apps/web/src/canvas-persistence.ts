@@ -1,5 +1,10 @@
-import type { CanvasGroup } from '@multimodal-canvas/domain';
-import { toCanvasDocument, type AssetFlowNode, type FlowEdge } from './canvas-utils';
+import type { CanvasDocument, CanvasGroup } from '@multimodal-canvas/domain';
+import {
+  normalizeCanvasGroups,
+  toCanvasDocument,
+  type AssetFlowNode,
+  type FlowEdge,
+} from './canvas-utils';
 
 /** 不可变画布引用；调用方必须替换被编辑的数组、节点及嵌套数据，不得原地修改。 */
 export type CanvasSnapshot = {
@@ -87,13 +92,74 @@ export function sameCanvasContent(a: CanvasSnapshot, b: CanvasSnapshot): boolean
   );
 }
 
+type Content = Omit<CanvasDocument, 'revision'>;
+type EncodedContent = { content: Content; json: string };
+type NodeBlock = { source: AssetFlowNode[]; nodes: CanvasDocument['nodes']; json: string };
+const BLOCK_SIZE = 64;
+
+/**
+ * 大文档只保留最近一版块索引。位置/内容编辑只重新规范化有变化的块；
+ * 边顺序跨端口编号，必须整批处理，组成员也必须按完整节点集合校验。
+ * 块只是内存中的编码缓存，不改变草稿格式或 PATCH 的原子性。
+ */
+class CanvasEncoder {
+  private blocks: NodeBlock[] = [];
+  private edges?: { source: FlowEdge[]; edges: CanvasDocument['edges']; json: string };
+
+  encode({ nodes, edges, groups }: CanvasSnapshot): EncodedContent {
+    if (nodes.length <= 1000) {
+      this.blocks = [];
+      this.edges = undefined;
+      const { revision: _revision, ...content } = toCanvasDocument(nodes, edges, 0, groups);
+      return { content, json: JSON.stringify(content).slice(1) };
+    }
+    const blocks: NodeBlock[] = [];
+    const normalized: CanvasDocument['nodes'] = [];
+    for (let i = 0; i < nodes.length; i += BLOCK_SIZE) {
+      let block = this.blocks[blocks.length];
+      if (
+        !block ||
+        block.source.length !== Math.min(BLOCK_SIZE, nodes.length - i) ||
+        !block.source.every((node, j) => node === nodes[i + j])
+      ) {
+        const source = nodes.slice(i, i + BLOCK_SIZE);
+        const part = toCanvasDocument(source, [], 0).nodes;
+        block = { source, nodes: part, json: JSON.stringify(part).slice(1, -1) };
+      }
+      blocks.push(block);
+      normalized.push(...block.nodes);
+    }
+    let links = this.edges;
+    if (links?.source !== edges) {
+      const part = toCanvasDocument([], edges, 0).edges;
+      links = { source: edges, edges: part, json: JSON.stringify(part) };
+    }
+    const normalizedGroups = normalizeCanvasGroups(
+      groups,
+      nodes.map((node) => node.id),
+    );
+    const json = `"nodes":[${blocks.map((block) => block.json).join(',')}],"edges":${links.json},"groups":${JSON.stringify(normalizedGroups)}}`;
+    this.blocks = blocks;
+    this.edges = links;
+    return { content: { nodes: normalized, edges: links.edges, groups: normalizedGroups }, json };
+  }
+}
+
 /** 一个文档内容对应一次惰性编码；修订号变化不重新编码整图。 */
 export class CanvasPersistenceSnapshot {
-  /** 尚未编码时不分配整图 JSON 字符串。 */
-  private contentJson?: string;
+  private encoded?: EncodedContent;
 
   /** 捕获不可变引用，不做深克隆；source 不包含服务端修订号。 */
-  constructor(readonly source: CanvasSnapshot) {}
+  constructor(
+    readonly source: CanvasSnapshot,
+    private readonly encoder = new CanvasEncoder(),
+  ) {}
+
+  /** 待确认写入与请求正文来自同一份不可变文档，避免把整份 JSON 再解析一遍。 */
+  document(revision: number): CanvasDocument {
+    this.encoded ??= this.encoder.encode(this.source);
+    return { revision, ...this.encoded.content };
+  }
 
   /** 判断请求期间是否有新的文档编辑，不把仅运行状态或选中变化判为未保存。 */
   matches(current: CanvasSnapshot): boolean {
@@ -107,24 +173,21 @@ export class CanvasPersistenceSnapshot {
    * @throws 沿用文档规范化及 JSON.stringify 的错误，不缓存失败结果。
    */
   serialize(revision: number): string {
-    if (this.contentJson === undefined) {
-      const { nodes, edges, groups } = this.source;
-      const { revision: _revision, ...content } = toCanvasDocument(nodes, edges, 0, groups);
-      this.contentJson = JSON.stringify(content).slice(1);
-    }
-    return `{"revision":${JSON.stringify(revision)},${this.contentJson}`;
+    this.encoded ??= this.encoder.encode(this.source);
+    return `{"revision":${JSON.stringify(revision)},${this.encoded.json}`;
   }
 }
 
 /** 每个画布实例仅持有最近一个编码快照；旧请求与待落盘草稿各自保留其不可变快照。 */
 export class CanvasPersistence {
+  private readonly encoder = new CanvasEncoder();
   /** 最近一次实际持久化入口使用的快照，而非每个拖动帧。 */
   private snapshot?: CanvasPersistenceSnapshot;
 
   /** 获取可供草稿、保存及冲突重试共享的快照；内容变化时替换缓存，不修改旧快照。 */
   capture(current: CanvasSnapshot): CanvasPersistenceSnapshot {
     if (!this.snapshot?.matches(current)) {
-      this.snapshot = new CanvasPersistenceSnapshot(current);
+      this.snapshot = new CanvasPersistenceSnapshot(current, this.encoder);
     }
     return this.snapshot;
   }

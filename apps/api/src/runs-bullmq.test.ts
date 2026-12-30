@@ -618,6 +618,150 @@ describe('BullMQ run result integrity', () => {
     await service.close();
   });
 
+  it('matches the full latest view while loading state and durable rows only for candidates', async () => {
+    const projectId = 'project_1';
+    const at = (second: number) => new Date(Date.UTC(2026, 8, 17, 10, 0, second)).toISOString();
+    const snapshot = (nodeId: string) =>
+      createRunSnapshot(
+        projectId,
+        {
+          revision: 1,
+          nodes: [
+            {
+              id: nodeId,
+              type: 'text',
+              position: { x: 0, y: 0 },
+              data: { label: 'Synthetic text', mediaType: 'text', mode: 'generate' },
+            },
+          ],
+          edges: [],
+        },
+        nodeId,
+      );
+    const durableRecord = (
+      id: string,
+      nodeId: string,
+      created: number,
+      status: RunRecord['status'],
+      attempt = 1,
+    ): RunRecord => {
+      const frozen = snapshot(nodeId);
+      return {
+        id: databaseRunId(id),
+        projectId,
+        targetNodeId: nodeId,
+        status,
+        progress: status === 'queued' ? 0 : 100,
+        attempt,
+        provider: 'newapi',
+        modelAlias: frozen.modelAlias,
+        snapshot: frozen,
+        createdAt: at(created),
+        updatedAt: at(created),
+      };
+    };
+    const job = (runId: string, nodeId: string, created: number, queueState = 'active') => ({
+      id: runId,
+      data: { runId, snapshot: snapshot(nodeId), attempt: 1, provider: 'newapi' },
+      timestamp: Date.parse(at(created)),
+      progress: { status: 'running', progress: 50, updatedAt: at(15) },
+      getState: vi.fn(async () => queueState),
+    });
+
+    const shadowed = job('run_shadowed', 'failed-node', 3);
+    const active = job('run_active', 'active-node', 12);
+    const queueOnly = job('run_legacy_failure', 'legacy-node', 9, 'failed');
+    const internal = job('run_internal', PROMPT_OPTIMIZATION_NODE_ID, 20);
+    const skill = PROMPT_SKILLS[0]!;
+    internal.data.snapshot.promptOptimization = {
+      nodeId: 'synthetic-source',
+      skillId: skill.id,
+      skillVersion: skill.version,
+      input: { version: 1, blocks: [{ type: 'text', text: 'Synthetic prompt' }] },
+    };
+    const foreign = job('run_foreign', 'active-node', 25);
+    foreign.data.snapshot.projectId = 'another-project';
+    const nodeTimings = { 'active-node': { nodeId: 'active-node', startedAt: at(12) } };
+    const shadowedHistory = durableRecord(shadowed.id, 'failed-node', 8, 'succeeded');
+    const older = durableRecord('run_old_success', 'failed-node', 2, 'succeeded');
+    const failed = durableRecord('run_latest_failure', 'failed-node', 6, 'failed');
+    const timed = { ...durableRecord(active.id, 'active-node', 12, 'queued'), nodeTimings };
+    const tiedA = {
+      ...durableRecord('run_tied_a', 'tied-node', 10, 'succeeded', 2),
+      id: '123e4567-e89b-42d3-a456-426614174002',
+    };
+    const tiedZ = {
+      ...durableRecord('run_tied_z', 'tied-node', 10, 'failed', 2),
+      id: '123e4567-e89b-42d3-a456-426614174001',
+    };
+    const lowerAttempt = durableRecord('run_lower_attempt', 'tied-node', 10, 'succeeded');
+    state.getJobs = vi.fn(async () => [shadowed, active, queueOnly, internal, foreign]);
+    const execution = {
+      resolveRunId: async (id: string) =>
+        id === tiedA.id ? 'run_tied_a' : id === tiedZ.id ? 'run_tied_z' : id,
+    };
+    const legacyPersistence = {
+      ensureRun: vi.fn(),
+      getRun: vi.fn(async (id: string, _projectId?: string) =>
+        id === active.id ? timed : undefined,
+      ),
+      listRunsByProject: vi.fn(async () => [
+        older,
+        shadowedHistory,
+        failed,
+        timed,
+        tiedA,
+        tiedZ,
+        lowerAttempt,
+      ]),
+    };
+    const latestQuery = vi.fn<
+      (id: string, excluded: readonly string[]) => Promise<RunRecord[] | undefined>
+    >(async (_id, excluded) =>
+      [shadowedHistory, timed, failed, tiedA, tiedZ].filter(
+        (record) => !excluded.includes(record.id),
+      ),
+    );
+    const options = {
+      connection: { host: '127.0.0.1', port: 6379 },
+      execution: execution as never,
+    };
+    const service = new BullMqRunService({
+      ...options,
+      persistence: { ...legacyPersistence, listLatestRunCandidatesByProject: latestQuery } as never,
+    });
+    const fallback = new BullMqRunService({ ...options, persistence: legacyPersistence as never });
+    try {
+      const selected = await service.listLatestByProject(projectId);
+      expect(selected.map(({ id, status }) => ({ id, status }))).toEqual([
+        { id: failed.id, status: 'failed' },
+        { id: queueOnly.id, status: 'failed' },
+        { id: 'run_tied_z', status: 'failed' },
+        { id: active.id, status: 'running' },
+      ]);
+      expect(selected.at(-1)).toMatchObject({ nodeTimings, progress: 50 });
+      expect(latestQuery).toHaveBeenCalledExactlyOnceWith(
+        projectId,
+        [shadowed, active, queueOnly, internal].map(({ id }) => databaseRunId(id)),
+      );
+      expect(legacyPersistence.listRunsByProject).not.toHaveBeenCalled();
+      expect(shadowed.getState).not.toHaveBeenCalled();
+      expect(internal.getState).not.toHaveBeenCalled();
+      expect(foreign.getState).not.toHaveBeenCalled();
+      expect(active.getState).toHaveBeenCalledOnce();
+      expect(queueOnly.getState).toHaveBeenCalledOnce();
+      expect(legacyPersistence.getRun).toHaveBeenCalledWith(active.id, projectId);
+      expect(legacyPersistence.getRun).not.toHaveBeenCalledWith(shadowed.id, projectId);
+
+      await expect(fallback.listLatestByProject(projectId)).resolves.toEqual(selected);
+      latestQuery.mockResolvedValueOnce(undefined);
+      await expect(service.listLatestByProject(projectId)).resolves.toEqual(selected);
+      expect(legacyPersistence.listRunsByProject).toHaveBeenCalledTimes(2);
+    } finally {
+      await Promise.all([service.close(), fallback.close()]);
+    }
+  });
+
   it('增量读取项目运行变更时不再扫描队列', async () => {
     const change = {
       id: databaseRunId('run_incremental'),
@@ -1683,5 +1827,122 @@ describe('BullMQ run result integrity', () => {
     expect(left).toMatchObject({ attempt: 2, retryOf: previous.id });
     expect(createdJobs).toBe(1);
     await service.close();
+  });
+
+  it('forceFail 标记超过 2 小时的死任务为失败但保留 platformJobId 与干净 job.data，后续仍可只读恢复', async () => {
+    const { runId, job, durable, prisma, service, setState } = createRecoveryFixture();
+    durable.status = 'processing';
+    durable.createdAt = new Date(Date.now() - 2 * 60 * 60 * 1000 - 60_000).toISOString();
+    setState('active');
+    const removeSpy = vi.fn(async () => undefined);
+    (job as unknown as { remove: typeof removeSpy }).remove = removeSpy;
+    const runUpdate = vi.fn(async () => ({}));
+    (prisma as unknown as { run: unknown }).run = {
+      update: runUpdate,
+      findMany: vi.fn(async () => []),
+    };
+    try {
+      const failed = await service.forceFail(runId);
+      expect(failed.status).toBe('failed');
+      expect(failed.error).toContain('强行中断');
+      expect(runUpdate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            status: 'FAILED',
+            error: expect.objectContaining({ code: 'FORCE_INTERRUPTED_BY_USER' }),
+          }),
+        }),
+      );
+      expect(job.updateData).not.toHaveBeenCalled();
+      expect(removeSpy).not.toHaveBeenCalled();
+    } finally {
+      await service.close();
+    }
+  });
+
+  it('forceFail 拒绝已提交上游且未满 2 小时的排队/生成中任务', async () => {
+    const { runId, job, durable, prisma, service, setState } = createRecoveryFixture();
+    durable.status = 'processing';
+    durable.createdAt = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    durable.providerJob = {
+      id: 'pj_inflight',
+      provider: 'newapi',
+      platformJobId: 'task_upstream_inflight',
+      status: 'running',
+      progress: 10,
+      createdAt: durable.createdAt,
+      updatedAt: durable.updatedAt,
+    };
+    setState('active');
+    const removeSpy = vi.fn(async () => undefined);
+    (job as unknown as { remove: typeof removeSpy }).remove = removeSpy;
+    const runUpdate = vi.fn(async () => ({}));
+    (prisma as unknown as { run: unknown }).run = {
+      update: runUpdate,
+      findMany: vi.fn(async () => []),
+    };
+    try {
+      await expect(service.forceFail(runId)).rejects.toThrow('2 小时');
+      expect(runUpdate).not.toHaveBeenCalled();
+      expect(removeSpy).not.toHaveBeenCalled();
+    } finally {
+      await service.close();
+    }
+  });
+
+  it('forceFail 允许中断尚未发送到上游的 queued 任务并移除等待中的队列 Job', async () => {
+    const { runId, job, durable, prisma, service, setState } = createRecoveryFixture();
+    durable.status = 'queued';
+    durable.providerJob = undefined;
+    durable.createdAt = new Date().toISOString();
+    setState('waiting');
+    const removeSpy = vi.fn(async () => undefined);
+    (job as unknown as { remove: typeof removeSpy }).remove = removeSpy;
+    const runUpdate = vi.fn(async () => ({}));
+    (prisma as unknown as { run: unknown }).run = {
+      update: runUpdate,
+      findMany: vi.fn(async () => []),
+    };
+    try {
+      const failed = await service.forceFail(runId);
+      expect(failed.status).toBe('failed');
+      expect(runUpdate).toHaveBeenCalledTimes(1);
+      expect(removeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await service.close();
+    }
+  });
+
+  it('recoverOrphanProcessingRuns 只恢复丢失队列的过期 PROCESSING 任务，跳过活跃 Job', async () => {
+    const { runId, job, durable, prisma, requestRecovery, service, setState } =
+      createRecoveryFixture();
+    const orphanId = 'run_orphan_missing_job';
+    durable.status = 'processing';
+    setState('active');
+    const runFindMany = vi.fn(async () => [{ id: runId }, { id: orphanId }]);
+    (prisma as unknown as { run: unknown }).run = { findMany: runFindMany, update: vi.fn() };
+    state.getJob = vi.fn(async (id: string) => (id === runId ? job : undefined));
+    const originalResolve = (
+      service as unknown as { resolveRunId: (id: string) => Promise<string> }
+    ).resolveRunId;
+    const resolveSpy = vi
+      .spyOn(
+        service as unknown as { resolveRunId: (id: string) => Promise<string> },
+        'resolveRunId',
+      )
+      .mockImplementation(async (id: string) => id);
+    const recoverSpy = vi.spyOn(service, 'recover').mockResolvedValue(durable);
+    try {
+      const recovered = await service.recoverOrphanProcessingRuns({ minAgeMs: 60_000, limit: 10 });
+      expect(recovered).toEqual([orphanId]);
+      expect(recoverSpy).toHaveBeenCalledTimes(1);
+      expect(recoverSpy).toHaveBeenCalledWith(orphanId, { retrieveOnly: true });
+      expect(requestRecovery).not.toHaveBeenCalled();
+    } finally {
+      recoverSpy.mockRestore();
+      resolveSpy.mockRestore();
+      void originalResolve;
+      await service.close();
+    }
   });
 });

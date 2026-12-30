@@ -1,5 +1,5 @@
 import { Check, Palette, Wallpaper } from 'lucide-react';
-import { Popover, Tabs } from 'antd';
+import { Popover, Switch, Tabs } from 'antd';
 import { Button } from '@multimodal-canvas/ui';
 import {
   useState,
@@ -23,6 +23,7 @@ import {
   canvasEdgeAppearanceDefaults,
   canvasEdgePreviewPath,
   type CanvasEdgeEffect,
+  type CanvasEdgeEffectMode,
   type CanvasEdgePathStyle,
 } from './canvas-edge-appearance';
 import { CanvasEdgeEffectOverlay } from './CanvasEdgeEffectOverlay';
@@ -140,11 +141,25 @@ type AppearanceValues = {
   onBackgroundChange: (background: CanvasBackground) => void;
 };
 
+/** 连线特效触发时机选项；默认仅在聚焦/选中节点时显示特效，降低浏览器常态开销。 */
+export const appearanceEdgeEffectModeOptions: Array<{
+  value: CanvasEdgeEffectMode;
+  label: string;
+}> = [
+  { value: 'focus', label: '仅聚焦节点' },
+  { value: 'always', label: '始终显示' },
+  { value: 'off', label: '关闭特效' },
+];
+
 type AppearancePickerProps = AppearanceValues & {
   canvasEdgePathStyle?: CanvasEdgePathStyle;
   onEdgePathStyleChange?: (pathStyle: CanvasEdgePathStyle) => void;
   canvasEdgeEffect?: CanvasEdgeEffect;
   onEdgeEffectChange?: (effect: CanvasEdgeEffect) => void;
+  canvasEdgeEffectMode?: CanvasEdgeEffectMode;
+  onEdgeEffectModeChange?: (mode: CanvasEdgeEffectMode) => void;
+  canvasShowEdges?: boolean;
+  onShowEdgesChange?: (visible: boolean) => void;
   /** 顶栏向下展开，底部胶囊向上展开。 */
   placement: 'top' | 'bottom';
   /** 底部胶囊使用圆形工具按钮。 */
@@ -319,6 +334,10 @@ export function AppearancePicker({
   onEdgePathStyleChange,
   canvasEdgeEffect = canvasEdgeAppearanceDefaults.effect,
   onEdgeEffectChange,
+  canvasEdgeEffectMode = 'focus',
+  onEdgeEffectModeChange,
+  canvasShowEdges = true,
+  onShowEdgesChange,
   placement,
   compact = false,
 }: AppearancePickerProps) {
@@ -346,7 +365,74 @@ export function AppearancePicker({
       )}
       {activeTab === 'edge' ? (
         <section className="appearance-edge-tab">
-          <section className="appearance-card-group" role="group" aria-label="连接线路径">
+          <section className="appearance-card-group" role="group" aria-label="连线显示开关">
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+              }}
+            >
+              <div>
+                <h3 className="appearance-card-label" style={{ margin: 0 }}>
+                  显示连线
+                </h3>
+                <small style={{ color: 'var(--mc-text-muted)', fontSize: 11 }}>
+                  隐藏不影响实际连接与运行，大画布更流畅
+                </small>
+              </div>
+              <Switch
+                size="small"
+                checked={canvasShowEdges}
+                aria-label="显示画布连线"
+                onChange={(checked) => onShowEdgesChange?.(checked)}
+              />
+            </div>
+          </section>
+          <section
+            className="appearance-card-group"
+            role="group"
+            aria-label="连线特效触发方式"
+            style={canvasShowEdges ? undefined : { opacity: 0.5 }}
+          >
+            <h3 className="appearance-card-label">特效触发</h3>
+            <small
+              style={{
+                display: 'block',
+                color: 'var(--mc-text-muted)',
+                fontSize: 11,
+                marginBottom: 6,
+              }}
+            >
+              默认仅在选中/聚焦节点时显示连线特效，显著降低渲染消耗
+            </small>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {appearanceEdgeEffectModeOptions.map((option) => (
+                <Button
+                  key={option.value}
+                  type="button"
+                  variant={canvasEdgeEffectMode === option.value ? 'default' : 'ghost'}
+                  size="sm"
+                  aria-pressed={canvasEdgeEffectMode === option.value}
+                  data-edge-effect-mode={option.value}
+                  onPointerDown={stopCanvasEvent}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onEdgeEffectModeChange?.(option.value);
+                  }}
+                >
+                  {option.label}
+                </Button>
+              ))}
+            </div>
+          </section>
+          <section
+            className="appearance-card-group"
+            role="group"
+            aria-label="连接线路径"
+            style={canvasShowEdges ? undefined : { opacity: 0.5 }}
+          >
             <h3 className="appearance-card-label">路径形态</h3>
             <div className="appearance-edge-options">
               {appearanceEdgePathOptions.map((option) => (

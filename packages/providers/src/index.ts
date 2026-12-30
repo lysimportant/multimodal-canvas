@@ -410,6 +410,10 @@ type NewApiRequestIds = {
   pollNewApiRequestId?: string;
 };
 
+const NEW_API_SUBMISSION_OUTCOME_HEADER = 'x-newapi-submission-outcome';
+const NEW_API_SUBMISSION_REFUNDED_NOT_ACCEPTED = 'refunded_not_accepted';
+export type NewApiSubmissionOutcome = typeof NEW_API_SUBMISSION_REFUNDED_NOT_ACCEPTED;
+
 export type NewApiProviderErrorDetails = NewApiRequestIds & {
   /** HTTP status returned by New API, when a response was received. */
   status?: number;
@@ -417,6 +421,8 @@ export type NewApiProviderErrorDetails = NewApiRequestIds & {
   code?: string;
   /** 仅表示错误可能是临时的；重试前必须确认供应商幂等，不能据此认定请求未被接受。 */
   retryable?: boolean;
+  /** 仅来自网关响应头 X-NewAPI-Submission-Outcome，不从错误正文推断。 */
+  submissionOutcome?: NewApiSubmissionOutcome;
   /** Asynchronous platform job identity, when task creation already succeeded. */
   platformJobId?: string;
   /** Last provider task payload, suitable for durable reconciliation. */
@@ -434,6 +440,7 @@ export class NewApiProviderError extends Error {
   readonly status?: number;
   readonly code?: string;
   readonly retryable: boolean;
+  readonly submissionOutcome?: NewApiSubmissionOutcome;
   readonly requestId?: string;
   /** 原调用的 New API 网关身份；不从错误正文推断。 */
   readonly newApiRequestId?: string;
@@ -462,6 +469,10 @@ export class NewApiProviderError extends Error {
     this.pollRequestId = sanitizeProviderDiagnosticField(details.pollRequestId);
     this.pollNewApiRequestId = verifiedNewApiRequestId(details.pollNewApiRequestId);
     this.platformJobId = normalizeErrorField(details.platformJobId);
+    this.submissionOutcome =
+      details.submissionOutcome === NEW_API_SUBMISSION_REFUNDED_NOT_ACCEPTED
+        ? NEW_API_SUBMISSION_REFUNDED_NOT_ACCEPTED
+        : undefined;
     this.providerPayload = sanitizeProviderPayload({
       ...details.providerPayload,
       // 响应正文中的同名字段不能冒充网关响应头。
@@ -4547,6 +4558,13 @@ function parseVideoPollResult(
   };
 }
 
+function responseSubmissionOutcome(response: Response): NewApiSubmissionOutcome | undefined {
+  const value = response.headers.get(NEW_API_SUBMISSION_OUTCOME_HEADER)?.trim().toLowerCase();
+  return value === NEW_API_SUBMISSION_REFUNDED_NOT_ACCEPTED
+    ? NEW_API_SUBMISSION_REFUNDED_NOT_ACCEPTED
+    : undefined;
+}
+
 /**
  * 把 HTTP 失败整理成可展示的中文诊断，保留状态码、错误代码、请求 ID 和供应商原文。
  */
@@ -4560,10 +4578,12 @@ function providerResponseError(
   const providerError = extractProviderError(payload, sensitiveValues);
   const requestId = providerError.requestId ?? responseRequestId(response, sensitiveValues);
   const newApiRequestId = responseRequestIds(response, sensitiveValues).newApiRequestId;
+  const submissionOutcome = responseSubmissionOutcome(response);
   const definite = isDefiniteProviderRejection({
     status: response.status,
     code: providerError.code,
     message: providerError.message,
+    submissionOutcome,
   });
   const extra = isNoAvailableChannel(providerError.code, providerError.message)
     ? '当前分组没有可用渠道，请在网关中为该模型配置渠道或更换分组/密钥。'
@@ -4590,6 +4610,7 @@ function providerResponseError(
           : providerError.code,
       requestId,
       newApiRequestId,
+      submissionOutcome,
       providerPayload: sanitizeProviderPayload(isRecord(payload) ? payload : { body: payload }),
       retryable: definite ? false : isRetryableStatus(response.status),
     },
@@ -4613,13 +4634,15 @@ function isInvalidVideoReference(error: { code?: string; message?: string }): bo
 }
 
 /**
- * 网关已明确拒绝请求（无渠道、参数错误、4xx），可以认定任务未创建。
+ * 网关已明确拒绝请求（无渠道、参数错误、4xx、或已确认未受理并退费的响应头），可以认定任务未创建。
  */
 function isDefiniteProviderRejection(error: {
   status?: number;
   code?: string;
   message?: string;
+  submissionOutcome?: string;
 }): boolean {
+  if (error.submissionOutcome === NEW_API_SUBMISSION_REFUNDED_NOT_ACCEPTED) return true;
   if (isNoAvailableChannel(error.code, error.message)) return true;
   if (error.code === 'invalid_request_error' || error.code === 'invalid_request') return true;
   return (
@@ -4634,16 +4657,21 @@ function isDefiniteProviderRejection(error: {
 
 /**
  * 创建请求收到可信 HTTP 拒绝响应，且没有已创建的平台任务。
- * 不以 retryable 标记推断是否送达；缺少响应、临时状态和普通 5xx 均保持未知。
+ * 不以 retryable 标记推断是否送达；缺少响应、临时状态和普通 5xx 均保持未知，
+ * 除非网关响应头明确声明 refunded_not_accepted。
  */
 export function isDefiniteNewApiCreationRejection(error: unknown): error is NewApiProviderError {
+  if (!(error instanceof NewApiProviderError) || error.platformJobId) return false;
+  if (
+    error.status === undefined ||
+    !Number.isInteger(error.status) ||
+    error.status < 400 ||
+    error.status > 599
+  ) {
+    return false;
+  }
+  if (error.submissionOutcome === NEW_API_SUBMISSION_REFUNDED_NOT_ACCEPTED) return true;
   return (
-    error instanceof NewApiProviderError &&
-    !error.platformJobId &&
-    error.status !== undefined &&
-    Number.isInteger(error.status) &&
-    error.status >= 400 &&
-    error.status <= 599 &&
     error.status !== 408 &&
     error.status !== 425 &&
     error.status !== 429 &&
@@ -5000,6 +5028,7 @@ function withNewApiRequestIds(
             status: error.status,
             code: error.code,
             retryable: error.retryable,
+            submissionOutcome: error.submissionOutcome,
             platformJobId: error.platformJobId,
             providerPayload: error.providerPayload,
             pollRequestId: error.pollRequestId,

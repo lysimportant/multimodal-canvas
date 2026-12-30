@@ -34,10 +34,17 @@ const sampleModels: ModelEntry[] = [
   {
     id: 'normal-a',
     name: 'normal-a',
+    description: '通用视频模型简介',
     mediaTypes: ['video'],
     credentialId: credA,
     group: '灵动分组',
     available: true,
+    metrics1h: {
+      windowHours: 1,
+      requestCount: 42,
+      successRate: 95.2,
+      avgLatencyMs: 68000,
+    },
   },
   {
     id: 'normal-b',
@@ -46,16 +53,29 @@ const sampleModels: ModelEntry[] = [
     credentialId: credB,
     group: '小恐龙分组',
     available: true,
+    metrics1h: {
+      windowHours: 1,
+      requestCount: 8,
+      successRate: 62.5,
+      avgLatencyMs: 45000,
+    },
   },
   {
     id: 'happywan-fixed',
     name: 'happywan-fixed',
+    description: 'Wan 系列高稳定生成',
     mediaTypes: ['video'],
     credentialId: credB,
     group: '小恐龙分组',
     available: true,
     recommended: true,
     recommendedOrder: 1,
+    metrics1h: {
+      windowHours: 1,
+      requestCount: 20,
+      successRate: 85,
+      avgLatencyMs: 52000,
+    },
     pricingSummary: {
       billingMode: '按条计费',
       headline: '350 – 1200 积分 / 条',
@@ -115,24 +135,75 @@ afterEach(() => {
 });
 
 describe('NodeQuickEditor model search & recommended pinning', () => {
-  it('置顶 New API 优先推荐模型并按 recommendedOrder 排序，不带动原分组', () => {
+  it('左侧分类列按推荐组与视频系列分组，点击分类加载右侧模型列表', () => {
     renderEditor();
     const trigger = screen.getByRole('combobox', { name: /模型：normal-a/ });
     fireEvent.mouseDown(trigger);
 
-    const popup = document.querySelector('.node-parameter-options')!;
+    const popup = document.querySelector('.node-parameter-options') as HTMLElement;
     expect(popup).not.toBeNull();
 
-    const groupHeaders = [...popup.querySelectorAll('.ant-select-item-group')].map(
-      (el) => el.textContent,
-    );
-    expect(groupHeaders).toEqual(['优先推荐', '灵动分组', '小恐龙分组']);
+    const categoryTabs = within(popup).getAllByRole('tab');
+    expect(
+      categoryTabs.map((tab) => tab.querySelector('.node-parameter-category-label')?.textContent),
+    ).toEqual(['推荐组', '2.5 组', 'Wan 组', '其他视频']);
+    // 默认打开当前选中模型所在分类（「其他视频」）
+    expect(
+      [...popup.querySelectorAll('.ant-select-item-option-content strong')].map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(['normal-a', 'normal-b']);
 
-    const optionTexts = [...popup.querySelectorAll('.ant-select-item-option-content strong')].map(
-      (el) => el.textContent,
-    );
-    expect(optionTexts).toEqual(['T4-seedance-2.5', 'happywan-fixed', 'normal-a', 'normal-b']);
-    expect(within(popup as HTMLElement).getAllByText('优先推荐').length).toBeGreaterThanOrEqual(3);
+    // 切换到「推荐组」：按 recommendedOrder 排序展示
+    fireEvent.click(within(popup).getByRole('tab', { name: /推荐组/ }));
+    expect(
+      [...popup.querySelectorAll('.ant-select-item-option-content strong')].map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(['T4-seedance-2.5', 'happywan-fixed']);
+    expect(within(popup).getAllByText('优先推荐').length).toBeGreaterThanOrEqual(2);
+
+    // 推荐模型同时可在自身系列组（「2.5 组」、「Wan 组」）查看
+    fireEvent.click(within(popup).getByRole('tab', { name: /2\.5 组/ }));
+    expect(
+      [...popup.querySelectorAll('.ant-select-item-option-content strong')].map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(['T4-seedance-2.5']);
+    fireEvent.click(within(popup).getByRole('tab', { name: /Wan 组/ }));
+    expect(
+      [...popup.querySelectorAll('.ant-select-item-option-content strong')].map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(['happywan-fixed']);
+  });
+
+  it('右侧子模型展示简介及 New API 近 1 小时请求数、成功率与平均耗时', () => {
+    renderEditor();
+    const trigger = screen.getByRole('combobox', { name: /模型：normal-a/ });
+    fireEvent.mouseDown(trigger);
+
+    const popup = document.querySelector('.node-parameter-options') as HTMLElement;
+    const normalA = within(popup)
+      .getByText('normal-a')
+      .closest('.node-parameter-option') as HTMLElement;
+    expect(within(normalA).getByText('通用视频模型简介')).toBeInTheDocument();
+    expect(within(normalA).getByText('1h 42条')).toBeInTheDocument();
+    const rateA = within(normalA).getByText('成功率 95.2%');
+    expect(rateA).toHaveClass('is-healthy');
+    expect(within(normalA).getByText('均耗时 1m8s')).toBeInTheDocument();
+
+    const normalB = within(popup)
+      .getByText('normal-b')
+      .closest('.node-parameter-option') as HTMLElement;
+    expect(within(normalB).getByText('成功率 62.5%')).toHaveClass('is-danger');
+
+    fireEvent.click(within(popup).getByRole('tab', { name: /推荐组/ }));
+    const happywan = within(popup)
+      .getByText('happywan-fixed')
+      .closest('.node-parameter-option') as HTMLElement;
+    expect(within(happywan).getByText('Wan 系列高稳定生成')).toBeInTheDocument();
+    expect(within(happywan).getByText('成功率 85%')).toHaveClass('is-warn');
   });
 
   it('点击模型选择后可通过搜索框按名称或分组过滤并直接选中', () => {
@@ -308,7 +379,10 @@ describe('NodeQuickEditor model search & recommended pinning', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '清空搜索' }));
     expect(searchInput).toHaveValue('');
-    expect(screen.getByText('T4-seedance-2.5')).toBeInTheDocument();
+    expect(screen.getByText('normal-a')).toBeInTheDocument();
+    const popup = document.querySelector('.node-parameter-options') as HTMLElement;
+    fireEvent.click(within(popup).getByRole('tab', { name: /推荐组/ }));
+    expect(within(popup).getByText('T4-seedance-2.5')).toBeInTheDocument();
   });
 
   it('悬停模型选项时展示右侧价格详情悬浮卡，离开列表或选中后收起', () => {
@@ -317,6 +391,7 @@ describe('NodeQuickEditor model search & recommended pinning', () => {
     fireEvent.mouseDown(trigger);
 
     const popup = document.querySelector('.node-parameter-options') as HTMLElement;
+    fireEvent.click(within(popup).getByRole('tab', { name: /推荐组/ }));
     expect(within(popup).getByText('3.50–12.00元/条')).toBeInTheDocument();
     expect(within(popup).getByText('6.80元/条')).toBeInTheDocument();
     act(() => useWorkspacePreferences.getState().setCanvasPriceUnit('credits'));
@@ -353,11 +428,16 @@ describe('NodeQuickEditor model search & recommended pinning', () => {
     );
     expect(within(nextPopover).getByText('720p')).toBeInTheDocument();
 
+    fireEvent.click(within(popup).getByRole('tab', { name: /其他视频/ }));
     const normalOption = within(popup).getByText('normal-a').closest('.node-parameter-option')!;
     fireEvent.mouseEnter(normalOption);
     expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
 
-    fireEvent.mouseEnter(happywanOption);
+    fireEvent.click(within(popup).getByRole('tab', { name: /推荐组/ }));
+    const happywanOptionAgain = within(popup)
+      .getByText('happywan-fixed')
+      .closest('.node-parameter-option')!;
+    fireEvent.mouseEnter(happywanOptionAgain);
     expect(screen.getByRole('tooltip', { name: 'happywan-fixed 价格详情' })).toBeInTheDocument();
 
     const shell = popup.querySelector('.node-parameter-popup-shell')!;
@@ -378,15 +458,21 @@ describe('NodeQuickEditor model search & recommended pinning', () => {
       ['全部', '灵动分组', '小恐龙分组'],
     );
 
-    // 选择「小恐龙分组」：仅展示该分组下的模型（包含置顶推荐 happywan-fixed 和常规模型 normal-b）
+    // 选择「小恐龙分组」：仅展示该分组下的模型（默认停留在当前选中模型分类「其他视频」，切到「推荐组」可见置顶模型）
     fireEvent.change(groupSelect, { target: { value: '小恐龙分组' } });
     expect(
       [...popup.querySelectorAll('.ant-select-item-option-content strong')].map(
         (el) => el.textContent,
       ),
-    ).toEqual(['happywan-fixed', 'normal-b']);
+    ).toEqual(['normal-b']);
+    fireEvent.click(within(popup).getByRole('tab', { name: /推荐组/ }));
+    expect(
+      [...popup.querySelectorAll('.ant-select-item-option-content strong')].map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(['happywan-fixed']);
 
-    // 分组筛选 + 关键字搜索联动
+    // 分组筛选 + 关键字搜索联动（搜索模式默认聚合全部结果）
     const searchInput = within(popup).getByRole('textbox', { name: '搜索模型' });
     fireEvent.change(searchInput, { target: { value: 'normal' } });
     expect(
@@ -398,17 +484,18 @@ describe('NodeQuickEditor model search & recommended pinning', () => {
     fireEvent.change(searchInput, { target: { value: 'not-found' } });
     expect(screen.getByText('未找到匹配模型')).toBeInTheDocument();
 
-    // 切回「全部」与清空搜索恢复全量模型
+    // 切回「全部」与清空搜索恢复全量模型分类
     fireEvent.change(searchInput, { target: { value: '' } });
     fireEvent.change(groupSelect, { target: { value: '' } });
     expect(
-      [...popup.querySelectorAll('.ant-select-item-option-content strong')].map(
-        (el) => el.textContent,
-      ),
-    ).toEqual(['T4-seedance-2.5', 'happywan-fixed', 'normal-a', 'normal-b']);
+      within(popup)
+        .getAllByRole('tab')
+        .map((tab) => tab.querySelector('.node-parameter-category-label')?.textContent),
+    ).toEqual(['推荐组', '2.5 组', 'Wan 组', '其他视频']);
 
     // 选中后重新打开恢复默认「全部」
     fireEvent.change(groupSelect, { target: { value: '小恐龙分组' } });
+    fireEvent.click(within(popup).getByRole('tab', { name: /其他视频/ }));
     fireEvent.click(within(popup).getByText('normal-b'));
     expect(onModelChange).toHaveBeenCalledWith({
       modelAlias: 'normal-b',
@@ -423,7 +510,7 @@ describe('NodeQuickEditor model search & recommended pinning', () => {
     ).toHaveValue('');
   });
 
-  it('模型下拉列表采用每行两个的双列网格布局', () => {
+  it('模型下拉列表采用左侧分类、右侧单列模型的两列主从布局', () => {
     renderEditor();
 
     const trigger = screen.getByRole('combobox', { name: /模型：normal-a/ });
@@ -431,7 +518,11 @@ describe('NodeQuickEditor model search & recommended pinning', () => {
 
     const popup = document.querySelector('.node-parameter-options-two-col');
     expect(popup).toBeInTheDocument();
-    expect(popup?.querySelector('.node-parameter-two-col')).toBeInTheDocument();
+    expect(popup?.querySelector('.node-parameter-master-detail-body')).toBeInTheDocument();
+    expect(popup?.querySelector('.node-parameter-category-list')).toBeInTheDocument();
+    expect(
+      popup?.querySelector('.node-parameter-model-pane .node-parameter-two-col'),
+    ).toBeInTheDocument();
   });
 
   it('维护中模型保留可见、展示维护中徽标且禁用选择', () => {

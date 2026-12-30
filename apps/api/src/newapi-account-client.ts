@@ -80,6 +80,20 @@ export const newApiManagedGroupSchema = z.object({
   auto_groups: z.array(z.string()).default([]),
 });
 
+export const accountModelMetrics1hSchema = z.object({
+  window_hours: z.number().int().positive().default(1),
+  request_count: z.number().int().nonnegative(),
+  success_rate: z.number().finite().min(0).max(100),
+  avg_latency_ms: z.number().int().nonnegative(),
+});
+
+export const accountMetricsSchema = z.object({
+  window_hours: z.number().int().positive().default(1),
+  window_start: z.number().int().nonnegative().optional(),
+  window_end: z.number().int().nonnegative().optional(),
+  models: z.record(z.string(), accountModelMetrics1hSchema).default({}),
+});
+
 /** 目录合同不依赖 Canvas 人民币换算字段；available=false 始终不可执行。 */
 export const accountCatalogSchema = z.object({
   catalog_version: z.string().min(1).max(128).optional(),
@@ -88,6 +102,7 @@ export const accountCatalogSchema = z.object({
       z.object({
         id: z.string().min(1).max(512),
         name: z.string().optional(),
+        description: z.string().optional(),
         media_type: z.enum(['text', 'image', 'audio', 'video']).optional(),
         contract: z.string().min(1).optional(),
         available: z.boolean(),
@@ -98,6 +113,7 @@ export const accountCatalogSchema = z.object({
         recommended: z.boolean().optional(),
         recommended_order: z.number().int().nonnegative().optional(),
         maintenance: z.boolean().optional(),
+        metrics_1h: accountModelMetrics1hSchema.optional(),
         pricing_summary: z
           .object({
             billing_mode: z.string().min(1),
@@ -261,6 +277,11 @@ export class NewApiAccountClient {
   /** 每个 Key 读取本人目录，不执行公开价格导入或生成。 */
   async catalog(key: string) {
     return accountCatalogSchema.parse(await this.request('/v1/canvas/catalog', 'GET', key));
+  }
+
+  /** 每个 Key 读取本人授权分组近 1 小时运行指标，不执行写入或生成。 */
+  async metrics(key: string) {
+    return accountMetricsSchema.parse(await this.request('/v1/canvas/metrics', 'GET', key));
   }
 
   /** 明确撤销 grant 及其派生权限，上游必须限制在本实例拥有的管理关系内。 */

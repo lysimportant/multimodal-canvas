@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Asset } from '@multimodal-canvas/domain';
 import { clearAuthSession, persistAuthSession } from '../auth-client';
 import { nodeDownloadFilename } from '../export-utils';
-import { fetchNodeAssetDownload } from './node-asset-download';
+import { downloadNodeAsset, fetchNodeAssetDownload } from './node-asset-download';
 
 it('压缩下载在响应大小超限时中止，未声明长度也受限', async () => {
   for (const headers of [new Headers({ 'content-length': '100' }), new Headers()]) {
@@ -48,6 +48,88 @@ afterEach(() => {
 });
 
 describe('节点媒体下载', () => {
+  it('未缓存的本站资源走 access-url attachment 浏览器原生下载，不在 JS 中拉取正文', async () => {
+    signIn();
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      Response.json({
+        url: '/v1/assets/asset-video/versions/2/content?access_token=signed-tok',
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await downloadNodeAsset(
+      makeAsset({
+        id: 'asset-video',
+        name: '分镜二',
+        mediaType: 'video',
+        mimeType: 'video/mp4',
+        latestVersion: 2,
+        contentUrl: '/v1/assets/asset-video/versions/2/content',
+      }),
+      { node: { label: '我的视频' } },
+    );
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      'http://localhost:3000/v1/assets/asset-video/access-url',
+    );
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      version: 2,
+      disposition: 'attachment',
+      filename: '我的视频.mp4',
+    });
+    expect(clickSpy).toHaveBeenCalledOnce();
+  });
+
+  it('access-url 返回 401/403 时直接报错，不回退拉取正文', async () => {
+    signIn();
+    const fetchMock = vi.fn().mockResolvedValueOnce(new Response(null, { status: 403 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      downloadNodeAsset(
+        makeAsset({
+          id: 'asset-video',
+          mediaType: 'video',
+          mimeType: 'video/mp4',
+          latestVersion: 1,
+          contentUrl: '/v1/assets/asset-video/versions/1/content',
+        }),
+      ),
+    ).rejects.toThrow('下载失败（403）');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('access-url 不支持 attachment（400/500）时回退 fetchNodeAssetDownload', async () => {
+    signIn();
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    Object.defineProperty(URL, 'createObjectURL', {
+      value: vi.fn(() => 'blob:fallback'),
+      configurable: true,
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: vi.fn(), configurable: true });
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(null, { status: 400 }))
+      .mockResolvedValueOnce(Response.json({ url: '/v1/assets/asset-image/versions/2/content' }))
+      .mockResolvedValueOnce(
+        new Response('img-bytes', { headers: { 'content-type': 'image/png' } }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      await downloadNodeAsset(makeAsset({ latestVersion: 2 }));
+      expect(clickSpy).toHaveBeenCalledOnce();
+      expect(URL.createObjectURL).toHaveBeenCalledOnce();
+    } finally {
+      Object.defineProperty(URL, 'createObjectURL', { value: origCreate, configurable: true });
+      Object.defineProperty(URL, 'revokeObjectURL', { value: origRevoke, configurable: true });
+    }
+  });
+
   it('索引latestVersion冻结到同版原文件，不会下载随后变化的latest内容', async () => {
     const fetchMock = vi
       .fn()

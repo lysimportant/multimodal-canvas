@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { applyCanvasRunBatch, type CanvasRunChange } from './canvas-run-batch';
+import { markDownstreamNodesStale, type AssetFlowNode } from './canvas-utils';
 
 import {
   hasRunRecordChanged,
@@ -35,6 +37,61 @@ function run(overrides: Partial<ClientRunRecord> = {}): ClientRunRecord {
     ...overrides,
   };
 }
+
+describe('合并画布运行回放', () => {
+  const nodes: AssetFlowNode[] = ['a', 'b', 'c', 'd', 'e'].map((id) => ({
+    id,
+    type: 'text',
+    position: { x: 10, y: 30 },
+    data: { label: id, mediaType: 'text', mode: 'generate' },
+  }));
+  const edges = ['ab', 'ac', 'bd', 'cd'].map((id) => ({ id, source: id[0]!, target: id[1]! }));
+  function change(
+    nodeId: string,
+    status: ClientRunRecord['status'] = 'succeeded',
+  ): CanvasRunChange {
+    return {
+      nodeId,
+      run: run({ targetNodeId: nodeId, status }),
+      isNewRun: true,
+      upstreamTaskId: undefined,
+    };
+  }
+
+  it('交汇的上下游按事件顺序决定待更新状态，每批只展开一次连接集合', () => {
+    for (const sequence of ['abcd', 'dcba', 'bacdb', 'cabda', 'dcbad', 'cdabcb']) {
+      const updates = [...sequence].map((id) => change(id));
+      let expected = nodes;
+      for (const { nodeId } of updates) {
+        expected = markDownstreamNodesStale(expected, edges, [nodeId]).map((node) =>
+          node.id === nodeId ? { ...node, data: { ...node.data, stale: false } } : node,
+        );
+      }
+      const actual = applyCanvasRunBatch(nodes, edges, updates, false);
+      expect(actual.nodes.map((n) => n.data.stale)).toEqual(expected.map((n) => n.data.stale));
+      expect(actual.nodes[4]).toBe(nodes[4]);
+      expect(actual.dirty).toBe(false);
+    }
+  });
+
+  it('无关手动结果不被覆盖，未保存时完成事件不清待更新，失败解绑旧输出', () => {
+    const initial = nodes.slice();
+    initial[0] = {
+      ...nodes[0]!,
+      data: { ...nodes[0]!.data, manualOutput: true, manualOutputRunId: 'other' },
+    };
+    initial[2] = {
+      ...nodes[2]!,
+      data: { ...nodes[2]!.data, resultAsset: { assetId: 'old', version: 2 } },
+    };
+    const updates = [change('a'), change('b'), change('c', 'failed'), change('d')];
+    const result = applyCanvasRunBatch(initial, edges, updates, true);
+    expect(result.nodes[0]).toBe(initial[0]);
+    expect(result.nodes[2]!.data.resultAsset).toBeUndefined();
+    expect(result.nodes[3]!.data.stale).toBe(true);
+    expect(result.dirty).toBe(true);
+  });
+});
 
 describe('run update ordering', () => {
   it('inherits the current immutable snapshot for a snapshotless lifecycle update', () => {

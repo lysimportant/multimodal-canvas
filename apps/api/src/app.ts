@@ -13,7 +13,8 @@ import { AssetThumbnailService, sendAssetThumbnail } from './asset-thumbnails';
 import type { ResultMediaCache } from './result-media-cache';
 import { VideoDownloadLimiter } from './video-download-limiter';
 import { hongKongMirrorImageMimeType } from './video-mirror';
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
+import { createGunzip } from 'node:zlib';
 import multipart from '@fastify/multipart';
 import cors from '@fastify/cors';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
@@ -65,7 +66,9 @@ import {
   createRunSnapshot,
   getRunSnapshotIncludedNodeIds,
   isRunAssetSource,
+  isVisibleProjectRun,
   latestRunsByTargetNode,
+  listLatestProjectRuns,
   MemoryRunService,
   RunServiceError,
   submissionContentFingerprint,
@@ -321,9 +324,10 @@ const UPLOAD_LIMIT_ERROR = {
   maxBytes: MAX_UPLOAD_BYTES,
 };
 const uploadFileNameSchema = z.string().trim().min(1).max(240);
-const DEFAULT_BODY_LIMIT_BYTES = 2 * 1024 * 1024;
+const DEFAULT_BODY_LIMIT_BYTES = 16 * 1024 * 1024;
 const DEFAULT_SSE_MAX_BYTES = 5 * 1024 * 1024;
 const DEFAULT_SSE_MAX_EVENT_BYTES = 256 * 1024;
+const PROJECT_RUN_VIEW_HEADER = 'x-canvas-run-view';
 const DEFAULT_ASSET_LIST_PAGE = 1;
 const DEFAULT_ASSET_LIST_PAGE_SIZE = 50;
 const MAX_ASSET_LIST_PAGE_SIZE = 200;
@@ -1162,9 +1166,21 @@ async function resolvePromptMentionRefs(
     return pending;
   };
 
-  const frozen: FrozenPromptMention[] = [];
-  const diagnostics: ResourceMentionDiagnostic[] = [];
-  const readableVersions = new Map<string, Promise<boolean>>();
+  const versionsCache = new Map<string, Promise<AssetVersionRecord[]>>();
+  const loadVersions = (assetId: string, scope: AssetScope) => {
+    const key = `${scope.projectId ?? 'global'}:${scope.ownerId ?? ''}:${assetId}`;
+    const cached = versionsCache.get(key);
+    if (cached) return cached;
+    const pending = input.assetStore.listVersions(assetId, scope);
+    versionsCache.set(key, pending);
+    return pending;
+  };
+
+  const candidates: Array<{
+    node: CanvasDocument['nodes'][number];
+    blocks: readonly PromptMention[] | PromptDocument['blocks'];
+  }> = [];
+  const candidateAssetIds = new Set<string>();
   for (const node of input.canvas.nodes) {
     if (includedNodeIds && !includedNodeIds.has(node.id)) continue;
     let blocks: readonly PromptMention[] | PromptDocument['blocks'] | undefined;
@@ -1175,6 +1191,39 @@ async function resolvePromptMentionRefs(
       if (document) blocks = promptDocumentSchema.parse(document).blocks;
     }
     if (!blocks) continue;
+    candidates.push({ node, blocks });
+    for (const block of blocks) {
+      if (block.type === 'mention' && !block.placeholder && !block.placeholderReason) {
+        candidateAssetIds.add(block.assetId);
+      }
+    }
+  }
+
+  // 预热去重后的元数据与版本列表，避免多引用画布串行 N+1 查库。
+  const assetIdsToWarm = [...candidateAssetIds];
+  const warmBatchSize = 16;
+  for (let i = 0; i < assetIdsToWarm.length; i += warmBatchSize) {
+    await Promise.all(assetIdsToWarm.slice(i, i + warmBatchSize).map((id) => loadAsset(id)));
+  }
+  const versionTargets: Array<{ assetId: string; scope: AssetScope }> = [];
+  for (const assetId of assetIdsToWarm) {
+    const loaded = await loadAsset(assetId);
+    if (loaded.accessible && loaded.asset && loaded.asset.status !== 'archived') {
+      versionTargets.push({ assetId, scope: loaded.scope });
+    }
+  }
+  for (let i = 0; i < versionTargets.length; i += warmBatchSize) {
+    await Promise.all(
+      versionTargets
+        .slice(i, i + warmBatchSize)
+        .map(({ assetId, scope }) => loadVersions(assetId, scope)),
+    );
+  }
+
+  const frozen: FrozenPromptMention[] = [];
+  const diagnostics: ResourceMentionDiagnostic[] = [];
+  const readableVersions = new Map<string, Promise<boolean>>();
+  for (const { node, blocks } of candidates) {
     for (const [blockOrder, block] of blocks.entries()) {
       if (block.type !== 'mention') continue;
       const base = {
@@ -1231,7 +1280,7 @@ async function resolvePromptMentionRefs(
         });
         continue;
       }
-      const versions = await input.assetStore.listVersions(block.assetId, loaded.scope);
+      const versions = await loadVersions(block.assetId, loaded.scope);
       const selectedVersion = block.assetVersion
         ? versions.find((candidate) => candidate.version === block.assetVersion)
         : versions.reduce(
@@ -1467,6 +1516,13 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         maxBytes: bodyLimitBytes,
       });
     }
+    if (code === 'INVALID_GZIP_BODY') {
+      return reply.code(400).send({
+        error: 'invalid gzip request body',
+        code: 'invalid_content_encoding',
+        requestId: request.id,
+      });
+    }
     if (code === 'FST_ERR_CTP_INVALID_CONTENT_LENGTH') {
       return reply.code(400).send({
         error: 'invalid content length',
@@ -1621,6 +1677,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     (jwtSecret ? new AuthService({ store: authStore, jwtSecret }) : undefined);
   const requireJwtExpiration = process.env.NODE_ENV === 'production';
   const requestPrincipals = new WeakMap<object, AuthPrincipal>();
+  const requestDownloadFilenames = new WeakMap<object, string>();
   const requestSessions = new WeakMap<object, AuthenticatedSession>();
   const agentAccess = jwtSecret
     ? new AgentAccessService({ store: authStore, secret: jwtSecret })
@@ -1823,6 +1880,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
             method: 'anonymous',
             ...(verified.ownerId ? { userId: verified.ownerId } : {}),
           });
+          if (verified.downloadFilename) {
+            requestDownloadFilenames.set(request, verified.downloadFilename);
+          }
           return;
         }
         // Do not silently fall back to development anonymous access when a
@@ -2976,16 +3036,31 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       const query = projectRunListQuerySchema.safeParse(request.query);
       if (!query.success)
         return reply.code(400).send({ code: 'invalid_run_query', error: 'invalid run query' });
+      const { limit, cursor, nodeId } = query.data;
+      const unpaged = limit === undefined && cursor === undefined && nodeId === undefined;
+      const latestOnly = unpaged && request.headers[PROJECT_RUN_VIEW_HEADER] === 'latest';
+      if (unpaged) {
+        const vary = reply.getHeader('vary');
+        reply.header(
+          'vary',
+          vary ? `${vary}, ${PROJECT_RUN_VIEW_HEADER}` : PROJECT_RUN_VIEW_HEADER,
+        );
+      }
       try {
         const page = listProjectRunsPage(
-          await runService.listByProject(projectId),
+          latestOnly
+            ? await listLatestProjectRuns(runService, projectId)
+            : await runService.listByProject(projectId),
           projectId,
           query.data,
         );
         // 网页恢复当前结果时只核对每个节点的最新成功输出，不依据历史结果删除节点。
         const outputs = new Set<string>();
         if (page.hasMore === undefined) {
-          for (const run of latestRunsByTargetNode(page.runs, projectId).values()) {
+          const currentRuns = latestOnly
+            ? page.runs
+            : latestRunsByTargetNode(page.runs, projectId).values();
+          for (const run of currentRuns) {
             if (run.status === 'succeeded' && run.result?.asset)
               outputs.add(run.result.asset.assetId);
           }
@@ -3009,6 +3084,13 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       const { projectId } = request.params;
       const project = await projectStore.get(projectId, projectScope(requestPrincipals, request));
       if (!project) return reply.code(404).send({ error: 'project not found' });
+      const query = projectRunListQuerySchema.safeParse(request.query);
+      const latestOnly =
+        request.headers[PROJECT_RUN_VIEW_HEADER] === 'latest' &&
+        query.success &&
+        query.data.limit === undefined &&
+        query.data.cursor === undefined &&
+        query.data.nodeId === undefined;
 
       // reply.hijack() bypasses Fastify's normal serializer, including the
       // point where reply headers are copied to the raw response. Preserve
@@ -3023,6 +3105,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         'cache-control': 'no-cache, no-transform',
         connection: 'keep-alive',
         'content-type': 'text/event-stream; charset=utf-8',
+        vary: responseHeaders.vary
+          ? `${responseHeaders.vary}, ${PROJECT_RUN_VIEW_HEADER}`
+          : PROJECT_RUN_VIEW_HEADER,
         'x-server-time': new Date().toISOString(),
         'x-accel-buffering': 'no',
       });
@@ -3093,7 +3178,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       request.raw.once('error', cleanup);
 
       const publishRun = (run: RunRecord) => {
-        if (run.snapshot.reversePrompt || run.snapshot.promptOptimization) return;
+        if (!isVisibleProjectRun(run, projectId)) return;
         const publicRun = toPublicRunEvent(run);
         const serialized = JSON.stringify(publicRun);
         if (lastSeen.get(run.id) === serialized) return;
@@ -3109,6 +3194,13 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
        */
       const publishRuns = async () => {
         if (!runCursor) {
+          if (latestOnly) {
+            // 从回放开始时补读并发更新，避免下次轮询补发本次主动省略的旧记录。
+            const replayStartedAt = new Date();
+            for (const run of await listLatestProjectRuns(runService, projectId)) publishRun(run);
+            runCursor = replayStartedAt;
+            return;
+          }
           const runs = await runService.listByProject(projectId);
           let newest: Date | undefined;
           for (const run of runs) {
@@ -3142,13 +3234,16 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         if (closed || publishing) return;
         publishing = true;
         try {
-          const canvas = await projectStore.getCanvas(
-            projectId,
-            projectScope(requestPrincipals, request),
-          );
-          if (canvas && canvas.revision !== lastCanvasRevision) {
-            lastCanvasRevision = canvas.revision;
-            write('canvas.updated', { projectId, revision: canvas.revision });
+          const revision = projectStore.getCanvasRevision
+            ? await projectStore.getCanvasRevision(
+                projectId,
+                projectScope(requestPrincipals, request),
+              )
+            : (await projectStore.getCanvas(projectId, projectScope(requestPrincipals, request)))
+                ?.revision;
+          if (revision !== undefined && revision !== lastCanvasRevision) {
+            lastCanvasRevision = revision;
+            write('canvas.updated', { projectId, revision });
           }
           await publishRuns();
         } catch (error) {
@@ -3179,6 +3274,68 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
 
   app.patch<{ Params: { projectId: string } }>(
     '/v1/projects/:projectId/canvas',
+    {
+      preParsing: (request, _reply, payload, done) => {
+        const encoding = request.headers['content-encoding'];
+        const normalized = Array.isArray(encoding)
+          ? encoding.join(',').trim().toLowerCase()
+          : (encoding ?? '').trim().toLowerCase();
+        if (normalized !== 'gzip') {
+          done(null, payload);
+          return;
+        }
+        let compressedBytes = 0;
+        let decompressedBytes = 0;
+        const gunzip = createGunzip();
+        const output = new Transform({
+          transform(chunk: Buffer, _enc, callback) {
+            decompressedBytes += chunk.length;
+            if (decompressedBytes > bodyLimitBytes) {
+              const limitError = Object.assign(new Error('request body exceeds configured limit'), {
+                code: 'FST_ERR_CTP_BODY_TOO_LARGE',
+                statusCode: 413,
+              });
+              callback(limitError);
+              return;
+            }
+            callback(null, chunk);
+          },
+        }) as Transform & { receivedEncodedLength: number };
+        output.receivedEncodedLength = 0;
+        const counter = new Transform({
+          transform(chunk: Buffer, _enc, callback) {
+            compressedBytes += chunk.length;
+            output.receivedEncodedLength = compressedBytes;
+            callback(null, chunk);
+          },
+        });
+        payload.on('error', (err) => {
+          counter.destroy(err);
+          gunzip.destroy(err);
+          output.destroy(err);
+        });
+        counter.on('error', (err) => {
+          gunzip.destroy(err);
+          output.destroy(err);
+        });
+        gunzip.on('error', (err) => {
+          const gzipError =
+            isErrorCode(err) && err.code === 'FST_ERR_CTP_BODY_TOO_LARGE'
+              ? err
+              : Object.assign(new Error('invalid gzip request body', { cause: err }), {
+                  code: 'INVALID_GZIP_BODY',
+                  statusCode: 400,
+                });
+          output.destroy(gzipError);
+        });
+        output.on('close', () => {
+          if (!gunzip.destroyed) gunzip.destroy();
+          if (!counter.destroyed) counter.destroy();
+        });
+        payload.pipe(counter).pipe(gunzip).pipe(output);
+        done(null, output);
+      },
+    },
     async (request, reply) => {
       const result = canvasDocumentSchema.safeParse(request.body);
       if (!result.success) {
@@ -3186,18 +3343,85 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       }
 
       try {
+        const scope = projectScope(requestPrincipals, request);
+        const existingCanvas = await projectStore.getCanvas(request.params.projectId, scope);
+        if (!existingCanvas) {
+          return reply.code(404).send({ error: 'project not found' });
+        }
+        if (existingCanvas.revision !== result.data.revision) {
+          return reply
+            .code(409)
+            .send({ error: 'canvas revision is stale', revision: existingCanvas.revision });
+        }
+        const existingNodes = new Map(existingCanvas.nodes.map((node) => [node.id, node]));
+        const changedMentions = new Map<string, readonly PromptMention[]>();
+        for (const node of result.data.nodes) {
+          if (node.data.mode === 'source') continue;
+          const document = getExecutionPromptDocument(node.data);
+          if (!document) continue;
+          const blocks = promptDocumentSchema.parse(document).blocks;
+          const prevDocument = existingNodes.get(node.id)
+            ? getExecutionPromptDocument(existingNodes.get(node.id)!.data)
+            : undefined;
+          const prevMentions = new Set(
+            (prevDocument ? promptDocumentSchema.parse(prevDocument).blocks : []).flatMap((b) =>
+              b.type === 'mention'
+                ? [
+                    JSON.stringify([
+                      b.mentionId,
+                      b.assetId,
+                      b.assetVersion,
+                      b.mediaType,
+                      b.semanticRole ?? b.binding?.semanticRole,
+                      b.entityName ?? b.binding?.entityName,
+                      b.scope ?? b.binding?.scope,
+                      b.placeholder,
+                      b.placeholderReason,
+                      b.inline,
+                      b.executionOnly,
+                    ]),
+                  ]
+                : [],
+            ),
+          );
+          const added = blocks.filter(
+            (b): b is PromptMention =>
+              b.type === 'mention' &&
+              !prevMentions.has(
+                JSON.stringify([
+                  b.mentionId,
+                  b.assetId,
+                  b.assetVersion,
+                  b.mediaType,
+                  b.semanticRole ?? b.binding?.semanticRole,
+                  b.entityName ?? b.binding?.entityName,
+                  b.scope ?? b.binding?.scope,
+                  b.placeholder,
+                  b.placeholderReason,
+                  b.inline,
+                  b.executionOnly,
+                ]),
+              ),
+          );
+          if (added.length > 0) changedMentions.set(node.id, added);
+        }
         const principal = requestPrincipals.get(request);
-        await resolvePromptMentionRefs({
-          assetStore,
-          canvas: result.data,
-          projectId: request.params.projectId,
-          ...(principal?.userId ? { ownerId: principal.userId } : {}),
-          requestId: request.id,
-        });
+        if (changedMentions.size > 0) {
+          await resolvePromptMentionRefs({
+            assetStore,
+            canvas: result.data,
+            changedMentions,
+            projectId: request.params.projectId,
+            ...(principal?.userId ? { ownerId: principal.userId } : {}),
+            requestId: request.id,
+          });
+        }
         const canvas = await projectStore.updateCanvas(
           request.params.projectId,
           result.data,
-          projectScope(requestPrincipals, request),
+          scope,
+          undefined,
+          { assetValidation: 'changed' },
         );
         return { canvas };
       } catch (error) {
@@ -4540,6 +4764,29 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     }
   });
 
+  /** 强行将卡住的卡片任务标记为失败以解锁编辑/重试，不取消上游任务或退款，保留原任务 ID。 */
+  app.post<{ Params: { runId: string } }>('/v1/runs/:runId/force-fail', async (request, reply) => {
+    try {
+      const current = await runService.get(request.params.runId);
+      if (
+        !current ||
+        !(await projectStore.get(current.projectId, projectScope(requestPrincipals, request)))
+      ) {
+        return reply.code(404).send({ error: 'run not found' });
+      }
+      if (!runService.forceFail) {
+        return reply.code(409).send({ error: '当前执行后端不支持强行中断' });
+      }
+      const run = await runService.forceFail(request.params.runId);
+      return reply.code(200).send({ run: toPublicRunRecord(run) });
+    } catch (error) {
+      if (error instanceof RunServiceError) {
+        return reply.code(error.code === 'not_found' ? 404 : 409).send({ error: error.message });
+      }
+      throw error;
+    }
+  });
+
   app.get<{ Querystring: AssetListQuery }>('/v1/assets', async (request, reply) => {
     const parsedQuery = assetListQuerySchema.safeParse(request.query);
     if (!parsedQuery.success) {
@@ -5266,6 +5513,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           expiresInSeconds: z.number().int().min(30).max(900).optional(),
           mode: z.literal('proxy').optional(),
           playback: z.literal('preview').optional(),
+          disposition: z.literal('attachment').optional(),
+          filename: z.string().trim().min(1).max(200).optional(),
           version: z.number().int().min(1).max(2147483647).optional(),
           derivative: z.enum(['thumbnail', 'poster', 'waveform', 'final_frame']).optional(),
         })
@@ -5273,7 +5522,10 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         .safeParse(request.body ?? {});
       if (
         !result.success ||
-        ((result.data.version !== undefined || result.data.playback) && result.data.derivative)
+        ((result.data.version !== undefined || result.data.playback) && result.data.derivative) ||
+        (result.data.filename !== undefined && result.data.disposition !== 'attachment') ||
+        (result.data.disposition === 'attachment' &&
+          (result.data.playback !== undefined || result.data.derivative !== undefined))
       ) {
         return reply.code(400).send({ error: 'invalid asset access URL request' });
       }
@@ -5326,7 +5578,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
 
       const expiresIn = result.data.expiresInSeconds ?? 300;
       const expiresAt = Date.now() + expiresIn * 1000;
-      const proxyRequested = result.data.mode === 'proxy';
+      const attachmentRequested = result.data.disposition === 'attachment';
+      const proxyRequested = result.data.mode === 'proxy' || attachmentRequested;
       const useNativeUrl = !proxyRequested && s3DownloadMode === 'direct';
       const playback = result.data.playback;
       const playbackVersion = fixedVersion ?? asset.latestVersion;
@@ -5469,11 +5722,15 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           .catch(() => undefined);
         if (nativeUrl) return issue(nativeUrl);
       }
+      const downloadFilename = attachmentRequested
+        ? sanitizeAttachmentFilename(result.data.filename ?? asset.name, 'download')
+        : undefined;
       const token = createAssetAccessToken(
         {
           resource,
           assetId: request.params.assetId,
           ...(scope.ownerId ? { ownerId: scope.ownerId } : {}),
+          ...(downloadFilename ? { downloadFilename } : {}),
           expiresAt,
         },
         assetAccessSecret,
@@ -5519,6 +5776,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           asset.mimeType,
           'asset not found',
           videoDownloadFor(request),
+          undefined,
+          requestDownloadFilenames.get(request),
         );
       }
       const asset = await assetStore.get(request.params.assetId, scope);
@@ -5530,6 +5789,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         asset.mimeType,
         'asset not found',
         videoDownloadFor(request),
+        undefined,
+        requestDownloadFilenames.get(request),
       );
     },
   });
@@ -5688,6 +5949,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         'asset version not found',
         videoDownloadFor(request),
         cacheControl,
+        requestDownloadFilenames.get(request),
       );
     },
   });
@@ -5975,6 +6237,25 @@ type AccessUrlRequest = {
  * @returns 带实际长度的 200/206 响应；非法范围返回 416。
  * @throws 打开内容流失败时保留底层传输错误，交由统一错误处理器处理。
  */
+function sanitizeAttachmentFilename(value: string, fallback = 'download'): string {
+  const cleaned = value
+    .replace(/[\\/:*?"<>|;\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^\.+$/, '');
+  return (cleaned || fallback).slice(0, 180);
+}
+
+function contentDispositionAttachment(filename: string): string {
+  const safe = sanitizeAttachmentFilename(filename, 'download');
+  const ascii = safe.replace(/[^\x20-\x7e]|["\\;]/g, '_') || 'download';
+  const encoded = encodeURIComponent(safe).replace(
+    /['()*]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encoded}`;
+}
+
 async function sendAssetContent(
   request: FastifyRequest,
   reply: FastifyReply,
@@ -5983,11 +6264,15 @@ async function sendAssetContent(
   notFoundError: string,
   download?: { limiter: VideoDownloadLimiter; accountId: string },
   cacheControl = 'private, no-store',
+  downloadFilename?: string,
 ) {
   if (content === undefined) return reply.code(404).send({ error: notFoundError });
   const sizeBytes = Buffer.isBuffer(content) ? content.byteLength : content.sizeBytes;
   const range = parseAssetByteRange(request.headers.range, sizeBytes);
   reply.header('cache-control', cacheControl).header('accept-ranges', 'bytes');
+  if (downloadFilename) {
+    reply.header('content-disposition', contentDispositionAttachment(downloadFilename));
+  }
   if (range === null) {
     return reply.code(416).header('content-range', `bytes */${sizeBytes}`).send();
   }

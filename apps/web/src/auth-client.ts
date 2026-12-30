@@ -781,6 +781,10 @@ export function maintainAuthSession(baseUrl: string, onError: (error: Error) => 
 export type AuthEventHandler = (eventName: string, data: string) => void;
 
 export type AuthEventStreamOptions = {
+  /** 仅画布恢复请求每节点最新记录，其他订阅保持现有回放合同。 */
+  runView?: 'latest';
+  /** 同一网络块内连续运行事件一起交付；其它事件和断流前先冲刷，不延迟单条更新。 */
+  onRunBatch?: (records: string[]) => void;
   /** Delay before the first reconnect attempt. Defaults to 500ms. */
   initialReconnectDelayMs?: number;
   /** Maximum reconnect delay. Defaults to 10s. */
@@ -872,6 +876,7 @@ async function consumeAuthEventStream(
   response: Response,
   onEvent: AuthEventHandler,
   signal?: AbortSignal,
+  onChunkEnd?: () => void,
 ): Promise<boolean> {
   if (!response.body) return false;
 
@@ -916,9 +921,11 @@ async function consumeAuthEventStream(
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() ?? '';
       for (const line of lines) processLine(line);
+      onChunkEnd?.();
     }
     if (buffer) processLine(buffer);
     flush();
+    onChunkEnd?.();
   } finally {
     signal?.removeEventListener('abort', cancelReader);
     reader.releaseLock();
@@ -951,7 +958,21 @@ export async function openAuthEventStream(
     options.maxReconnectAttempts === undefined
       ? Number.POSITIVE_INFINITY
       : Math.max(0, Math.floor(reconnectDelay(options.maxReconnectAttempts, 0)));
-  const emitEvent = createEventEmitter(onEvent);
+  let pendingRuns: string[] = [];
+  const flushRuns = () => {
+    if (!pendingRuns.length) return;
+    const records = pendingRuns;
+    pendingRuns = [];
+    options.onRunBatch?.(records);
+  };
+  const emitEvent = createEventEmitter((event, data) => {
+    if (event === 'run.updated' && options.onRunBatch) {
+      pendingRuns.push(data);
+      return;
+    }
+    flushRuns();
+    onEvent(event, data);
+  });
   let attempts = 0;
   let delayMs = initialDelay;
 
@@ -960,7 +981,10 @@ export async function openAuthEventStream(
 
     try {
       const response = await apiFetch(input, {
-        headers: { accept: 'text/event-stream' },
+        headers: {
+          accept: 'text/event-stream',
+          ...(options.runView ? { 'X-Canvas-Run-View': options.runView } : {}),
+        },
         signal,
       });
       if (!response.ok) {
@@ -979,7 +1003,7 @@ export async function openAuthEventStream(
 
       // A successful response without a body means this runtime cannot expose
       // an SSE reader. Let the REST run polling fallback take over.
-      if (!(await consumeAuthEventStream(response, emitEvent, signal))) return;
+      if (!(await consumeAuthEventStream(response, emitEvent, signal, flushRuns))) return;
     } catch (error) {
       if (isAbortError(error, signal)) throw abortError(signal);
       if ((error as RetryableEventStreamError)?.retryable === false) throw error;

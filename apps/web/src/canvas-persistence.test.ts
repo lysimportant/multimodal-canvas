@@ -40,6 +40,41 @@ function canvas(): CanvasSnapshot {
 }
 
 describe('画布持久化快照复用', () => {
+  it('大画布只编码有变化的节点块，文档、草稿和请求逐字一致，换序和跨块增删不漏改', () => {
+    const cache = new CanvasPersistence();
+    const original = canvas();
+    const nodes = Array.from({ length: 1025 }, (_, i) => ({
+      ...original.nodes[0]!,
+      id: i < 2 ? ['a', 'b'][i]! : `n${i}`,
+      data: { ...original.nodes[0]!.data, prompt: `换行\n"${i}🙂` },
+    }));
+    const source = { ...original, nodes };
+    const first = cache.capture(source);
+    const initial = first.serialize(2);
+    const edited = nodes.slice();
+    edited[64] = { ...edited[64]!, position: { x: -7, y: 42 } };
+    const second = cache.capture({ ...source, nodes: edited });
+    const stringify = vi.spyOn(JSON, 'stringify');
+    const request = second.serialize(3);
+    const changedSizes = stringify.mock.calls
+      .map(([value]) => value)
+      .filter(Array.isArray)
+      .map((list) => list.length);
+    stringify.mockRestore();
+    expect(changedSizes).toEqual([64, 1]);
+    expect(request).toBe(JSON.stringify(toCanvasDocument(edited, source.edges, 3, source.groups)));
+    expect(JSON.stringify(second.document(3))).toBe(request);
+    expect(second.document(3).nodes[0]).toBe(first.document(2).nodes[0]);
+    expect(first.serialize(2)).toBe(initial);
+    const reversed = [...source.edges].reverse();
+    for (const items of [edited.slice(1), edited.slice(0, 80), edited, [...edited].reverse()]) {
+      const next = cache.capture({ ...source, nodes: items, edges: reversed });
+      const expected = JSON.stringify(toCanvasDocument(items, reversed, 4, source.groups));
+      expect(JSON.stringify(next.document(4))).toBe(expected);
+      expect(next.serialize(4)).toBe(expected);
+    }
+  });
+
   it('与既有编码逐字段兼容，保留端口顺序和组清理，不持久化 UI 或运行字段', () => {
     const source = canvas();
     source.nodes[0] = { ...source.nodes[0], width: Number.NaN };

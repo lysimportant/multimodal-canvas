@@ -25,6 +25,25 @@ function batchNodes(): AssetFlowNode[] {
 }
 
 describe('批量卡牌显示投影', () => {
+  it('纯位置变化沿用同一内容快照，批次拓扑免做第二次全图比较', () => {
+    const source = batchNodes();
+    const topology = new Proxy(source, {
+      get(target, key, receiver) {
+        if (key === 'every') throw new Error('内容快照已确认相同，应直接命中引用缓存');
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const project = createGenerationBatchProjector();
+    const first = project(source, [], topology);
+    const moved = source.map((node, index) => ({
+      ...node,
+      position: { x: node.position.x + index + 1, y: node.position.y },
+    }));
+    const next = project(moved, [], topology);
+    expect(next.views).toBe(first.views);
+    expect(next.nodes.map((node) => node.position.x)).toEqual([101, 111, 121]);
+  });
+
   it('默认收起在首节点后，每层 10px，保留真实尺寸、数据、坐标和连线', () => {
     const nodes = batchNodes();
     const edges: FlowEdge[] = [

@@ -455,6 +455,31 @@ function pendingStreamResponse(): Response {
   });
 }
 
+it('画布订阅按网络块合并连续运行，遇到修订事件先提交之前的运行', async () => {
+  const fetcher = vi
+    .spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(
+      streamResponse(
+        ['run.updated', 'run.updated', 'canvas.updated', 'run.updated']
+          .map((event, i) => `event: ${event}\ndata: ${i}\n\n`)
+          .join(''),
+      ),
+    );
+  const ordered: string[] = [];
+  await openAuthEventStream(
+    'http://localhost:3000/v1/projects/project-1/events',
+    (event, data) => ordered.push(`${event}:${data}`),
+    undefined,
+    {
+      runView: 'latest',
+      maxReconnectAttempts: 0,
+      onRunBatch: (items) => ordered.push(items.join(',')),
+    },
+  );
+  expect(new Headers(fetcher.mock.calls[0]![1]?.headers).get('x-canvas-run-view')).toBe('latest');
+  expect(ordered).toEqual(['0,1', 'canvas.updated:2', '3']);
+});
+
 it('reconnects with exponential backoff and suppresses replayed events', async () => {
   vi.useFakeTimers();
   try {

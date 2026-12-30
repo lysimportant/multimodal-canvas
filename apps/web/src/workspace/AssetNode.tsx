@@ -31,6 +31,7 @@ import {
   useUpdateNodeInternals,
   useStore,
   type NodeProps,
+  type ReactFlowState,
 } from '@xyflow/react';
 import {
   cloneElement,
@@ -68,6 +69,7 @@ import {
   resolveImageOutputParameters,
   isImageEditSourceNode,
   isMidjourneyModel,
+  isVideoUpscaleModel,
   midjourneyModelAction,
   midjourneyQuadrants,
   readMidjourneySource,
@@ -86,6 +88,7 @@ import {
 } from '@multimodal-canvas/ui';
 import type { AssetFlowNode } from '../canvas-utils';
 import { videoGenerationPresentation, type ClientRunRecord } from '../run-update-utils';
+import { serverClockNow } from '../server-clock';
 import { isImeKeyboardEvent } from '../ime';
 import { NodeHandles, videoInputRoleLabel } from '../NodeHandles';
 import { BatchOutputHandles } from './BatchOutputHandles';
@@ -95,8 +98,7 @@ import { AssetShareButton, resolveAssetShareVersion } from './AssetShareButton';
 import { resolveOriginalImageAsset } from './image-thumbnail-cache';
 import { summarizeConnectedVideoInputs } from './video-input-summary';
 import type { VideoFrameSelection } from './video-recreation-frames';
-import { downloadProjectExport } from '../export-utils';
-import { fetchNodeAssetDownload } from './node-asset-download';
+import { downloadNodeAsset } from './node-asset-download';
 import { useDownloadProgress } from './use-download-progress';
 import { mediaIcons, mediaLabels, modeLabels, type ModelEntry } from './contracts';
 import { NodeDurationBadge, useSharedNodeClock } from './NodeDurationBadge';
@@ -117,7 +119,11 @@ import {
   getAssetRetention,
   useAssetExpiryClock,
 } from './asset-retention';
-import { CanvasPerformanceContext, getNodeRenderDetail } from './canvas-render-detail';
+import {
+  CanvasPerformanceContext,
+  CanvasPortContext,
+  useNodeRenderDetail,
+} from './canvas-render-detail';
 import { NodeRunControlStoreContext, NodeStopContext, useNodeRunControl } from './node-run-control';
 import { MobileWorkspacePanel, useMobileWorkspace } from './MobileWorkspacePanel';
 import {
@@ -148,6 +154,9 @@ export const NodeRetryContext = createContext<NodeRetryHandler | null>(null);
 /** 视频任务失败后查询原上游任务，不创建新的生成请求。 */
 export type NodeRecoverHandler = (nodeId: string) => void | Promise<void>;
 export const NodeRecoverContext = createContext<NodeRecoverHandler | null>(null);
+/** 强行将卡住的活动任务标记为失败以解锁卡片，不取消上游任务或退款。 */
+export type NodeForceFailHandler = (nodeId: string) => void | Promise<void>;
+export const NodeForceFailContext = createContext<NodeForceFailHandler | null>(null);
 export type NodeEnabledHandler = (nodeId: string, enabled: boolean) => void;
 export const NodeEnabledContext = createContext<NodeEnabledHandler | null>(null);
 /** 删除指定节点；画布负责确认、关联边清理、撤销记录及持久化。 */
@@ -1050,6 +1059,9 @@ function NodeFloatingActionButton({ title, ...props }: ButtonProps & { title: st
  * @param status 节点当前运行状态。
  * @returns 排队、准备、运行、处理或取消请求中时为 true。
  */
+/** 已提交上游的任务超过 2 小时仍无终态（死任务）才开放强行中断。 */
+export const FORCE_FAIL_STALE_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+
 function isNodeRunning(status: RunStatus | undefined): boolean {
   return (
     status === 'queued' ||
@@ -1061,27 +1073,36 @@ function isNodeRunning(status: RunStatus | undefined): boolean {
   );
 }
 
+/** 只有切入和切出编辑器的节点需要刷新内容，其他节点复用原有子树。 */
+export function AssetNode(props: NodeProps<AssetFlowNode>) {
+  const editorId = useContext(NodeQuickEditorIdContext);
+  return <AssetNodeContent {...props} editing={editorId === props.id} />;
+}
+
 /** 展示节点占位或产物；生成节点的控制栏悬浮在内容上方，不参与尺寸计算。 */
-export function AssetNode({
+const AssetNodeContent = memo(function AssetNodeContent({
+  editing,
   id,
   data,
   selected,
+  dragging,
   positionAbsoluteX,
   positionAbsoluteY,
   width,
   height,
-}: NodeProps<AssetFlowNode>) {
+}: NodeProps<AssetFlowNode> & { editing: boolean }) {
   const mobile = useMobileWorkspace();
   const setHandleExpanded = useNodeHandleMotion(id);
   const [mobileActionsOpen, setMobileActionsOpen] = useState(false);
   const largeCanvas = useContext(CanvasPerformanceContext);
+  const portQueue = useContext(CanvasPortContext);
   const selectionMode = useContext(CanvasSelectionModeContext);
   const updateNodeInternals = useUpdateNodeInternals();
   const selectNode = useContext(NodeSelectionContext);
-  const quickEditorNodeId = useContext(NodeQuickEditorIdContext);
   const changeLabel = useContext(NodeLabelChangeContext);
   const retryNode = useContext(NodeRetryContext);
   const recoverNode = useContext(NodeRecoverContext);
+  const forceFailNode = useContext(NodeForceFailContext);
   const currentRun = useNodeRunRecord(id);
   const setNodeEnabled = useContext(NodeEnabledContext);
   const deleteNode = useContext(NodeDeleteContext);
@@ -1127,6 +1148,30 @@ export function AssetNode({
       ? undefined
       : data.runProgress;
   const effectiveRunError = isLocallySubmitting ? undefined : data.runError;
+  const isRunningNow = isNodeRunning(effectiveRunStatus);
+  const isUnsentQueuedRun =
+    effectiveRunStatus === 'queued' && !displayedUpstreamTaskId && !isLocallySubmitting;
+  const currentRunCreatedAtMs =
+    currentRun &&
+    data.runId &&
+    currentRun.id === data.runId &&
+    typeof currentRun.createdAt === 'string'
+      ? Date.parse(currentRun.createdAt)
+      : NaN;
+  const [staleForceFailTick, setStaleForceFailTick] = useState(0);
+  const staleRemainingMs =
+    isRunningNow && Number.isFinite(currentRunCreatedAtMs)
+      ? FORCE_FAIL_STALE_TIMEOUT_MS - (serverClockNow() - currentRunCreatedAtMs)
+      : Number.POSITIVE_INFINITY;
+  const isStaleDeadRun = isRunningNow && staleRemainingMs <= 0;
+  useEffect(() => {
+    if (!isRunningNow || !Number.isFinite(staleRemainingMs) || staleRemainingMs <= 0) return;
+    const timer = window.setTimeout(
+      () => setStaleForceFailTick((tick) => tick + 1),
+      Math.min(staleRemainingMs + 1000, 2_147_483_647),
+    );
+    return () => window.clearTimeout(timer);
+  }, [isRunningNow, currentRunCreatedAtMs, staleRemainingMs, staleForceFailTick]);
   const batchContext = useContext(GenerationBatchViewContext);
   const batchView = batchContext.views.get(id);
   useEffect(() => {
@@ -1181,6 +1226,7 @@ export function AssetNode({
   const [isRecovering, setIsRecovering] = useState(false);
   const [recoverError, setRecoverError] = useState<string | null>(null);
   const [renameOpen, setRenameOpen] = useState(false);
+  const [inlineRenaming, setInlineRenaming] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const [retentionOpen, setRetentionOpen] = useState(false);
   const [previewHovered, setPreviewHovered] = useState(false);
@@ -1193,31 +1239,28 @@ export function AssetNode({
   const [previewInteracting, setPreviewInteracting] = useState(false);
   /** 框选经过节点不强制挂载重内容；实际编辑草稿、播放器和原图 Dialog 仍保留。 */
   const keepDetail = Boolean(
-    (!selectionMode && (selected || focusWithin || mjCardMenuOpen)) ||
+    (!selectionMode &&
+      (selected || focusWithin || mjCardMenuOpen || (!mobile && previewHovered))) ||
+    dragging ||
     previewInteracting ||
     mobileActionsOpen ||
     infoOpen ||
     retentionOpen ||
     renameOpen ||
+    inlineRenaming ||
     isDownloading ||
+    isRecovering ||
+    isRetrying ||
     trimSource ||
     isDerivingMedia ||
     frameMenuOpen ||
     mjMenuOpen ||
     isMjSubmitting ||
     uploadProgress !== null ||
-    quickEditorNodeId === id,
+    isNodeRunning(effectiveRunStatus) ||
+    editing,
   );
-  const renderDetail = useStore((state) =>
-    !largeCanvas || keepDetail || (!selectionMode && !mobile && previewHovered)
-      ? 'full'
-      : getNodeRenderDetail(state, {
-          x: positionAbsoluteX ?? 0,
-          y: positionAbsoluteY ?? 0,
-          width: width ?? 220,
-          height: height ?? 160,
-        }),
-  );
+  const { nodeShell, renderDetail } = useNodeRenderDetail(largeCanvas, keepDetail);
   /** 选区模式及隐藏的操作栏使用固定视口快照，减少画布移动时的测量。 */
   const controlsVisible =
     !selectionMode &&
@@ -1299,12 +1342,16 @@ export function AssetNode({
       isNodeRunning(effectiveRunStatus),
   );
   const [draftLabel, setDraftLabel] = useState(data.label);
-  const [inlineRenaming, setInlineRenaming] = useState(false);
   const skipInlineBlurCommitRef = useRef(false);
   const renameTitleId = useId();
   const infoTitleId = useId();
   const isVideoRecreation = data.mediaType === 'video' && Boolean(data.videoRecreation);
-  const Icon = isVideoRecreation ? Clapperboard : mediaIcons[data.mediaType];
+  const isVideoUpscale = data.mediaType === 'video' && isVideoUpscaleModel(data.modelAlias);
+  const Icon = isVideoRecreation
+    ? Clapperboard
+    : isVideoUpscale
+      ? WandSparkles
+      : mediaIcons[data.mediaType];
   const enabled = data.enabled !== false;
   /** 全部节点共用悬浮操作栏，保持内容区域固定尺寸。 */
   const floatingControls = true;
@@ -1543,11 +1590,14 @@ export function AssetNode({
   const effectivePreviewLoadState = previewAsset?.contentUrl
     ? (previewLoadState ?? 'loading')
     : 'missing';
+  const keepVisualPreview =
+    renderDetail === 'compact' &&
+    effectivePreviewLoadState === 'ready' &&
+    (previewAsset?.mediaType === 'image' || previewAsset?.mediaType === 'video');
   let previewInsetX = 0;
   let previewInsetY = 0;
   let compactVideoControls = false;
   if (
-    renderDetail === 'full' &&
     presentationState === 'preview' &&
     effectivePreviewLoadState === 'ready' &&
     effectiveRunStatus !== 'failed' &&
@@ -1585,8 +1635,10 @@ export function AssetNode({
   useEffect(() => {
     if (measuredPortLayout.current === portLayout) return;
     measuredPortLayout.current = portLayout;
+    const element = nodeShell.current?.closest<HTMLDivElement>('.react-flow__node');
+    if (portQueue && element) return portQueue.schedule(id, element);
     updateNodeInternals(id);
-  }, [id, portLayout, updateNodeInternals]);
+  }, [id, nodeShell, portLayout, portQueue, updateNodeInternals]);
   useLayoutEffect(() => {
     if (controlsVisible && !mobile) constrainControls();
   }, [
@@ -1753,16 +1805,13 @@ export function AssetNode({
     setIsDownloading(true);
     setDownloadError(null);
     try {
-      const download =
-        previewAsset.mediaType === 'video'
-          ? await fetchNodeAssetDownload(
-              previewAsset,
-              abort.signal,
-              undefined,
-              downloadProgress.start(abort.signal),
-            )
-          : await fetchNodeAssetDownload(previewAsset, abort.signal);
-      if (!abort.signal.aborted) downloadProjectExport({ ...download, node: downloadNode });
+      await downloadNodeAsset(previewAsset, {
+        node: downloadNode,
+        signal: abort.signal,
+        ...(previewAsset.mediaType === 'video'
+          ? { onProgress: downloadProgress.start(abort.signal) }
+          : {}),
+      });
     } catch (reason) {
       if (!abort.signal.aborted) {
         setDownloadError(reason instanceof Error ? reason.message : '下载失败，请重试');
@@ -2122,18 +2171,39 @@ export function AssetNode({
       stoppable={
         Boolean(stopNode) &&
         !displayedUpstreamTaskId &&
-        (runControl.stoppable || isNodeRunning(effectiveRunStatus))
+        (runControl.stoppable ||
+          isLocallySubmitting ||
+          effectiveRunStatus === 'queued' ||
+          effectiveRunStatus === 'preparing' ||
+          effectiveRunStatus === 'cancel_requested')
       }
       stopRequested={runControl.stopRequested || effectiveRunStatus === 'cancel_requested'}
       onStop={stopNode ? () => stopNode(id) : undefined}
-      emptyLabel={data.mode === 'source' ? '资源内容不可用' : '尚未生成'}
-      emptyHint={isVideoRecreation ? '再次点击节点，打开复刻编辑器' : undefined}
+      canForceFail={
+        Boolean(forceFailNode) &&
+        Boolean(data.runId) &&
+        isRunningNow &&
+        !runControl.submitting &&
+        (isUnsentQueuedRun || isStaleDeadRun)
+      }
+      onForceFail={forceFailNode ? () => forceFailNode(id) : undefined}
+      emptyLabel={
+        data.mode === 'source' ? '资源内容不可用' : isVideoUpscale ? '待超分视频' : '尚未生成'
+      }
+      emptyHint={
+        isVideoRecreation
+          ? '再次点击节点，打开复刻编辑器'
+          : isVideoUpscale
+            ? '连入视频节点，或点击上传 / 选择源视频'
+            : undefined
+      }
       icon={<Icon size={24} strokeWidth={1.7} aria-hidden="true" />}
     />
   );
 
   return (
     <div
+      ref={nodeShell}
       className={`flow-asset-node ${data.mode !== 'source' ? 'flow-generate-node' : ''} ${selected ? 'is-selected' : ''} ${enabled ? '' : 'is-disabled'}`}
       aria-disabled={!enabled}
       inert={batchView?.hidden || undefined}
@@ -2304,10 +2374,21 @@ export function AssetNode({
           短视频复刻
         </span>
       ) : null}
-      {data.mediaType === 'video' && data.mode === 'generate' ? (
-        <VideoInputSummary nodeId={id} videoMode={data.videoMode} />
+      {isVideoUpscale ? (
+        <span className="flow-node-upscale-badge" title="视频超分：画面尺寸放大 2 倍并保留原音轨">
+          <WandSparkles size={13} aria-hidden="true" />
+          视频超分 2×
+        </span>
       ) : null}
-      {contentHandlers ? (
+      {data.mediaType === 'video' && data.mode === 'generate' ? (
+        <VideoInputSummary
+          nodeId={id}
+          videoMode={data.videoMode}
+          isVideoUpscale={isVideoUpscale}
+          targetResourceRefs={data.resourceRefs}
+        />
+      ) : null}
+      {contentHandlers && (!largeCanvas || renderDetail === 'full') ? (
         <FilePicker
           ref={inputRef}
           aria-label={`上传到节点：${data.label}`}
@@ -3382,7 +3463,7 @@ export function AssetNode({
           </DialogContent>
         )}
       </Dialog>
-      {renderDetail !== 'full' ? (
+      {renderDetail !== 'full' && !keepVisualPreview ? (
         <div className="flow-node-preview flow-node-summary" aria-label={`节点摘要：${data.label}`}>
           <Icon size={28} strokeWidth={1.7} aria-hidden="true" />
           <span className="flow-node-summary-label">{data.label}</span>
@@ -3442,7 +3523,7 @@ export function AssetNode({
             className="flow-node-preview-content"
             mode="content"
             canvasNode
-            mediaClickPreviewEnabled={quickEditorNodeId === id}
+            mediaClickPreviewEnabled={editing}
             onTextSave={
               contentHandlers && !writingDisabled
                 ? (text) => contentHandlers.saveText(id, text)
@@ -3468,7 +3549,7 @@ export function AssetNode({
         nodeStateContent
       )}
       {!floatingControls && nodeLabel}
-      {renderDetail === 'full' &&
+      {renderDetail !== 'offscreen' &&
       !batchView?.hidden &&
       data.mediaType === 'video' &&
       data.runId &&
@@ -3599,7 +3680,7 @@ export function AssetNode({
       )}
     </div>
   );
-}
+});
 
 function NodeStateContent({
   state,
@@ -3620,6 +3701,8 @@ function NodeStateContent({
   stoppable,
   stopRequested,
   onStop,
+  canForceFail = false,
+  onForceFail,
   emptyLabel,
   emptyHint,
   icon,
@@ -3642,6 +3725,8 @@ function NodeStateContent({
   stoppable: boolean;
   stopRequested: boolean;
   onStop?: () => void | Promise<void>;
+  canForceFail?: boolean;
+  onForceFail?: () => void | Promise<void>;
   emptyLabel: string;
   /** 只在空态展示的下一步提示，不改变运行和失败状态。 */
   emptyHint?: string;
@@ -3715,6 +3800,17 @@ function NodeStateContent({
             >
               <Square size={13} aria-hidden="true" />
               {stopRequested ? '停止中' : '停止'}
+            </Button>
+          ) : null}
+          {canForceFail ? (
+            <Button
+              type="button"
+              className="button button-secondary flow-node-stop flow-node-force-fail nodrag nopan"
+              onClick={() => void onForceFail?.()}
+              title="仅未发送到上游或超过 2 小时无响应的死任务可强行中断释放卡片"
+            >
+              <TriangleAlert size={13} aria-hidden="true" />
+              强行中断
             </Button>
           ) : null}
         </div>
@@ -3954,28 +4050,45 @@ function nodeRunStatusLabel(status: RunStatus): string {
 /**
  * 视频节点的紧凑输入摘要。绝对定位在预览上方，不参与外部尺寸计算。
  */
-function VideoInputSummary({ nodeId, videoMode }: { nodeId: string; videoMode?: VideoMode }) {
+const VideoInputSummary = memo(function VideoInputSummary({
+  nodeId,
+  videoMode,
+  isVideoUpscale = false,
+  targetResourceRefs,
+}: {
+  nodeId: string;
+  videoMode?: VideoMode;
+  isVideoUpscale?: boolean;
+  targetResourceRefs?: AssetFlowNode['data']['resourceRefs'];
+}) {
   const edges = useNodeConnections({ id: nodeId, handleType: 'target' });
   const knownAssets = useContext(AssetRetentionContext);
   const sources = useStore(
-    (state) =>
-      state.nodes.filter((node) =>
-        edges.some((edge) => edge.source === node.id),
-      ) as AssetFlowNode[],
-    (previous, next) =>
-      previous.length === next.length && previous.every((node, index) => node === next[index]),
+    useCallback(
+      (state: ReactFlowState) => {
+        const connected = new Map<string, AssetFlowNode>();
+        for (const { source: sourceId } of edges) {
+          if (connected.has(sourceId)) continue;
+          const source = state.nodeLookup.get(sourceId)?.internals.userNode as
+            AssetFlowNode | undefined;
+          if (source) connected.set(sourceId, source);
+        }
+        return connected;
+      },
+      [edges],
+    ),
+    (previous, next) => {
+      if (previous.size !== next.size) return false;
+      // 拖动会替换节点对象，摘要只依赖节点数据。
+      for (const [id, source] of previous) {
+        if (next.get(id)?.data !== source.data) return false;
+      }
+      return true;
+    },
   );
-  const targetResourceRefs = useStore(
-    (state) =>
-      (state.nodes.find((node) => node.id === nodeId) as AssetFlowNode | undefined)?.data
-        .resourceRefs,
-  );
-  const { roles, counts, pending } = summarizeConnectedVideoInputs(
-    nodeId,
-    sources,
-    edges,
-    [...knownAssets.values()],
-    targetResourceRefs,
+  const { roles, counts, pending } = useMemo(
+    () => summarizeConnectedVideoInputs(nodeId, sources, edges, knownAssets, targetResourceRefs),
+    [nodeId, sources, edges, knownAssets, targetResourceRefs],
   );
   const resolvedMode = displayVideoMode({ videoMode }, roles);
   const chips = [...counts.entries()].map(([role, count]) => ({
@@ -3984,6 +4097,32 @@ function VideoInputSummary({ nodeId, videoMode }: { nodeId: string; videoMode?: 
     label: videoInputRoleLabel(role, resolvedMode),
   }));
   const total = chips.reduce((sum, chip) => sum + chip.count, 0);
+  if (isVideoUpscale) {
+    const hasAttachedVideo = Boolean(
+      targetResourceRefs?.some((ref) => ref.mediaType === 'video' && ref.attached !== false),
+    );
+    const hasVideoInput = total > 0 || hasAttachedVideo;
+    return (
+      <div
+        className="flow-node-input-summary"
+        aria-label={`视频超分输入：${hasVideoInput ? '已选源视频' : '未选源视频'}`}
+      >
+        <span className="flow-node-input-chip is-upscale">视频超分 · 2×</span>
+        {hasVideoInput ? (
+          <span className="flow-node-input-chip is-ready">已选源视频</span>
+        ) : pending.length > 0 ? (
+          <span
+            className="flow-node-input-chip is-needed"
+            title={pending.map((item) => `${item.label}：${item.reason}`).join('；')}
+          >
+            待补齐 ×{pending.length}
+          </span>
+        ) : (
+          <span className="flow-node-input-chip is-needed">未选源视频</span>
+        )}
+      </div>
+    );
+  }
   return (
     <div
       className="flow-node-input-summary"
@@ -4006,11 +4145,12 @@ function VideoInputSummary({ nodeId, videoMode }: { nodeId: string; videoMode?: 
       )}
     </div>
   );
-}
+});
 
+const MemoAssetNode = memo(AssetNode);
 export const nodeTypes = {
-  text: AssetNode,
-  image: AssetNode,
-  audio: AssetNode,
-  video: AssetNode,
+  text: MemoAssetNode,
+  image: MemoAssetNode,
+  audio: MemoAssetNode,
+  video: MemoAssetNode,
 };

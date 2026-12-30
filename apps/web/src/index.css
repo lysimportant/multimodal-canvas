@@ -1163,6 +1163,32 @@ h2 {
   outline: none;
 }
 
+.canvas-loading-overlay {
+  align-items: center;
+  background: color-mix(in srgb, var(--mc-canvas-bg, #f7f8fa) 72%, transparent);
+  backdrop-filter: blur(2px);
+  display: flex;
+  inset: 0;
+  justify-content: center;
+  pointer-events: auto;
+  position: absolute;
+  z-index: 30;
+}
+
+.canvas-loading-card {
+  align-items: center;
+  background: var(--mc-surface);
+  border: 1px solid var(--mc-border);
+  border-radius: 10px;
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--mc-shadow) 32%, transparent);
+  color: var(--mc-text);
+  display: inline-flex;
+  font-size: 13px;
+  font-weight: 500;
+  gap: 10px;
+  padding: 12px 18px;
+}
+
 .canvas-background-picker {
   align-items: center;
   background: rgb(255 255 255 / 92%);
@@ -2969,6 +2995,78 @@ h2 {
   flex-wrap: wrap;
   gap: 6px;
   min-height: 44px;
+}
+
+.resource-mention-strip.is-resource-only {
+  align-items: center;
+  gap: 8px;
+}
+
+.resource-mention-thumb-add.resource-mention-action-pill {
+  align-items: center;
+  display: inline-flex;
+  font-size: 12.5px;
+  font-weight: 500;
+  gap: 6px;
+  height: 36px;
+  padding: 0 12px;
+  white-space: nowrap;
+  width: auto;
+}
+
+.resource-mention-action-label {
+  line-height: 1;
+}
+
+.resource-mention-thumb.is-resource-card {
+  height: 46px;
+  max-width: 100%;
+  min-width: 180px;
+  width: auto;
+}
+
+.resource-mention-thumb.is-resource-card > .resource-mention-thumb-main {
+  align-items: center;
+  display: flex;
+  gap: 8px;
+  padding: 4px 28px 4px 5px;
+  text-align: left;
+}
+
+.resource-mention-card-thumb {
+  align-items: center;
+  background: var(--mc-surface-muted, #eef2f1);
+  border-radius: 5px;
+  display: flex;
+  flex: 0 0 48px;
+  height: 36px;
+  justify-content: center;
+  overflow: hidden;
+  width: 48px;
+}
+
+.resource-mention-card-meta {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.resource-mention-card-meta > strong {
+  color: var(--mc-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.resource-mention-card-meta > small {
+  color: var(--mc-text-muted);
+  font-size: 11px;
+  line-height: 1.2;
 }
 
 .resource-mention-thumb-add {

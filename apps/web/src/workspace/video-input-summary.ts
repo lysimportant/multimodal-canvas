@@ -11,6 +11,7 @@ import { nodeEchoAssetVersion } from './node-echo-text';
 
 /** 已连接但目前无法解析为明确素材版本的来源，不能冒充有效引用。 */
 type PendingVideoInput = { nodeId: string; label: string; role: PortRole; reason: string };
+const emptyAssetCatalog: ReadonlyMap<string, Asset> = new Map();
 
 /**
  * 按来源实际固定版本统计可解析的连线输入；最终文件可读性仍由提交前预检负责。
@@ -18,13 +19,11 @@ type PendingVideoInput = { nodeId: string; label: string; role: PortRole; reason
  */
 export function summarizeConnectedVideoInputs(
   nodeId: string,
-  nodes: readonly AssetFlowNode[],
+  sources: ReadonlyMap<string, AssetFlowNode>,
   edges: readonly Pick<FlowEdge, 'source' | 'target' | 'targetHandle'>[],
-  assets: readonly Asset[] = [],
+  catalog: ReadonlyMap<string, Asset> = emptyAssetCatalog,
   targetResourceRefs: readonly NodeResourceRef[] = [],
 ): { roles: PortRole[]; counts: Map<PortRole, number>; pending: PendingVideoInput[] } {
-  const sources = new Map(nodes.map((node) => [node.id, node]));
-  const catalog = new Map(assets.map((asset) => [asset.id, asset]));
   const seen = new Set<string>();
   const roles: PortRole[] = [];
   const counts = new Map<PortRole, number>();

@@ -21,6 +21,13 @@ body:has(.artifact-preview-viewer-backdrop) .canvas-area .canvas-edge-meteor-fal
   visibility: hidden;
 }
 
+/* 长连线的双层阴影按路径包围盒分配绘制区域。密集高亮时保留主题色与线宽。 */
+.canvas-area[data-dense-highlight] .canvas-flow-edge-path:is(.is-connected-selected, .is-selected),
+.canvas-area:is(.is-node-dragging, .is-viewport-moving)
+  .canvas-flow-edge-path:is(.is-connected-selected, .is-selected) {
+  filter: none;
+}
+
 /* 行进虚线属于基础路径，只冻结位移，不隐藏连线。 */
 .canvas-area:is(.is-node-dragging, .is-viewport-moving, .is-window-inactive)
   .canvas-edge-effect-marching,

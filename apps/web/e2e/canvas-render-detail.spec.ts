@@ -69,17 +69,26 @@ test('大画布按需内容保留端口、原图与下载，拖动后保存撤�
     .poll(() => image.evaluate((element) => (element as HTMLImageElement).naturalWidth))
     .toBe(640);
   const before = fixture.canvas().nodes.find((item) => item.id === id)!;
+  // 默认仅聚焦的连线有动画。拖动节点会卸载相邻边，另选一条静止边验证动画暂停和恢复。
+  const stationaryEdge = fixture
+    .canvas()
+    .edges.find((edge) => edge.sourceNodeId !== id && edge.targetNodeId !== id)!;
+  const stationary = page.locator(`.react-flow__edge[data-id="${stationaryEdge.id}"]`);
+  await stationary.dispatchEvent('click');
+  const effect = stationary.locator('.canvas-edge-effect-meteor');
+  await expect(effect).toHaveCSS('visibility', 'visible');
   const bounds = (await node.boundingBox())!;
   await page.mouse.move(bounds.x + 15, bounds.y + 15);
+  await page.keyboard.down('Shift');
   await page.mouse.down();
   await page.mouse.move(bounds.x + 75, bounds.y + 35, { steps: 12 });
   expect(await page.locator('.react-flow__edge').count()).toBeLessThan(173);
   await expect(page.getByRole('region', { name: '工作流画布' })).toHaveClass(/is-node-dragging/);
-  const effect = page.locator('.canvas-edge-effect-meteor').first();
   await expect(effect).toHaveCSS('animation-play-state', 'paused');
   await expect(effect).toHaveCSS('visibility', 'hidden');
   await expect(effect).toHaveCSS('filter', 'none');
   await page.mouse.up();
+  await page.keyboard.up('Shift');
   await expect(page.locator('.react-flow__edge')).toHaveCount(173);
   await expect(page.getByRole('region', { name: '工作流画布' })).not.toHaveClass(
     /is-node-dragging/,
@@ -101,13 +110,16 @@ test('大画布按需内容保留端口、原图与下载，拖动后保存撤�
   await expect
     .poll(() => fixture.canvas().nodes.find((item) => item.id === id)!.position)
     .toEqual(before.position);
-  await node.hover();
+  // 先在卡片角落选中节点，再单击画面，避免把同一位置的连续点击识别为画布双击。
+  await node.click({ position: { x: 15, y: 15 } });
+  const preview = node.getByRole('button', { name: `预览图片：${before.data.label}`, exact: true });
+  await expect(preview).toBeVisible();
   await openNodeMedia(node);
-  const dialog = page.getByRole('dialog');
-  const original = dialog.locator('img');
-  await expect
-    .poll(() => original.evaluate((element) => (element as HTMLImageElement).naturalWidth))
-    .toBe(3840);
+  const dialog = page.getByRole('dialog', { name: before.data.label, exact: true });
+  await expect(dialog).toBeVisible();
+  const original = dialog.locator('.artifact-preview-image-content > img');
+  await expect(original).toHaveJSProperty('naturalWidth', 3840);
+  await expect(original).toHaveJSProperty('naturalHeight', 2160);
   const downloadPromise = page.waitForEvent('download');
   await dialog.getByRole('button', { name: '下载原文件' }).click();
   await inspectDownload(
@@ -116,6 +128,12 @@ test('大画布按需内容保留端口、原图与下载，拖动后保存撤�
     `${before.data.label}.png`,
   );
   await dialog.getByRole('button', { name: '关闭预览' }).click();
+  await expect(dialog).toBeHidden();
+  await preview.press('Enter');
+  await expect(dialog).toBeVisible();
+  await expect(original).toHaveJSProperty('naturalWidth', 3840);
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
   await settleFrames(page);
   await page.screenshot({ path: testInfo.outputPath('large-canvas-normal.png') });
   expect(errors).toEqual([]);

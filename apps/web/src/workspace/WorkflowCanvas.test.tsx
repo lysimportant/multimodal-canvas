@@ -155,6 +155,7 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     onSelectionEnd,
     nodesDraggable,
     nodesConnectable,
+    onlyRenderVisibleElements,
     panOnDrag,
     multiSelectionKeyCode,
     onConnectStart,
@@ -199,6 +200,7 @@ vi.mock('@xyflow/react', async (importOriginal) => {
     onSelectionEnd?: React.MouseEventHandler;
     nodesDraggable?: boolean;
     nodesConnectable?: boolean;
+    onlyRenderVisibleElements?: boolean;
     panOnDrag?: boolean | number[];
     multiSelectionKeyCode?: string[];
     onConnectStart?: (event: MouseEvent, params: Record<string, unknown>) => void;
@@ -238,6 +240,7 @@ vi.mock('@xyflow/react', async (importOriginal) => {
       onSelectionEnd,
       nodesDraggable,
       nodesConnectable,
+      onlyRenderVisibleElements,
       panOnDrag,
       multiSelectionKeyCode,
       connectionLineComponent,
@@ -593,6 +596,51 @@ describe('WorkflowCanvas 节点点击不自动聚焦与空格键聚焦', () => {
     },
   );
 
+  it('节点按下期间等待点击确认后再挂载快捷编辑器', async () => {
+    const { user, node } = setupFocus({ nodes: [generateNode], selectedNode: generateNode });
+    await waitFor(() => expect(document.querySelector('.quick-editor-overlay')).toBeVisible());
+
+    fireEvent(
+      node,
+      new MouseEvent('pointerdown', {
+        bubbles: true,
+        button: 0,
+        clientX: 120,
+        clientY: 160,
+      }),
+    );
+    expect(document.querySelector('.quick-editor-overlay')).toBeNull();
+    fireEvent(
+      node,
+      new MouseEvent('pointerup', {
+        bubbles: true,
+        button: 0,
+        clientX: 120,
+        clientY: 160,
+      }),
+    );
+    expect(document.querySelector('.quick-editor-overlay')).toBeNull();
+
+    await user.click(within(node).getByTestId('node-body-icon'));
+    await waitFor(() => expect(document.querySelector('.quick-editor-overlay')).toBeVisible());
+  });
+
+  it('当前节点按下可预览媒体时保留编辑状态，实际起拖后关闭', async () => {
+    const { props, node, view } = setupFocus({ nodes: [generateNode], selectedNode: generateNode });
+    const media = document.createElement('img');
+    media.className = 'artifact-preview-node-media';
+    media.setAttribute('aria-haspopup', 'dialog');
+    node.append(media);
+    const editor = () => document.querySelector('.quick-editor-overlay');
+    await waitFor(() => expect(editor()).toBeVisible());
+    for (const type of ['pointerdown', 'pointerup', 'pointerdown']) {
+      fireEvent(media, new MouseEvent(type, { bubbles: true, button: 0 }));
+      expect(editor()).toBeVisible();
+    }
+    view.rerender(<WorkflowCanvas {...props} nodes={[{ ...generateNode, dragging: true }]} />);
+    expect(editor()).toBeNull();
+  });
+
   it('画布滚轮不设人为上限，放大按钮可继续放大超过 200% 的视口', async () => {
     const { user } = setupFocus({ zoom: 2.5, nodes: [generateNode] });
     expect(CANVAS_MAX_ZOOM).toBe(Infinity);
@@ -887,7 +935,12 @@ describe('WorkflowCanvas context menu', () => {
     reactFlowMock.viewportX = transform.x;
     reactFlowMock.viewportY = transform.y;
     reactFlowMock.viewportZoom = transform.zoom;
+    flowBounds.mockImplementationOnce(() => {
+      expect(canvas).toHaveClass('is-viewport-moving');
+      return flowRect;
+    });
     act(() => reactFlowMock.onMoveEnd?.());
+    expect(canvas).not.toHaveClass('is-viewport-moving');
     expect(bounds).toHaveBeenCalledTimes(1);
     expect(flowBounds).toHaveBeenCalledTimes(1);
     expect(props.onCanvasCenterChange).toHaveBeenLastCalledWith({ x: 95, y: 112 });
@@ -1132,7 +1185,7 @@ describe('WorkflowCanvas context menu', () => {
     render(<WorkflowCanvas {...props} />);
     const target = screen.getByTestId(`canvas-node-${node.id}`);
     fireEvent.doubleClick(target);
-    await user.click(screen.getByRole('menuitem', { name: '生成到新节点' }));
+    await user.click(screen.getByRole('menuitem', { name: '创建新节点' }));
     expect(props.onRunNode).toHaveBeenCalledWith(node, 'newNode');
     fireEvent.doubleClick(target);
     await user.click(screen.getByRole('menuitem', { name: '修改图片' }));
@@ -1186,7 +1239,7 @@ describe('WorkflowCanvas context menu', () => {
     await userEvent.click(screen.getByRole('button', { name: '生成' }));
     expect(props.onRunNode).toHaveBeenLastCalledWith(b, 'sameNode');
     fireEvent.doubleClick(screen.getByTestId('canvas-node-b'));
-    for (const name of ['开始生成', '生成到新节点']) {
+    for (const name of ['开始生成', '创建新节点']) {
       expect(screen.getByRole('menuitem', { name })).not.toHaveAttribute('aria-disabled', 'true');
     }
     await userEvent.click(screen.getByRole('menuitem', { name: '开始生成' }));
@@ -1195,7 +1248,7 @@ describe('WorkflowCanvas context menu', () => {
     expect(screen.getByRole('button', { name: '生成中' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '新节点' })).toBeDisabled();
     fireEvent.doubleClick(screen.getByTestId('canvas-node-a'));
-    for (const name of ['开始生成', '生成到新节点']) {
+    for (const name of ['开始生成', '创建新节点']) {
       expect(screen.getByRole('menuitem', { name })).toHaveAttribute('aria-disabled', 'true');
     }
     expect(props.onRunNode).toHaveBeenCalledTimes(2);
@@ -1262,9 +1315,7 @@ describe('WorkflowCanvas context menu', () => {
         expect(stopMenu).toHaveAttribute('aria-disabled', 'false');
       }
       expect(within(menu).queryByRole('menuitem', { name: '开始生成' })).not.toBeInTheDocument();
-      expect(
-        within(menu).queryByRole('menuitem', { name: '生成到新节点' }),
-      ).not.toBeInTheDocument();
+      expect(within(menu).queryByRole('menuitem', { name: '创建新节点' })).not.toBeInTheDocument();
       fireEvent.keyDown(menu, { key: 'Escape' });
       expect(screen.queryByRole('menu', { name: menuName })).not.toBeInTheDocument();
       expect(screen.queryByRole('region', { name: settingsName })).not.toBeInTheDocument();
@@ -1501,7 +1552,7 @@ describe('WorkflowCanvas context menu', () => {
     const target = screen.getByTestId(`canvas-node-${node.id}`);
     fireEvent.doubleClick(target);
     expect(screen.queryByRole('menuitem', { name: '开始生成' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('menuitem', { name: '生成到新节点' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: '创建新节点' })).not.toBeInTheDocument();
     for (const name of ['停止生成', '修改图片']) {
       const item = screen.getByRole('menuitem', { name });
       expect(item).toHaveAttribute('aria-disabled', 'true');
@@ -1676,7 +1727,7 @@ describe('WorkflowCanvas context menu', () => {
     expect(
       Number.parseInt(overlay?.style.top ?? '', 10) +
         Number.parseInt(overlay?.style.getPropertyValue('--quick-editor-max-height') ?? '', 10),
-    ).toBeLessThanOrEqual(620 - 64);
+    ).toBeLessThanOrEqual(620 - 106);
 
     nodeRect = createMockRect(380, 150, 180, 80);
     canvasNode.style.transform = 'translate(1px)';
@@ -1696,13 +1747,13 @@ describe('WorkflowCanvas context menu', () => {
         Number.parseInt(overlay?.style.getPropertyValue('--quick-editor-max-height') ?? '', 10),
     ).toBeLessThanOrEqual(90 + 620);
 
-    nodeRect = createMockRect(600, 570, 180, 80);
+    nodeRect = createMockRect(600, 612, 180, 80);
     canvasNode.style.transform = 'translate(3px)';
     await waitFor(() => {
       expect(overlay).toHaveAttribute('data-placement', 'above');
       expect(overlay).toHaveStyle({ left: '222px', width: '570px' });
     });
-    expect(Number.parseInt(overlay?.style.top ?? '', 10)).toBeLessThanOrEqual(nodeRect.top - 64);
+    expect(Number.parseInt(overlay?.style.top ?? '', 10)).toBeLessThanOrEqual(nodeRect.top - 106);
   });
 
   it('按真实面板高度连续拖动：触边前不换向，超过节点四分之三才换向且不缩成细条', async () => {
@@ -1736,7 +1787,7 @@ describe('WorkflowCanvas context menu', () => {
       const switched = frame >= path.indexOf(447);
       await waitFor(() =>
         expect(overlay).toHaveStyle({
-          top: `${switched ? top - 64 - 220 : Math.min(top + 80 + 16, 482)}px`,
+          top: `${switched ? top - 106 - 220 : Math.min(top + 80 + 16, 482)}px`,
         }),
       );
       expect(overlay).toHaveAttribute('data-placement', switched ? 'above' : 'below');
@@ -1746,7 +1797,7 @@ describe('WorkflowCanvas context menu', () => {
       );
       const overlayTop = Number.parseFloat(overlay.style.top);
       expect(maxHeight).toBe(220);
-      expect(overlayTop).toBe(switched ? top - 64 - 220 : Math.min(top + 80 + 16, 482));
+      expect(overlayTop).toBe(switched ? top - 106 - 220 : Math.min(top + 80 + 16, 482));
       expect(overlayTop).toBeGreaterThanOrEqual(98);
       expect(overlayTop + maxHeight).toBeLessThanOrEqual(702);
     }
@@ -2260,6 +2311,26 @@ describe('WorkflowCanvas context menu', () => {
     // 只改路径形态不能重置特效。
     expect(canvas).toHaveAttribute('data-edge-path-style', 'straight');
     expect(canvas).toHaveAttribute('data-edge-effect', 'breathe');
+  });
+
+  it('按选区实际高亮边数简化装饰，拖动中不反复切换，退出后保留原偏好', () => {
+    const targets = Array.from({ length: 24 }, (_, i) => ({ ...sourceNode, id: 'target-' + i }));
+    const edges = targets.map(({ id }) => ({ id, source: generateNode.id, target: id }));
+    const props = createProps({ nodes: [generateNode, ...targets], edges, edgeEffect: 'meteor' });
+    const { rerender } = render(<WorkflowCanvas {...props} edges={edges.slice(1)} />);
+    const canvas = screen.getByRole('region', { name: '工作流画布' });
+    expect(canvas).not.toHaveAttribute('data-dense-highlight');
+    rerender(<WorkflowCanvas {...props} />);
+    expect(canvas).toHaveAttribute('data-dense-highlight', 'true');
+    rerender(
+      <WorkflowCanvas {...props} nodes={[{ ...generateNode, dragging: true }, ...targets]} />,
+    );
+    expect(canvas).toHaveAttribute('data-dense-highlight', 'true');
+    rerender(
+      <WorkflowCanvas {...props} nodes={[{ ...generateNode, selected: false }, ...targets]} />,
+    );
+    expect(canvas).not.toHaveAttribute('data-dense-highlight');
+    expect(canvas).toHaveAttribute('data-edge-effect', 'meteor');
   });
 
   it('prevents browser page zoom for Ctrl+wheel events on the canvas', () => {
@@ -2803,6 +2874,13 @@ describe('WorkflowCanvas 主体磁吸连接', () => {
     measuredNode(target);
     const Preview = reactFlowMock.connectionLineComponent!;
     const isValid = reactFlowMock.isValidConnection;
+    act(() => {
+      reactFlowMock.onConnectStart?.(new MouseEvent('mousedown'), {
+        nodeId: source.id,
+        handleId: 'output:image',
+        handleType: 'source',
+      });
+    });
     const preview = renderPreview(previewProps(from));
     dragNodeRender.mockClear();
     reactFlowMock.setState.mockClear();
@@ -2821,6 +2899,95 @@ describe('WorkflowCanvas 主体磁吸连接', () => {
     );
     expect(reactFlowMock.connectionLineComponent).toBe(Preview);
     expect(reactFlowMock.isValidConnection).toBe(isValid);
+  });
+
+  it('已预览的可用端口在目标隐藏后失效，旧的库松手结果不建立连线', () => {
+    const props = createProps({ nodes: [source, target] });
+    const canvas = render(<WorkflowCanvas {...props} />);
+    const destination = {
+      source: source.id,
+      sourceHandle: 'output:image',
+      target: target.id,
+      targetHandle: 'input:content',
+    };
+    act(() => {
+      reactFlowMock.onConnectStart?.(new MouseEvent('mousedown'), {
+        nodeId: source.id,
+        handleId: destination.sourceHandle,
+        handleType: 'source',
+      });
+    });
+    expect(reactFlowMock.isValidConnection?.(destination)).toBe(true);
+
+    canvas.rerender(<WorkflowCanvas {...props} nodes={[source, { ...target, hidden: true }]} />);
+    act(() => {
+      (reactFlowMock.storeProps.onConnect as WorkflowCanvasProps['onConnect'])(destination);
+      reactFlowMock.onConnectEnd?.(new MouseEvent('mouseup'), {
+        isValid: true,
+        toHandle: { nodeId: target.id, id: destination.targetHandle, type: 'target' },
+      });
+    });
+    expect(reactFlowMock.isValidConnection?.(destination)).toBe(false);
+    expect(props.onConnect).not.toHaveBeenCalled();
+  });
+
+  it('视频端口松手时以最新连线复核循环，转交图错误且不打开角色菜单', () => {
+    const video: AssetFlowNode = {
+      ...target,
+      type: 'video',
+      data: { ...target.data, mediaType: 'video', videoMode: 'first_last_frame' },
+    };
+    const props = createProps({ nodes: [source, video] });
+    const canvas = render(<WorkflowCanvas {...props} />);
+    const destination = {
+      source: source.id,
+      sourceHandle: 'output:image',
+      target: video.id,
+      targetHandle: 'visual:left',
+    };
+    act(() => {
+      reactFlowMock.onConnectStart?.(new MouseEvent('mousedown'), {
+        nodeId: source.id,
+        handleId: destination.sourceHandle,
+        handleType: 'source',
+      });
+    });
+    expect(reactFlowMock.isValidConnection?.(destination)).toBe(true);
+
+    const edges = [{ id: 'reverse', source: video.id, target: source.id }];
+    canvas.rerender(<WorkflowCanvas {...props} edges={edges} />);
+    act(() => {
+      (reactFlowMock.storeProps.onConnect as WorkflowCanvasProps['onConnect'])(destination);
+      reactFlowMock.onConnectEnd?.(new MouseEvent('mouseup'), {
+        isValid: true,
+        toHandle: { nodeId: video.id, id: destination.targetHandle, type: 'target' },
+      });
+    });
+    expect(props.onConnect).toHaveBeenCalledExactlyOnceWith({
+      ...destination,
+      targetHandle: 'input:firstFrame',
+    });
+    expect(screen.queryByRole('menu', { name: '选择图片在视频中的用途' })).not.toBeInTheDocument();
+  });
+
+  it('派生连线在纯位移帧复用，来源内容变化后更新', () => {
+    const derived = {
+      ...source,
+      data: { ...source.data, derivedFromNodeId: target.id },
+    };
+    const props = createProps({ nodes: [target, derived] });
+    const canvas = render(<WorkflowCanvas {...props} />);
+    const displayedEdges = reactFlowMock.edges;
+    expect(displayedEdges).toMatchObject([{ source: target.id, target: derived.id }]);
+
+    const moved = { ...derived, position: { x: 25, y: 30 } };
+    canvas.rerender(<WorkflowCanvas {...props} nodes={[target, moved]} />);
+    expect(reactFlowMock.edges).toBe(displayedEdges);
+
+    canvas.rerender(
+      <WorkflowCanvas {...props} nodes={[target, { ...moved, data: source.data }]} />,
+    );
+    expect(reactFlowMock.edges).toHaveLength(0);
   });
 });
 
@@ -4725,5 +4892,12 @@ describe('WorkflowCanvas 拖动左侧 x 与底部 y 全屏对齐虚线', () => {
         nodes: [{ id: 'zoom-a' }, { id: 'zoom-b' }],
       }),
     );
+  });
+
+  it('canvasLoading 为 true 时显示居中画布加载遮罩，false 时隐藏', () => {
+    const view = render(<WorkflowCanvas {...createProps({ canvasLoading: true })} />);
+    expect(screen.getByRole('status')).toHaveTextContent('正在加载画布…');
+    view.rerender(<WorkflowCanvas {...createProps({ canvasLoading: false })} />);
+    expect(screen.queryByText('正在加载画布…')).not.toBeInTheDocument();
   });
 });

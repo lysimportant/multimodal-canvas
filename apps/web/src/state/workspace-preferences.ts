@@ -6,7 +6,11 @@ import { parseCanvasBackground } from '../app-contract-utils';
 import { readStoredAuthSession, subscribeAuthSession } from '../auth-client';
 import type { CanvasBackground } from '../workspace/contracts';
 import type { CanvasPriceUnit } from '../workspace/canvas-price-display';
-import type { CanvasEdgeEffect, CanvasEdgePathStyle } from '../workspace/canvas-edge-appearance';
+import type {
+  CanvasEdgeEffect,
+  CanvasEdgeEffectMode,
+  CanvasEdgePathStyle,
+} from '../workspace/canvas-edge-appearance';
 
 export const CANVAS_BACKGROUND_KEY = 'multimodal-canvas:background';
 export const CANVAS_THEME_KEY = 'multimodal-canvas:theme';
@@ -21,6 +25,10 @@ export const CANVAS_EXPOSURE_LIMIT = 15;
 export const CANVAS_EDGE_STYLE_KEY = 'multimodal-canvas:edge-style';
 export const CANVAS_EDGE_PATH_STYLE_KEY = 'multimodal-canvas:edge-path-style';
 export const CANVAS_EDGE_EFFECT_KEY = 'multimodal-canvas:edge-effect';
+/** 连线特效触发模式：默认 `focus`（仅选中/聚焦节点时播放特效），降低大画布常态渲染开销。 */
+export const CANVAS_EDGE_EFFECT_MODE_KEY = 'multimodal-canvas:edge-effect-mode';
+/** 是否渲染画布连接线；隐藏仅跳过 SVG 渲染，不改变实际连线数据与运行关系。 */
+export const CANVAS_SHOW_EDGES_KEY = 'multimodal-canvas:show-edges';
 /** 用户显式固定/收起的资源栏状态；只有抽屉版本标记有效时才恢复旧布尔值。 */
 export const RESOURCE_PANEL_COLLAPSED_KEY = 'multimodal-canvas:resource-panel-collapsed';
 export const RESOURCE_PANEL_DOCKED_KEY = 'multimodal-canvas:resource-panel-docked';
@@ -49,6 +57,10 @@ type PreferenceValues = {
   canvasEdgePathStyle: CanvasEdgePathStyle;
   /** 连接线动态特效；切换特效不会改变路径几何。 */
   canvasEdgeEffect: CanvasEdgeEffect;
+  /** 连线特效触发模式；默认仅在选中/聚焦节点时播放。 */
+  canvasEdgeEffectMode: CanvasEdgeEffectMode;
+  /** 是否显示画布连接线；隐藏后不渲染连线，不影响实际连接关系与运行。 */
+  canvasShowEdges: boolean;
   /** true 为默认紧凑抽屉；false 为用户主动固定展开，不包含临时悬停状态。 */
   isResourcePanelCollapsed: boolean;
   /** 桌面贴边模式，独立于恢复普通布局时的展开偏好。 */
@@ -71,6 +83,8 @@ export type WorkspacePreferencesState = PreferenceValues & {
   setNodeCorners: (corners: NodeCorners) => void;
   setCanvasEdgePathStyle: (pathStyle: CanvasEdgePathStyle) => void;
   setCanvasEdgeEffect: (effect: CanvasEdgeEffect) => void;
+  setCanvasEdgeEffectMode: (mode: CanvasEdgeEffectMode) => void;
+  setCanvasShowEdges: (visible: ValueUpdater<boolean>) => void;
   setResourcePanelCollapsed: (collapsed: ValueUpdater<boolean>) => void;
   setResourcePanelDocked: (docked: boolean) => void;
   setShowImageEditSourceCard: (visible: ValueUpdater<boolean>) => void;
@@ -87,6 +101,8 @@ export const workspacePreferenceDefaults: PreferenceValues = {
   nodeCorners: 'rounded',
   canvasEdgePathStyle: 'bezier',
   canvasEdgeEffect: 'meteor',
+  canvasEdgeEffectMode: 'focus',
+  canvasShowEdges: true,
   isResourcePanelCollapsed: true,
   isResourcePanelDocked: false,
   showImageEditSourceCard: true,
@@ -97,6 +113,7 @@ export const workspacePreferenceDefaults: PreferenceValues = {
 const canvasThemes: CanvasTheme[] = ['eye-care', 'light', 'dark', 'gray', 'sepia', 'contrast'];
 const canvasEdgePathStyles: CanvasEdgePathStyle[] = ['bezier', 'smoothstep', 'straight'];
 const canvasEdgeEffects: CanvasEdgeEffect[] = ['meteor', 'marching', 'breathe', 'none'];
+const canvasEdgeEffectModes: CanvasEdgeEffectMode[] = ['focus', 'always', 'off'];
 
 /**
  * 旧单一偏好的显式迁移映射。
@@ -150,6 +167,8 @@ function parsePreferences(storage: Storage): PreferenceValues | null {
   const rawNodeCorners = storage.getItem(NODE_CORNERS_KEY);
   const rawPathStyle = storage.getItem(CANVAS_EDGE_PATH_STYLE_KEY);
   const rawEffect = storage.getItem(CANVAS_EDGE_EFFECT_KEY);
+  const rawEffectMode = storage.getItem(CANVAS_EDGE_EFFECT_MODE_KEY);
+  const rawShowEdges = storage.getItem(CANVAS_SHOW_EDGES_KEY);
   const rawLegacyEdgeStyle = storage.getItem(CANVAS_EDGE_STYLE_KEY);
   const rawCollapsed = storage.getItem(RESOURCE_PANEL_COLLAPSED_KEY);
   const rawDocked = storage.getItem(RESOURCE_PANEL_DOCKED_KEY);
@@ -166,6 +185,8 @@ function parsePreferences(storage: Storage): PreferenceValues | null {
     rawNodeCorners === null &&
     rawPathStyle === null &&
     rawEffect === null &&
+    rawEffectMode === null &&
+    rawShowEdges === null &&
     rawLegacyEdgeStyle === null &&
     rawCollapsed === null &&
     rawDocked === null &&
@@ -193,6 +214,10 @@ function parsePreferences(storage: Storage): PreferenceValues | null {
     canvasEdgeEffect: canvasEdgeEffects.includes(rawEffect as CanvasEdgeEffect)
       ? (rawEffect as CanvasEdgeEffect)
       : (migrated?.canvasEdgeEffect ?? workspacePreferenceDefaults.canvasEdgeEffect),
+    canvasEdgeEffectMode: canvasEdgeEffectModes.includes(rawEffectMode as CanvasEdgeEffectMode)
+      ? (rawEffectMode as CanvasEdgeEffectMode)
+      : workspacePreferenceDefaults.canvasEdgeEffectMode,
+    canvasShowEdges: rawShowEdges !== 'false',
     isResourcePanelCollapsed: drawerVersion !== '1' || rawCollapsed !== 'false',
     isResourcePanelDocked: rawDocked === 'true',
     showImageEditSourceCard: rawSourceCard !== 'false',
@@ -228,6 +253,8 @@ const preferenceStorage: StateStorage = {
       storage.setItem(NODE_CORNERS_KEY, state.nodeCorners);
       storage.setItem(CANVAS_EDGE_PATH_STYLE_KEY, state.canvasEdgePathStyle);
       storage.setItem(CANVAS_EDGE_EFFECT_KEY, state.canvasEdgeEffect);
+      storage.setItem(CANVAS_EDGE_EFFECT_MODE_KEY, state.canvasEdgeEffectMode);
+      storage.setItem(CANVAS_SHOW_EDGES_KEY, String(state.canvasShowEdges));
       storage.removeItem(CANVAS_EDGE_STYLE_KEY);
       storage.setItem(RESOURCE_PANEL_COLLAPSED_KEY, String(state.isResourcePanelCollapsed));
       storage.setItem(RESOURCE_PANEL_DOCKED_KEY, String(state.isResourcePanelDocked));
@@ -250,6 +277,8 @@ const preferenceStorage: StateStorage = {
     storage?.removeItem(NODE_CORNERS_KEY);
     storage?.removeItem(CANVAS_EDGE_PATH_STYLE_KEY);
     storage?.removeItem(CANVAS_EDGE_EFFECT_KEY);
+    storage?.removeItem(CANVAS_EDGE_EFFECT_MODE_KEY);
+    storage?.removeItem(CANVAS_SHOW_EDGES_KEY);
     storage?.removeItem(CANVAS_EDGE_STYLE_KEY);
     storage?.removeItem(RESOURCE_PANEL_COLLAPSED_KEY);
     storage?.removeItem(RESOURCE_PANEL_DOCKED_KEY);
@@ -353,6 +382,11 @@ export const useWorkspacePreferences = create<WorkspacePreferencesState>()(
       setNodeCorners: (value) => set({ nodeCorners: parseNodeCorners(value) }),
       setCanvasEdgePathStyle: (canvasEdgePathStyle) => set({ canvasEdgePathStyle }),
       setCanvasEdgeEffect: (canvasEdgeEffect) => set({ canvasEdgeEffect }),
+      setCanvasEdgeEffectMode: (canvasEdgeEffectMode) => set({ canvasEdgeEffectMode }),
+      setCanvasShowEdges: (visible) =>
+        set((state) => ({
+          canvasShowEdges: typeof visible === 'function' ? visible(state.canvasShowEdges) : visible,
+        })),
       setResourcePanelCollapsed: (collapsed) =>
         set((state) => ({
           isResourcePanelDocked: false,
@@ -388,6 +422,8 @@ export const useWorkspacePreferences = create<WorkspacePreferencesState>()(
         nodeCorners,
         canvasEdgePathStyle,
         canvasEdgeEffect,
+        canvasEdgeEffectMode,
+        canvasShowEdges,
         isResourcePanelCollapsed,
         isResourcePanelDocked,
         showImageEditSourceCard,
@@ -401,6 +437,8 @@ export const useWorkspacePreferences = create<WorkspacePreferencesState>()(
         nodeCorners,
         canvasEdgePathStyle,
         canvasEdgeEffect,
+        canvasEdgeEffectMode,
+        canvasShowEdges,
         isResourcePanelCollapsed,
         isResourcePanelDocked,
         showImageEditSourceCard,

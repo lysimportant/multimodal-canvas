@@ -64,6 +64,7 @@ export interface ProjectStore {
   setArchived(id: string, archived: boolean, scope?: ProjectScope): Promise<Project | undefined>;
   delete(id: string, scope?: ProjectScope): Promise<boolean>;
   getCanvas(id: string, scope?: ProjectScope): Promise<CanvasDocument | undefined>;
+  getCanvasRevision?(id: string, scope?: ProjectScope): Promise<number | undefined>;
   /** 按 revision 保存画布；导入传入的默认模型与画布一并提交，任一写入失败不得部分生效。 */
   updateCanvas(
     id: string,
@@ -201,6 +202,12 @@ export class MemoryProjectStore implements ProjectStore {
     const project = this.projects.get(id);
     if (!project || (scope.ownerId && project.ownerId !== scope.ownerId)) return undefined;
     return project.canvas;
+  }
+
+  async getCanvasRevision(id: string, scope: ProjectScope = {}): Promise<number | undefined> {
+    const project = this.projects.get(id);
+    if (!project || (scope.ownerId && project.ownerId !== scope.ownerId)) return undefined;
+    return project.canvas.revision;
   }
 
   async updateCanvas(
@@ -388,6 +395,13 @@ export class FileProjectStore implements ProjectStore {
     const project = this.projects.get(id);
     if (!project || (scope.ownerId && project.ownerId !== scope.ownerId)) return undefined;
     return structuredClone(project.canvas);
+  }
+
+  async getCanvasRevision(id: string, scope: ProjectScope = {}): Promise<number | undefined> {
+    await this.ready;
+    const project = this.projects.get(id);
+    if (!project || (scope.ownerId && project.ownerId !== scope.ownerId)) return undefined;
+    return project.canvas.revision;
   }
 
   async updateCanvas(
@@ -765,6 +779,19 @@ export class PrismaProjectStore implements ProjectStore {
     return canvas ? mapCanvas(canvas) : undefined;
   }
 
+  async getCanvasRevision(id: string, scope: ProjectScope = {}): Promise<number | undefined> {
+    const canvas = scope.ownerId
+      ? await this.prisma.canvas.findFirst({
+          where: { projectId: id, project: { ownerId: scope.ownerId } },
+          select: { revision: true },
+        })
+      : await this.prisma.canvas.findUnique({
+          where: { projectId: id },
+          select: { revision: true },
+        });
+    return canvas?.revision;
+  }
+
   async updateCanvas(
     id: string,
     document: CanvasDocument,
@@ -797,12 +824,77 @@ export class PrismaProjectStore implements ProjectStore {
       }
       assertCanvasGroupsPreserved(readStoredGroups(canvas.groups)?.groups, document);
 
+      const canIncrementalDiff =
+        typeof transaction.canvasNode?.findMany === 'function' &&
+        typeof transaction.canvasEdge?.findMany === 'function' &&
+        typeof transaction.canvasNode?.update === 'function' &&
+        typeof transaction.canvasEdge?.update === 'function';
+
+      type ExistingNodeRow = {
+        id: string;
+        type: string;
+        mode: string;
+        label: string;
+        positionX?: number;
+        positionY?: number;
+        assetId: string | null;
+        contentUrl: string | null;
+        data: unknown;
+      };
+      type ExistingEdgeRow = {
+        id: string;
+        sourceNodeId: string;
+        sourceHandle: string;
+        targetNodeId: string;
+        targetHandle: string;
+        sortOrder: number;
+      };
+
       const boundNodes = document.nodes.filter((node) => node.data.assetId !== undefined);
       const previousBindings = new Map<
         string,
         { assetId: string | null; data: CanvasNode['data'] }
       >();
-      if (options?.assetValidation === 'changed' && boundNodes.length > 0) {
+      let existingNodeRows: ExistingNodeRow[] = [];
+      let existingEdgeRows: ExistingEdgeRow[] = [];
+      if (canIncrementalDiff) {
+        [existingNodeRows, existingEdgeRows] = await Promise.all([
+          transaction.canvasNode.findMany({
+            where: { canvasId: canvas.id },
+            select: {
+              id: true,
+              type: true,
+              mode: true,
+              label: true,
+              positionX: true,
+              positionY: true,
+              assetId: true,
+              contentUrl: true,
+              data: true,
+            },
+          }),
+          transaction.canvasEdge.findMany({
+            where: { canvasId: canvas.id },
+            select: {
+              id: true,
+              sourceNodeId: true,
+              sourceHandle: true,
+              targetNodeId: true,
+              targetHandle: true,
+              sortOrder: true,
+            },
+          }),
+        ]);
+        if (options?.assetValidation === 'changed' && boundNodes.length > 0) {
+          const existingById = new Map(existingNodeRows.map((row) => [row.id, row]));
+          for (const node of boundNodes) {
+            const row = existingById.get(node.id);
+            if (row) {
+              previousBindings.set(row.id, { assetId: row.assetId, data: mapNodeData(row) });
+            }
+          }
+        }
+      } else if (options?.assetValidation === 'changed' && boundNodes.length > 0) {
         const rows = await transaction.canvasNode.findMany({
           where: { canvasId: canvas.id, id: { in: boundNodes.map((node) => node.id) } },
           select: {
@@ -819,6 +911,8 @@ export class PrismaProjectStore implements ProjectStore {
           previousBindings.set(row.id, { assetId: row.assetId, data: mapNodeData(row) });
         }
       }
+      const existingNodeById = new Map(existingNodeRows.map((row) => [row.id, row]));
+      const existingEdgeById = new Map(existingEdgeRows.map((row) => [row.id, row]));
       const unchangedNodeIds = new Set(
         boundNodes
           .filter((node) =>
@@ -886,43 +980,148 @@ export class PrismaProjectStore implements ProjectStore {
         );
       }
 
-      await transaction.canvasEdge.deleteMany({ where: { canvasId: canvas.id } });
-      await transaction.canvasNode.deleteMany({ where: { canvasId: canvas.id } });
-      if (document.nodes.length > 0) {
-        await transaction.canvasNode.createMany({
-          data: document.nodes.map((node) => ({
-            id: node.id,
-            canvasId: canvas.id,
-            type: mediaTypeToPrisma[node.data.mediaType],
-            mode: nodeModeToPrisma[node.data.mode],
-            label: node.data.label,
-            positionX: node.position.x,
-            positionY: node.position.y,
-            // 保留数据库已置空的外键及 JSON 中的历史引用。
-            assetId: unchangedNodeIds.has(node.id)
-              ? previousBindings.get(node.id)!.assetId
-              : (node.data.assetId ?? null),
-            contentUrl: node.data.contentUrl ?? null,
-            data: {
-              ...node.data,
-              ...(node.width !== undefined ? { __canvasWidth: node.width } : {}),
-              ...(node.height !== undefined ? { __canvasHeight: node.height } : {}),
-            } as Prisma.InputJsonValue,
-          })),
-        });
-      }
-      if (document.edges.length > 0) {
-        await transaction.canvasEdge.createMany({
-          data: document.edges.map((edge) => ({
-            id: edge.id,
-            canvasId: canvas.id,
-            sourceNodeId: edge.sourceNodeId,
-            sourceHandle: edge.sourceHandle,
-            targetNodeId: edge.targetNodeId,
-            targetHandle: edge.targetHandle,
-            sortOrder: edge.order,
-          })),
-        });
+      const nextNodeRows = document.nodes.map((node) => ({
+        id: node.id,
+        canvasId: canvas.id,
+        type: mediaTypeToPrisma[node.data.mediaType],
+        mode: nodeModeToPrisma[node.data.mode],
+        label: node.data.label,
+        positionX: node.position.x,
+        positionY: node.position.y,
+        // 保留数据库已置空的外键及 JSON 中的历史引用。
+        assetId: unchangedNodeIds.has(node.id)
+          ? previousBindings.get(node.id)!.assetId
+          : (node.data.assetId ?? null),
+        contentUrl: node.data.contentUrl ?? null,
+        data: {
+          ...node.data,
+          ...(node.width !== undefined ? { __canvasWidth: node.width } : {}),
+          ...(node.height !== undefined ? { __canvasHeight: node.height } : {}),
+        } as Prisma.InputJsonValue,
+      }));
+      const nextEdgeRows = document.edges.map((edge) => ({
+        id: edge.id,
+        canvasId: canvas.id,
+        sourceNodeId: edge.sourceNodeId,
+        sourceHandle: edge.sourceHandle,
+        targetNodeId: edge.targetNodeId,
+        targetHandle: edge.targetHandle,
+        sortOrder: edge.order,
+      }));
+
+      if (!canIncrementalDiff) {
+        await transaction.canvasEdge.deleteMany({ where: { canvasId: canvas.id } });
+        await transaction.canvasNode.deleteMany({ where: { canvasId: canvas.id } });
+        if (nextNodeRows.length > 0) {
+          await transaction.canvasNode.createMany({ data: nextNodeRows });
+        }
+        if (nextEdgeRows.length > 0) {
+          await transaction.canvasEdge.createMany({ data: nextEdgeRows });
+        }
+      } else {
+        // 增量差异写入：只删除移除项、插入新增项、更新变更项，避免 100+ 节点画布每次保存全删全插。
+        const incomingNodeIds = new Set(document.nodes.map((node) => node.id));
+        const incomingEdgeIds = new Set(document.edges.map((edge) => edge.id));
+        const deletedEdgeIds = existingEdgeRows
+          .filter((edge) => !incomingEdgeIds.has(edge.id))
+          .map((edge) => edge.id);
+        const deletedNodeIds = existingNodeRows
+          .filter((node) => !incomingNodeIds.has(node.id))
+          .map((node) => node.id);
+
+        const createdNodes: typeof nextNodeRows = [];
+        const updatedNodes: typeof nextNodeRows = [];
+        for (const nextRow of nextNodeRows) {
+          const existingRow = existingNodeById.get(nextRow.id);
+          if (!existingRow) {
+            createdNodes.push(nextRow);
+            continue;
+          }
+          if (
+            existingRow.type !== nextRow.type ||
+            existingRow.mode !== nextRow.mode ||
+            existingRow.label !== nextRow.label ||
+            existingRow.positionX !== nextRow.positionX ||
+            existingRow.positionY !== nextRow.positionY ||
+            existingRow.assetId !== nextRow.assetId ||
+            existingRow.contentUrl !== nextRow.contentUrl ||
+            stableJsonString(existingRow.data) !== stableJsonString(nextRow.data)
+          ) {
+            updatedNodes.push(nextRow);
+          }
+        }
+
+        const createdEdges: typeof nextEdgeRows = [];
+        const updatedEdges: typeof nextEdgeRows = [];
+        for (const nextEdge of nextEdgeRows) {
+          const existingEdge = existingEdgeById.get(nextEdge.id);
+          if (!existingEdge) {
+            createdEdges.push(nextEdge);
+            continue;
+          }
+          if (
+            existingEdge.sourceNodeId !== nextEdge.sourceNodeId ||
+            existingEdge.sourceHandle !== nextEdge.sourceHandle ||
+            existingEdge.targetNodeId !== nextEdge.targetNodeId ||
+            existingEdge.targetHandle !== nextEdge.targetHandle ||
+            existingEdge.sortOrder !== nextEdge.sortOrder
+          ) {
+            updatedEdges.push(nextEdge);
+          }
+        }
+
+        // 外键安全顺序：先删移除边 -> 再删移除节点 -> 再插新节点 -> 更新变更节点 -> 插新边 -> 更新变更边。
+        if (deletedEdgeIds.length > 0) {
+          await transaction.canvasEdge.deleteMany({
+            where: { canvasId: canvas.id, id: { in: deletedEdgeIds } },
+          });
+        }
+        if (deletedNodeIds.length > 0) {
+          await transaction.canvasNode.deleteMany({
+            where: { canvasId: canvas.id, id: { in: deletedNodeIds } },
+          });
+        }
+        if (createdNodes.length > 0) {
+          await transaction.canvasNode.createMany({ data: createdNodes });
+        }
+        for (let i = 0; i < updatedNodes.length; i += 16) {
+          await Promise.all(
+            updatedNodes.slice(i, i + 16).map((row) =>
+              transaction.canvasNode.update({
+                where: { id: row.id },
+                data: {
+                  type: row.type,
+                  mode: row.mode,
+                  label: row.label,
+                  positionX: row.positionX,
+                  positionY: row.positionY,
+                  assetId: row.assetId,
+                  contentUrl: row.contentUrl,
+                  data: row.data,
+                },
+              }),
+            ),
+          );
+        }
+        if (createdEdges.length > 0) {
+          await transaction.canvasEdge.createMany({ data: createdEdges });
+        }
+        for (let i = 0; i < updatedEdges.length; i += 16) {
+          await Promise.all(
+            updatedEdges.slice(i, i + 16).map((edge) =>
+              transaction.canvasEdge.update({
+                where: { id: edge.id },
+                data: {
+                  sourceNodeId: edge.sourceNodeId,
+                  sourceHandle: edge.sourceHandle,
+                  targetNodeId: edge.targetNodeId,
+                  targetHandle: edge.targetHandle,
+                  sortOrder: edge.sortOrder,
+                },
+              }),
+            ),
+          );
+        }
       }
 
       if (modelDefaults) await writeProjectModelDefaults(transaction, id, modelDefaults);
@@ -1140,8 +1339,19 @@ function mapNodeData(node: {
   data: unknown;
 }): CanvasNode['data'] {
   const rawData = isRecord(node.data) ? node.data : {};
-  const parsedData: Record<string, unknown> = {};
+  const assetId = rawData.assetId ?? node.assetId;
+  const contentUrl = rawData.contentUrl ?? node.contentUrl;
+  const fastParsed = nodeDataSchema.safeParse({
+    ...rawData,
+    label: rawData.label ?? node.label,
+    mediaType: rawData.mediaType ?? fromPrismaMediaType(node.type),
+    mode: rawData.mode ?? fromPrismaNodeMode(node.mode),
+    ...(assetId ? { assetId } : {}),
+    ...(contentUrl ? { contentUrl } : {}),
+  });
+  if (fastParsed.success) return fastParsed.data;
 
+  const parsedData: Record<string, unknown> = {};
   for (const field of nodeDataFields) {
     const parsed = nodeDataSchema.shape[field].safeParse(rawData[field]);
     if (parsed.success) parsedData[field] = parsed.data;
@@ -1159,6 +1369,21 @@ function mapNodeData(node: {
       ? { contentUrl: parsedData.contentUrl ?? node.contentUrl! }
       : {}),
   });
+}
+
+function stableJsonString(value: unknown): string {
+  return JSON.stringify(sortJsonValue(value));
+}
+
+function sortJsonValue(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(sortJsonValue);
+  const record = value as Record<string, unknown>;
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(record).sort()) {
+    if (record[key] !== undefined) sorted[key] = sortJsonValue(record[key]);
+  }
+  return sorted;
 }
 
 function readStoredDimensions(value: unknown): { width?: number; height?: number } {

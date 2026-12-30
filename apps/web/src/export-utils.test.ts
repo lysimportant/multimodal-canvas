@@ -6,6 +6,7 @@ import {
   fetchProjectExport,
   filenameFromContentDisposition,
   sanitizeDownloadFilename,
+  triggerBrowserDownloadUrl,
   type DownloadDocument,
   type ProjectExportDownload,
 } from './export-utils';
@@ -49,6 +50,38 @@ describe('project export helpers', () => {
       '.. report final .json',
     );
     expect(sanitizeDownloadFilename('...', 'fallback.json')).toBe('fallback.json');
+  });
+
+  it('triggers a native browser download URL without creating an object URL', () => {
+    const anchor = {
+      href: '',
+      download: '',
+      rel: '',
+      style: { display: '' },
+      click: vi.fn(),
+      remove: vi.fn(),
+    };
+    const appendChild = vi.fn();
+    const documentRef = {
+      createElement: vi.fn(() => anchor),
+      body: { appendChild },
+      documentElement: { appendChild },
+    } as unknown as DownloadDocument;
+
+    triggerBrowserDownloadUrl(
+      'https://love.lolicon.beer/v1/assets/a1/versions/1/content?access_token=tok',
+      '分镜/01.mp4',
+      { documentRef },
+    );
+
+    expect(anchor.href).toBe(
+      'https://love.lolicon.beer/v1/assets/a1/versions/1/content?access_token=tok',
+    );
+    expect(anchor.download).toBe('分镜 01.mp4');
+    expect(anchor.rel).toBe('noopener');
+    expect(appendChild).toHaveBeenCalledWith(anchor);
+    expect(anchor.click).toHaveBeenCalledOnce();
+    expect(anchor.remove).toHaveBeenCalledOnce();
   });
 
   it('prefers RFC 5987 filenames and safely falls back', () => {

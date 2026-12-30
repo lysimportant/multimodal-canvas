@@ -1,6 +1,7 @@
 import { MemoryAiSettingsStore } from './fixtures/memory-ai-settings';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { createHash, createHmac } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 
 import { MemoryAssetStore } from './assets';
 import { buildApp } from './fixtures/test-app';
@@ -1269,6 +1270,181 @@ describe('project and canvas endpoints', () => {
       url: `/v1/projects/${projectId}/canvas`,
     });
     expect(current.json().canvas).toEqual({ revision: 1, nodes: [], edges: [] });
+  });
+
+  it('accepts gzip-compressed PATCH /canvas, rejects corrupt gzip and oversized decompressed body', async () => {
+    const prevLimit = process.env.API_BODY_LIMIT_BYTES;
+    process.env.API_BODY_LIMIT_BYTES = '4096';
+    const gzipApp = buildApp({ logger: false });
+    try {
+      const create = await gzipApp.inject({
+        method: 'POST',
+        url: '/v1/projects',
+        payload: { name: 'Gzip canvas test' },
+      });
+      const projectId = create.json().project.id;
+      const payload = {
+        revision: 0,
+        nodes: [
+          {
+            id: 'node_text',
+            type: 'text',
+            position: { x: 10, y: 20 },
+            data: { label: 'Text', mediaType: 'text', mode: 'generate', prompt: 'hello gzip' },
+          },
+        ],
+        edges: [],
+      };
+      const compressed = gzipSync(Buffer.from(JSON.stringify(payload), 'utf8'));
+      const saved = await gzipApp.inject({
+        method: 'PATCH',
+        url: `/v1/projects/${projectId}/canvas`,
+        headers: {
+          'content-type': 'application/json',
+          'content-encoding': 'gzip',
+          'content-length': String(compressed.byteLength),
+        },
+        payload: compressed,
+      });
+      expect(saved.statusCode).toBe(200);
+      expect(saved.json().canvas).toMatchObject({ revision: 1, nodes: payload.nodes });
+
+      const corrupt = Buffer.from('not-a-valid-gzip-stream', 'utf8');
+      const badGzip = await gzipApp.inject({
+        method: 'PATCH',
+        url: `/v1/projects/${projectId}/canvas`,
+        headers: {
+          'content-type': 'application/json',
+          'content-encoding': 'gzip',
+          'content-length': String(corrupt.byteLength),
+        },
+        payload: corrupt,
+      });
+      expect(badGzip.statusCode).toBe(400);
+      expect(badGzip.json()).toMatchObject({ code: 'invalid_content_encoding' });
+
+      const oversized = {
+        revision: 1,
+        nodes: [
+          {
+            id: 'node_huge',
+            type: 'text',
+            position: { x: 0, y: 0 },
+            data: {
+              label: 'Huge',
+              mediaType: 'text',
+              mode: 'generate',
+              prompt: 'a'.repeat(10_000),
+            },
+          },
+        ],
+        edges: [],
+      };
+      const oversizedGzip = gzipSync(Buffer.from(JSON.stringify(oversized), 'utf8'));
+      expect(oversizedGzip.byteLength).toBeLessThan(4096);
+      const tooLarge = await gzipApp.inject({
+        method: 'PATCH',
+        url: `/v1/projects/${projectId}/canvas`,
+        headers: {
+          'content-type': 'application/json',
+          'content-encoding': 'gzip',
+          'content-length': String(oversizedGzip.byteLength),
+        },
+        payload: oversizedGzip,
+      });
+      expect(tooLarge.statusCode).toBe(413);
+      expect(tooLarge.json()).toMatchObject({ code: 'request_body_too_large' });
+    } finally {
+      if (prevLimit === undefined) delete process.env.API_BODY_LIMIT_BYTES;
+      else process.env.API_BODY_LIMIT_BYTES = prevLimit;
+      await gzipApp.close();
+    }
+  });
+
+  it('deduplicates listVersions across repeated mentions and short-circuits stale 409 before mention checks', async () => {
+    const projectStore = new MemoryProjectStore();
+    const assetStore = new MemoryAssetStore();
+    const listVersionsSpy = vi.spyOn(assetStore, 'listVersions');
+    const getMetadataSpy = vi.spyOn(assetStore, 'getMetadata');
+    const mentionApp = buildApp({ logger: false, projectStore, assetStore });
+    try {
+      const create = await mentionApp.inject({
+        method: 'POST',
+        url: '/v1/projects',
+        payload: { name: 'Mention cache test' },
+      });
+      const projectId = create.json().project.id;
+      const asset = await assetStore.create({
+        name: 'ref.png',
+        mediaType: 'image',
+        mimeType: 'image/png',
+        content: Buffer.from('png-data'),
+        projectId,
+      });
+      const mentionNode = (id: string) => ({
+        id,
+        type: 'video' as const,
+        position: { x: 0, y: 0 },
+        data: {
+          label: id,
+          mediaType: 'video' as const,
+          mode: 'generate' as const,
+          promptDocument: {
+            version: 1 as const,
+            blocks: [
+              {
+                type: 'mention' as const,
+                mentionId: `m1_${id}`,
+                assetId: asset.id,
+                assetVersion: 1,
+                mediaType: 'image' as const,
+                label: 'ref.png',
+              },
+              {
+                type: 'mention' as const,
+                mentionId: `m2_${id}`,
+                assetId: asset.id,
+                assetVersion: 1,
+                mediaType: 'image' as const,
+                label: 'ref.png',
+              },
+            ],
+          },
+        },
+      });
+      listVersionsSpy.mockClear();
+      getMetadataSpy.mockClear();
+
+      const saved = await mentionApp.inject({
+        method: 'PATCH',
+        url: `/v1/projects/${projectId}/canvas`,
+        payload: {
+          revision: 0,
+          nodes: [mentionNode('n1'), mentionNode('n2'), mentionNode('n3')],
+          edges: [],
+        },
+      });
+      expect(saved.statusCode).toBe(200);
+      expect(listVersionsSpy).toHaveBeenCalledTimes(1);
+
+      listVersionsSpy.mockClear();
+      getMetadataSpy.mockClear();
+      const stale = await mentionApp.inject({
+        method: 'PATCH',
+        url: `/v1/projects/${projectId}/canvas`,
+        payload: {
+          revision: 0,
+          nodes: [mentionNode('n1')],
+          edges: [],
+        },
+      });
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json()).toMatchObject({ revision: 1 });
+      expect(listVersionsSpy).not.toHaveBeenCalled();
+      expect(getMetadataSpy).not.toHaveBeenCalled();
+    } finally {
+      await mentionApp.close();
+    }
   });
 
   it('rejects an invalid canvas before it reaches the project store', async () => {
@@ -3230,6 +3406,50 @@ describe('project event stream', () => {
       await reader.cancel();
       expect(stream).toContain(`event: run.updated\ndata: ${JSON.stringify(rest)}\n\n`);
       expect(stream).not.toContain('not-public');
+    } finally {
+      controller.abort();
+      await streamApp.close();
+    }
+  });
+
+  it('polls canvas revision without calling getCanvas and emits canvas.updated on bump', async () => {
+    const projectStore = new MemoryProjectStore();
+    const getCanvasSpy = vi.spyOn(projectStore, 'getCanvas');
+    const getCanvasRevisionSpy = vi.spyOn(projectStore, 'getCanvasRevision');
+    const streamApp = buildApp({ logger: false, projectStore });
+    const address = await streamApp.listen({ port: 0, host: '127.0.0.1' });
+    const controller = new AbortController();
+    try {
+      const create = await streamApp.inject({
+        method: 'POST',
+        url: '/v1/projects',
+        payload: { name: 'SSE revision poll' },
+      });
+      const projectId = create.json().project.id;
+      getCanvasSpy.mockClear();
+      getCanvasRevisionSpy.mockClear();
+
+      const response = await fetch(`${address}/v1/projects/${projectId}/events`, {
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(4000)]),
+      });
+      expect(response.status).toBe(200);
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let stream = '';
+      while (!stream.includes('event: canvas.updated')) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        stream += decoder.decode(chunk.value, { stream: true });
+      }
+      await projectStore.updateCanvas(projectId, { revision: 0, nodes: [], edges: [] });
+      while (!stream.includes('"revision":1')) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        stream += decoder.decode(chunk.value, { stream: true });
+      }
+      await reader.cancel();
+      expect(getCanvasRevisionSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(getCanvasSpy).not.toHaveBeenCalled();
     } finally {
       controller.abort();
       await streamApp.close();

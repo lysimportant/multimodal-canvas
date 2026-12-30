@@ -11,7 +11,7 @@ const viewportMock = vi.hoisted(() => ({
   x: 0,
   y: 0,
   zoom: 1,
-  nodes: [] as AssetFlowNode[],
+  nodeLookup: new Map<string, { internals: { userNode: AssetFlowNode } }>(),
   listeners: new Set<() => void>(),
   /** 注册视口变更监听，返回卸载清理函数。 */
   subscribe(listener: () => void) {
@@ -32,7 +32,7 @@ vi.mock('@xyflow/react', async () => {
       transform: [number, number, number];
       width: number;
       height: number;
-      nodes: AssetFlowNode[];
+      nodeLookup: typeof viewportMock.nodeLookup;
     }) => T,
     equalityFn: (previous: T, next: T) => boolean = Object.is,
   ): T {
@@ -41,7 +41,7 @@ vi.mock('@xyflow/react', async () => {
         transform: [viewportMock.x, viewportMock.y, viewportMock.zoom],
         width: 1280,
         height: 720,
-        nodes: viewportMock.nodes,
+        nodeLookup: viewportMock.nodeLookup,
       }),
     });
     const getSnapshot = () => {
@@ -49,7 +49,7 @@ vi.mock('@xyflow/react', async () => {
         transform: [viewportMock.x, viewportMock.y, viewportMock.zoom],
         width: 1280,
         height: 720,
-        nodes: viewportMock.nodes,
+        nodeLookup: viewportMock.nodeLookup,
       });
       if (!equalityFn(selected.current.value, value)) selected.current.value = value;
       return selected.current.value;
@@ -102,7 +102,10 @@ vi.mock('@xyflow/react', async () => {
   };
 });
 
-vi.mock('./node-asset-download', () => ({ fetchNodeAssetDownload: vi.fn() }));
+vi.mock('./node-asset-download', () => ({
+  fetchNodeAssetDownload: vi.fn(),
+  downloadNodeAsset: vi.fn(),
+}));
 vi.mock('../export-utils', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../export-utils')>()),
   downloadProjectExport: vi.fn(),
@@ -112,10 +115,10 @@ import type { NodeProps } from '@xyflow/react';
 import type { Asset, RunRecord } from '@multimodal-canvas/domain';
 import type { AssetFlowNode, FlowEdge } from '../canvas-utils';
 import type { ClientRunRecord } from '../run-update-utils';
-import { downloadProjectExport } from '../export-utils';
-import { fetchNodeAssetDownload } from './node-asset-download';
+import { downloadNodeAsset, fetchNodeAssetDownload } from './node-asset-download';
 import * as auth from '../auth-client';
 import * as thumbnails from './image-thumbnail-cache';
+import * as videoInputSummary from './video-input-summary';
 import {
   AssetNode,
   CanvasSelectionModeContext,
@@ -154,6 +157,53 @@ function updateViewport(patch: Partial<Pick<typeof viewportMock, 'x' | 'y' | 'zo
     Object.assign(viewportMock, patch);
     viewportMock.listeners.forEach((listener) => listener());
   });
+}
+
+/** React Flow 持有同一个节点索引，位置变化可能换掉节点对象。 */
+function setFlowNodes(nodes: AssetFlowNode[]) {
+  viewportMock.nodeLookup.clear();
+  for (const node of nodes) {
+    viewportMock.nodeLookup.set(node.id, { internals: { userNode: node } });
+  }
+}
+
+function mockCanvasVisibility() {
+  const observers: TestIntersectionObserver[] = [];
+  class TestIntersectionObserver {
+    private targets = new Set<Element>();
+
+    constructor(
+      private callback: IntersectionObserverCallback,
+      readonly options?: IntersectionObserverInit,
+    ) {
+      observers.push(this);
+    }
+
+    observe(target: Element) {
+      this.targets.add(target);
+      if (!this.options?.root) {
+        queueMicrotask(() => this.notify(target, true, new DOMRect(0, 0, 220, 160)));
+      }
+    }
+
+    unobserve(target: Element) {
+      this.targets.delete(target);
+    }
+
+    disconnect() {
+      this.targets.clear();
+    }
+
+    notify(target: Element, isIntersecting: boolean, boundingClientRect: DOMRect) {
+      if (!this.targets.has(target)) return;
+      this.callback(
+        [{ target, isIntersecting, boundingClientRect } as IntersectionObserverEntry],
+        this as unknown as IntersectionObserver,
+      );
+    }
+  }
+  vi.stubGlobal('IntersectionObserver', TestIntersectionObserver);
+  return () => observers.filter((observer) => observer.options?.root);
 }
 
 /** 模拟浏览器返回的已平移边界；输入为未避让的屏幕坐标，不执行真实布局。 */
@@ -385,7 +435,7 @@ afterEach(() => {
   viewportMock.x = 0;
   viewportMock.y = 0;
   viewportMock.zoom = 1;
-  viewportMock.nodes = [];
+  viewportMock.nodeLookup.clear();
   nodeConnectionsMock.mockReturnValue([]);
 });
 
@@ -640,7 +690,7 @@ describe('AssetNode result presentation', () => {
     expect(surface).not.toHaveAttribute('data-preview-compact-controls');
   });
 
-  it('大画布缩放摘要保留场记板标识，不依赖悬浮操作栏挂载', () => {
+  it('大画布缩放时保持预览挂载且不挂载未选中悬浮操作栏，保留场记板标识', () => {
     viewportMock.zoom = 0.2;
     const node = makeNode({
       mediaType: 'video',
@@ -668,13 +718,12 @@ describe('AssetNode result presentation', () => {
     );
     expect(view.container.querySelector('.flow-asset-node')).toHaveAttribute(
       'data-render-detail',
-      'compact',
+      'full',
     );
     expect(view.container.querySelector('.flow-node-floating-controls')).toBeNull();
     expect(view.container.querySelector('.flow-node-recreation-badge')).toHaveTextContent(
       '短视频复刻',
     );
-    expect(view.container.querySelector('.flow-node-summary .lucide-clapperboard')).not.toBeNull();
   });
 
   it('悬浮按钮整项 hover 显示简述，仍直接位于操作栏且不继承描边按钮', async () => {
@@ -1967,22 +2016,20 @@ describe('AssetNode result presentation', () => {
       buttonName: '下载图片',
     },
   ])('下载 $label 与当前回显使用相同资产地址', async ({ data, assetId, url, buttonName }) => {
-    const download = { blob: new Blob(['media']), filename: '原文件' };
-    vi.mocked(fetchNodeAssetDownload).mockResolvedValueOnce(download);
+    vi.mocked(downloadNodeAsset).mockResolvedValueOnce(undefined);
     const node = makeNode(data);
     renderNode(node);
 
     await userEvent.click(screen.getByRole('button', { name: buttonName }));
     await waitFor(() =>
-      expect(downloadProjectExport).toHaveBeenCalledWith({
-        ...download,
-        node: { label: node.data.label },
-      }),
-    );
-    expect(fetchNodeAssetDownload).toHaveBeenCalledWith(
-      expect.objectContaining({ id: assetId, contentUrl: url }),
-      expect.any(AbortSignal),
-      ...(data.mediaType === 'video' ? [undefined, expect.any(Function)] : []),
+      expect(downloadNodeAsset).toHaveBeenCalledWith(
+        expect.objectContaining({ id: assetId, contentUrl: url }),
+        expect.objectContaining({
+          node: { label: node.data.label },
+          signal: expect.any(AbortSignal),
+          ...(data.mediaType === 'video' ? { onProgress: expect.any(Function) } : {}),
+        }),
+      ),
     );
   });
 
@@ -2008,10 +2055,7 @@ describe('AssetNode result presentation', () => {
         />
       </NodeQuickEditorIdContext.Provider>
     );
-    const download = { blob: new Blob(['media']), filename: '原文件.mp4' };
-    vi.mocked(fetchNodeAssetDownload)
-      .mockResolvedValueOnce(download)
-      .mockResolvedValueOnce(download);
+    vi.mocked(downloadNodeAsset).mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined);
     const view = render(scene('旧名称'));
     view.rerender(scene('当前名称'));
 
@@ -2020,15 +2064,10 @@ describe('AssetNode result presentation', () => {
     const viewer = await screen.findByRole('dialog', { name: '当前名称结果' });
     await user.click(within(viewer).getByRole('button', { name: '下载原文件' }));
 
-    const expected = {
-      ...download,
-      node: { label: '当前名称' },
-    };
-    await waitFor(() => expect(downloadProjectExport).toHaveBeenCalledTimes(2));
-    expect(downloadProjectExport).toHaveBeenNthCalledWith(1, expected);
-    expect(downloadProjectExport).toHaveBeenNthCalledWith(2, expected);
-    for (const [asset] of vi.mocked(fetchNodeAssetDownload).mock.calls) {
+    await waitFor(() => expect(downloadNodeAsset).toHaveBeenCalledTimes(2));
+    for (const [asset, options] of vi.mocked(downloadNodeAsset).mock.calls) {
       expect(asset).toMatchObject({ id: result.assetId, latestVersion: result.version });
+      expect(options?.node).toEqual({ label: '当前名称' });
     }
   });
 
@@ -2058,8 +2097,7 @@ describe('AssetNode result presentation', () => {
         } as unknown as RunRecord)
       : undefined;
     mockThumbnail(640, 360);
-    const download = { blob: new Blob(['media']), filename: '原文件.png' };
-    vi.mocked(fetchNodeAssetDownload).mockResolvedValueOnce(download);
+    vi.mocked(downloadNodeAsset).mockResolvedValueOnce(undefined);
     render(
       <NodeRunContext.Provider value={run ? { [node.id]: run } : null}>
         <AssetNode {...({ id: node.id, data: node.data } as NodeProps<AssetFlowNode>)} />
@@ -2068,22 +2106,21 @@ describe('AssetNode result presentation', () => {
 
     await userEvent.click(screen.getByRole('button', { name: '下载图片' }));
     await waitFor(() =>
-      expect(downloadProjectExport).toHaveBeenCalledWith({
-        ...download,
-        node: { label: node.data.label },
-      }),
-    );
-    expect(fetchNodeAssetDownload).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({
-        id: 'result-image',
-        contentUrl: '/v1/assets/result-image/versions/3/content',
-      }),
-      expect.any(AbortSignal),
+      expect(downloadNodeAsset).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          id: 'result-image',
+          contentUrl: '/v1/assets/result-image/versions/3/content',
+        }),
+        expect.objectContaining({
+          node: { label: node.data.label },
+          signal: expect.any(AbortSignal),
+        }),
+      ),
     );
   });
 
   it('下载失败显示错误并允许重试', async () => {
-    vi.mocked(fetchNodeAssetDownload).mockRejectedValueOnce(new Error('下载失败（403），请重试'));
+    vi.mocked(downloadNodeAsset).mockRejectedValueOnce(new Error('下载失败（403），请重试'));
     renderNode(
       makeNode({
         mediaType: 'image',
@@ -2095,20 +2132,16 @@ describe('AssetNode result presentation', () => {
     await userEvent.click(button);
     expect(await screen.findByRole('alert')).toHaveTextContent('下载失败（403），请重试');
     expect(button).toBeEnabled();
-    expect(downloadProjectExport).not.toHaveBeenCalled();
 
-    vi.mocked(fetchNodeAssetDownload).mockResolvedValueOnce({
-      blob: new Blob(['media']),
-      filename: 'image.png',
-    });
+    vi.mocked(downloadNodeAsset).mockResolvedValueOnce(undefined);
     await userEvent.click(button);
-    await waitFor(() => expect(downloadProjectExport).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(downloadNodeAsset).toHaveBeenCalledTimes(2));
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
   it('下载期间防止重复请求，切换结果取消旧下载', async () => {
-    let resolveDownload!: (value: { blob: Blob; filename: string }) => void;
-    vi.mocked(fetchNodeAssetDownload).mockImplementationOnce(
+    let resolveDownload!: () => void;
+    vi.mocked(downloadNodeAsset).mockImplementationOnce(
       () =>
         new Promise((resolve) => {
           resolveDownload = resolve;
@@ -2128,8 +2161,8 @@ describe('AssetNode result presentation', () => {
     expect(status).toHaveClass('flow-node-download-overlay');
     expect(status.querySelector('.flow-node-download-spinner.spin')).not.toBeNull();
     await userEvent.click(button);
-    expect(fetchNodeAssetDownload).toHaveBeenCalledTimes(1);
-    const signal = vi.mocked(fetchNodeAssetDownload).mock.calls[0][1];
+    expect(downloadNodeAsset).toHaveBeenCalledTimes(1);
+    const signal = vi.mocked(downloadNodeAsset).mock.calls[0][1]?.signal;
 
     view.rerender(
       <AssetNode
@@ -2141,9 +2174,8 @@ describe('AssetNode result presentation', () => {
       />,
     );
     expect(signal?.aborted).toBe(true);
-    resolveDownload({ blob: new Blob(['old']), filename: 'old.mp4' });
+    resolveDownload();
     await waitFor(() => expect(screen.getByRole('button', { name: '下载视频' })).toBeEnabled());
-    expect(downloadProjectExport).not.toHaveBeenCalled();
   });
 
   it('桌面悬浮栏不再渲染重命名按钮，改由左上角编辑入口行内重命名且 Escape 取消草稿', async () => {
@@ -2339,8 +2371,7 @@ describe('AssetNode result presentation', () => {
 
   it('节点外不重复显示快捷按钮，六项操作均保留在悬浮栏并支持信息与下载', async () => {
     const user = userEvent.setup();
-    const download = { blob: new Blob(['video-bytes']), filename: '文案生成结果.mp4' };
-    vi.mocked(fetchNodeAssetDownload).mockResolvedValueOnce(download);
+    vi.mocked(downloadNodeAsset).mockResolvedValueOnce(undefined);
     const content = {
       upload: vi.fn().mockResolvedValue(undefined),
       saveText: vi.fn().mockResolvedValue(undefined),
@@ -2387,20 +2418,18 @@ describe('AssetNode result presentation', () => {
 
     await user.click(toolbar.getByRole('button', { name: '下载视频' }));
     await waitFor(() =>
-      expect(downloadProjectExport).toHaveBeenCalledWith({
-        ...download,
-        node: { label: node.data.label },
-      }),
-    );
-    expect(fetchNodeAssetDownload).toHaveBeenCalledWith(
-      expect.objectContaining({
-        id: 'side-actions-video',
-        latestVersion: 1,
-        contentUrl: 'https://assets.example/versions/1/content',
-      }),
-      expect.any(AbortSignal),
-      undefined,
-      expect.any(Function),
+      expect(downloadNodeAsset).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: 'side-actions-video',
+          latestVersion: 1,
+          contentUrl: 'https://assets.example/versions/1/content',
+        }),
+        expect.objectContaining({
+          node: { label: node.data.label },
+          signal: expect.any(AbortSignal),
+          onProgress: expect.any(Function),
+        }),
+      ),
     );
   });
 
@@ -2454,8 +2483,7 @@ describe('AssetNode result presentation', () => {
 
   it('图片显示实际像素，低于所选尺寸时提示但仍下载原文件', async () => {
     mockThumbnail(1672, 941);
-    const download = { blob: new Blob(['original']), filename: '原图.png' };
-    vi.mocked(fetchNodeAssetDownload).mockResolvedValueOnce(download);
+    vi.mocked(downloadNodeAsset).mockResolvedValueOnce(undefined);
     renderNode(
       makeNode({
         mediaType: 'image',
@@ -2481,10 +2509,13 @@ describe('AssetNode result presentation', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     await userEvent.click(screen.getByRole('button', { name: '下载图片' }));
     await waitFor(() =>
-      expect(downloadProjectExport).toHaveBeenCalledWith({
-        ...download,
-        node: { label: '文案生成' },
-      }),
+      expect(downloadNodeAsset).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'result-image' }),
+        expect.objectContaining({
+          node: { label: '文案生成' },
+          signal: expect.any(AbortSignal),
+        }),
+      ),
     );
   });
 
@@ -3638,8 +3669,8 @@ describe('画布选区模式', () => {
     ['offscreen', 2400, 1],
     ['compact', 100, 0.3],
   ] as const)(
-    '选区经过 %s 节点不强制挂载预览，离开选区后悬停只恢复节点预览',
-    async (detail, x, zoom) => {
+    '选区经过 %s 节点时保持 full 不闪烁且不挂载悬浮操作栏，聚焦后显示操作',
+    async (_detail, x, zoom) => {
       mockThumbnail(640, 480);
       viewportMock.zoom = zoom;
       const node = makeNode({
@@ -3671,21 +3702,16 @@ describe('画布选区模式', () => {
       expect(handles.length).toBeGreaterThan(0);
       view.rerender(scene(true, true));
       fireEvent.mouseEnter(shell);
-      expect(shell).toHaveAttribute('data-render-detail', detail);
-      expect(shell.querySelector('img')).toBeNull();
-      expect(thumbnails.acquireImageThumbnail).not.toHaveBeenCalled();
+      expect(shell).toHaveAttribute('data-render-detail', 'full');
+      expect(screen.queryByRole('group', { name: '节点操作：文案生成' })).toBeNull();
       view.rerender(scene(true, false));
-      expect(shell).toHaveAttribute('data-render-detail', detail);
+      expect(shell).toHaveAttribute('data-render-detail', 'full');
       expect(Array.from(shell.querySelectorAll('.react-flow__handle'))).toEqual(handles);
       expect(updateNodeInternalsMock).not.toHaveBeenCalled();
       view.rerender(scene(false, false));
-      expect(shell).toHaveAttribute('data-render-detail', detail);
-      expect(thumbnails.acquireImageThumbnail).not.toHaveBeenCalled();
-      fireEvent.mouseEnter(shell);
       await waitFor(() =>
         expect(shell.querySelector('img')).toHaveAttribute('src', 'blob:node-thumbnail'),
       );
-      expect(thumbnails.acquireImageThumbnail).toHaveBeenCalledTimes(1);
       expect(shell).toHaveAttribute('data-render-detail', 'full');
       expect(screen.queryByRole('group', { name: '节点操作：文案生成' })).toBeNull();
       fireEvent.focus(shell);
@@ -3865,6 +3891,92 @@ describe('画布选区模式', () => {
 });
 
 describe('大画布按需显示', () => {
+  it('共享视口观察，连续缩放保留已加载图片，远离后释放并在预热区恢复', async () => {
+    const canvasObservers = mockCanvasVisibility();
+    mockThumbnail(640, 480);
+    const asset = makeNode({
+      mediaType: 'image',
+      assetId: 'viewport-image',
+      mimeType: 'image/png',
+      contentUrl: '/v1/assets/viewport-image/versions/1/content',
+    });
+    const text = { ...makeNode(), id: 'outside-node' };
+    const scene = (selected: boolean) => (
+      <CanvasPerformanceContext.Provider value>
+        <div className="react-flow">
+          <div className="react-flow__viewport">
+            <AssetNode
+              {...({ id: asset.id, data: asset.data, selected } as NodeProps<AssetFlowNode>)}
+            />
+            <AssetNode {...({ id: text.id, data: text.data } as NodeProps<AssetFlowNode>)} />
+          </div>
+        </div>
+      </CanvasPerformanceContext.Provider>
+    );
+    const view = render(scene(false));
+    const [imageShell, outsideShell] = view.container.querySelectorAll('.flow-asset-node');
+    const viewport = view.container.querySelector<HTMLElement>('.react-flow__viewport')!;
+    const handles = Array.from(imageShell.querySelectorAll('.react-flow__handle'));
+    const fullSize = new DOMRect(0, 0, 220, 160);
+    const compactSize = new DOMRect(0, 0, 66, 48);
+    expect(canvasObservers()).toHaveLength(1);
+    const [observer] = canvasObservers();
+    expect(observer.options?.rootMargin).toBe('300px');
+    act(() => {
+      observer.notify(imageShell, true, fullSize);
+      observer.notify(outsideShell, false, fullSize);
+    });
+    expect(imageShell).toHaveAttribute('data-render-detail', 'full');
+    expect(outsideShell).toHaveAttribute('data-render-detail', 'offscreen');
+    await waitFor(() =>
+      expect(imageShell.querySelector('img')).toHaveAttribute('src', 'blob:node-thumbnail'),
+    );
+    const image = imageShell.querySelector('img')!;
+    fireEvent.load(image);
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const measure = vi.spyOn(imageShell, 'getBoundingClientRect').mockReturnValue(compactSize);
+      await act(async () => {
+        for (const zoom of [0.8, 0.6, 0.4, 0.3]) viewport.style.transform = `scale(${zoom})`;
+      });
+      expect(measure).not.toHaveBeenCalled();
+      expect(imageShell).toHaveAttribute('data-render-detail', 'full');
+      act(() => vi.advanceTimersByTime(150));
+      expect(measure).toHaveBeenCalledOnce();
+      expect(imageShell).toHaveAttribute('data-render-detail', 'compact');
+      expect(imageShell.querySelector('img')).toBe(image);
+      expect(Array.from(imageShell.querySelectorAll('.react-flow__handle'))).toEqual(handles);
+
+      act(() => observer.notify(imageShell, false, compactSize));
+      act(() => vi.advanceTimersByTime(500));
+      expect(imageShell.querySelector('img')).toBe(image);
+      act(() => observer.notify(imageShell, true, compactSize));
+      act(() => vi.advanceTimersByTime(750));
+      expect(imageShell.querySelector('img')).toBe(image);
+      expect(thumbnails.acquireImageThumbnail).toHaveBeenCalledOnce();
+
+      view.rerender(scene(true));
+      act(() => observer.notify(imageShell, false, compactSize));
+      act(() => vi.advanceTimersByTime(750));
+      expect(imageShell).toHaveAttribute('data-render-detail', 'full');
+      expect(imageShell.querySelector('img')).toBe(image);
+      view.rerender(scene(false));
+      expect(imageShell).toHaveAttribute('data-render-detail', 'offscreen');
+      expect(imageShell.querySelector('img')).toBeNull();
+      expect(Array.from(imageShell.querySelectorAll('.react-flow__handle'))).toEqual(handles);
+      act(() => observer.notify(imageShell, true, fullSize));
+      expect(imageShell).toHaveAttribute('data-render-detail', 'full');
+    } finally {
+      vi.useRealTimers();
+    }
+    await waitFor(() =>
+      expect(imageShell.querySelector('img')).toHaveAttribute('src', 'blob:node-thumbnail'),
+    );
+    expect(imageShell.querySelector('img')).not.toBe(image);
+    expect(thumbnails.acquireImageThumbnail).toHaveBeenCalledTimes(2);
+  });
+
   it('视频摘要排除停用来源，缺素材来源显示名称和待补齐原因', () => {
     const source = {
       ...makeNode({
@@ -3883,9 +3995,10 @@ describe('大画布按需显示', () => {
       ...makeNode({ label: '缺失图片', mediaType: 'image' }),
       id: 'missing',
     };
-    viewportMock.nodes = [source, disabled, missing];
+    const sources = [source, disabled, missing];
+    setFlowNodes(sources);
     nodeConnectionsMock.mockReturnValue(
-      viewportMock.nodes.map((node) => ({
+      sources.map((node) => ({
         id: node.id,
         source: node.id,
         target: 'node_1',
@@ -3896,14 +4009,91 @@ describe('大画布按需显示', () => {
     expect(screen.getByLabelText('视频输入 1 项，1 项待补齐')).toHaveTextContent('待补齐 ×1');
     expect(screen.getByTitle('缺失图片：尚无素材')).toBeInTheDocument();
     act(() => {
-      viewportMock.nodes = [
-        { ...source, data: { ...source.data, enabled: false } },
-        disabled,
-        missing,
-      ];
+      setFlowNodes([{ ...source, data: { ...source.data, enabled: false } }, disabled, missing]);
       viewportMock.listeners.forEach((listener) => listener());
     });
     expect(screen.getByLabelText('视频输入 0 项，1 项待补齐')).toBeInTheDocument();
+  });
+
+  it('视频摘要按 ID 查询来源和素材，节点移动不重算，冻结版本变化时更新', () => {
+    const target = makeNode({ mediaType: 'video' });
+    const source = {
+      ...makeNode({ mediaType: 'image', mode: 'source', assetId: 'image-off-page' }),
+      id: 'source',
+    };
+    const unrelatedNodes = Array.from({ length: 200 }, (_, index) => ({
+      ...makeNode(),
+      id: `unrelated-${index}`,
+    }));
+    setFlowNodes([target, source, ...unrelatedNodes]);
+    nodeConnectionsMock.mockReturnValue([
+      { id: 'ref', source: source.id, target: target.id, targetHandle: 'input:referenceImage' },
+    ]);
+    const asset: Asset = {
+      id: 'unrelated-asset',
+      name: '未连接的素材',
+      mediaType: 'image',
+      mimeType: 'image/png',
+      status: 'ready',
+      sizeBytes: 1,
+      contentUrl: '/v1/assets/unrelated-asset/content',
+      tags: [],
+      latestVersion: 1,
+    };
+    const assets = new Map(unrelatedNodes.map(({ id }) => [id, { ...asset, id }]));
+    const getNode = vi.spyOn(viewportMock.nodeLookup, 'get');
+    const iterateNodes = vi.spyOn(viewportMock.nodeLookup, Symbol.iterator);
+    const iterateAssets = vi.spyOn(assets, Symbol.iterator);
+    const assetValues = vi.spyOn(assets, 'values');
+    const summarize = vi.spyOn(videoInputSummary, 'summarizeConnectedVideoInputs');
+    const scene = (node: AssetFlowNode) => (
+      <AssetRetentionContext.Provider value={assets}>
+        <AssetNode
+          {...({
+            id: node.id,
+            data: node.data,
+            positionAbsoluteX: node.position.x,
+          } as NodeProps<AssetFlowNode>)}
+        />
+      </AssetRetentionContext.Provider>
+    );
+    const view = render(scene(target));
+    expect(screen.getByTitle(`${source.data.label}：素材版本未知`)).toBeInTheDocument();
+    expect(summarize).toHaveBeenCalledOnce();
+    expect(summarize.mock.calls[0]?.[3]).toBe(assets);
+
+    const movedTarget = { ...target, position: { x: 30, y: 50 } };
+    const movedSource = { ...source, position: { x: 40, y: 60 } };
+    act(() => {
+      setFlowNodes([movedTarget, movedSource, ...unrelatedNodes]);
+      viewportMock.listeners.forEach((listener) => listener());
+    });
+    view.rerender(scene(movedTarget));
+    expect(summarize).toHaveBeenCalledOnce();
+    expect(new Set(getNode.mock.calls.flat())).toEqual(new Set([source.id]));
+    expect(iterateNodes).not.toHaveBeenCalled();
+    expect(iterateAssets).not.toHaveBeenCalled();
+    expect(assetValues).not.toHaveBeenCalled();
+
+    view.rerender(
+      scene({
+        ...movedTarget,
+        data: {
+          ...movedTarget.data,
+          resourceRefs: [
+            {
+              id: 'connected:source:source:image-off-page',
+              assetId: 'image-off-page',
+              assetVersion: 2,
+              mediaType: 'image',
+              name: source.data.label,
+            },
+          ],
+        },
+      }),
+    );
+    expect(screen.getByLabelText('视频输入 1 项')).toBeInTheDocument();
+    expect(summarize).toHaveBeenCalledTimes(2);
   });
 
   it('图片节点不订阅全图连线；视频仅订阅自身入边', () => {
@@ -3932,7 +4122,7 @@ describe('大画布按需显示', () => {
     );
     const view = render(scene(false));
     const shell = view.container.querySelector('.flow-asset-node')!;
-    expect(shell).toHaveAttribute('data-render-detail', 'offscreen');
+    expect(shell).toHaveAttribute('data-render-detail', 'full');
     expect(view.container.querySelector('.flow-node-floating-controls')).toBeNull();
     view.rerender(scene(true));
     expect(shell).toHaveAttribute('data-render-detail', 'full');
@@ -3944,7 +4134,7 @@ describe('大画布按需显示', () => {
     expect(view.container.querySelector('.flow-node-floating-controls')).toBeNull();
   });
 
-  it('远景悬停恢复预览，聚焦显示完整操作，隐藏控件不订阅每一级缩放', () => {
+  it('大画布缩放不卸载预览且不触发未聚焦节点重渲染，聚焦才显示完整操作', () => {
     const node = makeNode();
     const onRender = vi.fn();
     const view = render(
@@ -3965,7 +4155,7 @@ describe('大画布按需显示', () => {
     );
     const shell = view.container.querySelector('.flow-asset-node')!;
     updateViewport({ zoom: 0.3 });
-    expect(shell).toHaveAttribute('data-render-detail', 'compact');
+    expect(shell).toHaveAttribute('data-render-detail', 'full');
     onRender.mockClear();
     updateViewport({ zoom: 0.31 });
     expect(onRender).not.toHaveBeenCalled();
@@ -3980,9 +4170,158 @@ describe('大画布按需显示', () => {
     fireEvent.mouseLeave(shell);
     expect(screen.getByRole('button', { name: '查看节点信息' })).toBeVisible();
     fireEvent.blur(shell, { relatedTarget: document.body });
-    expect(shell).toHaveAttribute('data-render-detail', 'compact');
+    expect(shell).toHaveAttribute('data-render-detail', 'full');
     expect(screen.queryByRole('button', { name: '查看节点信息' })).not.toBeInTheDocument();
   });
+});
+
+it('已提交上游且未满 2 小时的运行中节点不展示「强行中断」和「停止」按钮', async () => {
+  const onForceFail = vi.fn();
+  const node = makeNode({
+    mediaType: 'video',
+    runId: 'run_inflight_1',
+    runStatus: 'processing',
+    upstreamTaskId: 'task_upstream_1',
+  });
+  const { NodeForceFailContext } = await import('./AssetNode');
+  const { NodeStopContext } = await import('./node-run-control');
+  const { NodeRunContext } = await import('./node-run-context');
+  const records = {
+    [node.id]: {
+      id: 'run_inflight_1',
+      projectId: 'project-1',
+      targetNodeId: node.id,
+      status: 'processing',
+      progress: 30,
+      attempt: 1,
+      platformJobId: 'task_upstream_1',
+      createdAt: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
+      updatedAt: new Date().toISOString(),
+    } as never,
+  };
+  render(
+    <NodeRunContext.Provider value={records}>
+      <NodeStopContext.Provider value={vi.fn()}>
+        <NodeForceFailContext.Provider value={onForceFail}>
+          <AssetNode {...({ id: node.id, data: node.data } as NodeProps<AssetFlowNode>)} />
+        </NodeForceFailContext.Provider>
+      </NodeStopContext.Provider>
+    </NodeRunContext.Provider>,
+  );
+  expect(screen.queryByRole('button', { name: '强行中断' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: '停止' })).not.toBeInTheDocument();
+});
+
+it('超过 2 小时仍无响应的死任务节点展示「强行中断」按钮并回调节点 ID', async () => {
+  const user = userEvent.setup();
+  const onForceFail = vi.fn();
+  const node = makeNode({
+    mediaType: 'video',
+    runId: 'run_stuck_1',
+    runStatus: 'processing',
+    upstreamTaskId: 'task_upstream_1',
+  });
+  const { NodeForceFailContext } = await import('./AssetNode');
+  const { NodeRunContext } = await import('./node-run-context');
+  const records = {
+    [node.id]: {
+      id: 'run_stuck_1',
+      projectId: 'project-1',
+      targetNodeId: node.id,
+      status: 'processing',
+      progress: 10,
+      attempt: 1,
+      platformJobId: 'task_upstream_1',
+      createdAt: new Date(Date.now() - 2 * 60 * 60 * 1000 - 5 * 60 * 1000).toISOString(),
+      updatedAt: new Date().toISOString(),
+    } as never,
+  };
+  render(
+    <NodeRunContext.Provider value={records}>
+      <NodeForceFailContext.Provider value={onForceFail}>
+        <AssetNode {...({ id: node.id, data: node.data } as NodeProps<AssetFlowNode>)} />
+      </NodeForceFailContext.Provider>
+    </NodeRunContext.Provider>,
+  );
+  const button = screen.getByRole('button', { name: '强行中断' });
+  await user.click(button);
+  expect(onForceFail).toHaveBeenCalledExactlyOnceWith(node.id);
+});
+
+it('尚未发送到上游的 queued 节点展示「强行中断」按钮并回调节点 ID', async () => {
+  const user = userEvent.setup();
+  const onForceFail = vi.fn();
+  const node = makeNode({
+    mediaType: 'video',
+    runId: 'run_unsent_1',
+    runStatus: 'queued',
+  });
+  const { NodeForceFailContext } = await import('./AssetNode');
+  const { NodeRunContext } = await import('./node-run-context');
+  const records = {
+    [node.id]: {
+      id: 'run_unsent_1',
+      projectId: 'project-1',
+      targetNodeId: node.id,
+      status: 'queued',
+      progress: 0,
+      attempt: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    } as never,
+  };
+  render(
+    <NodeRunContext.Provider value={records}>
+      <NodeForceFailContext.Provider value={onForceFail}>
+        <AssetNode {...({ id: node.id, data: node.data } as NodeProps<AssetFlowNode>)} />
+      </NodeForceFailContext.Provider>
+    </NodeRunContext.Provider>,
+  );
+  const button = screen.getByRole('button', { name: '强行中断' });
+  await user.click(button);
+  expect(onForceFail).toHaveBeenCalledExactlyOnceWith(node.id);
+});
+
+it('大画布图片节点在连续放大缩小时仅渲染一次，复用同一 img 节点且不重复拉取缩略图', async () => {
+  mockThumbnail(640, 480);
+  const onRender = vi.fn();
+  const node = makeNode({
+    mediaType: 'image',
+    assetId: 'zoom-once-image',
+    mimeType: 'image/png',
+    contentUrl: '/v1/assets/zoom-once-image/versions/1/content',
+  });
+  const view = render(
+    <CanvasPerformanceContext.Provider value={true}>
+      <Profiler id="zoom-once-node" onRender={onRender}>
+        <AssetNode
+          {...({
+            id: node.id,
+            data: node.data,
+            selected: false,
+            positionAbsoluteX: 100,
+            positionAbsoluteY: 100,
+            width: 220,
+            height: 160,
+          } as NodeProps<AssetFlowNode>)}
+        />
+      </Profiler>
+    </CanvasPerformanceContext.Provider>,
+  );
+  await waitFor(() =>
+    expect(view.container.querySelector('img')).toHaveAttribute('src', 'blob:node-thumbnail'),
+  );
+  const initialImg = view.container.querySelector('img');
+  expect(initialImg).not.toBeNull();
+  expect(thumbnails.acquireImageThumbnail).toHaveBeenCalledTimes(1);
+  onRender.mockClear();
+
+  for (const zoom of [0.25, 1.5, 0.3, 1.0]) {
+    updateViewport({ zoom });
+    expect(view.container.querySelector('img')).toBe(initialImg);
+  }
+  expect(onRender).not.toHaveBeenCalled();
+  expect(thumbnails.acquireImageThumbnail).toHaveBeenCalledTimes(1);
 });
 
 it('首次挂载沿用共享端口测量，只有语义端口布局改变才强制重测', () => {
@@ -4451,8 +4790,11 @@ describe('归档失败诊断', () => {
       await user.click(upscaleTrigger);
       const upscaleListbox = await screen.findByRole('listbox', { name: '放大模型选项' });
       expect(within(upscaleListbox).getByText('未声明图片端点')).toBeInTheDocument();
+      const upscaleCategoryTabs = screen.getByRole('tablist', { name: '放大模型分类' });
+      await user.click(within(upscaleCategoryTabs).getByRole('tab', { name: /VIP/ }));
+      const vipUpscaleListbox = await screen.findByRole('listbox', { name: '放大模型选项' });
       await user.click(
-        within(upscaleListbox).getByRole('option', { name: 'custom_upscale_pro VIP' }),
+        within(vipUpscaleListbox).getByRole('option', { name: 'custom_upscale_pro VIP' }),
       );
 
       // 放大卡片不显示份数下拉，生成按钮与 U1-U4 同处一行
@@ -4571,5 +4913,42 @@ describe('归档失败诊断', () => {
       window.localStorage.removeItem('mc_mj_action_model_upscale');
       window.localStorage.removeItem('mc_mj_action_model_variation');
     }
+  });
+
+  it('视频超分节点展示专属徽标、空态引导和源视频状态摘要', () => {
+    const node = makeNode({
+      mediaType: 'video',
+      mode: 'generate',
+      modelAlias: '视频超分',
+    });
+    const view = render(
+      <AssetNode {...({ id: node.id, data: node.data } as NodeProps<AssetFlowNode>)} />,
+    );
+    expect(screen.getByText('视频超分 2×')).toBeVisible();
+    expect(screen.getByText('待超分视频')).toBeVisible();
+    expect(screen.getByText('连入视频节点，或点击上传 / 选择源视频')).toBeVisible();
+    expect(screen.getByText('视频超分 · 2×')).toBeVisible();
+    expect(screen.getByText('未选源视频')).toBeVisible();
+    expect(screen.queryByText('全能参考')).not.toBeInTheDocument();
+
+    const withVideo = makeNode({
+      mediaType: 'video',
+      mode: 'generate',
+      modelAlias: '视频超分',
+      resourceRefs: [
+        {
+          id: 'attached-video',
+          assetId: 'asset-v1',
+          assetVersion: 1,
+          mediaType: 'video',
+          name: '测试视频.mp4',
+          attached: true,
+        },
+      ],
+    });
+    view.rerender(
+      <AssetNode {...({ id: withVideo.id, data: withVideo.data } as NodeProps<AssetFlowNode>)} />,
+    );
+    expect(screen.getByText('已选源视频')).toBeVisible();
   });
 });

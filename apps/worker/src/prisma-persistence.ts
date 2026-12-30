@@ -33,6 +33,19 @@ import type {
 } from './index';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const FORCE_INTERRUPTED_ERROR_CODE = 'FORCE_INTERRUPTED_BY_USER';
+
+function isForceInterruptedRow(
+  row: { status?: string | null; error?: unknown } | null | undefined,
+): boolean {
+  return Boolean(
+    row?.status === 'FAILED' &&
+    row.error &&
+    typeof row.error === 'object' &&
+    !Array.isArray(row.error) &&
+    (row.error as { code?: unknown }).code === FORCE_INTERRUPTED_ERROR_CODE,
+  );
+}
 /** Worker-side Prisma adapter. API creates the row; worker only reconciles lifecycle state. */
 export class WorkerPrismaRunPersistence implements RunPersistence {
   private readonly credentialKeyring?: CredentialEncryptionKeyring;
@@ -70,6 +83,16 @@ export class WorkerPrismaRunPersistence implements RunPersistence {
       run?.status === 'CANCEL_REQUESTED' ||
       (run?.status === 'CANCELLED' && !(retrieveOnly && outboxPayload?.retrieveOnly === true)),
     );
+  }
+
+  /** 检查任务是否已被用户手动强行中断；只读恢复模式下放行，允许用户通过「获取资源」继续找回结果。 */
+  async isForceInterrupted(runId: string, retrieveOnly = false): Promise<boolean> {
+    if (retrieveOnly) return false;
+    const row = await this.prisma.run.findUnique({
+      where: { id: databaseRunId(runId) },
+      select: { status: true, error: true },
+    });
+    return isForceInterruptedRow(row);
   }
 
   /**
@@ -267,6 +290,13 @@ export class WorkerPrismaRunPersistence implements RunPersistence {
         ? input.result
         : undefined;
     if (!input.nodeTimings && !imageResult) {
+      if (input.status !== 'succeeded') {
+        const existing = await this.prisma.run.findUnique({
+          where: { id: runId },
+          select: { status: true, error: true },
+        });
+        if (isForceInterruptedRow(existing)) return existing;
+      }
       return this.prisma.run.update({ where: { id: runId }, data });
     }
     // 时间写入必须单调：在同一事务里锁定 Run 行后再按「最早时刻优先」合并，
@@ -276,11 +306,14 @@ export class WorkerPrismaRunPersistence implements RunPersistence {
       const current = await transaction.run.findUnique({
         where: { id: runId },
         select: {
+          status: true,
+          error: true,
           nodeTimings: true,
           snapshot: true,
           ...(imageResult ? { projectId: true, result: true } : {}),
         },
       });
+      if (input.status !== 'succeeded' && isForceInterruptedRow(current)) return current;
       if (imageResult && current) {
         await appendImageResultNodes(transaction, runId, current, imageResult);
       }

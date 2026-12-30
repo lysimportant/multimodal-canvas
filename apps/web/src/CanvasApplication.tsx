@@ -33,6 +33,11 @@ import {
   hasCompletedCanvasOnboarding,
 } from './workspace/CanvasOnboardingTour';
 import { CanvasPersistence, sameCanvasContent, type CanvasSnapshot } from './canvas-persistence';
+import {
+  applyIndexedNodePositionChanges,
+  reuseNodeContentSnapshot,
+} from './workspace/canvas-drag-performance';
+import { applyCanvasRunBatch, type CanvasRunChange } from './canvas-run-batch';
 import { Alert, Dropdown, Modal, Typography } from 'antd';
 import { Input as UiInput, Button as UiButton, type FilePickerHandle } from '@multimodal-canvas/ui';
 import {
@@ -42,6 +47,8 @@ import {
   ChevronDown,
   Clock3,
   Download,
+  Eye,
+  EyeOff,
   FileText,
   FolderOpen,
   HelpCircle,
@@ -57,6 +64,7 @@ import {
   RotateCcw,
   Search,
   Settings,
+  Sparkles,
   Redo2,
   Square,
   Undo2,
@@ -79,6 +87,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { createStore } from 'zustand';
 import { SkillWorkbench } from './workspace/SkillWorkbench';
 import { fetchSkillLibrary } from './skill-library';
+import { serverClockNow } from './server-clock';
 import {
   lazy,
   Suspense,
@@ -168,7 +177,11 @@ import {
   uploadTransferProgress,
   UPLOAD_TIMEOUT_MS,
 } from './upload-utils';
-import { createUniqueNodeLabel } from './app-contract-utils';
+import {
+  createIncrementedNodeLabel,
+  createUniqueNodeLabel,
+  resolveCatalogCredentialIdForSelection,
+} from './app-contract-utils';
 import {
   getNextElevatedNodeZIndex,
   getNodePlacementRightOf,
@@ -317,7 +330,7 @@ import {
   mergeRunUpdate,
   hasRunRecordChanged,
   shouldApplyRunUpdate,
-  shouldClearNodeStale,
+  type ClientRunRecord,
   type RunUpdate,
 } from './run-update-utils';
 import { useWorkspacePreferences } from './state/workspace-preferences';
@@ -351,6 +364,7 @@ import '@xyflow/react/dist/style.css';
 const CANVAS_DRAFT_KEY_PREFIX = 'multimodal-canvas:canvas';
 const BACKGROUND_READ_RETRY_DELAYS = [250, 1_000];
 const RUN_READ_RETRY_DELAYS = [500, 1_500, 4_000];
+const EMPTY_COMMAND_PALETTE_COMMANDS: readonly CommandPaletteCommand[] = [];
 const CANVAS_SAVE_NETWORK_ERROR = '网络连接中断，画布保存未确认，请在连接恢复后手动保存';
 const CANVAS_SYNC_SAVE_ERROR = '画布正在同步，当前更改尚未保存到项目';
 
@@ -973,6 +987,10 @@ function WorkspaceAppContent({
   const [stopConfirmationNodeId, setStopConfirmationNodeId] = useState<string | null>(null);
   /** 同一时刻只确认一个节点，且确认按钮只能消费一次目标节点。 */
   const stopConfirmationNodeIdRef = useRef<string | null>(null);
+  const [forceFailConfirmationNodeId, setForceFailConfirmationNodeId] = useState<string | null>(
+    null,
+  );
+  const forceFailConfirmationNodeIdRef = useRef<string | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const previousAuthRoleRef = useRef<AuthUser['role'] | null>(authUser?.role ?? null);
@@ -1155,6 +1173,10 @@ function WorkspaceAppContent({
   const setCanvasEdgePathStyle = useWorkspacePreferences((state) => state.setCanvasEdgePathStyle);
   const canvasEdgeEffect = useWorkspacePreferences((state) => state.canvasEdgeEffect);
   const setCanvasEdgeEffect = useWorkspacePreferences((state) => state.setCanvasEdgeEffect);
+  const canvasEdgeEffectMode = useWorkspacePreferences((state) => state.canvasEdgeEffectMode);
+  const setCanvasEdgeEffectMode = useWorkspacePreferences((state) => state.setCanvasEdgeEffectMode);
+  const canvasShowEdges = useWorkspacePreferences((state) => state.canvasShowEdges);
+  const setCanvasShowEdges = useWorkspacePreferences((state) => state.setCanvasShowEdges);
   /** 是否在画布外同步新增节点后自动把视口聚焦到新节点。 */
   const autoFocusNewNodes = useWorkspacePreferences((state) => state.autoFocusNewNodes);
   const isMobileWorkspace = useMobileWorkspace();
@@ -1204,6 +1226,8 @@ function WorkspaceAppContent({
   const canvasDirtyRef = useRef(false);
   const saveRequestRef = useRef<Promise<void> | null>(null);
   const savingSnapshotRef = useRef<CanvasSnapshot | null>(null);
+  const savingTargetRevisionRef = useRef<number | null>(null);
+  const sseConnectedRef = useRef(false);
   const pendingCanvasWritesRef = useRef<readonly CanvasDocument[]>([]);
   const unconfirmedCanvasWritesRef = useRef<readonly CanvasDocument[]>([]);
   const projectListRequestRef = useRef(0);
@@ -1242,6 +1266,7 @@ function WorkspaceAppContent({
   const mediaDerivationsRef = useRef(new Map<string, AbortController>());
   const initializedRef = useRef(false);
   const nodesRef = useRef<AssetFlowNode[]>([]);
+  const nodeIndexByIdRef = useRef<Map<string, number> | null>(null);
   const edgesRef = useRef<FlowEdge[]>([]);
   const groupsRef = useRef<CanvasGroup[]>([]);
   /** 本次整组移动的成员，仅用于临时拖动显示，不写入文档。 */
@@ -1253,7 +1278,11 @@ function WorkspaceAppContent({
   const persistenceRef = useRef(new CanvasPersistence());
   /** NodeResizer 的连续 dimensions 事件属于同一条历史。 */
   const resizingNodeIdsRef = useRef(new Set<string>());
-  const clipboardRef = useRef<CanvasClipboard | null>(null);
+  const clipboardRef = useRef<{
+    clipboard: CanvasClipboard;
+    authUserId?: string;
+    credentialByNodeId: Map<string, string>;
+  } | null>(null);
   const [nodes, setNodes, applyNodesChange] = useNodesState<AssetFlowNode>([]);
   /** 画布外同步新增节点后下发给画布的聚焦请求；requestId 递增触发一次聚焦。 */
   const [revealNodesRequest, setRevealNodesRequest] = useState<{
@@ -1310,10 +1339,17 @@ function WorkspaceAppContent({
   /** 编辑回调只依赖仍存在的选中身份；位置变化不换回调，节点数据在执行时读取。 */
   const effectiveSelectedNodeId = selectedNode?.id;
 
+  // 内容统计和锁不依赖位置、选中或测量，拖动时沿用上次提交的内容快照。
+  const previousContentNodes = useRef<readonly AssetFlowNode[]>([]);
+  const contentNodes = reuseNodeContentSnapshot(previousContentNodes.current, nodes);
+  useEffect(() => {
+    previousContentNodes.current = contentNodes;
+  }, [contentNodes]);
+
   /** 本地提交窗口与服务端恢复的活动运行都只占用各自节点。 */
   const busyNodeIds = useMemo(() => {
     const ids = new Set(lockedNodeIds);
-    for (const node of nodes) {
+    for (const node of contentNodes) {
       if (
         isActiveRunStatus(runRecords[node.id]?.status) ||
         isActiveRunStatus(node.data.runStatus)
@@ -1322,7 +1358,7 @@ function WorkspaceAppContent({
       }
     }
     return ids;
-  }, [lockedNodeIds, nodes, runRecords]);
+  }, [lockedNodeIds, contentNodes, runRecords]);
   const selectedNodeBusy = Boolean(selectedNode && busyNodeIds.has(selectedNode.id));
   const selectedRunControl = useNodeRunControl(nodeRunControlStore, selectedNode?.id);
 
@@ -1521,7 +1557,7 @@ function WorkspaceAppContent({
   /** 后台容错补齐画布页外手动上传来源节点的版本，消除角标误报「待补齐」与自动匹配跳过。 */
   useEffect(() => {
     if (!isCanvasReady || !authUser || import.meta.env.MODE === 'test') return;
-    const missing = missingReferenceAssetVersions(nodes, assets).filter(
+    const missing = missingReferenceAssetVersions(contentNodes, assets).filter(
       (target) =>
         !hydratedSourceAssetIdsRef.current.has(target.assetId) &&
         !deletedAssetIds.has(target.assetId),
@@ -1531,14 +1567,14 @@ function WorkspaceAppContent({
     for (const target of missing) {
       hydratedSourceAssetIdsRef.current.add(target.assetId);
     }
-    const targetNodes = nodes.filter((node) => targetNodeIds.has(node.id));
+    const targetNodes = contentNodes.filter((node) => targetNodeIds.has(node.id));
     const runScope = hydrationScopeRef.current;
     void hydrateMissingReferenceAssetVersions(targetNodes, assets).then((resolved) => {
       if (hydrationScopeRef.current === runScope && resolved.length > 0) {
         upsertAssets(resolved);
       }
     });
-  }, [assets, authUser, deletedAssetIds, isCanvasReady, nodes, upsertAssets]);
+  }, [assets, authUser, deletedAssetIds, isCanvasReady, contentNodes, upsertAssets]);
 
   /** 一次整理所有节点的位置与组框；保留连线、内容和节点尺寸，只记录一步撤销。 */
   const arrangeCanvas = useCallback(() => {
@@ -1878,10 +1914,10 @@ function WorkspaceAppContent({
    */
   const clearCounts = useMemo((): ClearActionCounts => {
     const { candidateIds } = collectEmptyNodeCandidates(
-      nodes,
+      contentNodes,
       buildEmptyNodeRuntimeState({
         edges,
-        nodes,
+        nodes: contentNodes,
         runRecords: runRecordsRef.current,
         pendingUpdateNodeIds: pendingRunUpdateRef.current,
         contentLocks: nodeContentLocksRef.current,
@@ -1890,7 +1926,7 @@ function WorkspaceAppContent({
     );
     const removable = new Set(candidateIds);
     return {
-      nodes: nodes.length,
+      nodes: contentNodes.length,
       edges: edges.length,
       groups: groups.length,
       emptyNodes: candidateIds.length,
@@ -1898,7 +1934,7 @@ function WorkspaceAppContent({
         (edge) => removable.has(edge.source) || removable.has(edge.target),
       ).length,
     };
-  }, [edges, nodes, groups, runRecords]);
+  }, [edges, contentNodes, groups.length, runRecords, lockedNodeIds]);
 
   /** 组选中与节点编辑互斥；成员关系保留，用于整组移动和复制。 */
   const selectCanvasGroup = useCallback(
@@ -2121,6 +2157,21 @@ function WorkspaceAppContent({
 
   const handleNodesChange: OnNodesChange<AssetFlowNode> = useCallback(
     (changes) => {
+      // 纯位置帧用稳定 ID 索引与浅数组复制，保留完整受控更新同时跳过 React Flow 的逐节点变化分发。
+      if (changes.length > 0 && changes.every((change) => change.type === 'position')) {
+        const result = applyIndexedNodePositionChanges(
+          nodesRef.current,
+          changes,
+          nodeIndexByIdRef.current,
+        );
+        nodeIndexByIdRef.current = result.indexById;
+        if (result.nodes !== nodesRef.current) {
+          nodesRef.current = result.nodes;
+          setNodes(result.nodes);
+        }
+        canvasDirtyRef.current = true;
+        return;
+      }
       // React Flow 的 remove 和换身份 replace 也可能绕过菜单与键盘删除入口。
       const removals = new Set(
         changes
@@ -2755,8 +2806,12 @@ function WorkspaceAppContent({
           remote.revision < expectedCanvasRevisionRef.current
         )
           return;
-        // 本页保存的 SSE 可能比 PATCH 回执更早到达；匹配冻结提交就只等回执。
-        if (savingSnapshotRef.current && remoteCanvasMatches(remote, savingSnapshotRef.current))
+        // 本页保存的 SSE 可能比 PATCH 回执更早到达；匹配目标修订或冻结提交就只等回执，避免误报正在同步。
+        if (
+          saveRequestRef.current &&
+          (remote.revision === savingTargetRevisionRef.current ||
+            (savingSnapshotRef.current && remoteCanvasMatches(remote, savingSnapshotRef.current)))
+        )
           return;
         if (remoteCanvasLoadRef.current) return;
         if (
@@ -3082,9 +3137,19 @@ function WorkspaceAppContent({
       )
         return;
       if (awaitingRemoteCanvasRef.current) {
-        queueLatestCanvas();
-        if (!automatic) throw new Error(CANVAS_SYNC_SAVE_ERROR);
-        return;
+        if (!automatic && !nodesRef.current.some((node) => node.dragging || node.resizing)) {
+          const pendingLoad = remoteCanvasLoadRef.current as Promise<void> | null;
+          if (pendingLoad) {
+            await pendingLoad.catch(() => undefined);
+          } else {
+            await latestCanvasLoaderRef.current?.().catch(() => undefined);
+          }
+        }
+        if (awaitingRemoteCanvasRef.current) {
+          queueLatestCanvas();
+          if (!automatic) throw new Error(CANVAS_SYNC_SAVE_ERROR);
+          return;
+        }
       }
       if (!canvasDirtyRef.current) return;
       const current = currentCanvasSnapshot();
@@ -3101,19 +3166,46 @@ function WorkspaceAppContent({
       const request = (async () => {
         const snapshot = persistenceRef.current.capture(current);
         savingSnapshotRef.current = snapshot.source;
+        savingTargetRevisionRef.current = canvasRevisionRef.current + 1;
         setSaveState('保存中');
         const body = snapshot.serialize(canvasRevisionRef.current);
-        const write = JSON.parse(body) as CanvasDocument;
+        const write = snapshot.document(canvasRevisionRef.current);
         const previousWrites = pendingCanvasWritesRef.current;
-        // 至多保留上一个未确认提交和本次提交，避免重复网络故障让草稿无限增长。
-        pendingCanvasWritesRef.current = [...previousWrites.slice(-1), write];
+        const lastWrite = previousWrites[previousWrites.length - 1];
+        const isDuplicateOfLast =
+          lastWrite !== undefined &&
+          lastWrite.revision === write.revision &&
+          remoteCanvasMatches(lastWrite, current);
+        // 最多保留 8 份不同的未确认提交，避免弱网连续多次重试丢掉已落盘的早期提交记录。
+        pendingCanvasWritesRef.current = isDuplicateOfLast
+          ? previousWrites
+          : [...previousWrites.slice(-7), write];
+        let requestBody: BodyInit = body;
+        const headers: Record<string, string> = { 'content-type': 'application/json' };
+        if (body.length >= 16_384 && typeof CompressionStream === 'function') {
+          try {
+            const sourceBytes = new TextEncoder().encode(body);
+            const gzip = new CompressionStream('gzip');
+            const writer = gzip.writable.getWriter();
+            const [compressed] = await Promise.all([
+              new Response(gzip.readable).arrayBuffer(),
+              writer.write(sourceBytes).then(() => writer.close()),
+            ]);
+            if (compressed.byteLength < sourceBytes.byteLength) {
+              requestBody = compressed;
+              headers['content-encoding'] = 'gzip';
+            }
+          } catch {
+            // 压缩失败时透明回退为原始 JSON，不影响保存主流程。
+          }
+        }
         let response: Response;
         let result: CanvasResponse & { error?: string; revision?: number };
         try {
           response = await apiFetch(`${API_BASE_URL}/v1/projects/${projectId}/canvas`, {
             method: 'PATCH',
-            headers: { 'content-type': 'application/json' },
-            body,
+            headers,
+            body: requestBody,
           });
           result = (await response.json().catch((error: unknown) => {
             if (isBrowserNetworkError(error)) throw error;
@@ -3227,6 +3319,7 @@ function WorkspaceAppContent({
         if (saveRequestRef.current === request) {
           saveRequestRef.current = null;
           savingSnapshotRef.current = null;
+          savingTargetRevisionRef.current = null;
         }
       }
     },
@@ -3657,6 +3750,16 @@ function WorkspaceAppContent({
       const inheritedSelection = Boolean(
         overrideModelAlias || configuredSelection || previous?.modelAlias,
       );
+      if (selection?.modelAlias && !selection.credentialId) {
+        const resolvedCredentialId = resolveCatalogCredentialIdForSelection(
+          modelCatalog,
+          mediaType,
+          selection.modelAlias,
+        );
+        if (resolvedCredentialId) {
+          selection = { ...selection, credentialId: resolvedCredentialId };
+        }
+      }
       if (
         selection &&
         !modelCatalog.some(
@@ -3716,6 +3819,9 @@ function WorkspaceAppContent({
               ? { inferenceStrength: previous.inferenceStrength }
               : {}),
             ...(dataOverrides ?? {}),
+            ...(selection?.credentialId && !overrideCredentialId
+              ? { credentialId: selection.credentialId }
+              : {}),
             ...(mediaType === 'video'
               ? { videoMode: dataOverrides?.videoMode ?? ('omni_reference' as const) }
               : {}),
@@ -6138,17 +6244,50 @@ function WorkspaceAppContent({
   );
 
   const pasteClipboardIntoCanvas = useCallback(
-    (clipboard: CanvasClipboard, action: '粘贴节点' | '复制节点') => {
+    (
+      clipboard: CanvasClipboard,
+      action: '粘贴节点' | '复制节点',
+      preservedCredentials?: ReadonlyMap<string, string>,
+    ) => {
       if (clipboard.nodes.length === 0) return;
       const pasted = pasteCanvasClipboard(clipboard);
-      // 剪贴板不携带 URL，按当前项目资产恢复素材预览。
-      const hydratedNodes = pasted.nodes.map((node) => {
+      const occupiedLabels = new Set(nodesRef.current.map((candidate) => candidate.data.label));
+      // 剪贴板不携带 URL 或凭据；按当前项目资产恢复预览，并递增节点名称、保留/唯一补齐有效分组凭据。
+      const hydratedNodes = pasted.nodes.map((node, index) => {
+        const nextLabel = createIncrementedNodeLabel(node.data.label, occupiedLabels);
+        occupiedLabels.add(nextLabel);
+        const sourceNodeId = clipboard.nodes[index]?.id ?? '';
+        const preferredCredentialId = preservedCredentials?.get(sourceNodeId)?.trim();
+        let nextCredentialId = node.data.credentialId;
+        if (
+          preferredCredentialId &&
+          (modelCatalog.length === 0 ||
+            !node.data.modelAlias ||
+            resolveCatalogCredentialIdForSelection(
+              modelCatalog,
+              node.data.mediaType,
+              node.data.modelAlias,
+              preferredCredentialId,
+            ) === preferredCredentialId)
+        ) {
+          nextCredentialId = preferredCredentialId;
+        } else if (!nextCredentialId && node.data.modelAlias) {
+          nextCredentialId = resolveCatalogCredentialIdForSelection(
+            modelCatalog,
+            node.data.mediaType,
+            node.data.modelAlias,
+          );
+        }
         const assetId = node.data.assetId;
         const asset = assetId ? assets.find((candidate) => candidate.id === assetId) : undefined;
-        if (!asset) return node;
         return {
           ...node,
-          data: { ...node.data, contentUrl: asset.contentUrl, mimeType: asset.mimeType },
+          data: {
+            ...node.data,
+            label: nextLabel,
+            ...(nextCredentialId ? { credentialId: nextCredentialId } : {}),
+            ...(asset ? { contentUrl: asset.contentUrl, mimeType: asset.mimeType } : {}),
+          },
         };
       });
       rememberHistory();
@@ -6160,26 +6299,28 @@ function WorkspaceAppContent({
         nodeTypes: hydratedNodes.map((node) => node.data.mediaType),
         count: hydratedNodes.length,
       });
-      setNodes((current) => {
-        const next = [...current.map((node) => ({ ...node, selected: false })), ...hydratedNodes];
-        // 整组复制会重建组与成员 ID；只复制部分成员时剪贴板不携带悬空归属。
-        const pastedGroups = pasted.groups ?? [];
-        if (pastedGroups.length > 0) {
-          setGroups((currentGroups) =>
-            normalizeCanvasGroups(
-              [...currentGroups, ...pastedGroups],
-              next.map((node) => node.id),
-            ),
-          );
-        }
-        return next;
-      });
+      const nextNodes = [
+        ...nodesRef.current.map((node) => (node.selected ? { ...node, selected: false } : node)),
+        ...hydratedNodes,
+      ];
+      nodesRef.current = nextNodes;
+      setNodes(nextNodes);
+      // 整组复制会重建组与成员 ID；只复制部分成员时剪贴板不携带悬空归属。
+      const pastedGroups = pasted.groups ?? [];
+      if (pastedGroups.length > 0) {
+        setGroups((currentGroups) =>
+          normalizeCanvasGroups(
+            [...currentGroups, ...pastedGroups],
+            nextNodes.map((node) => node.id),
+          ),
+        );
+      }
       setEdges((current) => [...current, ...pasted.edges]);
       setSelectedGroupId(null);
       setSelectedNodeId(hydratedNodes[0]?.id ?? null);
       canvasDirtyRef.current = true;
     },
-    [assets, authUser?.id, initialProject.id, rememberHistory, setEdges, setNodes],
+    [assets, authUser?.id, initialProject.id, modelCatalog, rememberHistory, setEdges, setNodes],
   );
 
   const duplicateCanvasNode = useCallback(
@@ -6188,6 +6329,10 @@ function WorkspaceAppContent({
       const node = currentNodes.find((candidate) => candidate.id === nodeId);
       if (!node) return;
       const nodeIds = new Set(currentNodes.map((candidate) => candidate.id));
+      const preservedCredentials = new Map<string, string>();
+      if (typeof node.data.credentialId === 'string' && node.data.credentialId.trim()) {
+        preservedCredentials.set(node.id, node.data.credentialId.trim());
+      }
       // 画布内复制可引用原来源节点，系统剪贴板仍只携带选区内的边。
       const incomingEdges = edgesRef.current
         .filter(
@@ -6195,7 +6340,11 @@ function WorkspaceAppContent({
         )
         .map((edge) => ({ ...edge, selected: false }));
       const clipboard = copyCanvasSelection([node], [], nodeId);
-      pasteClipboardIntoCanvas({ ...clipboard, edges: incomingEdges }, '复制节点');
+      pasteClipboardIntoCanvas(
+        { ...clipboard, edges: incomingEdges },
+        '复制节点',
+        preservedCredentials,
+      );
     },
     [pasteClipboardIntoCanvas],
   );
@@ -6265,20 +6414,33 @@ function WorkspaceAppContent({
       }
       if (command && key === 'c') {
         const selectedGroup = groupsRef.current.find((group) => group.id === selectedGroupId);
+        const sourceNodes = selectedGroup
+          ? nodesRef.current.map((node) => ({
+              ...node,
+              selected: selectedGroup.nodeIds.includes(node.id),
+            }))
+          : nodesRef.current;
         const clipboard = copyCanvasSelection(
-          selectedGroup
-            ? nodesRef.current.map((node) => ({
-                ...node,
-                selected: selectedGroup.nodeIds.includes(node.id),
-              }))
-            : nodesRef.current,
+          sourceNodes,
           edgesRef.current,
           selectedNode?.id,
           groupsRef.current,
         );
         if (clipboard.nodes.length === 0) return;
         event.preventDefault();
-        clipboardRef.current = clipboard;
+        const credentialByNodeId = new Map<string, string>();
+        const sourceNodeById = new Map(sourceNodes.map((node) => [node.id, node]));
+        for (const copiedNode of clipboard.nodes) {
+          const originalCred = sourceNodeById.get(copiedNode.id)?.data.credentialId;
+          if (typeof originalCred === 'string' && originalCred.trim()) {
+            credentialByNodeId.set(copiedNode.id, originalCred.trim());
+          }
+        }
+        clipboardRef.current = {
+          clipboard,
+          authUserId: authUser?.id,
+          credentialByNodeId,
+        };
         const writeText = window.navigator.clipboard?.writeText;
         if (writeText) {
           void writeText
@@ -6290,7 +6452,8 @@ function WorkspaceAppContent({
       if (command && key === 'v') {
         event.preventDefault();
         void (async () => {
-          let clipboard = clipboardRef.current;
+          const saved = clipboardRef.current;
+          let clipboard = saved?.clipboard ?? null;
           const readText = window.navigator.clipboard?.readText;
           if (readText) {
             try {
@@ -6300,7 +6463,17 @@ function WorkspaceAppContent({
               // Browser clipboard permissions are optional; use the in-memory fallback.
             }
           }
-          if (clipboard) pasteClipboardIntoCanvas(clipboard, '粘贴节点');
+          if (!clipboard) return;
+          const matchesSaved =
+            Boolean(saved) &&
+            saved!.authUserId === authUser?.id &&
+            saved!.clipboard.nodes.length === clipboard.nodes.length &&
+            saved!.clipboard.nodes.every((node, index) => node.id === clipboard!.nodes[index]?.id);
+          pasteClipboardIntoCanvas(
+            clipboard,
+            '粘贴节点',
+            matchesSaved ? saved!.credentialByNodeId : undefined,
+          );
         })();
         return;
       }
@@ -6310,6 +6483,7 @@ function WorkspaceAppContent({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
+    authUser?.id,
     deleteCanvasSelection,
     pasteClipboardIntoCanvas,
     redoCanvas,
@@ -6320,176 +6494,155 @@ function WorkspaceAppContent({
     undoCanvas,
   ]);
 
-  const updateNodeRunState = useCallback(
-    (nodeId: string, incoming: RunUpdate, origin: 'live' | 'restore' | 'submitted' = 'live') => {
-      const currentRun = runRecordsRef.current[nodeId];
-      if (!shouldApplyRunUpdate(currentRun, incoming)) {
-        // SSE 可能先于提交响应到达。此时旧响应只用于确认该运行由本页发起。
-        if (
-          origin === 'submitted' &&
-          currentRun?.id === incoming.id &&
-          currentRun.status === 'succeeded'
-        ) {
-          playCompletionSound(currentRun.id);
+  const updateRunBatch = useCallback(
+    (
+      updates: readonly { nodeId: string; incoming: RunUpdate }[],
+      origin: 'live' | 'restore' | 'submitted',
+    ) => {
+      if (!updates.length) return;
+      let records = runRecordsRef.current;
+      const changes: CanvasRunChange[] = [];
+      const byId =
+        updates.length > 1 ? new Map(nodesRef.current.map((node) => [node.id, node])) : undefined;
+      const lookup = (id: string) =>
+        byId ? byId.get(id) : nodesRef.current.find((node) => node.id === id);
+      let refreshAssets = false;
+      let refreshCanvas = false;
+      let refreshCredits = false;
+      for (const { nodeId, incoming } of updates) {
+        const currentRun = records[nodeId];
+        if (!shouldApplyRunUpdate(currentRun, incoming)) {
+          // SSE 可能先于提交响应到达。此时旧响应只用于确认该运行由本页发起。
+          if (
+            origin === 'submitted' &&
+            currentRun?.id === incoming.id &&
+            currentRun.status === 'succeeded'
+          ) {
+            playCompletionSound(currentRun.id);
+          }
+          continue;
         }
-        return;
-      }
-      const run = mergeRunUpdate(currentRun, incoming);
-      if (!run) return;
-      if (origin === 'live' && currentRun && !hasRunRecordChanged(currentRun, run, nodeId)) {
-        const currentNode = nodesRef.current.find((candidate) => candidate.id === nodeId);
-        if (
-          currentNode &&
-          currentNode.data.runId === run.id &&
-          currentNode.data.runStatus === run.status &&
-          currentNode.data.runProgress === run.progress
-        ) {
-          pendingRunUpdateRef.current.delete(nodeId);
-          return;
+        const run = mergeRunUpdate(currentRun, incoming);
+        if (!run) continue;
+        if (origin !== 'submitted' && currentRun && !hasRunRecordChanged(currentRun, run, nodeId)) {
+          const currentNode = lookup(nodeId);
+          if (
+            currentNode &&
+            currentNode.data.runId === run.id &&
+            currentNode.data.runStatus === run.status &&
+            currentNode.data.runProgress === run.progress
+          ) {
+            pendingRunUpdateRef.current.delete(nodeId);
+            continue;
+          }
         }
-      }
-      const upstreamTaskId = upstreamTaskIdForRun(run);
-      const runOutputAssetIds = [
-        run.result?.asset?.assetId,
-        ...(run.result?.imageAssets ?? []).map((item) => item.assetId),
-      ].filter((assetId): assetId is string => Boolean(assetId?.trim()));
-      if (runOutputAssetIds.length > 0) {
-        let bucket = nodeHistoricalAssetIdsRef.current.get(nodeId);
-        if (!bucket) {
-          bucket = new Set<string>();
-          nodeHistoricalAssetIdsRef.current.set(nodeId, bucket);
+        const upstreamTaskId = upstreamTaskIdForRun(run);
+        const runOutputAssetIds = [
+          run.result?.asset?.assetId,
+          ...(run.result?.imageAssets ?? []).map((item) => item.assetId),
+        ].filter((assetId): assetId is string => Boolean(assetId?.trim()));
+        if (runOutputAssetIds.length > 0) {
+          let bucket = nodeHistoricalAssetIdsRef.current.get(nodeId);
+          if (!bucket) {
+            bucket = new Set<string>();
+            nodeHistoricalAssetIdsRef.current.set(nodeId, bucket);
+          }
+          for (const assetId of runOutputAssetIds) bucket.add(assetId.trim());
         }
-        for (const assetId of runOutputAssetIds) bucket.add(assetId.trim());
-      }
-      runRecordsRef.current = { ...runRecordsRef.current, [nodeId]: run };
-      pendingRunUpdateRef.current.delete(nodeId);
-      setRunRecords(runRecordsRef.current);
-      // 连接和重连时 SSE 都会回放历史。只提示本页提交成功或同一运行从进行中转为成功。
-      if (
-        run.status === 'succeeded' &&
-        (origin === 'submitted' ||
-          (origin === 'live' &&
-            currentRun?.id === run.id &&
-            isActiveRunStatus(currentRun.status))) &&
-        nodesRef.current.some((node) => node.id === nodeId)
-      ) {
-        playCompletionSound(run.id);
-      }
-      // 只有本次实时收到的完成事件才交给画布判断是否需要提示；恢复历史运行时不打扰用户。
-      if (
-        origin === 'live' &&
-        run.status === 'succeeded' &&
-        currentRun !== undefined &&
-        isActiveRunStatus(currentRun.status)
-      ) {
-        const label =
-          nodesRef.current.find((node) => node.id === nodeId)?.data.label.trim() || '节点';
-        setFocusOfferRequest((previous) => ({
-          nodeId,
-          label,
-          requestId: (previous?.requestId ?? 0) + 1,
-        }));
-      }
-      if (
-        origin === 'live' &&
-        currentRun !== undefined &&
-        isActiveRunStatus(currentRun.status) &&
-        !isActiveRunStatus(run.status)
-      ) {
-        accountActionsRef.current?.onRefreshCredits?.();
-      }
-      if (
-        run.status === 'failed' &&
-        run.error &&
-        run.providerJob?.payload?.refundStatus &&
-        (currentRun?.status !== 'failed' || currentRun.error !== run.error)
-      ) {
-        setNotice({ kind: 'error', message: run.error });
-      }
-      if (isActiveRunStatus(run.status)) {
-        const currentControl = nodeRunControlStore.getSnapshot(nodeId);
-        nodeRunControlStore.set(nodeId, {
-          stoppable: videoRunCanStillStop(
-            run,
-            nodesRef.current.find((candidate) => candidate.id === nodeId),
-          ),
-          stopRequested: currentControl.stopRequested || run.status === 'cancel_requested',
-          submitting: false,
-        });
-      } else if (!nodeRunOperationByNodeRef.current.has(nodeId)) {
-        nodeRunControlStore.clear(nodeId);
-      }
-      // 服务端受理新运行即解绑旧结果的展示关联：节点当前输出只跟随最新运行，失败、取消、进行中
-      // 都表示旧结果不再作为当前输出展示。资产版本与历史运行结果仍保留在资产库和运行记录中。
-      const resultAsset = run.status === 'succeeded' ? run.result?.asset : undefined;
-      const resultTiming = run.status === 'succeeded' ? run.nodeTimings?.[nodeId] : undefined;
-      const isNewRun = currentRun?.id !== run.id;
-      const resultAssetKey = resultAsset
-        ? `${resultAsset.assetId}:${resultAsset.version ?? 0}:${resultAsset.contentUrl ?? ''}`
-        : undefined;
-      if (resultAssetKey && !refreshedResultAssetKeysRef.current.has(resultAssetKey)) {
-        refreshedResultAssetKeysRef.current.add(resultAssetKey);
-        void loadAssets();
-        // 多图节点由 Worker 同事务创建。只读新修订，沿用现有本地编辑冲突保护。
-        if (origin !== 'restore' && run.result?.imageAssets?.length) void synchronizeRemoteCanvas();
-      }
-      const hasResultAsset = Boolean(run.result?.asset);
-      setNodes((current) => {
-        const clearStale = shouldClearNodeStale(run, canvasDirtyRef.current);
-        const updated = current.map((node) =>
-          node.id === nodeId && (!node.data.manualOutput || node.data.manualOutputRunId === run.id)
-            ? {
-                ...node,
-                data: {
-                  ...node.data,
-                  runStatus: run.status,
-                  runId: run.id,
-                  runProgress: run.progress,
-                  runError: run.error,
-                  upstreamTaskId,
-                  nodeTiming: run.nodeTimings?.[nodeId],
-                  resultAsset,
-                  resultTiming,
-                  ...(node.data.manualOutput && run.status === 'succeeded' && hasResultAsset
-                    ? { manualOutput: undefined, manualOutputRunId: undefined }
-                    : {}),
-                  ...(clearStale ? { stale: false } : {}),
-                },
-              }
-            : node,
-        );
+        if (records === runRecordsRef.current)
+          records = Object.assign(Object.create(null), records);
+        records[nodeId] = run;
+        pendingRunUpdateRef.current.delete(nodeId);
+        // 连接和重连时 SSE 都会回放历史。只提示本页提交成功或同一运行从进行中转为成功。
         if (
-          current.some(
-            (node) =>
-              node.id === nodeId &&
-              node.data.manualOutput &&
-              node.data.manualOutputRunId === run.id,
-          ) &&
           run.status === 'succeeded' &&
-          hasResultAsset
-        )
-          canvasDirtyRef.current = true;
-        // 受理新运行或运行产出成功结果，都意味着下游可获取的上游输出已经改变；旧结果即使解绑，
-        // 下游也不能继续把旧输出当作有效输入，需要重新获取/生成。手动输出节点被其它运行标记
-        // （manualOutputRunId 不匹配）时保持原行为，不扩散 stale。
-        const markDownstreamStale =
-          (isNewRun || run.status === 'succeeded') &&
-          !current.some(
-            (node) =>
-              node.id === nodeId &&
-              node.data.manualOutput &&
-              node.data.manualOutputRunId !== run.id,
-          );
-        return markDownstreamStale
-          ? markDownstreamNodesStale(updated, edgesRef.current, [nodeId]).map((node) =>
-              node.id === nodeId && clearStale
-                ? { ...node, data: { ...node.data, stale: false } }
-                : node,
-            )
-          : updated;
+          (origin === 'submitted' ||
+            (origin === 'live' &&
+              currentRun?.id === run.id &&
+              isActiveRunStatus(currentRun.status))) &&
+          lookup(nodeId)
+        ) {
+          playCompletionSound(run.id);
+        }
+        // 只有本次实时收到的完成事件才交给画布判断是否需要提示；恢复历史运行时不打扰用户。
+        if (
+          origin === 'live' &&
+          run.status === 'succeeded' &&
+          currentRun !== undefined &&
+          isActiveRunStatus(currentRun.status)
+        ) {
+          const label = lookup(nodeId)?.data.label.trim() || '节点';
+          setFocusOfferRequest((previous) => ({
+            nodeId,
+            label,
+            requestId: (previous?.requestId ?? 0) + 1,
+          }));
+        }
+        if (
+          origin === 'live' &&
+          currentRun !== undefined &&
+          isActiveRunStatus(currentRun.status) &&
+          !isActiveRunStatus(run.status)
+        ) {
+          refreshCredits = true;
+        }
+        if (
+          run.status === 'failed' &&
+          run.error &&
+          run.providerJob?.payload?.refundStatus &&
+          (currentRun?.status !== 'failed' || currentRun.error !== run.error)
+        ) {
+          setNotice({ kind: 'error', message: run.error });
+        }
+        if (isActiveRunStatus(run.status)) {
+          const currentControl = nodeRunControlStore.getSnapshot(nodeId);
+          nodeRunControlStore.set(nodeId, {
+            stoppable: videoRunCanStillStop(run, lookup(nodeId)),
+            stopRequested: currentControl.stopRequested || run.status === 'cancel_requested',
+            submitting: false,
+          });
+        } else if (!nodeRunOperationByNodeRef.current.has(nodeId)) {
+          nodeRunControlStore.clear(nodeId);
+        }
+        // 服务端受理新运行即解绑旧结果的展示关联：节点当前输出只跟随最新运行，失败、取消、进行中
+        // 都表示旧结果不再作为当前输出展示。资产版本与历史运行结果仍保留在资产库和运行记录中。
+        const resultAsset = run.status === 'succeeded' ? run.result?.asset : undefined;
+        const isNewRun = currentRun?.id !== run.id;
+        const resultAssetKey = resultAsset
+          ? `${resultAsset.assetId}:${resultAsset.version ?? 0}:${resultAsset.contentUrl ?? ''}`
+          : undefined;
+        if (resultAssetKey && !refreshedResultAssetKeysRef.current.has(resultAssetKey)) {
+          refreshedResultAssetKeysRef.current.add(resultAssetKey);
+          refreshAssets = true;
+          // 多图节点由 Worker 同事务创建。只读新修订，沿用现有本地编辑冲突保护。
+          if (origin !== 'restore' && run.result?.imageAssets?.length) refreshCanvas = true;
+        }
+        changes.push({ nodeId, run, upstreamTaskId, isNewRun });
+      }
+      if (!changes.length) return;
+      runRecordsRef.current = records;
+      setRunRecords(records);
+      if (refreshCredits) accountActionsRef.current?.onRefreshCredits?.();
+      if (refreshAssets) void loadAssets();
+      if (refreshCanvas) void synchronizeRemoteCanvas();
+      setNodes((current) => {
+        const next = applyCanvasRunBatch(
+          current,
+          edgesRef.current,
+          changes,
+          canvasDirtyRef.current,
+        );
+        if (next.dirty) canvasDirtyRef.current = true;
+        return next.nodes;
       });
     },
     [loadAssets, nodeRunControlStore, playCompletionSound, setNodes, synchronizeRemoteCanvas],
+  );
+
+  const updateNodeRunState = useCallback(
+    (nodeId: string, incoming: RunUpdate, origin: 'live' | 'submitted' = 'live') =>
+      updateRunBatch([{ nodeId, incoming }], origin),
+    [updateRunBatch],
   );
 
   /**
@@ -6650,13 +6803,81 @@ function WorkspaceAppContent({
     void handleStopNode(nodeId);
   }, [handleStopNode]);
 
+  /** 打开「强行中断」确认窗口；确认前不改变任务状态。 */
+  const requestForceFailNode = useCallback((nodeId: string) => {
+    const run = runRecordsRef.current[nodeId];
+    if (!run || !isActiveRunStatus(run.status) || forceFailConfirmationNodeIdRef.current) return;
+    const clientRun = run as ClientRunRecord;
+    const hasUpstreamTask = Boolean(
+      clientRun.platformJobId?.trim() || run.providerJob?.platformJobId?.trim(),
+    );
+    const isUnsent = run.status === 'queued' && !hasUpstreamTask;
+    const createdAtMs = Date.parse(run.createdAt);
+    const isStaleDeadTask =
+      Number.isFinite(createdAtMs) && serverClockNow() - createdAtMs >= 2 * 60 * 60 * 1000;
+    if (!isUnsent && !isStaleDeadTask) {
+      setNotice({
+        kind: 'error',
+        message: '任务已提交上游，排队或生成中暂不允许中断；超过 2 小时仍无响应时将开放强行中断',
+      });
+      return;
+    }
+    forceFailConfirmationNodeIdRef.current = nodeId;
+    setForceFailConfirmationNodeId(nodeId);
+  }, []);
+
+  const closeForceFailConfirmation = useCallback(() => {
+    forceFailConfirmationNodeIdRef.current = null;
+    setForceFailConfirmationNodeId(null);
+  }, []);
+
+  const confirmForceFailNode = useCallback(async () => {
+    const nodeId = forceFailConfirmationNodeIdRef.current;
+    if (!nodeId) return;
+    forceFailConfirmationNodeIdRef.current = null;
+    setForceFailConfirmationNodeId(null);
+    const run = runRecordsRef.current[nodeId];
+    if (!run) return;
+    const lifecycle = runPollingLifecycleRef.current;
+    const authGeneration = getAuthSessionGeneration();
+    try {
+      const response = await apiFetch(`${API_BASE_URL}/v1/runs/${run.id}/force-fail`, {
+        method: 'POST',
+      });
+      const result = (await response.json().catch(() => ({}))) as {
+        run?: RunUpdate;
+        error?: string;
+      };
+      if (!response.ok || !result.run) {
+        throw new Error(result.error ?? '强行中断失败');
+      }
+      if (!lifecycle.active || getAuthSessionGeneration() !== authGeneration) return;
+      nodeRunLocksRef.current.delete(nodeId);
+      syncNodeLocks();
+      nodeRunControlStore.clear(nodeId);
+      updateNodeRunState(nodeId, result.run);
+      setNotice({
+        kind: 'success',
+        message: '已强行中断并解锁卡片；上游任务未取消，如后续完成可点击「获取资源」找回',
+      });
+    } catch (error) {
+      if (!lifecycle.active || getAuthSessionGeneration() !== authGeneration) return;
+      setNotice({
+        kind: 'error',
+        message: error instanceof Error ? error.message : '强行中断失败',
+      });
+    }
+  }, [nodeRunControlStore, syncNodeLocks, updateNodeRunState]);
+
   useEffect(() => {
     if (!projectId) return;
     const controller = new AbortController();
+    sseConnectedRef.current = false;
     void openAuthEventStream(
       `${API_BASE_URL}/v1/projects/${projectId}/events`,
       (eventName, data) => {
         if (controller.signal.aborted) return;
+        sseConnectedRef.current = true;
         try {
           if (eventName === 'canvas.updated') {
             const update = JSON.parse(data) as { projectId?: string; revision?: number };
@@ -6673,23 +6894,51 @@ function WorkspaceAppContent({
         }
       },
       controller.signal,
+      {
+        runView: 'latest',
+        onRunBatch(records) {
+          if (controller.signal.aborted) return;
+          sseConnectedRef.current = true;
+          const updates = [];
+          for (const data of records) {
+            try {
+              const incoming = JSON.parse(data) as RunUpdate;
+              if (incoming.projectId === projectId && typeof incoming.targetNodeId === 'string')
+                updates.push({ nodeId: incoming.targetNodeId, incoming });
+            } catch {
+              // 单条无效消息不影响同一批中其余运行。
+            }
+          }
+          updateRunBatch(updates, 'live');
+        },
+      },
     ).catch((error: unknown) => {
+      sseConnectedRef.current = false;
       if (error instanceof DOMException && error.name === 'AbortError') return;
       // REST polling remains the fallback when SSE is unavailable.
     });
     return () => {
+      sseConnectedRef.current = false;
       controller.abort();
     };
-  }, [projectId, synchronizeRemoteCanvas, updateNodeRunState]);
+  }, [projectId, synchronizeRemoteCanvas, updateNodeRunState, updateRunBatch]);
 
-  /** 断线期间与重新回到页面时补读修订；相同修订立即返回，不比较或编码整图。 */
+  /** 断线期间与重新回到页面时补读修订；SSE 正常时降频至 60s，断线时保持 15s 兜底。 */
   useEffect(() => {
     if (!projectId || !isCanvasReady) return;
+    let lastFallbackAt = Date.now();
     const refresh = () => {
-      if (document.visibilityState !== 'hidden')
+      if (document.visibilityState !== 'hidden') {
+        lastFallbackAt = Date.now();
         void synchronizeRemoteCanvas().catch(() => undefined);
+      }
     };
-    const timer = window.setInterval(refresh, 15_000);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      const intervalMs = sseConnectedRef.current ? 60_000 : 15_000;
+      if (Date.now() - lastFallbackAt < intervalMs - 1_000) return;
+      refresh();
+    }, 15_000);
     window.addEventListener('focus', refresh);
     window.addEventListener('online', refresh);
     document.addEventListener('visibilitychange', refresh);
@@ -6833,7 +7082,7 @@ function WorkspaceAppContent({
       () =>
         apiFetch(
           `${API_BASE_URL}/v1/projects/${projectId}/runs`,
-          { signal: controller.signal },
+          { signal: controller.signal, headers: { 'X-Canvas-Run-View': 'latest' } },
           {
             expectedAuthGeneration: authGeneration,
           },
@@ -6852,12 +7101,13 @@ function WorkspaceAppContent({
         }
         if (!isCurrent()) return;
         markDeletedAssets(result.deletedAssetIds);
-        for (const run of [...result.runs].sort((left, right) =>
-          left.createdAt.localeCompare(right.createdAt),
-        )) {
-          if (!isCurrent()) return;
-          updateNodeRunState(run.targetNodeId, run, 'restore');
-        }
+        // 旧服务可能忽略请求头返回完整历史，按原顺序合并且只提交一次视图。
+        updateRunBatch(
+          result.runs
+            .sort((left, right) => left.createdAt.localeCompare(right.createdAt))
+            .map((incoming) => ({ nodeId: incoming.targetNodeId, incoming })),
+          'restore',
+        );
         // 已拿到快照：尚未出现在记录里的节点不再是“待查询”，而是确实没有运行记录。
         pendingRunUpdateRef.current.clear();
         setRestoredRunsProjectId(projectId);
@@ -6878,7 +7128,7 @@ function WorkspaceAppContent({
     return () => {
       controller.abort();
     };
-  }, [authUser?.id, isCanvasReady, projectId, updateNodeRunState, markDeletedAssets, setNotice]);
+  }, [authUser?.id, isCanvasReady, projectId, updateRunBatch, markDeletedAssets, setNotice]);
 
   const pollRun = useCallback(
     async (runId: string, nodeId: string, operation: NodeRunOperation) => {
@@ -6910,7 +7160,7 @@ function WorkspaceAppContent({
   );
 
   /**
-   * 提交节点运行。`sameNode` 原地生成；`newNode` 建子节点并把当前提示词只放进请求体。
+   * 节点运行或分叉入口。`sameNode` 原地生成；`newNode` 仅创建关联草稿子节点，不自动提交生成。
    * @param node 被点击的节点。
    * @param target 写入目标。
    * @param promptOverride 仅用于本次 POST 的提示词，不写回节点 data。
@@ -6928,7 +7178,7 @@ function WorkspaceAppContent({
       const videoUpscale =
         currentNode.data.mediaType === 'video' && isVideoUpscaleModel(currentNode.data.modelAlias);
       const operationId = existingOperation?.id ?? createOperationLogId('operation');
-      if (!existingOperation) {
+      if (!existingOperation && target !== 'newNode') {
         const requestedCount = videoUpscale ? 1 : currentNode.data.generationCount;
         recordOperationLog(authUser?.id, {
           category: 'generation',
@@ -6993,258 +7243,236 @@ function WorkspaceAppContent({
           setNotice({ kind: 'error', message: '当前节点还没有回显，无法创建新节点' });
           return;
         }
-        if (!nodeHasPrompt(source.data)) {
-          setNotice({ kind: 'error', message: '请先填写提示词' });
-          return;
-        }
         if (source.data.enabled === false) {
-          setNotice({ kind: 'error', message: '节点已停用，请先启用后再运行' });
+          setNotice({ kind: 'error', message: '节点已停用，请先启用后再操作' });
           return;
         }
 
-        const operation: NodeRunOperation = {
-          id: operationId,
-          sourceNodeId: source.id,
-          nodeIds: new Set([source.id]),
-          runs: new Map(),
-          cancellingRunIds: new Set(),
-          stopRequested: false,
-          lifecycle: runPollingLifecycleRef.current,
-          authGeneration: getAuthSessionGeneration(),
-          projectId,
+        const mediaType = source.data.mediaType;
+        const dimensions = getNewNodeDimensions(mediaType);
+        const position = getNodePlacementRightOf(source, nodesRef.current, dimensions);
+        const preferredModelNotice = nodePreferenceNoticeRef.current;
+        const extraData: Partial<AssetFlowNode['data']> = {
+          ...inheritedGenerateData(source.data),
+          label: createUniqueForkLabel(source.data.label, nodesRef.current),
         };
-        nodeRunOperationByNodeRef.current.set(source.id, operation);
-        nodeRunControlStore.set(source.id, {
-          stoppable: true,
-          stopRequested: false,
-          submitting: false,
-        });
-        nodeRunLocksRef.current.add(source.id);
-        syncNodeLocks();
-        try {
-          let runPromptOverride: NodeRunPromptOverride = {
-            ...(source.data.prompt !== undefined ? { prompt: source.data.prompt } : {}),
-            ...(source.data.promptDocument
-              ? { promptDocument: structuredClone(source.data.promptDocument) }
-              : {}),
+        const extraEdges: FlowEdge[] = [];
+
+        let frameNode: AssetFlowNode | undefined;
+        if (mediaType === 'image') {
+          const imageEditSource = freezeImageEditSource(source);
+          if (!imageEditSource) {
+            setNotice({ kind: 'error', message: '该节点还没有图片内容，请先上传或生成图片' });
+            return;
+          }
+          extraData.imageEditSource = imageEditSource;
+          if (source.data.prompt !== undefined || source.data.promptDocument) {
+            const imagePrompt = imageForkPromptOverride(source.data);
+            if (nodeHasPrompt(imagePrompt)) {
+              if (imagePrompt.promptDocument) {
+                extraData.promptDocument = imagePrompt.promptDocument;
+              }
+              if (imagePrompt.prompt !== undefined) {
+                extraData.prompt = imagePrompt.prompt;
+              }
+            }
+          }
+        } else if (mediaType === 'text') {
+          const operation: NodeRunOperation = {
+            id: operationId,
+            sourceNodeId: source.id,
+            nodeIds: new Set([source.id]),
+            runs: new Map(),
+            cancellingRunIds: new Set(),
+            stopRequested: false,
+            lifecycle: runPollingLifecycleRef.current,
+            authGeneration: getAuthSessionGeneration(),
+            projectId,
           };
-          if (source.data.mediaType === 'image') {
-            runPromptOverride = imageForkPromptOverride(source.data);
-            if (!nodeHasPrompt(runPromptOverride)) {
-              setNotice({ kind: 'error', message: '请先填写图片修改要求，再生成到新节点' });
-              return;
-            }
-          } else if (source.data.mediaType === 'text') {
-            try {
-              const echoText = await fetchNodeEchoText(source);
-              runPromptOverride = appendGeneratedContentToPrompt(source.data, echoText);
-            } catch (error) {
-              setNotice({
-                kind: 'error',
-                message: error instanceof Error ? error.message : '无法读取当前回显正文',
-              });
-              return;
-            }
-          }
-          if (!isOperationCurrent(operation) || operation.stopRequested) return;
-
-          const mediaType = source.data.mediaType;
-          const dimensions = getNewNodeDimensions(mediaType);
-          const position = getNodePlacementRightOf(source, nodesRef.current, dimensions);
-          const preferredModelNotice = nodePreferenceNoticeRef.current;
-          const extraData: Partial<AssetFlowNode['data']> = {
-            ...inheritedGenerateData(source.data),
-            label: createUniqueForkLabel(source.data.label, nodesRef.current),
-          };
-          const extraEdges: FlowEdge[] = [];
-
-          let frameNode: AssetFlowNode | undefined;
-          if (mediaType === 'image') {
-            const imageEditSource = freezeImageEditSource(source);
-            if (!imageEditSource) {
-              setNotice({ kind: 'error', message: '该节点还没有图片内容，请先上传或生成图片' });
-              return;
-            }
-            extraData.imageEditSource = imageEditSource;
-          } else if (mediaType === 'video') {
-            frameNode = findReadyFinalFrameImageNode(
-              source,
-              nodesRef.current,
-              runRecordsRef.current[source.id],
-            );
-            const sourceConnectedAssets = collectConnectedPromptAssets(
-              source.id,
-              nodesRef.current,
-              edgesRef.current,
-              assetsRef.current,
-            );
-            const sourcePromptDocument = projectConnectedPromptDocument(
-              {
-                prompt: source.data.prompt,
-                promptDocument: source.data.promptDocument,
-              },
-              sourceConnectedAssets,
-            );
-            extraData.completionAction = 'none';
-            extraData.videoMode = 'omni_reference';
-            if (sourcePromptDocument) {
-              extraData.promptDocument = structuredClone(sourcePromptDocument);
-              extraData.prompt = renderPromptDocument(sourcePromptDocument);
-            } else if (source.data.prompt !== undefined) {
-              extraData.prompt = source.data.prompt;
-            }
-            const mentionKeys = new Set<string>();
-            for (const block of sourcePromptDocument?.blocks ?? []) {
-              if (block.type === 'mention') {
-                mentionKeys.add(JSON.stringify([block.assetId, block.assetVersion]));
-              }
-            }
-            const seenRefKeys = new Set<string>();
-            const videoResourceRefs: NodeResourceRef[] = [];
-            for (const ref of source.data.resourceRefs ?? []) {
-              const key = JSON.stringify([ref.assetId, ref.assetVersion]);
-              if (ref.attached === true || mentionKeys.has(key)) {
-                videoResourceRefs.push(structuredClone(ref));
-                seenRefKeys.add(key);
-              }
-            }
-            if (source.data.videoMode === 'omni_reference') {
-              for (const input of sourceConnectedAssets) {
-                if (input.versionUnavailable || !input.sourceNodeId) continue;
-                if (frameNode && input.sourceNodeId === frameNode.id) continue;
-                const key = JSON.stringify([input.id, input.assetVersion]);
-                if (!seenRefKeys.has(key) && !mentionKeys.has(key)) {
-                  videoResourceRefs.push({
-                    id: createConnectedResourceReferenceId(input.sourceNodeId, input.id),
-                    assetId: input.id,
-                    mediaType: input.mediaType,
-                    name:
-                      input.referenceName ??
-                      input.sourceDisplayName ??
-                      defaultResourceDisplayName(input.name),
-                    ...(input.assetVersion !== undefined
-                      ? { assetVersion: input.assetVersion }
-                      : {}),
-                    attached: true,
-                  });
-                  seenRefKeys.add(key);
-                }
-              }
-            }
-            if (videoResourceRefs.length > 0) {
-              extraData.resourceRefs = videoResourceRefs;
-            }
-          }
-
-          const child = createGenerateNode(mediaType, position, extraData);
-
-          if (mediaType === 'image') {
-            const connection = buildConnectedGenerateNodeConnection(
-              {
-                mediaType: 'image',
-                position,
-                existingNodeId: source.id,
-                handleType: 'source',
-                handleId: 'output:image',
-                role: 'imageEdit',
-                label: '图片修改节点',
-              },
-              child.id,
-              source,
-            );
-            const validation = validateCanvasConnection(
-              connection,
-              [...nodesRef.current, child],
-              edgesRef.current,
-            );
-            if (!validation.ok) {
-              setNotice({
-                kind: 'error',
-                message:
-                  validation.reason === 'cycle'
-                    ? '不能创建循环依赖，修改节点未创建'
-                    : '来源图无法连接到修改节点，请重新选择图片节点',
-              });
-              return;
-            }
-            extraEdges.push({
-              ...connection,
-              id: `edge_${connection.source}_${connection.target}_${Date.now()}`,
-              animated: true,
-            });
-          } else if (mediaType === 'video') {
-            if (frameNode) {
-              const connection = buildConnectedGenerateNodeConnection(
-                {
-                  mediaType: 'video',
-                  position,
-                  existingNodeId: frameNode.id,
-                  handleType: 'source',
-                  handleId: 'output:image',
-                  role: 'referenceImage',
-                  label: '视频参考图节点',
-                  videoMode: 'omni_reference',
-                },
-                child.id,
-                frameNode,
-              );
-              const validation = validateCanvasConnection(
-                connection,
-                [...nodesRef.current, child],
-                edgesRef.current,
-              );
-              if (!validation.ok) {
-                setNotice({
-                  kind: 'error',
-                  message:
-                    validation.reason === 'cycle'
-                      ? '不能创建循环依赖，修改节点未创建'
-                      : '末帧图无法连接到新视频节点',
-                });
-                return;
-              }
-              extraEdges.push({
-                ...connection,
-                id: `edge_${connection.source}_${connection.target}_${Date.now()}`,
-                animated: true,
-              });
-            }
-          }
-
-          nodePreferenceNoticeRef.current = preferredModelNotice;
-          commitForkGraph(child, extraEdges, source.id);
-          operation.nodeIds.add(child.id);
-          nodeRunOperationByNodeRef.current.set(child.id, operation);
-          nodeRunControlStore.set(child.id, {
+          nodeRunOperationByNodeRef.current.set(source.id, operation);
+          nodeRunControlStore.set(source.id, {
             stoppable: true,
             stopRequested: false,
             submitting: false,
           });
-          setNotice(
-            preferredModelNotice
-              ? { kind: 'error', message: `已创建新节点；${preferredModelNotice}` }
-              : { kind: 'success', message: `已创建${child.data.label}并开始生成` },
-          );
-          await runNode(
-            child,
-            'sameNode',
-            mediaType === 'video' ? undefined : runPromptOverride,
-            operation,
-          );
-        } catch (error) {
-          setNotice({
-            kind: 'error',
-            message: error instanceof Error ? error.message : '新节点生成失败',
-          });
-        } finally {
-          for (const operationNodeId of operation.nodeIds) {
-            if (nodeRunOperationByNodeRef.current.get(operationNodeId) !== operation) continue;
-            nodeRunOperationByNodeRef.current.delete(operationNodeId);
-            nodeRunLocksRef.current.delete(operationNodeId);
-            nodeRunControlStore.clear(operationNodeId);
-          }
+          nodeRunLocksRef.current.add(source.id);
           syncNodeLocks();
+          try {
+            const echoText = await fetchNodeEchoText(source);
+            if (!isOperationCurrent(operation) || operation.stopRequested) return;
+            const appended = appendGeneratedContentToPrompt(source.data, echoText);
+            extraData.promptDocument = appended.promptDocument;
+            extraData.prompt = appended.prompt;
+          } catch (error) {
+            setNotice({
+              kind: 'error',
+              message: error instanceof Error ? error.message : '无法读取当前回显正文',
+            });
+            return;
+          } finally {
+            for (const operationNodeId of operation.nodeIds) {
+              if (nodeRunOperationByNodeRef.current.get(operationNodeId) !== operation) continue;
+              nodeRunOperationByNodeRef.current.delete(operationNodeId);
+              nodeRunLocksRef.current.delete(operationNodeId);
+              nodeRunControlStore.clear(operationNodeId);
+            }
+            syncNodeLocks();
+          }
+        } else if (mediaType === 'audio') {
+          if (source.data.promptDocument) {
+            extraData.promptDocument = structuredClone(source.data.promptDocument);
+          }
+          if (source.data.prompt !== undefined) {
+            extraData.prompt = source.data.prompt;
+          }
+        } else if (mediaType === 'video') {
+          frameNode = findReadyFinalFrameImageNode(
+            source,
+            nodesRef.current,
+            runRecordsRef.current[source.id],
+          );
+          const sourceConnectedAssets = collectConnectedPromptAssets(
+            source.id,
+            nodesRef.current,
+            edgesRef.current,
+            assetsRef.current,
+          );
+          const sourcePromptDocument = projectConnectedPromptDocument(
+            {
+              prompt: source.data.prompt,
+              promptDocument: source.data.promptDocument,
+            },
+            sourceConnectedAssets,
+          );
+          extraData.completionAction = 'none';
+          extraData.videoMode = 'omni_reference';
+          if (sourcePromptDocument) {
+            extraData.promptDocument = structuredClone(sourcePromptDocument);
+            extraData.prompt = renderPromptDocument(sourcePromptDocument);
+          } else if (source.data.prompt !== undefined) {
+            extraData.prompt = source.data.prompt;
+          }
+          const mentionKeys = new Set<string>();
+          for (const block of sourcePromptDocument?.blocks ?? []) {
+            if (block.type === 'mention') {
+              mentionKeys.add(JSON.stringify([block.assetId, block.assetVersion]));
+            }
+          }
+          const seenRefKeys = new Set<string>();
+          const videoResourceRefs: NodeResourceRef[] = [];
+          for (const ref of source.data.resourceRefs ?? []) {
+            const key = JSON.stringify([ref.assetId, ref.assetVersion]);
+            if (ref.attached === true || mentionKeys.has(key)) {
+              videoResourceRefs.push(structuredClone(ref));
+              seenRefKeys.add(key);
+            }
+          }
+          if (source.data.videoMode === 'omni_reference') {
+            for (const input of sourceConnectedAssets) {
+              if (input.versionUnavailable || !input.sourceNodeId) continue;
+              if (frameNode && input.sourceNodeId === frameNode.id) continue;
+              const key = JSON.stringify([input.id, input.assetVersion]);
+              if (!seenRefKeys.has(key) && !mentionKeys.has(key)) {
+                videoResourceRefs.push({
+                  id: createConnectedResourceReferenceId(input.sourceNodeId, input.id),
+                  assetId: input.id,
+                  mediaType: input.mediaType,
+                  name:
+                    input.referenceName ??
+                    input.sourceDisplayName ??
+                    defaultResourceDisplayName(input.name),
+                  ...(input.assetVersion !== undefined ? { assetVersion: input.assetVersion } : {}),
+                  attached: true,
+                });
+                seenRefKeys.add(key);
+              }
+            }
+          }
+          if (videoResourceRefs.length > 0) {
+            extraData.resourceRefs = videoResourceRefs;
+          }
         }
+
+        const child = createGenerateNode(mediaType, position, extraData);
+
+        if (mediaType === 'image') {
+          const connection = buildConnectedGenerateNodeConnection(
+            {
+              mediaType: 'image',
+              position,
+              existingNodeId: source.id,
+              handleType: 'source',
+              handleId: 'output:image',
+              role: 'imageEdit',
+              label: '图片修改节点',
+            },
+            child.id,
+            source,
+          );
+          const validation = validateCanvasConnection(
+            connection,
+            [...nodesRef.current, child],
+            edgesRef.current,
+          );
+          if (!validation.ok) {
+            setNotice({
+              kind: 'error',
+              message:
+                validation.reason === 'cycle'
+                  ? '不能创建循环依赖，修改节点未创建'
+                  : '来源图无法连接到修改节点，请重新选择图片节点',
+            });
+            return;
+          }
+          extraEdges.push({
+            ...connection,
+            id: `edge_${connection.source}_${connection.target}_${Date.now()}`,
+            animated: true,
+          });
+        } else if (mediaType === 'video' && frameNode) {
+          const connection = buildConnectedGenerateNodeConnection(
+            {
+              mediaType: 'video',
+              position,
+              existingNodeId: frameNode.id,
+              handleType: 'source',
+              handleId: 'output:image',
+              role: 'referenceImage',
+              label: '视频参考图节点',
+              videoMode: 'omni_reference',
+            },
+            child.id,
+            frameNode,
+          );
+          const validation = validateCanvasConnection(
+            connection,
+            [...nodesRef.current, child],
+            edgesRef.current,
+          );
+          if (!validation.ok) {
+            setNotice({
+              kind: 'error',
+              message:
+                validation.reason === 'cycle'
+                  ? '不能创建循环依赖，修改节点未创建'
+                  : '末帧图无法连接到新视频节点',
+            });
+            return;
+          }
+          extraEdges.push({
+            ...connection,
+            id: `edge_${connection.source}_${connection.target}_${Date.now()}`,
+            animated: true,
+          });
+        }
+
+        nodePreferenceNoticeRef.current = preferredModelNotice;
+        commitForkGraph(child, extraEdges, source.id);
+        setNotice(
+          preferredModelNotice
+            ? { kind: 'error', message: `已创建新节点；${preferredModelNotice}` }
+            : { kind: 'success', message: `已创建${child.data.label}，确认后请手动点击生成` },
+        );
         return;
       }
 
@@ -7374,6 +7602,13 @@ function WorkspaceAppContent({
             : target.data.mediaType === 'image'
               ? normalizeImageOutputParameters(target.data.parameters ?? {}, target.data.modelAlias)
               : (target.data.parameters ?? {});
+          const effectiveCredentialId =
+            target.data.credentialId ||
+            resolveCatalogCredentialIdForSelection(
+              modelCatalogRef.current,
+              target.data.mediaType,
+              target.data.modelAlias,
+            );
           return {
             path: `/v1/nodes/${target.id}/runs`,
             body: {
@@ -7381,7 +7616,7 @@ function WorkspaceAppContent({
               ...(target.data.modelAlias
                 ? {
                     modelAlias: target.data.modelAlias,
-                    ...(target.data.credentialId ? { credentialId: target.data.credentialId } : {}),
+                    ...(effectiveCredentialId ? { credentialId: effectiveCredentialId } : {}),
                   }
                 : {}),
               parameters: {
@@ -8193,7 +8428,9 @@ function WorkspaceAppContent({
     [retryNodeRun],
   );
 
-  const commandPaletteCommands = useMemo<CommandPaletteCommand[]>(() => {
+  const commandPaletteCommands = useMemo<readonly CommandPaletteCommand[]>(() => {
+    if (!showCommandPalette) return EMPTY_COMMAND_PALETTE_COMMANDS;
+
     const commands: CommandPaletteCommand[] = [
       {
         id: 'new-text-node',
@@ -8339,6 +8576,7 @@ function WorkspaceAppContent({
     isResourceCollapsed,
     isResourceDocked,
     isMobileWorkspace,
+    showCommandPalette,
     showMobileResources,
     handleToggleResourceCollapsed,
     selectedNodeBusy,
@@ -8371,6 +8609,25 @@ function WorkspaceAppContent({
         <p>
           仅当请求尚未发送到上游时可以取消。视频任务一旦被上游受理，将继续等待成功回传或明确失败，
           不能因用户取消退款；上游明确失败时系统会处理退款。
+        </p>
+      </Modal>
+      <Modal
+        open={Boolean(forceFailConfirmationNodeId)}
+        title="确认强行中断当前任务？"
+        okText="确认强行中断"
+        cancelText="继续等待"
+        okButtonProps={{ danger: true, autoInsertSpace: false }}
+        cancelButtonProps={{ autoInsertSpace: false }}
+        closable={false}
+        destroyOnHidden
+        mask={{ closable: false }}
+        onCancel={closeForceFailConfirmation}
+        onOk={() => void confirmForceFailNode()}
+      >
+        <p>
+          仅未发送到上游的任务或超过 2
+          小时无响应的死任务允许强行中断。未发出的任务会直接中止且不扣费；已提交上游的死任务会标记失败并解锁卡片，不会取消上游任务或自动退款，原上游任务
+          ID 会保留，如后续完成仍可点击「获取资源」找回。
         </p>
       </Modal>
       <AssetRenameDialog
@@ -8487,6 +8744,10 @@ function WorkspaceAppContent({
                 onEdgePathStyleChange={setCanvasEdgePathStyle}
                 canvasEdgeEffect={canvasEdgeEffect}
                 onEdgeEffectChange={setCanvasEdgeEffect}
+                canvasEdgeEffectMode={canvasEdgeEffectMode}
+                onEdgeEffectModeChange={setCanvasEdgeEffectMode}
+                canvasShowEdges={canvasShowEdges}
+                onShowEdgesChange={setCanvasShowEdges}
               />
             )}
           </div>
@@ -8725,6 +8986,55 @@ function WorkspaceAppContent({
                           canvasBackground,
                           onBackgroundChange: setCanvasBackground,
                         }),
+                        {
+                          key: 'toggle-canvas-edges',
+                          label: canvasShowEdges ? '隐藏连线' : '显示连线',
+                          icon: canvasShowEdges ? (
+                            <Eye size={15} aria-hidden="true" />
+                          ) : (
+                            <EyeOff size={15} aria-hidden="true" />
+                          ),
+                          title: '显示或隐藏画布连接线（不影响实际连接关系与运行）',
+                          onSelect: () => {
+                            setCanvasShowEdges((current) => !current);
+                          },
+                        },
+                        {
+                          key: 'canvas-edge-effect-mode',
+                          label: '连线特效',
+                          icon: <Sparkles size={15} aria-hidden="true" />,
+                          choices: {
+                            items: (
+                              [
+                                { value: 'focus', label: '仅聚焦节点（默认）' },
+                                { value: 'always', label: '始终显示' },
+                                { value: 'off', label: '关闭特效' },
+                              ] as const
+                            ).map((option) => ({
+                              key: option.value,
+                              checked: canvasEdgeEffectMode === option.value,
+                              label: (
+                                <span className="appearance-choice">
+                                  <span>{option.label}</span>
+                                  {canvasEdgeEffectMode === option.value ? (
+                                    <Check size={16} strokeWidth={2.5} aria-hidden="true" />
+                                  ) : null}
+                                </span>
+                              ),
+                              onSelect: () => setCanvasEdgeEffectMode(option.value),
+                            })),
+                            render: (list) => (
+                              <section
+                                role="group"
+                                aria-label="连线特效触发方式"
+                                className="appearance-choices is-flyout"
+                              >
+                                <h3>连线特效</h3>
+                                {list}
+                              </section>
+                            ),
+                          },
+                        },
                         {
                           key: 'settings',
                           label: '设置',
@@ -9070,6 +9380,7 @@ function WorkspaceAppContent({
             }}
           />
           <WorkflowCanvas
+            canvasLoading={Boolean(isProjectLoading || (authUser && projectId && !isCanvasReady))}
             projectId={projectId ?? undefined}
             {...(viewportMemoryKey ? { viewportMemoryKey } : {})}
             promptSkills={skillLibraryQuery.data ?? []}
@@ -9106,6 +9417,7 @@ function WorkspaceAppContent({
             onNodeEnabledChange={updateNodeEnabled}
             onRetryNode={retryNodeFromCanvas}
             onRecoverNode={recoverNodeRun}
+            onForceFailNode={requestForceFailNode}
             onPromptDocumentChange={updateSelectedPromptDocument}
             onVideoPromptAffixChange={updateVideoPromptAffix}
             onApplyAutoMatchReferences={handleApplyAutoMatchReferences}
@@ -9180,6 +9492,10 @@ function WorkspaceAppContent({
             onEdgePathStyleChange={setCanvasEdgePathStyle}
             edgeEffect={canvasEdgeEffect}
             onEdgeEffectChange={setCanvasEdgeEffect}
+            edgeEffectMode={canvasEdgeEffectMode}
+            onEdgeEffectModeChange={setCanvasEdgeEffectMode}
+            showEdges={canvasShowEdges}
+            onShowEdgesChange={setCanvasShowEdges}
             canClearCanvas={nodes.length > 0 || edges.length > 0}
             canUndo={historyRef.current.past.length > 0}
             canRedo={historyRef.current.future.length > 0}

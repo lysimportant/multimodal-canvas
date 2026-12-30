@@ -70,12 +70,17 @@ export function CommandPalette({
   const closeRef = useRef<HTMLButtonElement>(null);
   const optionRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const openerRef = useRef<HTMLElement | null>(null);
+  const closingTargetRef = useRef<HTMLElement | null>(null);
   const wasOpenRef = useRef(false);
   const [query, setQuery] = useState(initialQuery);
   const [activeCommandId, setActiveCommandId] = useState<string | null>(null);
   const [selectingCommandId, setSelectingCommandId] = useState<string | null>(null);
   const [selectError, setSelectError] = useState(false);
-  const { bind: queryBinding, isComposing: isQueryComposing } = useImeDraft<HTMLInputElement>({
+  const {
+    bind: queryBinding,
+    isComposing: isQueryComposing,
+    syncValue: syncQuery,
+  } = useImeDraft<HTMLInputElement>({
     value: query,
     onCommit: setQuery,
   });
@@ -112,9 +117,11 @@ export function CommandPalette({
 
   useEffect(() => {
     if (open && !wasOpenRef.current) {
+      closingTargetRef.current = null;
       const activeElement = document.activeElement;
       openerRef.current = activeElement instanceof HTMLElement ? activeElement : null;
       setQuery(initialQuery);
+      syncQuery(initialQuery);
       setSelectError(false);
       setSelectingCommandId(null);
       inputRef.current?.focus({ preventScroll: true });
@@ -122,16 +129,18 @@ export function CommandPalette({
 
     if (!open && wasOpenRef.current) {
       const target = restoreFocusRef?.current ?? openerRef.current;
+      closingTargetRef.current = target;
       if (target && target.isConnected !== false) target.focus({ preventScroll: true });
       onRestoreFocus?.(target ?? null);
       openerRef.current = null;
       setQuery('');
+      syncQuery('');
       setSelectingCommandId(null);
       setSelectError(false);
     }
 
     wasOpenRef.current = open;
-  }, [initialQuery, onRestoreFocus, open, restoreFocusRef]);
+  }, [initialQuery, onRestoreFocus, open, restoreFocusRef, syncQuery]);
 
   const moveActive = (direction: 1 | -1) => {
     if (enabledCommands.length === 0) return;
@@ -212,9 +221,25 @@ export function CommandPalette({
       style={{ top: 'clamp(52px, 12vh, 112px)' }}
       focusable={{ focusTriggerAfterClose: false }}
       onCancel={onClose}
+      afterClose={() => {
+        // 快速按 Esc 时退场动画可能把焦点拉回即将卸载的输入框。保留用户已移到别处的焦点。
+        const target = closingTargetRef.current;
+        closingTargetRef.current = null;
+        const active = document.activeElement;
+        if (
+          !wasOpenRef.current &&
+          target?.isConnected &&
+          (active === document.body || active?.closest('.command-palette-dialog'))
+        )
+          target.focus({ preventScroll: true });
+      }}
       afterOpenChange={(visible) => {
+        if (!visible || !wasOpenRef.current) return;
         const input = inputRef.current;
-        if (visible && !input?.closest('[role="dialog"]')?.contains(document.activeElement)) {
+        const dialog = input?.closest('[role="dialog"]');
+        const focused = document.activeElement;
+        // Ant Design 可能先将焦点移到对话框容器。
+        if (focused === dialog || !dialog?.contains(focused)) {
           input?.focus({ preventScroll: true });
         }
       }}
@@ -246,6 +271,7 @@ export function CommandPalette({
             aria-label="清空搜索"
             onClick={() => {
               setQuery('');
+              syncQuery('');
               inputRef.current?.focus({ preventScroll: true });
             }}
           >

@@ -96,11 +96,21 @@ function isVideoBodyDropHandle(targetHandle: string | null | undefined): boolean
  * @returns 需要弹出角色选择时为 true。
  */
 export function needsVideoImageRoleChoice(connection: Connection, nodes: AssetFlowNode[]): boolean {
+  return needsVideoImageRoleChoiceForNodes(
+    connection,
+    nodes.find((node) => node.id === connection.source),
+    nodes.find((node) => node.id === connection.target),
+  );
+}
+
+function needsVideoImageRoleChoiceForNodes(
+  connection: Connection,
+  source: AssetFlowNode | undefined,
+  target: AssetFlowNode | undefined,
+): boolean {
   if (!connection.source || !connection.target || connection.source === connection.target) {
     return false;
   }
-  const source = nodes.find((node) => node.id === connection.source);
-  const target = nodes.find((node) => node.id === connection.target);
   if (!source || !target) return false;
   if (source.data.mediaType !== 'image' || target.data.mediaType !== 'video') return false;
   if (target.data.mode === 'source') return false;
@@ -135,12 +145,22 @@ export function resolveCanvasConnectionTargetHandle(
   connection: Connection,
   nodes: AssetFlowNode[],
 ): Connection | undefined {
+  return resolveTargetHandle(
+    connection,
+    nodes.find((node) => node.id === connection.source),
+    nodes.find((node) => node.id === connection.target),
+  );
+}
+
+function resolveTargetHandle(
+  connection: Connection,
+  source: AssetFlowNode | undefined,
+  target: AssetFlowNode | undefined,
+): Connection | undefined {
   if (!connection.source || !connection.target || connection.source === connection.target) {
     return undefined;
   }
 
-  const source = nodes.find((node) => node.id === connection.source);
-  const target = nodes.find((node) => node.id === connection.target);
   if (!source || !target) return undefined;
 
   const sourceHandle = connection.sourceHandle ?? `output:${source.data.mediaType}`;
@@ -152,7 +172,7 @@ export function resolveCanvasConnectionTargetHandle(
     return { ...connection, sourceHandle, targetHandle };
   }
 
-  if (needsVideoImageRoleChoice({ ...connection, sourceHandle, targetHandle }, nodes)) {
+  if (needsVideoImageRoleChoiceForNodes(connection, source, target)) {
     return undefined;
   }
 
@@ -207,10 +227,12 @@ export function validateResolvedCanvasConnection(
   nodes: AssetFlowNode[],
   edges: FlowEdge[],
 ): { ok: true; connection: Connection } | { ok: false; reason: CanvasConnectionRejection } {
-  const resolved = resolveCanvasConnectionTargetHandle(connection, nodes);
-  if (!resolved) return { ok: false, reason: 'invalid' };
-  const validation = validateCanvasConnection(resolved, nodes, edges);
-  return validation.ok ? { ok: true, connection: resolved } : validation;
+  return validateResolvedConnection(
+    connection,
+    nodes.find((node) => node.id === connection.source),
+    nodes.find((node) => node.id === connection.target),
+    (source, target, handle) => validateConnectionGraph(edges, source, target, handle),
+  );
 }
 
 /** Validate a React Flow connection before it is persisted in the canvas graph. */
@@ -218,6 +240,38 @@ export function validateCanvasConnection(
   connection: Connection,
   nodes: AssetFlowNode[],
   edges: FlowEdge[],
+): CanvasConnectionValidation {
+  return validateConnection(
+    connection,
+    nodes.find((node) => node.id === connection.source),
+    nodes.find((node) => node.id === connection.target),
+    (source, target, handle) => validateConnectionGraph(edges, source, target, handle),
+  );
+}
+
+type ValidateConnectionGraph = (
+  source: string,
+  target: string,
+  targetHandle: string,
+) => CanvasConnectionValidation;
+
+function validateResolvedConnection(
+  connection: Connection,
+  source: AssetFlowNode | undefined,
+  target: AssetFlowNode | undefined,
+  validateGraph: ValidateConnectionGraph,
+): { ok: true; connection: Connection } | { ok: false; reason: CanvasConnectionRejection } {
+  const resolved = resolveTargetHandle(connection, source, target);
+  if (!resolved) return { ok: false, reason: 'invalid' };
+  const validation = validateConnection(resolved, source, target, validateGraph);
+  return validation.ok ? { ok: true, connection: resolved } : validation;
+}
+
+function validateConnection(
+  connection: Connection,
+  source: AssetFlowNode | undefined,
+  target: AssetFlowNode | undefined,
+  validateGraph: ValidateConnectionGraph,
 ): CanvasConnectionValidation {
   if (
     !connection.source ||
@@ -229,8 +283,6 @@ export function validateCanvasConnection(
     return { ok: false, reason: 'invalid' };
   }
 
-  const source = nodes.find((node) => node.id === connection.source);
-  const target = nodes.find((node) => node.id === connection.target);
   if (
     !source ||
     !target ||
@@ -238,20 +290,190 @@ export function validateCanvasConnection(
   ) {
     return { ok: false, reason: 'invalid' };
   }
+  return validateGraph(connection.source, connection.target, connection.targetHandle);
+}
 
-  if (wouldCreateCycle(edges, connection.source, connection.target)) {
+function validateConnectionGraph(
+  edges: FlowEdge[],
+  source: string,
+  target: string,
+  targetHandle: string,
+): CanvasConnectionValidation {
+  if (wouldCreateCycle(edges, source, target)) {
     return { ok: false, reason: 'cycle' };
   }
 
   const duplicate = edges.some(
     (edge) =>
-      edge.source === connection.source &&
-      edge.target === connection.target &&
-      edge.targetHandle === connection.targetHandle,
+      edge.source === source && edge.target === target && edge.targetHandle === targetHandle,
   );
   if (duplicate) return { ok: false, reason: 'duplicate' };
 
   return { ok: true };
+}
+
+function createIndexedConnectionGraph(edges: FlowEdge[]): ValidateConnectionGraph {
+  const outgoing = new Map<string, Map<string, Set<FlowEdge['targetHandle']>>>();
+  for (const edge of edges) {
+    let targets = outgoing.get(edge.source);
+    if (!targets) {
+      targets = new Map();
+      outgoing.set(edge.source, targets);
+    }
+    let handles = targets.get(edge.target);
+    if (!handles) {
+      handles = new Set();
+      targets.set(edge.target, handles);
+    }
+    handles.add(edge.targetHandle);
+  }
+
+  function reachesSource(source: string, target: string): boolean {
+    const visited = new Set<string>();
+    const pending = [target];
+    while (pending.length > 0) {
+      const current = pending.pop()!;
+      if (!current || visited.has(current)) continue;
+      if (current === source) return true;
+      visited.add(current);
+      for (const next of outgoing.get(current)?.keys() ?? []) pending.push(next);
+    }
+    return false;
+  }
+
+  const cycles = new Map<string, boolean>();
+  return (source, target, targetHandle) => {
+    const key = JSON.stringify([source, target]);
+    let cycle = cycles.get(key);
+    if (cycle === undefined) {
+      cycle = reachesSource(source, target);
+      cycles.set(key, cycle);
+    }
+    if (cycle) return { ok: false, reason: 'cycle' };
+    if (outgoing.get(source)?.get(target)?.has(targetHandle)) {
+      return { ok: false, reason: 'duplicate' };
+    }
+    return { ok: true };
+  };
+}
+
+function resolvePreviewConnection(
+  connection: Connection,
+  source: AssetFlowNode | undefined,
+  target: AssetFlowNode | undefined,
+  hiddenNodeIds: ReadonlySet<string>,
+  validateGraph: ValidateConnectionGraph,
+): Connection | undefined {
+  if (
+    !source ||
+    !target ||
+    source.hidden ||
+    target.hidden ||
+    source.connectable === false ||
+    target.connectable === false ||
+    hiddenNodeIds.has(source.id) ||
+    hiddenNodeIds.has(target.id)
+  ) {
+    return undefined;
+  }
+  const candidates = needsVideoImageRoleChoiceForNodes(connection, source, target)
+    ? videoImageRolesForMode(target.data.videoMode).map((role) => ({
+        ...connection,
+        targetHandle: `input:${role}`,
+      }))
+    : [connection];
+  for (const candidate of candidates) {
+    const resolved = validateResolvedConnection(candidate, source, target, validateGraph);
+    if (resolved.ok) return resolved.connection;
+  }
+  return undefined;
+}
+
+/** 对当前完整图重新验证。多角色主体返回第一个合法候选，实际提交仍须选择。 */
+export function resolveCanvasConnectionPreview(
+  connection: Connection,
+  nodes: AssetFlowNode[],
+  edges: FlowEdge[],
+  hiddenNodeIds: ReadonlySet<string>,
+): Connection | undefined {
+  return resolvePreviewConnection(
+    connection,
+    nodes.find((node) => node.id === connection.source),
+    nodes.find((node) => node.id === connection.target),
+    hiddenNodeIds,
+    (source, target, handle) => validateConnectionGraph(edges, source, target, handle),
+  );
+}
+
+/** 单次手势内缓存合法和拒绝的候选；节点或边快照变化后重新校验。 */
+export function createCanvasConnectionPreviewSession() {
+  let lastNodes: AssetFlowNode[] | undefined;
+  let lastEdges: FlowEdge[] | undefined;
+  let lastHiddenNodeIds: ReadonlySet<string> | undefined;
+  const nodesById = new Map<string, AssetFlowNode>();
+  const results = new Map<string, Connection | undefined>();
+  let graph: ValidateConnectionGraph | undefined;
+
+  return (
+    connection: Connection,
+    nodes: AssetFlowNode[],
+    edges: FlowEdge[],
+    hiddenNodeIds: ReadonlySet<string>,
+  ): Connection | undefined => {
+    if (lastNodes !== nodes) {
+      const previous = lastNodes;
+      const nodesChanged =
+        !previous ||
+        previous.length !== nodes.length ||
+        nodes.some((node, index) => {
+          const prior = previous[index]!;
+          return (
+            prior.id !== node.id ||
+            prior.data !== node.data ||
+            prior.hidden !== node.hidden ||
+            prior.connectable !== node.connectable
+          );
+        });
+      if (nodesChanged) {
+        nodesById.clear();
+        for (const node of nodes) {
+          if (!nodesById.has(node.id)) nodesById.set(node.id, node);
+        }
+        results.clear();
+      }
+      lastNodes = nodes;
+    }
+    if (lastEdges !== edges) {
+      lastEdges = edges;
+      graph = undefined;
+      results.clear();
+    }
+    if (lastHiddenNodeIds !== hiddenNodeIds) {
+      lastHiddenNodeIds = hiddenNodeIds;
+      results.clear();
+    }
+
+    const key = JSON.stringify([
+      connection.source,
+      connection.sourceHandle,
+      connection.target,
+      connection.targetHandle,
+    ]);
+    if (results.has(key)) return results.get(key);
+
+    const result = resolvePreviewConnection(
+      connection,
+      nodesById.get(connection.source),
+      nodesById.get(connection.target),
+      hiddenNodeIds,
+      (source, target, handle) => {
+        graph ??= createIndexedConnectionGraph(edges);
+        return graph(source, target, handle);
+      },
+    );
+    results.set(key, result);
+    return result;
+  };
 }
 
 /** 悬空连线菜单中的单个创建选项。 */

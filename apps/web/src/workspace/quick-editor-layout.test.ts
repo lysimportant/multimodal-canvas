@@ -310,4 +310,19 @@ describe('输入面板实际触边滞后', () => {
     expect(result.placement).toBe('below');
     expectVisible(result, bounds, 360, 220);
   });
+
+  it('自定义 topGap 时上方面板底边避开悬浮工具栏', () => {
+    const bounds = { left: 0, top: 0, right: 1200, bottom: 900 };
+    const node = rect(400, 580, 200, 120);
+    const result = getQuickEditorLayout({
+      node,
+      bounds,
+      zoom: 1,
+      editorHeight: 300,
+      topGap: 106,
+      previous: null,
+    })!;
+    expect(result.placement).toBe('above');
+    expect(result.top + result.maxHeight).toBeLessThanOrEqual(node.top - 106);
+  });
 });

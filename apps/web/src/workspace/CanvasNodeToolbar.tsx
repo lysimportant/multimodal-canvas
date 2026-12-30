@@ -3,11 +3,14 @@ import { Popover, Tooltip } from 'antd';
 import { mediaTypes, type MediaType } from '@multimodal-canvas/domain';
 import {
   ChevronUp,
+  Eye,
+  EyeOff,
   Group,
   LayoutGrid,
   Maximize2,
   Redo2,
   Search,
+  Sparkles,
   Undo2,
   Upload,
 } from 'lucide-react';
@@ -22,7 +25,11 @@ import {
 
 import type { CanvasBackground } from '../app-contract-utils';
 import type { CanvasTheme } from '../state/workspace-preferences';
-import type { CanvasEdgeEffect, CanvasEdgePathStyle } from './canvas-edge-appearance';
+import type {
+  CanvasEdgeEffect,
+  CanvasEdgeEffectMode,
+  CanvasEdgePathStyle,
+} from './canvas-edge-appearance';
 import { CanvasToolFlyout, type NodeToolsMode } from './CanvasToolFlyout';
 import { ClearCanvasMenu, type ClearActionCounts } from './ClearCanvasMenu';
 import { mediaIcons, mediaLabels } from './contracts';
@@ -56,6 +63,10 @@ export function CanvasNodeToolbar({
   onEdgePathStyleChange: _onEdgePathStyleChange,
   canvasEdgeEffect: _canvasEdgeEffect,
   onEdgeEffectChange: _onEdgeEffectChange,
+  canvasEdgeEffectMode = 'focus',
+  onEdgeEffectModeChange,
+  canvasShowEdges = true,
+  onShowEdgesChange,
   canClearCanvas = true,
   canUndo = true,
   canRedo = true,
@@ -101,6 +112,14 @@ export function CanvasNodeToolbar({
   canvasEdgeEffect?: CanvasEdgeEffect;
   /** 从外观面板切换连接线动态特效。 */
   onEdgeEffectChange?: (effect: CanvasEdgeEffect) => void;
+  /** 连线特效触发模式。 */
+  canvasEdgeEffectMode?: CanvasEdgeEffectMode;
+  /** 切换连线特效触发模式。 */
+  onEdgeEffectModeChange?: (mode: CanvasEdgeEffectMode) => void;
+  /** 是否显示画布连接线。 */
+  canvasShowEdges?: boolean;
+  /** 切换画布连接线显示/隐藏。 */
+  onShowEdgesChange?: (visible: boolean) => void;
   /** 当前是否存在可清空的画布内容。 */
   canClearCanvas?: boolean;
   /** 当前是否存在可撤销的历史记录。 */
@@ -240,6 +259,63 @@ export function CanvasNodeToolbar({
       >
         <Redo2 size={16} aria-hidden="true" />
       </Button>,
+    );
+  }
+
+  if (onShowEdgesChange) {
+    systemActions.push(
+      <Tooltip
+        title={canvasShowEdges ? '隐藏连线（不影响连接关系和运行，大画布更流畅）' : '显示连线'}
+        placement="top"
+        key="toggle-edges"
+      >
+        <Button
+          type="button"
+          className="canvas-node-tool canvas-node-action-tool"
+          aria-label={canvasShowEdges ? '隐藏连线' : '显示连线'}
+          aria-pressed={!canvasShowEdges}
+          onPointerDown={stopCanvasEvent}
+          onClick={(event) => {
+            event.stopPropagation();
+            setShowMore(false);
+            onShowEdgesChange(!canvasShowEdges);
+          }}
+        >
+          {canvasShowEdges ? (
+            <Eye size={16} aria-hidden="true" />
+          ) : (
+            <EyeOff size={16} aria-hidden="true" />
+          )}
+        </Button>
+      </Tooltip>,
+    );
+  }
+
+  if (onEdgeEffectModeChange) {
+    const effectEnabled = canvasEdgeEffectMode !== 'off';
+    const effectTitle =
+      canvasEdgeEffectMode === 'focus'
+        ? '连线特效：仅聚焦节点（点击关闭）'
+        : canvasEdgeEffectMode === 'always'
+          ? '连线特效：始终显示（点击关闭）'
+          : '连线特效：已关闭（点击开启聚焦特效）';
+    systemActions.push(
+      <Tooltip title={effectTitle} placement="top" key="toggle-edge-effect-mode">
+        <Button
+          type="button"
+          className="canvas-node-tool canvas-node-action-tool"
+          aria-label={effectTitle}
+          aria-pressed={effectEnabled}
+          onPointerDown={stopCanvasEvent}
+          onClick={(event) => {
+            event.stopPropagation();
+            setShowMore(false);
+            onEdgeEffectModeChange(canvasEdgeEffectMode === 'off' ? 'focus' : 'off');
+          }}
+        >
+          <Sparkles size={16} aria-hidden="true" opacity={effectEnabled ? 1 : 0.4} />
+        </Button>
+      </Tooltip>,
     );
   }
 

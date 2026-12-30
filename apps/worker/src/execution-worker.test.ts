@@ -718,6 +718,52 @@ describe('Worker 中性执行授权', () => {
     },
   );
 
+  it.each([
+    [503, 'fail_to_fetch_task'],
+    [524, 'fail_to_fetch_task'],
+    [429, 'fail_to_fetch_task'],
+  ] as const)(
+    '视频创建 HTTP %i 带 refunded_not_accepted 头时记录 failed，允许用户直接重试',
+    async (status, code) => {
+      const f = fixture(snapshot('video', true));
+      const failure = new NewApiProviderError(`refunded video creation failure: HTTP ${status}`, {
+        status,
+        code,
+        retryable: false,
+        submissionOutcome: 'refunded_not_accepted',
+      });
+      const post = rejectCreation(f, failure, 'video');
+      const authorization = singleSendAuthorization();
+      createRunWorker({ ...f.options, execution: authorization.execution });
+
+      const failures = await processWithQueueRetries(f.job);
+
+      expect(failures).toHaveLength(1);
+      expect(failures[0]).toMatchObject({
+        name: 'UnrecoverableError',
+        message: failure.message,
+        cause: failure,
+      });
+      expect(f.job.data.providerJob?.payload).toMatchObject({
+        sendStatus: 'failed',
+        status,
+        code,
+        retryable: false,
+      });
+      expect(authorization.status()).toBe('failed');
+      expect(authorization.execution.finishSend).toHaveBeenCalledOnce();
+      expect(authorization.execution.finishSend).toHaveBeenCalledWith(
+        expect.objectContaining({
+          nodeId: 'target',
+          status: 'failed',
+          error: failure.message,
+        }),
+      );
+      expect(post).toHaveBeenCalledOnce();
+      expect(f.execute).toHaveBeenCalledOnce();
+    },
+  );
+
   it('视频创建明确 HTTP 400 拒绝仍记录 failed，允许用户新建 Run', async () => {
     const f = fixture(snapshot('video', true));
     const failure = new NewApiProviderError('invalid video request', {

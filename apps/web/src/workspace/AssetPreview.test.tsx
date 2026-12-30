@@ -576,6 +576,25 @@ describe('AssetPreview', () => {
     await waitFor(() => expect(screen.getByRole('dialog')).toBeVisible());
   });
 
+  it('画布媒体按下时允许预览，即使编辑器随后关闭也完成当前点击', async () => {
+    vi.stubGlobal('PointerEvent', MouseEvent);
+    const asset = makeAsset({ mediaType: 'image', mimeType: 'image/png' });
+    const view = render(
+      <AssetPreview asset={asset} canvasNode mode="content" mediaClickPreviewEnabled />,
+    );
+    const media = screen.getByRole('button', { name: '预览图片：生成结果' });
+
+    fireEvent.pointerDown(media);
+    view.rerender(
+      <AssetPreview asset={asset} canvasNode mode="content" mediaClickPreviewEnabled={false} />,
+    );
+    fireEvent.pointerUp(media);
+    fireEvent.pointerOut(media);
+    fireEvent.click(media, { detail: 1 });
+
+    await waitFor(() => expect(screen.getByRole('dialog')).toBeVisible());
+  });
+
   it('图片未启用直接点击预览时，显式展开按钮仍可打开预览', async () => {
     render(
       <AssetPreview
@@ -1087,18 +1106,15 @@ describe('AssetViewerDialog 原文件下载', () => {
       mimeType: 'image/png',
       contentUrl: '/v1/assets/asset_1/versions/3/content',
     });
-    const download = { blob: new Blob(['original']), filename: '原图.png' };
-    const fetchDownload = vi.spyOn(downloads, 'fetchNodeAssetDownload').mockResolvedValue(download);
-    const saveDownload = vi.spyOn(exports, 'downloadProjectExport').mockImplementation(() => {});
+    const runDownload = vi.spyOn(downloads, 'downloadNodeAsset').mockResolvedValue(undefined);
     render(<AssetPreview asset={asset} mode="content" mediaClickPreviewEnabled={false} />);
 
     await userEvent.click(screen.getByRole('button', { name: '预览图片：生成结果' }));
     const viewer = screen.getByRole('dialog');
     await userEvent.click(within(viewer).getByRole('button', { name: '下载原文件' }));
 
-    await waitFor(() => expect(saveDownload).toHaveBeenCalledWith(download));
-    expect(fetchDownload).toHaveBeenCalledWith(asset, expect.any(AbortSignal));
-    expect(saveDownload).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(runDownload).toHaveBeenCalledTimes(1));
+    expect(runDownload).toHaveBeenCalledWith(asset, { signal: expect.any(AbortSignal) });
     expect(viewer).toBeVisible();
     expect(within(viewer).getByRole('button', { name: '下载原文件' })).toBeEnabled();
     expect(within(viewer).queryByRole('button', { name: '取消下载' })).not.toBeInTheDocument();
@@ -1113,6 +1129,7 @@ describe('AssetViewerDialog 原文件下载', () => {
       latestVersion: 3,
     });
     const original = { blob: new Blob(['original']), filename: '原图.png' };
+    const runDownload = vi.spyOn(downloads, 'downloadNodeAsset').mockResolvedValue(undefined);
     const fetchDownload = vi.spyOn(downloads, 'fetchNodeAssetDownload').mockResolvedValue(original);
     const compressed = new Blob(['png']);
     vi.spyOn(compression, 'compressPngLosslessly').mockResolvedValue({
@@ -1128,23 +1145,20 @@ describe('AssetViewerDialog 原文件下载', () => {
     const viewer = within(screen.getByRole('dialog'));
     await userEvent.click(viewer.getByRole('button', { name: '下载原文件' }));
     await waitFor(() => {
-      expect(saveDownload).toHaveBeenNthCalledWith(1, { ...original, node });
+      expect(runDownload).toHaveBeenCalledWith(asset, {
+        node,
+        signal: expect.any(AbortSignal),
+      });
     });
     await userEvent.click(viewer.getByRole('button', { name: '无损压缩副本' }));
     await waitFor(() => {
-      expect(saveDownload).toHaveBeenNthCalledWith(2, {
+      expect(saveDownload).toHaveBeenCalledWith({
         blob: compressed,
         filename: '原图-无损压缩.png',
         node: { ...node, losslessCopy: true },
       });
     });
-    expect(fetchDownload).toHaveBeenNthCalledWith(1, asset, expect.any(AbortSignal));
-    expect(fetchDownload).toHaveBeenNthCalledWith(
-      2,
-      asset,
-      expect.any(AbortSignal),
-      32 * 1024 * 1024,
-    );
+    expect(fetchDownload).toHaveBeenCalledWith(asset, expect.any(AbortSignal), 32 * 1024 * 1024);
   });
 
   it.each([
@@ -1152,35 +1166,29 @@ describe('AssetViewerDialog 原文件下载', () => {
     { mediaType: 'video', mimeType: 'video/mp4', filename: 'original.mp4' },
     { mediaType: 'audio', mimeType: 'audio/wav', filename: 'original.wav' },
   ] as const)(
-    '$mediaType 下载版本原文件而非预览地址，保留文件名、MIME 和全部字节',
-    async ({ mediaType, mimeType, filename }) => {
+    '$mediaType 下载版本原文件优先请求 attachment 签名链接交由浏览器原生下载',
+    async ({ mediaType, mimeType }) => {
       signInForOriginalDownload();
       const asset = makeAsset({
         mediaType,
         mimeType,
         contentUrl: '/v1/assets/asset_1/versions/3/content',
       });
-      const bytes = new Uint8Array([0, 255, 137, 80, 78, 71, 13, 10, 0, 254]);
-      const signedUrl = syntheticOssDownloadUrl();
+      const signedAttachmentUrl =
+        '/v1/assets/asset_1/versions/3/content?access_token=synthetic-attachment';
       const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
         const requestUrl = String(input);
         if (requestUrl.endsWith('/access-url'))
           return Response.json({
-            url: signedUrl,
+            url: signedAttachmentUrl,
             expiresAt: new Date(Date.now() + 60000).toISOString(),
-          });
-        if (requestUrl === signedUrl || requestUrl.endsWith('/content'))
-          return new Response(bytes, {
-            headers: {
-              'content-type': mimeType,
-              'content-disposition': 'attachment; filename="' + filename + '"',
-            },
           });
         throw new Error(`非预期合成下载请求：${requestUrl}`);
       });
       vi.stubGlobal('fetch', fetchMock);
-      const fetchDownload = vi.spyOn(downloads, 'fetchNodeAssetDownload');
-      const saveDownload = vi.spyOn(exports, 'downloadProjectExport').mockImplementation(() => {});
+      const triggerNative = vi
+        .spyOn(exports, 'triggerBrowserDownloadUrl')
+        .mockImplementation(() => {});
       render(
         <AssetViewerDialog
           asset={asset}
@@ -1192,27 +1200,18 @@ describe('AssetViewerDialog 原文件下载', () => {
 
       await userEvent.click(screen.getByRole('button', { name: '下载原文件' }));
 
-      await waitFor(() => expect(saveDownload).toHaveBeenCalledTimes(1));
-      expect(fetchDownload).toHaveBeenCalledWith(
-        asset,
-        expect.any(AbortSignal),
-        ...(mediaType === 'video' ? [undefined, expect.any(Function)] : []),
-      );
+      await waitFor(() => expect(triggerNative).toHaveBeenCalledTimes(1));
       expect(fetchMock).toHaveBeenCalledWith(
         'http://localhost:3000/v1/assets/asset_1/access-url',
-        expect.objectContaining({ method: 'POST', body: JSON.stringify({ version: 3 }) }),
+        expect.objectContaining({
+          method: 'POST',
+          body: expect.stringContaining('"disposition":"attachment"'),
+        }),
       );
-      expect(fetchMock).toHaveBeenCalledWith(signedUrl, expect.anything());
-      const saved = saveDownload.mock.calls[0][0];
-      expect(saved.filename).toBe(filename);
-      expect(saved.blob.type).toBe(mimeType);
-      const savedBytes = await new Promise<ArrayBuffer>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result as ArrayBuffer);
-        reader.onerror = () => reject(reader.error);
-        reader.readAsArrayBuffer(saved.blob);
-      });
-      expect(new Uint8Array(savedBytes)).toEqual(bytes);
+      expect(triggerNative).toHaveBeenCalledWith(
+        `http://localhost:3000${signedAttachmentUrl}`,
+        expect.any(String),
+      );
     },
   );
 
@@ -1220,12 +1219,10 @@ describe('AssetViewerDialog 原文件下载', () => {
     { reason: new Error('下载失败（403），请重试'), message: '下载失败（403），请重试' },
     { reason: '连接断开', message: '下载失败，请重试' },
   ])('下载失败保留具体或兜底错误，重新下载清除错误：$message', async ({ reason, message }) => {
-    const download = { blob: new Blob(['original']), filename: '原图.png' };
-    const fetchDownload = vi
-      .spyOn(downloads, 'fetchNodeAssetDownload')
+    const runDownload = vi
+      .spyOn(downloads, 'downloadNodeAsset')
       .mockRejectedValueOnce(reason)
-      .mockResolvedValueOnce(download);
-    const saveDownload = vi.spyOn(exports, 'downloadProjectExport').mockImplementation(() => {});
+      .mockResolvedValueOnce(undefined);
     render(
       <AssetViewerDialog
         asset={makeAsset({ mediaType: 'image', mimeType: 'image/png' })}
@@ -1236,23 +1233,17 @@ describe('AssetViewerDialog 原文件下载', () => {
 
     await userEvent.click(screen.getByRole('button', { name: '下载原文件' }));
     expect(await screen.findByRole('alert')).toHaveTextContent(message);
-    expect(saveDownload).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: '下载原文件' })).toBeEnabled();
     await userEvent.click(screen.getByRole('button', { name: '下载原文件' }));
-    await waitFor(() => expect(saveDownload).toHaveBeenCalledWith(download));
-    expect(fetchDownload).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(runDownload).toHaveBeenCalledTimes(2));
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
   it('浏览器保存失败显示错误且允许重试', async () => {
-    const download = { blob: new Blob(['original']), filename: '原图.png' };
-    vi.spyOn(downloads, 'fetchNodeAssetDownload').mockResolvedValue(download);
-    const saveDownload = vi
-      .spyOn(exports, 'downloadProjectExport')
-      .mockImplementationOnce(() => {
-        throw new Error('当前环境不支持文件下载');
-      })
-      .mockImplementation(() => {});
+    const runDownload = vi
+      .spyOn(downloads, 'downloadNodeAsset')
+      .mockRejectedValueOnce(new Error('当前环境不支持文件下载'))
+      .mockResolvedValueOnce(undefined);
     render(
       <AssetViewerDialog
         asset={makeAsset({ mediaType: 'image', mimeType: 'image/png' })}
@@ -1264,18 +1255,18 @@ describe('AssetViewerDialog 原文件下载', () => {
     await userEvent.click(screen.getByRole('button', { name: '下载原文件' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('当前环境不支持文件下载');
     await userEvent.click(screen.getByRole('button', { name: '下载原文件' }));
-    await waitFor(() => expect(saveDownload).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(runDownload).toHaveBeenCalledTimes(2));
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
   it.each(['完成', '失败'])(
     '下载中禁止重复请求，取消后旧请求晚到$0不干扰新下载',
     async (outcome) => {
-      let resolveOld!: (value: ProjectExportDownload) => void;
+      let resolveOld!: () => void;
       let rejectOld!: (reason: Error) => void;
-      let resolveNew!: (value: ProjectExportDownload) => void;
-      const fetchDownload = vi
-        .spyOn(downloads, 'fetchNodeAssetDownload')
+      let resolveNew!: () => void;
+      const runDownload = vi
+        .spyOn(downloads, 'downloadNodeAsset')
         .mockImplementationOnce(
           () =>
             new Promise((resolve, reject) => {
@@ -1289,7 +1280,6 @@ describe('AssetViewerDialog 原文件下载', () => {
               resolveNew = resolve;
             }),
         );
-      const saveDownload = vi.spyOn(exports, 'downloadProjectExport').mockImplementation(() => {});
       render(
         <AssetViewerDialog
           asset={makeAsset({ mediaType: 'image', mimeType: 'image/png' })}
@@ -1303,8 +1293,8 @@ describe('AssetViewerDialog 原文件下载', () => {
       expect(button).toHaveAttribute('aria-busy', 'true');
       expect(within(button).getByRole('status')).toHaveTextContent('下载中');
       await userEvent.click(button);
-      expect(fetchDownload).toHaveBeenCalledTimes(1);
-      const oldSignal = fetchDownload.mock.calls[0][1];
+      expect(runDownload).toHaveBeenCalledTimes(1);
+      const oldSignal = runDownload.mock.calls[0][1]?.signal;
 
       await userEvent.click(screen.getByRole('button', { name: '取消下载' }));
       expect(oldSignal?.aborted).toBe(true);
@@ -1312,17 +1302,15 @@ describe('AssetViewerDialog 原文件下载', () => {
       expect(screen.queryByRole('button', { name: '取消下载' })).not.toBeInTheDocument();
       await userEvent.click(button);
       await act(async () => {
-        if (outcome === '完成') resolveOld({ blob: new Blob(['old']), filename: 'old.png' });
+        if (outcome === '完成') resolveOld();
         else rejectOld(new Error('旧请求失败'));
       });
-      expect(saveDownload).not.toHaveBeenCalled();
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
       expect(button).toBeDisabled();
-      expect(fetchDownload.mock.calls[1][1]?.aborted).toBe(false);
+      expect(runDownload.mock.calls[1][1]?.signal?.aborted).toBe(false);
 
-      const current = { blob: new Blob(['current']), filename: 'current.png' };
-      await act(async () => resolveNew(current));
-      expect(saveDownload).toHaveBeenCalledExactlyOnceWith(current);
+      await act(async () => resolveNew());
+      expect(runDownload).toHaveBeenCalledTimes(2);
       expect(button).toBeEnabled();
     },
   );
@@ -1332,50 +1320,46 @@ describe('AssetViewerDialog 原文件下载', () => {
     { label: '版本地址', next: { contentUrl: '/v1/assets/asset_1/versions/4/content' } },
     { label: '当前版本号', next: { latestVersion: 4 } },
   ])('切换$label取消旧下载，忽略旧响应并使用当前资源重试', async ({ next }) => {
-    let resolveOld!: (value: ProjectExportDownload) => void;
-    const current = { blob: new Blob(['current']), filename: 'current.png' };
-    const fetchDownload = vi
-      .spyOn(downloads, 'fetchNodeAssetDownload')
+    let resolveOld!: () => void;
+    const runDownload = vi
+      .spyOn(downloads, 'downloadNodeAsset')
       .mockImplementationOnce(
         () =>
           new Promise((resolve) => {
             resolveOld = resolve;
           }),
       )
-      .mockResolvedValueOnce(current);
-    const saveDownload = vi.spyOn(exports, 'downloadProjectExport').mockImplementation(() => {});
+      .mockResolvedValueOnce(undefined);
     const asset = makeAsset({ mediaType: 'image', mimeType: 'image/png', latestVersion: 3 });
     const onOpenChange = vi.fn();
     const view = render(<AssetViewerDialog asset={asset} open onOpenChange={onOpenChange} />);
     await userEvent.click(screen.getByRole('button', { name: '下载原文件' }));
-    const oldSignal = fetchDownload.mock.calls[0][1];
+    const oldSignal = runDownload.mock.calls[0][1]?.signal;
     const nextAsset = { ...asset, ...next };
     view.rerender(<AssetViewerDialog asset={nextAsset} open onOpenChange={onOpenChange} />);
     expect(oldSignal?.aborted).toBe(true);
     expect(screen.getByRole('button', { name: '下载原文件' })).toBeEnabled();
-    await act(async () => resolveOld({ blob: new Blob(['old']), filename: 'old.png' }));
-    expect(saveDownload).not.toHaveBeenCalled();
+    await act(async () => resolveOld());
     await userEvent.click(screen.getByRole('button', { name: '下载原文件' }));
-    await waitFor(() => expect(saveDownload).toHaveBeenCalledExactlyOnceWith(current));
-    expect(fetchDownload).toHaveBeenLastCalledWith(nextAsset, expect.any(AbortSignal));
+    await waitFor(() => expect(runDownload).toHaveBeenCalledTimes(2));
+    expect(runDownload).toHaveBeenLastCalledWith(nextAsset, { signal: expect.any(AbortSignal) });
   });
 
   it.each(['关闭按钮', 'Escape', '受控关闭', '卸载'])(
     '$0取消下载，晚到响应不保存文件',
     async (method) => {
-      let resolveDownload!: (value: ProjectExportDownload) => void;
-      const fetchDownload = vi.spyOn(downloads, 'fetchNodeAssetDownload').mockImplementationOnce(
+      let resolveDownload!: () => void;
+      const runDownload = vi.spyOn(downloads, 'downloadNodeAsset').mockImplementationOnce(
         () =>
           new Promise((resolve) => {
             resolveDownload = resolve;
           }),
       );
-      const saveDownload = vi.spyOn(exports, 'downloadProjectExport').mockImplementation(() => {});
       const asset = makeAsset({ mediaType: 'image', mimeType: 'image/png' });
       const onOpenChange = vi.fn();
       const view = render(<AssetViewerDialog asset={asset} open onOpenChange={onOpenChange} />);
       await userEvent.click(screen.getByRole('button', { name: '下载原文件' }));
-      const signal = fetchDownload.mock.calls[0][1];
+      const signal = runDownload.mock.calls[0][1]?.signal;
 
       if (method === '关闭按钮')
         await userEvent.click(screen.getByRole('button', { name: '关闭预览' }));
@@ -1386,8 +1370,7 @@ describe('AssetViewerDialog 原文件下载', () => {
       expect(signal?.aborted).toBe(true);
       if (method === '关闭按钮' || method === 'Escape')
         expect(onOpenChange).toHaveBeenCalledWith(false);
-      await act(async () => resolveDownload({ blob: new Blob(['old']), filename: 'old.png' }));
-      expect(saveDownload).not.toHaveBeenCalled();
+      await act(async () => resolveDownload());
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
       if (method === '受控关闭') {
         view.rerender(<AssetViewerDialog asset={asset} open onOpenChange={onOpenChange} />);
@@ -1398,9 +1381,7 @@ describe('AssetViewerDialog 原文件下载', () => {
   );
 
   it.each(['切换资源', '关闭重开'])('$0清除旧下载错误', async (method) => {
-    vi.spyOn(downloads, 'fetchNodeAssetDownload').mockRejectedValueOnce(
-      new Error('旧资源下载失败'),
-    );
+    vi.spyOn(downloads, 'downloadNodeAsset').mockRejectedValueOnce(new Error('旧资源下载失败'));
     const asset = makeAsset({ mediaType: 'image', mimeType: 'image/png' });
     const onOpenChange = vi.fn();
     const view = render(<AssetViewerDialog asset={asset} open onOpenChange={onOpenChange} />);
@@ -1419,14 +1400,13 @@ describe('AssetViewerDialog 原文件下载', () => {
   });
 
   it('只刷新预览签名地址不取消原文件下载', async () => {
-    let resolveDownload!: (value: ProjectExportDownload) => void;
-    const fetchDownload = vi.spyOn(downloads, 'fetchNodeAssetDownload').mockImplementationOnce(
+    let resolveDownload!: () => void;
+    const runDownload = vi.spyOn(downloads, 'downloadNodeAsset').mockImplementationOnce(
       () =>
         new Promise((resolve) => {
           resolveDownload = resolve;
         }),
     );
-    const saveDownload = vi.spyOn(exports, 'downloadProjectExport').mockImplementation(() => {});
     const asset = makeAsset({ mediaType: 'image', mimeType: 'image/png' });
     const onOpenChange = vi.fn();
     const view = render(
@@ -1446,15 +1426,14 @@ describe('AssetViewerDialog 原文件下载', () => {
         src="https://cdn.example/original?token=new"
       />,
     );
-    expect(fetchDownload.mock.calls[0][1]?.aborted).toBe(false);
+    expect(runDownload.mock.calls[0][1]?.signal?.aborted).toBe(false);
     expect(screen.getByRole('button', { name: '下载原文件' })).toBeDisabled();
-    const download = { blob: new Blob(['original']), filename: 'original.png' };
-    await act(async () => resolveDownload(download));
-    expect(saveDownload).toHaveBeenCalledExactlyOnceWith(download);
+    await act(async () => resolveDownload());
+    expect(screen.getByRole('button', { name: '下载原文件' })).toBeEnabled();
   });
 
   it('没有原文件地址时禁用下载，不使用预览地址兜底', async () => {
-    const fetchDownload = vi.spyOn(downloads, 'fetchNodeAssetDownload');
+    const runDownload = vi.spyOn(downloads, 'downloadNodeAsset');
     render(
       <AssetViewerDialog
         asset={makeAsset({ mediaType: 'image', mimeType: 'image/png', contentUrl: '' })}
@@ -1466,7 +1445,7 @@ describe('AssetViewerDialog 原文件下载', () => {
     const button = screen.getByRole('button', { name: '下载原文件' });
     expect(button).toBeDisabled();
     await userEvent.click(button);
-    expect(fetchDownload).not.toHaveBeenCalled();
+    expect(runDownload).not.toHaveBeenCalled();
   });
 });
 

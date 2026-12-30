@@ -201,10 +201,35 @@ export class RunServiceError extends Error {
   }
 }
 
+export const FORCE_INTERRUPTED_ERROR_CODE = 'FORCE_INTERRUPTED_BY_USER';
+export const FORCE_INTERRUPTED_MESSAGE =
+  '已手动强行中断；上游任务不会被取消或自动退款，若上游后续完成可点击「获取资源」找回';
+/** 已提交上游的任务超过 2 小时仍无终态（死任务）才允许强行中断释放卡片。 */
+export const FORCE_FAIL_STALE_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+export const FORCE_FAIL_IN_FLIGHT_ERROR =
+  '任务已提交上游，排队或生成中暂不允许中断；超过 2 小时仍无响应时将开放强行中断';
+
+function canForceFailActiveRun(
+  run: Pick<RunRecord, 'status' | 'createdAt' | 'providerJob'>,
+  jobState?: string,
+  nowMs = Date.now(),
+): boolean {
+  const hasUpstreamTask = Boolean(run.providerJob?.platformJobId?.trim());
+  const isUnsent =
+    run.status === 'queued' &&
+    !hasUpstreamTask &&
+    (!jobState || jobState === 'waiting' || jobState === 'delayed' || jobState === 'prioritized');
+  if (isUnsent) return true;
+  const createdAtMs = Date.parse(run.createdAt);
+  return Number.isFinite(createdAtMs) && nowMs - createdAtMs >= FORCE_FAIL_STALE_TIMEOUT_MS;
+}
+
 export interface RunService {
   create(snapshot: RunSnapshot, options?: RunCreateOptions): Promise<RunRecord>;
   get(runId: string): Promise<RunRecord | undefined>;
   listByProject(projectId: string): Promise<RunRecord[]>;
+  /** 读取项目内每个节点最新的一条可见运行，顺序按创建时间、尝试次数和运行 ID 判定。 */
+  listLatestByProject?(projectId: string): Promise<RunRecord[]>;
   /**
    * 增量列出项目内自 `since` 之后更新的运行身份。
    *
@@ -224,7 +249,52 @@ export interface RunService {
   /** 重新投递原任务；只读模式也可恢复失败 Job，不接受修改快照或发送身份。 */
   recover?(runId: string, options?: RunRecoveryOptions): Promise<RunRecord>;
   cancel(runId: string): Promise<RunRecord>;
+  /** 强行将卡住的活动任务标为失败以解锁卡片；保留原上游任务 ID 以便后续点击「获取资源」找回。 */
+  forceFail?(runId: string): Promise<RunRecord>;
   close(): Promise<void>;
+}
+
+type ProjectRunCandidate = Pick<
+  RunRecord,
+  'id' | 'projectId' | 'targetNodeId' | 'createdAt' | 'attempt' | 'snapshot'
+>;
+
+export function isVisibleProjectRun(run: ProjectRunCandidate, projectId: string): boolean {
+  return (
+    run.projectId === projectId && !run.snapshot.reversePrompt && !run.snapshot.promptOptimization
+  );
+}
+
+/** 为尚未实现最新运行查询的后端复用项目历史，与前端节点恢复使用相同的新旧顺序。 */
+export async function listLatestProjectRuns(
+  service: RunService,
+  projectId: string,
+): Promise<RunRecord[]> {
+  if (service.listLatestByProject) return service.listLatestByProject(projectId);
+  return selectLatestVisibleProjectRuns(await service.listByProject(projectId), projectId);
+}
+
+function compareProjectRunRecency(left: ProjectRunCandidate, right: ProjectRunCandidate): number {
+  return (
+    (Date.parse(left.createdAt) || 0) - (Date.parse(right.createdAt) || 0) ||
+    left.attempt - right.attempt ||
+    left.id.localeCompare(right.id)
+  );
+}
+
+function selectLatestVisibleProjectRuns<T extends ProjectRunCandidate>(
+  candidates: readonly T[],
+  projectId: string,
+): T[] {
+  const latest = new Map<string, T>();
+  for (const run of candidates) {
+    if (!isVisibleProjectRun(run, projectId)) continue;
+    const current = latest.get(run.targetNodeId);
+    if (!current || compareProjectRunRecency(run, current) > 0) {
+      latest.set(run.targetNodeId, run);
+    }
+  }
+  return [...latest.values()].sort(compareProjectRunRecency);
 }
 
 /**
@@ -963,6 +1033,24 @@ export class MemoryRunService implements RunService, RequestPromptStore {
     return clone(run);
   }
 
+  async forceFail(runId: string): Promise<RunRecord> {
+    const run = this.require(runId);
+    if (['succeeded', 'failed', 'cancelled'].includes(run.status)) {
+      throw new RunServiceError('invalid_state', '已结束的任务无法强行中断');
+    }
+    if (!canForceFailActiveRun(run)) {
+      throw new RunServiceError('invalid_state', FORCE_FAIL_IN_FLIGHT_ERROR);
+    }
+    const existingTimer = this.timers.get(runId);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      this.timers.delete(runId);
+    }
+    run.error = FORCE_INTERRUPTED_MESSAGE;
+    this.transition(run, 'failed', run.progress);
+    return clone(run);
+  }
+
   async close(): Promise<void> {
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
@@ -1635,6 +1723,7 @@ export class BullMqRunService implements RunService {
         PrismaRunPersistence,
         | 'getRun'
         | 'listRunsByProject'
+        | 'listLatestRunCandidatesByProject'
         | 'listRunChangesByProject'
         | 'getRunByProviderJob'
         | 'updateRun'
@@ -1655,6 +1744,7 @@ export class BullMqRunService implements RunService {
           PrismaRunPersistence,
           | 'getRun'
           | 'listRunsByProject'
+          | 'listLatestRunCandidatesByProject'
           | 'listRunChangesByProject'
           | 'getRunByProviderJob'
           | 'updateRun'
@@ -1694,20 +1784,23 @@ export class BullMqRunService implements RunService {
     return this.withDurableRunFields(record, durable);
   }
 
-  async listByProject(projectId: string): Promise<RunRecord[]> {
+  private async listProjectQueueJobs(projectId: string) {
     const jobs = await this.queue.getJobs(
       ['waiting', 'active', 'completed', 'failed', 'delayed', 'paused'],
       0,
       -1,
     );
-    const queueRuns = await Promise.all(
-      jobs
-        .filter((job) => {
-          const parsed = runJobDataSchema.safeParse(job.data);
-          return parsed.success && parsed.data.snapshot.projectId === projectId;
-        })
-        .map((job) => this.toRunRecord(job)),
-    );
+    return jobs.flatMap((job) => {
+      const parsed = runJobDataSchema.safeParse(job.data);
+      return parsed.success && parsed.data.snapshot.projectId === projectId
+        ? [{ job, data: parsed.data }]
+        : [];
+    });
+  }
+
+  async listByProject(projectId: string): Promise<RunRecord[]> {
+    const jobs = await this.listProjectQueueJobs(projectId);
+    const queueRuns = await Promise.all(jobs.map(({ job, data }) => this.toRunRecord(job, data)));
     const durableRuns = (await this.persistence?.listRunsByProject?.(projectId)) ?? [];
     const durableByDatabaseId = new Map(durableRuns.map((run) => [databaseRunId(run.id), run]));
     // 项目列表与 SSE 都走这里：队列记录是运行中的生命周期真相，但补上持久化行
@@ -1729,6 +1822,46 @@ export class BullMqRunService implements RunService {
       left.createdAt === right.createdAt
         ? left.id.localeCompare(right.id)
         : left.createdAt.localeCompare(right.createdAt),
+    );
+  }
+
+  async listLatestByProject(projectId: string): Promise<RunRecord[]> {
+    const persistence = this.persistence;
+    if (!persistence?.listLatestRunCandidatesByProject || !persistence.getRun) {
+      return selectLatestVisibleProjectRuns(await this.listByProject(projectId), projectId);
+    }
+    const jobs = await this.listProjectQueueJobs(projectId);
+    const durable = await persistence.listLatestRunCandidatesByProject(
+      projectId,
+      jobs.map(({ data }) => databaseRunId(data.runId)),
+    );
+    if (!durable) {
+      return selectLatestVisibleProjectRuns(await this.listByProject(projectId), projectId);
+    }
+
+    const queueCandidates = jobs.map(({ job, data }) => ({
+      id: data.runId,
+      projectId,
+      targetNodeId: data.snapshot.targetNodeId,
+      createdAt: new Date(job.timestamp).toISOString(),
+      attempt: data.attempt,
+      snapshot: data.snapshot,
+      job,
+      data,
+    }));
+    const durableCandidates = await Promise.all(
+      durable.map(async (run) => ({ ...run, id: await this.resolveRunId(run.id) })),
+    );
+    const latest = selectLatestVisibleProjectRuns(
+      [...durableCandidates, ...queueCandidates],
+      projectId,
+    );
+    return Promise.all(
+      latest.map(async (candidate) => {
+        if (!('job' in candidate)) return candidate;
+        const run = await this.toRunRecord(candidate.job, candidate.data);
+        return this.withDurableRunFields(run, await persistence.getRun?.(run.id, projectId));
+      }),
     );
   }
 
@@ -1911,6 +2044,95 @@ export class BullMqRunService implements RunService {
       updatedAt: new Date().toISOString(),
     } satisfies RunProgress);
     return this.toRunRecord(job);
+  }
+
+  /**
+   * 强行将未终结的运行标记为失败并解锁卡片，不删除 providerJob/platformJobId，
+   * 以便用户后续仍可通过「获取资源」（retrieveOnly: true）找回上游可能完成的结果。
+   */
+  async forceFail(runId: string): Promise<RunRecord> {
+    runId = await this.resolveRunId(runId);
+    const dbRunId = databaseRunId(runId);
+    const job = await this.queue.getJob(runId);
+    const durable = await this.persistence?.getRun?.(runId);
+    const current = durable ?? (job ? await this.toRunRecord(job) : undefined);
+    if (!current) throw new RunServiceError('not_found', 'run not found');
+    if (['succeeded', 'failed', 'cancelled'].includes(current.status)) {
+      throw new RunServiceError('invalid_state', '已结束的任务无法强行中断');
+    }
+    const jobState = job ? await job.getState().catch(() => undefined) : undefined;
+    if (!canForceFailActiveRun(current, jobState)) {
+      throw new RunServiceError('invalid_state', FORCE_FAIL_IN_FLIGHT_ERROR);
+    }
+    const updatedAt = new Date().toISOString();
+    if (this.execution?.prisma) {
+      await this.execution.prisma.run.update({
+        where: { id: dbRunId },
+        data: {
+          status: 'FAILED',
+          error: {
+            code: FORCE_INTERRUPTED_ERROR_CODE,
+            message: FORCE_INTERRUPTED_MESSAGE,
+          },
+        },
+      });
+    } else {
+      await this.persistence?.updateRun?.({
+        runId,
+        status: 'failed',
+        error: FORCE_INTERRUPTED_MESSAGE,
+      });
+    }
+    if (job && (jobState === 'waiting' || jobState === 'delayed' || jobState === 'prioritized')) {
+      await job.remove().catch(() => undefined);
+    }
+    const updated: RunRecord = {
+      ...current,
+      status: 'failed',
+      error: FORCE_INTERRUPTED_MESSAGE,
+      updatedAt,
+    };
+    return updated;
+  }
+
+  /**
+   * 仅用只读 retrieveOnly 方式重新入队丢失 BullMQ Job 的孤儿 PROCESSING 任务
+   * （例如迁移/清空 Redis 后遗留的已提交任务），绝不发起新的上游生成请求。
+   */
+  async recoverOrphanProcessingRuns(options?: {
+    minAgeMs?: number;
+    limit?: number;
+  }): Promise<string[]> {
+    if (!this.execution?.prisma) return [];
+    const minAgeMs = options?.minAgeMs ?? 5 * 60_000;
+    const limit = options?.limit ?? 20;
+    const cutoff = new Date(Date.now() - minAgeMs);
+    const candidates = await this.execution.prisma.run.findMany({
+      where: {
+        status: 'PROCESSING',
+        updatedAt: { lt: cutoff },
+        providerJobs: { some: { platformJobId: { not: null } } },
+      },
+      select: { id: true },
+      orderBy: { updatedAt: 'asc' },
+      take: limit,
+    });
+    const recovered: string[] = [];
+    for (const candidate of candidates) {
+      try {
+        const runId = await this.resolveRunId(candidate.id);
+        const existing = await this.queue.getJob(runId);
+        if (existing) {
+          const state = await existing.getState();
+          if (['active', 'waiting', 'delayed', 'prioritized'].includes(state)) continue;
+        }
+        await this.recover(runId, { retrieveOnly: true });
+        recovered.push(runId);
+      } catch {
+        // 跳过不满足只读恢复前置条件的孤儿行，不影响其他任务。
+      }
+    }
+    return recovered;
   }
 
   async close(): Promise<void> {
@@ -2133,9 +2355,9 @@ export class BullMqRunService implements RunService {
       }
       const state = await existing.getState();
       if (state === 'completed') {
-        // 取消后的 Worker 会以 completed Job 保存本地取消终态；只读恢复必须
+        // 取消或强行中断后的 Worker 可能以 completed Job 保存终态；只读恢复必须
         // 重新走持久平台任务核对，再把同一 Job 重新入队查询原视频任务。
-        if (durable.status !== 'cancelled') {
+        if (durable.status !== 'cancelled' && durable.status !== 'failed') {
           return this.withDurableRunFields(await this.toRunRecord(existing), durable);
         }
       }
@@ -2313,8 +2535,10 @@ export class BullMqRunService implements RunService {
     return { result: sanitizeRunResult(durable.result), updatedAt: durable.updatedAt };
   }
 
-  private async toRunRecord(job: Job<RunJobData>): Promise<RunRecord> {
-    const data = runJobDataSchema.parse(job.data);
+  private async toRunRecord(
+    job: Job<RunJobData>,
+    data = runJobDataSchema.parse(job.data),
+  ): Promise<RunRecord> {
     const state = await job.getState();
     const progressResult = parseProgress(job.progress);
     const completed =

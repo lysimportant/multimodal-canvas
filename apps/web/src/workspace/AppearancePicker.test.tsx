@@ -199,4 +199,52 @@ describe('AppearancePicker', () => {
       await within(dialog).findByRole('dialog', { name: '主题、画布背景与连接线' }),
     ).toBeInTheDocument();
   });
+
+  it('在连接 tab 中切换显示/隐藏画布连线', async () => {
+    const user = userEvent.setup();
+    const onShowEdgesChange = vi.fn();
+    render(
+      <AppearancePicker
+        canvasTheme="light"
+        canvasBackground="dots"
+        canvasShowEdges={true}
+        onShowEdgesChange={onShowEdgesChange}
+        placement="bottom"
+        onThemeChange={vi.fn()}
+        onBackgroundChange={vi.fn()}
+      />,
+    );
+    await user.click(screen.getByRole('button', { name: '外观' }));
+    const dialog = await screen.findByRole('dialog', { name: '主题、画布背景与连接线' });
+    await user.click(within(dialog).getByRole('tab', { name: '连接' }));
+    const toggle = await within(dialog).findByRole('switch', { name: '显示画布连线' });
+    expect(toggle).toBeChecked();
+    await user.click(toggle);
+    expect(onShowEdgesChange).toHaveBeenCalledWith(false);
+  });
+
+  it('在连接 tab 中切换连线特效触发方式（仅聚焦节点 / 始终显示 / 关闭特效）', async () => {
+    const user = userEvent.setup();
+    const onEdgeEffectModeChange = vi.fn();
+    render(
+      <AppearancePicker
+        canvasTheme="light"
+        canvasBackground="dots"
+        canvasEdgeEffectMode="focus"
+        onEdgeEffectModeChange={onEdgeEffectModeChange}
+        placement="bottom"
+        onThemeChange={vi.fn()}
+        onBackgroundChange={vi.fn()}
+      />,
+    );
+    await user.click(screen.getByRole('button', { name: '外观' }));
+    const dialog = await screen.findByRole('dialog', { name: '主题、画布背景与连接线' });
+    await user.click(within(dialog).getByRole('tab', { name: '连接' }));
+    const focusBtn = await within(dialog).findByRole('button', { name: '仅聚焦节点' });
+    expect(focusBtn).toHaveAttribute('aria-pressed', 'true');
+    await user.click(within(dialog).getByRole('button', { name: '关闭特效' }));
+    expect(onEdgeEffectModeChange).toHaveBeenCalledWith('off');
+    await user.click(within(dialog).getByRole('button', { name: '始终显示' }));
+    expect(onEdgeEffectModeChange).toHaveBeenCalledWith('always');
+  });
 });

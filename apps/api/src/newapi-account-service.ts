@@ -18,9 +18,10 @@ import {
   NewApiAccountClient,
   NewApiAccountError,
   accountCatalogSchema,
+  accountModelMetrics1hSchema,
   normalizeNewApiIssuer,
 } from './newapi-account-client';
-import type { ModelCatalogEntry } from './settings';
+import type { ModelCatalogEntry, ModelMetrics1h } from './settings';
 import { GlobalStoreAccount, globalStoreModels } from './globalstore-account';
 
 /** 首次取得本地凭据前持久化的上游恢复目标，不包含 Key。 */
@@ -35,6 +36,8 @@ const bootstrapRepairSchema = z.object({
 export const AUTH_SYNC_INTERVAL_MS = 30 * 60 * 1_000;
 /** 状态接口轻量读取上游剩余积分的短时内存缓存，避免新增数据库迁移同时减少重复请求。 */
 const CREDITS_CACHE_TTL_MS = 5_000;
+/** 模型运行指标（1 小时窗口）的内存缓存 TTL，避免频繁打开选模菜单时打满上游。 */
+const METRICS_CACHE_TTL_MS = 60_000;
 
 /** 稳定身份、加密授权与本人分组映射；所有远端操作限定在部署配置的单个实例。 */
 export class NewApiAccountService {
@@ -42,6 +45,10 @@ export class NewApiAccountService {
   private readonly creditsCache = new Map<
     string,
     { grantId: string; credits: number; fetchedAt: number }
+  >();
+  private readonly metricsCache = new Map<
+    string,
+    { fetchedAt: number; models: Record<string, ModelMetrics1h> }
   >();
   private readonly catalogVersionState = new Map<string, { grantId: string; version: string }>();
   private readonly catalogSyncs = new Map<string, Promise<void>>();
@@ -1057,65 +1064,113 @@ export class NewApiAccountService {
         status: { not: 'removed' },
         ...(credentialId ? { credentialId } : {}),
       },
+      include: { credential: true },
     });
     if (credentialId && !groups.length)
       throw new NewApiAccountError('credential_not_found', '分组模型不存在或不属于当前账号', 404);
+    const metricsByGroup = await this.loadGroupMetrics1h(identity.id, groups);
     return [
       ...externalModels,
-      ...groups.flatMap((group) =>
-        parseCatalog(group.catalog)
+      ...groups.flatMap((group) => {
+        const groupMetrics = metricsByGroup.get(
+          `${identity.id}:${group.group}:${group.credentialId ?? ''}`,
+        );
+        return parseCatalog(group.catalog)
           .filter(
             (model) =>
               !mediaType ||
               model.media_type === mediaType ||
               (mediaType === 'image' && isGeminiChatImageModel(model.id)),
           )
-          .map((model) => ({
-            id: model.id,
-            name: model.name ?? model.id,
-            mediaTypes: [
-              ...new Set([
-                ...(model.media_type ? [model.media_type] : []),
-                ...(isGeminiChatImageModel(model.id) ? ['image' as const] : []),
-              ]),
-            ],
-            credentialId: group.credentialId ?? undefined,
-            group: group.group,
-            contract: model.contract,
-            available: group.status === 'active' && model.available,
-            unavailableReason:
-              group.status !== 'active'
-                ? (group.error ?? '分组尚未同步')
-                : model.unavailable_reason,
-            capabilities: {
-              ...model.capabilities,
-              ...(model.input_media_types ? { mentionMediaTypes: model.input_media_types } : {}),
-            },
-            limitations: model.limitations,
-            ...(model.recommended ? { recommended: true } : {}),
-            ...(typeof model.recommended_order === 'number'
-              ? { recommendedOrder: model.recommended_order }
-              : {}),
-            ...(model.maintenance || model.unavailable_reason === 'model_maintenance'
-              ? { maintenance: true }
-              : {}),
-            ...(model.pricing_summary
-              ? {
-                  pricingSummary: {
-                    billingMode: model.pricing_summary.billing_mode,
-                    headline: model.pricing_summary.headline,
-                    compact: model.pricing_summary.compact,
-                    ...(model.pricing_summary.tiers?.length
-                      ? { tiers: model.pricing_summary.tiers }
-                      : {}),
-                    ...(model.pricing_summary.note ? { note: model.pricing_summary.note } : {}),
-                  },
-                }
-              : {}),
-            refreshedAt: group.syncedAt?.toISOString() ?? identity.updatedAt.toISOString(),
-          })),
-      ),
+          .map((model) => {
+            const metrics1h = groupMetrics?.[model.id] ?? toModelMetrics1h(model.metrics_1h);
+            return {
+              id: model.id,
+              name: model.name ?? model.id,
+              ...(model.description?.trim() ? { description: model.description.trim() } : {}),
+              mediaTypes: [
+                ...new Set([
+                  ...(model.media_type ? [model.media_type] : []),
+                  ...(isGeminiChatImageModel(model.id) ? ['image' as const] : []),
+                ]),
+              ],
+              credentialId: group.credentialId ?? undefined,
+              group: group.group,
+              contract: model.contract,
+              available: group.status === 'active' && model.available,
+              unavailableReason:
+                group.status !== 'active'
+                  ? (group.error ?? '分组尚未同步')
+                  : model.unavailable_reason,
+              capabilities: {
+                ...model.capabilities,
+                ...(model.input_media_types ? { mentionMediaTypes: model.input_media_types } : {}),
+              },
+              limitations: model.limitations,
+              ...(model.recommended ? { recommended: true } : {}),
+              ...(typeof model.recommended_order === 'number'
+                ? { recommendedOrder: model.recommended_order }
+                : {}),
+              ...(model.maintenance || model.unavailable_reason === 'model_maintenance'
+                ? { maintenance: true }
+                : {}),
+              ...(metrics1h ? { metrics1h } : {}),
+              ...(model.pricing_summary
+                ? {
+                    pricingSummary: {
+                      billingMode: model.pricing_summary.billing_mode,
+                      headline: model.pricing_summary.headline,
+                      compact: model.pricing_summary.compact,
+                      ...(model.pricing_summary.tiers?.length
+                        ? { tiers: model.pricing_summary.tiers }
+                        : {}),
+                      ...(model.pricing_summary.note ? { note: model.pricing_summary.note } : {}),
+                    },
+                  }
+                : {}),
+              refreshedAt: group.syncedAt?.toISOString() ?? identity.updatedAt.toISOString(),
+            };
+          });
+      }),
     ];
+  }
+
+  private async loadGroupMetrics1h(
+    identityId: string,
+    groups: ReadonlyArray<
+      NewApiGroupBinding & { credential?: { encryptedApiKey?: string | null } | null }
+    >,
+  ): Promise<Map<string, Record<string, ModelMetrics1h>>> {
+    const result = new Map<string, Record<string, ModelMetrics1h>>();
+    if (typeof this.options.client.metrics !== 'function') return result;
+    const now = Date.now();
+    await Promise.all(
+      groups.map(async (group) => {
+        if (group.status !== 'active' || !group.credential?.encryptedApiKey) return;
+        const cacheKey = `${identityId}:${group.group}:${group.credentialId ?? ''}`;
+        const cached = this.metricsCache.get(cacheKey);
+        if (cached && now - cached.fetchedAt < METRICS_CACHE_TTL_MS) {
+          result.set(cacheKey, cached.models);
+          return;
+        }
+        try {
+          const apiKey = this.options.keyring.decrypt(group.credential.encryptedApiKey).plaintext;
+          const payload = await this.options.client.metrics(apiKey);
+          const models: Record<string, ModelMetrics1h> = {};
+          for (const [modelId, raw] of Object.entries(payload.models)) {
+            const parsed = toModelMetrics1h(raw);
+            if (parsed) models[modelId] = parsed;
+          }
+          this.metricsCache.set(cacheKey, { fetchedAt: now, models });
+          result.set(cacheKey, models);
+        } catch {
+          const fallback = cached?.models ?? {};
+          this.metricsCache.set(cacheKey, { fetchedAt: now, models: fallback });
+          result.set(cacheKey, fallback);
+        }
+      }),
+    );
+    return result;
   }
 
   /** 生成前重新读取上游事实；目录缓存与本地已成功状态不能替代此检查。 */
@@ -1767,6 +1822,18 @@ function loginReturnPath(value: string | undefined, webUrl: string): string {
 function parseCatalog(value: unknown) {
   const parsed = accountCatalogSchema.safeParse(value);
   return parsed.success ? parsed.data.models : [];
+}
+
+function toModelMetrics1h(
+  raw: z.infer<typeof accountModelMetrics1hSchema> | undefined,
+): ModelMetrics1h | undefined {
+  if (!raw || raw.request_count <= 0) return undefined;
+  return {
+    windowHours: raw.window_hours,
+    requestCount: raw.request_count,
+    successRate: raw.success_rate,
+    avgLatencyMs: raw.avg_latency_ms,
+  };
 }
 
 /** 仅当全部已同步分组记录了相同的上游目录版本时返回该版本。 */

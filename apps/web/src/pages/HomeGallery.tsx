@@ -32,7 +32,6 @@ import {
   readAuthSession,
   subscribeAuthSession,
 } from '../auth-client';
-import { downloadProjectExport } from '../export-utils';
 import { resolveUploadUrl } from '../upload-utils';
 import { AssetShareButton } from '../workspace/AssetShareButton';
 import { API_BASE_URL } from '../workspace/contracts';
@@ -41,7 +40,7 @@ import {
   getVideoPosterSource,
   type ImageThumbnailSource,
 } from '../workspace/image-thumbnail-cache';
-import { fetchNodeAssetDownload } from '../workspace/node-asset-download';
+import { downloadNodeAsset } from '../workspace/node-asset-download';
 import { useImageThumbnail } from '../workspace/use-image-thumbnail';
 import { homeScenes } from './home-scenes';
 import { HomeDemoImage } from './HomeDemoImage';
@@ -863,8 +862,7 @@ export function HomeGallery({
       if (downloadingAssetId === asset.id) return;
       setDownloadingAssetId(asset.id);
       try {
-        const result = await fetchNodeAssetDownload(asset);
-        downloadProjectExport(result);
+        await downloadNodeAsset(asset);
       } catch (reason) {
         message.error(reason instanceof Error ? reason.message : '下载失败，请重试');
       } finally {
@@ -886,8 +884,7 @@ export function HomeGallery({
         if (!mountedRef.current) break;
         setBatchDownloadProgress({ current: index + 1, total: targets.length });
         try {
-          const result = await fetchNodeAssetDownload(targets[index]!);
-          downloadProjectExport(result);
+          await downloadNodeAsset(targets[index]!);
         } catch {
           failedCount += 1;
         }

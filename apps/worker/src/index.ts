@@ -177,6 +177,8 @@ export type WorkerProviderCredentials = {
 export type RunPersistence = {
   /** 查询持久取消意图；只读恢复需核对 outbox，不能把历史取消终态当作新取消。 */
   isCancellationRequested?(runId: string, retrieveOnly?: boolean): Promise<boolean>;
+  /** 查询是否已被用户手动强行中断；只读恢复期间返回 false，允许继续查询原上游任务。 */
+  isForceInterrupted?(runId: string, retrieveOnly?: boolean): Promise<boolean>;
   /** 读取当前平台节点超时（毫秒）；在开始执行节点时读取，不改写冻结凭据。 */
   getProviderTimeoutMs?(reference: WorkerCredentialReference): Promise<number | undefined>;
   /** Resolve the exact encrypted credential captured in a run snapshot. */
@@ -569,12 +571,25 @@ export function createRunWorker(options: {
       const runExecution = usesExecutionAuthorization ? options.execution : undefined;
       const legacyNewApiRecovery = initialData.provider === 'newapi' && !usesExecutionAuthorization;
       let durableCancellationRequested = false;
+      /** 用户手动强行中断时即使视频已提交也停止本轮轮询，且不得覆盖 DB 中的 FAILED 记录或清空平台任务 ID。 */
+      let forceInterruptedObserved = false;
       /** 上游视频 POST 开始后锁住本地取消，继续等待供应商终态。 */
       let videoSubmissionProtected = hasSubmittedAsyncWork(initialData);
       /** Image2Pro POST 开始后先等任务 ID 持久化，再允许协作取消中断轮询。 */
       let image2proSubmissionProtected = false;
       /** 取消一经观察永久生效，后续 Worker 状态写入不能抹去该意图。 */
       const cancellationRequested = async () => {
+        if (forceInterruptedObserved) return true;
+        if (!retrieveOnlyObserved && options.persistence?.isForceInterrupted) {
+          const forceInterrupted = await options.persistence.isForceInterrupted(
+            initialData.runId,
+            retrieveOnlyObserved,
+          );
+          if (forceInterrupted) {
+            forceInterruptedObserved = true;
+            return true;
+          }
+        }
         if (videoSubmissionProtected || image2proSubmissionProtected) return false;
         if (!durableCancellationRequested) {
           const persistedCancellation =
@@ -1609,6 +1624,17 @@ export function createRunWorker(options: {
         activeNodeProviderJob?: ProviderJob,
       ): Promise<RunJobResult> => {
         cancellationFinalized = true;
+        if (forceInterruptedObserved) {
+          const forceError =
+            '已手动强行中断；上游任务不会被取消或自动退款，若上游后续完成可点击「获取资源」找回';
+          runLogger.info(
+            { status: 'failed', progress, workflowNodeId: activeNodeId },
+            'run stopped after manual force interrupt',
+          );
+          finishRunSpan('error', 'failed');
+          // 抛出 UnrecoverableError 让 BullMQ 任务落入 failed 态，确保后续「获取资源」可通过 retrieveOnly 正常重新入队。
+          throw new UnrecoverableError(forceError);
+        }
         const data = readJobData();
         const updatedAt = new Date().toISOString();
         const terminalStatus = 'cancelled' as const;
@@ -2912,6 +2938,15 @@ export function createRunWorker(options: {
         return envelope;
       } catch (rawError) {
         if (releaseActiveUpscaleUpload) await releaseActiveUpscaleUpload();
+        if (forceInterruptedObserved) {
+          const forceError =
+            '已手动强行中断；上游任务不会被取消或自动退款，若上游后续完成可点击「获取资源」找回';
+          runLogger.info({ status: 'failed' }, 'worker exited cleanly after manual force interrupt');
+          finishRunSpan('error', 'failed');
+          throw rawError instanceof UnrecoverableError
+            ? rawError
+            : new UnrecoverableError(forceError);
+        }
         if (activeProviderJob)
           activeProviderJob = attachProviderErrorMetadata(activeProviderJob, rawError);
         // Skill 输出已经收到但不符合输出合同；这不是归档失败，也不能通过

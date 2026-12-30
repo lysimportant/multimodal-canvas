@@ -573,3 +573,209 @@ describe('PrismaProjectStore canvas mapping', () => {
     });
   });
 });
+
+describe('getCanvasRevision', () => {
+  it.each(['memory', 'file'] as const)(
+    'returns revision with owner isolation in the %s store',
+    async (mode) => {
+      const directory = await mkdtemp(join(tmpdir(), 'multimodal-rev-'));
+      const filePath = join(directory, 'projects.json');
+      const store =
+        mode === 'memory' ? new MemoryProjectStore() : new FileProjectStore({ filePath });
+      const owner = { ownerId: 'owner-1' };
+      try {
+        const project = await store.create({ name: 'Rev check' }, owner);
+        await expect(store.getCanvasRevision(project.id, owner)).resolves.toBe(0);
+        await expect(
+          store.getCanvasRevision(project.id, { ownerId: 'other-owner' }),
+        ).resolves.toBeUndefined();
+        await store.updateCanvas(project.id, { revision: 0, nodes: [], edges: [] }, owner);
+        const reader = mode === 'file' ? new FileProjectStore({ filePath }) : store;
+        try {
+          await expect(reader.getCanvasRevision(project.id, owner)).resolves.toBe(1);
+        } finally {
+          if (reader instanceof FileProjectStore && reader !== store) await reader.close();
+        }
+      } finally {
+        if (store instanceof FileProjectStore) await store.close();
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('selects only revision without loading nodes or edges in PrismaProjectStore', async () => {
+    const findUnique = vi.fn().mockResolvedValue({ revision: 7 });
+    const findFirst = vi.fn().mockResolvedValue({ revision: 9 });
+    const store = new PrismaProjectStore({
+      canvas: { findUnique, findFirst },
+    } as never);
+
+    await expect(store.getCanvasRevision('project-1')).resolves.toBe(7);
+    expect(findUnique).toHaveBeenCalledWith({
+      where: { projectId: 'project-1' },
+      select: { revision: true },
+    });
+
+    await expect(store.getCanvasRevision('project-1', { ownerId: 'user-1' })).resolves.toBe(9);
+    expect(findFirst).toHaveBeenCalledWith({
+      where: { projectId: 'project-1', project: { ownerId: 'user-1' } },
+      select: { revision: true },
+    });
+  });
+
+  it('uses incremental diff writes for unchanged nodes and edges and preserves FK order', async () => {
+    const ops: string[] = [];
+    const existingNodes = [
+      {
+        id: 'node_keep',
+        type: 'TEXT',
+        mode: 'GENERATE',
+        label: 'Keep',
+        positionX: 0,
+        positionY: 0,
+        assetId: null,
+        contentUrl: null,
+        data: { label: 'Keep', mediaType: 'text', mode: 'generate' },
+      },
+      {
+        id: 'node_move',
+        type: 'TEXT',
+        mode: 'GENERATE',
+        label: 'Move',
+        positionX: 10,
+        positionY: 20,
+        assetId: null,
+        contentUrl: null,
+        data: { label: 'Move', mediaType: 'text', mode: 'generate' },
+      },
+      {
+        id: 'node_remove',
+        type: 'TEXT',
+        mode: 'GENERATE',
+        label: 'Remove',
+        positionX: 30,
+        positionY: 40,
+        assetId: null,
+        contentUrl: null,
+        data: { label: 'Remove', mediaType: 'text', mode: 'generate' },
+      },
+    ];
+    const existingEdges = [
+      {
+        id: 'edge_keep',
+        sourceNodeId: 'node_keep',
+        sourceHandle: 'out',
+        targetNodeId: 'node_move',
+        targetHandle: 'in',
+        sortOrder: 0,
+      },
+      {
+        id: 'edge_remove',
+        sourceNodeId: 'node_move',
+        sourceHandle: 'out',
+        targetNodeId: 'node_remove',
+        targetHandle: 'in',
+        sortOrder: 1,
+      },
+    ];
+    const transaction = {
+      project: { update: vi.fn().mockResolvedValue({}) },
+      canvas: {
+        findUnique: vi.fn().mockResolvedValue({ id: 'canvas-1', revision: 2, groups: [] }),
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+      },
+      canvasNode: {
+        findMany: vi.fn().mockResolvedValue(existingNodes),
+        deleteMany: vi.fn(async (args) => {
+          ops.push(`del_nodes:${args.where.id.in.join(',')}`);
+          return { count: 1 };
+        }),
+        createMany: vi.fn(async (args) => {
+          ops.push(`create_nodes:${args.data.map((r: { id: string }) => r.id).join(',')}`);
+          return { count: 1 };
+        }),
+        update: vi.fn(async (args) => {
+          ops.push(`update_node:${args.where.id}`);
+          return {};
+        }),
+      },
+      canvasEdge: {
+        findMany: vi.fn().mockResolvedValue(existingEdges),
+        deleteMany: vi.fn(async (args) => {
+          ops.push(`del_edges:${args.where.id.in.join(',')}`);
+          return { count: 1 };
+        }),
+        createMany: vi.fn(async (args) => {
+          ops.push(`create_edges:${args.data.map((r: { id: string }) => r.id).join(',')}`);
+          return { count: 1 };
+        }),
+        update: vi.fn(async (args) => {
+          ops.push(`update_edge:${args.where.id}`);
+          return {};
+        }),
+      },
+      asset: { findMany: vi.fn().mockResolvedValue([]) },
+    };
+    const store = new PrismaProjectStore({
+      $transaction: async (fn: (tx: typeof transaction) => Promise<unknown>) => fn(transaction),
+    } as never);
+
+    const next = await store.updateCanvas(
+      'project-1',
+      {
+        revision: 2,
+        groups: [],
+        nodes: [
+          {
+            id: 'node_keep',
+            type: 'text',
+            position: { x: 0, y: 0 },
+            data: { label: 'Keep', mediaType: 'text', mode: 'generate' },
+          },
+          {
+            id: 'node_move',
+            type: 'text',
+            position: { x: 100, y: 200 },
+            data: { label: 'Move', mediaType: 'text', mode: 'generate' },
+          },
+          {
+            id: 'node_new',
+            type: 'text',
+            position: { x: 300, y: 400 },
+            data: { label: 'New', mediaType: 'text', mode: 'generate' },
+          },
+        ],
+        edges: [
+          {
+            id: 'edge_keep',
+            sourceNodeId: 'node_keep',
+            sourceHandle: 'out',
+            targetNodeId: 'node_move',
+            targetHandle: 'in',
+            order: 0,
+          },
+          {
+            id: 'edge_new',
+            sourceNodeId: 'node_move',
+            sourceHandle: 'out',
+            targetNodeId: 'node_new',
+            targetHandle: 'in',
+            order: 1,
+          },
+        ],
+      },
+      {},
+      undefined,
+      { assetValidation: 'changed' },
+    );
+
+    expect(next.revision).toBe(3);
+    expect(ops).toEqual([
+      'del_edges:edge_remove',
+      'del_nodes:node_remove',
+      'create_nodes:node_new',
+      'update_node:node_move',
+      'create_edges:edge_new',
+    ]);
+  });
+});

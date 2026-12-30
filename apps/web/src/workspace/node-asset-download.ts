@@ -6,8 +6,12 @@ import {
   subscribeAuthSession,
 } from '../auth-client';
 import {
+  downloadProjectExport,
   filenameFromContentDisposition,
+  resolveExportFilename,
   sanitizeDownloadFilename,
+  triggerBrowserDownloadUrl,
+  type NodeDownloadContext,
   type ProjectExportDownload,
 } from '../export-utils';
 import { isApiOriginUrl, resolveUploadUrl } from '../upload-utils';
@@ -45,6 +49,212 @@ const VIDEO_DOWNLOAD_IDLE_TIMEOUT_MS = 15_000;
 
 type DownloadProgress = (received: number, total?: number) => void;
 type DirectDownload = { response: Response; blob: Blob; cached?: true };
+
+function parseDownloadTarget(inputAsset: Asset) {
+  const asset = resolveOriginalImageAsset(inputAsset);
+  if (!asset.contentUrl) throw new Error('暂无可下载内容');
+  let contentUrl = resolveUploadUrl(asset.contentUrl, API_BASE_URL);
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(contentUrl, window.location.href);
+  } catch {
+    throw new Error('下载地址无效');
+  }
+  if (
+    !['http:', 'https:', 'data:', 'blob:'].includes(parsedUrl.protocol) ||
+    parsedUrl.username ||
+    parsedUrl.password
+  ) {
+    throw new Error('下载地址无效');
+  }
+
+  const apiContent = isApiOriginUrl(contentUrl, API_BASE_URL, window.location.href);
+  const assetPath = `/v1/assets/${encodeURIComponent(asset.id)}`;
+  const previewVersion = /\/versions\/([1-9]\d*)\/preview$/.exec(parsedUrl.pathname)?.[1];
+  const { latestVersion } = asset;
+  let originalVersion: number | string | undefined;
+  if (apiContent && asset.mediaType === 'video' && previewVersion) {
+    const previewPath = new URL(
+      resolveUploadUrl(`${assetPath}/versions/${previewVersion}/preview`, API_BASE_URL),
+      window.location.href,
+    ).pathname;
+    if (parsedUrl.pathname !== previewPath) throw new Error('下载地址无效');
+    originalVersion = previewVersion;
+  } else if (
+    apiContent &&
+    (asset.mediaType === 'video' || asset.mediaType === 'audio') &&
+    latestVersion !== undefined &&
+    Number.isSafeInteger(latestVersion) &&
+    latestVersion > 0 &&
+    latestVersion <= 2147483647 &&
+    !parsedUrl.search &&
+    !parsedUrl.hash &&
+    parsedUrl.pathname ===
+      new URL(resolveUploadUrl(`${assetPath}/content`, API_BASE_URL), window.location.href).pathname
+  ) {
+    originalVersion = latestVersion;
+  }
+  if (originalVersion !== undefined) {
+    contentUrl = resolveUploadUrl(`${assetPath}/versions/${originalVersion}/content`, API_BASE_URL);
+    parsedUrl = new URL(contentUrl, window.location.href);
+  }
+  const versionMatch = /\/versions\/([1-9]\d*)\/content$/.exec(parsedUrl.pathname);
+  const parsedVersion = versionMatch ? Number(versionMatch[1]) : undefined;
+  const fixedVersion =
+    apiContent &&
+    parsedVersion !== undefined &&
+    Number.isSafeInteger(parsedVersion) &&
+    parsedVersion > 0 &&
+    parsedVersion <= 2147483647 &&
+    !parsedUrl.search &&
+    !parsedUrl.hash &&
+    parsedUrl.pathname ===
+      new URL(
+        resolveUploadUrl(`${assetPath}/versions/${parsedVersion}/content`, API_BASE_URL),
+        window.location.href,
+      ).pathname;
+  const version = fixedVersion
+    ? parsedVersion
+    : apiContent &&
+        latestVersion !== undefined &&
+        Number.isSafeInteger(latestVersion) &&
+        latestVersion > 0 &&
+        latestVersion <= 2147483647 &&
+        !parsedUrl.search &&
+        !parsedUrl.hash &&
+        parsedUrl.pathname ===
+          new URL(resolveUploadUrl(`${assetPath}/content`, API_BASE_URL), window.location.href)
+            .pathname
+      ? latestVersion
+      : undefined;
+  const normalizedMime = asset.mimeType.split(';')[0].trim().toLowerCase();
+  const extension = mediaExtensions[normalizedMime];
+  const rawName = sanitizeDownloadFilename(
+    asset.name,
+    asset.mediaType === 'video' ? '视频' : '图片',
+  );
+  const fallbackFilename =
+    extension && !/\.[a-z\d]{2,8}$/i.test(rawName) ? `${rawName}.${extension}` : rawName;
+  return {
+    asset,
+    contentUrl,
+    parsedUrl,
+    apiContent,
+    assetPath,
+    version,
+    fixedVersion,
+    fallbackFilename,
+    expectedSize:
+      version !== undefined && asset.latestVersion === version && asset.sizeBytes > 0
+        ? asset.sizeBytes
+        : undefined,
+  };
+}
+
+/**
+ * 发起浏览器原生下载，使下载进度进入浏览器下载栏且刷新页面不中断。
+ * 已有完整本地 IndexedDB 缓存的视频直接从缓存触发保存；未缓存的本站资源
+ * 向 access-url 申请短期 attachment 签名链接并交由浏览器下载管理器处理。
+ */
+export async function downloadNodeAsset(
+  inputAsset: Asset,
+  options: {
+    node?: NodeDownloadContext;
+    signal?: AbortSignal;
+    onProgress?: DownloadProgress;
+  } = {},
+): Promise<void> {
+  const { node, signal, onProgress } = options;
+  const target = parseDownloadTarget(inputAsset);
+  const { asset, apiContent, assetPath, version, parsedUrl, fallbackFilename, expectedSize } =
+    target;
+  const filename = resolveExportFilename(fallbackFilename, asset.mimeType, node, asset.mimeType);
+  const isApiAssetContent =
+    apiContent &&
+    !parsedUrl.search &&
+    !parsedUrl.hash &&
+    /\/v1\/assets\/[^/]+(?:\/versions\/[1-9]\d*)?\/content$/.test(parsedUrl.pathname);
+
+  if (isApiAssetContent) {
+    const authGeneration = getAuthSessionGeneration();
+    if (asset.mediaType === 'video' && version !== undefined) {
+      try {
+        const cached = await cachedDownload(asset.id, version, expectedSize, signal);
+        assertDownloadActive(authGeneration, signal);
+        if (cached && cached.size > 0) {
+          onProgress?.(cached.size, cached.size);
+          downloadProjectExport({
+            blob: cached,
+            filename: fallbackFilename,
+            ...(node ? { node } : {}),
+            mimeType: asset.mimeType,
+          });
+          return;
+        }
+      } catch (error) {
+        if (error instanceof AuthSessionChangedError || signal?.aborted) throw error;
+      }
+    }
+
+    let grant: Response | undefined;
+    try {
+      grant = await apiFetch(
+        resolveUploadUrl(`${assetPath}/access-url`, API_BASE_URL),
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            ...(version !== undefined ? { version } : {}),
+            disposition: 'attachment',
+            filename,
+          }),
+          cache: 'no-store',
+          redirect: 'error',
+          signal,
+        },
+        { expectedAuthGeneration: authGeneration },
+      );
+    } catch (error) {
+      if (error instanceof AuthSessionChangedError || signal?.aborted) throw error;
+    }
+
+    if (grant) {
+      if (grant.status === 401 || grant.status === 403) {
+        throw new Error(`下载失败（${grant.status}）`);
+      }
+      if (grant.ok) {
+        const body = (await grant.json().catch(() => undefined)) as { url?: unknown } | undefined;
+        if (typeof body?.url === 'string') {
+          const resolved = resolveUploadUrl(body.url, API_BASE_URL);
+          let resolvedUrl: URL | undefined;
+          try {
+            resolvedUrl = new URL(resolved, window.location.href);
+          } catch {
+            resolvedUrl = undefined;
+          }
+          if (
+            resolvedUrl &&
+            isApiOriginUrl(resolved, API_BASE_URL, window.location.href) &&
+            resolvedUrl.searchParams.has('access_token')
+          ) {
+            assertDownloadActive(authGeneration, signal);
+            triggerBrowserDownloadUrl(resolved, filename);
+            return;
+          }
+        }
+      }
+    }
+  }
+
+  const download = await fetchNodeAssetDownload(
+    inputAsset,
+    signal,
+    undefined,
+    asset.mediaType === 'video' ? onProgress : undefined,
+  );
+  signal?.throwIfAborted();
+  downloadProjectExport(node ? { ...download, node } : download);
+}
 
 /**
  * 下载节点当前回显的资产或版本，复用 API 会话认证与已有文件名处理。

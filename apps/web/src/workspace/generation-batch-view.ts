@@ -28,7 +28,11 @@ type BatchTopology = {
 };
 
 /** 只比较批次拓扑字段，坐标、运行进度与其它参数不使成员缓存失效。 */
-function sameBatchTopology(previous: AssetFlowNode[], next: AssetFlowNode[]): boolean {
+function sameBatchTopology(
+  previous: readonly AssetFlowNode[],
+  next: readonly AssetFlowNode[],
+): boolean {
+  if (previous === next) return true;
   return (
     previous.length === next.length &&
     next.every((node, index) => {
@@ -105,19 +109,23 @@ type ProjectedBatchNode = {
  * @remarks 同一实例可反复调用；删除/换项目会替换拓扑并释放旧节点缓存。
  */
 export function createGenerationBatchProjector() {
-  let previousNodes: AssetFlowNode[] = [];
+  let previousTopologyNodes: readonly AssetFlowNode[] = [];
   let topology: BatchTopology = { batches: [], views: new Map() };
   const projected = new Map<string, ProjectedBatchNode>();
   let previousEdges: FlowEdge[] | undefined;
   let projectedEdges: FlowEdge[] = [];
-  return (nodes: AssetFlowNode[], edges: FlowEdge[]) => {
-    const topologyChanged = !sameBatchTopology(previousNodes, nodes);
+  return (
+    nodes: AssetFlowNode[],
+    edges: FlowEdge[],
+    topologyNodes: readonly AssetFlowNode[] = nodes,
+  ) => {
+    const topologyChanged = !sameBatchTopology(previousTopologyNodes, topologyNodes);
     if (topologyChanged) {
       const next = buildBatchTopology(nodes);
       topology = { ...next, views: reuseGenerationBatchViews(topology.views, next.views) };
       projected.clear();
     }
-    previousNodes = nodes;
+    previousTopologyNodes = topologyNodes;
     const displayNodes = topology.batches.length ? nodes.slice() : nodes;
     for (const { rootIndex, members, expanded } of topology.batches) {
       const root = nodes[rootIndex]!;

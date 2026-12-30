@@ -623,6 +623,92 @@ describe('direct asset access URL compatibility', () => {
     expect(presign).not.toHaveBeenCalled();
   });
 
+  it('issues same-origin signed attachment URLs with sanitized Content-Disposition headers', async () => {
+    const { app, asset, ownerHeaders, presign } = await createFixture('direct');
+    const content = resources[1]!.content;
+    const issued = await app.inject({
+      method: 'POST',
+      url: `/v1/assets/${asset.id}/access-url`,
+      headers: ownerHeaders,
+      payload: {
+        version: 1,
+        disposition: 'attachment',
+        filename: '分镜_01.mp4',
+        expiresInSeconds: 30,
+      },
+    });
+    expect(issued.statusCode).toBe(200);
+    const access = issued.json<{ url: string; expiresAt: string }>();
+    expect(access.url).toMatch(
+      new RegExp(`^/v1/assets/${asset.id}/versions/1/content\\?access_token=`),
+    );
+    expect(presign).not.toHaveBeenCalled();
+
+    const expectedHeader = `attachment; filename="___01.mp4"; filename*=UTF-8''${encodeURIComponent('分镜_01.mp4')}`;
+    const full = await app.inject({ method: 'GET', url: access.url });
+    expect(full.statusCode).toBe(200);
+    expect(full.headers['content-disposition']).toBe(expectedHeader);
+    expect(full.headers['accept-ranges']).toBe('bytes');
+    expect(full.headers['content-length']).toBe(String(Buffer.byteLength(content)));
+    expect(full.rawPayload).toEqual(Buffer.from(content));
+
+    const head = await app.inject({ method: 'HEAD', url: access.url });
+    expect(head.statusCode).toBe(200);
+    expect(head.headers['content-disposition']).toBe(expectedHeader);
+    expect(head.headers['content-length']).toBe(String(Buffer.byteLength(content)));
+
+    const ranged = await app.inject({
+      method: 'GET',
+      url: access.url,
+      headers: { range: 'bytes=0-3' },
+    });
+    expect(ranged.statusCode).toBe(206);
+    expect(ranged.headers['content-disposition']).toBe(expectedHeader);
+    expect(ranged.rawPayload).toEqual(Buffer.from(content).subarray(0, 4));
+
+    const tampered = access.url.replace(/access_token=([^&])/, 'access_token=x$1');
+    expect((await app.inject({ method: 'GET', url: tampered })).statusCode).toBe(401);
+
+    const injected = await app.inject({
+      method: 'POST',
+      url: `/v1/assets/${asset.id}/access-url`,
+      headers: ownerHeaders,
+      payload: { version: 1, disposition: 'attachment', filename: 'evil"\r\nX-Injected: 1' },
+    });
+    expect(injected.statusCode).toBe(200);
+    const injectedResponse = await app.inject({ method: 'GET', url: injected.json().url });
+    expect(injectedResponse.statusCode).toBe(200);
+    expect(injectedResponse.headers['x-injected']).toBeUndefined();
+    expect(injectedResponse.headers['content-disposition']).not.toMatch(/[\r\n]/);
+
+    for (const invalidPayload of [
+      { version: 1, filename: 'only-name.mp4' },
+      { version: 1, disposition: 'attachment', playback: 'preview' },
+      { derivative: 'thumbnail', disposition: 'attachment' },
+    ]) {
+      expect(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/v1/assets/${asset.id}/access-url`,
+            headers: ownerHeaders,
+            payload: invalidPayload,
+          })
+        ).statusCode,
+      ).toBe(400);
+    }
+
+    const nonAttachment = await app.inject({
+      method: 'POST',
+      url: `/v1/assets/${asset.id}/access-url`,
+      headers: ownerHeaders,
+      payload: { version: 1, mode: 'proxy' },
+    });
+    const inlineResp = await app.inject({ method: 'GET', url: nonAttachment.json().url });
+    expect(inlineResp.statusCode).toBe(200);
+    expect(inlineResp.headers['content-disposition']).toBeUndefined();
+  });
+
   it.each(['direct', 'unsupported'])('rejects unsupported access mode %s', async (mode) => {
     const { app, asset, ownerHeaders, presign } = await createFixture('proxy');
     const response = await app.inject({

@@ -108,8 +108,14 @@ export const FlowingCanvasEdge = memo(function FlowingCanvasEdge({
   markerEnd,
   selected,
 }: EdgeProps) {
-  const { pathStyle, effect } = useCanvasEdgeAppearance();
+  const { pathStyle, effect, effectMode = 'always' } = useCanvasEdgeAppearance();
   const connectedSelected = useCanvasEdgeSelectionEmphasis(source, target);
+  const activeEffect: CanvasEdgeEffect =
+    effectMode === 'off'
+      ? 'none'
+      : effectMode === 'focus' && !connectedSelected && !selected
+        ? 'none'
+        : effect;
   const sourceInset = useNodeHandleInset(source);
   const targetInset = useNodeHandleInset(target);
   /** 选择、颜色或特效改变不影响几何，只在端点或路径形态改变时重新求解。 */
@@ -148,11 +154,11 @@ export const FlowingCanvasEdge = memo(function FlowingCanvasEdge({
         path={path}
         style={style}
         markerEnd={markerEnd}
-        className={baseEdgeClassName(effect, Boolean(selected), connectedSelected)}
+        className={baseEdgeClassName(activeEffect, Boolean(selected), connectedSelected)}
       />
       <CanvasEdgeEffectOverlay
         path={path}
-        effect={effect}
+        effect={activeEffect}
         emphasized={connectedSelected}
         minLength={minLength}
       />

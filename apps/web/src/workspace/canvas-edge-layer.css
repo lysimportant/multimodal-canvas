@@ -1,0 +1,54 @@
+.canvas-edge-canvas-prototype {
+  position: absolute;
+  pointer-events: none;
+}
+
+.canvas-edge-canvas-prototype[data-ready='false'] {
+  visibility: hidden;
+}
+
+.react-flow__edges:has(> .canvas-edge-canvas-prototype) .canvas-flow-edge-path {
+  transition: none;
+}
+
+.react-flow__edges .canvas-flow-edge-path[data-canvas-painted='true'] {
+  opacity: 0 !important;
+}
+
+/* 混合组或绘制失败时保留未接管的 SVG，不能让整束连线跟着消失。 */
+.canvas-area.is-viewport-moving
+  .react-flow__edges
+  > svg:has(.canvas-flow-edge-path[data-canvas-painted='true']):not(
+    :has(.canvas-flow-edge-path:not([data-canvas-painted='true']))
+  ),
+.canvas-fanout:is([data-dragging], [data-updating]):has(
+    .canvas-flow-edge-path[data-canvas-painted='true']
+  ):not(:has(.canvas-flow-edge-path:not([data-canvas-painted='true']))) {
+  display: none;
+}
+
+.canvas-fanout[data-dragging] .react-flow__edge-interaction {
+  display: none;
+}
+
+.canvas-area .canvas-fanout .canvas-flow-edge-path.is-connected-selected {
+  stroke: var(--canvas-edge-stroke-active) !important;
+  stroke-width: 4.5px !important;
+}
+
+.canvas-area .canvas-fanout[data-emphasized] .canvas-flow-edge-path {
+  filter: none;
+  stroke: var(--canvas-edge-stroke-active) !important;
+  stroke-width: 4.5px !important;
+}
+
+.canvas-motion-node {
+  align-items: center;
+  justify-content: center;
+}
+.canvas-motion-node > span {
+  max-width: 90%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

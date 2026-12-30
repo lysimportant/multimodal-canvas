@@ -120,6 +120,12 @@ test('部署固定持久执行和 New API，香港 OSS 默认直连下载并经�
     assert.equal(runtime.NEW_API_API_KEY, undefined);
     assert.ok(!runtime.NODE_TLS_REJECT_UNAUTHORIZED);
   }
+  assert.equal(configuration.services.api.environment.VIDEO_DOWNLOAD_LIMIT_ENABLED, 'false');
+  assert.equal(
+    compose({ values: { VIDEO_DOWNLOAD_LIMIT_ENABLED: 'true' } }).services.api.environment
+      .VIDEO_DOWNLOAD_LIMIT_ENABLED,
+    'true',
+  );
   assert.equal(
     configuration.services.api.depends_on.migrate.condition,
     'service_completed_successfully',
@@ -183,15 +189,11 @@ test('只有 Web 发布回环端口；数据与稳定密钥卷名称保持原部
   for (const name of ['api', 'worker', 'migrate']) {
     assert.equal(configuration.services[name].read_only, true);
     for (const mount of configuration.services[name].volumes) {
-      if (name === 'api' && mount.source === 'local_uploads') continue;
-      if (name === 'worker' && mount.source === 'result_media_cache') {
-        assert.equal(mount.read_only ?? false, false);
-        assert.equal(mount.target, '/var/lib/canvas-results');
-        continue;
-      }
       assert.equal(mount.read_only, true, `${name} 的 ${mount.source} 挂载应为只读`);
     }
   }
+  assert.equal(configuration.volumes.local_uploads, undefined);
+  assert.equal(configuration.volumes.result_media_cache, undefined);
   const expected = {
     api: 'app_secrets',
     worker: 'app_secrets',
@@ -214,59 +216,35 @@ test('只有 Web 发布回环端口；数据与稳定密钥卷名称保持原部
   }
 });
 
-test('生成结果卷仅 Worker 可写，API 只读，CDN 配置在两端一致', () => {
-  const { services } = compose({ values: { RESULT_CDN_HOSTS: 'cdn.example.test' } });
+test('默认不挂载本地上传或生成结果缓存卷，媒体读写直接走对象存储', () => {
+  const { services, volumes } = compose();
+  assert.equal(volumes.local_uploads, undefined);
+  assert.equal(volumes.result_media_cache, undefined);
+  const removedSources = new Set(['local_uploads', 'result_media_cache']);
+  const removedTargets = new Set(['/var/lib/canvas-uploads', '/var/lib/canvas-results']);
   for (const [name, service] of Object.entries(services)) {
-    const mounts = (service.volumes ?? []).filter((v) => v.source === 'result_media_cache');
-    if (name !== 'worker' && name !== 'api') {
-      assert.equal(mounts.length, 0);
-      continue;
-    }
-    assert.equal(mounts.length, 1);
-    assert.equal(mounts[0].target, '/var/lib/canvas-results');
-    assert.equal(mounts[0].read_only ?? false, name === 'api');
-    assert.equal(service.environment.RESULT_MEDIA_CACHE_ROOT, mounts[0].target);
-    assert.equal(service.environment.RESULT_CDN_HOSTS, 'cdn.example.test');
-  }
-});
-
-test('API 和 Worker 共用独立上传卷，关闭本地优先后仍保留挂载', () => {
-  const uploadRoot = '/var/lib/canvas-uploads';
-  for (const [values, localFirst] of [
-    [{}, 'true'],
-    [{ UPLOAD_LOCAL_FIRST: 'false' }, 'false'],
-  ]) {
-    const { services, volumes } = compose({ values });
-    assert.equal(volumes.local_uploads.name, 'multimodal-canvas-app_local_uploads');
-    assert.equal(services.api.environment.UPLOAD_LOCAL_FIRST, localFirst);
-    for (const [name, service] of Object.entries(services)) {
-      if (name !== 'api') assert.equal(service.environment?.UPLOAD_LOCAL_FIRST, undefined);
-      const uploads = (service.volumes ?? []).filter(
-        ({ source, target }) => source === 'local_uploads' || target === uploadRoot,
-      );
-      if (name === 'api' || name === 'worker') {
-        assert.equal(service.environment.UPLOAD_LOCAL_ROOT, uploadRoot);
-        assert.equal(uploads.length, 1);
-        assert.equal(uploads[0].type, 'volume');
-        assert.equal(uploads[0].source, 'local_uploads');
-        assert.equal(uploads[0].target, uploadRoot);
-        assert.equal(uploads[0].read_only ?? false, name === 'worker');
-        assert.equal(uploads[0].volume?.nocopy ?? false, false);
-      } else {
-        assert.equal(service.environment?.UPLOAD_LOCAL_ROOT, undefined);
-        assert.equal(uploads.length, 0);
-      }
+    const badMounts = (service.volumes ?? []).filter(
+      ({ source, target }) => removedSources.has(source) || removedTargets.has(target),
+    );
+    assert.equal(badMounts.length, 0, `${name} 不应挂载本地缓存卷`);
+    for (const key of [
+      'UPLOAD_LOCAL_FIRST',
+      'UPLOAD_LOCAL_ROOT',
+      'RESULT_MEDIA_CACHE_ROOT',
+      'RESULT_CDN_HOSTS',
+    ]) {
+      assert.equal(service.environment?.[key], undefined, `${name} 不应设置 ${key}`);
     }
   }
 });
 
-test('API 和 Worker 镜像提前创建上传目录并以 node 用户运行', async () => {
+test('API 和 Worker 镜像不预建本地缓存目录并以 node 用户运行', async () => {
   const dockerfile = await readFile(join(root, 'Dockerfile'), 'utf8');
+  assert.ok(!dockerfile.includes('/var/lib/canvas-uploads'));
+  assert.ok(!dockerfile.includes('/var/lib/canvas-results'));
   const stages = dockerfile.split(/^FROM /m).map((stage) => stage.split(/\r?\n/));
-  const upload = stages.find(([from]) => from === 'base AS upload-runtime');
-  assert.ok(upload?.includes('RUN install -d -m 0700 -o node -g node /var/lib/canvas-uploads'));
   for (const service of ['api', 'worker']) {
-    const stage = stages.find(([from]) => from === `upload-runtime AS ${service}`);
+    const stage = stages.find(([from]) => from === `base AS ${service}`);
     assert.ok(stage?.includes('USER node'));
   }
 });

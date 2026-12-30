@@ -4627,6 +4627,80 @@ describe('NewApiVideoProvider', () => {
     expect((error as NewApiProviderError).code).not.toBe('VIDEO_SUBMISSION_UNKNOWN');
   });
 
+  it.each([
+    [503, '{"error":{"code":"request_failed","message":"本次请求未完成"}}'],
+    [524, '{"status":524,"error_name":"origin_response_timeout"}'],
+    [429, '{"error":{"code":"rate_limit_exceeded","message":"too many requests"}}'],
+  ] as const)(
+    'treats HTTP %i fail_to_fetch_task with refunded_not_accepted header as definite rejection',
+    async (status, upstreamMessage) => {
+      const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(
+        new Response(JSON.stringify({ code: 'fail_to_fetch_task', message: upstreamMessage }), {
+          status,
+          headers: {
+            'content-type': 'application/json',
+            'x-newapi-submission-outcome': 'refunded_not_accepted',
+          },
+        }),
+      );
+      const provider = new NewApiVideoProvider({
+        baseUrl: 'https://newapi.example.com/v1',
+        apiKey: 'server-secret',
+        fetchImpl,
+        pollIntervalMs: 0,
+      });
+
+      const error = await provider
+        .execute({ snapshot: videoSnapshot(), onProviderJob: vi.fn() })
+        .catch((caught: unknown) => caught);
+
+      expect(error).toMatchObject({
+        status,
+        code: 'fail_to_fetch_task',
+        retryable: false,
+        submissionOutcome: 'refunded_not_accepted',
+      });
+      expect((error as NewApiProviderError).message).not.toContain('New API 视频创建结果未知');
+      expect(isDefiniteNewApiCreationRejection(error)).toBe(true);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('ignores spoofed refunded_not_accepted in error body without response header', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          code: 'fail_to_fetch_task',
+          message: 'upstream failed',
+          submissionOutcome: 'refunded_not_accepted',
+        }),
+        {
+          status: 503,
+          headers: { 'content-type': 'application/json' },
+        },
+      ),
+    );
+    const provider = new NewApiVideoProvider({
+      baseUrl: 'https://newapi.example.com/v1',
+      apiKey: 'server-secret',
+      fetchImpl,
+      pollIntervalMs: 0,
+    });
+
+    const error = await provider
+      .execute({ snapshot: videoSnapshot(), onProviderJob: vi.fn() })
+      .catch((caught: unknown) => caught);
+
+    expect(error).toMatchObject({
+      status: 503,
+      code: 'VIDEO_SUBMISSION_UNKNOWN',
+      retryable: false,
+    });
+    expect((error as NewApiProviderError).submissionOutcome).toBeUndefined();
+    expect(isDefiniteNewApiCreationRejection(error)).toBe(false);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
   it('sends one idempotent video POST and forbids automatic retry when submission is ambiguous', async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(
       new Response(JSON.stringify({ error: { message: 'temporarily unavailable' } }), {

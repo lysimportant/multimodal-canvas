@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { readCanvasPatch } from './canvas-request.helpers';
 import { expect, type Download, type Locator, type Page, type Route } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import type { CanvasDocument } from '@multimodal-canvas/domain';
@@ -267,7 +268,7 @@ export async function installFixture(
     if (path === canvasPath) {
       if (method === 'PATCH') {
         canvasWrites += 1;
-        canvas = { ...request.postDataJSON(), revision: canvas.revision + 1 };
+        canvas = { ...readCanvasPatch(request), revision: canvas.revision + 1 };
       }
       return json(route, { canvas });
     }

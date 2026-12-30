@@ -642,4 +642,38 @@ describe('FlowingCanvasEdge 拖动性能', () => {
     expect(bases[1]).not.toHaveClass('is-connected-selected');
     expect(solve).not.toHaveBeenCalled();
   });
+
+  it('effectMode=focus 时默认不挂载特效叠加层，仅在相邻节点选中时显示', () => {
+    const appearance = { pathStyle: 'bezier', effect: 'meteor', effectMode: 'focus' } as const;
+    const edge = (
+      <svg>
+        <FlowingCanvasEdge id="e1" source="a" target="b" {...edgeParams} />
+      </svg>
+    );
+    const view = render(
+      <CanvasEdgeAppearanceProvider appearance={appearance} selectedNodeIds={new Set()}>
+        {edge}
+      </CanvasEdgeAppearanceProvider>,
+    );
+    expect(view.container.querySelector('[data-testid="edge-effect-overlay"]')).toBeNull();
+
+    view.rerender(
+      <CanvasEdgeAppearanceProvider appearance={appearance} selectedNodeIds={new Set(['a'])}>
+        {edge}
+      </CanvasEdgeAppearanceProvider>,
+    );
+    expect(view.container.querySelector('[data-testid="edge-effect-overlay"]')).not.toBeNull();
+  });
+
+  it('effectMode=off 时即使节点选中也不挂载特效叠加层', () => {
+    const appearance = { pathStyle: 'bezier', effect: 'meteor', effectMode: 'off' } as const;
+    const view = render(
+      <CanvasEdgeAppearanceProvider appearance={appearance} selectedNodeIds={new Set(['a'])}>
+        <svg>
+          <FlowingCanvasEdge id="e1" source="a" target="b" {...edgeParams} />
+        </svg>
+      </CanvasEdgeAppearanceProvider>,
+    );
+    expect(view.container.querySelector('[data-testid="edge-effect-overlay"]')).toBeNull();
+  });
 });

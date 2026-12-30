@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { applyNodeChanges as applyReactFlowNodeChanges } from '@xyflow/react';
 import type { GenerationBatchView } from './generation-batch-view';
 import type { AssetFlowNode, FlowEdge } from '../canvas-utils';
 import {
+  applyIndexedNodePositionChanges,
   projectDraggingEdges,
   reuseGenerationBatchViews,
   reuseNodeContentSnapshot,
@@ -66,6 +68,62 @@ const contentNode: AssetFlowNode = {
   position: { x: 0, y: 0 },
   data: { label: '内容', mediaType: 'image', mode: 'generate' },
 };
+
+describe('applyIndexedNodePositionChanges', () => {
+  it('只复制数组和变更节点，按顺序应用位置与 dragging 状态', () => {
+    const untouched = { ...contentNode, id: 'untouched' };
+    const moving = { ...contentNode, id: 'moving' };
+    const nodes = [untouched, moving];
+    const indexById = new Map([
+      ['untouched', 0],
+      ['moving', 1],
+    ]);
+    const changes = [
+      { id: 'moving', type: 'position' as const, position: { x: 100, y: 40 }, dragging: true },
+      { id: 'moving', type: 'position' as const, position: { x: 120, y: 60 }, dragging: false },
+    ];
+    const result = applyIndexedNodePositionChanges(nodes, changes, indexById);
+
+    expect(result.nodes).not.toBe(nodes);
+    expect(result.nodes).toEqual(applyReactFlowNodeChanges(changes, nodes));
+    expect(result.nodes[0]).toBe(untouched);
+    expect(result.nodes[1]).not.toBe(moving);
+    expect(result.nodes[1]).toMatchObject({ position: { x: 120, y: 60 }, dragging: false });
+    expect(moving).toEqual({ ...contentNode, id: 'moving' });
+    expect(result.indexById).toBe(indexById);
+  });
+
+  it('检测拓扑重排后的旧索引并重建，不写入原数组', () => {
+    const first = { ...contentNode, id: 'first' };
+    const second = { ...contentNode, id: 'second' };
+    const nodes = [second, first];
+    const staleIndex = new Map([
+      ['first', 0],
+      ['second', 1],
+    ]);
+    const result = applyIndexedNodePositionChanges(
+      nodes,
+      [{ id: 'first', type: 'position', position: { x: 5, y: 9 } }],
+      staleIndex,
+    );
+
+    expect(result.nodes[0]).toBe(second);
+    expect(result.nodes[1]).toMatchObject({ id: 'first', position: { x: 5, y: 9 } });
+    expect(first.position).toEqual({ x: 0, y: 0 });
+    expect(result.indexById.get('first')).toBe(1);
+  });
+
+  it('忽略已不存在的节点并复用原数组', () => {
+    const nodes = [{ ...contentNode, id: 'remaining' }];
+    const result = applyIndexedNodePositionChanges(
+      nodes,
+      [{ id: 'removed', type: 'position', position: { x: 5, y: 9 } }],
+      new Map([['removed', 0]]),
+    );
+    expect(result.nodes).toBe(nodes);
+    expect(result.indexById.get('remaining')).toBe(0);
+  });
+});
 
 describe('reuseNodeContentSnapshot', () => {
   it('位置、尺寸、拖动和选择态变化复用内容快照，但不修改实时节点', () => {

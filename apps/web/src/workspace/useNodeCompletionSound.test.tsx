@@ -41,6 +41,34 @@ afterEach(() => {
 });
 
 describe('useNodeCompletionSound', () => {
+  it('在空闲时预建上下文并把播放解锁留给真实交互', () => {
+    const { AudioContextMock, context } = installAudioMock();
+    let prewarm: (() => void) | undefined;
+    const cancelIdleCallback = vi.fn();
+    vi.stubGlobal(
+      'requestIdleCallback',
+      vi.fn((callback: IdleRequestCallback) => {
+        prewarm = () => callback({ didTimeout: false, timeRemaining: () => 20 });
+        return 17;
+      }),
+    );
+    vi.stubGlobal('cancelIdleCallback', cancelIdleCallback);
+    const { result, unmount } = renderHook(useNodeCompletionSound);
+
+    expect(AudioContextMock).not.toHaveBeenCalled();
+    expect(prewarm).toBeDefined();
+    prewarm!();
+    expect(AudioContextMock).toHaveBeenCalledTimes(1);
+    expect(context.resume).not.toHaveBeenCalled();
+
+    fireEvent.pointerUp(window);
+    result.current('idle-prewarmed');
+    expect(context.resume).toHaveBeenCalledTimes(1);
+    expect(context.createOscillator).toHaveBeenCalledTimes(1);
+    unmount();
+    expect(cancelIdleCallback).not.toHaveBeenCalled();
+  });
+
   it('用户交互后复用上下文，每个成功运行只播放一个短音', () => {
     const { AudioContextMock, context } = installAudioMock();
     const { result, rerender } = renderHook(useNodeCompletionSound);

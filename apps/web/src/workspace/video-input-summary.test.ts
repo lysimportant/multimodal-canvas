@@ -22,6 +22,10 @@ function edge(node: AssetFlowNode, role = 'referenceImage'): FlowEdge {
   };
 }
 
+function indexById<T extends { id: string }>(items: readonly T[]): ReadonlyMap<string, T> {
+  return new Map(items.map((item) => [item.id, item]));
+}
+
 describe('summarizeConnectedVideoInputs', () => {
   it('纯文字来源无需资产即可贡献提示词，不误报素材缺失', () => {
     const text = source('text');
@@ -32,7 +36,9 @@ describe('summarizeConnectedVideoInputs', () => {
       mode: 'source',
       prompt: '镜头从门口推进',
     };
-    const summary = summarizeConnectedVideoInputs('video', [text], [edge(text, 'prompt')]);
+    const summary = summarizeConnectedVideoInputs('video', indexById([text]), [
+      edge(text, 'prompt'),
+    ]);
     expect([...summary.counts]).toEqual([['prompt', 1]]);
     expect(summary.pending).toEqual([]);
   });
@@ -47,7 +53,7 @@ describe('summarizeConnectedVideoInputs', () => {
     const nodes = [...disabled, ...active];
     const summary = summarizeConnectedVideoInputs(
       'video',
-      nodes,
+      indexById(nodes),
       nodes.map((node) => edge(node)),
     );
     expect([...summary.counts]).toEqual([['referenceImage', 6]]);
@@ -60,9 +66,15 @@ describe('summarizeConnectedVideoInputs', () => {
     const historical = source('historical', 'same', 1);
     const summary = summarizeConnectedVideoInputs(
       'video',
-      [current, duplicate, historical],
+      indexById([historical, duplicate, current]),
       [edge(current), edge(duplicate), edge(historical), edge(current, 'firstFrame')],
     );
+    expect(summary.roles).toEqual([
+      'referenceImage',
+      'referenceImage',
+      'referenceImage',
+      'firstFrame',
+    ]);
     expect([...summary.counts]).toEqual([
       ['referenceImage', 2],
       ['firstFrame', 1],
@@ -81,7 +93,7 @@ describe('summarizeConnectedVideoInputs', () => {
     const nodes = [missing, ...unknown];
     const summary = summarizeConnectedVideoInputs(
       'video',
-      nodes,
+      indexById([...nodes].reverse()),
       nodes.map((node) => edge(node)),
     );
     expect(summary.counts.size).toBe(0);
@@ -116,9 +128,9 @@ describe('summarizeConnectedVideoInputs', () => {
     const nodes = [manual, same, archived];
     const summary = summarizeConnectedVideoInputs(
       'video',
-      nodes,
+      indexById(nodes),
       nodes.map((node) => edge(node)),
-      [catalog],
+      indexById([catalog]),
     );
     expect([...summary.counts]).toEqual([['referenceImage', 1]]);
     expect(summary.pending).toMatchObject([{ nodeId: 'archived', reason: '素材不可用' }]);
@@ -174,9 +186,9 @@ describe('summarizeConnectedVideoInputs', () => {
     ];
     const summary = summarizeConnectedVideoInputs(
       'video',
-      [manualUnversioned, generatedUnversioned],
+      indexById([manualUnversioned, generatedUnversioned]),
       [edge(manualUnversioned), edge(generatedUnversioned)],
-      catalog,
+      indexById(catalog),
     );
     expect([...summary.counts]).toEqual([['referenceImage', 1]]);
     expect(summary.pending).toEqual([
@@ -212,9 +224,9 @@ describe('summarizeConnectedVideoInputs', () => {
     };
     const summary = summarizeConnectedVideoInputs(
       'video',
-      [manualOffPage, ambiguousManual],
+      indexById([manualOffPage, ambiguousManual]),
       [edge(manualOffPage), edge(ambiguousManual)],
-      [],
+      undefined,
       [
         {
           id: 'ordered:connected:source:hall-node:hall-asset',

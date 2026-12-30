@@ -1,11 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { Connection } from '@xyflow/react';
 
 import {
   buildConnectedGenerateNodeConnection,
+  createCanvasConnectionPreviewSession,
   getConnectionDropCreateGroups,
   getConnectionDropNodePosition,
   needsVideoImageRoleChoice,
+  resolveCanvasConnectionPreview,
   resolveCanvasConnectionTargetHandle,
   resolveSelectionSourceConnection,
   validateCanvasConnection,
@@ -200,6 +202,72 @@ describe('canvas connection validation', () => {
       reason: 'duplicate',
     });
     expect(edges).toHaveLength(2);
+  });
+});
+
+describe('connection preview session', () => {
+  it('caches valid and rejected handles and shares the graph index between them', () => {
+    const nodes = [node('source', 'image'), node('target', 'video')];
+    const readSource = vi.fn(() => 'source');
+    const edges = [
+      {
+        ...edge('source', 'target', 'input:firstFrame'),
+        get source() {
+          return readSource();
+        },
+      },
+    ];
+    const hiddenIds = new Set<string>();
+    const first = connection('source', 'target', 'input:firstFrame');
+    const last = connection('source', 'target', 'input:lastFrame');
+    const resolve = createCanvasConnectionPreviewSession();
+
+    expect(resolve(first, nodes, edges, hiddenIds)).toBeUndefined();
+    expect(readSource).toHaveBeenCalled();
+    readSource.mockClear();
+    const result = resolve(last, nodes, edges, hiddenIds);
+    expect(result).toEqual(last);
+    expect(resolve(last, nodes, edges, hiddenIds)).toBe(result);
+    const movedNodes = nodes.map((node) => ({ ...node, position: { x: 20, y: 80 } }));
+    expect(resolve(last, movedNodes, edges, hiddenIds)).toBe(result);
+    expect(resolve(first, nodes, edges, hiddenIds)).toBeUndefined();
+    expect(readSource).not.toHaveBeenCalled();
+  });
+
+  it('matches full validation after graph, visibility and port updates', () => {
+    const source = node('source', 'image');
+    const video = node('target', 'video');
+    const nodes = [source, video, node('relay', 'video')];
+    const edges = [edge('source', 'target', 'input:firstFrame')];
+    const hiddenIds = new Set<string>();
+    const body = { ...connection('source', 'target'), targetHandle: null };
+    const resolve = createCanvasConnectionPreviewSession();
+
+    expect(resolve(body, nodes, edges, hiddenIds)?.targetHandle).toBe('input:lastFrame');
+
+    const updatedNodes = [
+      source,
+      { ...video, data: { ...video.data, videoMode: 'first_frame' as const } },
+    ];
+    const cycle = [edge('target', 'relay'), edge('relay', 'source')];
+    const snapshots: Array<[AssetFlowNode[], FlowEdge[], ReadonlySet<string>]> = [
+      [updatedNodes, edges, hiddenIds],
+      [updatedNodes, [], hiddenIds],
+      [nodes, edges, new Set(['target'])],
+      [[source, { ...video, hidden: true }], edges, hiddenIds],
+      [[source, { ...video, connectable: false }], edges, hiddenIds],
+      [nodes, cycle, hiddenIds],
+      [nodes, edges, hiddenIds],
+    ];
+    for (const [currentNodes, currentEdges, currentHiddenIds] of snapshots) {
+      for (const candidate of [body, connection('source', 'target', 'input:firstFrame')]) {
+        expect(resolve(candidate, currentNodes, currentEdges, currentHiddenIds)).toEqual(
+          resolveCanvasConnectionPreview(candidate, currentNodes, currentEdges, currentHiddenIds),
+        );
+      }
+    }
+    expect(resolve(body, nodes, cycle, hiddenIds)).toBeUndefined();
+    expect(resolve(body, nodes, edges, hiddenIds)?.targetHandle).toBe('input:lastFrame');
   });
 });
 

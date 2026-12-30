@@ -105,9 +105,19 @@ import './node-quick-editor-layout.css';
 import {
   mediaLabels,
   type ModelEntry,
+  type ModelMetrics1h,
   type ModelPricingSummary,
   type ModelSelection,
 } from './contracts';
+import {
+  RECOMMENDED_CATEGORY_LABEL,
+  classifyVideoModelCategory,
+  formatModelLatency,
+  formatModelSuccessRate,
+  modelSuccessRateTone,
+  resolveModelCategories,
+  sortCategoryLabels,
+} from './model-categories';
 
 /**
  * 模型目录声明的推理强度标识。
@@ -262,6 +272,9 @@ type MediaOption = {
 /** 可按模型来源分组的媒体选项。 */
 export type QuickOption = MediaOption & {
   groupLabel?: string;
+  categoryLabels?: string[];
+  modelDescription?: string;
+  metrics1h?: ModelMetrics1h;
   searchText?: string;
   filterGroup?: string;
   trailingLabel?: string;
@@ -1123,7 +1136,25 @@ export function NodeQuickEditor({
   const promptEditor = (
     <div className="node-quick-editor-field node-quick-editor-prompt">
       {videoUpscale && (
-        <p className="node-quick-editor-upscale-note">画面尺寸放大 2 倍，保留原音轨。</p>
+        <div className="node-quick-editor-upscale-panel">
+          <div className="node-quick-editor-upscale-head">
+            <div className="node-quick-editor-upscale-title">
+              <Sparkles size={15} aria-hidden="true" />
+              <strong>视频超分 · 2× 清晰度增强</strong>
+            </div>
+            <span
+              className={`node-quick-editor-upscale-status ${videoUpscaleInputIssue ? 'is-pending' : 'is-ready'}`}
+            >
+              {videoUpscaleInputIssue ? '待添加源视频' : '已就绪'}
+            </span>
+          </div>
+          <p className="node-quick-editor-upscale-note">画面尺寸放大 2 倍，保留原音轨。</p>
+          <div className="node-quick-editor-upscale-specs" aria-label="超分规格">
+            <span className="node-quick-editor-upscale-spec">无需提示词</span>
+            <span className="node-quick-editor-upscale-spec">保留原音轨</span>
+            <span className="node-quick-editor-upscale-spec">单视频 ≤ 200MB</span>
+          </div>
+        </div>
       )}
       <TextPromptEditor
         frequentMentionsProjectId={node.data.mediaType === 'video' ? projectId : undefined}
@@ -1178,9 +1209,13 @@ export function NodeQuickEditor({
         onResourceRemove={onResourceRemove}
       />
       {videoUpscaleInputIssue && (
-        <p className="node-quick-editor-parameter-issue" role="status">
-          {videoUpscaleInputIssue}
-        </p>
+        <div className="node-quick-editor-upscale-empty" role="status">
+          <p className="node-quick-editor-parameter-issue">{videoUpscaleInputIssue}</p>
+          <p className="node-quick-editor-upscale-steps">
+            支持 3 种方式：点击上方「上传 /
+            选库视频」、点击「点选画布视频」，或从任意视频节点拉线连入左侧端口。
+          </p>
+        </div>
       )}
       {!mediaSettingsOpen && <MidjourneyPersonalizationNotice notice={mjPersonalization} />}
     </div>
@@ -1705,7 +1740,11 @@ export function NodeQuickEditor({
 
   const controls = (
     <div className="node-quick-editor-controls">
-      {!videoUpscale && <span className="node-quick-editor-prompt-count">{promptCount} 字</span>}
+      {!videoUpscale ? (
+        <span className="node-quick-editor-prompt-count">{promptCount} 字</span>
+      ) : !videoUpscaleInputIssue ? (
+        <span className="node-quick-editor-prompt-count">已选源视频 · 点击右侧开始 2× 超分</span>
+      ) : null}
       <div className="node-quick-editor-run-group">
         {videoPrompt && (
           <>
@@ -1811,19 +1850,7 @@ export function NodeQuickEditor({
             {!videoUpscale && canForkNewNode(node) ? (
               <Tooltip
                 title={
-                  busy
-                    ? '生成中'
-                    : !enabled
-                      ? '节点已停用'
-                      : !currentModel
-                        ? '请先选择本人可用的分组模型'
-                        : generationCountIssue || durationIssue || mediaParameterIssue
-                          ? (generationCountIssue ?? durationIssue ?? mediaParameterIssue)
-                          : !hasPrompt
-                            ? '请先填写提示词'
-                            : mediaParameterIssue
-                              ? mediaParameterIssue
-                              : '把修改结果写到新节点'
+                  busy ? '生成中' : !enabled ? '节点已停用' : '创建关联的新节点草稿（不自动生成）'
                 }
                 placement="top"
               >
@@ -1832,15 +1859,7 @@ export function NodeQuickEditor({
                   className="button node-quick-editor-run node-quick-editor-run-new"
                   aria-label="新节点"
                   onClick={() => onRunNewNode?.()}
-                  disabled={
-                    busy ||
-                    !enabled ||
-                    !onRunNewNode ||
-                    !currentModel ||
-                    Boolean(generationCountIssue || durationIssue || mediaParameterIssue) ||
-                    !hasPrompt ||
-                    Boolean(mediaParameterIssue)
-                  }
+                  disabled={busy || !enabled || !onRunNewNode}
                 >
                   <GitFork size={16} aria-hidden="true" />
                   <span>新节点</span>
@@ -2745,6 +2764,8 @@ export function NodeParameterSelect({
   const priceUnit = useWorkspacePreferences((state) => state.canvasPriceUnit);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedGroup, setSelectedGroup] = useState('');
+  const [selectedCategory, setSelectedCategory] = useState('');
+  const [searchScopedCategory, setSearchScopedCategory] = useState('');
   const [selectOpen, setSelectOpen] = useState(false);
   const activeOptionRef = useRef<{ value: string; query: string; group: string } | null>(null);
   const [hoveredOptionValue, setHoveredOptionValue] = useState<string | undefined>(undefined);
@@ -2821,36 +2842,106 @@ export function NodeParameterSelect({
           option.label,
           option.searchText,
           option.description,
+          option.modelDescription,
           option.trailingLabel,
           option.groupLabel,
           option.filterGroup,
+          ...(option.categoryLabels ?? []),
         ]
           .filter(Boolean)
           .some((field) => field!.toLowerCase().includes(normalizedQuery)),
       )
     : groupFilteredEntries;
-  const grouped = visibleEntries.some((option) => option.groupLabel)
-    ? [...new Set(visibleEntries.map((option) => option.groupLabel))].flatMap<
-        NonNullable<SelectProps<string>['options']>[number]
-      >((group) =>
-        group
-          ? [
-              {
-                label: group,
-                options: visibleEntries.filter((option) => option.groupLabel === group),
-              },
-            ]
-          : visibleEntries.filter((option) => !option.groupLabel),
-      )
+  const isMasterDetail = optionLayout === 'two-column';
+  const ALL_RESULTS_CATEGORY = '__all__';
+  const optionCategories = (option: QuickOption): string[] =>
+    option.categoryLabels?.length ? option.categoryLabels : [option.groupLabel ?? '全部模型'];
+  const masterDetailCategories = (() => {
+    if (!isMasterDetail) return [] as Array<{ key: string; label: string; count: number }>;
+    const counts = new Map<string, number>();
+    for (const option of visibleEntries) {
+      for (const category of optionCategories(option)) {
+        counts.set(category, (counts.get(category) ?? 0) + 1);
+      }
+    }
+    const orderedLabels = sortCategoryLabels(counts.keys());
+    const tabs = orderedLabels.map((category) => ({
+      key: category,
+      label: category,
+      count: counts.get(category) ?? 0,
+    }));
+    if (normalizedQuery) {
+      return [
+        { key: ALL_RESULTS_CATEGORY, label: '全部结果', count: visibleEntries.length },
+        ...tabs,
+      ];
+    }
+    return tabs;
+  })();
+  const masterDetailCategoryKeys = masterDetailCategories.map((tab) => tab.key);
+  const selectedOptionCategories = selected
+    ? optionCategories(entries.find((option) => option.value === selected.value) ?? selected)
+    : [];
+  const defaultCategory = (() => {
+    if (!isMasterDetail || masterDetailCategories.length === 0) return '';
+    if (normalizedQuery) return ALL_RESULTS_CATEGORY;
+    if (
+      selectedOptionCategories.includes(RECOMMENDED_CATEGORY_LABEL) &&
+      masterDetailCategoryKeys.includes(RECOMMENDED_CATEGORY_LABEL)
+    ) {
+      return RECOMMENDED_CATEGORY_LABEL;
+    }
+    const SAVED_MISSING_CATEGORY = '已保存模型';
+    const firstSelectedCategory = selectedOptionCategories.find(
+      (category) =>
+        masterDetailCategoryKeys.includes(category) &&
+        (category !== SAVED_MISSING_CATEGORY || masterDetailCategoryKeys.length === 1),
+    );
+    const firstAvailableCategory =
+      masterDetailCategoryKeys.find((category) => category !== SAVED_MISSING_CATEGORY) ??
+      masterDetailCategories[0]!.key;
+    return firstSelectedCategory ?? firstAvailableCategory;
+  })();
+  const effectiveCategory = isMasterDetail
+    ? normalizedQuery
+      ? searchScopedCategory && masterDetailCategoryKeys.includes(searchScopedCategory)
+        ? searchScopedCategory
+        : ALL_RESULTS_CATEGORY
+      : selectedCategory && masterDetailCategoryKeys.includes(selectedCategory)
+        ? selectedCategory
+        : defaultCategory
+    : '';
+  const paneEntries = isMasterDetail
+    ? effectiveCategory === ALL_RESULTS_CATEGORY || !effectiveCategory
+      ? visibleEntries
+      : visibleEntries.filter((option) => optionCategories(option).includes(effectiveCategory))
     : visibleEntries;
+  const grouped = isMasterDetail
+    ? paneEntries
+    : visibleEntries.some((option) => option.groupLabel)
+      ? [...new Set(visibleEntries.map((option) => option.groupLabel))].flatMap<
+          NonNullable<SelectProps<string>['options']>[number]
+        >((group) =>
+          group
+            ? [
+                {
+                  label: group,
+                  options: visibleEntries.filter((option) => option.groupLabel === group),
+                },
+              ]
+            : visibleEntries.filter((option) => !option.groupLabel),
+        )
+      : visibleEntries;
   /** rc-select 锁定打开状态下的 flattenOptions；只重挂选项菜单，保留搜索框焦点。 */
-  const menuKey = JSON.stringify([normalizedQuery, effectiveGroup]);
+  const menuKey = JSON.stringify([normalizedQuery, effectiveGroup, effectiveCategory]);
   const selectOption = (nextValue: string) => {
     if (searchable) {
       setSearchQuery('');
       setSelectOpen(false);
     }
     if (groupFilterable) setSelectedGroup('');
+    setSelectedCategory('');
+    setSearchScopedCategory('');
     activeOptionRef.current = null;
     setHoveredOptionValue(undefined);
     onOpenChange?.(false);
@@ -2883,6 +2974,8 @@ export function NodeParameterSelect({
           if (!nextOpen) {
             if (searchable) setSearchQuery('');
             if (groupFilterable) setSelectedGroup('');
+            setSelectedCategory('');
+            setSearchScopedCategory('');
             activeOptionRef.current = null;
             setHoveredOptionValue(undefined);
           }
@@ -2897,6 +2990,7 @@ export function NodeParameterSelect({
           searchable && (normalizedQuery || effectiveGroup) ? '未找到匹配模型' : undefined
         }
         virtual={false}
+        listHeight={optionLayout === 'two-column' ? 360 : undefined}
         styles={{
           popup: { root: { pointerEvents: 'auto' } },
         }}
@@ -2935,7 +3029,10 @@ export function NodeParameterSelect({
                     aria-label={`搜索${label}`}
                     value={searchQuery}
                     placeholder={searchPlaceholder}
-                    onChange={(event) => setSearchQuery(event.currentTarget.value)}
+                    onChange={(event) => {
+                      setSearchQuery(event.currentTarget.value);
+                      setSearchScopedCategory('');
+                    }}
                     onKeyDown={(event) => {
                       if (isImeKeyboardEvent(event)) {
                         event.stopPropagation();
@@ -2946,6 +3043,8 @@ export function NodeParameterSelect({
                         event.stopPropagation();
                         setSearchQuery('');
                         if (groupFilterable) setSelectedGroup('');
+                        setSelectedCategory('');
+                        setSearchScopedCategory('');
                         activeOptionRef.current = null;
                         setHoveredOptionValue(undefined);
                         setSelectOpen(false);
@@ -2959,13 +3058,11 @@ export function NodeParameterSelect({
                         const nextOption =
                           activeOption?.query === normalizedQuery &&
                           activeOption.group === effectiveGroup
-                            ? visibleEntries.find(
+                            ? paneEntries.find(
                                 (option) => option.value === activeOption.value && !option.disabled,
                               )
                             : undefined;
-                        const firstAvailableOption = visibleEntries.find(
-                          (option) => !option.disabled,
-                        );
+                        const firstAvailableOption = paneEntries.find((option) => !option.disabled);
                         const option = nextOption ?? firstAvailableOption;
                         if (option) selectOption(option.value);
                         return;
@@ -2978,7 +3075,10 @@ export function NodeParameterSelect({
                       type="button"
                       className="node-parameter-search-clear"
                       aria-label="清空搜索"
-                      onClick={() => setSearchQuery('')}
+                      onClick={() => {
+                        setSearchQuery('');
+                        setSearchScopedCategory('');
+                      }}
                     >
                       <X size={12} aria-hidden="true" />
                     </button>
@@ -2996,6 +3096,8 @@ export function NodeParameterSelect({
                     }}
                     onChange={(event) => {
                       setSelectedGroup(event.currentTarget.value);
+                      setSelectedCategory('');
+                      setSearchScopedCategory('');
                       setHoveredOptionValue(undefined);
                     }}
                   >
@@ -3009,7 +3111,50 @@ export function NodeParameterSelect({
                 )}
               </div>
             )}
-            {searchable && isValidElement(menu) ? cloneElement(menu, { key: menuKey }) : menu}
+            {isMasterDetail && masterDetailCategories.length > 0 ? (
+              <div className="node-parameter-master-detail-body">
+                <div
+                  className="node-parameter-category-list"
+                  role="tablist"
+                  aria-label={`${label}分类`}
+                  onMouseDown={(event) => event.stopPropagation()}
+                >
+                  {masterDetailCategories.map((category) => {
+                    const active = category.key === effectiveCategory;
+                    return (
+                      <button
+                        key={category.key}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        className={['node-parameter-category-item', active ? 'is-active' : '']
+                          .filter(Boolean)
+                          .join(' ')}
+                        onMouseDown={(event) => {
+                          event.preventDefault();
+                          event.stopPropagation();
+                        }}
+                        onClick={() => {
+                          if (normalizedQuery) setSearchScopedCategory(category.key);
+                          else setSelectedCategory(category.key);
+                          setHoveredOptionValue(undefined);
+                        }}
+                      >
+                        <span className="node-parameter-category-label">{category.label}</span>
+                        <span className="node-parameter-category-count">{category.count}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="node-parameter-model-pane">
+                  {searchable && isValidElement(menu) ? cloneElement(menu, { key: menuKey }) : menu}
+                </div>
+              </div>
+            ) : searchable && isValidElement(menu) ? (
+              cloneElement(menu, { key: menuKey })
+            ) : (
+              menu
+            )}
             {hoveredOption && hoveredPricing && (
               <aside
                 className={['node-parameter-price-popover', popoverAlignLeft && 'is-align-left']
@@ -3039,6 +3184,25 @@ export function NodeParameterSelect({
                 {hoveredOption.trailingLabel && (
                   <div className="node-parameter-price-group">
                     所属分组：{hoveredOption.trailingLabel}
+                  </div>
+                )}
+                {hoveredOption.modelDescription && (
+                  <p className="node-parameter-price-note">{hoveredOption.modelDescription}</p>
+                )}
+                {hoveredOption.metrics1h && hoveredOption.metrics1h.requestCount > 0 && (
+                  <div className="node-parameter-price-tier">
+                    <span>近1小时 · {hoveredOption.metrics1h.requestCount}条</span>
+                    <strong
+                      className={[
+                        'node-parameter-metric-rate',
+                        modelSuccessRateTone(hoveredOption.metrics1h.successRate),
+                      ].join(' ')}
+                    >
+                      成功率 {formatModelSuccessRate(hoveredOption.metrics1h.successRate)}
+                      {hoveredOption.metrics1h.avgLatencyMs > 0
+                        ? ` · ${formatModelLatency(hoveredOption.metrics1h.avgLatencyMs)}`
+                        : ''}
+                    </strong>
                   </div>
                 )}
                 <div className="node-parameter-price-headline">
@@ -3093,13 +3257,38 @@ export function NodeParameterSelect({
                 {option.data.maintenance && (
                   <span className="node-parameter-maintenance-badge">维护中</span>
                 )}
+                {isMasterDetail &&
+                  option.data.trailingLabel &&
+                  option.data.trailingLabel !== effectiveCategory && (
+                    <span className="node-parameter-group-pill">{option.data.trailingLabel}</span>
+                  )}
               </span>
               {showOptionValue && option.data.value !== option.data.label && (
                 <small>
                   <code>{option.data.value}</code>
                 </small>
               )}
-              {option.data.description && <small>{option.data.description}</small>}
+              {(option.data.modelDescription ?? option.data.description) && (
+                <small className="node-parameter-option-desc">
+                  {option.data.modelDescription ?? option.data.description}
+                </small>
+              )}
+              {option.data.metrics1h && option.data.metrics1h.requestCount > 0 && (
+                <span className="node-parameter-option-metrics">
+                  <span>1h {option.data.metrics1h.requestCount}条</span>
+                  <span
+                    className={[
+                      'node-parameter-metric-rate',
+                      modelSuccessRateTone(option.data.metrics1h.successRate),
+                    ].join(' ')}
+                  >
+                    成功率 {formatModelSuccessRate(option.data.metrics1h.successRate)}
+                  </span>
+                  {option.data.metrics1h.avgLatencyMs > 0 && (
+                    <span>均耗时 {formatModelLatency(option.data.metrics1h.avgLatencyMs)}</span>
+                  )}
+                </span>
+              )}
             </span>
             {option.data.pricingSummary?.compact && (
               <span className="node-parameter-option-compact-price">
@@ -3689,6 +3878,8 @@ function buildModelOptions(
       value: currentValue,
       label: currentModel,
       description: currentCredentialId ? '已保存的分组身份' : '已保存模型',
+      groupLabel: '已保存模型',
+      categoryLabels: ['已保存模型'],
     });
   }
   const visibleModels = models.filter((model) => model.mediaTypes.includes(mediaType));
@@ -3702,18 +3893,22 @@ function buildModelOptions(
     });
   for (const model of recommendedModels) {
     const maintenance = isMaintenanceModel(model);
+    const categories = resolveModelCategories(model, mediaType);
     options.push({
       value: modelOptionValue({
         modelAlias: model.id,
         credentialId: model.credentialId,
       }),
       label: model.name,
-      searchText: model.id,
+      searchText: [model.id, model.description, ...categories].filter(Boolean).join(' '),
       trailingLabel: model.group ?? model.credentialLabel,
-      description: maintenance ? '维护中' : (model.group ?? model.credentialLabel),
-      groupLabel: '优先推荐',
+      modelDescription: model.description,
+      description: maintenance ? '维护中' : model.description,
+      groupLabel: RECOMMENDED_CATEGORY_LABEL,
+      categoryLabels: categories,
       filterGroup: model.group ?? model.credentialLabel ?? '未知分组',
       recommended: true,
+      ...(model.metrics1h ? { metrics1h: model.metrics1h } : {}),
       ...(maintenance ? { maintenance: true, disabled: true } : {}),
       ...(model.pricingSummary ? { pricingSummary: model.pricingSummary } : {}),
     });
@@ -3722,17 +3917,24 @@ function buildModelOptions(
   for (const group of groupModelsByCredential(regularModels)) {
     for (const model of group.models) {
       const maintenance = isMaintenanceModel(model);
+      const categories = resolveModelCategories(model, mediaType);
+      const primaryCategory =
+        mediaType === 'video' ? classifyVideoModelCategory(model) : group.label;
       options.push({
         value: modelOptionValue({
           modelAlias: model.id,
           credentialId: model.credentialId,
         }),
         label: model.name,
-        searchText: model.id,
+        searchText: [model.id, model.description, ...categories].filter(Boolean).join(' '),
         trailingLabel: model.group ?? model.credentialLabel,
-        groupLabel: group.label,
+        modelDescription: model.description,
+        description: maintenance ? '维护中' : model.description,
+        groupLabel: primaryCategory,
+        categoryLabels: categories,
         filterGroup: group.label,
-        ...(maintenance ? { maintenance: true, disabled: true, description: '维护中' } : {}),
+        ...(model.metrics1h ? { metrics1h: model.metrics1h } : {}),
+        ...(maintenance ? { maintenance: true, disabled: true } : {}),
         ...(model.pricingSummary ? { pricingSummary: model.pricingSummary } : {}),
       });
     }

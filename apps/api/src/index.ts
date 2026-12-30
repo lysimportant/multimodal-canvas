@@ -306,6 +306,32 @@ const outboxTimer =
       }, 5_000)
     : undefined;
 outboxTimer?.unref();
+/** 自动以只读 retrieveOnly 方式补捞丢失 Redis 队列的孤儿 PROCESSING 视频任务。 */
+let recoveringOrphans = false;
+const sweepOrphanRuns = () => {
+  if (!(runService instanceof BullMqRunService) || recoveringOrphans) return;
+  recoveringOrphans = true;
+  void runService
+    .recoverOrphanProcessingRuns()
+    .then((recovered) => {
+      if (recovered.length > 0) {
+        app.log.info(
+          { count: recovered.length, runIds: recovered },
+          '已自动只读恢复丢失队列的孤儿任务',
+        );
+      }
+    })
+    .catch(() => app.log.warn({ code: 'orphan_recovery_failed' }, '孤儿任务自动恢复本轮未完成'))
+    .finally(() => {
+      recoveringOrphans = false;
+    });
+};
+const orphanStartupTimer =
+  runService instanceof BullMqRunService ? setTimeout(sweepOrphanRuns, 10_000) : undefined;
+orphanStartupTimer?.unref();
+const orphanSweepTimer =
+  runService instanceof BullMqRunService ? setInterval(sweepOrphanRuns, 5 * 60_000) : undefined;
+orphanSweepTimer?.unref();
 /** 撤销已经本地落库，远端暂时不可用时由后台继续完成同一撤销。 */
 let revoking = false;
 const revocationTimer = setInterval(() => {
@@ -321,6 +347,8 @@ const revocationTimer = setInterval(() => {
 revocationTimer.unref();
 app.addHook('onClose', async () => {
   if (outboxTimer) clearInterval(outboxTimer);
+  if (orphanStartupTimer) clearTimeout(orphanStartupTimer);
+  if (orphanSweepTimer) clearInterval(orphanSweepTimer);
   clearInterval(revocationTimer);
   await uploadArchiver?.close();
 });

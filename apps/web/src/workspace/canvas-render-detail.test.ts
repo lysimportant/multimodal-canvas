@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { getNodeRenderDetail } from './canvas-render-detail';
+import { describe, expect, it, vi } from 'vitest';
+import { createCanvasPortQueue, getNodeRenderDetail } from './canvas-render-detail';
 
 /** 固定 PC 画布，单位为屏幕像素。 */
 const viewport = { transform: [0, 0, 1] as const, width: 1280, height: 720 };
@@ -7,6 +7,34 @@ const viewport = { transform: [0, 0, 1] as const, width: 1280, height: 720 };
 const node = { x: 100, y: 100, width: 220, height: 160 };
 
 describe('节点内容分级', () => {
+  it('同帧解码按画布合并端口测量，忽略已卸载及被替换的节点', () => {
+    vi.useFakeTimers();
+    try {
+      const flush = vi.fn();
+      const queue = createCanvasPortQueue(flush);
+      const first = document.createElement('div');
+      const second = document.createElement('div');
+      const obsolete = queue.schedule('a', first);
+      queue.schedule('a', second);
+      obsolete();
+      queue.schedule('b', first);
+      queue.schedule('removed', first)();
+      expect(flush).not.toHaveBeenCalled();
+      vi.advanceTimersToNextFrame();
+      expect(flush).toHaveBeenCalledExactlyOnceWith(
+        new Map([
+          ['a', { id: 'a', nodeElement: second, force: true }],
+          ['b', { id: 'b', nodeElement: first, force: true }],
+        ]),
+      );
+      queue.schedule('c', first);
+      queue.cancel();
+      vi.advanceTimersToNextFrame();
+      expect(flush).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it('视口内及预热边界显示内容，远处只留节点壳和端口', () => {
     expect(getNodeRenderDetail(viewport, node)).toBe('full');
     expect(getNodeRenderDetail(viewport, { ...node, x: 1500 })).toBe('full');

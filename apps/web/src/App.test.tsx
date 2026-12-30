@@ -1,3 +1,4 @@
+import { gunzipSync } from 'node:zlib';
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -65,6 +66,7 @@ vi.mock('./workspace/ResourcePanel', () => ({
 
 import { App } from './App';
 import * as auth from './auth-client';
+import * as commandPalette from './CommandPalette';
 import * as exports from './export-utils';
 import { readOperationLogs } from './operation-log';
 import { navigateApp } from './routing/router';
@@ -1874,6 +1876,92 @@ describe('App 外部画布同步与草稿保护', () => {
     );
     expect(view.canvas!.nodes[0].id).toBe('second-project-node');
   });
+
+  it('弱网连续多次断连后遇 409，仍从 pendingCanvasWrites 识别已落盘提交并保留全部新增节点', async () => {
+    await renderCanvas();
+    const api = fetchMock.getMockImplementation()!;
+    let patchCount = 0;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/canvas') && init?.method === 'PATCH') {
+        patchCount += 1;
+        const body = JSON.parse(String(init.body)) as CanvasDocument;
+        if (patchCount === 1) {
+          // 首次提交已在服务端落盘为 rev 2，但客户端收到网络中断。
+          canvas = { ...body, revision: 2 };
+          return Promise.reject(new TypeError('Failed to fetch'));
+        }
+        if (patchCount === 2 || patchCount === 3) {
+          return Promise.reject(new TypeError('Failed to fetch'));
+        }
+        if (body.revision !== canvas.revision) {
+          return Promise.resolve(json({ revision: canvas.revision }, 409));
+        }
+        canvas = { ...body, revision: canvas.revision + 1 };
+        return Promise.resolve(json({ canvas }));
+      }
+      return api(input, init);
+    });
+
+    vi.useFakeTimers();
+    try {
+      const addNode = (id: string) =>
+        act(() => view.canvas!.onNodesChange([{ type: 'add', item: emptyNode(id) }]));
+
+      addNode('added-node-1');
+      await act(async () => vi.advanceTimersByTimeAsync(400));
+      expect(patchCount).toBe(1);
+
+      addNode('added-node-2');
+      await act(async () => vi.advanceTimersByTimeAsync(400));
+      expect(patchCount).toBe(2);
+
+      addNode('added-node-3');
+      await act(async () => vi.advanceTimersByTimeAsync(400));
+      expect(patchCount).toBe(3);
+
+      addNode('added-node-4');
+      await act(async () => vi.advanceTimersByTimeAsync(400));
+      expect(patchCount).toBe(4);
+
+      // 409 同步识别 rev 2 来自 pendingCanvasWrites 后，按 rev 2 自动重存全部节点。
+      await act(async () => vi.advanceTimersByTimeAsync(600));
+      expect(patchCount).toBe(5);
+      expect(canvas.revision).toBe(3);
+      const savedIds = canvas.nodes.map((node) => node.id);
+      expect(savedIds).toEqual(
+        expect.arrayContaining(['added-node-1', 'added-node-2', 'added-node-3', 'added-node-4']),
+      );
+      expect(screen.getByRole('status', { name: '已保存到项目' })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('大画布 PATCH 自动启用 gzip 压缩且解压内容与文档一致', async () => {
+    await renderCanvas();
+    const api = fetchMock.getMockImplementation()!;
+    let capturedEncoding: string | null = null;
+    let capturedBody: BodyInit | null | undefined;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/canvas') && init?.method === 'PATCH') {
+        const headers = new Headers(init.headers);
+        capturedEncoding = headers.get('content-encoding');
+        capturedBody = init.body;
+        return Promise.resolve(json({ canvas: { ...canvas, revision: canvas.revision + 1 } }));
+      }
+      return api(input, init);
+    });
+
+    const largePrompt = 'A'.repeat(20_000);
+    fillNode('empty-one', largePrompt);
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+
+    await waitFor(() => expect(capturedBody).toBeTruthy());
+    expect(capturedEncoding).toBe('gzip');
+    const rawBytes = new Uint8Array(await new Response(capturedBody).arrayBuffer());
+    const decoded = JSON.parse(gunzipSync(rawBytes).toString('utf8')) as CanvasDocument;
+    expect(decoded.nodes.find((node) => node.id === 'empty-one')?.data.prompt).toBe(largePrompt);
+  });
 });
 
 describe('App 资源抽屉集成', () => {
@@ -2768,7 +2856,7 @@ describe('App 组件库迁移', () => {
     const requests = entries.filter(
       (entry) => entry.action === '请求已发出' && entry.path === '/v1/nodes/a/runs',
     );
-    expect(attempts).toHaveLength(3);
+    expect(attempts).toHaveLength(2);
     expect(requests).toHaveLength(1);
     expect(attempts.some((entry) => entry.operationId === requests[0]?.operationId)).toBe(true);
     expect(view.canvas!.busyNodeIds).toEqual(new Set(['a']));
@@ -2837,6 +2925,49 @@ describe('App 组件库迁移', () => {
         .resolve(json({ run: { ...pending.runs.get('a'), status: 'succeeded', progress: 100 } })),
     );
     await waitFor(() => expect(view.canvas!.busyNodeIds?.size).toBe(0));
+  });
+
+  it('命令面板打开时才构造命令，重新打开可搜索并选中更新后的节点', async () => {
+    const renderPalette = vi.spyOn(commandPalette, 'CommandPalette');
+    await renderCanvas();
+    expect(renderPalette.mock.lastCall?.[0]).toMatchObject({ open: false, commands: [] });
+
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    const dialog = screen.getByRole('dialog', { name: '命令面板' });
+    const search = within(dialog).getByRole('searchbox');
+    await waitFor(() => expect(search).toHaveFocus());
+    fireEvent.change(search, { target: { value: 'empty-one' } });
+    expect(within(dialog).getByRole('option', { name: /empty-one/ })).toBeVisible();
+    fireEvent.click(within(dialog).getByRole('button', { name: '清空搜索' }));
+    expect(search).toHaveValue('');
+    fireEvent.change(search, { target: { value: 'empty-one' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '关闭命令面板' }));
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+
+    const node = view.canvas!.nodes.find((item) => item.id === 'empty-one')!;
+    act(() =>
+      view.canvas!.onNodesChange([
+        {
+          type: 'replace',
+          id: node.id,
+          item: { ...node, data: { ...node.data, label: '更新节点' } },
+        },
+      ]),
+    );
+    expect(renderPalette.mock.lastCall?.[0]).toMatchObject({ open: false, commands: [] });
+
+    fireEvent.keyDown(window, { key: 'e', ctrlKey: true });
+    const reopened = within(screen.getByRole('dialog', { name: '命令面板' }));
+    const reopenedSearch = reopened.getByRole('searchbox');
+    await waitFor(() => expect(reopenedSearch).toHaveFocus());
+    expect(reopenedSearch).toHaveValue('');
+    expect(reopened.queryByRole('option', { name: /empty-one/ })).not.toBeInTheDocument();
+    fireEvent.change(reopenedSearch, { target: { value: '更新节点' } });
+    const option = reopened.getByRole('option', { name: /更新节点/ });
+    expect(reopenedSearch).toHaveAttribute('aria-activedescendant', option.id);
+    fireEvent.keyDown(reopenedSearch, { key: 'Enter' });
+    await waitFor(() => expect(view.canvas!.selectedNode?.id).toBe(node.id));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '命令面板' })).toBeNull());
   });
 
   it.each(['queued', 'preparing', 'running', 'processing', 'cancel_requested'] as const)(
@@ -5016,7 +5147,7 @@ describe('App 节点参数提交', () => {
   });
 
   it.each(['sameNode', 'newNode'] as const)(
-    '未知音色在 %s 入口允许提交且保留历史值',
+    '未知音色在 %s 入口保留历史值（新节点仅建草稿不提交）',
     async (target) => {
       const node: CanvasDocument['nodes'][number] = {
         ...emptyNode('image-node'),
@@ -5038,19 +5169,25 @@ describe('App 节点参数提交', () => {
       const requests = fetchMock.mock.calls.filter(
         ([url, init]) => init?.method === 'POST' && /\/v1\/nodes\/[^/]+\/runs$/.test(String(url)),
       );
-      expect(requests).toHaveLength(1);
-      const [url, init] = requests[0]!;
-      if (target === 'sameNode') expect(String(url)).toContain(`/v1/nodes/${node.id}/runs`);
-      else expect(String(url)).not.toContain(`/v1/nodes/${node.id}/runs`);
-      expect(JSON.parse(String(init?.body))).toMatchObject({
-        projectId: project.id,
-        modelAlias: 'test-tts',
-        parameters: {
-          voice: 'custom voice',
-          response_format: 'wav',
-          prompt: 'Read the sample.',
-        },
-      });
+      if (target === 'sameNode') {
+        expect(requests).toHaveLength(1);
+        const [url, init] = requests[0]!;
+        expect(String(url)).toContain(`/v1/nodes/${node.id}/runs`);
+        expect(JSON.parse(String(init?.body))).toMatchObject({
+          projectId: project.id,
+          modelAlias: 'test-tts',
+          parameters: {
+            voice: 'custom voice',
+            response_format: 'wav',
+            prompt: 'Read the sample.',
+          },
+        });
+      } else {
+        expect(requests).toHaveLength(0);
+        const child = view.canvas!.nodes.find((entry) => entry.id !== node.id);
+        expect(child?.data.parameters).toEqual(node.data.parameters);
+        expect(child?.data.prompt).toBe('Read the sample.');
+      }
       expect(view.canvas!.nodes).toHaveLength(target === 'sameNode' ? 1 : 2);
       expect(view.canvas!.nodes.find((entry) => entry.id === node.id)?.data.parameters).toEqual(
         node.data.parameters,
@@ -5059,7 +5196,7 @@ describe('App 节点参数提交', () => {
   );
 
   it.each(['sameNode', 'newNode'] as const)(
-    '图片尺寸参数冲突时 %s 入口仍允许提交并保留原值',
+    '图片尺寸参数冲突时 %s 入口保留原值（新节点仅建草稿不提交）',
     async (target) => {
       const node = imageNode('image-node', 'image-model');
       node.data = {
@@ -5075,12 +5212,19 @@ describe('App 节点参数提交', () => {
       const requests = fetchMock.mock.calls.filter(
         ([url, init]) => init?.method === 'POST' && /\/v1\/nodes\/[^/]+\/runs$/.test(String(url)),
       );
-      expect(requests).toHaveLength(1);
-      expect(JSON.parse(String(requests[0]![1]!.body))).toMatchObject({
-        projectId: project.id,
-        modelAlias: 'image-model',
-        parameters: { size: '1024x1024', prompt: 'Change the lighting.' },
-      });
+      if (target === 'sameNode') {
+        expect(requests).toHaveLength(1);
+        expect(JSON.parse(String(requests[0]![1]!.body))).toMatchObject({
+          projectId: project.id,
+          modelAlias: 'image-model',
+          parameters: { size: '1024x1024', prompt: 'Change the lighting.' },
+        });
+      } else {
+        expect(requests).toHaveLength(0);
+        const child = view.canvas!.nodes.find((entry) => entry.id !== node.id);
+        expect(child?.data.parameters).toEqual({ size: '1024x1024' });
+        expect(child?.data.prompt).toBe('Change the lighting.');
+      }
       expect(view.canvas!.nodes).toHaveLength(target === 'sameNode' ? 1 : 2);
       expect(view.canvas!.nodes.find((entry) => entry.id === node.id)?.data.parameters).toEqual(
         node.data.parameters,
@@ -5089,7 +5233,7 @@ describe('App 节点参数提交', () => {
   );
 
   it.each(['sameNode', 'newNode'] as const)(
-    '未知图片模型的尺寸在 %s 入口允许提交并保留原值',
+    '未知图片模型的尺寸在 %s 入口保留原值（新节点仅建草稿不提交）',
     async (target) => {
       const node = imageNode('image-node', 'gpt-image-2.5-sunburst');
       node.data = {
@@ -5105,12 +5249,19 @@ describe('App 节点参数提交', () => {
       const requests = fetchMock.mock.calls.filter(
         ([url, init]) => init?.method === 'POST' && /\/v1\/nodes\/[^/]+\/runs$/.test(String(url)),
       );
-      expect(requests).toHaveLength(1);
-      expect(JSON.parse(String(requests[0]![1]!.body))).toMatchObject({
-        projectId: project.id,
-        modelAlias: 'gpt-image-2.5-sunburst',
-        parameters: { size: '3840x3840', prompt: 'Change the lighting.' },
-      });
+      if (target === 'sameNode') {
+        expect(requests).toHaveLength(1);
+        expect(JSON.parse(String(requests[0]![1]!.body))).toMatchObject({
+          projectId: project.id,
+          modelAlias: 'gpt-image-2.5-sunburst',
+          parameters: { size: '3840x3840', prompt: 'Change the lighting.' },
+        });
+      } else {
+        expect(requests).toHaveLength(0);
+        const child = view.canvas!.nodes.find((entry) => entry.id !== node.id);
+        expect(child?.data.parameters).toEqual({ size: '3840x3840' });
+        expect(child?.data.prompt).toBe('Change the lighting.');
+      }
       expect(view.canvas!.nodes).toHaveLength(target === 'sameNode' ? 1 : 2);
       expect(view.canvas!.nodes.find((entry) => entry.id === node.id)?.data.parameters).toEqual(
         node.data.parameters,
@@ -5264,13 +5415,15 @@ describe('App 节点参数提交', () => {
     expect(child!.data.modelAlias).toBe('exact-image-model');
     expect(child!.data.credentialId).toBe('synthetic-image-credential');
     expect(child!.data.parameters).toEqual({ size: '2160x3840', providerOption: 'preserved' });
-    expect(canvas.nodes.find((candidate) => candidate.id === node.id)?.position).toEqual({
-      x: 720,
-      y: 480,
-    });
-    expect(canvas.nodes.find((candidate) => candidate.id === child!.id)).toMatchObject({
-      position: child!.position,
-      data: { parameters: child!.data.parameters },
+    await waitFor(() => {
+      expect(canvas.nodes.find((candidate) => candidate.id === node.id)?.position).toEqual({
+        x: 720,
+        y: 480,
+      });
+      expect(canvas.nodes.find((candidate) => candidate.id === child!.id)).toMatchObject({
+        position: child!.position,
+        data: { parameters: child!.data.parameters },
+      });
     });
     expect(
       resolveImageOutputParameters(child!.data.parameters ?? {}, child!.data.modelAlias),
@@ -5281,18 +5434,8 @@ describe('App 节点参数提交', () => {
         size: '2160x3840',
       }),
     );
-    expect(submitted).toHaveLength(1);
-    expect(submitted[0]!.nodeId).toBe(child!.id);
-    expect(submitted[0]!.body).toEqual({
-      projectId: project.id,
-      modelAlias: 'exact-image-model',
-      credentialId: 'synthetic-image-credential',
-      parameters: {
-        size: '2160x3840',
-        providerOption: 'preserved',
-        prompt: 'Change the lighting.',
-      },
-    });
+    expect(submitted).toHaveLength(0);
+    expect(child!.data.prompt).toBe('Change the lighting.');
   });
 
   it.each([undefined, 'low'] as const)(
@@ -6104,6 +6247,32 @@ describe('App 运行受理后的结果解绑', () => {
     });
   });
 
+  it('首屏和事件流都订阅节点最新状态，合批时隔离坏消息和其他项目并忽略迟到的成功', async () => {
+    await renderCanvas(0);
+    await waitFor(() => expect(view.canvas!.nodes[0]?.data.runId).toBe('run-old-succeeded'));
+    const restore = fetchMock.mock.calls.find(([input]) =>
+      String(input).endsWith(`/v1/projects/${project.id}/runs`),
+    );
+    expect(new Headers(restore?.[1]?.headers).get('X-Canvas-Run-View')).toBe('latest');
+    const options = vi.mocked(auth.openAuthEventStream).mock.calls.at(-1)?.[3];
+    expect(options?.runView).toBe('latest');
+    expect(options?.onRunBatch).toBeTypeOf('function');
+    act(() =>
+      options!.onRunBatch!([
+        JSON.stringify(acceptedRun()),
+        '{',
+        JSON.stringify(acceptedRun('failed', '2026-09-26T00:00:03.000Z')),
+        JSON.stringify({
+          ...acceptedRun('running', '2026-09-26T00:00:04.000Z'),
+          projectId: 'other',
+        }),
+        JSON.stringify(oldSucceededRun()),
+      ]),
+    );
+    expect(view.canvas!.nodes[0]?.data).toMatchObject({ runId: 'run-new', runStatus: 'failed' });
+    expect(view.canvas!.nodes[0]?.data.resultAsset).toBeUndefined();
+  });
+
   it('迟到的旧成功运行事件不能重新挂回旧结果', async () => {
     const emit = captureRunEvents();
     await renderCanvas(0);
@@ -6182,5 +6351,131 @@ describe('App 运行受理后的结果解绑', () => {
       expect(child?.data.stale).toBe(true);
       expect(child?.data.resultAsset).toBeUndefined();
     });
+  });
+});
+
+describe('复制节点与分叉分组凭据保留', () => {
+  it('复制视频生成节点 32 连续递增为 33、34，保留原分组 credentialId 并可直接提交生成', async () => {
+    const source: CanvasDocument['nodes'][number] = {
+      ...videoNode('video-32', 'seedance-2.5-official'),
+      data: {
+        ...videoNode('video-32', 'seedance-2.5-official').data,
+        label: '视频生成节点 32',
+        credentialId: 'cred-a',
+        prompt: '原镜头提示词',
+        assetId: 'asset-video-32',
+        contentUrl: '/v1/assets/asset-video-32/content',
+      },
+    };
+    canvas = { revision: 1, nodes: [source], edges: [] };
+    const baseApi = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+        'http://localhost:3000',
+      );
+      if (url.pathname === '/v1/models') {
+        return json({
+          models: [
+            {
+              id: 'seedance-2.5-official',
+              name: 'seedance-2.5-official',
+              mediaTypes: ['video'],
+              credentialId: 'cred-a',
+              group: '视频分组A',
+            },
+            {
+              id: 'seedance-2.5-official',
+              name: 'seedance-2.5-official',
+              mediaTypes: ['video'],
+              credentialId: 'cred-b',
+              group: '视频分组B',
+            },
+          ],
+        });
+      }
+      return baseApi(input, init);
+    });
+    await renderCanvas(0);
+    await waitFor(() => expect(view.canvas!.nodes).toHaveLength(1));
+
+    act(() => {
+      view.canvas!.onDuplicateNode!('video-32');
+      view.canvas!.onDuplicateNode!('video-32');
+    });
+
+    await waitFor(() => expect(view.canvas!.nodes).toHaveLength(3));
+    const copied33 = view.canvas!.nodes.find((node) => node.data.label === '视频生成节点 33');
+    const copied34 = view.canvas!.nodes.find((node) => node.data.label === '视频生成节点 34');
+    expect(copied33?.data.credentialId).toBe('cred-a');
+    expect(copied34?.data.credentialId).toBe('cred-a');
+
+    await act(async () => view.canvas!.onRunNode(copied33!, 'sameNode'));
+    const runPost = fetchMock.mock.calls.find(
+      ([url, init]) =>
+        init?.method === 'POST' && String(url).includes(`/v1/nodes/${copied33!.id}/runs`),
+    );
+    expect(runPost).toBeDefined();
+    expect(JSON.parse(String(runPost![1]!.body))).toMatchObject({
+      modelAlias: 'seedance-2.5-official',
+      credentialId: 'cred-a',
+    });
+  });
+
+  it('历史节点缺少 credentialId 时，分叉新节点在目录唯一匹配下自动补齐分组凭据', async () => {
+    const legacy: CanvasDocument['nodes'][number] = {
+      ...videoNode('legacy-video', 'unique-video'),
+      data: {
+        ...videoNode('legacy-video', 'unique-video').data,
+        label: '视频生成节点 10',
+        prompt: '旧节点提示词',
+        assetId: 'asset-legacy-video',
+        contentUrl: '/v1/assets/asset-legacy-video/content',
+      },
+    };
+    canvas = { revision: 1, nodes: [legacy], edges: [] };
+    projectRuns = [
+      videoRunRecord({
+        id: 'run-legacy-video',
+        targetNodeId: 'legacy-video',
+        modelAlias: 'unique-video',
+        status: 'succeeded',
+        error: undefined,
+      }),
+    ];
+    const baseApi = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+        'http://localhost:3000',
+      );
+      if (url.pathname === '/v1/models') {
+        return json({
+          models: [
+            {
+              id: 'unique-video',
+              name: 'unique-video',
+              mediaTypes: ['video'],
+              credentialId: 'cred-unique',
+              group: '唯一视频分组',
+            },
+          ],
+        });
+      }
+      return baseApi(input, init);
+    });
+    await renderCanvas(0);
+    await waitFor(() =>
+      expect(view.canvas!.nodes.find((node) => node.id === 'legacy-video')).toBeDefined(),
+    );
+    await act(async () =>
+      view.canvas!.onRunNode(
+        view.canvas!.nodes.find((node) => node.id === 'legacy-video')!,
+        'newNode',
+      ),
+    );
+    const child = view.canvas!.nodes.find((node) => node.id !== 'legacy-video');
+    expect(child?.data.modelAlias).toBe('unique-video');
+    expect(child?.data.credentialId).toBe('cred-unique');
   });
 });

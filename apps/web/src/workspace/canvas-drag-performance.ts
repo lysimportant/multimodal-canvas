@@ -1,6 +1,52 @@
 import type { AssetFlowNode, FlowEdge } from '../canvas-utils';
 import type { GenerationBatchView } from './generation-batch-view';
 
+export type CanvasNodePositionChange = {
+  id: string;
+  type: 'position';
+  position?: { x: number; y: number };
+  dragging?: boolean;
+};
+
+/**
+ * 应用拖动帧的位置变化。复用稳定 ID 索引，并以原生浅复制替代逐节点 applyChanges 循环。
+ * 拓扑可能被其他画布操作改变，命中索引前仍核对节点 ID，不匹配时重建索引。
+ */
+export function applyIndexedNodePositionChanges<
+  T extends { id: string; position: { x: number; y: number }; dragging?: boolean },
+>(
+  nodes: T[],
+  changes: readonly CanvasNodePositionChange[],
+  previousIndexById: Map<string, number> | null,
+): { nodes: T[]; indexById: Map<string, number> } {
+  const indexById = previousIndexById ?? new Map<string, number>();
+  const rebuildIndex = () => {
+    indexById.clear();
+    nodes.forEach((node, index) => indexById.set(node.id, index));
+  };
+  if (!previousIndexById) rebuildIndex();
+
+  const nextNodes = nodes.slice();
+  const copiedIndexes = new Set<number>();
+  for (const change of changes) {
+    let index = indexById.get(change.id);
+    if (index === undefined || nodes[index]?.id !== change.id) {
+      rebuildIndex();
+      index = indexById.get(change.id);
+    }
+    if (index === undefined) continue;
+
+    if (!copiedIndexes.has(index)) {
+      nextNodes[index] = { ...nodes[index]! };
+      copiedIndexes.add(index);
+    }
+    const node = nextNodes[index]!;
+    if (change.position !== undefined) node.position = change.position;
+    if (change.dragging !== undefined) node.dragging = change.dragging;
+  }
+  return { nodes: copiedIndexes.size > 0 ? nextNodes : nodes, indexById };
+}
+
 /**
  * 暂隐拖动节点的相邻连线，停止路径与特效渲染，但保留 React Flow 的连接关系。
  * @param edges 真实连线，不修改其属性、端口、顺序或已有隐藏状态。

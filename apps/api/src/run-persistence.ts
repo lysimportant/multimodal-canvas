@@ -124,7 +124,10 @@ export interface RequestPromptStore {
   ): Promise<RequestPromptRecord | undefined>;
 }
 
-type PersistenceClient = Pick<PrismaClient, 'run' | 'providerJob' | 'runRequestPrompt'>;
+type PersistenceClient = Pick<
+  PrismaClient,
+  'run' | 'providerJob' | 'runRequestPrompt' | '$queryRaw'
+>;
 
 /**
  * Minimal persistence boundary for provider jobs and run records.
@@ -137,9 +140,12 @@ export class PrismaRunPersistence {
   constructor(private readonly prisma: PersistenceClient) {}
 
   /** Restore one durable run when its BullMQ job has already expired. */
-  async getRun(externalRunId: string): Promise<RunRecord | undefined> {
+  async getRun(externalRunId: string, projectId?: string): Promise<RunRecord | undefined> {
     const row = await this.prisma.run.findUnique({
-      where: { id: databaseRunId(externalRunId) },
+      where: {
+        id: databaseRunId(externalRunId),
+        ...(projectId === undefined ? {} : { projectId: requireUuid(projectId, 'projectId') }),
+      },
       include: { providerJobs: { orderBy: { updatedAt: 'desc' }, take: 1 } },
     });
     return row ? persistedRunToRecord(row, externalRunId) : undefined;
@@ -183,6 +189,49 @@ export class PrismaRunPersistence {
       const record = persistedRunToRecord(row);
       return record ? [record] : [];
     });
+  }
+
+  /** 读取每个节点最新的持久化候选。同时间、同 attempt 的候选留给调用方按外部 ID 比较。 */
+  async listLatestRunCandidatesByProject(
+    projectId: string,
+    queueRunIds: readonly string[],
+  ): Promise<RunRecord[] | undefined> {
+    projectId = requireUuid(projectId, 'projectId');
+    // 队列副本使用自己的创建时间排序，必须在库内排序前排除对应的持久化副本。
+    const candidates = await this.prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT ranked.id
+      FROM (
+        SELECT r.id, DENSE_RANK() OVER (
+          PARTITION BY r.snapshot->>'targetNodeId'
+          ORDER BY r."createdAt" DESC, r.attempt DESC
+        ) AS candidate_rank
+        FROM "runs" AS r
+        WHERE r."projectId" = ${projectId}::uuid
+          AND r.snapshot->>'projectId' = ${projectId}
+          AND jsonb_typeof(r.snapshot->'targetNodeId') = 'string'
+          AND r.snapshot->>'targetNodeId' <> ''
+          AND NOT (r.snapshot ? 'reversePrompt' OR r.snapshot ? 'promptOptimization')
+          AND r.id NOT IN (
+            SELECT value::uuid FROM jsonb_array_elements_text(${JSON.stringify(queueRunIds)}::jsonb)
+          )
+      ) AS ranked
+      WHERE ranked.candidate_rank = 1
+    `;
+    if (candidates.length === 0) return [];
+
+    const rows = await this.prisma.run.findMany({
+      where: { projectId, id: { in: candidates.map(({ id }) => id) } },
+      include: { providerJobs: { orderBy: { updatedAt: 'desc' }, take: 1 } },
+    });
+    // 候选被并发移除或历史快照无法还原时，让调用方重新读取旧列表以找到下一条有效记录。
+    if (rows.length !== candidates.length) return undefined;
+    const records: RunRecord[] = [];
+    for (const row of rows) {
+      const record = persistedRunToRecord(row);
+      if (!record) return undefined;
+      records.push(record);
+    }
+    return records;
   }
 
   /**

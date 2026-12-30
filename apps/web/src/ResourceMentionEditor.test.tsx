@@ -2878,4 +2878,50 @@ describe('ResourceMentionEditor', () => {
     expect(screen.queryByText('优先匹配')).not.toBeInTheDocument();
     expect(screen.getAllByRole('option')[0]).toHaveAccessibleName(/晨曦.*v1/);
   });
+
+  it('搜索分组顺序为：优先匹配 → 节点资源 → 常用 → 画布资源', async () => {
+    const user = userEvent.setup();
+    const { persistAuthSession, clearAuthSession } = await import('./auth-client');
+    const { mentionUsageKey, recordMentionUsage } = await import('./resource-mention-usage');
+    persistAuthSession({
+      user: {
+        id: 'user-order',
+        email: 'order@example.com',
+        role: 'user',
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+    });
+    const usageKey = mentionUsageKey('user-order', 'proj-order');
+    recordMentionUsage(usageKey, JSON.stringify(['freq-item', 1]));
+    try {
+      render(
+        <ResourceMentionEditor
+          nodeId="section-order-test"
+          ariaLabel="提示词"
+          frequentMentionsProjectId="proj-order"
+          connectedAssets={[
+            { id: 'node-item', name: '节点项', mediaType: 'image', assetVersion: 1 },
+          ]}
+          canvasAssets={[{ id: 'canvas-item', name: '画布项', mediaType: 'image', assetVersion: 1 }]}
+          assets={[
+            { ...imageAsset, id: 'match-item', name: '匹配项', latestVersion: 1 },
+            { ...imageAsset, id: 'freq-item', name: '常用项', latestVersion: 1 },
+          ]}
+        />,
+      );
+      await user.type(screen.getByRole('textbox', { name: '提示词' }), '匹配项 @');
+      const headers = [...document.querySelectorAll('.resource-mention-group-label')].map((el) =>
+        el.textContent?.trim(),
+      );
+      expect(headers.slice(0, 4)).toEqual(['优先匹配', '节点资源', '常用', '画布资源']);
+      const options = screen.getAllByRole('option');
+      expect(options[0]).toHaveAccessibleName(/匹配项/);
+      expect(options[1]).toHaveAccessibleName(/节点项/);
+      expect(options[2]).toHaveAccessibleName(/常用项/);
+      expect(options[3]).toHaveAccessibleName(/画布项/);
+    } finally {
+      window.localStorage.removeItem(usageKey);
+      clearAuthSession();
+    }
+  });
 });

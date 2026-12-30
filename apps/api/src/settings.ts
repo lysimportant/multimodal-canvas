@@ -27,10 +27,19 @@ export type AiCredentialSummary = {
   defaultModels?: Partial<Record<MediaType, string | ModelSelection>>;
 };
 
+/** New API 最近 1 小时的模型运行统计快照。 */
+export type ModelMetrics1h = {
+  windowHours: number;
+  requestCount: number;
+  successRate: number;
+  avgLatencyMs: number;
+};
+
 /** 规范化后的模型目录条目；同名模型可通过 credentialId/group 保持独立。 */
 export type ModelCatalogEntry = {
   id: string;
   name: string;
+  description?: string;
   mediaTypes: MediaType[];
   credentialId?: string;
   provider?: 'newapi' | 'globalstore';
@@ -45,6 +54,7 @@ export type ModelCatalogEntry = {
   recommended?: boolean;
   recommendedOrder?: number;
   maintenance?: boolean;
+  metrics1h?: ModelMetrics1h;
   pricingSummary?: {
     billingMode: string;
     headline: string;

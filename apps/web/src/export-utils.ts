@@ -62,6 +62,39 @@ export async function fetchProjectExport(
   };
 }
 
+/** Resolves the browser save filename using node naming or site branding rules. */
+export function resolveExportFilename(
+  filename: string,
+  mime: string,
+  node?: NodeDownloadContext,
+  fallbackMime?: string,
+): string {
+  return node
+    ? nodeDownloadFilename(filename, mime, node, fallbackMime)
+    : brandDownloadFilename(sanitizeDownloadFilename(filename, 'export'));
+}
+
+/** Triggers a native browser download for a signed attachment URL without loading bytes into JS. */
+export function triggerBrowserDownloadUrl(
+  url: string,
+  filename: string,
+  environment: DownloadEnvironment = {},
+): void {
+  const documentRef =
+    environment.documentRef ?? (typeof document !== 'undefined' ? document : undefined);
+  if (!documentRef) throw new Error('当前环境不支持文件下载');
+  const anchor = documentRef.createElement('a');
+  anchor.href = url;
+  anchor.download = sanitizeDownloadFilename(filename, 'download');
+  anchor.rel = 'noopener';
+  anchor.style.display = 'none';
+  const parent = documentRef.body ?? documentRef.documentElement;
+  if (!parent) throw new Error('当前文档不支持文件下载');
+  parent.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+}
+
 /** Starts a browser download without exposing the response URL to page history. */
 export function downloadProjectExport(
   download: ProjectExportDownload,
@@ -76,23 +109,16 @@ export function downloadProjectExport(
 
   const objectUrl = urlApi.createObjectURL(download.blob);
   try {
-    const anchor = documentRef.createElement('a');
-    anchor.href = objectUrl;
-    anchor.download = download.node
-      ? nodeDownloadFilename(
-          download.filename,
-          download.blob.type,
-          download.node,
-          download.mimeType,
-        )
-      : brandDownloadFilename(sanitizeDownloadFilename(download.filename, 'export'));
-    anchor.rel = 'noopener';
-    anchor.style.display = 'none';
-    const parent = documentRef.body ?? documentRef.documentElement;
-    if (!parent) throw new Error('当前文档不支持文件下载');
-    parent.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
+    triggerBrowserDownloadUrl(
+      objectUrl,
+      resolveExportFilename(
+        download.filename,
+        download.blob.type,
+        download.node,
+        download.mimeType,
+      ),
+      { documentRef },
+    );
   } finally {
     const revoke = () => urlApi.revokeObjectURL?.(objectUrl);
     if (environment.schedule) environment.schedule(revoke);

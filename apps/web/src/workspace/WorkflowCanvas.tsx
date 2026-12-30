@@ -14,6 +14,7 @@ import {
   Controls,
   ReactFlow,
   SelectionMode,
+  getViewportForBounds,
   useReactFlow,
   useViewport,
   useStoreApi,
@@ -37,6 +38,7 @@ import {
   FileText,
   Group,
   LayoutGrid,
+  LoaderCircle,
   Maximize2,
   Minus,
   Plus,
@@ -122,6 +124,7 @@ import {
   NodeLabelChangeContext,
   NodeRetryContext,
   NodeRecoverContext,
+  NodeForceFailContext,
   NodeSelectionContext,
   CanvasSelectionModeContext,
   NodeQuickEditorIdContext,
@@ -134,12 +137,18 @@ import {
 } from './AssetNode';
 import { CanvasNodeToolbar } from './CanvasNodeToolbar';
 import { useMobileWorkspace } from './MobileWorkspacePanel';
-import { CanvasPerformanceContext, LARGE_CANVAS_NODE_COUNT } from './canvas-render-detail';
+import {
+  CanvasPerformanceContext,
+  CanvasPortContext,
+  createCanvasPortQueue,
+  LARGE_CANVAS_NODE_COUNT,
+} from './canvas-render-detail';
 import {
   CanvasEdgeAppearanceProvider,
   canvasEdgeAppearanceDefaults,
   type CanvasEdgeAppearance,
   type CanvasEdgeEffect,
+  type CanvasEdgeEffectMode,
   type CanvasEdgePathStyle,
 } from './canvas-edge-appearance';
 import {
@@ -147,6 +156,10 @@ import {
   FlowingConnectionLine,
   getConnectionHandlePoint,
 } from './FlowingCanvasEdge';
+import { motionNodeTypes } from './canvas-motion-node';
+import { createFanoutProjector } from './canvas-fanout';
+import { CanvasEdgeLayerPrototype } from './canvas-edge-layer';
+import { createInitialHandleProjector } from './canvas-initial-handles';
 import {
   CanvasContextMenu,
   type CanvasContextMenuCloseReason,
@@ -160,8 +173,8 @@ import {
   type NodeQuickEditorProps,
 } from './NodeQuickEditor';
 import {
-  applyAlignmentSnapToChanges,
   createAlignmentGuideStore,
+  createAlignmentSnapSession,
   type AlignmentGuideStore,
 } from './canvas-alignment';
 import {
@@ -171,8 +184,10 @@ import {
 } from './canvas-position';
 import { getQuickEditorLayout, type QuickEditorPlacementState } from './quick-editor-layout';
 import {
+  createCanvasConnectionPreviewSession,
   getConnectionDropCreateGroups,
   needsVideoImageRoleChoice,
+  resolveCanvasConnectionPreview,
   validateResolvedCanvasConnection,
   type ConnectedGenerateNodeRequest,
 } from '../connection-utils';
@@ -185,6 +200,15 @@ import {
 
 /** 缺省目录保持引用稳定，空画布拖动时不会使参数表单失去缓存。 */
 const EMPTY_ASSETS: readonly Asset[] = [];
+/** 隐藏连线时传递稳定的空数组，不销毁底层边数据或触发重分配。 */
+const EMPTY_FLOW_EDGES: FlowEdge[] = [];
+/** 大画布自动降级高开销 SVG 特效（meteor / breathe）为静态连线的阈值。 */
+const LARGE_EDGE_ANIMATION_NODE_THRESHOLD = 60;
+const LARGE_EDGE_ANIMATION_EDGE_THRESHOLD = 80;
+/** 大项目仅挂载视口及预热边界内的节点与连线，数据与端口仍保留在真实画布中。 */
+export const VIRTUAL_CANVAS_RENDER_NODE_THRESHOLD = 1_000;
+/** 共用素材或多选会同时点亮大量长连线。按实际高亮的边数限制装饰，不限制连接。 */
+const DENSE_HIGHLIGHT_THRESHOLD = 24;
 
 type ConnectionStartSnapshot = OnConnectStartParams & {
   selectedSourceIds?: readonly string[];
@@ -348,6 +372,8 @@ const VIDEO_UPSCALE_REFERENCE_PICK_NOTICE =
   '添加源视频：点击画布中的视频节点，按 Esc 或点击“完成添加”退出';
 
 export type WorkflowCanvasProps = {
+  /** 画布初次打开或切换项目加载中时显示居中 Loading 遮罩，避免空白画布。 */
+  canvasLoading?: boolean;
   pendingUploads?: PendingCanvasUpload[];
   /** 当前项目用于创建独立 Skill 优化任务。 */
   projectId?: string;
@@ -401,6 +427,8 @@ export type WorkflowCanvasProps = {
   onRetryNode: (nodeId: string) => void | Promise<void>;
   /** 失败/超时后查询原上游任务，不重新创建生成请求。 */
   onRecoverNode?: (nodeId: string) => void | Promise<void>;
+  /** 强行将卡住的活动任务标记为失败以解锁卡片，不取消上游任务或退款。 */
+  onForceFailNode?: (nodeId: string) => void | Promise<void>;
   onPromptChange?: (value: string, nodeId?: string) => void;
   onPromptDocumentChange?: (
     document: PromptDocument,
@@ -546,6 +574,14 @@ export type WorkflowCanvasProps = {
   edgeEffect?: CanvasEdgeEffect;
   /** 从底部外观面板切换连接线动态特效。 */
   onEdgeEffectChange?: (effect: CanvasEdgeEffect) => void;
+  /** 连线特效触发模式；默认 `focus`（仅选中/聚焦节点时播放）。 */
+  edgeEffectMode?: CanvasEdgeEffectMode;
+  /** 切换连线特效触发模式。 */
+  onEdgeEffectModeChange?: (mode: CanvasEdgeEffectMode) => void;
+  /** 是否显示画布连接线；隐藏后仅跳过 SVG 渲染，不影响连接关系与运行。 */
+  showEdges?: boolean;
+  /** 切换画布连接线显示/隐藏。 */
+  onShowEdgesChange?: (visible: boolean) => void;
   /** 底部工具栏清空按钮是否可用。 */
   canClearCanvas?: boolean;
   /** 底部工具栏撤销按钮是否可用。 */
@@ -574,6 +610,7 @@ export function WorkflowCanvas(props: WorkflowCanvasProps) {
 }
 
 function WorkflowCanvasSession({
+  canvasLoading = false,
   pendingUploads,
   projectId,
   viewportMemoryKey,
@@ -611,6 +648,7 @@ function WorkflowCanvasSession({
   onNodeEnabledChange,
   onRetryNode,
   onRecoverNode,
+  onForceFailNode,
   onPromptChange,
   onPromptDocumentChange,
   onVideoPromptAffixChange,
@@ -680,11 +718,18 @@ function WorkflowCanvasSession({
   onEdgePathStyleChange,
   edgeEffect = canvasEdgeAppearanceDefaults.effect,
   onEdgeEffectChange,
+  edgeEffectMode = 'focus',
+  onEdgeEffectModeChange,
+  showEdges = true,
+  onShowEdgesChange,
   canClearCanvas,
   canUndo,
   canRedo,
   onOpenProjectHub,
 }: WorkflowCanvasProps) {
+  const canvasEdgePrototype =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('canvasEdges') === 'canvas';
   const midjourneyActionValue = useMemo(
     () => (onMidjourneyAction ? { models, onAction: onMidjourneyAction } : null),
     [models, onMidjourneyAction],
@@ -703,12 +748,21 @@ function WorkflowCanvasSession({
     getNodesBounds,
     getZoom,
     setCenter,
-    fitView,
+    fitView: fitMeasuredNodes,
+    setViewport,
     zoomIn,
     zoomOut,
     zoomTo,
   } = useReactFlow();
   const flowStore = useStoreApi();
+  const portQueue = useMemo(
+    () =>
+      createCanvasPortQueue((updates) => {
+        flowStore.getState().updateNodeInternals(updates, { triggerFitView: false });
+      }),
+    [flowStore],
+  );
+  useLayoutEffect(() => portQueue.cancel, [portQueue]);
   const isLargeCanvas = nodes.length >= LARGE_CANVAS_NODE_COUNT;
   const [renderNodeContentOnDemand, setRenderNodeContentOnDemand] = useState(isLargeCanvas);
   // 会话一旦启用按需渲染，删减节点时仍保留，避免同时挂载其他节点的预览。
@@ -721,6 +775,19 @@ function WorkflowCanvasSession({
     return saved && isValidCanvasViewport(saved) ? saved : undefined;
   });
   const latestViewport = useRef(initialViewport);
+  const syncCompactZoomLabels = useCallback((zoom: number) => {
+    const area = canvasAreaRef.current;
+    if (!area || !Number.isFinite(zoom) || zoom <= 0) return;
+    area.toggleAttribute('data-zoom-compact-labels', zoom < 0.5);
+  }, []);
+  useLayoutEffect(() => {
+    syncCompactZoomLabels(flowStore.getState().transform[2]);
+    return flowStore.subscribe((state, previous) => {
+      if (state.transform[2] !== previous.transform[2]) {
+        syncCompactZoomLabels(state.transform[2]);
+      }
+    });
+  }, [flowStore, syncCompactZoomLabels]);
   const persistViewport = useCallback(() => {
     if (viewportMemoryKey !== undefined && latestViewport.current) {
       writeCanvasViewport(viewportMemoryKey, latestViewport.current);
@@ -759,6 +826,10 @@ function WorkflowCanvasSession({
   selectedNodeIdRef.current = selectedNode?.id ?? null;
   /** 发生节点拖动后关闭提示词输入框，松手不再自动弹出，直到用户再次点击节点聚焦时才重新打开。 */
   const [editorClosedByDrag, setEditorClosedByDrag] = useState(false);
+  /** 节点指针按下时先延迟编辑器挂载，拖动只会进入一次全画布更新。 */
+  const nodePointerGesture = useRef<
+    { nodeId: string; dragged: boolean; modifier: boolean } | undefined
+  >(undefined);
   /** 菜单选中节点时不弹出下方提示词输入面板，直到用户再点击节点才恢复。 */
   const suppressQuickEditorOnSelectRef = useRef<string | null>(null);
   /** 抑制拖拽松手瞬间可能紧随其后的尾随 click，避免把刚关闭的提示词框再次弹开。 */
@@ -767,6 +838,7 @@ function WorkflowCanvasSession({
   const previousSelectedIdRef = useRef<string | null>(selectedNode?.id ?? null);
   /** 拖动节点命中左侧 x / 底部 y 对齐时使用的外部存储，避免拖动帧触发整张画布重渲染。 */
   const alignmentGuideStore = useMemo(() => createAlignmentGuideStore(), []);
+  const alignmentSnapSession = useMemo(() => createAlignmentSnapSession(), []);
   /** 复刻节点先聚焦并允许拖动，连续第二次点击同一节点才打开编辑窗口。 */
   const focusedRecreationNodeRef = useRef<string | null>(null);
   const canvasAreaRef = useRef<HTMLElement>(null);
@@ -783,6 +855,9 @@ function WorkflowCanvasSession({
     released: boolean;
   } | null>(null);
   const connectionStartRef = useRef<ConnectionStartSnapshot | null>(null);
+  const connectionPreviewRef = useRef<ReturnType<
+    typeof createCanvasConnectionPreviewSession
+  > | null>(null);
   /** 吞掉拖线松手后紧随而来的 pane click，避免菜单刚弹出就被关掉。 */
   const suppressPaneClickRef = useRef(false);
   const [contextMenu, setContextMenu] = useState<CanvasContextMenuTarget | null>(null);
@@ -1067,20 +1142,57 @@ function WorkflowCanvasSession({
     () => new Map(assets.map((asset) => [asset.id, asset])),
     [assets],
   );
+  /** 纯位移保留内容快照，参数表单和衍生展示边共用。 */
+  const previousContentNodes = useRef<readonly AssetFlowNode[]>([]);
+  const contentNodes = reuseNodeContentSnapshot(previousContentNodes.current, nodes);
+  useLayoutEffect(() => {
+    previousContentNodes.current = contentNodes;
+  }, [contentNodes]);
   const displayEdgesWithLineage = useMemo(
-    () => buildDerivedLineageEdges(nodes, edges, runRecords),
-    [nodes, edges, runRecords],
+    () => buildDerivedLineageEdges(contentNodes, edges, runRecords),
+    [contentNodes, edges, runRecords],
   );
-  const dragDisplayEdges = useMemo(
-    () => projectDraggingEdges(displayEdgesWithLineage, JSON.parse(draggingNodeIdsKey) as string[]),
-    [displayEdgesWithLineage, draggingNodeIdsKey],
+  const draggingIds = useMemo(
+    () => JSON.parse(draggingNodeIdsKey) as string[],
+    [draggingNodeIdsKey],
   );
   /** 拖动和批量折叠都只投影显示状态，不修改真实节点与连线。 */
   const projectBatches = useMemo(() => createGenerationBatchProjector(), []);
   const batchProjection = useMemo(
-    () => projectBatches(nodes, dragDisplayEdges),
-    [nodes, dragDisplayEdges, projectBatches],
+    () => projectBatches(nodes, displayEdgesWithLineage, contentNodes),
+    [nodes, displayEdgesWithLineage, contentNodes, projectBatches],
   );
+  const virtualHandles =
+    canvasEdgePrototype && nodes.length >= VIRTUAL_CANVAS_RENDER_NODE_THRESHOLD;
+  const projectInitialHandles = useMemo(() => createInitialHandleProjector(), []);
+  const flowNodes = useMemo(
+    () => (virtualHandles ? projectInitialHandles(batchProjection.nodes) : batchProjection.nodes),
+    [batchProjection.nodes, projectInitialHandles, virtualHandles],
+  );
+  const batchFanout =
+    virtualHandles &&
+    showEdges &&
+    !selectionOnDrag &&
+    !referenceTargetId &&
+    edgePathStyle === 'bezier' &&
+    (edgeEffect !== 'marching' || edgeEffectMode === 'off');
+  const splitCanvasFanout = useMemo(() => createFanoutProjector(), []);
+  const fanout = useMemo(
+    () => (batchFanout ? splitCanvasFanout(flowNodes, batchProjection.edges) : undefined),
+    [batchFanout, flowNodes, batchProjection.edges, splitCanvasFanout],
+  );
+  const nativeEdges = fanout?.native ?? batchProjection.edges;
+  const dragDisplayEdges = useMemo(
+    () => (batchFanout ? nativeEdges : projectDraggingEdges(nativeEdges, draggingIds)),
+    [nativeEdges, draggingIds, batchFanout],
+  );
+  const hiddenBatchNodeIds = useMemo(() => {
+    const hiddenIds = new Set<string>();
+    for (const [nodeId, view] of batchProjection.views) {
+      if (view.hidden) hiddenIds.add(nodeId);
+    }
+    return hiddenIds;
+  }, [batchProjection.views]);
   /** 选区签名在拖动或其他节点更新时保持稳定，避免向所有边广播无关变化。 */
   const selectedNodeIdsSignature = JSON.stringify(
     batchProjection.nodes.filter((node) => node.selected && !node.hidden).map((node) => node.id),
@@ -1101,6 +1213,7 @@ function WorkflowCanvasSession({
     onNodesChange,
     onConnect,
     batchViews: batchProjection.views,
+    hiddenBatchNodeIds,
   });
   useLayoutEffect(() => {
     nodeActionsRef.current = {
@@ -1113,6 +1226,7 @@ function WorkflowCanvasSession({
       onNodesChange,
       onConnect,
       batchViews: batchProjection.views,
+      hiddenBatchNodeIds,
     };
   }, [
     nodes,
@@ -1124,6 +1238,7 @@ function WorkflowCanvasSession({
     onNodesChange,
     onConnect,
     batchProjection.views,
+    hiddenBatchNodeIds,
   ]);
   const batchContext = useMemo(
     () => ({ views: batchProjection.views, onExpandedChange: onBatchExpandedChange }),
@@ -1137,7 +1252,9 @@ function WorkflowCanvasSession({
     if (isNodeDragging) {
       setEditorClosedByDrag(true);
     } else if (nextSelectedId !== prevSelectedId) {
-      if (
+      if (nodePointerGesture.current) {
+        setEditorClosedByDrag(true);
+      } else if (
         suppressQuickEditorOnSelectRef.current &&
         suppressQuickEditorOnSelectRef.current === nextSelectedId
       ) {
@@ -1188,28 +1305,46 @@ function WorkflowCanvasSession({
   const isNodeBusy = (node: AssetFlowNode) =>
     Boolean(busyNodeIds?.has(node.id)) || isActiveRunStatus(node.data.runStatus);
   /** React Flow 只接收显示坐标；历史记录和保存始终接收真实坐标，同时处理拖动左边缘对齐吸附。 */
+  const deferredMeasurements = useRef(
+    new Map<
+      string,
+      Extract<Parameters<OnNodesChange<AssetFlowNode>>[0][number], { type: 'dimensions' }>
+    >(),
+  );
   const handleNodesChange = useCallback<OnNodesChange<AssetFlowNode>>(
     (changes) => {
       const current = nodeActionsRef.current;
+      // 仅合并库已写入内部几何的初测通知，调整尺寸和编辑仍同步提交。
+      if (
+        virtualHandles &&
+        viewportMoving.current &&
+        changes.length &&
+        changes.every(
+          (change) => change.type === 'dimensions' && !change.resizing && !change.setAttributes,
+        )
+      ) {
+        for (const change of changes)
+          if (change.type === 'dimensions') deferredMeasurements.current.set(change.id, change);
+        return;
+      }
       const reconciled = reconcileGenerationBatchChanges(
         changes,
         current.nodes,
         current.batchViews,
       );
-      const hiddenNodeIds = new Set<string>();
-      for (const [nodeId, view] of current.batchViews) {
-        if (view.hidden) hiddenNodeIds.add(nodeId);
-      }
-      const snapped = applyAlignmentSnapToChanges(reconciled, current.nodes, {
+      const snapped = alignmentSnapSession.apply(reconciled, current.nodes, {
         zoom: flowStore.getState().transform[2],
-        hiddenNodeIds,
+        hiddenNodeIds: current.hiddenBatchNodeIds,
+        trustUnchangedTargets:
+          changes.length > 0 &&
+          changes.every((change) => change.type === 'position' && change.dragging === true),
       });
       if (snapped.guides !== undefined) {
         alignmentGuideStore.set(snapped.guides);
       }
       current.onNodesChange(snapped.changes);
     },
-    [flowStore, alignmentGuideStore],
+    [flowStore, alignmentGuideStore, alignmentSnapSession, virtualHandles],
   );
   const handleEdgesChange = useCallback<OnEdgesChange<FlowEdge>>(
     (changes) => {
@@ -1236,6 +1371,7 @@ function WorkflowCanvasSession({
   const handleConnectStart = useCallback<OnConnectStart>((event, params) => {
     clickFocusPress.current = null;
     connectionStartRef.current = params;
+    connectionPreviewRef.current = createCanvasConnectionPreviewSession();
     const { nodeId } = params;
     if (params.handleType !== 'source' || !nodeId) return;
     const { nodes, batchViews, groups } = nodeActionsRef.current;
@@ -1270,6 +1406,7 @@ function WorkflowCanvasSession({
   }, []);
   const handleClickConnectEnd = useCallback(() => {
     connectionStartRef.current = null;
+    connectionPreviewRef.current = null;
   }, []);
   /** React Flow 排除平移拖动后才回调；添加模式提示选择去留，普通点击清除节点选择。 */
   const handlePaneClick = useCallback(() => {
@@ -1307,6 +1444,7 @@ function WorkflowCanvasSession({
     onClearNodeSelection();
   }, [onClearNodeSelection, referenceMessageApi, exitReferencePick]);
   const handleNodeDragStart = useCallback(() => {
+    if (nodePointerGesture.current) nodePointerGesture.current.dragged = true;
     focusedRecreationNodeRef.current = null;
     setEditorClosedByDrag(true);
     suppressNextNodeClickRef.current = true;
@@ -1315,13 +1453,15 @@ function WorkflowCanvasSession({
       window.clearTimeout(suppressClickTimerRef.current);
       suppressClickTimerRef.current = null;
     }
+    alignmentSnapSession.reset();
     alignmentGuideStore.set(null);
     // 拖动开始首帧同步挂上样式类，不等 React 重渲染即可冻结连线与加载动画。
     canvasAreaRef.current?.classList.add('is-node-dragging');
     onNodeDragStart();
-  }, [alignmentGuideStore, onNodeDragStart]);
+  }, [alignmentGuideStore, alignmentSnapSession, onNodeDragStart]);
   const handleNodeDragStop = useCallback(
     (event: unknown, node: AssetFlowNode) => {
+      alignmentSnapSession.reset();
       alignmentGuideStore.set(null);
       canvasAreaRef.current?.classList.remove('is-node-dragging');
       if (suppressClickTimerRef.current !== null) {
@@ -1333,17 +1473,38 @@ function WorkflowCanvasSession({
       }, 0);
       onNodeDragStop?.(event, node);
     },
-    [alignmentGuideStore, onNodeDragStop],
+    [alignmentGuideStore, alignmentSnapSession, onNodeDragStop],
   );
   /** 资源拖入画布保持复制语义，不随节点位置重新绑定。 */
   const handleDragOver = useCallback((event: DragEvent) => {
     event.preventDefault();
     event.dataTransfer.dropEffect = 'copy';
   }, []);
-  /** 连接线外观；路径形态与特效互相独立，选择任一都不会重置另一个。 */
+  // 用拖动投影之前的边计数，避免按下和松手时反复挂载高开销特效。
+  const denseHighlight = useMemo(() => {
+    if (displayEdgesWithLineage.length < DENSE_HIGHLIGHT_THRESHOLD) return false;
+    let count = 0;
+    for (const edge of displayEdgesWithLineage) {
+      if (edge.hidden || hiddenBatchNodeIds.has(edge.source) || hiddenBatchNodeIds.has(edge.target))
+        continue;
+      if (edge.selected || selectedNodeIds.has(edge.source) || selectedNodeIds.has(edge.target)) {
+        if (++count >= DENSE_HIGHLIGHT_THRESHOLD) return true;
+      }
+    }
+    return false;
+  }, [displayEdgesWithLineage, hiddenBatchNodeIds, selectedNodeIds]);
+  const effectiveEdgeEffect: CanvasEdgeEffect =
+    denseHighlight ||
+    (edgeEffectMode === 'always' &&
+      (nodes.length >= LARGE_EDGE_ANIMATION_NODE_THRESHOLD ||
+        edges.length >= LARGE_EDGE_ANIMATION_EDGE_THRESHOLD) &&
+      (edgeEffect === 'meteor' || edgeEffect === 'breathe'))
+      ? 'none'
+      : edgeEffect;
+  /** 连接线外观；路径形态、特效与触发时机互相独立。 */
   const edgeAppearance = useMemo<CanvasEdgeAppearance>(
-    () => ({ pathStyle: edgePathStyle, effect: edgeEffect }),
-    [edgePathStyle, edgeEffect],
+    () => ({ pathStyle: edgePathStyle, effect: effectiveEdgeEffect, effectMode: edgeEffectMode }),
+    [edgePathStyle, effectiveEdgeEffect, edgeEffectMode],
   );
   /** 隐藏卡牌与禁用连接的节点不接受预览或松手投放。 */
   const canConnectFlowNodes = useCallback((connection: Connection) => {
@@ -1363,20 +1524,20 @@ function WorkflowCanvasSession({
     },
     [canConnectFlowNodes],
   );
-  /** 多角色主体暂按首个合法端口预览；松手仍须选择，预览不持久化该角色。 */
-  const resolvePreviewConnection = useCallback(
-    (connection: Connection) => {
-      const { nodes } = nodeActionsRef.current;
-      if (!needsVideoImageRoleChoice(connection, nodes)) return resolveFlowConnection(connection);
-      const target = nodes.find((node) => node.id === connection.target);
-      for (const role of videoImageRolesForMode(target?.data.videoMode)) {
-        const resolved = resolveFlowConnection({ ...connection, targetHandle: `input:${role}` });
-        if (resolved) return resolved;
-      }
-      return undefined;
-    },
-    [resolveFlowConnection],
-  );
+  /** 鼠标移动和库的预览校验共用手势缓存。 */
+  const resolvePreviewConnection = useCallback((connection: Connection) => {
+    const { nodes, edges, hiddenBatchNodeIds } = nodeActionsRef.current;
+    return (connectionPreviewRef.current ?? resolveCanvasConnectionPreview)(
+      connection,
+      nodes,
+      edges,
+      hiddenBatchNodeIds,
+    );
+  }, []);
+  const resolveFinalPreviewConnection = useCallback((connection: Connection) => {
+    const { nodes, edges, hiddenBatchNodeIds } = nodeActionsRef.current;
+    return resolveCanvasConnectionPreview(connection, nodes, edges, hiddenBatchNodeIds);
+  }, []);
   /** 接受库传入的 Edge 或 Connection，保持缺省 handle 的主体投放语义。 */
   const isValidFlowConnection = useCallback<IsValidConnection>(
     (connection) => {
@@ -1497,6 +1658,7 @@ function WorkflowCanvasSession({
   /** 移动期间实时发布新建位置；使用事件倍率和已测边界，避免转换 API 内部再次读取 DOM。 */
   const handleViewportMove = useCallback<OnMove>(
     (_event, viewport) => {
+      syncCompactZoomLabels(viewport.zoom);
       const bounds = canvasBoundsRef.current;
       if (!bounds || !Number.isFinite(viewport.zoom) || viewport.zoom <= 0) return;
       const { snapToGrid, snapGrid } = flowStore.getState();
@@ -1571,15 +1733,29 @@ function WorkflowCanvasSession({
   /** 视口停止后校准最终中心，覆盖移动期间容器位置发生变化的情况。 */
   const handleViewportMoveEnd = useCallback(
     (_event: MouseEvent | TouchEvent | null, viewport?: Viewport) => {
+      // 先读取最终边界，再恢复 SVG 命中区，避免样式写入后立即强制全图布局。
+      reportCanvasCenter();
       viewportMoving.current = false;
       canvasAreaRef.current?.classList.remove('is-viewport-moving');
-      reportCanvasCenter();
+      if (deferredMeasurements.current.size) {
+        const { nodeLookup } = flowStore.getState();
+        const current = Array.from(deferredMeasurements.current.values()).filter((change) => {
+          const measured = nodeLookup.get(change.id)?.measured;
+          return (
+            measured &&
+            measured.width === change.dimensions?.width &&
+            measured.height === change.dimensions?.height
+          );
+        });
+        deferredMeasurements.current.clear();
+        if (current.length) handleNodesChange(current);
+      }
       if (viewportMemoryKey !== undefined && viewport && isValidCanvasViewport(viewport)) {
         latestViewport.current = viewport;
       }
       persistViewport();
     },
-    [persistViewport, reportCanvasCenter, viewportMemoryKey],
+    [persistViewport, reportCanvasCenter, viewportMemoryKey, handleNodesChange, flowStore],
   );
   useEffect(() => {
     const handleBlur = () => handleViewportMoveEnd(null);
@@ -1710,6 +1886,47 @@ function WorkflowCanvasSession({
       void zoomTo(1, { duration: 200 });
     }
   }, [zoomCenteredOnNodes, zoomTo]);
+
+  // 屏外节点尚未挂载，原生 fitView 会等待全图测量。与原生算法共用边界、留白和缩放范围。
+  const fitView = useCallback(
+    (options: FitViewOptions) => {
+      if (!virtualHandles) return fitMeasuredNodes?.(options);
+      const { width, height, nodeLookup } = flowStore.getState();
+      const ids = (options.nodes ?? nodeActionsRef.current.nodes)
+        .map((node) => node.id)
+        .filter((id) => nodeLookup.has(id) && !nodeLookup.get(id)?.hidden);
+      if (!width || !height || !ids.length) return;
+      const viewport = getViewportForBounds(
+        getNodesBounds(ids),
+        width,
+        height,
+        options.minZoom ?? FIT_VIEW_MIN_ZOOM,
+        options.maxZoom ?? AUTO_FOCUS_MAX_ZOOM,
+        options.padding ?? FLOW_FIT_VIEW_OPTIONS.padding,
+      );
+      return setViewport(viewport, { duration: options.duration ?? 0 });
+    },
+    [fitMeasuredNodes, flowStore, getNodesBounds, setViewport, virtualHandles],
+  );
+  const initialFitDone = useRef(Boolean(initialViewport));
+  useEffect(() => {
+    if (!nodes.length || initialFitDone.current) return;
+    if (!virtualHandles) {
+      initialFitDone.current = true;
+      return;
+    }
+    let unsubscribe: (() => void) | undefined;
+    const tryFit = () => {
+      const { width, height, panZoom, nodeLookup } = flowStore.getState();
+      if (initialFitDone.current || !width || !height || !panZoom || !nodeLookup.size) return;
+      initialFitDone.current = true;
+      unsubscribe?.();
+      void fitView(FLOW_FIT_VIEW_OPTIONS);
+    };
+    tryFit();
+    if (!initialFitDone.current) unsubscribe = flowStore.subscribe(tryFit);
+    return unsubscribe;
+  }, [fitView, flowStore, nodes.length, virtualHandles]);
 
   /** 将视口以当前选中节点或全部可见节点为中心缩放到完整可见范围。 */
   const handleFitView = useCallback(() => {
@@ -2143,6 +2360,7 @@ function WorkflowCanvasSession({
       const { nodes, onConnect } = nodeActionsRef.current;
       const start = connectionStartRef.current;
       connectionStartRef.current = null;
+      connectionPreviewRef.current = null;
       if (!start?.nodeId) return;
       // Escape 取消连线时 React Flow 仍会触发 onConnectEnd，不能弹出创建菜单。
       if ('key' in event) return;
@@ -2204,7 +2422,7 @@ function WorkflowCanvasSession({
               };
         if (!canConnectFlowNodes(connection)) return;
         if (needsVideoImageRoleChoice(connection, nodes)) {
-          if (!isValidFlowConnection(connection)) {
+          if (!resolveFinalPreviewConnection(connection)) {
             reportConnectionRejection(connection, start.selectedSourceIds);
             return;
           }
@@ -2254,29 +2472,47 @@ function WorkflowCanvasSession({
       flowStore,
       screenToFlowPosition,
       canConnectFlowNodes,
-      isValidFlowConnection,
+      resolveFinalPreviewConnection,
       resolveFlowConnection,
       reportConnectionRejection,
     ],
   );
 
-  const handleFlowConnect = useCallback((connection: Connection) => {
-    const { nodes, onConnect } = nodeActionsRef.current;
-    const selectedSourceIds = connectionStartRef.current?.selectedSourceIds;
-    if (needsVideoImageRoleChoice(connection, nodes)) {
-      const nodeElement = document.querySelector(
-        `.react-flow__node[data-id="${CSS.escape(connection.target ?? '')}"]`,
-      );
-      const rect = nodeElement?.getBoundingClientRect();
-      setVideoImageRolePicker({
-        connection,
-        selectedSourceIds,
-        clientPosition: rect ? { x: rect.left, y: rect.top + rect.height / 2 } : { x: 24, y: 24 },
-      });
-      return;
-    }
-    onConnect(withConnectionSources(connection, selectedSourceIds));
-  }, []);
+  const handleFlowConnect = useCallback(
+    (connection: Connection) => {
+      if (!canConnectFlowNodes(connection)) return;
+      const { nodes, onConnect } = nodeActionsRef.current;
+      const selectedSourceIds = connectionStartRef.current?.selectedSourceIds;
+      if (needsVideoImageRoleChoice(connection, nodes)) {
+        if (!resolveFinalPreviewConnection(connection)) {
+          reportConnectionRejection(connection, selectedSourceIds);
+          return;
+        }
+        const nodeElement = document.querySelector(
+          `.react-flow__node[data-id="${CSS.escape(connection.target ?? '')}"]`,
+        );
+        const rect = nodeElement?.getBoundingClientRect();
+        setVideoImageRolePicker({
+          connection,
+          selectedSourceIds,
+          clientPosition: rect ? { x: rect.left, y: rect.top + rect.height / 2 } : { x: 24, y: 24 },
+        });
+        return;
+      }
+      const resolved = resolveFlowConnection(connection);
+      if (!resolved) {
+        reportConnectionRejection(connection, selectedSourceIds);
+        return;
+      }
+      onConnect(withConnectionSources(resolved, selectedSourceIds));
+    },
+    [
+      canConnectFlowNodes,
+      reportConnectionRejection,
+      resolveFinalPreviewConnection,
+      resolveFlowConnection,
+    ],
+  );
 
   const handleVideoImageRoleSelect = useCallback(
     (role: PortRole) => {
@@ -2298,11 +2534,7 @@ function WorkflowCanvasSession({
   );
 
   /** 位置变化只移动 portal 外壳，引用、参数和目录不变时复用完整表单。 */
-  const previousEditorNodes = useRef<readonly AssetFlowNode[]>([]);
-  const editorNodes = reuseNodeContentSnapshot(previousEditorNodes.current, nodes);
-  useLayoutEffect(() => {
-    previousEditorNodes.current = editorNodes;
-  }, [editorNodes]);
+  const editorNodes = contentNodes;
   const editorNode = quickEditorNode
     ? (editorNodes.find((candidate) => candidate.id === quickEditorNode.id) ?? quickEditorNode)
     : null;
@@ -2545,6 +2777,7 @@ function WorkflowCanvasSession({
       data-reference-target={referenceTargetId ?? undefined}
       data-edge-path-style={edgePathStyle}
       data-edge-effect={edgeEffect}
+      data-dense-highlight={denseHighlight || undefined}
       aria-label="工作流画布"
       tabIndex={-1}
       onPointerEnter={() => {
@@ -2571,6 +2804,28 @@ function WorkflowCanvasSession({
                 released: false,
               }
             : null;
+        const target = event.target instanceof Element ? event.target : null;
+        const flowNode = target?.closest<HTMLElement>('.react-flow__node[data-id]');
+        if (
+          flowNode?.dataset.id &&
+          event.button === 0 &&
+          event.isPrimary !== false &&
+          !target?.closest('.nodrag')
+        ) {
+          nodePointerGesture.current = {
+            nodeId: flowNode.dataset.id,
+            dragged: false,
+            modifier: hasClickFocusModifier(event),
+          };
+          // 已启用的媒体预览依赖编辑状态，提前关闭会取消这次点击。真正起拖时仍会关闭。
+          const pressingPreview =
+            flowNode.dataset.id === quickEditorNode?.id &&
+            !nodePointerGesture.current.modifier &&
+            target?.closest('.artifact-preview-node-media[aria-haspopup="dialog"]');
+          if (!pressingPreview) setEditorClosedByDrag(true);
+        } else {
+          nodePointerGesture.current = undefined;
+        }
         if (
           referenceTargetId &&
           event.target instanceof Element &&
@@ -2582,13 +2837,42 @@ function WorkflowCanvasSession({
         handleSelectionPointerDown(event);
       }}
       onPointerMoveCapture={trackClickFocusMotion}
-      onPointerUpCapture={handleClickFocusPointerUp}
+      onPointerUpCapture={(event) => {
+        handleClickFocusPointerUp(event);
+        const gesture = nodePointerGesture.current;
+        nodePointerGesture.current = undefined;
+        if (
+          gesture &&
+          !gesture.dragged &&
+          (gesture.modifier ||
+            !(event.target instanceof Element) ||
+            event.target.closest('.react-flow__node[data-id]')?.getAttribute('data-id') !==
+              gesture.nodeId)
+        ) {
+          setEditorClosedByDrag(false);
+        }
+      }}
       onPointerUp={handleSelectionPointerUp}
       onPointerCancelCapture={() => {
         clickFocusPress.current = null;
+        const gesture = nodePointerGesture.current;
+        nodePointerGesture.current = undefined;
+        if (gesture && !gesture.dragged) setEditorClosedByDrag(false);
       }}
       onPointerCancel={cancelSelectionGesture}
     >
+      {canvasLoading && (
+        <div
+          className="canvas-loading-overlay nodrag nopan nowheel"
+          role="status"
+          aria-live="polite"
+        >
+          <div className="canvas-loading-card">
+            <LoaderCircle size={20} className="spin" aria-hidden="true" />
+            <span>正在加载画布…</span>
+          </div>
+        </div>
+      )}
       {background === 'image' && <CanvasBackgroundImage />}
       {referenceMessageHolder}
       {referenceTargetId && <div className="node-reference-pick-backdrop" aria-hidden="true" />}
@@ -2702,6 +2986,10 @@ function WorkflowCanvasSession({
         onEdgePathStyleChange={onEdgePathStyleChange}
         canvasEdgeEffect={edgeEffect}
         onEdgeEffectChange={onEdgeEffectChange}
+        canvasEdgeEffectMode={edgeEffectMode}
+        onEdgeEffectModeChange={onEdgeEffectModeChange}
+        canvasShowEdges={showEdges}
+        onShowEdgesChange={onShowEdgesChange}
         canClearCanvas={canClearCanvas ?? (nodes.length > 0 || edges.length > 0)}
         canUndo={canUndo}
         canRedo={canRedo}
@@ -2718,195 +3006,239 @@ function WorkflowCanvasSession({
                         <NodeEnabledContext.Provider value={onNodeEnabledChange}>
                           <NodeRetryContext.Provider value={onRetryNode}>
                             <NodeRecoverContext.Provider value={onRecoverNode ?? null}>
-                              <NodeDeleteContext.Provider
-                                value={onDeleteNode ? handleDeleteNode : null}
-                              >
-                                <NodeContentContext.Provider value={nodeContentHandlers ?? null}>
-                                  <NodeVideoRecreationContext.Provider
-                                    value={onRecreateVideo ?? null}
-                                  >
-                                    <NodeImageEditContext.Provider value={onEditImage ?? null}>
-                                      <NodeMediaDerivationContext.Provider value={mediaActions}>
-                                        <NodeMidjourneyActionContext.Provider
-                                          value={midjourneyActionValue}
-                                        >
-                                          <NodePromptContext.Provider
-                                            value={
-                                              onOpenRequestPrompt ? handleOpenRequestPrompt : null
-                                            }
+                              <NodeForceFailContext.Provider value={onForceFailNode ?? null}>
+                                <NodeDeleteContext.Provider
+                                  value={onDeleteNode ? handleDeleteNode : null}
+                                >
+                                  <NodeContentContext.Provider value={nodeContentHandlers ?? null}>
+                                    <NodeVideoRecreationContext.Provider
+                                      value={onRecreateVideo ?? null}
+                                    >
+                                      <NodeImageEditContext.Provider value={onEditImage ?? null}>
+                                        <NodeMediaDerivationContext.Provider value={mediaActions}>
+                                          <NodeMidjourneyActionContext.Provider
+                                            value={midjourneyActionValue}
                                           >
-                                            <NodeQuickEditorIdContext.Provider
-                                              value={quickEditorNode?.id ?? null}
+                                            <NodePromptContext.Provider
+                                              value={
+                                                onOpenRequestPrompt ? handleOpenRequestPrompt : null
+                                              }
                                             >
-                                              <CanvasPerformanceContext.Provider
-                                                value={renderNodeContentOnDemand}
+                                              <NodeQuickEditorIdContext.Provider
+                                                value={quickEditorNode?.id ?? null}
                                               >
-                                                <GenerationBatchViewContext.Provider
-                                                  value={batchContext}
+                                                <CanvasPerformanceContext.Provider
+                                                  value={renderNodeContentOnDemand}
                                                 >
-                                                  <CanvasEdgeAppearanceProvider
-                                                    appearance={edgeAppearance}
-                                                    selectedNodeIds={selectedNodeIds}
+                                                  <GenerationBatchViewContext.Provider
+                                                    value={batchContext}
                                                   >
-                                                    {/* 组背景接受空白拖动，标题和外框在节点之上，正文仍保留节点与端口交互。 */}
-                                                    <ViewportGroupLayer
-                                                      groups={groups}
-                                                      nodes={nodes}
-                                                      {...(dropTargetGroupId
-                                                        ? { dropTargetGroupId }
-                                                        : {})}
-                                                      {...(selectedGroupId
-                                                        ? { selectedGroupId }
-                                                        : {})}
-                                                      {...(onSelectGroup
-                                                        ? {
-                                                            onSelectGroup: (id) =>
-                                                              onSelectGroup(id),
-                                                          }
-                                                        : {})}
-                                                      {...(onRenameGroup ? { onRenameGroup } : {})}
-                                                      {...(onDissolveGroup
-                                                        ? { onDissolveGroup }
-                                                        : {})}
-                                                      {...(onDeleteGroup ? { onDeleteGroup } : {})}
-                                                      {...(onTranslateGroup
-                                                        ? { onTranslateGroup }
-                                                        : {})}
-                                                      {...(onResizeGroup ? { onResizeGroup } : {})}
-                                                      {...(onGroupInteractionStart
-                                                        ? { onGroupInteractionStart }
-                                                        : {})}
-                                                      {...(onGroupInteractionEnd
-                                                        ? { onGroupInteractionEnd }
-                                                        : {})}
-                                                    />
-                                                    <ReactFlow
-                                                      nodes={batchProjection.nodes}
-                                                      edges={batchProjection.edges}
-                                                      nodeTypes={nodeTypes}
-                                                      edgeTypes={canvasEdgeTypes}
-                                                      connectionLineComponent={
-                                                        connectionLineComponent
-                                                      }
-                                                      onNodesChange={handleNodesChange}
-                                                      onEdgesChange={handleEdgesChange}
-                                                      // 删除统一走 App 的控件边界、历史记录及保存，避免库默认 Backspace 穿透菜单。
-                                                      deleteKeyCode={null}
-                                                      onConnect={handleFlowConnect}
-                                                      isValidConnection={isValidFlowConnection}
-                                                      onConnectStart={handleConnectStart}
-                                                      onConnectEnd={handleConnectEnd}
-                                                      onClickConnectStart={handleConnectStart}
-                                                      onClickConnectEnd={handleClickConnectEnd}
-                                                      onNodeDragStart={handleNodeDragStart}
-                                                      onNodeDrag={onNodeDrag}
-                                                      onNodeDragStop={handleNodeDragStop}
-                                                      onMoveStart={handleViewportMoveStart}
-                                                      onMove={handleViewportMove}
-                                                      onMoveEnd={handleViewportMoveEnd}
-                                                      onDrop={handleDrop}
-                                                      onDragOver={handleDragOver}
-                                                      onNodeClick={handleNodeClick}
-                                                      onNodeDoubleClick={handleNodeDoubleClick}
-                                                      onDoubleClick={handlePaneDoubleClick}
-                                                      selectionKeyCode={null}
-                                                      selectionOnDrag={selectionOnDrag}
-                                                      selectionMode={SelectionMode.Partial}
-                                                      nodesDraggable={!referenceTargetId}
-                                                      nodesConnectable={!referenceTargetId}
-                                                      elementsSelectable={!referenceTargetId}
-                                                      panOnDrag={panOnDrag}
-                                                      onSelectionEnd={handleSelectionEnd}
-                                                      multiSelectionKeyCode={
-                                                        FLOW_MULTI_SELECTION_KEYS
-                                                      }
-                                                      onPaneClick={handlePaneClick}
-                                                      defaultViewport={initialViewport}
-                                                      fitView={!initialViewport}
-                                                      zoomOnPinch
-                                                      zoomOnDoubleClick={false}
-                                                      minZoom={FIT_VIEW_MIN_ZOOM}
-                                                      maxZoom={CANVAS_MAX_ZOOM}
-                                                      fitViewOptions={FLOW_FIT_VIEW_OPTIONS}
-                                                      connectionLineStyle={
-                                                        FLOW_CONNECTION_LINE_STYLE
-                                                      }
-                                                      connectionRadius={44}
-                                                      defaultEdgeOptions={FLOW_DEFAULT_EDGE_OPTIONS}
-                                                      proOptions={FLOW_PRO_OPTIONS}
+                                                    <CanvasEdgeAppearanceProvider
+                                                      appearance={edgeAppearance}
+                                                      selectedNodeIds={selectedNodeIds}
                                                     >
-                                                      {!!pendingUploads?.length && (
-                                                        <CanvasUploadPreviews
-                                                          slots={pendingUploads}
-                                                        />
-                                                      )}
-                                                      {background !== 'blank' &&
-                                                        background !== 'image' && (
-                                                          <Background
-                                                            color="color-mix(in srgb, var(--mc-text-faint) 45%, transparent)"
-                                                            gap={background === 'lines' ? 56 : 24}
-                                                            size={background === 'cross' ? 7 : 1.2}
-                                                            variant={
-                                                              background === 'lines'
-                                                                ? BackgroundVariant.Lines
-                                                                : background === 'cross'
-                                                                  ? BackgroundVariant.Cross
-                                                                  : BackgroundVariant.Dots
+                                                      {/* 组背景接受空白拖动，标题和外框在节点之上，正文仍保留节点与端口交互。 */}
+                                                      <ViewportGroupLayer
+                                                        groups={groups}
+                                                        nodes={nodes}
+                                                        {...(dropTargetGroupId
+                                                          ? { dropTargetGroupId }
+                                                          : {})}
+                                                        {...(selectedGroupId
+                                                          ? { selectedGroupId }
+                                                          : {})}
+                                                        {...(onSelectGroup
+                                                          ? {
+                                                              onSelectGroup: (id) =>
+                                                                onSelectGroup(id),
                                                             }
+                                                          : {})}
+                                                        {...(onRenameGroup
+                                                          ? { onRenameGroup }
+                                                          : {})}
+                                                        {...(onDissolveGroup
+                                                          ? { onDissolveGroup }
+                                                          : {})}
+                                                        {...(onDeleteGroup
+                                                          ? { onDeleteGroup }
+                                                          : {})}
+                                                        {...(onTranslateGroup
+                                                          ? { onTranslateGroup }
+                                                          : {})}
+                                                        {...(onResizeGroup
+                                                          ? { onResizeGroup }
+                                                          : {})}
+                                                        {...(onGroupInteractionStart
+                                                          ? { onGroupInteractionStart }
+                                                          : {})}
+                                                        {...(onGroupInteractionEnd
+                                                          ? { onGroupInteractionEnd }
+                                                          : {})}
+                                                      />
+                                                      <ReactFlow
+                                                        nodes={flowNodes}
+                                                        edges={
+                                                          showEdges
+                                                            ? dragDisplayEdges
+                                                            : EMPTY_FLOW_EDGES
+                                                        }
+                                                        nodeTypes={
+                                                          virtualHandles
+                                                            ? motionNodeTypes
+                                                            : nodeTypes
+                                                        }
+                                                        edgeTypes={canvasEdgeTypes}
+                                                        connectionLineComponent={
+                                                          connectionLineComponent
+                                                        }
+                                                        onNodesChange={handleNodesChange}
+                                                        onEdgesChange={handleEdgesChange}
+                                                        // 删除统一走 App 的控件边界、历史记录及保存，避免库默认 Backspace 穿透菜单。
+                                                        deleteKeyCode={null}
+                                                        onConnect={handleFlowConnect}
+                                                        isValidConnection={isValidFlowConnection}
+                                                        onConnectStart={handleConnectStart}
+                                                        onConnectEnd={handleConnectEnd}
+                                                        onClickConnectStart={handleConnectStart}
+                                                        onClickConnectEnd={handleClickConnectEnd}
+                                                        onNodeDragStart={handleNodeDragStart}
+                                                        onNodeDrag={onNodeDrag}
+                                                        onNodeDragStop={handleNodeDragStop}
+                                                        onMoveStart={handleViewportMoveStart}
+                                                        onMove={handleViewportMove}
+                                                        onMoveEnd={handleViewportMoveEnd}
+                                                        onDrop={handleDrop}
+                                                        onDragOver={handleDragOver}
+                                                        onNodeClick={handleNodeClick}
+                                                        onNodeDoubleClick={handleNodeDoubleClick}
+                                                        onDoubleClick={handlePaneDoubleClick}
+                                                        selectionKeyCode={null}
+                                                        selectionOnDrag={selectionOnDrag}
+                                                        selectionMode={SelectionMode.Partial}
+                                                        nodesDraggable={!referenceTargetId}
+                                                        nodesConnectable={!referenceTargetId}
+                                                        onlyRenderVisibleElements={
+                                                          nodes.length >=
+                                                          VIRTUAL_CANVAS_RENDER_NODE_THRESHOLD
+                                                        }
+                                                        elementsSelectable={!referenceTargetId}
+                                                        panOnDrag={panOnDrag}
+                                                        onSelectionEnd={handleSelectionEnd}
+                                                        multiSelectionKeyCode={
+                                                          FLOW_MULTI_SELECTION_KEYS
+                                                        }
+                                                        onPaneClick={handlePaneClick}
+                                                        defaultViewport={initialViewport}
+                                                        fitView={
+                                                          !initialViewport && !virtualHandles
+                                                        }
+                                                        zoomOnPinch
+                                                        zoomOnDoubleClick={false}
+                                                        minZoom={FIT_VIEW_MIN_ZOOM}
+                                                        maxZoom={CANVAS_MAX_ZOOM}
+                                                        fitViewOptions={FLOW_FIT_VIEW_OPTIONS}
+                                                        connectionLineStyle={
+                                                          FLOW_CONNECTION_LINE_STYLE
+                                                        }
+                                                        connectionRadius={44}
+                                                        defaultEdgeOptions={
+                                                          FLOW_DEFAULT_EDGE_OPTIONS
+                                                        }
+                                                        proOptions={FLOW_PRO_OPTIONS}
+                                                      >
+                                                        {!!pendingUploads?.length && (
+                                                          <CanvasUploadPreviews
+                                                            slots={pendingUploads}
                                                           />
                                                         )}
-                                                      <Controls
-                                                        showInteractive={false}
-                                                        showZoom={false}
-                                                        showFitView={false}
-                                                        position="bottom-right"
-                                                      >
-                                                        <button
-                                                          type="button"
-                                                          className="react-flow__controls-button"
-                                                          aria-label="放大画布"
-                                                          title="以节点为中心放大"
-                                                          onClick={handleZoomIn}
+                                                        {background !== 'blank' &&
+                                                          background !== 'image' && (
+                                                            <Background
+                                                              color="color-mix(in srgb, var(--mc-text-faint) 45%, transparent)"
+                                                              gap={background === 'lines' ? 56 : 24}
+                                                              size={
+                                                                background === 'cross' ? 7 : 1.2
+                                                              }
+                                                              variant={
+                                                                background === 'lines'
+                                                                  ? BackgroundVariant.Lines
+                                                                  : background === 'cross'
+                                                                    ? BackgroundVariant.Cross
+                                                                    : BackgroundVariant.Dots
+                                                              }
+                                                            />
+                                                          )}
+                                                        <Controls
+                                                          showInteractive={false}
+                                                          showZoom={false}
+                                                          showFitView={false}
+                                                          position="bottom-right"
                                                         >
-                                                          <Plus size={14} aria-hidden="true" />
-                                                        </button>
-                                                        <button
-                                                          type="button"
-                                                          className="react-flow__controls-button"
-                                                          aria-label="缩小画布"
-                                                          title="以节点为中心缩小"
-                                                          onClick={handleZoomOut}
-                                                        >
-                                                          <Minus size={14} aria-hidden="true" />
-                                                        </button>
-                                                        <button
-                                                          type="button"
-                                                          className="react-flow__controls-button"
-                                                          aria-label="自动适配缩放"
-                                                          title="以节点为中心自动适配缩放"
-                                                          onClick={handleFitView}
-                                                        >
-                                                          <Maximize2 size={14} aria-hidden="true" />
-                                                        </button>
-                                                      </Controls>
-                                                      <CanvasZoomBadge
-                                                        onResetZoom={handleResetZoom}
+                                                          <button
+                                                            type="button"
+                                                            className="react-flow__controls-button"
+                                                            aria-label="放大画布"
+                                                            title="以节点为中心放大"
+                                                            onClick={handleZoomIn}
+                                                          >
+                                                            <Plus size={14} aria-hidden="true" />
+                                                          </button>
+                                                          <button
+                                                            type="button"
+                                                            className="react-flow__controls-button"
+                                                            aria-label="缩小画布"
+                                                            title="以节点为中心缩小"
+                                                            onClick={handleZoomOut}
+                                                          >
+                                                            <Minus size={14} aria-hidden="true" />
+                                                          </button>
+                                                          <button
+                                                            type="button"
+                                                            className="react-flow__controls-button"
+                                                            aria-label="自动适配缩放"
+                                                            title="以节点为中心自动适配缩放"
+                                                            onClick={handleFitView}
+                                                          >
+                                                            <Maximize2
+                                                              size={14}
+                                                              aria-hidden="true"
+                                                            />
+                                                          </button>
+                                                        </Controls>
+                                                        <CanvasZoomBadge
+                                                          onResetZoom={handleResetZoom}
+                                                        />
+                                                        {canvasEdgePrototype && showEdges && (
+                                                          <CanvasEdgeLayerPrototype
+                                                            renderRevision={dragDisplayEdges}
+                                                            fanout={fanout?.groups}
+                                                            selected={selectedNodeIds}
+                                                            dragging={draggingIds}
+                                                            selectionRevision={
+                                                              selectedNodeIdsSignature
+                                                            }
+                                                            appearanceRevision={JSON.stringify([
+                                                              canvasTheme,
+                                                              edgeAppearance,
+                                                            ])}
+                                                          />
+                                                        )}
+                                                      </ReactFlow>
+                                                      <ViewportAlignmentGuideLayer
+                                                        store={alignmentGuideStore}
                                                       />
-                                                    </ReactFlow>
-                                                    <ViewportAlignmentGuideLayer
-                                                      store={alignmentGuideStore}
-                                                    />
-                                                  </CanvasEdgeAppearanceProvider>
-                                                </GenerationBatchViewContext.Provider>
-                                              </CanvasPerformanceContext.Provider>
-                                            </NodeQuickEditorIdContext.Provider>
-                                          </NodePromptContext.Provider>
-                                        </NodeMidjourneyActionContext.Provider>
-                                      </NodeMediaDerivationContext.Provider>
-                                    </NodeImageEditContext.Provider>
-                                  </NodeVideoRecreationContext.Provider>
-                                </NodeContentContext.Provider>
-                              </NodeDeleteContext.Provider>
+                                                    </CanvasEdgeAppearanceProvider>
+                                                  </GenerationBatchViewContext.Provider>
+                                                </CanvasPerformanceContext.Provider>
+                                              </NodeQuickEditorIdContext.Provider>
+                                            </NodePromptContext.Provider>
+                                          </NodeMidjourneyActionContext.Provider>
+                                        </NodeMediaDerivationContext.Provider>
+                                      </NodeImageEditContext.Provider>
+                                    </NodeVideoRecreationContext.Provider>
+                                  </NodeContentContext.Provider>
+                                </NodeDeleteContext.Provider>
+                              </NodeForceFailContext.Provider>
                             </NodeRecoverContext.Provider>
                           </NodeRetryContext.Provider>
                         </NodeEnabledContext.Provider>
@@ -3016,7 +3348,11 @@ function WorkflowCanvasSession({
       )}
     </section>
   );
-  return <BatchOutputContext.Provider value={outputs}>{canvas}</BatchOutputContext.Provider>;
+  return (
+    <CanvasPortContext.Provider value={portQueue}>
+      <BatchOutputContext.Provider value={outputs}>{canvas}</BatchOutputContext.Provider>
+    </CanvasPortContext.Provider>
+  );
 }
 
 /** 视口坐标仅向组区域层广播，平移不重渲染画布全部节点和菜单。 */
@@ -3204,6 +3540,13 @@ function QuickEditorOverlay({
     let top = canvasTop;
     let placement: QuickEditorLayout['placement'] = 'below';
     if (hasNodeBounds) {
+      const floatingControlsRect = nodeElement
+        .querySelector<HTMLElement>('.flow-node-floating-controls')
+        ?.getBoundingClientRect();
+      const topGap =
+        floatingControlsRect && floatingControlsRect.height > 0
+          ? Math.max(106, Math.ceil(nodeRect.top - floatingControlsRect.top) + 12)
+          : 106;
       const resolved = getQuickEditorLayout({
         node: nodeRect,
         bounds: {
@@ -3215,6 +3558,7 @@ function QuickEditorOverlay({
         zoom: viewportZoom,
         editorHeight: contentHeight * editorScale,
         editorWidth: width,
+        topGap,
         previous: placementRef.current,
       });
       placementRef.current = resolved?.state ?? null;
