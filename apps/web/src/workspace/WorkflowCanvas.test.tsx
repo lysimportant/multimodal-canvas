@@ -1315,9 +1315,7 @@ describe('WorkflowCanvas context menu', () => {
         expect(stopMenu).toHaveAttribute('aria-disabled', 'false');
       }
       expect(within(menu).queryByRole('menuitem', { name: '开始生成' })).not.toBeInTheDocument();
-      expect(
-        within(menu).queryByRole('menuitem', { name: '创建新节点' }),
-      ).not.toBeInTheDocument();
+      expect(within(menu).queryByRole('menuitem', { name: '创建新节点' })).not.toBeInTheDocument();
       fireEvent.keyDown(menu, { key: 'Escape' });
       expect(screen.queryByRole('menu', { name: menuName })).not.toBeInTheDocument();
       expect(screen.queryByRole('region', { name: settingsName })).not.toBeInTheDocument();
