@@ -5,6 +5,8 @@ import {
   type ProjectResourceSearchOptions,
 } from './project-resource-search';
 import { useCanvasDraft } from './use-canvas-draft';
+import { CanvasAssistantPanel } from './assistant/CanvasAssistantPanel';
+import { createNodeDragDropAssistantGuard } from './assistant/assistant-context';
 import { AgentConnectionPanel } from './workspace/AgentConnectionPanel';
 import {
   ImageComparisonCatalogContext,
@@ -993,6 +995,20 @@ function WorkspaceAppContent({
   const forceFailConfirmationNodeIdRef = useRef<string | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [assistantSidebarWidth, setAssistantSidebarWidth] = useState(0);
+  const [assistantDropActive, setAssistantDropActive] = useState(false);
+  const [pendingAssistantDrop, setPendingAssistantDrop] = useState<{
+    nonce: number;
+    nodeId: string;
+  } | null>(null);
+  const assistantBallRef = useRef<HTMLButtonElement | null>(null);
+  const assistantDragGuardRef = useRef(createNodeDragDropAssistantGuard());
+  const assistantDragMetaRef = useRef<{
+    historyLength: number;
+    wasDirty: boolean;
+    lastPoint: { clientX: number; clientY: number } | null;
+  } | null>(null);
+  const assistantDropNonceRef = useRef(0);
   const previousAuthRoleRef = useRef<AuthUser['role'] | null>(authUser?.role ?? null);
   useEffect(() => {
     const previousRole = previousAuthRoleRef.current;
@@ -2301,16 +2317,37 @@ function WorkspaceAppContent({
   );
 
   const handleNodeDragStart = useCallback(() => {
+    assistantDragMetaRef.current = {
+      historyLength: historyRef.current.past.length,
+      wasDirty: canvasDirtyRef.current,
+      lastPoint: null,
+    };
+    for (const currentNode of nodesRef.current) {
+      assistantDragGuardRef.current.onDragStart(currentNode.id, currentNode.position);
+    }
     rememberHistory();
     canvasDirtyRef.current = true;
   }, [rememberHistory]);
 
   /**
-   * 拖拽过程中预高亮落点组。
+   * 拖拽过程中预高亮落点组与助手投放区。
    *
    * 使用节点中心判定，与松手后的落地规则完全一致，避免预览与实际归属不一致。
    */
-  const handleNodeDrag = useCallback((_event: unknown, node: AssetFlowNode) => {
+  const handleNodeDrag = useCallback((event: unknown, node: AssetFlowNode) => {
+    const point = extractClientPoint(event);
+    if (point && assistantDragMetaRef.current) {
+      assistantDragMetaRef.current.lastPoint = point;
+      const rects = getAssistantDropZoneRects();
+      const overAssistant = rects.some(
+        (rect) =>
+          point.clientX >= rect.left &&
+          point.clientX <= rect.right &&
+          point.clientY >= rect.top &&
+          point.clientY <= rect.bottom,
+      );
+      setAssistantDropActive((prev) => (prev === overAssistant ? prev : overAssistant));
+    }
     const target = resolveDropTargetGroup(groupsRef.current, nodeCenter(node));
     setDropTargetGroupId((current) =>
       current === (target?.id ?? null) ? current : (target?.id ?? null),
@@ -2318,14 +2355,37 @@ function WorkspaceAppContent({
   }, []);
 
   /**
-   * 松手后按节点中心决定入组或解除归属。
-   *
-   * 一次拖拽只能归属一个组，且只在实际归属变化时新增一条历史记录；中间的
-   * 拖拽帧不写历史。
+   * 松手后优先检测是否投放到画布助手；命中时复原原节点坐标且不写撤销栈或保存。
+   * 否则按节点中心决定入组或解除归属。
    */
   const handleNodeDragStop = useCallback(
-    (_event: unknown, node: AssetFlowNode) => {
+    (event: unknown, node: AssetFlowNode) => {
       setDropTargetGroupId(null);
+      setAssistantDropActive(false);
+      const dragMeta = assistantDragMetaRef.current;
+      assistantDragMetaRef.current = null;
+      const point = extractClientPoint(event) ?? dragMeta?.lastPoint ?? null;
+      if (point) {
+        const dropResult = assistantDragGuardRef.current.onDragStop(
+          node.id,
+          point,
+          getAssistantDropZoneRects(),
+        );
+        if (dropResult.droppedOnAssistant) {
+          setNodes((current) =>
+            current.map((entry) =>
+              entry.id === node.id ? { ...entry, position: dropResult.restorePosition } : entry,
+            ),
+          );
+          if (dragMeta && historyRef.current.past.length > dragMeta.historyLength) {
+            historyRef.current.past.length = dragMeta.historyLength;
+          }
+          if (dragMeta) canvasDirtyRef.current = dragMeta.wasDirty;
+          assistantDropNonceRef.current += 1;
+          setPendingAssistantDrop({ nonce: assistantDropNonceRef.current, nodeId: node.id });
+          return;
+        }
+      }
       const target = resolveDropTargetGroup(groupsRef.current, nodeCenter(node));
       const next = assignNodeToGroup(groupsRef.current, node.id, target?.id);
       if (next === groupsRef.current) return;
@@ -2333,7 +2393,7 @@ function WorkspaceAppContent({
       setGroups(next);
       canvasDirtyRef.current = true;
     },
-    [rememberHistory],
+    [rememberHistory, setNodes],
   );
 
   const handleResizeNode = useCallback(
@@ -2830,6 +2890,7 @@ function WorkspaceAppContent({
         }
         const editor =
           document.activeElement instanceof HTMLElement &&
+          !document.activeElement.closest('.canvas-assistant-panel') &&
           Boolean(
             document.activeElement.closest(
               'input, textarea, [contenteditable="true"], .node-quick-editor, .artifact-preview-text-editor, .flow-node-label-input',
@@ -9332,7 +9393,12 @@ function WorkspaceAppContent({
           onSubmit={() => void createProject()}
         />
 
-        <div className="workspace">
+        <div
+          className="workspace"
+          style={
+            assistantSidebarWidth > 0 ? { paddingRight: `${assistantSidebarWidth}px` } : undefined
+          }
+        >
           <MobileWorkspacePanel
             mobile={isMobileWorkspace}
             open={showMobileResources}
@@ -9503,6 +9569,44 @@ function WorkspaceAppContent({
             background={canvasBackground}
           />
         </div>
+        {authUser && projectId && import.meta.env.VITE_CANVAS_ASSISTANT_ENABLED !== 'false' ? (
+          <CanvasAssistantPanel
+            key={`${authUser.id}::${projectId}`}
+            accountId={authUser.id}
+            projectId={projectId}
+            isMobile={isMobileWorkspace}
+            canvasRevision={canvasRevision}
+            nodes={nodes.map((node) => ({
+              id: node.id,
+              label: node.data.label,
+              type: node.data.mediaType,
+            }))}
+            selectedNodeIds={nodes.filter((node) => node.selected).map((node) => node.id)}
+            assets={assets.flatMap((asset) =>
+              asset.latestVersion && asset.latestVersion >= 1
+                ? [
+                    {
+                      assetId: asset.id,
+                      name: asset.name,
+                      version: asset.latestVersion,
+                      mediaType: asset.mediaType,
+                    },
+                  ]
+                : [],
+            )}
+            skills={skillLibraryQuery.data ?? []}
+            models={platformModelsQuery.data ?? []}
+            dropActive={assistantDropActive}
+            droppedNode={pendingAssistantDrop}
+            ballRef={assistantBallRef}
+            onRefreshModels={() => platformModelsRefetchRef.current()}
+            onLocateNode={focusNodeInViewport}
+            onCanvasChanged={(revision) => {
+              void synchronizeRemoteCanvas(revision);
+            }}
+            onSidebarWidthChange={setAssistantSidebarWidth}
+          />
+        ) : null}
         {showSettings && authUser && (
           <SettingsPanel
             projectId={projectId}
@@ -9533,4 +9637,29 @@ function WorkspaceAppContent({
 /** 兼容性导出；页面路由由轻量 AppRoutes 模块统一处理。 */
 export function CanvasApplication(props: Parameters<typeof WorkspaceApp>[0]) {
   return <WorkspaceApp {...props} />;
+}
+
+function extractClientPoint(event: unknown): { clientX: number; clientY: number } | null {
+  if (!event || typeof event !== 'object') return null;
+  const candidate = event as {
+    clientX?: unknown;
+    clientY?: unknown;
+    changedTouches?: ArrayLike<{ clientX: number; clientY: number }>;
+  };
+  if (typeof candidate.clientX === 'number' && typeof candidate.clientY === 'number') {
+    return { clientX: candidate.clientX, clientY: candidate.clientY };
+  }
+  const touch = candidate.changedTouches?.[0];
+  if (touch && typeof touch.clientX === 'number' && typeof touch.clientY === 'number') {
+    return { clientX: touch.clientX, clientY: touch.clientY };
+  }
+  return null;
+}
+
+function getAssistantDropZoneRects() {
+  if (typeof document === 'undefined') return [];
+  return [...document.querySelectorAll('[data-assistant-drop-zone="true"]')].map((el) => {
+    const rect = el.getBoundingClientRect();
+    return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom };
+  });
 }

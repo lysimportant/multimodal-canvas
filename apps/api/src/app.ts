@@ -8,6 +8,11 @@ import {
 } from './agent-access';
 import { AgentUrlConnections } from './agent-url-connections';
 import { registerCanvasAgentRoutes, isAgentRequestAllowed } from './canvas-agent-routes';
+import {
+  registerCanvasAssistantRoutes,
+  type CanvasAssistantStreamFnFactory,
+} from './assistant-routes';
+import { MemoryAssistantTurnStore, type AssistantTurnStore } from './assistant-turn-store';
 import { registerAgentBridgeRoutes, closeAllBridgeConnections } from './agent-bridge-routes';
 import { AssetThumbnailService, sendAssetThumbnail } from './asset-thumbnails';
 import type { ResultMediaCache } from './result-media-cache';
@@ -271,6 +276,14 @@ export type BuildAppOptions = {
   authService?: AuthService;
   /** Shared limiter; defaults to a bounded in-memory fallback. */
   rateLimiter?: RateLimiter;
+  /** 画布内置助手功能开关；默认读取 CANVAS_ASSISTANT_ENABLED !== 'false'。 */
+  assistantEnabled?: boolean;
+  /** 画布助手轮次防重存储；生产必须注入 Redis 实现。 */
+  assistantTurnStore?: AssistantTurnStore;
+  /** 测试可注入的助手对话流工厂。 */
+  assistantStreamFnFactory?: CanvasAssistantStreamFnFactory;
+  /** 测试可注入的助手上游 fetch 实现。 */
+  assistantFetchImpl?: typeof globalThis.fetch;
 };
 
 const VIDEO_AUDIO_ERRORS: Record<VideoAudioError['code'], readonly [number, string]> = {
@@ -1690,6 +1703,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   const sseRateLimitPerMinute = parsePositiveInt(process.env.API_SSE_RATE_LIMIT_PER_MINUTE) ?? 30;
   const rateLimitWindowMs = 60_000;
   const rateLimiter: RateLimiter = options.rateLimiter ?? new MemoryRateLimiter();
+  const assistantTurnStore: AssistantTurnStore =
+    options.assistantTurnStore ?? new MemoryAssistantTurnStore();
   const videoDownloads =
     process.env.VIDEO_DOWNLOAD_LIMIT_ENABLED === 'false'
       ? undefined
@@ -2274,6 +2289,20 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     projectStore,
     principals: requestPrincipals,
     sessions: requestSessions,
+  });
+
+  registerCanvasAssistantRoutes(app, {
+    enabled: options.assistantEnabled,
+    turnStore: assistantTurnStore,
+    projectStore,
+    assetStore,
+    promptSkillStore,
+    settingsStore,
+    principals: requestPrincipals,
+    sessions: requestSessions,
+    requireSession: Boolean(options.newApiAccount),
+    streamFnFactory: options.assistantStreamFnFactory,
+    fetchImpl: options.assistantFetchImpl,
   });
   app.addHook('preClose', () => {
     closeAllBridgeConnections();
@@ -6146,6 +6175,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     await webhookEventStore.close?.();
     await authStore.close?.();
     await rateLimiter.close?.();
+    await assistantTurnStore.close?.();
   });
 
   return app;

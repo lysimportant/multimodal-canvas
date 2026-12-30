@@ -31,6 +31,7 @@ import { PrismaRunPersistence } from './run-persistence';
 import { PrismaAuthStore } from './auth-store';
 import { createNewApiRunExecutor } from './newapi-run-executor';
 import { createApiRateLimiter } from './runtime-rate-limit';
+import { createRuntimeAssistantTurnStore } from './assistant-turn-store';
 import { assertApiStartupConfiguration } from './startup-config';
 import { resolveS3DownloadMode, resolveS3UploadMode } from './upload-transport';
 
@@ -58,6 +59,7 @@ const uploadConfig = localUploadConfig(process.env, s3UploadMode === 'proxy');
 const s3DownloadMode = resolveS3DownloadMode(process.env.S3_DOWNLOAD_MODE);
 const prisma = process.env.DATABASE_URL ? new PrismaClient() : undefined;
 const rateLimiter = await createApiRateLimiter();
+const assistantTurnStore = await createRuntimeAssistantTurnStore();
 const runPersistence = prisma ? new PrismaRunPersistence(prisma) : undefined;
 const providerName = process.env.WORKER_PROVIDER === 'mock' ? 'mock' : 'newapi';
 if (
@@ -278,6 +280,7 @@ const app = buildApp({
       }
     : {}),
   rateLimiter,
+  assistantTurnStore,
 });
 const uploadArchiver =
   localUploads && blobStore instanceof S3BlobStore

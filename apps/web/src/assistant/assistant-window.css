@@ -1,0 +1,396 @@
+.canvas-assistant-ball {
+  position: fixed;
+  z-index: 62;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid color-mix(in srgb, #ffffff 32%, transparent);
+  border-radius: 999px;
+  background: linear-gradient(135deg, var(--mc-accent, #18794e), var(--mc-accent-strong, #12613e));
+  color: #ffffff;
+  box-shadow:
+    0 12px 28px var(--mc-shadow, rgb(29 46 39 / 20%)),
+    inset 0 1px 0 color-mix(in srgb, #ffffff 28%, transparent);
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  overflow: visible;
+  transition:
+    transform 0.18s cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 0.18s ease,
+    background-color 0.24s ease;
+}
+
+.canvas-assistant-ball::after {
+  content: '';
+  position: absolute;
+  inset: -2px;
+  border-radius: 999px;
+  border: 2px solid color-mix(in srgb, var(--mc-accent, #18794e) 65%, #ffffff);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.canvas-assistant-ball.is-open {
+  box-shadow:
+    0 10px 26px var(--mc-shadow, rgb(29 46 39 / 22%)),
+    0 0 0 3px var(--mc-focus, rgb(24 121 78 / 22%)),
+    inset 0 1px 0 color-mix(in srgb, #ffffff 34%, transparent);
+}
+
+.canvas-assistant-ball.is-pulsing-open::after {
+  animation: canvas-assistant-ball-ripple 420ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.canvas-assistant-ball.is-pulsing-close {
+  animation: canvas-assistant-ball-absorb 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.canvas-assistant-ball-icon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+}
+
+.canvas-assistant-ball-glyph {
+  position: absolute;
+  transition:
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms ease;
+}
+
+.canvas-assistant-ball-glyph.is-sparkles {
+  opacity: 1;
+  transform: rotate(0deg) scale(1);
+}
+
+.canvas-assistant-ball-glyph.is-close {
+  opacity: 0;
+  transform: rotate(-90deg) scale(0.45);
+}
+
+.canvas-assistant-ball.is-open .canvas-assistant-ball-glyph.is-sparkles {
+  opacity: 0;
+  transform: rotate(90deg) scale(0.45);
+}
+
+.canvas-assistant-ball.is-open .canvas-assistant-ball-glyph.is-close {
+  opacity: 1;
+  transform: rotate(0deg) scale(1);
+}
+
+.canvas-assistant-ball:hover {
+  transform: translateY(-1px) scale(1.04);
+  box-shadow:
+    0 16px 34px var(--mc-shadow, rgb(29 46 39 / 24%)),
+    0 0 0 3px var(--mc-focus, rgb(24 121 78 / 22%)),
+    inset 0 1px 0 color-mix(in srgb, #ffffff 34%, transparent);
+}
+
+.canvas-assistant-ball:active {
+  cursor: grabbing;
+  transform: scale(0.98);
+}
+
+.canvas-assistant-ball:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 3px var(--mc-focus, rgb(24 121 78 / 22%)),
+    0 12px 28px var(--mc-shadow, rgb(29 46 39 / 20%));
+}
+
+.canvas-assistant-ball.is-drop-active {
+  transform: scale(1.1);
+  box-shadow:
+    0 0 0 5px var(--mc-focus, rgb(24 121 78 / 22%)),
+    0 16px 34px var(--mc-shadow, rgb(29 46 39 / 26%));
+}
+
+.canvas-assistant-ball-spinner {
+  animation: canvas-assistant-spin 1s linear infinite;
+}
+
+.canvas-assistant-unread-dot {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  background: var(--mc-danger, #b42318);
+  border: 2px solid var(--mc-surface, #ffffff);
+  box-shadow: 0 2px 6px var(--mc-shadow, rgb(29 46 39 / 18%));
+}
+
+.canvas-assistant-panel {
+  position: fixed;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--mc-border, #e2e7eb);
+  border-radius: 20px;
+  background: var(--mc-surface, #ffffff);
+  color: var(--mc-text, #18212f);
+  box-shadow:
+    0 22px 56px var(--mc-shadow, rgb(29 46 39 / 14%)),
+    0 2px 8px color-mix(in srgb, var(--mc-text, #18212f) 6%, transparent);
+  transition:
+    background-color 240ms ease,
+    border-color 240ms ease,
+    color 200ms ease,
+    box-shadow 200ms ease;
+}
+
+.canvas-assistant-panel.is-card {
+  transform-origin: var(--assistant-origin-x, 100%) var(--assistant-origin-y, 100%);
+}
+
+.canvas-assistant-panel.is-card.is-emerging {
+  animation: canvas-assistant-emerge-from-ball 340ms cubic-bezier(0.22, 1.16, 0.36, 1) both;
+}
+
+.canvas-assistant-panel.is-drop-active {
+  border-color: var(--mc-accent, #18794e);
+  box-shadow:
+    0 0 0 3px var(--mc-focus, rgb(24 121 78 / 22%)),
+    0 22px 56px var(--mc-shadow, rgb(29 46 39 / 14%));
+}
+
+.canvas-assistant-panel.is-maximized {
+  inset: 16px;
+}
+
+.canvas-assistant-panel.is-sidebar {
+  top: 0;
+  right: 0;
+  bottom: 0;
+  border-radius: 0;
+  border-top: 0;
+  border-right: 0;
+  border-bottom: 0;
+  box-shadow: -8px 0 32px var(--mc-shadow, rgb(29 46 39 / 10%));
+}
+
+.canvas-assistant-panel.is-mobile.is-half {
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: min(62vh, 560px);
+  border-radius: 20px 20px 0 0;
+  border-bottom: 0;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.canvas-assistant-panel.is-mobile.is-full {
+  inset: 0;
+  border-radius: 0;
+  border: 0;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.canvas-assistant-header {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 48px;
+  padding: 0 10px 0 14px;
+  background: var(--mc-surface, #ffffff);
+  border-bottom: 1px solid var(--mc-border, #e2e7eb);
+  user-select: none;
+  touch-action: none;
+  cursor: grab;
+}
+
+.canvas-assistant-header:active {
+  cursor: grabbing;
+}
+
+.canvas-assistant-panel.is-maximized .canvas-assistant-header,
+.canvas-assistant-panel.is-sidebar .canvas-assistant-header,
+.canvas-assistant-panel.is-mobile .canvas-assistant-header {
+  cursor: default;
+}
+
+.canvas-assistant-panel.is-maximized .canvas-assistant-header:active,
+.canvas-assistant-panel.is-sidebar .canvas-assistant-header:active,
+.canvas-assistant-panel.is-mobile .canvas-assistant-header:active {
+  cursor: default;
+}
+
+.canvas-assistant-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--mc-text-strong, #172033);
+}
+
+.canvas-assistant-title > svg:first-child {
+  box-sizing: content-box;
+  padding: 5px;
+  border-radius: 8px;
+  background: var(--mc-accent-soft, #edf7f2);
+  color: var(--mc-accent, #18794e);
+}
+
+.canvas-assistant-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.canvas-assistant-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--mc-text-muted, #687386);
+  cursor: pointer;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease;
+}
+
+.canvas-assistant-icon-btn:hover {
+  background: var(--mc-surface-muted, #f0f3f5);
+  color: var(--mc-text-strong, #172033);
+}
+
+.canvas-assistant-icon-btn.is-active {
+  background: var(--mc-accent-soft, #edf7f2);
+  border-color: color-mix(in srgb, var(--mc-accent, #18794e) 28%, transparent);
+  color: var(--mc-accent-strong, #12613e);
+}
+
+.canvas-assistant-icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.canvas-assistant-icon-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--mc-focus, rgb(24 121 78 / 22%));
+}
+
+.canvas-assistant-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--mc-surface, #ffffff);
+}
+
+.canvas-assistant-resize-handle {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 16px;
+  height: 16px;
+  cursor: nwse-resize;
+}
+
+.canvas-assistant-resize-handle::after {
+  content: '';
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid var(--mc-border-strong, #d3dce0);
+  border-bottom: 1.5px solid var(--mc-border-strong, #d3dce0);
+  border-radius: 0 0 2px 0;
+  opacity: 0.7;
+}
+
+.canvas-assistant-sidebar-resizer {
+  position: absolute;
+  left: -3px;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: ew-resize;
+}
+
+.canvas-assistant-sidebar-resizer:hover::after {
+  content: '';
+  position: absolute;
+  left: 2px;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--mc-accent, #18794e);
+  opacity: 0.45;
+}
+
+@keyframes canvas-assistant-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes canvas-assistant-emerge-from-ball {
+  0% {
+    opacity: 0;
+    transform: scale(0.08);
+    border-radius: 999px;
+  }
+  55% {
+    opacity: 1;
+    border-radius: 26px;
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+    border-radius: 20px;
+  }
+}
+
+@keyframes canvas-assistant-ball-ripple {
+  0% {
+    opacity: 0.72;
+    transform: scale(0.95);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.75);
+  }
+}
+
+@keyframes canvas-assistant-ball-absorb {
+  0% {
+    transform: scale(1);
+  }
+  40% {
+    transform: scale(0.88);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .canvas-assistant-ball,
+  .canvas-assistant-ball::after,
+  .canvas-assistant-ball-glyph,
+  .canvas-assistant-panel,
+  .canvas-assistant-panel.is-card.is-emerging,
+  .canvas-assistant-ball.is-pulsing-open::after,
+  .canvas-assistant-ball.is-pulsing-close {
+    animation: none !important;
+    transition: none !important;
+  }
+}

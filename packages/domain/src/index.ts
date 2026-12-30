@@ -2740,3 +2740,4 @@ export * from './canvas-operations.js';
 export * from './video-prompt-references.js';
 export * from './video-reference-capability.js';
 export * from './video-presign.js';
+export * from './canvas-assistant.js';
