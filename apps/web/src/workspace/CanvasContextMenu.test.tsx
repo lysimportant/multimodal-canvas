@@ -589,7 +589,7 @@ describe('CanvasContextMenu', () => {
       const view = render(<CanvasContextMenu {...inputs} />);
       expect(screen.getByRole('menu', { name: '产品图节点操作' })).toBeInTheDocument();
       expect(screen.queryByRole('menuitem', { name: '开始生成' })).not.toBeInTheDocument();
-      expect(screen.queryByRole('menuitem', { name: '生成到新节点' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('menuitem', { name: '创建新节点' })).not.toBeInTheDocument();
 
       const stopName = runStatus === 'cancel_requested' ? '停止中' : '停止生成';
       const stopWithoutHandler = screen.getByRole('menuitem', { name: stopName });
@@ -642,7 +642,7 @@ describe('CanvasContextMenu', () => {
     },
   );
 
-  it('生成到新节点、启停及图片编辑仍按原契约返回参数', async () => {
+  it('创建新节点、启停及图片编辑仍按原契约返回参数', async () => {
     const user = userEvent.setup();
     const asset = node();
     const inputs = props({
@@ -650,7 +650,7 @@ describe('CanvasContextMenu', () => {
       onEditImage: vi.fn(),
     });
     render(<CanvasContextMenu {...inputs} />);
-    await user.click(screen.getByRole('menuitem', { name: '生成到新节点' }));
+    await user.click(screen.getByRole('menuitem', { name: '创建新节点' }));
     expect(inputs.onRunNode).toHaveBeenCalledWith(asset, 'newNode');
     await user.click(screen.getByRole('menuitem', { name: '停用节点' }));
     expect(inputs.onNodeEnabledChange).toHaveBeenCalledWith(asset.id, false);

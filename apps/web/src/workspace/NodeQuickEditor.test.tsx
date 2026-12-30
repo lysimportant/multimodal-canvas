@@ -1878,9 +1878,8 @@ describe('NodeQuickEditor', () => {
     });
     render(<NodeQuickEditor {...props} />);
     expect(screen.getByRole('button', { name: '生成' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: '新节点' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '新节点' })).toBeEnabled();
     await user.click(screen.getByRole('button', { name: '生成' }));
-    await user.click(screen.getByRole('button', { name: '新节点' }));
     expect(props.onRun).not.toHaveBeenCalled();
     expect(props.onRunNewNode).not.toHaveBeenCalled();
     const card = screen.getByRole('group', { name: '视频时长' });
@@ -5291,7 +5290,7 @@ describe('NodeQuickEditor', () => {
     expect(screen.getByRole('button', { name: '新节点' })).toBeVisible();
   });
 
-  it('无提示词时新节点禁用', async () => {
+  it('无提示词时新节点仍可创建草稿并提示不自动生成', async () => {
     render(
       <NodeQuickEditor
         {...makeProps({
@@ -5309,10 +5308,12 @@ describe('NodeQuickEditor', () => {
       />,
     );
     const fork = screen.getByRole('button', { name: '新节点' });
-    expect(fork).toBeDisabled();
+    expect(fork).toBeEnabled();
     await userEvent.hover(fork);
     await waitFor(() =>
-      expect(screen.getByRole('tooltip', { name: '请先填写提示词' })).toBeVisible(),
+      expect(
+        screen.getByRole('tooltip', { name: '创建关联的新节点草稿（不自动生成）' }),
+      ).toBeVisible(),
     );
   });
 

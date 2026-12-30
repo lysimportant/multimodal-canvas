@@ -400,8 +400,8 @@ function nodeMenuItems(
               menuItem(
                 'run-new',
                 CopyPlus,
-                '生成到新节点',
-                '保留当前节点，将结果生成到新节点',
+                '创建新节点',
+                '保留当前节点，创建关联的新节点草稿（不自动生成）',
                 () => run(() => props.onRunNode(node, 'newNode')),
                 unavailable,
               ),

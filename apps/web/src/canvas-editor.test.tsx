@@ -2938,7 +2938,8 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
       targetNodeId: child.id,
       targetHandle: 'input:referenceImage',
     });
-    await waitFor(() => expect(nodeRunRequestCounts.get(child.id)).toBe(1));
+    expect(nodeRunRequestCounts.get(child.id)).toBeUndefined();
+    expect(screen.getByText(`已创建${child.data.label}，确认后请手动点击生成`)).toBeInTheDocument();
     const childEditor = await screen.findByRole('region', { name: /生成设置$/ });
     expect(within(childEditor).getByText('全能参考')).toBeInTheDocument();
     expect(within(childEditor).getByRole('combobox', { name: '生成模式：全能参考' })).toBeEnabled();
@@ -3014,13 +3015,18 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const child = await waitFor(() => {
       const node = canvas.nodes.find((candidate) => candidate.id !== source.id);
       expect(node).toBeDefined();
-      expect(nodeRunRequestCounts.get(node!.id)).toBe(1);
       return node!;
     });
+    expect(nodeRunRequestCounts.get(child.id)).toBeUndefined();
     expect(child.data.videoMode).toBe('omni_reference');
     expect(child.data.promptDocument).toEqual(promptDocument);
     expect(child.data.prompt).toBe('让角色  缓慢转身');
     expect(child.data.resourceRefs).toEqual(resourceRefs);
+    const childEditor = await screen.findByRole('region', {
+      name: `${child.data.label}生成设置`,
+    });
+    await user.click(within(childEditor).getByRole('button', { name: '生成' }));
+    await waitFor(() => expect(nodeRunRequestCounts.get(child.id)).toBe(1));
     expect(lastNodeRunBody(child.id).promptDocument).toEqual(promptDocument);
 
     await waitFor(() => {
@@ -3600,7 +3606,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     });
   });
 
-  it('模型未声明图片编辑能力时仍可把修改结果生成到新节点', async () => {
+  it('模型未声明图片编辑能力时仍可创建图片修改新节点草稿且不自动提交', async () => {
     const { user } = await renderCanvas();
 
     await user.click(screen.getByRole('button', { name: '新建图片生成节点' }));
@@ -3608,7 +3614,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const source = findNodeByLabel('reference.png')!;
     await user.click(source);
     const editor = await fillSelectedPrompt(user, '换成夜景');
-    expect(within(editor).getByRole('button', { name: '新节点' })).toBeDisabled();
+    expect(within(editor).getByRole('button', { name: '新节点' })).toBeEnabled();
 
     await user.click(within(editor).getByRole('combobox', { name: /^模型：/ }));
     await user.click(screen.getByRole('option', { name: /普通图片模型/ }));
@@ -3623,12 +3629,13 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
       const child = canvas.nodes.find((node) => node.data.imageEditSource);
       expect(child).toBeDefined();
       expect(child?.data.modelAlias).toBe('image-plain-model');
-      expect(nodeRunRequestCounts.get(child!.id)).toBe(1);
+      expect(child?.data.prompt).toBe('换成夜景');
+      expect(nodeRunRequestCounts.get(child!.id)).toBeUndefined();
     });
     expect(nodeRunRequestCounts.get(source.getAttribute('data-id')!)).toBeUndefined();
   });
 
-  it.each([true, false])('图片新节点清理旧参考图并检查剩余文字要求：%s', async (hasText) => {
+  it.each([true, false])('图片新节点清理旧参考图并仅创建草稿不自动提交：%s', async (hasText) => {
     const parent: CanvasDocument['nodes'][number] = {
       id: 'image-with-reference',
       type: 'image',
@@ -3664,30 +3671,28 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const fork = within(editor).getByRole('button', { name: '新节点' });
     await waitFor(() => expect(fork).toBeEnabled());
     await user.click(fork);
+    const child = await waitFor(() => {
+      const node = canvas.nodes.find((candidate) => candidate.id !== parent.id);
+      expect(node).toBeDefined();
+      return node!;
+    });
+    expect(nodeRunRequestCounts.size).toBe(0);
+    expect(child.data.imageEditSource).toMatchObject({
+      sourceNodeId: parent.id,
+      assetId: `asset-restored-${parent.id}`,
+      version: 1,
+    });
+    expect(canvas.edges).toHaveLength(1);
+    expect(canvas.edges[0]).toMatchObject({ sourceNodeId: parent.id, targetNodeId: child.id });
     if (hasText) {
-      const child = await waitFor(() => {
-        const node = canvas.nodes.find((candidate) => candidate.id !== parent.id);
-        expect(node).toBeDefined();
-        expect(nodeRunRequestCounts.get(node!.id)).toBe(1);
-        return node!;
-      });
-      expect(lastNodeRunBody(child.id).promptDocument).toEqual({
+      expect(child.data.promptDocument).toEqual({
         version: 1,
         blocks: [{ type: 'text', text: 'Keep the composition. ' }],
       });
-      expect(runPromptOf(child.id)).toBe('Keep the composition.');
-      expect(child.data.imageEditSource).toMatchObject({
-        sourceNodeId: parent.id,
-        assetId: `asset-restored-${parent.id}`,
-        version: 1,
-      });
-      expect(child.data.promptDocument).toBeUndefined();
-      expect(canvas.edges).toHaveLength(1);
-      expect(canvas.edges[0]).toMatchObject({ sourceNodeId: parent.id, targetNodeId: child.id });
+      expect(child.data.prompt).toBe('Keep the composition. ');
     } else {
-      await screen.findByText('请先填写图片修改要求，再生成到新节点');
-      expect(flowNodes()).toHaveLength(1);
-      expect(nodeRunRequestCounts.size).toBe(0);
+      expect(child.data.promptDocument).toBeUndefined();
+      expect(child.data.prompt).toBeUndefined();
     }
     expect(canvas.nodes.find((node) => node.id === parent.id)?.data.promptDocument).toEqual(
       originalDocument,
@@ -3725,7 +3730,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     expect(canvas.nodes.find((item) => item.id === nodeId)?.data.imageEditSource).toBeUndefined();
   });
 
-  it('文字新节点不复制提示词，请求里带上原提示词和回显正文', async () => {
+  it('文字新节点保存拼接后的提示词和回显正文且不自动提交', async () => {
     const { user } = await renderCanvas();
     await user.click(screen.getByRole('button', { name: '新建文字生成节点' }));
     const source = findNodeByLabel('文字生成节点')!;
@@ -3747,14 +3752,16 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const parentBefore = structuredClone(canvas.nodes.find((node) => node.id === sourceId)!);
     await user.click(within(editor).getByRole('button', { name: '新节点' }));
     await waitFor(() => expect(flowNodes()).toHaveLength(2));
-    const child = canvas.nodes.find((node) => node.id !== sourceId);
-    expect(child).toBeDefined();
-    await waitFor(() => expect(nodeRunRequestCounts.get(child!.id)).toBe(1));
-    expect(child?.data.prompt).toBeUndefined();
-    expect(child?.data.promptDocument).toBeUndefined();
-    expect(runPromptOf(child!.id)).toContain('写一篇介绍');
-    expect(runPromptOf(child!.id)).toContain('【已生成内容】');
-    expect(runPromptOf(child!.id)).toContain('这是已生成的正文。');
+    const child = await waitFor(() => {
+      const node = canvas.nodes.find((candidate) => candidate.id !== sourceId);
+      expect(node).toBeDefined();
+      return node!;
+    });
+    expect(nodeRunRequestCounts.get(child.id)).toBeUndefined();
+    expect(child.data.prompt).toContain('写一篇介绍');
+    expect(child.data.prompt).toContain('【已生成内容】');
+    expect(child.data.prompt).toContain('这是已生成的正文。');
+    expect(child.data.promptDocument).toBeDefined();
     expect(canvas.nodes.find((node) => node.id === sourceId)?.data.prompt).toBe(
       parentBefore.data.prompt,
     );

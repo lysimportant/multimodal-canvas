@@ -2768,7 +2768,7 @@ describe('App 组件库迁移', () => {
     const requests = entries.filter(
       (entry) => entry.action === '请求已发出' && entry.path === '/v1/nodes/a/runs',
     );
-    expect(attempts).toHaveLength(3);
+    expect(attempts).toHaveLength(2);
     expect(requests).toHaveLength(1);
     expect(attempts.some((entry) => entry.operationId === requests[0]?.operationId)).toBe(true);
     expect(view.canvas!.busyNodeIds).toEqual(new Set(['a']));
@@ -5016,7 +5016,7 @@ describe('App 节点参数提交', () => {
   });
 
   it.each(['sameNode', 'newNode'] as const)(
-    '未知音色在 %s 入口允许提交且保留历史值',
+    '未知音色在 %s 入口保留历史值（新节点仅建草稿不提交）',
     async (target) => {
       const node: CanvasDocument['nodes'][number] = {
         ...emptyNode('image-node'),
@@ -5038,19 +5038,25 @@ describe('App 节点参数提交', () => {
       const requests = fetchMock.mock.calls.filter(
         ([url, init]) => init?.method === 'POST' && /\/v1\/nodes\/[^/]+\/runs$/.test(String(url)),
       );
-      expect(requests).toHaveLength(1);
-      const [url, init] = requests[0]!;
-      if (target === 'sameNode') expect(String(url)).toContain(`/v1/nodes/${node.id}/runs`);
-      else expect(String(url)).not.toContain(`/v1/nodes/${node.id}/runs`);
-      expect(JSON.parse(String(init?.body))).toMatchObject({
-        projectId: project.id,
-        modelAlias: 'test-tts',
-        parameters: {
-          voice: 'custom voice',
-          response_format: 'wav',
-          prompt: 'Read the sample.',
-        },
-      });
+      if (target === 'sameNode') {
+        expect(requests).toHaveLength(1);
+        const [url, init] = requests[0]!;
+        expect(String(url)).toContain(`/v1/nodes/${node.id}/runs`);
+        expect(JSON.parse(String(init?.body))).toMatchObject({
+          projectId: project.id,
+          modelAlias: 'test-tts',
+          parameters: {
+            voice: 'custom voice',
+            response_format: 'wav',
+            prompt: 'Read the sample.',
+          },
+        });
+      } else {
+        expect(requests).toHaveLength(0);
+        const child = view.canvas!.nodes.find((entry) => entry.id !== node.id);
+        expect(child?.data.parameters).toEqual(node.data.parameters);
+        expect(child?.data.prompt).toBe('Read the sample.');
+      }
       expect(view.canvas!.nodes).toHaveLength(target === 'sameNode' ? 1 : 2);
       expect(view.canvas!.nodes.find((entry) => entry.id === node.id)?.data.parameters).toEqual(
         node.data.parameters,
@@ -5059,7 +5065,7 @@ describe('App 节点参数提交', () => {
   );
 
   it.each(['sameNode', 'newNode'] as const)(
-    '图片尺寸参数冲突时 %s 入口仍允许提交并保留原值',
+    '图片尺寸参数冲突时 %s 入口保留原值（新节点仅建草稿不提交）',
     async (target) => {
       const node = imageNode('image-node', 'image-model');
       node.data = {
@@ -5075,12 +5081,19 @@ describe('App 节点参数提交', () => {
       const requests = fetchMock.mock.calls.filter(
         ([url, init]) => init?.method === 'POST' && /\/v1\/nodes\/[^/]+\/runs$/.test(String(url)),
       );
-      expect(requests).toHaveLength(1);
-      expect(JSON.parse(String(requests[0]![1]!.body))).toMatchObject({
-        projectId: project.id,
-        modelAlias: 'image-model',
-        parameters: { size: '1024x1024', prompt: 'Change the lighting.' },
-      });
+      if (target === 'sameNode') {
+        expect(requests).toHaveLength(1);
+        expect(JSON.parse(String(requests[0]![1]!.body))).toMatchObject({
+          projectId: project.id,
+          modelAlias: 'image-model',
+          parameters: { size: '1024x1024', prompt: 'Change the lighting.' },
+        });
+      } else {
+        expect(requests).toHaveLength(0);
+        const child = view.canvas!.nodes.find((entry) => entry.id !== node.id);
+        expect(child?.data.parameters).toEqual({ size: '1024x1024' });
+        expect(child?.data.prompt).toBe('Change the lighting.');
+      }
       expect(view.canvas!.nodes).toHaveLength(target === 'sameNode' ? 1 : 2);
       expect(view.canvas!.nodes.find((entry) => entry.id === node.id)?.data.parameters).toEqual(
         node.data.parameters,
@@ -5089,7 +5102,7 @@ describe('App 节点参数提交', () => {
   );
 
   it.each(['sameNode', 'newNode'] as const)(
-    '未知图片模型的尺寸在 %s 入口允许提交并保留原值',
+    '未知图片模型的尺寸在 %s 入口保留原值（新节点仅建草稿不提交）',
     async (target) => {
       const node = imageNode('image-node', 'gpt-image-2.5-sunburst');
       node.data = {
@@ -5105,12 +5118,19 @@ describe('App 节点参数提交', () => {
       const requests = fetchMock.mock.calls.filter(
         ([url, init]) => init?.method === 'POST' && /\/v1\/nodes\/[^/]+\/runs$/.test(String(url)),
       );
-      expect(requests).toHaveLength(1);
-      expect(JSON.parse(String(requests[0]![1]!.body))).toMatchObject({
-        projectId: project.id,
-        modelAlias: 'gpt-image-2.5-sunburst',
-        parameters: { size: '3840x3840', prompt: 'Change the lighting.' },
-      });
+      if (target === 'sameNode') {
+        expect(requests).toHaveLength(1);
+        expect(JSON.parse(String(requests[0]![1]!.body))).toMatchObject({
+          projectId: project.id,
+          modelAlias: 'gpt-image-2.5-sunburst',
+          parameters: { size: '3840x3840', prompt: 'Change the lighting.' },
+        });
+      } else {
+        expect(requests).toHaveLength(0);
+        const child = view.canvas!.nodes.find((entry) => entry.id !== node.id);
+        expect(child?.data.parameters).toEqual({ size: '3840x3840' });
+        expect(child?.data.prompt).toBe('Change the lighting.');
+      }
       expect(view.canvas!.nodes).toHaveLength(target === 'sameNode' ? 1 : 2);
       expect(view.canvas!.nodes.find((entry) => entry.id === node.id)?.data.parameters).toEqual(
         node.data.parameters,
@@ -5264,13 +5284,15 @@ describe('App 节点参数提交', () => {
     expect(child!.data.modelAlias).toBe('exact-image-model');
     expect(child!.data.credentialId).toBe('synthetic-image-credential');
     expect(child!.data.parameters).toEqual({ size: '2160x3840', providerOption: 'preserved' });
-    expect(canvas.nodes.find((candidate) => candidate.id === node.id)?.position).toEqual({
-      x: 720,
-      y: 480,
-    });
-    expect(canvas.nodes.find((candidate) => candidate.id === child!.id)).toMatchObject({
-      position: child!.position,
-      data: { parameters: child!.data.parameters },
+    await waitFor(() => {
+      expect(canvas.nodes.find((candidate) => candidate.id === node.id)?.position).toEqual({
+        x: 720,
+        y: 480,
+      });
+      expect(canvas.nodes.find((candidate) => candidate.id === child!.id)).toMatchObject({
+        position: child!.position,
+        data: { parameters: child!.data.parameters },
+      });
     });
     expect(
       resolveImageOutputParameters(child!.data.parameters ?? {}, child!.data.modelAlias),
@@ -5281,18 +5303,8 @@ describe('App 节点参数提交', () => {
         size: '2160x3840',
       }),
     );
-    expect(submitted).toHaveLength(1);
-    expect(submitted[0]!.nodeId).toBe(child!.id);
-    expect(submitted[0]!.body).toEqual({
-      projectId: project.id,
-      modelAlias: 'exact-image-model',
-      credentialId: 'synthetic-image-credential',
-      parameters: {
-        size: '2160x3840',
-        providerOption: 'preserved',
-        prompt: 'Change the lighting.',
-      },
-    });
+    expect(submitted).toHaveLength(0);
+    expect(child!.data.prompt).toBe('Change the lighting.');
   });
 
   it.each([undefined, 'low'] as const)(

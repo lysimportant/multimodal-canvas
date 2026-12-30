@@ -6910,7 +6910,7 @@ function WorkspaceAppContent({
   );
 
   /**
-   * 提交节点运行。`sameNode` 原地生成；`newNode` 建子节点并把当前提示词只放进请求体。
+   * 节点运行或分叉入口。`sameNode` 原地生成；`newNode` 仅创建关联草稿子节点，不自动提交生成。
    * @param node 被点击的节点。
    * @param target 写入目标。
    * @param promptOverride 仅用于本次 POST 的提示词，不写回节点 data。
@@ -6928,7 +6928,7 @@ function WorkspaceAppContent({
       const videoUpscale =
         currentNode.data.mediaType === 'video' && isVideoUpscaleModel(currentNode.data.modelAlias);
       const operationId = existingOperation?.id ?? createOperationLogId('operation');
-      if (!existingOperation) {
+      if (!existingOperation && target !== 'newNode') {
         const requestedCount = videoUpscale ? 1 : currentNode.data.generationCount;
         recordOperationLog(authUser?.id, {
           category: 'generation',
@@ -6993,258 +6993,236 @@ function WorkspaceAppContent({
           setNotice({ kind: 'error', message: '当前节点还没有回显，无法创建新节点' });
           return;
         }
-        if (!nodeHasPrompt(source.data)) {
-          setNotice({ kind: 'error', message: '请先填写提示词' });
-          return;
-        }
         if (source.data.enabled === false) {
-          setNotice({ kind: 'error', message: '节点已停用，请先启用后再运行' });
+          setNotice({ kind: 'error', message: '节点已停用，请先启用后再操作' });
           return;
         }
 
-        const operation: NodeRunOperation = {
-          id: operationId,
-          sourceNodeId: source.id,
-          nodeIds: new Set([source.id]),
-          runs: new Map(),
-          cancellingRunIds: new Set(),
-          stopRequested: false,
-          lifecycle: runPollingLifecycleRef.current,
-          authGeneration: getAuthSessionGeneration(),
-          projectId,
+        const mediaType = source.data.mediaType;
+        const dimensions = getNewNodeDimensions(mediaType);
+        const position = getNodePlacementRightOf(source, nodesRef.current, dimensions);
+        const preferredModelNotice = nodePreferenceNoticeRef.current;
+        const extraData: Partial<AssetFlowNode['data']> = {
+          ...inheritedGenerateData(source.data),
+          label: createUniqueForkLabel(source.data.label, nodesRef.current),
         };
-        nodeRunOperationByNodeRef.current.set(source.id, operation);
-        nodeRunControlStore.set(source.id, {
-          stoppable: true,
-          stopRequested: false,
-          submitting: false,
-        });
-        nodeRunLocksRef.current.add(source.id);
-        syncNodeLocks();
-        try {
-          let runPromptOverride: NodeRunPromptOverride = {
-            ...(source.data.prompt !== undefined ? { prompt: source.data.prompt } : {}),
-            ...(source.data.promptDocument
-              ? { promptDocument: structuredClone(source.data.promptDocument) }
-              : {}),
+        const extraEdges: FlowEdge[] = [];
+
+        let frameNode: AssetFlowNode | undefined;
+        if (mediaType === 'image') {
+          const imageEditSource = freezeImageEditSource(source);
+          if (!imageEditSource) {
+            setNotice({ kind: 'error', message: '该节点还没有图片内容，请先上传或生成图片' });
+            return;
+          }
+          extraData.imageEditSource = imageEditSource;
+          if (source.data.prompt !== undefined || source.data.promptDocument) {
+            const imagePrompt = imageForkPromptOverride(source.data);
+            if (nodeHasPrompt(imagePrompt)) {
+              if (imagePrompt.promptDocument) {
+                extraData.promptDocument = imagePrompt.promptDocument;
+              }
+              if (imagePrompt.prompt !== undefined) {
+                extraData.prompt = imagePrompt.prompt;
+              }
+            }
+          }
+        } else if (mediaType === 'text') {
+          const operation: NodeRunOperation = {
+            id: operationId,
+            sourceNodeId: source.id,
+            nodeIds: new Set([source.id]),
+            runs: new Map(),
+            cancellingRunIds: new Set(),
+            stopRequested: false,
+            lifecycle: runPollingLifecycleRef.current,
+            authGeneration: getAuthSessionGeneration(),
+            projectId,
           };
-          if (source.data.mediaType === 'image') {
-            runPromptOverride = imageForkPromptOverride(source.data);
-            if (!nodeHasPrompt(runPromptOverride)) {
-              setNotice({ kind: 'error', message: '请先填写图片修改要求，再生成到新节点' });
-              return;
-            }
-          } else if (source.data.mediaType === 'text') {
-            try {
-              const echoText = await fetchNodeEchoText(source);
-              runPromptOverride = appendGeneratedContentToPrompt(source.data, echoText);
-            } catch (error) {
-              setNotice({
-                kind: 'error',
-                message: error instanceof Error ? error.message : '无法读取当前回显正文',
-              });
-              return;
-            }
-          }
-          if (!isOperationCurrent(operation) || operation.stopRequested) return;
-
-          const mediaType = source.data.mediaType;
-          const dimensions = getNewNodeDimensions(mediaType);
-          const position = getNodePlacementRightOf(source, nodesRef.current, dimensions);
-          const preferredModelNotice = nodePreferenceNoticeRef.current;
-          const extraData: Partial<AssetFlowNode['data']> = {
-            ...inheritedGenerateData(source.data),
-            label: createUniqueForkLabel(source.data.label, nodesRef.current),
-          };
-          const extraEdges: FlowEdge[] = [];
-
-          let frameNode: AssetFlowNode | undefined;
-          if (mediaType === 'image') {
-            const imageEditSource = freezeImageEditSource(source);
-            if (!imageEditSource) {
-              setNotice({ kind: 'error', message: '该节点还没有图片内容，请先上传或生成图片' });
-              return;
-            }
-            extraData.imageEditSource = imageEditSource;
-          } else if (mediaType === 'video') {
-            frameNode = findReadyFinalFrameImageNode(
-              source,
-              nodesRef.current,
-              runRecordsRef.current[source.id],
-            );
-            const sourceConnectedAssets = collectConnectedPromptAssets(
-              source.id,
-              nodesRef.current,
-              edgesRef.current,
-              assetsRef.current,
-            );
-            const sourcePromptDocument = projectConnectedPromptDocument(
-              {
-                prompt: source.data.prompt,
-                promptDocument: source.data.promptDocument,
-              },
-              sourceConnectedAssets,
-            );
-            extraData.completionAction = 'none';
-            extraData.videoMode = 'omni_reference';
-            if (sourcePromptDocument) {
-              extraData.promptDocument = structuredClone(sourcePromptDocument);
-              extraData.prompt = renderPromptDocument(sourcePromptDocument);
-            } else if (source.data.prompt !== undefined) {
-              extraData.prompt = source.data.prompt;
-            }
-            const mentionKeys = new Set<string>();
-            for (const block of sourcePromptDocument?.blocks ?? []) {
-              if (block.type === 'mention') {
-                mentionKeys.add(JSON.stringify([block.assetId, block.assetVersion]));
-              }
-            }
-            const seenRefKeys = new Set<string>();
-            const videoResourceRefs: NodeResourceRef[] = [];
-            for (const ref of source.data.resourceRefs ?? []) {
-              const key = JSON.stringify([ref.assetId, ref.assetVersion]);
-              if (ref.attached === true || mentionKeys.has(key)) {
-                videoResourceRefs.push(structuredClone(ref));
-                seenRefKeys.add(key);
-              }
-            }
-            if (source.data.videoMode === 'omni_reference') {
-              for (const input of sourceConnectedAssets) {
-                if (input.versionUnavailable || !input.sourceNodeId) continue;
-                if (frameNode && input.sourceNodeId === frameNode.id) continue;
-                const key = JSON.stringify([input.id, input.assetVersion]);
-                if (!seenRefKeys.has(key) && !mentionKeys.has(key)) {
-                  videoResourceRefs.push({
-                    id: createConnectedResourceReferenceId(input.sourceNodeId, input.id),
-                    assetId: input.id,
-                    mediaType: input.mediaType,
-                    name:
-                      input.referenceName ??
-                      input.sourceDisplayName ??
-                      defaultResourceDisplayName(input.name),
-                    ...(input.assetVersion !== undefined
-                      ? { assetVersion: input.assetVersion }
-                      : {}),
-                    attached: true,
-                  });
-                  seenRefKeys.add(key);
-                }
-              }
-            }
-            if (videoResourceRefs.length > 0) {
-              extraData.resourceRefs = videoResourceRefs;
-            }
-          }
-
-          const child = createGenerateNode(mediaType, position, extraData);
-
-          if (mediaType === 'image') {
-            const connection = buildConnectedGenerateNodeConnection(
-              {
-                mediaType: 'image',
-                position,
-                existingNodeId: source.id,
-                handleType: 'source',
-                handleId: 'output:image',
-                role: 'imageEdit',
-                label: '图片修改节点',
-              },
-              child.id,
-              source,
-            );
-            const validation = validateCanvasConnection(
-              connection,
-              [...nodesRef.current, child],
-              edgesRef.current,
-            );
-            if (!validation.ok) {
-              setNotice({
-                kind: 'error',
-                message:
-                  validation.reason === 'cycle'
-                    ? '不能创建循环依赖，修改节点未创建'
-                    : '来源图无法连接到修改节点，请重新选择图片节点',
-              });
-              return;
-            }
-            extraEdges.push({
-              ...connection,
-              id: `edge_${connection.source}_${connection.target}_${Date.now()}`,
-              animated: true,
-            });
-          } else if (mediaType === 'video') {
-            if (frameNode) {
-              const connection = buildConnectedGenerateNodeConnection(
-                {
-                  mediaType: 'video',
-                  position,
-                  existingNodeId: frameNode.id,
-                  handleType: 'source',
-                  handleId: 'output:image',
-                  role: 'referenceImage',
-                  label: '视频参考图节点',
-                  videoMode: 'omni_reference',
-                },
-                child.id,
-                frameNode,
-              );
-              const validation = validateCanvasConnection(
-                connection,
-                [...nodesRef.current, child],
-                edgesRef.current,
-              );
-              if (!validation.ok) {
-                setNotice({
-                  kind: 'error',
-                  message:
-                    validation.reason === 'cycle'
-                      ? '不能创建循环依赖，修改节点未创建'
-                      : '末帧图无法连接到新视频节点',
-                });
-                return;
-              }
-              extraEdges.push({
-                ...connection,
-                id: `edge_${connection.source}_${connection.target}_${Date.now()}`,
-                animated: true,
-              });
-            }
-          }
-
-          nodePreferenceNoticeRef.current = preferredModelNotice;
-          commitForkGraph(child, extraEdges, source.id);
-          operation.nodeIds.add(child.id);
-          nodeRunOperationByNodeRef.current.set(child.id, operation);
-          nodeRunControlStore.set(child.id, {
+          nodeRunOperationByNodeRef.current.set(source.id, operation);
+          nodeRunControlStore.set(source.id, {
             stoppable: true,
             stopRequested: false,
             submitting: false,
           });
-          setNotice(
-            preferredModelNotice
-              ? { kind: 'error', message: `已创建新节点；${preferredModelNotice}` }
-              : { kind: 'success', message: `已创建${child.data.label}并开始生成` },
-          );
-          await runNode(
-            child,
-            'sameNode',
-            mediaType === 'video' ? undefined : runPromptOverride,
-            operation,
-          );
-        } catch (error) {
-          setNotice({
-            kind: 'error',
-            message: error instanceof Error ? error.message : '新节点生成失败',
-          });
-        } finally {
-          for (const operationNodeId of operation.nodeIds) {
-            if (nodeRunOperationByNodeRef.current.get(operationNodeId) !== operation) continue;
-            nodeRunOperationByNodeRef.current.delete(operationNodeId);
-            nodeRunLocksRef.current.delete(operationNodeId);
-            nodeRunControlStore.clear(operationNodeId);
-          }
+          nodeRunLocksRef.current.add(source.id);
           syncNodeLocks();
+          try {
+            const echoText = await fetchNodeEchoText(source);
+            if (!isOperationCurrent(operation) || operation.stopRequested) return;
+            const appended = appendGeneratedContentToPrompt(source.data, echoText);
+            extraData.promptDocument = appended.promptDocument;
+            extraData.prompt = appended.prompt;
+          } catch (error) {
+            setNotice({
+              kind: 'error',
+              message: error instanceof Error ? error.message : '无法读取当前回显正文',
+            });
+            return;
+          } finally {
+            for (const operationNodeId of operation.nodeIds) {
+              if (nodeRunOperationByNodeRef.current.get(operationNodeId) !== operation) continue;
+              nodeRunOperationByNodeRef.current.delete(operationNodeId);
+              nodeRunLocksRef.current.delete(operationNodeId);
+              nodeRunControlStore.clear(operationNodeId);
+            }
+            syncNodeLocks();
+          }
+        } else if (mediaType === 'audio') {
+          if (source.data.promptDocument) {
+            extraData.promptDocument = structuredClone(source.data.promptDocument);
+          }
+          if (source.data.prompt !== undefined) {
+            extraData.prompt = source.data.prompt;
+          }
+        } else if (mediaType === 'video') {
+          frameNode = findReadyFinalFrameImageNode(
+            source,
+            nodesRef.current,
+            runRecordsRef.current[source.id],
+          );
+          const sourceConnectedAssets = collectConnectedPromptAssets(
+            source.id,
+            nodesRef.current,
+            edgesRef.current,
+            assetsRef.current,
+          );
+          const sourcePromptDocument = projectConnectedPromptDocument(
+            {
+              prompt: source.data.prompt,
+              promptDocument: source.data.promptDocument,
+            },
+            sourceConnectedAssets,
+          );
+          extraData.completionAction = 'none';
+          extraData.videoMode = 'omni_reference';
+          if (sourcePromptDocument) {
+            extraData.promptDocument = structuredClone(sourcePromptDocument);
+            extraData.prompt = renderPromptDocument(sourcePromptDocument);
+          } else if (source.data.prompt !== undefined) {
+            extraData.prompt = source.data.prompt;
+          }
+          const mentionKeys = new Set<string>();
+          for (const block of sourcePromptDocument?.blocks ?? []) {
+            if (block.type === 'mention') {
+              mentionKeys.add(JSON.stringify([block.assetId, block.assetVersion]));
+            }
+          }
+          const seenRefKeys = new Set<string>();
+          const videoResourceRefs: NodeResourceRef[] = [];
+          for (const ref of source.data.resourceRefs ?? []) {
+            const key = JSON.stringify([ref.assetId, ref.assetVersion]);
+            if (ref.attached === true || mentionKeys.has(key)) {
+              videoResourceRefs.push(structuredClone(ref));
+              seenRefKeys.add(key);
+            }
+          }
+          if (source.data.videoMode === 'omni_reference') {
+            for (const input of sourceConnectedAssets) {
+              if (input.versionUnavailable || !input.sourceNodeId) continue;
+              if (frameNode && input.sourceNodeId === frameNode.id) continue;
+              const key = JSON.stringify([input.id, input.assetVersion]);
+              if (!seenRefKeys.has(key) && !mentionKeys.has(key)) {
+                videoResourceRefs.push({
+                  id: createConnectedResourceReferenceId(input.sourceNodeId, input.id),
+                  assetId: input.id,
+                  mediaType: input.mediaType,
+                  name:
+                    input.referenceName ??
+                    input.sourceDisplayName ??
+                    defaultResourceDisplayName(input.name),
+                  ...(input.assetVersion !== undefined ? { assetVersion: input.assetVersion } : {}),
+                  attached: true,
+                });
+                seenRefKeys.add(key);
+              }
+            }
+          }
+          if (videoResourceRefs.length > 0) {
+            extraData.resourceRefs = videoResourceRefs;
+          }
         }
+
+        const child = createGenerateNode(mediaType, position, extraData);
+
+        if (mediaType === 'image') {
+          const connection = buildConnectedGenerateNodeConnection(
+            {
+              mediaType: 'image',
+              position,
+              existingNodeId: source.id,
+              handleType: 'source',
+              handleId: 'output:image',
+              role: 'imageEdit',
+              label: '图片修改节点',
+            },
+            child.id,
+            source,
+          );
+          const validation = validateCanvasConnection(
+            connection,
+            [...nodesRef.current, child],
+            edgesRef.current,
+          );
+          if (!validation.ok) {
+            setNotice({
+              kind: 'error',
+              message:
+                validation.reason === 'cycle'
+                  ? '不能创建循环依赖，修改节点未创建'
+                  : '来源图无法连接到修改节点，请重新选择图片节点',
+            });
+            return;
+          }
+          extraEdges.push({
+            ...connection,
+            id: `edge_${connection.source}_${connection.target}_${Date.now()}`,
+            animated: true,
+          });
+        } else if (mediaType === 'video' && frameNode) {
+          const connection = buildConnectedGenerateNodeConnection(
+            {
+              mediaType: 'video',
+              position,
+              existingNodeId: frameNode.id,
+              handleType: 'source',
+              handleId: 'output:image',
+              role: 'referenceImage',
+              label: '视频参考图节点',
+              videoMode: 'omni_reference',
+            },
+            child.id,
+            frameNode,
+          );
+          const validation = validateCanvasConnection(
+            connection,
+            [...nodesRef.current, child],
+            edgesRef.current,
+          );
+          if (!validation.ok) {
+            setNotice({
+              kind: 'error',
+              message:
+                validation.reason === 'cycle'
+                  ? '不能创建循环依赖，修改节点未创建'
+                  : '末帧图无法连接到新视频节点',
+            });
+            return;
+          }
+          extraEdges.push({
+            ...connection,
+            id: `edge_${connection.source}_${connection.target}_${Date.now()}`,
+            animated: true,
+          });
+        }
+
+        nodePreferenceNoticeRef.current = preferredModelNotice;
+        commitForkGraph(child, extraEdges, source.id);
+        setNotice(
+          preferredModelNotice
+            ? { kind: 'error', message: `已创建新节点；${preferredModelNotice}` }
+            : { kind: 'success', message: `已创建${child.data.label}，确认后请手动点击生成` },
+        );
         return;
       }
 

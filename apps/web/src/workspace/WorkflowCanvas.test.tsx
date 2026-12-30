@@ -1132,7 +1132,7 @@ describe('WorkflowCanvas context menu', () => {
     render(<WorkflowCanvas {...props} />);
     const target = screen.getByTestId(`canvas-node-${node.id}`);
     fireEvent.doubleClick(target);
-    await user.click(screen.getByRole('menuitem', { name: '生成到新节点' }));
+    await user.click(screen.getByRole('menuitem', { name: '创建新节点' }));
     expect(props.onRunNode).toHaveBeenCalledWith(node, 'newNode');
     fireEvent.doubleClick(target);
     await user.click(screen.getByRole('menuitem', { name: '修改图片' }));
@@ -1186,7 +1186,7 @@ describe('WorkflowCanvas context menu', () => {
     await userEvent.click(screen.getByRole('button', { name: '生成' }));
     expect(props.onRunNode).toHaveBeenLastCalledWith(b, 'sameNode');
     fireEvent.doubleClick(screen.getByTestId('canvas-node-b'));
-    for (const name of ['开始生成', '生成到新节点']) {
+    for (const name of ['开始生成', '创建新节点']) {
       expect(screen.getByRole('menuitem', { name })).not.toHaveAttribute('aria-disabled', 'true');
     }
     await userEvent.click(screen.getByRole('menuitem', { name: '开始生成' }));
@@ -1195,7 +1195,7 @@ describe('WorkflowCanvas context menu', () => {
     expect(screen.getByRole('button', { name: '生成中' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '新节点' })).toBeDisabled();
     fireEvent.doubleClick(screen.getByTestId('canvas-node-a'));
-    for (const name of ['开始生成', '生成到新节点']) {
+    for (const name of ['开始生成', '创建新节点']) {
       expect(screen.getByRole('menuitem', { name })).toHaveAttribute('aria-disabled', 'true');
     }
     expect(props.onRunNode).toHaveBeenCalledTimes(2);
@@ -1263,7 +1263,7 @@ describe('WorkflowCanvas context menu', () => {
       }
       expect(within(menu).queryByRole('menuitem', { name: '开始生成' })).not.toBeInTheDocument();
       expect(
-        within(menu).queryByRole('menuitem', { name: '生成到新节点' }),
+        within(menu).queryByRole('menuitem', { name: '创建新节点' }),
       ).not.toBeInTheDocument();
       fireEvent.keyDown(menu, { key: 'Escape' });
       expect(screen.queryByRole('menu', { name: menuName })).not.toBeInTheDocument();
@@ -1501,7 +1501,7 @@ describe('WorkflowCanvas context menu', () => {
     const target = screen.getByTestId(`canvas-node-${node.id}`);
     fireEvent.doubleClick(target);
     expect(screen.queryByRole('menuitem', { name: '开始生成' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('menuitem', { name: '生成到新节点' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: '创建新节点' })).not.toBeInTheDocument();
     for (const name of ['停止生成', '修改图片']) {
       const item = screen.getByRole('menuitem', { name });
       expect(item).toHaveAttribute('aria-disabled', 'true');

@@ -1811,19 +1811,7 @@ export function NodeQuickEditor({
             {!videoUpscale && canForkNewNode(node) ? (
               <Tooltip
                 title={
-                  busy
-                    ? '生成中'
-                    : !enabled
-                      ? '节点已停用'
-                      : !currentModel
-                        ? '请先选择本人可用的分组模型'
-                        : generationCountIssue || durationIssue || mediaParameterIssue
-                          ? (generationCountIssue ?? durationIssue ?? mediaParameterIssue)
-                          : !hasPrompt
-                            ? '请先填写提示词'
-                            : mediaParameterIssue
-                              ? mediaParameterIssue
-                              : '把修改结果写到新节点'
+                  busy ? '生成中' : !enabled ? '节点已停用' : '创建关联的新节点草稿（不自动生成）'
                 }
                 placement="top"
               >
@@ -1832,15 +1820,7 @@ export function NodeQuickEditor({
                   className="button node-quick-editor-run node-quick-editor-run-new"
                   aria-label="新节点"
                   onClick={() => onRunNewNode?.()}
-                  disabled={
-                    busy ||
-                    !enabled ||
-                    !onRunNewNode ||
-                    !currentModel ||
-                    Boolean(generationCountIssue || durationIssue || mediaParameterIssue) ||
-                    !hasPrompt ||
-                    Boolean(mediaParameterIssue)
-                  }
+                  disabled={busy || !enabled || !onRunNewNode}
                 >
                   <GitFork size={16} aria-hidden="true" />
                   <span>新节点</span>
