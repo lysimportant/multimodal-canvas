@@ -7,8 +7,7 @@
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -16,7 +15,11 @@ import { fileURLToPath } from 'node:url';
 const BRIDGE_PATH = fileURLToPath(new URL('../dist/index.js', import.meta.url));
 const FAKE_AGENT_PATH = fileURLToPath(new URL('./fixtures/fake-acp-agent.mjs', import.meta.url));
 const CONNECT_TOKEN = 'test-connect-token-0123456789';
-const WORK_DIR = mkdtempSync(join(tmpdir(), 'canvas-bridge-test-'));
+const BRIDGE_TEST_TMP_ROOT = fileURLToPath(
+  new URL('../../../.local-tests/bridge/', import.meta.url),
+);
+mkdirSync(BRIDGE_TEST_TMP_ROOT, { recursive: true });
+const WORK_DIR = mkdtempSync(join(BRIDGE_TEST_TMP_ROOT, 'canvas-bridge-test-'));
 const AGENT_LOG = join(WORK_DIR, 'fake-agent.ndjson');
 
 let bridge = null;
@@ -403,7 +406,7 @@ describe('canvas-bridge 本地直连模式', () => {
 });
 
 describe('canvas-bridge 免令牌模式（--no-token）', () => {
-  const NO_TOKEN_HOME = mkdtempSync(join(tmpdir(), 'canvas-bridge-no-token-'));
+  const NO_TOKEN_HOME = mkdtempSync(join(BRIDGE_TEST_TMP_ROOT, 'canvas-bridge-no-token-'));
   const ALLOWED_ORIGIN = 'http://127.0.0.1:5173';
   const FOREIGN_ORIGIN = 'http://evil.example.test';
   let server = null;

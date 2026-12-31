@@ -13,6 +13,10 @@ import {
   type CanvasAssistantStreamFnFactory,
 } from './assistant-routes';
 import { MemoryAssistantTurnStore, type AssistantTurnStore } from './assistant-turn-store';
+import {
+  MemoryAssistantInstructionStore,
+  NewApiAssistantInstructionStore,
+} from './assistant-instruction-store';
 import { registerAgentBridgeRoutes, closeAllBridgeConnections } from './agent-bridge-routes';
 import { AssetThumbnailService, sendAssetThumbnail } from './asset-thumbnails';
 import type { ResultMediaCache } from './result-media-cache';
@@ -184,6 +188,7 @@ import { registerAccountRoutes } from './account-routes';
 import { registerGenerationConcurrencyRoutes } from './generation-concurrency-routes';
 import type { GenerationConcurrencyStore } from './generation-concurrency';
 import { withAssetOwnershipPolicy } from './asset-ownership';
+import { canViewDetailedRunError, formatRunErrorForViewer } from './run-error-visibility';
 import {
   createReversePromptCanvas,
   isReversePromptRun,
@@ -215,6 +220,7 @@ import {
   isRetiredNewApiRoute,
 } from './newapi-account-routes';
 import {
+  hasValidProviderAssetAccessToken,
   isProviderAssetAccessRequest,
   PROVIDER_ASSET_READ_RATE_LIMIT,
   registerProviderAssetRoutes,
@@ -1699,6 +1705,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   const requestAgentScopes = new WeakMap<object, AgentAccessClaims>();
   const maxActiveRunsPerProject = parsePositiveInt(process.env.RUN_MAX_ACTIVE_PER_PROJECT);
   const rateLimitPerMinute = parsePositiveInt(process.env.API_RATE_LIMIT_PER_MINUTE);
+  const rawProviderAssetRateLimit = process.env.PROVIDER_ASSET_READ_RATE_LIMIT?.trim();
+  const providerAssetRateLimitPerMinute =
+    rawProviderAssetRateLimit === '0'
+      ? 0
+      : (parsePositiveInt(rawProviderAssetRateLimit) ?? PROVIDER_ASSET_READ_RATE_LIMIT);
   const authRateLimitPerMinute = parsePositiveInt(process.env.API_AUTH_RATE_LIMIT_PER_MINUTE) ?? 10;
   const sseRateLimitPerMinute = parsePositiveInt(process.env.API_SSE_RATE_LIMIT_PER_MINUTE) ?? 30;
   const rateLimitWindowMs = 60_000;
@@ -1841,8 +1852,17 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     }
     if (isProviderAssetAccessRequest(request.method, pathname)) {
       reply.header('cache-control', 'no-store');
+      // 合法签名请求不限流，避免高并发生成时误拦 Worker 与上游回源；路由仍复核全部归属与账户状态。
+      if (
+        hasValidProviderAssetAccessToken(request.method, request.url, providerAssetAccessSecret)
+      ) {
+        return;
+      }
+      if (providerAssetRateLimitPerMinute === 0) {
+        return;
+      }
       const decision = await rateLimiter.consume(`provider-asset:${request.ip ?? 'unknown'}`, {
-        limit: PROVIDER_ASSET_READ_RATE_LIMIT,
+        limit: providerAssetRateLimitPerMinute,
         windowMs: rateLimitWindowMs,
       });
       setRateLimitHeaders(reply, decision);
@@ -2293,6 +2313,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
 
   registerCanvasAssistantRoutes(app, {
     enabled: options.assistantEnabled,
+    instructionStore: options.newApiAccount
+      ? new NewApiAssistantInstructionStore(options.newApiAccount)
+      : new MemoryAssistantInstructionStore(),
     turnStore: assistantTurnStore,
     projectStore,
     assetStore,
@@ -2641,11 +2664,15 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     return reply.code(200).send({ projectId: project.id, canvas });
   });
 
-  app.get<{ Querystring: { includeArchived?: string } }>('/v1/projects', async (request) => ({
-    projects: await projectStore.list(projectScope(requestPrincipals, request), {
-      includeArchived: request.query.includeArchived === 'true',
+  app.get<{ Querystring: { includeArchived?: string; includeInternal?: string } }>(
+    '/v1/projects',
+    async (request) => ({
+      projects: await projectStore.list(projectScope(requestPrincipals, request), {
+        includeArchived: request.query.includeArchived === 'true',
+        includeInternal: request.query.includeInternal === 'true',
+      }),
     }),
-  }));
+  );
 
   app.get<{ Params: { projectId: string } }>('/v1/projects/:projectId', async (request, reply) => {
     const project = await projectStore.get(
@@ -3096,7 +3123,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         }
         return {
           ...page,
-          runs: page.runs.map(toPublicRunRecord),
+          runs: page.runs.map((run) =>
+            toPublicRunRecord(run, {
+              detailedError: canViewDetailedRunError(requestPrincipals.get(request)),
+            }),
+          ),
           ...(await deletionInfo(outputs)),
         };
       } catch (error) {
@@ -3206,9 +3237,10 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       request.raw.once('close', cleanup);
       request.raw.once('error', cleanup);
 
+      const detailedError = canViewDetailedRunError(requestPrincipals.get(request));
       const publishRun = (run: RunRecord) => {
         if (!isVisibleProjectRun(run, projectId)) return;
-        const publicRun = toPublicRunEvent(run);
+        const publicRun = toPublicRunEvent(run, { detailedError });
         const serialized = JSON.stringify(publicRun);
         if (lastSeen.get(run.id) === serialized) return;
         lastSeen.set(run.id, serialized);
@@ -3382,69 +3414,14 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
             .code(409)
             .send({ error: 'canvas revision is stale', revision: existingCanvas.revision });
         }
-        const existingNodes = new Map(existingCanvas.nodes.map((node) => [node.id, node]));
-        const changedMentions = new Map<string, readonly PromptMention[]>();
-        for (const node of result.data.nodes) {
-          if (node.data.mode === 'source') continue;
-          const document = getExecutionPromptDocument(node.data);
-          if (!document) continue;
-          const blocks = promptDocumentSchema.parse(document).blocks;
-          const prevDocument = existingNodes.get(node.id)
-            ? getExecutionPromptDocument(existingNodes.get(node.id)!.data)
-            : undefined;
-          const prevMentions = new Set(
-            (prevDocument ? promptDocumentSchema.parse(prevDocument).blocks : []).flatMap((b) =>
-              b.type === 'mention'
-                ? [
-                    JSON.stringify([
-                      b.mentionId,
-                      b.assetId,
-                      b.assetVersion,
-                      b.mediaType,
-                      b.semanticRole ?? b.binding?.semanticRole,
-                      b.entityName ?? b.binding?.entityName,
-                      b.scope ?? b.binding?.scope,
-                      b.placeholder,
-                      b.placeholderReason,
-                      b.inline,
-                      b.executionOnly,
-                    ]),
-                  ]
-                : [],
-            ),
-          );
-          const added = blocks.filter(
-            (b): b is PromptMention =>
-              b.type === 'mention' &&
-              !prevMentions.has(
-                JSON.stringify([
-                  b.mentionId,
-                  b.assetId,
-                  b.assetVersion,
-                  b.mediaType,
-                  b.semanticRole ?? b.binding?.semanticRole,
-                  b.entityName ?? b.binding?.entityName,
-                  b.scope ?? b.binding?.scope,
-                  b.placeholder,
-                  b.placeholderReason,
-                  b.inline,
-                  b.executionOnly,
-                ]),
-              ),
-          );
-          if (added.length > 0) changedMentions.set(node.id, added);
-        }
         const principal = requestPrincipals.get(request);
-        if (changedMentions.size > 0) {
-          await resolvePromptMentionRefs({
-            assetStore,
-            canvas: result.data,
-            changedMentions,
-            projectId: request.params.projectId,
-            ...(principal?.userId ? { ownerId: principal.userId } : {}),
-            requestId: request.id,
-          });
-        }
+        await resolvePromptMentionRefs({
+          assetStore,
+          canvas: result.data,
+          projectId: request.params.projectId,
+          ...(principal?.userId ? { ownerId: principal.userId } : {}),
+          requestId: request.id,
+        });
         const canvas = await projectStore.updateCanvas(
           request.params.projectId,
           result.data,
@@ -3541,7 +3518,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       );
       const defaultModel = selectedDefault;
       return {
-        analysis: run ? publicReversePromptAnalysis(run) : null,
+        analysis: run
+          ? publicReversePromptAnalysis(run, {
+              detailedError: canViewDetailedRunError(requestPrincipals.get(request)),
+            })
+          : null,
         ...(defaultModel ? { defaultModel } : {}),
       };
     },
@@ -3617,7 +3598,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
         .at(0);
       if (existing)
-        return reply.code(202).send({ analysis: publicReversePromptAnalysis(existing) });
+        return reply.code(202).send({
+          analysis: publicReversePromptAnalysis(existing, {
+            detailedError: canViewDetailedRunError(requestPrincipals.get(request)),
+          }),
+        });
       if (
         maxActiveRunsPerProject !== undefined &&
         projectRuns.filter((run) =>
@@ -3713,7 +3698,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           idempotencyKey,
           ...(principal?.userId ? { userId: principal.userId } : {}),
         });
-        return reply.code(202).send({ analysis: publicReversePromptAnalysis(run) });
+        return reply.code(202).send({
+          analysis: publicReversePromptAnalysis(run, {
+            detailedError: canViewDetailedRunError(requestPrincipals.get(request)),
+          }),
+        });
       } catch (error) {
         if (error instanceof AiSettingsError)
           return reply.code(400).send({ error: error.message, code: error.code });
@@ -3753,7 +3742,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       if (!run || run.projectId !== projectId || !run.snapshot.promptOptimization) {
         return reply.code(404).send({ error: 'prompt optimization not found' });
       }
-      return { optimization: publicPromptOptimization(run) };
+      return {
+        optimization: publicPromptOptimization(run, {
+          detailedError: canViewDetailedRunError(requestPrincipals.get(request)),
+        }),
+      };
     },
   );
 
@@ -3844,7 +3837,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
                     userId: existing.userId,
                   })
                 : existing;
-            return reply.code(202).send({ optimization: publicPromptOptimization(run) });
+            return reply.code(202).send({
+              optimization: publicPromptOptimization(run, {
+                detailedError: canViewDetailedRunError(requestPrincipals.get(request)),
+              }),
+            });
           }
           const skill = await promptSkillStore.get(ownerId, body.skillId);
           if (!skill || skill.enabled === false)
@@ -3974,7 +3971,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
             idempotencyKey,
             ...(principal?.userId ? { userId: principal.userId } : {}),
           });
-          return reply.code(202).send({ optimization: publicPromptOptimization(run) });
+          return reply.code(202).send({
+            optimization: publicPromptOptimization(run, {
+              detailedError: canViewDetailedRunError(requestPrincipals.get(request)),
+            }),
+          });
         } catch (error) {
           if (error instanceof NewApiAccountError || error instanceof ExecutionError) throw error;
           if (
@@ -4483,7 +4484,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         },
         'run queued',
       );
-      return reply.code(202).send({ run: toPublicRunRecord(run) });
+      return reply.code(202).send({
+        run: toPublicRunRecord(run, {
+          detailedError: canViewDetailedRunError(requestPrincipals.get(request)),
+        }),
+      });
     } catch (error) {
       if (error instanceof RunImageParameterError) {
         return reply.code(400).send({
@@ -4543,7 +4548,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     if (!(await projectStore.get(run.projectId, projectScope(requestPrincipals, request)))) {
       return reply.code(404).send({ error: 'run not found' });
     }
-    return { run: toPublicRunRecord(run) };
+    return {
+      run: toPublicRunRecord(run, {
+        detailedError: canViewDetailedRunError(requestPrincipals.get(request)),
+      }),
+    };
   });
 
   app.post<{ Params: { runId: string } }>(
@@ -4729,7 +4738,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           ? { userId: requestSessions.get(request)!.user.id }
           : {}),
       });
-      return reply.code(202).send({ run: toPublicRunRecord(run) });
+      return reply.code(202).send({
+        run: toPublicRunRecord(run, {
+          detailedError: canViewDetailedRunError(requestPrincipals.get(request)),
+        }),
+      });
     } catch (error) {
       if (error instanceof RunServiceError) {
         return reply.code(error.code === 'not_found' ? 404 : 409).send({ error: error.message });
@@ -4764,7 +4777,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       }
       try {
         const run = await runService.recover(request.params.runId, { retrieveOnly: true });
-        return reply.code(202).send({ run: toPublicRunRecord(run) });
+        return reply.code(202).send({
+          run: toPublicRunRecord(run, {
+            detailedError: canViewDetailedRunError(requestPrincipals.get(request)),
+          }),
+        });
       } catch (error) {
         if (error instanceof RunServiceError) {
           return reply.code(error.code === 'not_found' ? 404 : 409).send({ error: error.message });
@@ -4784,7 +4801,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         return reply.code(404).send({ error: 'run not found' });
       }
       const run = await runService.cancel(request.params.runId);
-      return reply.code(202).send({ run: toPublicRunRecord(run) });
+      return reply.code(202).send({
+        run: toPublicRunRecord(run, {
+          detailedError: canViewDetailedRunError(requestPrincipals.get(request)),
+        }),
+      });
     } catch (error) {
       if (error instanceof RunServiceError) {
         return reply.code(error.code === 'not_found' ? 404 : 409).send({ error: error.message });
@@ -4807,7 +4828,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         return reply.code(409).send({ error: '当前执行后端不支持强行中断' });
       }
       const run = await runService.forceFail(request.params.runId);
-      return reply.code(200).send({ run: toPublicRunRecord(run) });
+      return reply.code(200).send({
+        run: toPublicRunRecord(run, {
+          detailedError: canViewDetailedRunError(requestPrincipals.get(request)),
+        }),
+      });
     } catch (error) {
       if (error instanceof RunServiceError) {
         return reply.code(error.code === 'not_found' ? 404 : 409).send({ error: error.message });
@@ -6753,7 +6778,10 @@ function publicVideoProgress(run: RunRecord): VideoProgress | undefined {
     : { stage };
 }
 
-function toPublicRunRecord(run: RunRecord): PublicRunRecord {
+function toPublicRunRecord(
+  run: RunRecord,
+  options: { detailedError?: boolean } = {},
+): PublicRunRecord {
   const result = run.result;
   const videoProgress = publicVideoProgress(run);
   return {
@@ -6794,7 +6822,13 @@ function toPublicRunRecord(run: RunRecord): PublicRunRecord {
           },
         }
       : {}),
-    ...(run.error ? { error: toPublicRunError(run.error) } : {}),
+    ...(run.error
+      ? {
+          error: formatRunErrorForViewer(run.error, Boolean(options.detailedError), {
+            unknownSubmission: isUnknownVideoSubmissionFailure(run),
+          }),
+        }
+      : {}),
     ...(isUnknownVideoSubmissionFailure(run)
       ? { errorCode: 'VIDEO_SUBMISSION_UNKNOWN' as const }
       : {}),
@@ -6825,8 +6859,11 @@ function isUnknownVideoSubmissionFailure(run: RunRecord): boolean {
   );
 }
 
-function toPublicRunEvent(run: RunRecord): PublicRunEvent {
-  return toPublicRunRecord(run);
+function toPublicRunEvent(
+  run: RunRecord,
+  options: { detailedError?: boolean } = {},
+): PublicRunEvent {
+  return toPublicRunRecord(run, options);
 }
 
 function toPublicRunResultAsset(asset: RunResultAsset): PublicRunResultAsset {
@@ -6837,22 +6874,6 @@ function toPublicRunResultAsset(asset: RunResultAsset): PublicRunResultAsset {
     ...(asset.sizeBytes !== undefined ? { sizeBytes: asset.sizeBytes } : {}),
     ...(asset.sha256 ? { sha256: asset.sha256 } : {}),
   };
-}
-
-function toPublicRunError(value: string): string {
-  return redactPublicRunErrorUrls(
-    sanitizeExceptionForObservability(new Error(value)).message,
-  ).slice(0, 2_000);
-}
-
-function redactPublicRunErrorUrls(value: string): string {
-  return value
-    .replace(/\b(?:https?|wss?):\/\/[^\s"'<>]+/gi, '[REDACTED_URL]')
-    .replace(/\bdata:[^\s"'<>]+/gi, '[REDACTED_URL]')
-    .replace(
-      /\b\/v1\/assets\/[^\s"'<>?#]+(?:\/versions\/\d+)?\/content[?#][^\s"'<>]*/gi,
-      '[REDACTED_URL]',
-    );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

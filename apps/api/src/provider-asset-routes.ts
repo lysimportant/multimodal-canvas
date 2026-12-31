@@ -10,7 +10,7 @@ import type { ProjectStore } from './projects';
 /** Provider 素材读取使用的固定路由；签名方只应通过共享路径函数生成地址。 */
 export const PROVIDER_ASSET_ACCESS_ROUTE = '/v1/provider-assets/:assetId/versions/:version/content';
 
-/** 同一来源每分钟最多读取 Provider 素材的次数。 */
+/** 同一来源每分钟最多发送无效/无令牌 Provider 素材探测请求的默认次数；合法签名请求不限流。可通过 PROVIDER_ASSET_READ_RATE_LIMIT 覆盖，设为 0 关闭探测限流。 */
 export const PROVIDER_ASSET_READ_RATE_LIMIT = 120;
 
 /** Provider 素材路由依赖；assetStore 必须已应用项目归属策略。 */
@@ -32,11 +32,44 @@ export type ProviderAssetRouteOptions = {
  * @param pathname 不含查询参数的原始请求路径。
  * @returns 精确匹配固定版本内容路径时返回 true。
  */
+const PROVIDER_ASSET_PATH_PATTERN =
+  /^\/v1\/provider-assets\/([^/?#]+)\/versions\/([1-9][0-9]*)\/content$/;
+
 export function isProviderAssetAccessRequest(method: string, pathname: string): boolean {
-  return (
-    (method === 'GET' || method === 'HEAD') &&
-    /^\/v1\/provider-assets\/[^/?#]+\/versions\/[1-9][0-9]*\/content$/.test(pathname)
-  );
+  return (method === 'GET' || method === 'HEAD') && PROVIDER_ASSET_PATH_PATTERN.test(pathname);
+}
+
+/**
+ * 预校验请求是否携带与路径 assetId/version 精确匹配的有效短期签名令牌。
+ * 仅用于跳过限流：路由处理器仍会完整复核账户状态、项目所有权、归档与 MIME。
+ */
+export function hasValidProviderAssetAccessToken(
+  method: string,
+  rawUrl: string,
+  secret?: string,
+): boolean {
+  if (method !== 'GET' && method !== 'HEAD') return false;
+  if (!secret || !secret.trim()) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl, 'http://localhost');
+  } catch {
+    return false;
+  }
+  const match = PROVIDER_ASSET_PATH_PATTERN.exec(parsed.pathname);
+  if (!match) return false;
+  let assetId: string;
+  try {
+    assetId = decodeURIComponent(match[1]);
+  } catch {
+    return false;
+  }
+  const version = Number(match[2]);
+  if (!Number.isSafeInteger(version)) return false;
+  const token = parsed.searchParams.get('access_token');
+  if (!token) return false;
+  const grant = verifyProviderAssetAccessToken(token, secret);
+  return Boolean(grant && grant.assetId === assetId && grant.version === version);
 }
 
 /**

@@ -1,32 +1,38 @@
 import '@testing-library/jest-dom/vitest';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createStore } from 'zustand';
 import type { Asset, RequestPromptRecord } from '@multimodal-canvas/domain';
+import type { CanvasUploadProgress } from '../upload-utils';
 import { fetchAssetVersions } from '../result-versions';
+import { useWorkspacePreferences } from '../state/workspace-preferences';
 import {
   fetchAssetRequestPrompt,
   saveRequestPromptSummary,
   type AssetRequestPrompt,
 } from '../request-prompts';
 import { AssetGenerationHistory } from './AssetGenerationHistory';
+import { ResourcePanel } from './ResourcePanel';
 
 vi.mock('../result-versions', () => ({ fetchAssetVersions: vi.fn() }));
 vi.mock('../request-prompts', () => ({
   fetchAssetRequestPrompt: vi.fn(),
   saveRequestPromptSummary: vi.fn(),
 }));
-vi.mock('./AssetPreview', () => ({ AssetViewerDialog: () => null }));
+vi.mock('./AssetPreview', () => ({ AssetPreview: () => null, AssetViewerDialog: () => null }));
 
 /** 没有原画布节点的资源；版本仍可独立查询。 */
-const asset = {
+const asset: Asset = {
   id: 'retained-asset',
   name: '保留的图片',
   mediaType: 'image',
   mimeType: 'image/png',
   sizeBytes: 20,
   contentUrl: '/v1/assets/retained-asset/content',
-} as Asset;
+  status: 'ready',
+  tags: [],
+};
 
 /** 返回具有精确版本身份的合成记录，文本互异以检测响应串版。 */
 function prompt(version: number): AssetRequestPrompt {
@@ -57,6 +63,11 @@ async function selectVersion(version: number) {
   await userEvent.click(await screen.findByRole('option', { name: `v${version}` }));
 }
 
+async function findHistoryDialog() {
+  await act(async () => vi.dynamicImportSettled());
+  return screen.findByRole('dialog', { name: '生成提示词' });
+}
+
 beforeEach(() => {
   vi.mocked(fetchAssetVersions).mockResolvedValue(
     [1, 2].map((version) => ({
@@ -76,6 +87,52 @@ afterEach(() => {
 });
 
 describe('资源版本生成记录', () => {
+  it('首次点击资源栏中的生成记录会展示最新版本，关闭后回到触发按钮', async () => {
+    useWorkspacePreferences.setState({ isResourcePanelDocked: false });
+    vi.mocked(fetchAssetRequestPrompt).mockResolvedValue(prompt(2));
+    render(
+      <ResourcePanel
+        assets={[asset]}
+        collapsed={false}
+        showArchived={false}
+        activeFilter="all"
+        query=""
+        uploadProgress={createStore<CanvasUploadProgress | null>(() => null)}
+        onToggleArchived={vi.fn()}
+        onFilterChange={vi.fn()}
+        canvasShowEdges={true}
+        canvasEdgeEffectMode="focus"
+        onShowEdgesChange={vi.fn()}
+        onEdgeEffectModeChange={vi.fn()}
+        onOpenSearch={vi.fn()}
+        onQueryChange={vi.fn()}
+        onFilesSelected={vi.fn()}
+        onAssetDragStart={vi.fn()}
+        onAddAsset={vi.fn()}
+        onRenameAsset={vi.fn()}
+        onArchiveAsset={vi.fn()}
+        onDrop={vi.fn()}
+        onToggleCollapsed={vi.fn()}
+      />,
+    );
+    const trigger = screen.getByRole('button', { name: `生成记录 ${asset.name}` });
+    expect(screen.queryByRole('dialog', { name: '生成提示词' })).not.toBeInTheDocument();
+    expect(fetchAssetRequestPrompt).not.toHaveBeenCalled();
+    await userEvent.click(trigger);
+    const dialog = await findHistoryDialog();
+    await waitFor(() => expect(within(dialog).getByText('第 2 版真实提示词')).toBeVisible());
+    expect(fetchAssetRequestPrompt).toHaveBeenCalledExactlyOnceWith(
+      asset.id,
+      2,
+      expect.any(String),
+      expect.any(Function),
+      expect.any(AbortSignal),
+    );
+    await userEvent.click(within(dialog).getByRole('button', { name: '关闭生成提示词' }));
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    await waitFor(() => expect(trigger).toHaveFocus());
+  });
+
   it('删除原节点后默认读取最新版本，切换版本时忽略迟到响应', async () => {
     let resolveLatest!: (value: AssetRequestPrompt) => void;
     vi.mocked(fetchAssetRequestPrompt).mockImplementation(async (_id, version) =>
@@ -86,7 +143,8 @@ describe('资源版本生成记录', () => {
         : prompt(version),
     );
     render(<AssetGenerationHistory asset={asset} onClose={vi.fn()} />);
-    const select = await screen.findByRole('combobox', { name: '结果版本' });
+    const dialog = await findHistoryDialog();
+    const select = within(dialog).getByRole('combobox', { name: '结果版本' });
     await waitFor(() => expect(fetchAssetRequestPrompt).toHaveBeenCalled());
     expect(select.closest('.ant-select')).toHaveTextContent('v2');
     const latestSignal = vi.mocked(fetchAssetRequestPrompt).mock.calls[0]![4];
@@ -110,7 +168,8 @@ describe('资源版本生成记录', () => {
         }),
     );
     render(<AssetGenerationHistory asset={asset} onClose={vi.fn()} />);
-    expect(await screen.findByText('未记录生成提示词。')).toBeInTheDocument();
+    const dialog = await findHistoryDialog();
+    expect(await within(dialog).findByText('未记录生成提示词。')).toBeInTheDocument();
     await selectVersion(1);
     await userEvent.click(await screen.findByRole('button', { name: '添加摘要' }));
     await userEvent.type(screen.getByRole('textbox', { name: '摘要正文' }), '第一版摘要');
@@ -142,7 +201,8 @@ describe('资源版本生成记录', () => {
         inputSnapshot: { text: '旧输入', nodeId: 'deleted-node', runId: 'old-run' },
       });
     render(<AssetGenerationHistory asset={asset} onClose={vi.fn()} />);
-    expect(await screen.findByRole('alert')).toHaveTextContent('暂时无法读取');
+    const dialog = await findHistoryDialog();
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('暂时无法读取');
     await userEvent.click(screen.getByRole('button', { name: '重试' }));
     expect(await screen.findByText('历史输入快照，未记录最终请求')).toBeInTheDocument();
     expect(screen.getByText('旧输入')).toBeInTheDocument();

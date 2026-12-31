@@ -77,7 +77,10 @@ function fixture() {
   };
   const prisma = {
     $transaction: vi.fn(async (execute) => execute(tx)),
-    run: { update: vi.fn() },
+    run: {
+      findUnique: vi.fn(async () => null),
+      update: vi.fn(),
+    },
   };
   const persistence = new WorkerPrismaRunPersistence(prisma as never, '');
   return { persistence, tx, prisma, run, nodes, versions };

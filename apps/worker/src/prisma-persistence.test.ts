@@ -352,7 +352,9 @@ describe('WorkerPrismaRunPersistence retry recovery', () => {
 describe('WorkerPrismaRunPersistence run result persistence', () => {
   it('writes a versioned asset on success and a diagnostic error on failure', async () => {
     const update = vi.fn(async (args) => args);
-    const persistence = new WorkerPrismaRunPersistence({ run: { update } } as never);
+    const persistence = new WorkerPrismaRunPersistence({
+      run: { findUnique: vi.fn(async () => null), update },
+    } as never);
     const result = {
       provider: 'newapi',
       summary: 'synthetic text result',
@@ -389,7 +391,9 @@ describe('WorkerPrismaRunPersistence run result persistence', () => {
 
   it('writes the archiving stage as its own durable status', async () => {
     const update = vi.fn(async (args) => args);
-    const persistence = new WorkerPrismaRunPersistence({ run: { update } } as never);
+    const persistence = new WorkerPrismaRunPersistence({
+      run: { findUnique: vi.fn(async () => null), update },
+    } as never);
 
     await persistence.updateRun({ runId, status: 'archiving' });
 
@@ -1006,7 +1010,12 @@ describe.each(['reversePrompt', 'promptOptimization'] as const)(
       expect(state.nodeTimings).toEqual({ [nodeId]: recovered });
       expect(findUnique).toHaveBeenCalledWith({
         where: { id: databaseId },
-        select: { nodeTimings: true, snapshot: true },
+        select: {
+          status: true,
+          error: true,
+          nodeTimings: true,
+          snapshot: true,
+        },
       });
       expect(state.snapshot).toEqual(frozen);
       expect(update.mock.calls[0]?.[0].data).not.toHaveProperty('snapshot');

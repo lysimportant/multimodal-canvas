@@ -11,7 +11,8 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "lint": "turbo run lint",
-    "test": "pnpm test:runtime && turbo run test",
+    "test": "pnpm test:runtime && pnpm test:executor && turbo run test",
+    "test:executor": "node --test scripts/local-executor/*.test.mjs",
     "test:e2e": "pnpm --filter @multimodal-canvas/web test:e2e",
     "test:runtime": "node --test scripts/build-runtime.test.mjs",
     "typecheck": "turbo run typecheck"

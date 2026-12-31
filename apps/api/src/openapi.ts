@@ -1053,6 +1053,13 @@ export const openApiDocument = {
             in: 'query',
             schema: { type: 'boolean', default: false },
           },
+          {
+            name: 'includeInternal',
+            in: 'query',
+            schema: { type: 'boolean', default: false },
+            description:
+              'Include hidden account workbench projects for internal maintenance reads.',
+          },
         ],
         responses: {
           '200': response(

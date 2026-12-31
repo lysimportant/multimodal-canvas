@@ -12,6 +12,7 @@ import { PrismaAuthStore } from './auth-store';
 import { NewApiAccountClient, NewApiAccountError } from './newapi-account-client';
 import { AUTH_SYNC_INTERVAL_MS, NewApiAccountService, authority } from './newapi-account-service';
 import { NewApiAccountSettings, newApiRequestUser } from './newapi-account-settings';
+import { NewApiAssistantInstructionStore } from './assistant-instruction-store';
 import { buildApp } from './fixtures/test-app';
 import { PrismaProjectStore } from './projects';
 import { createRunSnapshot, MemoryRunService } from './runs';
@@ -268,6 +269,67 @@ describe.skipIf(!databaseUrl)('New API 本人身份与分组隔离', () => {
       projectStore: new PrismaProjectStore(prisma),
     });
   }
+
+  it('AGENTS.md 同账号跨设备持久化，并发修改模型偏好互不覆盖', async () => {
+    const a = await login();
+    const otherDevice = await auth.issueToken((await authStore.findUserById(a.user.id))!);
+    selectedUser = 'account-b';
+    const b = await login();
+    const second = new PrismaClient({ datasources: { db: { url: scopedDatabaseUrl.toString() } } });
+    const store = new NewApiAssistantInstructionStore(
+      new NewApiAccountService({ ...service.options, prisma: second }),
+    );
+    const app = buildSessionApp();
+    try {
+      const url = '/v1/assistant/instructions';
+      const headers = (user: { accessToken: string }) => ({
+        cookie: `canvas_session=${user.accessToken}`,
+      });
+      const seed = { enabled: true, content: '合成设备一指令', revision: 0 };
+      await prisma.newApiIdentity.update({
+        where: { userId: a.user.id },
+        data: { preferences: { existing: 'preserve' } },
+      });
+      const settings = new NewApiAccountSettings(service);
+      const [first, racing, model] = await Promise.all([
+        app.inject({
+          method: 'PATCH',
+          url,
+          headers: headers(a),
+          payload: { expectedAccountId: a.user.id, settings: seed },
+        }),
+        store.save(a.user.id, { ...seed, content: '合成设备二指令' }),
+        newApiRequestUser.run(a.user.id, () => settings.update({ timeoutMs: 90000 })),
+      ]);
+      expect(first.statusCode).toBe(racing ? 409 : 200);
+      const winner = racing ?? { ...seed, revision: 1 };
+      expect(await store.get(a.user.id)).toEqual(winner);
+      expect(model).not.toHaveProperty('assistantInstructions');
+      expect((await service.identity(a.user.id)).preferences).toMatchObject({
+        existing: 'preserve',
+        timeoutMs: 90000,
+        assistantInstructions: winner,
+      });
+      const read = await app.inject({ url, headers: headers(otherDevice) });
+      expect(read.statusCode).toBe(200);
+      expect(read.json()).toEqual({ accountId: a.user.id, settings: winner });
+      expect((await app.inject({ url, headers: headers(b) })).json()).toEqual({
+        accountId: b.user.id,
+        settings: { enabled: false, content: '', revision: 0 },
+      });
+      const cleared = { enabled: false, content: '', revision: 1 };
+      expect(await store.save(a.user.id, cleared)).toEqual({ ...cleared, revision: 2 });
+      expect(await store.save(a.user.id, seed)).toBeNull();
+      expect((await app.inject({ url, headers: headers(a) })).json().settings).toEqual({
+        ...cleared,
+        revision: 2,
+      });
+    } finally {
+      await second.$disconnect();
+      await app.close();
+      vi.unstubAllEnvs();
+    }
+  });
 
   it('登录入口只转发显式换号提示，非法和重复 prompt 不创建事务', async () => {
     const app = buildApp({

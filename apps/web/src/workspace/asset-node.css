@@ -64,17 +64,20 @@
 .react-flow__node .flow-asset-node {
   background: var(--mc-surface);
   position: relative;
-  border: 0;
+  border: 1px solid var(--mc-border-strong);
   border-radius: var(--flow-node-corner-radius, 14px);
   box-sizing: border-box;
-  box-shadow: 0 1px 3px color-mix(in srgb, var(--mc-shadow) 28%, transparent);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--mc-shadow) 35%, transparent);
   min-height: 0;
   padding: 0;
-  transition: box-shadow 0.16s ease;
+  transition:
+    border-color 0.16s ease,
+    box-shadow 0.16s ease;
 }
 
 .react-flow__node .flow-asset-node:hover {
-  box-shadow: 0 2px 6px color-mix(in srgb, var(--mc-shadow) 34%, transparent);
+  border-color: color-mix(in srgb, var(--mc-accent) 42%, var(--mc-border-strong));
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--mc-shadow) 35%, transparent);
 }
 
 /* React Flow 为选中和新建节点设置内联层级。临时抬高节点外层，
@@ -191,9 +194,14 @@
 
 .react-flow__node .flow-asset-node.is-selected,
 .react-flow__node .flow-asset-node.is-selected:hover {
-  border: 0;
+  border-color: var(--mc-accent-strong);
   outline: none;
-  box-shadow: 0 2px 10px color-mix(in srgb, var(--mc-shadow) 32%, transparent);
+  /* 光圈贴着边框绘制，不参与布局，避免选中时挤动邻近节点。 */
+  box-shadow:
+    0 0 0 1px var(--mc-accent-strong),
+    0 0 0 3px color-mix(in srgb, var(--mc-accent) 22%, transparent),
+    0 0 18px color-mix(in srgb, var(--mc-accent-strong) 34%, transparent),
+    0 1px 2px color-mix(in srgb, var(--mc-shadow) 35%, transparent);
   z-index: 2;
 }
 
@@ -202,8 +210,12 @@
 :is([data-theme='dark'], [data-theme='midnight'])
   .react-flow__node
   .flow-asset-node.is-selected:hover {
-  border: 0;
-  box-shadow: 0 2px 12px color-mix(in srgb, var(--mc-shadow) 48%, transparent);
+  border-color: color-mix(in srgb, var(--mc-accent-strong) 72%, var(--mc-border-strong));
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--mc-accent-strong) 58%, transparent),
+    0 0 0 3px color-mix(in srgb, var(--mc-accent) 16%, transparent),
+    0 0 12px color-mix(in srgb, var(--mc-accent) 18%, transparent),
+    0 2px 8px color-mix(in srgb, var(--mc-shadow) 45%, transparent);
 }
 
 /* 缩放小于 50% 时隐藏节点左上角名称，保持大画布简洁（重命名输入态除外）。 */
@@ -349,7 +361,7 @@ button.flow-node-external-label-text:focus-visible {
     > .flow-node-preview > .artifact-preview-media-shell > video[src]
   ) {
   background: transparent;
-  border: 0;
+  border: 1px solid transparent;
   box-shadow: none;
   outline: none;
   transition: none;

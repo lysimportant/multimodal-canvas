@@ -7,6 +7,8 @@ import {
   CANVAS_ASSISTANT_MAX_HISTORY_TOTAL_CHARS,
   CANVAS_ASSISTANT_READ_ONLY_TOOLS,
   assistantTurnRequestFingerprintMaterial,
+  assistantDirectorySchema,
+  isAssistantDirectoryActionAllowed,
   canonicalAssistantTurnRequestJson,
   canvasAssistantReceiptResponseSchema,
   canvasAssistantStreamEventSchema,
@@ -51,6 +53,168 @@ function sampleRequest(
 }
 
 describe('canvas-assistant request contract', () => {
+  it('separates personal preamble from the original task and validates its contents', () => {
+    const parse = (instructions: string) =>
+      canvasAssistantTurnRequestSchema.safeParse(
+        sampleRequest({ context: { references: [], instructions } }),
+      );
+    expect(parse('按要求输出')).toMatchObject({
+      success: true,
+      data: {
+        message: sampleRequest().message,
+        context: { instructions: '按要求输出' },
+      },
+    });
+    for (const invalid of ['  ', 'a'.repeat(12001), 'test\0data', 'api_key = "synthetic_example"'])
+      expect(parse(invalid).success).toBe(false);
+  });
+
+  it('only permits bounded local verification for full directory agents', () => {
+    const result = {
+      task: 'npm test',
+      exitCode: 1,
+      output: 'failed',
+      durationMs: 212,
+      timedOut: false,
+      truncated: false,
+    };
+    const executor = { tasks: ['node --test'], results: [result] };
+    const request = (mode = 'agent', access = 'full', exec: unknown = executor) =>
+      canvasAssistantTurnRequestSchema.safeParse({
+        ...sampleRequest(),
+        mode,
+        context: { directory: { path: '', entries: [], access }, executor: exec },
+      }).success;
+    expect(request()).toBe(true);
+    expect(request('ask')).toBe(false);
+    expect(request('plan')).toBe(false);
+    expect(request('agent', 'review')).toBe(false);
+    for (const invalid of [
+      { ...executor, token: 'forbidden' },
+      { ...executor, tasks: ['npm install'] },
+      { ...executor, results: [{ ...result, output: 'x'.repeat(8001) }] },
+      { ...executor, results: Array(3).fill(result) },
+    ])
+      expect(request('agent', 'full', invalid)).toBe(false);
+    const event = { type: 'command.proposed', task: 'node --test', seq: 2, turnId: 't' };
+    expect(canvasAssistantStreamEventSchema.parse(event)).toEqual(event);
+    expect(canvasAssistantStreamEventSchema.safeParse({ ...event, args: [] }).success).toBe(false);
+    expect(canvasAssistantStreamEventSchema.safeParse({ ...event, task: 'cmd' }).success).toBe(
+      false,
+    );
+  });
+
+  it('scopes full directory actions to the current level and keeps read-only modes read-only', () => {
+    const root = assistantDirectorySchema.parse({ path: '', access: 'full', entries: [] });
+    expect(
+      isAssistantDirectoryActionAllowed(
+        root,
+        { action: 'create', path: '新建文本文档.txt' },
+        'agent',
+      ),
+    ).toBe(true);
+    const directory = assistantDirectorySchema.parse({
+      path: 'shots',
+      access: 'full',
+      entries: [
+        { path: 'shots/scene.txt', kind: 'file' },
+        { path: 'shots/AGENTS.md', kind: 'file' },
+        { path: 'shots/assets', kind: 'directory' },
+      ],
+    });
+    for (const mode of ['ask', 'plan', 'agent'] as const) {
+      expect(
+        isAssistantDirectoryActionAllowed(
+          directory,
+          { action: 'read', path: 'shots/scene.txt' },
+          mode,
+        ),
+      ).toBe(true);
+      expect(
+        isAssistantDirectoryActionAllowed(
+          directory,
+          { action: 'delete', path: 'shots/assets' },
+          mode,
+        ),
+      ).toBe(mode === 'agent');
+      expect(
+        isAssistantDirectoryActionAllowed(
+          directory,
+          { action: 'rename', path: 'shots/scene.txt', to: 'shots/final.txt' },
+          mode,
+        ),
+      ).toBe(mode === 'agent');
+      expect(
+        isAssistantDirectoryActionAllowed(
+          directory,
+          { action: 'delete', path: 'shots/AGENTS.md' },
+          mode,
+        ),
+      ).toBe(false);
+      expect(
+        isAssistantDirectoryActionAllowed(
+          directory,
+          { action: 'create', path: 'shots/SCENE.txt' },
+          mode,
+        ),
+      ).toBe(false);
+      expect(
+        isAssistantDirectoryActionAllowed(
+          directory,
+          { action: 'rename', path: 'shots/scene.txt', to: 'other/final.txt' },
+          mode,
+        ),
+      ).toBe(false);
+      expect(
+        isAssistantDirectoryActionAllowed(directory, { action: 'mkdir', path: '../folder' }, mode),
+      ).toBe(false);
+    }
+    expect(assistantDirectorySchema.safeParse({ ...directory, path: '' }).success).toBe(false);
+  });
+
+  it('bounds optional local file snapshots and rejects ambiguous paths and unsafe contents', () => {
+    const parse = (path: string, content: string | null = '正文') =>
+      canvasAssistantTurnRequestSchema.safeParse(
+        sampleRequest({ context: { references: [], workspace: [{ path, content }] } }),
+      ).success;
+    expect(parse('分镜/AGENTS.md')).toBe(true);
+    expect(parse('notes.txt', null)).toBe(true);
+    for (const path of [
+      '../a.txt',
+      'C:/a.txt',
+      '/a.txt',
+      'a\\b.txt',
+      'x/.git/config.md',
+      '.env.txt',
+      'credentials.json',
+      'a.exe',
+      'CON.md',
+      'a//b.md',
+      'node_modules/a.ts',
+    ])
+      expect(parse(path)).toBe(false);
+    expect(parse('a.md', '好'.repeat(24_000))).toBe(false);
+    expect(parse('a.md', 'x\0y')).toBe(false);
+    expect(parse('a.md', 'api_key = "synthetic_example"')).toBe(false);
+    const workspace = ['A.md', 'a.md'].map((path) => ({ path, content: '' }));
+    expect(
+      canvasAssistantTurnRequestSchema.safeParse(
+        sampleRequest({ context: { references: [], workspace } }),
+      ).success,
+    ).toBe(false);
+    const proposal = {
+      type: 'file.proposed',
+      seq: 2,
+      turnId: 't',
+      path: 'test.md',
+      content: '  x\n',
+    };
+    expect(canvasAssistantStreamEventSchema.parse(proposal)).toEqual(proposal);
+    expect(
+      canvasAssistantStreamEventSchema.safeParse({ ...proposal, path: '../test.md' }).success,
+    ).toBe(false);
+  });
+
   it('accepts valid requests across ask/plan/agent with optional reasoningEffort', () => {
     for (const mode of ['ask', 'plan', 'agent'] as const) {
       const parsed = canvasAssistantTurnRequestSchema.parse(sampleRequest({ mode }));

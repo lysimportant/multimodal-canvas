@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { Prisma } from '@prisma/client';
 import type { MediaType, ModelSelection } from '@multimodal-canvas/domain';
+import { accountPreferences, updateAccountPreferences } from './assistant-instruction-store';
 import { NewApiAccountService, authority } from './newapi-account-service';
 import { NewApiAccountError } from './newapi-account-client';
 import { globalStoreModels } from './globalstore-account';
@@ -14,6 +14,11 @@ import {
 
 /** 请求上下文隔离个人设置；无已验证用户时禁止共享连接回退。 */
 export const newApiRequestUser = new AsyncLocalStorage<string>();
+
+type ModelPreferences = {
+  defaultModels?: Partial<Record<MediaType, ModelSelection>>;
+  timeoutMs?: number;
+};
 
 /** New API 本人目录的适配器；接口兼容运行模块，手工凭据写入一律退出。 */
 export class NewApiAccountSettings implements AiSettingsStoreLike {
@@ -29,10 +34,7 @@ export class NewApiAccountSettings implements AiSettingsStoreLike {
   /** 获取本人偏好，不返回 Key、来源地址和指纹。 */
   async get() {
     const identity = await this.service.identity(this.userId());
-    const preferences = (identity.preferences ?? {}) as {
-      defaultModels?: Partial<Record<MediaType, ModelSelection>>;
-      timeoutMs?: number;
-    };
+    const preferences = accountPreferences(identity.preferences) as ModelPreferences;
     return {
       configured: (await this.listCredentials()).some((entry) => entry.active),
       defaultModels: preferences.defaultModels ?? {},
@@ -44,31 +46,43 @@ export class NewApiAccountSettings implements AiSettingsStoreLike {
   /** 仅更新已验证用户的个人模型默认和超时。 */
   async update(input: UpdateAiSettingsInput) {
     const identity = await this.service.identity(this.userId());
-    const current = await this.get();
-    const defaults = { ...current.defaultModels };
+    const changes: Array<[MediaType, ModelSelection | null]> = [];
     for (const [type, selected] of Object.entries(input.defaultModels ?? {})) {
       const mediaType = type as MediaType;
-      if (selected === null) delete defaults[mediaType];
+      if (selected === null) changes.push([mediaType, null]);
       else if (selected) {
         if (typeof selected === 'string' || !selected.credentialId)
           throw new NewApiAccountError('model_unavailable', '请重新选择本人分组模型');
         const models = await this.listModels(mediaType, selected.credentialId);
         if (!models.some((entry) => entry.id === selected.modelAlias && entry.available))
           throw new NewApiAccountError('model_unavailable', '默认模型不可调用');
-        defaults[mediaType] = {
-          modelAlias: selected.modelAlias,
-          credentialId: selected.credentialId,
-        };
+        changes.push([
+          mediaType,
+          {
+            modelAlias: selected.modelAlias,
+            credentialId: selected.credentialId,
+          },
+        ]);
       }
     }
-    await this.service.options.prisma.newApiIdentity.update({
-      where: { id: identity.id },
-      data: {
+    await updateAccountPreferences(this.service, identity, (preferences) => {
+      const current = preferences as ModelPreferences;
+      const defaults = { ...current.defaultModels };
+      for (const [mediaType, selected] of changes) {
+        if (selected === null) delete defaults[mediaType];
+        else defaults[mediaType] = selected;
+      }
+      return {
         preferences: {
+          ...preferences,
           defaultModels: defaults,
-          timeoutMs: normalizeProviderTimeout(input.timeoutMs, current.timeoutMs),
-        } as Prisma.InputJsonValue,
-      },
+          timeoutMs: normalizeProviderTimeout(
+            input.timeoutMs,
+            current.timeoutMs ?? DEFAULT_PROVIDER_TIMEOUT_MS,
+          ),
+        },
+        result: undefined,
+      };
     });
     return this.get();
   }

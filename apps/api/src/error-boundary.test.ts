@@ -336,7 +336,7 @@ describe('API error boundary', () => {
             sizeBytes: 12,
           },
         },
-        error: 'provider authorization: Bearer [REDACTED]',
+        error: '生成失败，请稍后重试（错误码：GENERATION_FAILED）',
         retryOf: 'run-original',
         platformJobId: 'platform-job-internal',
         createdAt: '2026-08-29T00:00:00.000Z',
@@ -346,8 +346,20 @@ describe('API error boundary', () => {
       expect(text).not.toContain('/v1/assets/asset-public/content');
       await reader.cancel();
     } finally {
-      controller.abort();
-      await reader?.cancel();
+      // Node 22 的 fetch 在 SSE reader 已完成取消后，重复 abort 可能把
+      // AbortError 抛回测试清理阶段。清理必须幂等，不能遮蔽主体断言结果。
+      if (!controller.signal.aborted) {
+        try {
+          controller.abort();
+        } catch {
+          // stream 已结束时忽略重复取消错误。
+        }
+      }
+      try {
+        await reader?.cancel();
+      } catch {
+        // reader 已由 SSE 连接关闭时无需再次取消。
+      }
       await app.close();
     }
   });

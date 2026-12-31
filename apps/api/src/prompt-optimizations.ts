@@ -6,6 +6,7 @@ import {
   type PromptDocument,
   type RunRecord,
 } from '@multimodal-canvas/domain';
+import { formatRunErrorForViewer } from './run-error-visibility';
 
 /** 将调用方幂等键放入独立命名空间；项目隔离由 Run 存储负责。 */
 export function promptOptimizationIdempotencyKey(requestKey: string): string {
@@ -53,8 +54,11 @@ export function attachPromptOptimizationMentions(
   return { ...canvas, nodes };
 }
 
-/** 返回独立优化结果；省略内部凭据和请求正文，保留已脱敏的失败诊断。 */
-export function publicPromptOptimization(run: RunRecord) {
+/** 返回独立优化结果；省略内部凭据和请求正文，按角色决定是否保留完整失败诊断。 */
+export function publicPromptOptimization(
+  run: RunRecord,
+  options: { detailedError?: boolean } = {},
+) {
   const source = run.snapshot.promptOptimization!;
   const result = run.result?.promptOptimization;
   const status =
@@ -76,7 +80,9 @@ export function publicPromptOptimization(run: RunRecord) {
     ...(status === 'succeeded' && result ? result : {}),
     ...(status === 'failed'
       ? {
-          error: run.error?.trim() || '提示词优化未返回有效结果，请检查文字模型配置后重新发起优化',
+          error: run.error?.trim()
+            ? formatRunErrorForViewer(run.error, Boolean(options.detailedError))
+            : '提示词优化未返回有效结果，请检查文字模型配置后重新发起优化',
         }
       : {}),
   };

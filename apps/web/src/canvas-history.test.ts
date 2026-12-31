@@ -74,6 +74,20 @@ function completedRun(): RunRecord {
 }
 
 describe('结构共享画布历史', () => {
+  it('永久删除节点后从撤销快照移除节点和关联连线，并清空重做栈', () => {
+    const original = canvas();
+    const history = new CanvasHistory();
+    history.remember(original);
+    history.future.push(original);
+
+    history.discardNodeIds(new Set(['a']));
+
+    expect(history.past[0]?.nodes.map((node) => node.id)).toEqual(['b', 'c']);
+    expect(history.past[0]?.edges).toEqual([{ id: 'bc', source: 'b', target: 'c' }]);
+    expect(history.past[0]?.groups[0]?.nodeIds).toEqual(['b']);
+    expect(history.future).toEqual([]);
+  });
+
   it('多选删除连同边和组成员一次恢复/重做，保留未编辑对象且不克隆或 JSON 比较', () => {
     const original = canvas();
     const history = new CanvasHistory();

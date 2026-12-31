@@ -64,6 +64,10 @@ vi.mock('./newapi-account-settings', () => ({
   },
 }));
 vi.mock('./newapi-run-executor', () => ({ createNewApiRunExecutor: vi.fn() }));
+vi.mock('./assistant-turn-store', () => ({
+  /** 上传传输测试不覆盖助手防重服务，显式使用隔离替身避免连接真实 Redis。 */
+  createRuntimeAssistantTurnStore: vi.fn(async () => ({ close: vi.fn() })),
+}));
 
 /** 合成生产配置，只用于通过入口校验；所有外部连接均由测试替身接管。 */
 const productionEnvironment = {

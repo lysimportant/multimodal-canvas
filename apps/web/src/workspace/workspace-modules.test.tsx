@@ -82,7 +82,6 @@ describe('workspace modules', () => {
       onClear: vi.fn(),
       onUndo: vi.fn(),
       onRedo: vi.fn(),
-      onSearch: vi.fn(),
       onFit: vi.fn(),
     };
     render(
@@ -92,7 +91,6 @@ describe('workspace modules', () => {
         onClearCanvas={callbacks.onClear}
         onUndoCanvas={callbacks.onUndo}
         onRedoCanvas={callbacks.onRedo}
-        onOpenSearch={callbacks.onSearch}
         onFitView={callbacks.onFit}
         canClearCanvas={false}
         canUndo={false}
@@ -111,18 +109,17 @@ describe('workspace modules', () => {
     expect(screen.getByRole('group', { name: '创建节点' })).toBeVisible();
     expect(screen.getByRole('group', { name: '节点组' })).toBeVisible();
     expect(system).toBeVisible();
+    expect(screen.queryByRole('button', { name: '搜索' })).not.toBeInTheDocument();
     expect(document.querySelectorAll('.canvas-node-tool-divider')).toHaveLength(1);
 
     await user.click(screen.getByRole('button', { name: '上传资产' }));
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
     await user.hover(trigger);
     await user.click(screen.getByRole('button', { name: '画布重做' }));
-    await user.click(screen.getByRole('button', { name: '搜索' }));
     await user.click(screen.getByRole('button', { name: '自动适配缩放' }));
 
     expect(callbacks.onUpload).toHaveBeenCalledTimes(1);
     expect(callbacks.onRedo).toHaveBeenCalledTimes(1);
-    expect(callbacks.onSearch).toHaveBeenCalledTimes(1);
     expect(callbacks.onFit).toHaveBeenCalledTimes(1);
     expect(callbacks.onClear).not.toHaveBeenCalled();
     expect(callbacks.onUndo).not.toHaveBeenCalled();

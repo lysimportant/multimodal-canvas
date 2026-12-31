@@ -2811,7 +2811,7 @@ describe('App 资源抽屉集成', () => {
     await user.click(screen.getByRole('button', { name: '切换测试资源栏' }));
     expect(view.resource!.collapsed).toBe(false);
     expect(useWorkspacePreferences.getState().isResourcePanelCollapsed).toBe(false);
-    expect(window.localStorage.getItem(RESOURCE_PANEL_DRAWER_VERSION_KEY)).toBe('1');
+    expect(window.localStorage.getItem(RESOURCE_PANEL_DRAWER_VERSION_KEY)).toBe('2');
     await user.click(screen.getByRole('button', { name: '切换测试资源栏' }));
     expect(view.resource!.collapsed).toBe(true);
     expect(workspace).not.toHaveClass('resource-panel-collapsed');
@@ -2930,14 +2930,16 @@ describe('App 组件库迁移', () => {
   it('命令面板打开时才构造命令，重新打开可搜索并选中更新后的节点', async () => {
     const renderPalette = vi.spyOn(commandPalette, 'CommandPalette');
     await renderCanvas();
-    expect(renderPalette.mock.lastCall?.[0]).toMatchObject({ open: false, commands: [] });
+    expect(renderPalette).not.toHaveBeenCalled();
 
     fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
-    const dialog = screen.getByRole('dialog', { name: '命令面板' });
+    const dialog = await screen.findByRole('dialog', { name: '命令面板' });
     const search = within(dialog).getByRole('searchbox');
     await waitFor(() => expect(search).toHaveFocus());
     fireEvent.change(search, { target: { value: 'empty-one' } });
-    expect(within(dialog).getByRole('option', { name: /empty-one/ })).toBeVisible();
+    await waitFor(() =>
+      expect(within(dialog).getByRole('option', { name: /empty-one/ })).toBeVisible(),
+    );
     fireEvent.click(within(dialog).getByRole('button', { name: '清空搜索' }));
     expect(search).toHaveValue('');
     fireEvent.change(search, { target: { value: 'empty-one' } });
@@ -2957,7 +2959,7 @@ describe('App 组件库迁移', () => {
     expect(renderPalette.mock.lastCall?.[0]).toMatchObject({ open: false, commands: [] });
 
     fireEvent.keyDown(window, { key: 'e', ctrlKey: true });
-    const reopened = within(screen.getByRole('dialog', { name: '命令面板' }));
+    const reopened = within(await screen.findByRole('dialog', { name: '命令面板' }));
     const reopenedSearch = reopened.getByRole('searchbox');
     await waitFor(() => expect(reopenedSearch).toHaveFocus());
     expect(reopenedSearch).toHaveValue('');
@@ -3075,7 +3077,7 @@ describe('App 组件库迁移', () => {
       projectRuns = [runRecord({ id: 'delete-protected', targetNodeId: 'active', status })];
       await renderCanvas(1);
       const active = view.canvas!.nodes[0];
-      act(() => view.canvas!.onDeleteNode?.('active'));
+      await act(async () => view.canvas!.onDeleteNode?.('active'));
       expect(view.canvas!.nodes).toHaveLength(2);
       act(() => view.canvas!.onNodesChange([{ type: 'remove', id: 'active' }]));
       expect(view.canvas!.nodes).toHaveLength(2);
@@ -3085,10 +3087,16 @@ describe('App 组件库迁移', () => {
         ]),
       );
       expect(view.canvas!.nodes.map((node) => node.id)).toEqual(['active', 'ordinary']);
-      act(() =>
+      await act(async () =>
         view.canvas!.onNodesChange([
           { type: 'select', id: 'active', selected: true },
           { type: 'select', id: 'ordinary', selected: true },
+        ]),
+      );
+      await waitFor(() =>
+        expect(view.canvas!.nodes.filter((node) => node.selected).map((node) => node.id)).toEqual([
+          'active',
+          'ordinary',
         ]),
       );
       fireEvent.keyDown(window, { key: 'Delete' });
@@ -3106,7 +3114,7 @@ describe('App 组件库迁移', () => {
       canvas.nodes = [emptyNode('finished'), emptyNode('ordinary')];
       projectRuns = [runRecord({ id: 'delete-finished', targetNodeId: 'finished', status })];
       await renderCanvas();
-      act(() => view.canvas!.onDeleteNode?.('finished'));
+      await act(async () => view.canvas!.onDeleteNode?.('finished'));
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
       await waitFor(() => expect(view.canvas!.nodes.map((node) => node.id)).toEqual(['ordinary']));
     },
@@ -3145,7 +3153,7 @@ describe('App 组件库迁移', () => {
     resourceAssets = [retainedAsset, disposableAsset];
     await renderCanvas(0);
 
-    act(() => view.canvas!.onDeleteNode?.(disposableNode.id));
+    await act(async () => view.canvas!.onDeleteNode?.(disposableNode.id));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     await waitFor(() =>
       expect(view.canvas!.nodes.map((node) => node.id)).toEqual([generatedNode.id]),
@@ -3165,6 +3173,49 @@ describe('App 组件库迁移', () => {
         disposableNode.id,
       ]),
     );
+  });
+
+  it('删除独占生成节点会永久删除资源，并阻止撤销恢复失效节点', async () => {
+    const disposableAsset = { ...asset, id: 'exclusive-node-result', name: '独占生成图' };
+    const disposableNode = {
+      ...imageNode('exclusive-node', 'image-model'),
+      data: {
+        ...imageNode('exclusive-node', 'image-model').data,
+        resultAsset: {
+          assetId: disposableAsset.id,
+          version: 1,
+          contentUrl: disposableAsset.contentUrl,
+          mimeType: disposableAsset.mimeType,
+        },
+      },
+    };
+    canvas = { revision: 1, nodes: [disposableNode], edges: [] };
+    resourceAssets = [disposableAsset];
+    const api = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((input, init) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+        'http://localhost:3000',
+      );
+      if (url.pathname === `/v1/projects/${secondProject.id}/canvas` && !init?.method)
+        return Promise.resolve(json({ canvas: { revision: 1, nodes: [], edges: [] } }));
+      return api(input, init);
+    });
+    await renderCanvas(0);
+
+    await act(async () => view.canvas!.onDeleteNode?.(disposableNode.id));
+    await waitFor(() => expect(view.canvas!.nodes).toHaveLength(0));
+    await waitFor(() => expect(view.resource!.assets).toEqual([]));
+    const batchDelete = fetchMock.mock.calls.find(([url]) =>
+      String(url).includes('/v1/assets/batch-delete'),
+    );
+    expect(batchDelete).toBeDefined();
+    expect(JSON.parse(String(batchDelete?.[1]?.body))).toEqual({
+      assetIds: [disposableAsset.id],
+    });
+
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
+    expect(view.canvas!.nodes).toHaveLength(0);
   });
 
   it('多选删除直接移除节点且不弹确认弹窗，保留已存储素材并支持撤销', async () => {
@@ -3307,7 +3358,7 @@ describe('App 组件库迁移', () => {
     resourceAssets = [connectedAsset, manualAsset];
     await renderCanvas(0);
 
-    act(() => view.canvas!.onDeleteNode?.(sourceNode.id));
+    await act(async () => view.canvas!.onDeleteNode?.(sourceNode.id));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 
     await waitFor(() => expect(view.canvas!.nodes.map((node) => node.id)).toEqual([targetNode.id]));
@@ -3388,7 +3439,7 @@ describe('App 组件库迁移', () => {
     resourceAssets = [connectedAsset];
     await renderCanvas(0);
 
-    act(() => view.canvas!.onDeleteNode?.(sourceNode.id));
+    await act(async () => view.canvas!.onDeleteNode?.(sourceNode.id));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 
     expect(await screen.findByText(/正在运行或保存，暂不能断开连线/)).toBeVisible();
@@ -3497,7 +3548,7 @@ describe('App 组件库迁移', () => {
         );
     });
     await waitFor(() => expect(view.canvas!.busyNodeIds?.size).toBe(0));
-    act(() => view.canvas!.onDeleteNode?.('pending'));
+    await act(async () => view.canvas!.onDeleteNode?.('pending'));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     await waitFor(() => expect(view.canvas!.nodes).toHaveLength(0));
     expect(pending.posts).toEqual(['pending']);
@@ -5579,7 +5630,7 @@ describe('App 历史与共享保存快照', () => {
     act(() => view.canvas!.onRedoCanvas?.());
     expect(view.canvas!.nodes.map((node) => node.id)).toContain('added');
 
-    act(() => view.canvas!.onDeleteNode?.('added'));
+    await act(async () => view.canvas!.onDeleteNode?.('added'));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     await waitFor(() => expect(view.canvas!.nodes.map((node) => node.id)).not.toContain('added'));
     act(() => view.canvas!.onUndoCanvas?.());

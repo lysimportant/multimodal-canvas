@@ -1,0 +1,214 @@
+.assistant-files {
+  --assistant-gutter: 16px;
+  font-size: 13px;
+  color: var(--mc-text);
+  position: absolute;
+  z-index: 20;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--mc-surface);
+  padding: 0 var(--assistant-gutter);
+  gap: 8px;
+  overflow: auto;
+}
+
+.assistant-files-row,
+.assistant-files button,
+.assistant-file-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: none;
+}
+
+.assistant-files-row.is-header {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--mc-border);
+}
+.assistant-files-row.is-footer {
+  justify-content: space-between;
+  padding: 12px 0;
+  border-top: 1px solid var(--mc-border);
+}
+.assistant-files button,
+.assistant-file-strip,
+.assistant-files input {
+  padding: 7px;
+  font: inherit;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.assistant-files input {
+  cursor: text;
+  border: 1px solid var(--mc-border);
+  min-width: 0;
+  flex: 1;
+}
+.assistant-files svg,
+.assistant-file-strip svg {
+  flex: none;
+}
+.assistant-files button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.assistant-files button:enabled:hover,
+.assistant-file-strip,
+.assistant-files-selected button {
+  background: var(--mc-accent-soft);
+  color: var(--mc-accent-strong);
+}
+.assistant-files button.is-primary {
+  background: var(--mc-accent);
+  color: var(--mc-on-accent, white);
+  padding-inline: 13px;
+}
+.assistant-files strong,
+.assistant-files-list span,
+.assistant-file-strip span {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.assistant-files small,
+.assistant-files-note,
+.assistant-files-preview b {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--mc-text-muted);
+  overflow-wrap: anywhere;
+}
+.assistant-files-list,
+.assistant-files-preview {
+  min-height: 70px;
+  flex: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.assistant-files-list button {
+  width: 100%;
+  padding-block: 9px;
+}
+
+.assistant-files-entry {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.assistant-files-entry button:first-child {
+  flex: 1;
+  width: auto;
+}
+.assistant-files-entry button:not(:first-child) {
+  width: auto;
+  color: var(--mc-text-muted);
+}
+.assistant-files-entry button:last-child:not(:first-child):hover,
+.assistant-files button.is-destructive {
+  color: var(--mc-danger);
+  background: var(--mc-danger-soft);
+}
+.assistant-files-permission {
+  display: grid;
+  gap: 6px;
+}
+.assistant-files-permission .assistant-files-row {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+.assistant-executor {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--mc-surface-soft);
+  border: 1px solid var(--mc-border);
+}
+.assistant-executor select {
+  flex: 1;
+  min-width: 0;
+  padding: 6px;
+  background: var(--mc-surface);
+  color: var(--mc-text);
+  border: 1px solid var(--mc-border);
+  border-radius: 6px;
+  font:
+    12px ui-monospace,
+    monospace;
+}
+.assistant-executor summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.assistant-executor pre {
+  font:
+    12px/1.5 ui-monospace,
+    monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 135px;
+  overflow: auto;
+  user-select: text;
+  margin: 6px 0 0;
+}
+.assistant-executor [role='alert'] {
+  color: var(--mc-danger);
+}
+.assistant-file-editor {
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  resize: none;
+  background: var(--mc-surface-soft);
+  color: var(--mc-text);
+  border: 1px solid var(--mc-border);
+  font:
+    13px/1.65 ui-monospace,
+    monospace;
+  border-radius: 6px;
+  padding: 10px;
+}
+.assistant-files-preview {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 255px), 1fr));
+  grid-auto-rows: minmax(100px, 1fr);
+}
+.assistant-files-preview > div {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.assistant-files-preview pre {
+  font:
+    13px/1.65 ui-monospace,
+    monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 6px 0 0;
+  overflow: auto;
+  tab-size: 2;
+  user-select: text;
+}
+.assistant-files-selected {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-height: 88px;
+  overflow: auto;
+}
+.assistant-files-selected button,
+.assistant-file-strip {
+  max-width: 100%;
+  padding: 4px 7px;
+  font-size: 12px;
+}

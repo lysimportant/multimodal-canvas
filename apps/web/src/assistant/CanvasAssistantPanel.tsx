@@ -1,6 +1,8 @@
 import {
+  memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -8,21 +10,34 @@ import {
   type RefObject,
 } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
+  AtSign,
   Check,
   ChevronDown,
+  ChevronRight,
+  CircleAlert,
+  Copy,
+  FileText,
+  Pencil,
+  Library,
   History,
   LocateFixed,
   Plus,
-  RefreshCw,
   Search,
-  Send,
+  Slash,
+  RotateCcw,
   Sparkles,
   Square,
+  X,
 } from 'lucide-react';
 import {
   CANVAS_ASSISTANT_MODES,
+  CANVAS_ASSISTANT_MAX_REFERENCES,
+  type PromptSkill,
   CANVAS_ASSISTANT_REASONING_EFFORTS,
   type CanvasAssistantMode,
+  type AssistantWorkspaceFile,
   type CanvasAssistantModelSelection,
   type CanvasAssistantNodeCitation,
   type CanvasAssistantReasoningEffort,
@@ -30,6 +45,17 @@ import {
   type CanvasAssistantStreamEvent,
 } from '@multimodal-canvas/domain';
 import { isImeKeyboardEvent } from '../ime';
+import { useAssistantWorkspace, type WorkspaceContinuation } from './AssistantWorkspace';
+import { AssistantMessageText } from './AssistantMessageText';
+import { AssistantModelPicker } from './AssistantModelPicker';
+import { AssistantTurnNav } from './AssistantTurnNav';
+import { AssistantInstructionsEditor } from './AssistantInstructionsEditor';
+import {
+  assistantInstructionsClient,
+  type AssistantInstructionsClient,
+} from './assistant-instructions-client';
+import { useAccountInstructions } from './useAccountInstructions';
+import { AssistantSkills } from './AssistantSkills';
 import {
   AssistantWindowShell,
   type AssistantDesktopMode,
@@ -78,6 +104,23 @@ const MODE_DESCRIPTIONS: Record<CanvasAssistantMode, string> = {
   plan: '只读分析与规划方案，不修改画布也不触发生成',
 };
 
+const MODE_STARTERS = {
+  agent: '概览当前画布',
+  ask: '当前画布有哪些素材？',
+  plan: '为当前画布拟一份下一步计划',
+} satisfies Record<CanvasAssistantMode, string>;
+
+const MESSAGE_STATUS_LABELS: Partial<Record<AssistantMessageRecord['status'], string>> = {
+  streaming: '生成中…',
+  interrupted: '已中断',
+  aborted: '已停止',
+  failed: '失败',
+};
+
+const FOLLOW_SCROLL_THRESHOLD = 12;
+const SHOW_LATEST_THRESHOLD = 56;
+const VISIBLE_SELECTION_COUNT = 3;
+
 const REASONING_LABELS: Record<CanvasAssistantReasoningEffort, string> = {
   minimal: 'minimal',
   low: 'low',
@@ -117,14 +160,6 @@ function makeLocalId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function modelOptionKey(model: {
-  group: string;
-  credentialId: string;
-  modelAlias: string;
-}): string {
-  return JSON.stringify([model.credentialId, model.group, model.modelAlias]);
-}
-
 function describeReference(
   ref: CanvasAssistantReference,
   nodes: readonly AssistantCanvasNodeSummary[],
@@ -160,11 +195,14 @@ export type CanvasAssistantPanelProps = {
   selectedNodeIds: readonly string[];
   assets: readonly AssistantAssetCandidate[];
   skills: readonly AssistantSkillCandidate[];
+  onLibraryChange?: (skills: PromptSkill[]) => void;
+  onRequestSkills?: () => void;
   models: readonly AssistantCatalogTextModel[];
   dropActive?: boolean;
   droppedNode?: { nonce: number; nodeId: string } | null;
   ballRef?: RefObject<HTMLButtonElement | null>;
   storage?: AssistantStorage;
+  instructionsClient?: AssistantInstructionsClient;
   fetchImpl?: typeof globalThis.fetch;
   onRefreshModels?: () => Promise<unknown> | void;
   onLocateNode: (nodeId: string) => void;
@@ -177,7 +215,15 @@ export type CanvasAssistantPanelProps = {
  * 整合自由拖动悬浮球/窗口壳、主题自适应 UI、底部模型与推理强度浮层、
  * 默认 0.2 · 6.3Astra · Xhigh 选型、直接画布交互、IndexedDB 多会话存储与只读恢复。
  */
-export function CanvasAssistantPanel({
+export const CanvasAssistantPanel = memo(function CanvasAssistantPanel(
+  props: CanvasAssistantPanelProps,
+) {
+  return (
+    <ScopedAssistantPanel key={JSON.stringify([props.accountId, props.projectId])} {...props} />
+  );
+});
+
+function ScopedAssistantPanel({
   accountId,
   projectId,
   isMobile = false,
@@ -186,11 +232,14 @@ export function CanvasAssistantPanel({
   selectedNodeIds,
   assets,
   skills,
+  onLibraryChange,
+  onRequestSkills,
   models,
   dropActive = false,
   droppedNode = null,
   ballRef,
   storage: injectedStorage,
+  instructionsClient = assistantInstructionsClient,
   fetchImpl,
   onRefreshModels,
   onLocateNode,
@@ -208,17 +257,37 @@ export function CanvasAssistantPanel({
   const [historyQuery, setHistoryQuery] = useState('');
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [reasoningPopoverOpen, setReasoningPopoverOpen] = useState(false);
-  const [modelSearch, setModelSearch] = useState('');
-  const [modelGroupFilter, setModelGroupFilter] = useState<string>('all');
+  const modelTriggerRef = useRef<HTMLButtonElement>(null);
   const [modelWarning, setModelWarning] = useState<string | undefined>();
   const [storageWarning, setStorageWarning] = useState<string | undefined>();
   const [notice, setNotice] = useState<string | undefined>();
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [unreadCompletion, setUnreadCompletion] = useState(false);
   const [activeStreamingConvId, setActiveStreamingConvId] = useState<string | null>(null);
   const [picker, setPicker] = useState<{ kind: 'mention' | 'skill'; query: string } | null>(null);
-  const [refreshingModels, setRefreshingModels] = useState(false);
+  const [showLatestButton, setShowLatestButton] = useState(false);
+  const [turnMenuOpen, setTurnMenuOpen] = useState(false);
+  const [library, setLibrary] = useState<'instructions' | 'skills'>();
+  const sync = useAccountInstructions({
+    accountId,
+    storage,
+    client: instructionsClient,
+    open: windowMode !== 'ball',
+    editing: library === 'instructions',
+  });
+  const personal = sync.settings;
+  const instructionsRevision = personal?.revision;
+  const libraryTrigger = useRef<HTMLButtonElement | null>(null);
+  const requestSkills = useRef(onRequestSkills);
+  requestSkills.current = onRequestSkills;
+  const [activeQuestion, setActiveQuestion] = useState<string>();
+  const [folded, setFolded] = useState<Set<string>>(() => new Set());
+  const targetScroll = useRef<number | undefined>(undefined);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const messagesRef = useRef<HTMLDivElement | null>(null);
+  const threadRef = useRef<HTMLDivElement | null>(null);
+  const followsLatestRef = useRef(true);
   const composerWrapRef = useRef<HTMLDivElement | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
   const windowModeRef = useRef(windowMode);
@@ -230,10 +299,126 @@ export function CanvasAssistantPanel({
     () => conversations.find((c) => c.id === activeConversationId) ?? conversations[0],
     [activeConversationId, conversations],
   );
+  useEffect(() => {
+    setEditingMessageId(null);
+  }, [activeConversation?.id]);
+  const workspace = useAssistantWorkspace(
+    JSON.stringify([accountId, projectId, activeConversation?.id]),
+    activeConversation?.mode ?? 'agent',
+    Boolean(activeStreamingConvId),
+    (message, files) => {
+      void handleSend({ message, files });
+    },
+  );
+  const openConversationId = windowMode === 'ball' ? undefined : activeConversation?.id;
+  const needsSkillNames =
+    !!openConversationId &&
+    !skills.length &&
+    activeConversation?.references.some((ref) => ref.type === 'skill');
+  useEffect(() => {
+    if (picker?.kind === 'skill' || needsSkillNames) requestSkills.current?.();
+  }, [picker?.kind, needsSkillNames]);
+
+  const scrollToLatest = useCallback(() => {
+    const messages = messagesRef.current;
+    if (messages) messages.scrollTop = messages.scrollHeight;
+  }, []);
+
+  const followLatest = () => {
+    targetScroll.current = undefined;
+    setActiveQuestion(undefined);
+    followsLatestRef.current = true;
+    setShowLatestButton(false);
+    scrollToLatest();
+  };
+
+  useLayoutEffect(() => {
+    targetScroll.current = undefined;
+    setActiveQuestion(undefined);
+    setTurnMenuOpen(false);
+    followsLatestRef.current = true;
+    setShowLatestButton(false);
+  }, [openConversationId]);
+
+  useLayoutEffect(() => {
+    setFolded(new Set());
+  }, [activeConversation?.id]);
+
+  // Reposition before paint so collapsing content above the reader doesn't change their question.
+  const foldAnchor = useRef<{ element: HTMLElement; top: number } | null>(null);
+  function preserveReadingPosition(element: HTMLElement | undefined) {
+    if (!element) return;
+    foldAnchor.current = { element, top: element.getBoundingClientRect().top };
+    followsLatestRef.current = false;
+  }
+  useLayoutEffect(() => {
+    const saved = foldAnchor.current;
+    foldAnchor.current = null;
+    const log = messagesRef.current;
+    if (!saved || !log || !log.contains(saved.element)) return;
+    log.scrollTop += saved.element.getBoundingClientRect().top - saved.top;
+    targetScroll.current = log.scrollTop;
+    setShowLatestButton(
+      log.scrollHeight - log.clientHeight - log.scrollTop > FOLLOW_SCROLL_THRESHOLD,
+    );
+  }, [folded]);
+
+  function findQuestion(id: string) {
+    return Array.from(
+      messagesRef.current?.querySelectorAll<HTMLElement>('[data-question]') ?? [],
+    ).find((element) => element.dataset.question === id);
+  }
+
+  function jumpToQuestion(id: string) {
+    const log = messagesRef.current;
+    const anchor = findQuestion(id);
+    if (!anchor || !log) return;
+    setTurnMenuOpen(false);
+    setActiveQuestion(id);
+    followsLatestRef.current = false;
+    log.scrollTop += anchor.getBoundingClientRect().top - log.getBoundingClientRect().top - 12;
+    targetScroll.current = log.scrollTop;
+    setShowLatestButton(
+      log.scrollHeight - log.scrollTop - log.clientHeight > FOLLOW_SCROLL_THRESHOLD,
+    );
+    anchor.focus({ preventScroll: true });
+  }
+
+  useLayoutEffect(() => {
+    if (followsLatestRef.current) scrollToLatest();
+  }, [activeConversation?.messages, openConversationId, scrollToLatest]);
+
+  useEffect(() => {
+    const messages = messagesRef.current;
+    if (!messages || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (followsLatestRef.current) {
+        scrollToLatest();
+      } else if (targetScroll.current !== undefined) {
+        setShowLatestButton(
+          messages.scrollHeight - messages.clientHeight - messages.scrollTop >
+            FOLLOW_SCROLL_THRESHOLD,
+        );
+      } else if (
+        messages.scrollHeight - messages.clientHeight - messages.scrollTop <=
+        FOLLOW_SCROLL_THRESHOLD
+      ) {
+        followsLatestRef.current = true;
+        setShowLatestButton(false);
+      }
+    });
+    observer.observe(messages);
+    // 展开工具记录和引用只会改变消息内容高度，外层滚动区可能保持不变。
+    if (threadRef.current) observer.observe(threadRef.current);
+    return () => observer.disconnect();
+  }, [openConversationId, scrollToLatest]);
 
   const persistConversation = useCallback(
     async (record: AssistantConversationRecord) => {
-      const result = await storage.saveConversation(record);
+      const result = await storage.saveConversation({
+        ...record,
+        messages: record.messages.filter((message) => !message.localOnly),
+      });
       if (!result.ok) setStorageWarning(result.message);
       else setStorageWarning(undefined);
     },
@@ -359,44 +544,6 @@ export function CanvasAssistantPanel({
     return () => window.removeEventListener('pointerdown', handlePointerDown);
   }, [modelPopoverOpen, picker, reasoningPopoverOpen]);
 
-  const modelGroups = useMemo(() => {
-    const seen = new Set<string>();
-    const groups: string[] = [];
-    for (const entry of textModels) {
-      const group = entry.group ?? 'default';
-      if (!seen.has(group)) {
-        seen.add(group);
-        groups.push(group);
-      }
-    }
-    return groups;
-  }, [textModels]);
-
-  const filteredModels = useMemo(() => {
-    const q = modelSearch.trim().toLowerCase();
-    return textModels.filter((entry) => {
-      const group = entry.group ?? 'default';
-      if (modelGroupFilter !== 'all' && group !== modelGroupFilter) return false;
-      if (!q) return true;
-      return (
-        entry.id.toLowerCase().includes(q) ||
-        (entry.name ?? '').toLowerCase().includes(q) ||
-        group.toLowerCase().includes(q)
-      );
-    });
-  }, [modelGroupFilter, modelSearch, textModels]);
-
-  const groupedModels = useMemo(() => {
-    const map = new Map<string, AssistantCatalogTextModel[]>();
-    for (const entry of filteredModels) {
-      const group = entry.group ?? 'default';
-      const list = map.get(group) ?? [];
-      list.push(entry);
-      map.set(group, list);
-    }
-    return [...map.entries()];
-  }, [filteredModels]);
-
   const filteredConversations = useMemo(() => {
     const q = historyQuery.trim().toLowerCase();
     if (!q) return conversations;
@@ -421,7 +568,7 @@ export function CanvasAssistantPanel({
 
   const selectedNodeSummaries = useMemo(
     () =>
-      selectedNodeIds.map((id) => {
+      selectedNodeIds.slice(0, VISIBLE_SELECTION_COUNT).map((id) => {
         const found = nodes.find((n) => n.id === id);
         return { id, label: found?.label?.trim() || id };
       }),
@@ -430,6 +577,10 @@ export function CanvasAssistantPanel({
 
   const handleModeChange = (nextMode: AssistantDesktopMode | AssistantMobileMode) => {
     setWindowMode(nextMode);
+    if (nextMode === 'ball') {
+      setLibrary(undefined);
+      setModelPopoverOpen(false);
+    }
     if (nextMode !== 'ball') setUnreadCompletion(false);
   };
 
@@ -452,6 +603,11 @@ export function CanvasAssistantPanel({
     void persistConversation(created);
   };
 
+  const closeModelPicker = () => {
+    setModelPopoverOpen(false);
+    modelTriggerRef.current?.focus({ preventScroll: true });
+  };
+
   const handleSelectModelOption = (entry: AssistantCatalogTextModel) => {
     if (!activeConversation || !entry.credentialId || !entry.group) return;
     const nextModel: CanvasAssistantModelSelection = {
@@ -464,7 +620,7 @@ export function CanvasAssistantPanel({
     };
     hadSavedUnavailableRef.current = false;
     setModelWarning(undefined);
-    setModelPopoverOpen(false);
+    closeModelPicker();
     updateConversation(activeConversation.id, (current) => ({
       ...current,
       model: nextModel,
@@ -488,16 +644,6 @@ export function CanvasAssistantPanel({
       updatedAt: new Date().toISOString(),
     }));
     void storage.saveLastModelSelection(accountId, projectId, nextModel);
-  };
-
-  const handleRefreshModelsClick = async () => {
-    if (!onRefreshModels || refreshingModels) return;
-    setRefreshingModels(true);
-    try {
-      await onRefreshModels();
-    } finally {
-      setRefreshingModels(false);
-    }
   };
 
   const handleDraftChange = (nextDraft: string) => {
@@ -528,6 +674,28 @@ export function CanvasAssistantPanel({
     } else {
       setPicker(null);
     }
+  };
+
+  const copyAssistantMessage = async (message: AssistantMessageRecord, label: string) => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable');
+      await navigator.clipboard.writeText(message.content);
+      setNotice(`${label}已复制到剪贴板。`);
+    } catch {
+      setNotice('当前浏览器无法写入剪贴板，请手动选择内容复制。');
+    }
+  };
+
+  const editUserMessage = (message: AssistantMessageRecord) => {
+    if (!activeConversation || message.role !== 'user' || message.localOnly) return;
+    setEditingMessageId(message.id);
+    updateConversation(activeConversation.id, (current) => ({
+      ...current,
+      draft: message.content,
+      updatedAt: new Date().toISOString(),
+    }));
+    setNotice(undefined);
+    queueMicrotask(() => textareaRef.current?.focus());
   };
 
   const handleAddReference = (ref: CanvasAssistantReference, trigger?: '@' | '/') => {
@@ -605,9 +773,63 @@ export function CanvasAssistantPanel({
     }
   };
 
-  const handleSend = async () => {
-    if (!activeConversation || activeStreamingConvId) return;
-    const content = activeConversation.draft.trim();
+  type Continuation = {
+    message: string;
+    files: AssistantWorkspaceFile[];
+    chain?: WorkspaceContinuation;
+  };
+  const nextTurn = useRef<
+    | (Continuation & {
+        conversationId: string;
+        model: string;
+        instructionsRevision?: number;
+        references: CanvasAssistantReference[];
+      })
+    | null
+  >(null);
+
+  // Resume after the finished turn releases both locks. Use the latest session and draft.
+  useEffect(() => {
+    const next = nextTurn.current;
+    if (!next || activeStreamingConvId || workspace.busy) return;
+    nextTurn.current = null;
+    if (next.chain?.signal.aborted || next.conversationId !== activeConversation?.id) return;
+    if (
+      next.instructionsRevision !== instructionsRevision ||
+      JSON.stringify(next.references) !== JSON.stringify(activeConversation.references)
+    ) {
+      setNotice('前置指令或引用已变化，已停止自动继续。');
+      return;
+    }
+    if (next.model !== JSON.stringify(activeConversation.model)) {
+      setNotice('对话模型已变化，已停止自动继续。');
+      return;
+    }
+    void handleSend(next);
+  });
+
+  async function handleSend(
+    continuation?: Continuation,
+    replay?: { messageId: string; content?: string },
+  ): Promise<void> {
+    const replayId =
+      replay?.messageId ?? (!continuation ? (editingMessageId ?? undefined) : undefined);
+    const replayIndex = replayId
+      ? (activeConversation?.messages.findIndex((item) => item.id === replayId) ?? -1)
+      : -1;
+    const replayMessage = replayIndex >= 0 ? activeConversation?.messages[replayIndex] : undefined;
+    if (
+      !hydrated ||
+      (!personal && sync.pending) ||
+      library ||
+      !activeConversation ||
+      activeStreamingConvId ||
+      workspace.busy ||
+      (workspace.open && !continuation)
+    )
+      return;
+    if (replayId && (!replayMessage || replayMessage.role !== 'user')) return;
+    const content = continuation?.message ?? replay?.content ?? activeConversation.draft.trim();
     if (!content) return;
     const selectedModel = activeConversation.model;
     if (!selectedModel || !resolveRestoredModelSelection(selectedModel, models).valid) {
@@ -615,24 +837,34 @@ export function CanvasAssistantPanel({
       return;
     }
 
+    if (!continuation) followLatest();
     const convId = activeConversation.id;
     const turnId = makeLocalId('turn');
+    const useFiles = (!replayId && workspace.hasFiles) || Boolean(continuation);
+    const fileTurn = useFiles
+      ? await workspace.prepare(turnId, content, continuation?.files, continuation?.chain)
+      : undefined;
+    if (useFiles && !fileTurn) return;
     const now = new Date().toISOString();
-    const userMsg: AssistantMessageRecord = {
-      id: makeLocalId('msg'),
-      role: 'user',
-      content,
-      status: 'completed',
-      createdAt: now,
-      updatedAt: now,
-      requestIds: [],
-      runIds: [],
-      toolTraces: [],
-      nodeCitations: [],
-      usages: [],
-    };
+    const userMsg: AssistantMessageRecord = replayMessage
+      ? { ...replayMessage, content, updatedAt: now }
+      : {
+          localOnly: Boolean(fileTurn),
+          id: makeLocalId('msg'),
+          role: 'user',
+          content,
+          status: 'completed',
+          createdAt: now,
+          updatedAt: now,
+          requestIds: [],
+          runIds: [],
+          toolTraces: [],
+          nodeCitations: [],
+          usages: [],
+        };
     const assistantMsgId = makeLocalId('msg');
     const assistantMsg: AssistantMessageRecord = {
+      localOnly: Boolean(fileTurn),
       id: assistantMsgId,
       turnId,
       role: 'assistant',
@@ -647,8 +879,12 @@ export function CanvasAssistantPanel({
       usages: [],
     };
 
-    const history = activeConversation.messages
-      .filter((m) => m.content.trim().length > 0 && m.status !== 'streaming')
+    const historyMessages =
+      replayIndex >= 0
+        ? activeConversation.messages.slice(0, replayIndex)
+        : activeConversation.messages;
+    const history = historyMessages
+      .filter((m) => !m.localOnly && m.content.trim().length > 0 && m.status !== 'streaming')
       .slice(-40)
       .map((m) => ({ role: m.role, content: m.content }));
     const selection = freezeCanvasSelection(canvasRevision, selectedNodeIds);
@@ -661,16 +897,28 @@ export function CanvasAssistantPanel({
     setActiveStreamingConvId(convId);
     updateConversation(convId, (current) => ({
       ...current,
-      title: current.messages.length === 0 ? content.slice(0, 24) : current.title,
-      draft: '',
-      messages: [...current.messages, userMsg, assistantMsg],
+      title: !fileTurn && current.messages.length === 0 ? content.slice(0, 24) : current.title,
+      draft: continuation ? current.draft : '',
+      messages: [
+        ...(replayIndex >= 0 ? current.messages.slice(0, replayIndex) : current.messages),
+        ...(continuation ? [] : [userMsg]),
+        assistantMsg,
+      ],
       updatedAt: now,
     }));
+    if (replayId) setEditingMessageId(null);
 
     const controller = new AbortController();
     streamAbortRef.current = controller;
 
     const applyStreamEvent = (event: CanvasAssistantStreamEvent) => {
+      fileTurn?.accept(event);
+      if (
+        event.type === 'file.proposed' ||
+        event.type === 'directory.proposed' ||
+        event.type === 'command.proposed'
+      )
+        return;
       updateConversation(
         convId,
         (current) => ({
@@ -769,12 +1017,43 @@ export function CanvasAssistantPanel({
           model: selectedModel,
           history,
           message: content,
-          context: { selection, references },
+          context: {
+            selection,
+            references,
+            // 普通提问始终使用服务器的最新设置。涉及本地操作时，续轮需沿用相同版本。
+            ...(fileTurn && instructionsRevision !== undefined ? { instructionsRevision } : {}),
+            ...(fileTurn?.files.length ? { workspace: fileTurn.files } : {}),
+            ...(fileTurn?.directory ? { directory: fileTurn.directory } : {}),
+            ...(fileTurn?.executor ? { executor: fileTurn.executor } : {}),
+          },
         },
         signal: controller.signal,
         fetchImpl,
         onEvent: applyStreamEvent,
       });
+      if (fileTurn && !outcome.duplicate && !outcome.truncated && !controller.signal.aborted) {
+        const next = await fileTurn.finish(controller.signal, (result) => {
+          updateConversation(convId, (current) => ({
+            ...current,
+            messages: current.messages.map((item) =>
+              item.id === assistantMsgId
+                ? { ...item, errorMessage: [item.errorMessage, result].filter(Boolean).join(' · ') }
+                : item,
+            ),
+          }));
+        });
+        if (next && !next.signal.aborted) {
+          nextTurn.current = {
+            instructionsRevision,
+            references,
+            message: content,
+            files: next.files,
+            chain: next,
+            conversationId: convId,
+            model: JSON.stringify(selectedModel),
+          };
+        }
+      }
 
       if (outcome.duplicate) {
         updateConversation(convId, (current) => ({
@@ -814,6 +1093,8 @@ export function CanvasAssistantPanel({
       if (windowModeRef.current === 'ball') setUnreadCompletion(true);
     } catch (error) {
       const aborted = controller.signal.aborted;
+      if (error instanceof AssistantApiError && error.code === 'instructions_conflict')
+        void sync.load();
       const errMsg =
         error instanceof AssistantApiError
           ? error.message
@@ -838,7 +1119,7 @@ export function CanvasAssistantPanel({
       if (streamAbortRef.current === controller) streamAbortRef.current = null;
       setActiveStreamingConvId(null);
     }
-  };
+  }
 
   const handleStop = () => {
     streamAbortRef.current?.abort();
@@ -851,16 +1132,41 @@ export function CanvasAssistantPanel({
     }
   };
 
-  const selectedModelKey = activeConversation?.model
-    ? modelOptionKey(activeConversation.model)
-    : '';
   const selectedModelLabel = activeConversation?.model
     ? `${activeConversation.model.group} · ${activeConversation.model.modelAlias}`
     : '选择模型';
   const currentReasoning = activeConversation?.model?.reasoningEffort;
   const reasoningLabel = currentReasoning ? REASONING_LABELS[currentReasoning] : '默认';
   const currentMode = activeConversation?.mode ?? 'agent';
-  const hasOpenOverlay = Boolean(picker || historyOpen || modelPopoverOpen || reasoningPopoverOpen);
+  const starter = workspace.hasFiles ? '概览所选文件' : MODE_STARTERS[currentMode];
+  const hasOpenOverlay = Boolean(
+    library || turnMenuOpen || picker || historyOpen || modelPopoverOpen || reasoningPopoverOpen,
+  );
+  const selectedSkills =
+    activeConversation?.references.flatMap((ref) => (ref.type === 'skill' ? [ref.skillId] : [])) ??
+    [];
+  function openLibrary(kind: 'instructions' | 'skills', trigger: HTMLButtonElement) {
+    setTurnMenuOpen(false);
+    setHistoryOpen(false);
+    setPicker(null);
+    setModelPopoverOpen(false);
+    setReasoningPopoverOpen(false);
+    libraryTrigger.current = trigger;
+    setLibrary(kind);
+  }
+  function closeLibrary() {
+    setLibrary(undefined);
+    requestAnimationFrame(() => libraryTrigger.current?.focus({ preventScroll: true }));
+  }
+  const reports =
+    activeConversation?.messages.filter(
+      (msg) =>
+        msg.role === 'assistant' && msg.status !== 'streaming' && (msg.content || msg.errorMessage),
+    ) ?? [];
+  const allFolded = reports.length > 0 && reports.every((msg) => folded.has(msg.id));
+  const latestUserMessageId = activeConversation?.messages
+    .filter((item) => item.role === 'user')
+    .at(-1)?.id;
 
   return (
     <AssistantWindowShell
@@ -869,10 +1175,13 @@ export function CanvasAssistantPanel({
       isStreaming={Boolean(activeStreamingConvId)}
       hasUnreadCompletion={unreadCompletion}
       dropActive={dropActive}
-      hasOpenPicker={hasOpenOverlay}
+      hasOpenPicker={hasOpenOverlay || workspace.open}
       ballRef={ballRef}
       onClosePicker={() => {
-        if (modelPopoverOpen) setModelPopoverOpen(false);
+        if (library) closeLibrary();
+        else if (workspace.open) workspace.close();
+        else if (turnMenuOpen) setTurnMenuOpen(false);
+        else if (modelPopoverOpen) closeModelPicker();
         else if (reasoningPopoverOpen) setReasoningPopoverOpen(false);
         else if (picker) setPicker(null);
         else setHistoryOpen(false);
@@ -886,6 +1195,7 @@ export function CanvasAssistantPanel({
             type="button"
             className="canvas-assistant-icon-btn"
             aria-label="新建会话"
+            disabled={Boolean(library)}
             title="新建会话"
             onClick={handleNewConversation}
           >
@@ -895,6 +1205,7 @@ export function CanvasAssistantPanel({
             type="button"
             className={`canvas-assistant-icon-btn${historyOpen ? ' is-active' : ''}`}
             aria-label="会话历史"
+            disabled={Boolean(library)}
             title="会话历史"
             aria-pressed={historyOpen}
             onClick={() => setHistoryOpen((prev) => !prev)}
@@ -904,7 +1215,12 @@ export function CanvasAssistantPanel({
         </>
       }
     >
-      <div className="canvas-assistant-container" data-testid="canvas-assistant-panel">
+      <div
+        className="canvas-assistant-container"
+        data-testid="canvas-assistant-panel"
+        inert={workspace.open || !!library}
+        aria-hidden={workspace.open || !!library || undefined}
+      >
         <div className="canvas-assistant-mode-bar">
           <div className="canvas-assistant-mode-group" role="group" aria-label="助手模式">
             {CANVAS_ASSISTANT_MODES.map((mode) => (
@@ -914,6 +1230,7 @@ export function CanvasAssistantPanel({
                 className={`canvas-assistant-mode-btn${currentMode === mode ? ' is-active' : ''}`}
                 title={MODE_DESCRIPTIONS[mode]}
                 aria-pressed={currentMode === mode}
+                disabled={workspace.busy || Boolean(activeStreamingConvId)}
                 onClick={() => {
                   if (!activeConversation) return;
                   updateConversation(activeConversation.id, (current) => ({
@@ -928,15 +1245,65 @@ export function CanvasAssistantPanel({
             ))}
           </div>
 
+          <div className="assistant-personal-tools">
+            <button
+              type="button"
+              disabled={
+                !hydrated || !personal || sync.pending || !!activeStreamingConvId || workspace.busy
+              }
+              aria-label="AGENTS.md"
+              aria-haspopup="dialog"
+              className={personal?.enabled ? 'is-enabled' : ''}
+              title={
+                sync.pending
+                  ? '正在同步账号前置指令'
+                  : personal?.enabled
+                    ? '账号前置指令已启用'
+                    : '编辑账号前置指令'
+              }
+              onClick={(event) => openLibrary('instructions', event.currentTarget)}
+            >
+              <FileText size={14} />
+              AGENTS.md{personal?.enabled && <i />}
+            </button>
+            <button
+              type="button"
+              disabled={!hydrated || !!activeStreamingConvId || workspace.busy}
+              aria-label="Skill 库"
+              aria-haspopup="dialog"
+              title="搜索、上传和多选技能"
+              className={selectedSkills.length ? 'is-enabled' : ''}
+              onClick={(event) => openLibrary('skills', event.currentTarget)}
+            >
+              <Library size={14} />
+              Skill 库{selectedSkills.length > 0 && <b>{selectedSkills.length}</b>}
+            </button>
+          </div>
           <span
             className={`canvas-assistant-status-pill${currentMode === 'agent' ? ' is-live' : ''}`}
             title={MODE_DESCRIPTIONS[currentMode]}
           >
             <span className="canvas-assistant-status-dot" aria-hidden="true" />
-            {currentMode === 'agent' ? `MCP 直连 · ${nodes.length} 节点` : '只读模式'}
+            {workspace.hasFiles
+              ? '本轮画布只读'
+              : currentMode === 'agent'
+                ? '可编辑画布'
+                : '只读模式'}
           </span>
         </div>
 
+        {sync.error && (
+          <div className="canvas-assistant-banner is-error" role="alert">
+            {sync.error}
+            <button
+              type="button"
+              className="canvas-assistant-text-btn"
+              onClick={() => void sync.load()}
+            >
+              重试同步
+            </button>
+          </div>
+        )}
         {storageWarning ? (
           <div className="canvas-assistant-banner is-error" role="alert">
             {storageWarning}
@@ -956,10 +1323,10 @@ export function CanvasAssistantPanel({
         {historyOpen ? (
           <>
             <div className="canvas-assistant-history-bar">
+              <Search size={14} aria-hidden="true" />
               <input
                 type="search"
                 className="canvas-assistant-search-input"
-                style={{ flex: 1 }}
                 aria-label="搜索历史会话"
                 placeholder="搜索会话标题或消息…"
                 value={historyQuery}
@@ -967,6 +1334,11 @@ export function CanvasAssistantPanel({
               />
             </div>
             <div className="canvas-assistant-history-list">
+              {filteredConversations.length === 0 ? (
+                <div className="canvas-assistant-empty" role="status">
+                  没有符合条件的会话
+                </div>
+              ) : null}
               {filteredConversations.map((conv) => (
                 <button
                   key={conv.id}
@@ -985,108 +1357,367 @@ export function CanvasAssistantPanel({
           </>
         ) : null}
 
-        <div className="canvas-assistant-messages" role="log" aria-live="polite">
-          {!activeConversation?.messages.length ? (
-            <div className="canvas-assistant-empty-card">
-              <div className="canvas-assistant-empty-title">
-                <Sparkles size={15} aria-hidden="true" />
-                <span>已直连当前画布</span>
-              </div>
-              <p className="canvas-assistant-empty-desc">
-                {currentMode === 'agent'
-                  ? 'Agent 模式具备与画布 MCP 一致的工具能力，无需手动引用即可直接读取画布、创建/修改/连线节点或提交运行。'
-                  : currentMode === 'plan'
-                    ? 'Plan 模式为只读规划，会先分析画布与缺少的素材，给出方案后再交由你切回 Agent 执行。'
-                    : 'Ask 模式为只读问答，用于查询画布状态、素材版本和运行报错，不会修改画布。'}
-              </p>
-              <div className="canvas-assistant-empty-tips">
-                <span>• 直接说「帮我看看当前画布」或「新建一个 16:9 视频节点」</span>
-                <span>
-                  • 也可以直接点击/拖入画布节点，或输入 <code>@</code> 指定引用、<code>/</code>{' '}
-                  调用技能
-                </span>
-              </div>
-            </div>
-          ) : (
-            activeConversation.messages.map((msg) => (
-              <div key={msg.id} className={`canvas-assistant-msg is-${msg.role}`}>
-                <div className="canvas-assistant-msg-role">
-                  <span>{msg.role === 'user' ? '你' : '画布助手'}</span>
-                  <span>
-                    {msg.status === 'streaming'
-                      ? '生成中…'
-                      : msg.status === 'interrupted'
-                        ? '已中断'
-                        : msg.status === 'aborted'
-                          ? '已停止'
-                          : msg.status === 'failed'
-                            ? '失败'
-                            : ''}
-                  </span>
+        {activeConversation && (
+          <AssistantTurnNav
+            key={activeConversation.id}
+            messages={activeConversation.messages}
+            currentId={activeQuestion}
+            open={turnMenuOpen}
+            onOpenChange={setTurnMenuOpen}
+            onJump={jumpToQuestion}
+            collapsed={allFolded}
+            onToggleAll={() => {
+              if (activeQuestion) preserveReadingPosition(findQuestion(activeQuestion));
+              setFolded(allFolded ? new Set() : new Set(reports.map((msg) => msg.id)));
+            }}
+          />
+        )}
+        <div className="canvas-assistant-transcript">
+          <div
+            className="canvas-assistant-messages"
+            ref={messagesRef}
+            role="log"
+            aria-label="对话消息"
+            aria-live="polite"
+            tabIndex={0}
+            onScroll={({ currentTarget }) => {
+              const { scrollHeight, scrollTop, clientHeight } = currentTarget;
+              if (
+                targetScroll.current !== undefined &&
+                Math.abs(scrollTop - targetScroll.current) < 1
+              )
+                return;
+              targetScroll.current = undefined;
+              const gap = scrollHeight - scrollTop - clientHeight;
+              if (gap <= FOLLOW_SCROLL_THRESHOLD || gap > SHOW_LATEST_THRESHOLD) {
+                followsLatestRef.current = gap <= FOLLOW_SCROLL_THRESHOLD;
+                setShowLatestButton(!followsLatestRef.current);
+              }
+              if (followsLatestRef.current) setActiveQuestion(undefined);
+              else {
+                const questions = currentTarget.querySelectorAll<HTMLElement>('[data-question]');
+                const top = currentTarget.getBoundingClientRect().top + 24;
+                let lo = 0,
+                  hi = questions.length;
+                while (lo < hi) {
+                  const mid = (lo + hi) >>> 1;
+                  if (questions[mid]!.getBoundingClientRect().top <= top) lo = mid + 1;
+                  else hi = mid;
+                }
+                setActiveQuestion(questions[Math.max(0, lo - 1)]?.dataset.question);
+              }
+            }}
+          >
+            <div className="canvas-assistant-thread" ref={threadRef}>
+              {!hydrated ? (
+                <p className="canvas-assistant-empty" role="status">
+                  正在读取会话…
+                </p>
+              ) : !activeConversation?.messages.length ? (
+                <div className="canvas-assistant-empty-state">
+                  <Sparkles size={22} aria-hidden="true" />
+                  <h2>{workspace.hasFiles ? '本地文件' : '当前画布'}</h2>
+                  <p>
+                    {workspace.hasFiles
+                      ? '本轮临时上下文'
+                      : `${nodes.length} 个节点 · ${assets.length} 个素材`}
+                  </p>
+                  {!activeConversation?.draft.trim() ? (
+                    <button
+                      type="button"
+                      className="canvas-assistant-starter"
+                      onClick={() => {
+                        handleDraftChange(starter);
+                        textareaRef.current?.focus();
+                      }}
+                    >
+                      {starter}
+                      <ChevronRight size={13} aria-hidden="true" />
+                    </button>
+                  ) : null}
                 </div>
-                {msg.content ? (
-                  <div className="canvas-assistant-msg-content">{msg.content}</div>
-                ) : null}
-                {msg.toolTraces.length > 0 ? (
-                  <div className="canvas-assistant-traces">
-                    {msg.toolTraces.map((trace) => (
-                      <div
-                        key={trace.callId}
-                        className={`canvas-assistant-trace is-${trace.status}`}
-                      >
-                        <span className="canvas-assistant-trace-dot" aria-hidden="true" />
-                        <div className="canvas-assistant-trace-body">
-                          <span className="canvas-assistant-trace-name">
-                            {TOOL_LABELS[trace.toolName] ?? trace.toolName}
-                          </span>
-                          <span> · {TRACE_STATUS_LABELS[trace.status] ?? trace.status}</span>
-                          {trace.summary ? <span>：{trace.summary}</span> : null}
-                          {trace.runId ? <span>（runId: {trace.runId}）</span> : null}
+              ) : (
+                activeConversation.messages.map((msg, messageIndex) => {
+                  const collapsed = folded.has(msg.id);
+                  const isLatestUserMessage =
+                    msg.role === 'user' && msg.id === latestUserMessageId && !msg.localOnly;
+                  const followingAssistant =
+                    msg.role === 'user' &&
+                    activeConversation.messages[messageIndex + 1]?.role === 'assistant'
+                      ? activeConversation.messages[messageIndex + 1]
+                      : undefined;
+                  const canResendMessage =
+                    isLatestUserMessage &&
+                    followingAssistant?.status === 'failed' &&
+                    followingAssistant.runIds.length === 0 &&
+                    !followingAssistant.toolTraces.some((trace) => trace.status !== 'failed');
+                  const runningTool = msg.toolTraces.find((trace) => trace.status === 'running');
+                  const hasDetails =
+                    msg.toolTraces.length > 0 || msg.requestIds.length > 0 || msg.runIds.length > 0;
+                  const messageStatus = MESSAGE_STATUS_LABELS[msg.status];
+                  const citations = msg.nodeCitations.length ? (
+                    <div className="canvas-assistant-citations">
+                      {msg.nodeCitations.map((citation) => {
+                        const label = citation.label || citation.nodeId;
+                        return (
+                          <button
+                            key={citation.nodeId}
+                            type="button"
+                            className="canvas-assistant-citation-btn"
+                            aria-label={'定位节点：' + label}
+                            title={'定位节点：' + label}
+                            onClick={() => handleLocateCitation(citation)}
+                          >
+                            <LocateFixed size={13} aria-hidden="true" />
+                            <span>{label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null;
+                  return (
+                    <article
+                      key={msg.id}
+                      className={`canvas-assistant-msg is-${msg.role}`}
+                      data-question={msg.role === 'user' ? msg.id : undefined}
+                      tabIndex={msg.role === 'user' ? -1 : undefined}
+                    >
+                      {msg.role === 'assistant' && (
+                        <header className="canvas-assistant-msg-role">
+                          <button
+                            type="button"
+                            className="assistant-report-toggle"
+                            aria-label={collapsed ? '展开汇报' : '收起汇报'}
+                            aria-expanded={!collapsed}
+                            onClick={(event) => {
+                              preserveReadingPosition(event.currentTarget);
+                              setFolded((current) => {
+                                const next = new Set(current);
+                                if (next.has(msg.id)) next.delete(msg.id);
+                                else next.add(msg.id);
+                                return next;
+                              });
+                            }}
+                          >
+                            <Sparkles size={15} aria-hidden="true" />
+                            <span>画布助手</span>
+                            <ChevronRight size={14} aria-hidden="true" />
+                          </button>
+                          {collapsed && (
+                            <span className="assistant-folded-preview">
+                              {msg.content.replace(/[*#`]/g, '').trim().slice(0, 80) ||
+                                '汇报已收起'}
+                            </span>
+                          )}
+                          {messageStatus ? (
+                            <span className={`canvas-assistant-msg-status is-${msg.status}`}>
+                              {messageStatus}
+                            </span>
+                          ) : null}
+                        </header>
+                      )}
+                      {msg.content && !collapsed ? (
+                        <div className="canvas-assistant-msg-content">
+                          {msg.role === 'assistant' ? (
+                            <AssistantMessageText text={msg.content} formatCode />
+                          ) : (
+                            msg.content
+                          )}
                         </div>
-                      </div>
-                    ))}
-                  </div>
-                ) : null}
-                {msg.nodeCitations.length > 0 ? (
-                  <div className="canvas-assistant-citations">
-                    {msg.nodeCitations.map((citation) => (
-                      <button
-                        key={citation.nodeId}
-                        type="button"
-                        className="canvas-assistant-citation-btn"
-                        onClick={() => handleLocateCitation(citation)}
-                      >
-                        <LocateFixed size={11} aria-hidden="true" />
-                        定位节点：{citation.label || citation.nodeId}
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
-                {msg.errorMessage ? (
-                  <div className="canvas-assistant-meta">
-                    <span>{msg.errorMessage}</span>
-                    {msg.status === 'interrupted' && msg.turnId ? (
-                      <button
-                        type="button"
-                        className="canvas-assistant-text-btn"
-                        onClick={() => void handleVerifyInterrupted(msg)}
-                      >
-                        核对状态
-                      </button>
-                    ) : null}
-                  </div>
-                ) : null}
-                {msg.requestIds.length > 0 ? (
-                  <div className="canvas-assistant-meta">
-                    <span>请求编号：{msg.requestIds.join(', ')}</span>
-                  </div>
-                ) : null}
-              </div>
-            ))
-          )}
+                      ) : null}
+                      {msg.nodeCitations.length > 2 ? (
+                        <details className="canvas-assistant-details">
+                          <summary role="button">
+                            <ChevronRight size={14} aria-hidden="true" />
+                            <span>关联节点</span>
+                            <span className="canvas-assistant-detail-count">
+                              {msg.nodeCitations.length}
+                            </span>
+                          </summary>
+                          <div className="canvas-assistant-detail-scroll">{citations}</div>
+                        </details>
+                      ) : (
+                        citations
+                      )}
+                      {msg.errorMessage && (!collapsed || msg.status !== 'completed') ? (
+                        <div className={`canvas-assistant-msg-feedback is-${msg.status}`}>
+                          {msg.status === 'completed' ? (
+                            <Check size={14} aria-hidden="true" />
+                          ) : (
+                            <CircleAlert size={14} aria-hidden="true" />
+                          )}
+                          <span>{msg.errorMessage}</span>
+                          {msg.status === 'interrupted' && msg.turnId ? (
+                            <button
+                              type="button"
+                              className="canvas-assistant-text-btn"
+                              onClick={() => void handleVerifyInterrupted(msg)}
+                            >
+                              核对状态
+                            </button>
+                          ) : null}
+                        </div>
+                      ) : null}
+                      {msg.role === 'user' ? (
+                        <div className="canvas-assistant-msg-actions is-user-actions">
+                          {canResendMessage ? (
+                            <button
+                              type="button"
+                              aria-label="重发本条提问"
+                              title="重发本条提问"
+                              disabled={Boolean(activeStreamingConvId) || workspace.busy}
+                              onClick={() =>
+                                void handleSend(undefined, {
+                                  messageId: msg.id,
+                                  content: msg.content,
+                                })
+                              }
+                            >
+                              <RotateCcw size={13} aria-hidden="true" />
+                              <span>重发</span>
+                            </button>
+                          ) : null}
+                          {isLatestUserMessage ? (
+                            <button
+                              type="button"
+                              aria-label="编辑本条提问"
+                              title="编辑本条提问"
+                              disabled={Boolean(activeStreamingConvId) || workspace.busy}
+                              onClick={() => editUserMessage(msg)}
+                            >
+                              <Pencil size={13} aria-hidden="true" />
+                              <span>编辑</span>
+                            </button>
+                          ) : null}
+                          {msg.content ? (
+                            <button
+                              type="button"
+                              aria-label="复制提问"
+                              title="复制提问"
+                              onClick={() => void copyAssistantMessage(msg, '提问')}
+                            >
+                              <Copy size={13} aria-hidden="true" />
+                              <span>复制</span>
+                            </button>
+                          ) : null}
+                        </div>
+                      ) : msg.content ? (
+                        <div className="canvas-assistant-msg-actions">
+                          <button
+                            type="button"
+                            aria-label="复制回复"
+                            title="复制回复"
+                            onClick={() => void copyAssistantMessage(msg, '回复')}
+                          >
+                            <Copy size={13} aria-hidden="true" />
+                            <span>复制</span>
+                          </button>
+                        </div>
+                      ) : null}
+                      {hasDetails ? (
+                        <details className="canvas-assistant-details">
+                          <summary>
+                            <ChevronRight size={14} aria-hidden="true" />
+                            <span>执行详情</span>
+                            {msg.toolTraces.length > 0 && (
+                              <span className="canvas-assistant-detail-count">
+                                {msg.toolTraces.length}
+                              </span>
+                            )}
+                            {runningTool ? (
+                              <span className="canvas-assistant-current-tool">
+                                {TOOL_LABELS[runningTool.toolName] ?? runningTool.toolName} · 执行中
+                              </span>
+                            ) : null}
+                          </summary>
+                          <div className="canvas-assistant-detail-scroll">
+                            {msg.toolTraces.length > 0 ? (
+                              <ul className="canvas-assistant-traces">
+                                {msg.toolTraces.map((trace) => (
+                                  <li
+                                    key={trace.callId}
+                                    className={`canvas-assistant-trace is-${trace.status}`}
+                                  >
+                                    <span
+                                      className="canvas-assistant-trace-dot"
+                                      aria-hidden="true"
+                                    />
+                                    <div className="canvas-assistant-trace-body">
+                                      <span className="canvas-assistant-trace-name">
+                                        {TOOL_LABELS[trace.toolName] ?? trace.toolName}
+                                      </span>
+                                      <span>
+                                        {' '}
+                                        · {TRACE_STATUS_LABELS[trace.status] ?? trace.status}
+                                      </span>
+                                      {trace.summary ? <span>：{trace.summary}</span> : null}
+                                      {trace.runId ? (
+                                        <span>（运行编号：{trace.runId}）</span>
+                                      ) : null}
+                                    </div>
+                                  </li>
+                                ))}
+                              </ul>
+                            ) : null}
+                            {msg.requestIds.length > 0 || msg.runIds.length > 0 ? (
+                              <dl className="canvas-assistant-identifiers">
+                                {msg.requestIds.length > 0 ? (
+                                  <>
+                                    <dt>请求编号</dt>
+                                    <dd>
+                                      <code>{msg.requestIds.join(', ')}</code>
+                                    </dd>
+                                  </>
+                                ) : null}
+                                {msg.runIds.length > 0 ? (
+                                  <>
+                                    <dt>运行编号</dt>
+                                    <dd>
+                                      <code>{msg.runIds.join(', ')}</code>
+                                    </dd>
+                                  </>
+                                ) : null}
+                              </dl>
+                            ) : null}
+                          </div>
+                        </details>
+                      ) : null}
+                    </article>
+                  );
+                })
+              )}
+            </div>
+          </div>
+          {showLatestButton ? (
+            <button
+              type="button"
+              className="canvas-assistant-jump"
+              onClick={() => {
+                messagesRef.current?.focus({ preventScroll: true });
+                followLatest();
+              }}
+            >
+              <ArrowDown size={14} aria-hidden="true" />
+              回到最新消息
+            </button>
+          ) : null}
         </div>
 
         <div className="canvas-assistant-composer-wrap" ref={composerWrapRef}>
+          {editingMessageId ? (
+            <div className="canvas-assistant-editing-notice" role="status">
+              <Pencil size={13} aria-hidden="true" />
+              <span>正在编辑最新提问</span>
+              <button
+                type="button"
+                aria-label="取消编辑"
+                title="取消编辑"
+                onClick={() => setEditingMessageId(null)}
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            </div>
+          ) : null}
           {picker ? (
             <div className="canvas-assistant-popover" role="listbox" aria-label="引用选择器">
               <div className="canvas-assistant-popover-list">
@@ -1125,95 +1756,16 @@ export function CanvasAssistantPanel({
             </div>
           ) : null}
 
-          {modelPopoverOpen ? (
-            <div className="canvas-assistant-popover" role="dialog" aria-label="对话模型列表">
-              <div className="canvas-assistant-popover-head">
-                <label className="canvas-assistant-popover-search">
-                  <Search size={13} aria-hidden="true" />
-                  <input
-                    type="search"
-                    aria-label="搜索对话模型"
-                    placeholder="搜索模型或分组…"
-                    value={modelSearch}
-                    onChange={(e) => setModelSearch(e.target.value)}
-                    autoFocus
-                  />
-                </label>
-                <button
-                  type="button"
-                  className="canvas-assistant-icon-btn"
-                  aria-label="刷新模型目录"
-                  title="刷新模型目录"
-                  disabled={refreshingModels}
-                  onClick={() => void handleRefreshModelsClick()}
-                >
-                  <RefreshCw
-                    size={13}
-                    className={refreshingModels ? 'canvas-assistant-ball-spinner' : undefined}
-                  />
-                </button>
-              </div>
-
-              {modelGroups.length >= 2 ? (
-                <div className="canvas-assistant-group-pills" role="group" aria-label="模型分组">
-                  <button
-                    type="button"
-                    className={`canvas-assistant-group-pill${modelGroupFilter === 'all' ? ' is-active' : ''}`}
-                    aria-pressed={modelGroupFilter === 'all'}
-                    onClick={() => setModelGroupFilter('all')}
-                  >
-                    全部
-                  </button>
-                  {modelGroups.map((group) => (
-                    <button
-                      key={group}
-                      type="button"
-                      className={`canvas-assistant-group-pill${modelGroupFilter === group ? ' is-active' : ''}`}
-                      aria-pressed={modelGroupFilter === group}
-                      onClick={() => setModelGroupFilter(group)}
-                    >
-                      {group}
-                    </button>
-                  ))}
-                </div>
-              ) : null}
-
-              <div className="canvas-assistant-popover-list" role="listbox" aria-label="模型选项">
-                {groupedModels.length === 0 ? (
-                  <div className="canvas-assistant-empty">没有匹配的可用文本模型</div>
-                ) : (
-                  groupedModels.map(([group, entries]) => (
-                    <div key={group}>
-                      <div className="canvas-assistant-popover-group-label">{group}</div>
-                      {entries.map((entry) => {
-                        const key = modelOptionKey({
-                          credentialId: entry.credentialId!,
-                          group,
-                          modelAlias: entry.id,
-                        });
-                        const active = key === selectedModelKey;
-                        return (
-                          <button
-                            key={key}
-                            type="button"
-                            role="option"
-                            aria-selected={active}
-                            className={`canvas-assistant-picker-item${active ? ' is-selected' : ''}`}
-                            onClick={() => handleSelectModelOption(entry)}
-                          >
-                            <span>
-                              {group} · {entry.id}
-                            </span>
-                            {active ? <Check size={13} aria-hidden="true" /> : null}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-          ) : null}
+          {modelPopoverOpen && (
+            <AssistantModelPicker
+              key={activeConversation?.id}
+              models={textModels}
+              selected={activeConversation?.model}
+              onChoose={handleSelectModelOption}
+              onRefresh={onRefreshModels}
+              onClose={closeModelPicker}
+            />
+          )}
 
           {reasoningPopoverOpen ? (
             <div
@@ -1251,10 +1803,11 @@ export function CanvasAssistantPanel({
           ) : null}
 
           <div className="canvas-assistant-composer-card">
+            {workspace.strip}
             {(selectedNodeSummaries.length > 0 ||
               (activeConversation?.references.length ?? 0) > 0) && (
               <div className="canvas-assistant-refs">
-                {selectedNodeSummaries.slice(0, 3).map((node) => (
+                {selectedNodeSummaries.map((node) => (
                   <button
                     key={node.id}
                     type="button"
@@ -1265,9 +1818,9 @@ export function CanvasAssistantPanel({
                     <span>选中: {node.label}</span>
                   </button>
                 ))}
-                {selectedNodeSummaries.length > 3 ? (
+                {selectedNodeIds.length > VISIBLE_SELECTION_COUNT ? (
                   <span className="canvas-assistant-ref-chip">
-                    +{selectedNodeSummaries.length - 3} 个选中
+                    +{selectedNodeIds.length - VISIBLE_SELECTION_COUNT} 个选中
                   </span>
                 ) : null}
                 {activeConversation?.references.map((ref) => {
@@ -1292,21 +1845,25 @@ export function CanvasAssistantPanel({
               ref={textareaRef}
               className="canvas-assistant-textarea"
               aria-label="向画布助手提问"
+              readOnly={workspace.busy}
+              rows={2}
               placeholder={
-                currentMode === 'agent'
-                  ? '直接告诉助手要看什么、改什么或创建什么节点（Enter 发送，Shift+Enter 换行）'
-                  : '输入想查询或规划的问题（Enter 发送，Shift+Enter 换行）'
+                workspace.hasFiles
+                  ? '描述本轮文件任务…'
+                  : currentMode === 'agent'
+                    ? '描述想完成的画布操作…'
+                    : '输入想查询或规划的问题…'
               }
               value={activeConversation?.draft ?? ''}
               onChange={(e) => handleDraftChange(e.target.value)}
               onKeyDown={handleTextareaKeyDown}
             />
 
-            <div className="canvas-assistant-composer-footer">
+            <div className="canvas-assistant-composer-footer" role="group" aria-label="消息操作">
               <div className="canvas-assistant-composer-left">
                 <button
                   type="button"
-                  className={`canvas-assistant-chip-btn${picker?.kind === 'mention' ? ' is-active' : ''}`}
+                  className={`canvas-assistant-chip-btn canvas-assistant-composer-icon${picker?.kind === 'mention' ? ' is-active' : ''}`}
                   aria-label="@ 引用"
                   title="引用节点或固定版本素材"
                   onClick={() => {
@@ -1317,11 +1874,11 @@ export function CanvasAssistantPanel({
                     );
                   }}
                 >
-                  @
+                  <AtSign size={15} aria-hidden="true" />
                 </button>
                 <button
                   type="button"
-                  className={`canvas-assistant-chip-btn${picker?.kind === 'skill' ? ' is-active' : ''}`}
+                  className={`canvas-assistant-chip-btn canvas-assistant-composer-icon${picker?.kind === 'skill' ? ' is-active' : ''}`}
                   aria-label="/ 技能"
                   title="调用提示词技能"
                   onClick={() => {
@@ -1332,13 +1889,16 @@ export function CanvasAssistantPanel({
                     );
                   }}
                 >
-                  /
+                  <Slash size={15} aria-hidden="true" />
                 </button>
+                {workspace.button}
 
                 <button
                   type="button"
                   className={`canvas-assistant-chip-btn canvas-assistant-model-trigger${modelPopoverOpen ? ' is-active' : ''}`}
+                  ref={modelTriggerRef}
                   aria-label="选择对话模型"
+                  aria-haspopup="dialog"
                   aria-expanded={modelPopoverOpen}
                   title={selectedModelLabel}
                   disabled={!activeConversation}
@@ -1373,27 +1933,63 @@ export function CanvasAssistantPanel({
               {activeStreamingConvId ? (
                 <button
                   type="button"
-                  className="canvas-assistant-text-btn is-danger"
+                  className="canvas-assistant-text-btn canvas-assistant-submit is-danger"
+                  aria-label="停止"
+                  title="停止"
                   onClick={handleStop}
                 >
-                  <Square size={12} />
-                  停止
+                  <Square size={13} aria-hidden="true" />
+                  <span>停止</span>
                 </button>
               ) : (
                 <button
                   type="button"
-                  className="canvas-assistant-text-btn is-primary"
-                  disabled={!activeConversation?.draft.trim()}
+                  className="canvas-assistant-text-btn canvas-assistant-submit is-primary"
+                  aria-label="发送"
+                  title="Enter 发送，Shift+Enter 换行"
+                  disabled={
+                    !activeConversation?.draft.trim() ||
+                    workspace.busy ||
+                    (!personal && sync.pending)
+                  }
                   onClick={() => void handleSend()}
                 >
-                  <Send size={12} />
-                  发送
+                  <ArrowUp size={15} aria-hidden="true" />
+                  <span>发送</span>
                 </button>
               )}
             </div>
           </div>
         </div>
       </div>
+      {workspace.overlay}
+      {library === 'instructions' && personal && (
+        <AssistantInstructionsEditor saved={personal} onClose={closeLibrary} onSave={sync.save} />
+      )}
+      {library === 'skills' && activeConversation && (
+        <AssistantSkills
+          accountId={accountId}
+          selectedIds={selectedSkills}
+          maxSelected={
+            CANVAS_ASSISTANT_MAX_REFERENCES -
+            activeConversation.references.length +
+            selectedSkills.length
+          }
+          onClose={closeLibrary}
+          onLibraryChange={(items) => onLibraryChange?.(items)}
+          onApply={(ids) => {
+            updateConversation(activeConversation.id, (current) => ({
+              ...current,
+              references: mergeAssistantReferences(
+                current.references.filter((ref) => ref.type !== 'skill'),
+                ids.map((skillId) => ({ type: 'skill', skillId })),
+              ),
+              updatedAt: new Date().toISOString(),
+            }));
+            closeLibrary();
+          }}
+        />
+      )}
     </AssistantWindowShell>
   );
 }

@@ -24,6 +24,8 @@ export type AssistantMessageStatus =
   'streaming' | 'completed' | 'failed' | 'aborted' | 'interrupted';
 
 export type AssistantMessageRecord = {
+  /** Memory-only file turns must not be replayed or persisted. */
+  localOnly?: boolean;
   id: string;
   turnId?: string;
   role: 'user' | 'assistant';
@@ -59,7 +61,15 @@ export type AssistantConversationRecord = {
 export type AssistantStorageSaveResult =
   { ok: true } | { ok: false; quotaExceeded: boolean; message: string };
 
+export type AssistantInstructions = { enabled: boolean; content: string };
+const instructionKey = (accountId: string) => JSON.stringify(['instructions', accountId]);
+
 export interface AssistantStorage {
+  getInstructions(accountId: string): Promise<AssistantInstructions | undefined>;
+  saveInstructions(
+    accountId: string,
+    instructions: AssistantInstructions,
+  ): Promise<AssistantStorageSaveResult>;
   listConversations(accountId: string, projectId: string): Promise<AssistantConversationRecord[]>;
   saveConversation(record: AssistantConversationRecord): Promise<AssistantStorageSaveResult>;
   deleteConversation(accountId: string, projectId: string, conversationId: string): Promise<void>;
@@ -171,9 +181,24 @@ function formatWriteError(error: unknown): { ok: false; quotaExceeded: boolean; 
 /** 内存实现：供无 IndexedDB 的测试环境或降级使用。 */
 export class MemoryAssistantStorage implements AssistantStorage {
   private readonly conversations = new Map<string, AssistantConversationRecord>();
+  private readonly instructions = new Map<string, AssistantInstructions>();
   private readonly preferences = new Map<string, CanvasAssistantModelSelection>();
 
   constructor(private readonly failWith?: unknown) {}
+
+  async getInstructions(accountId: string) {
+    const saved = this.instructions.get(accountId);
+    return saved && { ...saved };
+  }
+
+  async saveInstructions(
+    accountId: string,
+    instructions: AssistantInstructions,
+  ): Promise<AssistantStorageSaveResult> {
+    if (this.failWith !== undefined) return formatWriteError(this.failWith);
+    this.instructions.set(accountId, { ...instructions });
+    return { ok: true };
+  }
 
   async listConversations(
     accountId: string,
@@ -236,6 +261,43 @@ export class MemoryAssistantStorage implements AssistantStorage {
 
 /** 浏览器 IndexedDB 实现：按账号与项目严格隔离本地会话与偏好。 */
 export class IndexedDbAssistantStorage implements AssistantStorage {
+  async getInstructions(accountId: string): Promise<AssistantInstructions | undefined> {
+    const db = await this.openDb();
+    return new Promise((resolve, reject) => {
+      const request = db
+        .transaction(PREFERENCES_STORE, 'readonly')
+        .objectStore(PREFERENCES_STORE)
+        .get(instructionKey(accountId));
+      request.onsuccess = () => {
+        const row = request.result;
+        resolve(row?.accountId === accountId ? row.instructions : undefined);
+      };
+      request.onerror = () => reject(request.error);
+    });
+  }
+
+  async saveInstructions(
+    accountId: string,
+    instructions: AssistantInstructions,
+  ): Promise<AssistantStorageSaveResult> {
+    try {
+      const db = await this.openDb();
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(PREFERENCES_STORE, 'readwrite');
+        tx.objectStore(PREFERENCES_STORE).put({
+          scopeKey: instructionKey(accountId),
+          accountId,
+          instructions,
+        });
+        tx.oncomplete = () => resolve();
+        tx.onerror = tx.onabort = () => reject(tx.error);
+      });
+      return { ok: true };
+    } catch (error) {
+      return formatWriteError(error);
+    }
+  }
+
   private dbPromise: Promise<IDBDatabase> | undefined;
 
   private openDb(): Promise<IDBDatabase> {

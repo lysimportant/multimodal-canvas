@@ -331,8 +331,7 @@ type CanvasEdgeLayerPrototypeProps = {
   renderRevision: unknown;
   fanout?: Map<string, FlowEdge[]> | undefined;
   selected: ReadonlySet<string>;
-  dragging: string[];
-  selectionRevision: string;
+  dragging: readonly string[];
   appearanceRevision: unknown;
 };
 
@@ -489,7 +488,7 @@ export const CanvasEdgeLayerPrototype = memo(function CanvasEdgeLayerPrototype(
   useLayoutEffect(() => {
     revision.current = props.appearanceRevision;
     refresh.current?.();
-  }, [props.appearanceRevision, props.selectionRevision, props.renderRevision]);
+  }, [props.appearanceRevision, props.selected, props.renderRevision]);
   if (!edgeLayer) return null;
   return createPortal(
     <>

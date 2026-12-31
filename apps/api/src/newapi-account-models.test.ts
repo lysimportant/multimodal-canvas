@@ -235,6 +235,7 @@ describe('New API 本人缓存模型目录', () => {
           group: { not: '神秘分组' },
           status: { not: 'removed' },
         },
+        include: { credential: true },
       });
       expect(models).toEqual([
         expect.objectContaining({

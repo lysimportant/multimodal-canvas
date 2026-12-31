@@ -7,7 +7,6 @@ import {
 import { useCanvasDraft } from './use-canvas-draft';
 import { CanvasAssistantPanel } from './assistant/CanvasAssistantPanel';
 import { createNodeDragDropAssistantGuard } from './assistant/assistant-context';
-import { AgentConnectionPanel } from './workspace/AgentConnectionPanel';
 import {
   ImageComparisonCatalogContext,
   type ImageComparisonCatalog,
@@ -38,6 +37,7 @@ import { CanvasPersistence, sameCanvasContent, type CanvasSnapshot } from './can
 import {
   applyIndexedNodePositionChanges,
   reuseNodeContentSnapshot,
+  useNodeStateIds,
 } from './workspace/canvas-drag-performance';
 import { applyCanvasRunBatch, type CanvasRunChange } from './canvas-run-batch';
 import { Alert, Dropdown, Modal, Typography } from 'antd';
@@ -87,7 +87,6 @@ import {
 } from '@xyflow/react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { createStore } from 'zustand';
-import { SkillWorkbench } from './workspace/SkillWorkbench';
 import { fetchSkillLibrary } from './skill-library';
 import { serverClockNow } from './server-clock';
 import {
@@ -202,6 +201,10 @@ import {
   hydrateMissingReferenceAssetVersions,
 } from './workspace/reference-asset-versions';
 import { pruneDeletedAssets } from './workspace/deleted-assets';
+import {
+  collectCanvasReferencedAssetIds,
+  collectDeletableNodeAssets,
+} from './workspace/node-delete-assets';
 import type { ResourceMentionSelection } from './ResourceMentionEditor';
 import { connectSelectedMention } from './workspace/mention-connection';
 import { projectGenerationBatches } from './workspace/generation-batch-view';
@@ -245,7 +248,6 @@ import {
   fetchRunRequestPrompt,
   saveRequestPromptSummary,
 } from './request-prompts';
-import { ReversePromptPanel } from './workspace/ReversePromptPanel';
 import { prepareGenerationRequests } from './generation-client';
 import { isUnknownVideoSubmission } from './FailureDiagnostics';
 import {
@@ -260,10 +262,7 @@ import {
   primeUploadedImageThumbnail,
 } from './workspace/image-thumbnail-cache';
 import type { PendingCanvasUpload } from './workspace/CanvasUploadPreviews';
-import {
-  RequestPromptDialog,
-  type RequestPromptDialogState,
-} from './workspace/RequestPromptDialog';
+import type { RequestPromptDialogState } from './workspace/RequestPromptDialog';
 import {
   buildConnectedGenerateNodeConnection,
   validateResolvedCanvasConnection,
@@ -273,13 +272,36 @@ import {
 import { isCanvasShortcutTarget, shouldUseNativeTextShortcut } from './keyboard-utils';
 import { isImeKeyboardEvent, useImeDraft } from './ime';
 import { downloadProjectExport, fetchProjectExport, type ProjectExportKind } from './export-utils';
-import { ProjectHub } from './ProjectHub';
 import { CommandPalette, type CommandPaletteCommand } from './CommandPalette';
 import { AppNavigation } from './navigation';
 import { AccountMenu, useAccountActions } from './navigation/AccountMenu';
 import { CanvasBalance } from './workspace/CanvasBalance';
 const ManagementPage = lazy(() =>
   import('./management').then((module) => ({ default: module.ManagementPage })),
+);
+const ProjectHub = lazy(() =>
+  import('./ProjectHub').then((module) => ({ default: module.ProjectHub })),
+);
+const AgentConnectionPanel = lazy(() =>
+  import('./workspace/AgentConnectionPanel').then((module) => ({
+    default: module.AgentConnectionPanel,
+  })),
+);
+const ReversePromptPanel = lazy(() =>
+  import('./workspace/ReversePromptPanel').then((module) => ({
+    default: module.ReversePromptPanel,
+  })),
+);
+const RequestPromptDialog = lazy(() =>
+  import('./workspace/RequestPromptDialog').then((module) => ({
+    default: module.RequestPromptDialog,
+  })),
+);
+const SkillWorkbench = lazy(() =>
+  import('./workspace/SkillWorkbench').then((module) => ({ default: module.SkillWorkbench })),
+);
+const SettingsPanel = lazy(() =>
+  import('./workspace/SettingsPanel').then((module) => ({ default: module.SettingsPanel })),
 );
 import { projectQueryKeys, type ProjectSummary } from './query/projects';
 import { appPaths, shouldInterceptAppLink, type AppRoute } from './routing';
@@ -301,7 +323,6 @@ import { splitImageGrid } from './workspace/split-image-grid';
 import { captureVideoFrame, type VideoFrameSelection } from './workspace/video-recreation-frames';
 import { ResourcePanel } from './workspace/ResourcePanel';
 import { canvasAssetSeeds, useProjectAssets } from './use-project-assets';
-import { SettingsPanel } from './workspace/SettingsPanel';
 import { TopbarEditTools } from './workspace/CanvasToolFlyout';
 import {
   AppearancePicker,
@@ -367,6 +388,7 @@ const CANVAS_DRAFT_KEY_PREFIX = 'multimodal-canvas:canvas';
 const BACKGROUND_READ_RETRY_DELAYS = [250, 1_000];
 const RUN_READ_RETRY_DELAYS = [500, 1_500, 4_000];
 const EMPTY_COMMAND_PALETTE_COMMANDS: readonly CommandPaletteCommand[] = [];
+const EMPTY_ASSISTANT_ITEMS = [] as const;
 const CANVAS_SAVE_NETWORK_ERROR = '网络连接中断，画布保存未确认，请在连接恢复后手动保存';
 const CANVAS_SYNC_SAVE_ERROR = '画布正在同步，当前更改尚未保存到项目';
 
@@ -1175,6 +1197,11 @@ function WorkspaceAppContent({
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [showProjects, setShowProjects] = useState(false);
   const [showProjectHub, setShowProjectHub] = useState(false);
+  const [hasOpenedProjectHub, setHasOpenedProjectHub] = useState(false);
+  const openProjectHub = useCallback(() => {
+    setHasOpenedProjectHub(true);
+    setShowProjectHub(true);
+  }, []);
   const [includeArchivedProjects, setIncludeArchivedProjects] = useState(false);
   const [showProjectCreate, setShowProjectCreate] = useState(false);
   const [projectCreateName, setProjectCreateName] = useState('未命名项目');
@@ -1210,7 +1237,18 @@ function WorkspaceAppContent({
   const [openingWallet, setOpeningWallet] = useState(false);
   const openingWalletRef = useRef(false);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
+  const [hasOpenedCommandPalette, setHasOpenedCommandPalette] = useState(false);
+  const openCommandPalette = useCallback(() => {
+    setHasOpenedCommandPalette(true);
+    setShowCommandPalette(true);
+  }, []);
+  const handleOpenResourceSearch = openCommandPalette;
   const [showAgentConnections, setShowAgentConnections] = useState(false);
+  const [hasOpenedAgentConnections, setHasOpenedAgentConnections] = useState(false);
+  const openAgentConnections = useCallback(() => {
+    setHasOpenedAgentConnections(true);
+    setShowAgentConnections(true);
+  }, []);
   useEffect(() => setShowAgentConnections(false), [projectId, authUser?.id]);
   const isResourceCollapsed = useWorkspacePreferences((state) => state.isResourcePanelCollapsed);
   const isResourceDocked = useWorkspacePreferences((state) => state.isResourcePanelDocked);
@@ -1362,6 +1400,33 @@ function WorkspaceAppContent({
     previousContentNodes.current = contentNodes;
   }, [contentNodes]);
 
+  // 纯坐标变化不应重新创建全图的助手上下文。选区单独读取，内容快照不含实时选中态。
+  const assistantNodes = useMemo(
+    () => contentNodes.map(({ id, data }) => ({ id, label: data.label, type: data.mediaType })),
+    [contentNodes],
+  );
+  const assistantAssets = useMemo(
+    () =>
+      assets.flatMap(({ id, name, latestVersion, mediaType }) =>
+        latestVersion && latestVersion >= 1
+          ? [{ assetId: id, name, version: latestVersion, mediaType }]
+          : [],
+      ),
+    [assets],
+  );
+  const assistantSelection = useNodeStateIds(nodes, 'selected');
+  const refreshAssistantModels = useCallback(() => platformModelsRefetchRef.current(), []);
+  const refetchSkills = skillLibraryQuery.refetch;
+  const requestAssistantSkills = useCallback(() => {
+    void refetchSkills();
+  }, [refetchSkills]);
+  const updateAssistantSkills = useCallback(
+    (skills: PromptSkill[]) => {
+      if (authUser) queryClient.setQueryData(['prompt-skills', authUser.id], skills);
+    },
+    [authUser, queryClient],
+  );
+
   /** 本地提交窗口与服务端恢复的活动运行都只占用各自节点。 */
   const busyNodeIds = useMemo(() => {
     const ids = new Set(lockedNodeIds);
@@ -1462,17 +1527,17 @@ function WorkspaceAppContent({
       // 搜索是全局命令，即使焦点在输入控件中也应拦截浏览器默认行为。
       if (key === 'e') {
         event.preventDefault();
-        setShowCommandPalette(true);
+        openCommandPalette();
         return;
       }
 
       if (key !== 'k' || isCanvasShortcutTarget(event.target)) return;
       event.preventDefault();
-      setShowCommandPalette(true);
+      openCommandPalette();
     };
     window.addEventListener('keydown', handleCommandShortcut);
     return () => window.removeEventListener('keydown', handleCommandShortcut);
-  }, []);
+  }, [openCommandPalette]);
 
   useEffect(() => {
     nodesRef.current = nodes;
@@ -6125,9 +6190,59 @@ function WorkspaceAppContent({
     [rememberHistory, effectiveSelectedNodeId, updateNodeDataAndMarkDownstreamStale],
   );
 
-  /** 直接删除选区或指定节点与关联连线（不弹窗、不销毁已入库资产，支持撤销）。 */
+  /** 检查同一账号其他项目（包括归档和隐藏工作台）是否仍引用候选资产。 */
+  const findCrossProjectAssetReferences = useCallback(
+    async (assetIds: readonly string[]): Promise<Set<string>> => {
+      const candidates = [...new Set(assetIds)];
+      const shared = new Set<string>();
+      if (!authUser || candidates.length === 0) return new Set(candidates);
+      const authGeneration = getAuthSessionGeneration();
+      const projectsResponse = await apiFetch(
+        `${API_BASE_URL}/v1/projects?includeArchived=true&includeInternal=true`,
+        undefined,
+        { expectedAuthGeneration: authGeneration },
+      );
+      const projectResult = (await projectsResponse.json().catch(() => ({}))) as {
+        projects?: Array<{ id: string }>;
+      };
+      if (!projectsResponse.ok || !Array.isArray(projectResult.projects))
+        throw new Error('无法核对其他项目中的资源引用');
+
+      const otherProjectIds = projectResult.projects
+        .map((project) => project.id)
+        .filter((id) => id && id !== initialProject.id);
+      for (let index = 0; index < otherProjectIds.length; index += 4) {
+        const batch = otherProjectIds.slice(index, index + 4);
+        const responses = await Promise.all(
+          batch.map(async (id) => {
+            const response = await apiFetch(
+              `${API_BASE_URL}/v1/projects/${encodeURIComponent(id)}/canvas`,
+              undefined,
+              { expectedAuthGeneration: authGeneration },
+            );
+            const result = (await response.json().catch(() => ({}))) as {
+              canvas?: { nodes?: unknown };
+            };
+            if (!response.ok || !Array.isArray(result.canvas?.nodes))
+              throw new Error('无法核对其他项目中的资源引用');
+            return result.canvas.nodes as AssetFlowNode[];
+          }),
+        );
+        if (authGeneration !== getAuthSessionGeneration()) throw new AuthSessionChangedError();
+        for (const canvasNodes of responses) {
+          const referenced = collectCanvasReferencedAssetIds(canvasNodes);
+          for (const assetId of candidates) if (referenced.has(assetId)) shared.add(assetId);
+        }
+      }
+      if (authGeneration !== getAuthSessionGeneration()) throw new AuthSessionChangedError();
+      return shared;
+    },
+    [authUser, initialProject.id],
+  );
+
+  /** 删除节点和关联连线；无其他引用的节点资产永久删除，已删资产不会随画布撤销恢复。 */
   const deleteCanvasSelection = useCallback(
-    (nodeIds?: readonly string[]) => {
+    async (nodeIds?: readonly string[]) => {
       const requestedNodeIds = new Set(
         nodeIds ?? nodesRef.current.filter((node) => node.selected).map((node) => node.id),
       );
@@ -6184,7 +6299,45 @@ function WorkspaceAppContent({
         remainingNodes.map((node) => node.id),
       );
       const removedEdgeCount = edgesRef.current.length - remainingEdges.length;
-      rememberHistory();
+      const assetCleanup = collectDeletableNodeAssets(
+        removableNodes,
+        nodesRef.current,
+        nodeHistoricalAssetIdsRef.current,
+      );
+      let deletedAssetIds: string[] = [];
+      const retainedAssetIds = new Set(assetCleanup.sharedAssetIds);
+      if (assetCleanup.deletableAssetIds.length > 0) {
+        if (!authUser || !projectId) {
+          for (const assetId of assetCleanup.deletableAssetIds) retainedAssetIds.add(assetId);
+        } else {
+          try {
+            const crossProjectShared = await findCrossProjectAssetReferences(
+              assetCleanup.deletableAssetIds,
+            );
+            for (const assetId of crossProjectShared) retainedAssetIds.add(assetId);
+            const safeAssetIds = assetCleanup.deletableAssetIds.filter(
+              (assetId) => !crossProjectShared.has(assetId),
+            );
+            if (safeAssetIds.length > 0) {
+              deletedAssetIds = await permanentlyDeleteAssetIds(safeAssetIds);
+              for (const assetId of safeAssetIds) {
+                if (!deletedAssetIds.includes(assetId)) retainedAssetIds.add(assetId);
+              }
+            }
+          } catch (error) {
+            setNotice({
+              kind: 'error',
+              message:
+                error instanceof Error
+                  ? `资源引用核对或删除失败，画布节点未删除：${error.message}`
+                  : '资源引用核对或删除失败，画布节点未删除',
+            });
+            return true;
+          }
+        }
+      }
+      if (deletedAssetIds.length > 0) historyRef.current.discardNodeIds(selectedNodeIds);
+      else rememberHistory();
       recordOperationLog(authUser?.id, {
         category: 'canvas',
         action: '删除节点',
@@ -6213,7 +6366,7 @@ function WorkspaceAppContent({
         : '';
       setNotice({
         kind: blockedNodes.length > 0 ? 'error' : 'success',
-        message: `已从画布移除 ${removableNodes.length} 个节点及 ${removedEdgeCount} 条关联连线，可通过撤销恢复。${skipped}`,
+        message: `已从画布移除 ${removableNodes.length} 个节点及 ${removedEdgeCount} 条关联连线。${deletedAssetIds.length > 0 ? ` 已从资源库永久删除 ${deletedAssetIds.length} 项节点资产，相关节点不能通过撤销恢复。` : ''}${retainedAssetIds.size > 0 ? ` 保留 ${retainedAssetIds.size} 项仍被其他节点或项目引用的资源。` : ''}${skipped}`,
       });
       return true;
     },
@@ -6221,6 +6374,10 @@ function WorkspaceAppContent({
       authUser?.id,
       initialProject.id,
       isNodeBusy,
+      authUser,
+      projectId,
+      findCrossProjectAssetReferences,
+      permanentlyDeleteAssetIds,
       rememberHistory,
       setEdges,
       setGroups,
@@ -6431,7 +6588,11 @@ function WorkspaceAppContent({
           (isCanvasShortcutTarget(event.target) && !isInsideCanvas)
         )
           return;
-        if (!deleteCanvasSelection()) return;
+        const hasCanvasSelection =
+          nodesRef.current.some((node) => node.selected) ||
+          edgesRef.current.some((edge) => edge.selected);
+        if (!hasCanvasSelection) return;
+        void deleteCanvasSelection();
         event.preventDefault();
         return;
       }
@@ -8517,7 +8678,7 @@ function WorkspaceAppContent({
         description: '查看和切换所有画布项目',
         shortcut: 'H',
         icon: <LayoutGrid size={15} aria-hidden="true" />,
-        onSelect: () => setShowProjectHub(true),
+        onSelect: openProjectHub,
       },
       {
         id: 'save-canvas',
@@ -8638,6 +8799,7 @@ function WorkspaceAppContent({
     isResourceDocked,
     isMobileWorkspace,
     showCommandPalette,
+    openProjectHub,
     showMobileResources,
     handleToggleResourceCollapsed,
     selectedNodeBusy,
@@ -8784,7 +8946,7 @@ function WorkspaceAppContent({
               title="工作台：查看所有画布"
               onClick={() => {
                 setShowProjects(false);
-                setShowProjectHub(true);
+                openProjectHub();
               }}
               disabled={isProjectLoading}
             >
@@ -8876,7 +9038,7 @@ function WorkspaceAppContent({
                       title="命令面板（Ctrl/Cmd+K）"
                       onClick={() => {
                         setShowMobileMenu(false);
-                        setShowCommandPalette(true);
+                        openCommandPalette();
                       }}
                     >
                       <Search size={16} aria-hidden="true" />
@@ -9000,7 +9162,7 @@ function WorkspaceAppContent({
                             )
                               return;
                             setShowMobileMenu(false);
-                            setShowAgentConnections(true);
+                            openAgentConnections();
                           })
                           .catch((error: unknown) => {
                             setNotice({
@@ -9294,90 +9456,104 @@ function WorkspaceAppContent({
           </MobileWorkspacePanel>
         </header>
 
-        {projectId ? (
-          <AgentConnectionPanel
-            projectId={projectId}
-            open={showAgentConnections}
-            onClose={() => setShowAgentConnections(false)}
-          />
+        {hasOpenedAgentConnections && projectId ? (
+          <Suspense fallback={null}>
+            <AgentConnectionPanel
+              projectId={projectId}
+              open={showAgentConnections}
+              onClose={() => setShowAgentConnections(false)}
+            />
+          </Suspense>
         ) : null}
 
-        <ProjectHub
-          open={showProjectHub}
-          projects={projects}
-          activeProjectId={projectId}
-          isLoading={isProjectLoading}
-          includeArchived={includeArchivedProjects}
-          onClose={() => setShowProjectHub(false)}
-          onSelectProject={(project) => {
-            setShowProjectHub(false);
-            void switchProject(project);
-          }}
-          onRenameProject={renameProject}
-          onSetArchivedProject={setProjectArchived}
-          onToggleArchived={toggleArchivedProjects}
-          onCreateProject={() => {
-            setShowProjectHub(false);
-            setProjectCreateName('未命名项目');
-            setProjectCreateError('');
-            setShowProjectCreate(true);
-          }}
-        />
+        {hasOpenedProjectHub && (
+          <Suspense fallback={null}>
+            <ProjectHub
+              open={showProjectHub}
+              projects={projects}
+              activeProjectId={projectId}
+              isLoading={isProjectLoading}
+              includeArchived={includeArchivedProjects}
+              onClose={() => setShowProjectHub(false)}
+              onSelectProject={(project) => {
+                setShowProjectHub(false);
+                void switchProject(project);
+              }}
+              onRenameProject={renameProject}
+              onSetArchivedProject={setProjectArchived}
+              onToggleArchived={toggleArchivedProjects}
+              onCreateProject={() => {
+                setShowProjectHub(false);
+                setProjectCreateName('未命名项目');
+                setProjectCreateError('');
+                setShowProjectCreate(true);
+              }}
+            />
+          </Suspense>
+        )}
 
-        <CommandPalette
-          open={showCommandPalette}
-          commands={commandPaletteCommands}
-          onClose={() => setShowCommandPalette(false)}
-          restoreFocusRef={isMobileWorkspace ? mobileMenuTriggerRef : commandPaletteTriggerRef}
-        />
+        {hasOpenedCommandPalette && (
+          <Suspense fallback={null}>
+            <CommandPalette
+              open={showCommandPalette}
+              commands={commandPaletteCommands}
+              onClose={() => setShowCommandPalette(false)}
+              restoreFocusRef={isMobileWorkspace ? mobileMenuTriggerRef : commandPaletteTriggerRef}
+            />
+          </Suspense>
+        )}
 
         {promptDialog ? (
-          <RequestPromptDialog
-            state={promptDialog.state}
-            reversePromptActions={
-              projectId && authUser && promptDialog.assetId && promptDialog.version ? (
-                <ReversePromptPanel
-                  key={`${authUser.id}:${projectId}:${promptDialog.assetId}:${promptDialog.version}`}
-                  userId={authUser.id}
-                  target={{
-                    projectId,
-                    assetId: promptDialog.assetId,
-                    version: promptDialog.version,
-                  }}
-                  models={reversePromptModels}
-                />
-              ) : undefined
-            }
-            triggerId={promptDialog.triggerId}
-            onClose={() => {
-              promptRequestRef.current += 1;
-              setPromptDialog(undefined);
-            }}
-            onRetry={() => void openRequestPrompt(promptDialog.nodeId)}
-            onSaveSummary={
-              promptDialog.assetId &&
-              promptDialog.version &&
-              promptDialog.state.status === 'ready' &&
-              promptDialog.state.recordId
-                ? async (summary) => {
-                    const current = promptDialog;
-                    if (current.state.status !== 'ready' || !current.state.recordId) return;
-                    const record = await saveRequestPromptSummary(
-                      current.assetId!,
-                      current.version!,
-                      current.state.recordId,
-                      summary,
-                      API_BASE_URL,
-                    );
-                    setPromptDialog((dialog) =>
-                      dialog === current
-                        ? { ...current, state: { ...current.state, status: 'ready', record } }
-                        : dialog,
-                    );
-                  }
-                : undefined
-            }
-          />
+          <Suspense fallback={null}>
+            <RequestPromptDialog
+              state={promptDialog.state}
+              reversePromptActions={
+                projectId && authUser && promptDialog.assetId && promptDialog.version ? (
+                  <Suspense fallback={null}>
+                    <ReversePromptPanel
+                      key={`${authUser.id}:${projectId}:${promptDialog.assetId}:${promptDialog.version}`}
+                      userId={authUser.id}
+                      target={{
+                        projectId,
+                        assetId: promptDialog.assetId,
+                        version: promptDialog.version,
+                      }}
+                      models={reversePromptModels}
+                    />
+                  </Suspense>
+                ) : undefined
+              }
+              triggerId={promptDialog.triggerId}
+              onClose={() => {
+                promptRequestRef.current += 1;
+                setPromptDialog(undefined);
+              }}
+              onRetry={() => void openRequestPrompt(promptDialog.nodeId)}
+              onSaveSummary={
+                promptDialog.assetId &&
+                promptDialog.version &&
+                promptDialog.state.status === 'ready' &&
+                promptDialog.state.recordId
+                  ? async (summary) => {
+                      const current = promptDialog;
+                      if (current.state.status !== 'ready' || !current.state.recordId) return;
+                      const record = await saveRequestPromptSummary(
+                        current.assetId!,
+                        current.version!,
+                        current.state.recordId,
+                        summary,
+                        API_BASE_URL,
+                      );
+                      setPromptDialog((dialog) =>
+                        dialog === current
+                          ? { ...current, state: { ...current.state, status: 'ready', record } }
+                          : dialog,
+                      );
+                    }
+                  : undefined
+              }
+            />
+          </Suspense>
         ) : null}
 
         <ProjectCreateDialog
@@ -9415,12 +9591,17 @@ function WorkspaceAppContent({
               isRenameDialogOpen={renamingAsset !== null}
               showArchived={showArchived}
               activeFilter={activeFilter}
+              canvasShowEdges={canvasShowEdges}
+              canvasEdgeEffectMode={canvasEdgeEffectMode}
               query={query}
               projectOnly={projectOnlyAssets}
               uploadProgress={uploadProgress}
               onToggleArchived={handleToggleArchived}
               onToggleProjectOnly={handleToggleProjectOnly}
               onFilterChange={setActiveFilter}
+              onShowEdgesChange={setCanvasShowEdges}
+              onEdgeEffectModeChange={setCanvasEdgeEffectMode}
+              onOpenSearch={handleOpenResourceSearch}
               onQueryChange={setQuery}
               onFilesSelected={handleResourceFilesSelected}
               onAssetDragStart={handleAssetDragStart}
@@ -9434,17 +9615,21 @@ function WorkspaceAppContent({
               uploadInputRef={uploadInputRef}
             />
           </MobileWorkspacePanel>
-          <SkillWorkbench
-            key={authUser?.id ?? 'anonymous'}
-            projectId={projectId ?? undefined}
-            models={reversePromptModels}
-            open={showSkillWorkbench}
-            onOpenChange={setShowSkillWorkbench}
-            onUseTextSkill={handleUseTextSkill}
-            onChanged={() => {
-              void queryClient.invalidateQueries({ queryKey: ['prompt-skills', authUser?.id] });
-            }}
-          />
+          {showSkillWorkbench && (
+            <Suspense fallback={null}>
+              <SkillWorkbench
+                key={authUser?.id ?? 'anonymous'}
+                projectId={projectId ?? undefined}
+                models={reversePromptModels}
+                open
+                onOpenChange={setShowSkillWorkbench}
+                onUseTextSkill={handleUseTextSkill}
+                onChanged={() => {
+                  void queryClient.invalidateQueries({ queryKey: ['prompt-skills', authUser?.id] });
+                }}
+              />
+            </Suspense>
+          )}
           <WorkflowCanvas
             canvasLoading={Boolean(isProjectLoading || (authUser && projectId && !isCanvasReady))}
             projectId={projectId ?? undefined}
@@ -9549,7 +9734,7 @@ function WorkspaceAppContent({
             onUndoCanvas={undoCanvas}
             onRedoCanvas={redoCanvas}
             onOpenSearch={() => {
-              setShowCommandPalette(true);
+              openCommandPalette();
             }}
             canvasTheme={canvasTheme}
             onThemeChange={setCanvasTheme}
@@ -9559,13 +9744,11 @@ function WorkspaceAppContent({
             edgeEffect={canvasEdgeEffect}
             onEdgeEffectChange={setCanvasEdgeEffect}
             edgeEffectMode={canvasEdgeEffectMode}
-            onEdgeEffectModeChange={setCanvasEdgeEffectMode}
             showEdges={canvasShowEdges}
-            onShowEdgesChange={setCanvasShowEdges}
             canClearCanvas={nodes.length > 0 || edges.length > 0}
             canUndo={historyRef.current.past.length > 0}
             canRedo={historyRef.current.future.length > 0}
-            onOpenProjectHub={() => setShowProjectHub(true)}
+            onOpenProjectHub={openProjectHub}
             background={canvasBackground}
           />
         </div>
@@ -9576,48 +9759,35 @@ function WorkspaceAppContent({
             projectId={projectId}
             isMobile={isMobileWorkspace}
             canvasRevision={canvasRevision}
-            nodes={nodes.map((node) => ({
-              id: node.id,
-              label: node.data.label,
-              type: node.data.mediaType,
-            }))}
-            selectedNodeIds={nodes.filter((node) => node.selected).map((node) => node.id)}
-            assets={assets.flatMap((asset) =>
-              asset.latestVersion && asset.latestVersion >= 1
-                ? [
-                    {
-                      assetId: asset.id,
-                      name: asset.name,
-                      version: asset.latestVersion,
-                      mediaType: asset.mediaType,
-                    },
-                  ]
-                : [],
-            )}
-            skills={skillLibraryQuery.data ?? []}
-            models={platformModelsQuery.data ?? []}
+            nodes={assistantNodes}
+            selectedNodeIds={assistantSelection}
+            assets={assistantAssets}
+            skills={skillLibraryQuery.data ?? EMPTY_ASSISTANT_ITEMS}
+            onRequestSkills={requestAssistantSkills}
+            onLibraryChange={updateAssistantSkills}
+            models={platformModelsQuery.data ?? EMPTY_ASSISTANT_ITEMS}
             dropActive={assistantDropActive}
             droppedNode={pendingAssistantDrop}
             ballRef={assistantBallRef}
-            onRefreshModels={() => platformModelsRefetchRef.current()}
+            onRefreshModels={refreshAssistantModels}
             onLocateNode={focusNodeInViewport}
-            onCanvasChanged={(revision) => {
-              void synchronizeRemoteCanvas(revision);
-            }}
+            onCanvasChanged={synchronizeRemoteCanvas}
             onSidebarWidthChange={setAssistantSidebarWidth}
           />
         ) : null}
         {showSettings && authUser && (
-          <SettingsPanel
-            projectId={projectId}
-            projectName={projectName}
-            onClose={() => {
-              setShowSettings(false);
-              void defaultsQuery.refetch();
-            }}
-            onNotice={setNotice}
-            isAdmin={authUser?.role === 'admin' || getCustomApiVisibleForUsers()}
-          />
+          <Suspense fallback={null}>
+            <SettingsPanel
+              projectId={projectId}
+              projectName={projectName}
+              onClose={() => {
+                setShowSettings(false);
+                void defaultsQuery.refetch();
+              }}
+              onNotice={setNotice}
+              isAdmin={authUser?.role === 'admin' || getCustomApiVisibleForUsers()}
+            />
+          </Suspense>
         )}
         <CanvasOnboardingTour
           open={onboardingTourOpen}

@@ -166,6 +166,12 @@ describe('project management endpoints', () => {
       expect(list.statusCode).toBe(200);
       expect(list.json().projects).toEqual([]);
 
+      const allProjects = await projectApp.inject({
+        method: 'GET',
+        url: '/v1/projects?includeArchived=true&includeInternal=true',
+      });
+      expect(allProjects.json().projects).toMatchObject([{ id: projectId }]);
+
       const deleteInternal = await projectApp.inject({
         method: 'DELETE',
         url: `/v1/projects/${projectId}`,
@@ -2636,7 +2642,7 @@ describe('run endpoints', () => {
       });
       expect(publicLegacyFailure.json().run).toMatchObject({
         status: 'failed',
-        error: '原请求可能已经送达，禁止重复创建',
+        error: '提交状态未确认，请勿重复提交，稍后刷新查看（错误码：SUBMISSION_UNKNOWN）',
         errorCode: 'VIDEO_SUBMISSION_UNKNOWN',
       });
       const legacyIdentical = await recreateApp.inject({

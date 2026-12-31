@@ -192,10 +192,218 @@ export const canvasAssistantSelectionSchema = z
   .strict();
 export type CanvasAssistantSelection = z.infer<typeof canvasAssistantSelectionSchema>;
 
+export const ASSISTANT_FILE_BYTES = 64 * 1024;
+export const ASSISTANT_WORKSPACE_BYTES = 128 * 1024;
+
+/** 文件句柄只留在浏览器。浏览器与 API 使用相同的相对路径与文本边界。 */
+export function isAssistantPathSegment(name: string): boolean {
+  return (
+    name.length > 0 &&
+    name.length <= 160 &&
+    name === name.trim() &&
+    !name.startsWith('.') &&
+    !name.endsWith('.') &&
+    !CONTROL_CHAR_PATTERN.test(name) &&
+    !/[\\/:*?"<>|\u202a-\u202e\u2066-\u2069]/.test(name) &&
+    !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name) &&
+    !/^(?:node_modules|dist|build|vendor|coverage|target)$/i.test(name) &&
+    !/(?:^|[._-])(?:env|secrets?|credentials?|tokens?|passwords?|private[._-]?key|id_rsa|id_ed25519|api[._-]?key)(?:[._-]|$)/i.test(
+      name,
+    )
+  );
+}
+
+export const assistantFilePathSchema = z
+  .string()
+  .max(512)
+  .refine((path) => {
+    const parts = path.split('/');
+    return (
+      parts.length <= 16 &&
+      parts.every(isAssistantPathSegment) &&
+      /\.(?:txt|md|mdx|srt|vtt|csv|json|ya?ml|toml|xml|html|css|scss|[cm]?[jt]sx?|py|go|rs|java|vue|sql)$/i.test(
+        path,
+      )
+    );
+  }, '请选择目录内支持的文本文件');
+
+export function isAssistantTextSafe(text: string) {
+  return (
+    !text.includes('\0') &&
+    !/-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:api[_-]?key|access[_-]?token|password|secret)["']?\s*[:=]\s*["']?[^\s"']{8,}|\bsk-[\w-]{20,}/i.test(
+      text,
+    )
+  );
+}
+
+export const assistantFileTextSchema = z
+  .string()
+  .max(ASSISTANT_FILE_BYTES)
+  .refine(
+    (text) =>
+      isAssistantTextSafe(text) && new TextEncoder().encode(text).length <= ASSISTANT_FILE_BYTES,
+    '仅支持 64 KB 内、不含明显密钥的 UTF-8 文本',
+  );
+
+/** null 表示用户指定的新文件名，空字符串则表示已存在的空文件。 */
+export const assistantWorkspaceSchema = z
+  .array(
+    z
+      .object({ path: assistantFilePathSchema, content: assistantFileTextSchema.nullable() })
+      .strict(),
+  )
+  .min(1)
+  .max(8)
+  .refine((files) => {
+    const paths = new Set(files.map((file) => file.path.normalize('NFC').toLowerCase()));
+    return (
+      paths.size === files.length &&
+      files.reduce((sum, file) => sum + new TextEncoder().encode(file.content ?? '').length, 0) <=
+        ASSISTANT_WORKSPACE_BYTES
+    );
+  }, '请去除重复路径，并将本轮文件控制在 128 KB 以内');
+export type AssistantWorkspaceFile = z.infer<typeof assistantWorkspaceSchema>[number];
+
+const folderPath = z
+  .string()
+  .max(512)
+  .refine((path) => path.split('/').length < 16 && path.split('/').every(isAssistantPathSegment));
+const entryPath = z.union([folderPath, assistantFilePathSchema]);
+const parentPath = (path: string) => path.slice(0, Math.max(path.lastIndexOf('/'), 0));
+const comparable = (path: string) => path.normalize('NFC').toLowerCase();
+const directoryEntry = z
+  .object({
+    path: entryPath,
+    kind: z.enum(['file', 'directory']),
+  })
+  .strict();
+
+export const assistantDirectorySchema = z
+  .object({
+    access: z.enum(['review', 'full']).optional(),
+    path: z.union([z.literal(''), folderPath]),
+    entries: z.array(directoryEntry).max(200),
+  })
+  .strict()
+  .refine(
+    ({ path, entries }) =>
+      new Set(entries.map((entry) => comparable(entry.path))).size === entries.length &&
+      entries.every(
+        (entry) =>
+          parentPath(entry.path) === path &&
+          (entry.kind === 'file' ? assistantFilePathSchema : folderPath).safeParse(entry.path)
+            .success,
+      ),
+    '清单必须是当前授权层级内不重复的条目',
+  );
+export type AssistantDirectory = z.infer<typeof assistantDirectorySchema>;
+
+export const assistantDirectoryActionSchema = z
+  .object({
+    action: z.enum(['create', 'mkdir', 'read', 'rename', 'delete']),
+    path: entryPath,
+    to: entryPath.optional(),
+    content: assistantFileTextSchema.optional(),
+  })
+  .strict()
+  .refine(
+    ({ action, content, to }) =>
+      (action === 'rename') === (to !== undefined) &&
+      (action === 'create' || content === undefined),
+  );
+export type AssistantDirectoryAction = z.infer<typeof assistantDirectoryActionSchema>;
+
+/** Browser and runner both enforce the same turn-scoped, single-level capability. */
+export function isAssistantDirectoryActionAllowed(
+  directory: AssistantDirectory,
+  change: AssistantDirectoryAction,
+  mode: CanvasAssistantMode,
+): boolean {
+  if (!assistantDirectoryActionSchema.safeParse(change).success) return false;
+  const { action, path, to } = change;
+  if (parentPath(path) !== directory.path || (mode !== 'agent' && action !== 'read')) return false;
+  const source = directory.entries.find((entry) => entry.path === path);
+  if (action === 'read') return source?.kind === 'file';
+  if (/(^|\/)AGENTS\.md$/i.test(path) || (to && /(^|\/)AGENTS\.md$/i.test(to))) return false;
+  const available = (name: string) =>
+    !directory.entries.some((entry) => comparable(entry.path) === comparable(name));
+  if (action === 'create')
+    return assistantFilePathSchema.safeParse(path).success && available(path);
+  if (action === 'mkdir') return folderPath.safeParse(path).success && available(path);
+  if (!source) return false;
+  if (action === 'delete') return true;
+  return Boolean(
+    to &&
+    parentPath(to) === directory.path &&
+    available(to) &&
+    (source.kind === 'file' ? assistantFilePathSchema : folderPath).safeParse(to).success,
+  );
+}
+
+/** 本地验证任务只接受枚举值。连接凭据、目录句柄和执行用快照不属于助手协议。 */
+export const ASSISTANT_LOCAL_TASKS = [
+  'node --version',
+  'node --test',
+  'npm test',
+  'npm run build',
+  'npm run lint',
+  'npm run typecheck',
+] as const;
+export const assistantLocalTaskSchema = z.enum(ASSISTANT_LOCAL_TASKS);
+export type AssistantLocalTask = z.infer<typeof assistantLocalTaskSchema>;
+export const assistantLocalResultSchema = z
+  .object({
+    task: assistantLocalTaskSchema,
+    exitCode: z.number().int().safe(),
+    output: z.string().max(8000),
+    timedOut: z.boolean(),
+    truncated: z.boolean(),
+    durationMs: z.number().int().nonnegative().safe(),
+  })
+  .strict();
+export type AssistantLocalResult = z.infer<typeof assistantLocalResultSchema>;
+const assistantExecutorSchema = z
+  .object({
+    tasks: z.array(assistantLocalTaskSchema).max(ASSISTANT_LOCAL_TASKS.length),
+    results: z.array(assistantLocalResultSchema).max(2),
+  })
+  .strict();
+
+/** 多选技能按 ID 去重后累计的正文长度上限。 */
+export const ASSISTANT_SKILL_TEXT_LIMIT = 48_000;
+/** 个人前置指令独立于对话历史，不授予工具权限。 */
+export const ASSISTANT_INSTRUCTIONS_LIMIT = 12000;
+export const assistantInstructionsSchema = z
+  .string()
+  .max(ASSISTANT_INSTRUCTIONS_LIMIT)
+  .trim()
+  .min(1)
+  .refine(isAssistantTextSafe, '前置指令不能含二进制内容或明显凭据');
+
+/** revision 0 表示账号还未保存过。清空也会递增版本，避免旧浏览器重新导入。 */
+const instructionRevision = z.number().int().nonnegative().safe();
+export const assistantInstructionSettingsSchema = z
+  .object({
+    enabled: z.boolean(),
+    content: z.union([z.literal(''), assistantInstructionsSchema]),
+    revision: instructionRevision,
+  })
+  .strict()
+  .refine((value) => !value.enabled || !!value.content, '启用前请填写指令');
+export type AssistantInstructionSettings = z.infer<typeof assistantInstructionSettingsSchema>;
+export const assistantInstructionResponseSchema = z
+  .object({ accountId: z.string().min(1), settings: assistantInstructionSettingsSchema })
+  .strict();
+
 /** 助手轮次上下文。 */
 export const canvasAssistantContextSchema = z
   .object({
+    instructions: assistantInstructionsSchema.optional(),
+    instructionsRevision: instructionRevision.optional(),
     selection: canvasAssistantSelectionSchema.optional(),
+    workspace: assistantWorkspaceSchema.optional(),
+    directory: assistantDirectorySchema.optional(),
+    executor: assistantExecutorSchema.optional(),
     references: z
       .array(canvasAssistantReferenceSchema)
       .max(CANVAS_ASSISTANT_MAX_REFERENCES)
@@ -220,6 +428,16 @@ export const canvasAssistantTurnRequestSchema = z
   })
   .strict()
   .superRefine((value, context) => {
+    if (
+      value.context?.executor &&
+      (value.mode !== 'agent' || value.context.directory?.access !== 'full')
+    ) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: '仅完全权限目录下的 Agent 可使用本地验证',
+        path: ['context', 'executor'],
+      });
+    }
     let totalChars = 0;
     for (const item of value.history) {
       totalChars += item.content.length;
@@ -344,6 +562,28 @@ export const canvasAssistantStreamEventSchema = z.discriminatedUnion('type', [
       ...baseEventFields,
       type: z.literal('message.delta'),
       text: z.string().min(1).max(CANVAS_ASSISTANT_MAX_MESSAGE_LENGTH),
+    })
+    .strict(),
+  z
+    .object({
+      ...baseEventFields,
+      type: z.literal('file.proposed'),
+      path: assistantFilePathSchema,
+      content: assistantFileTextSchema,
+    })
+    .strict(),
+  z
+    .object({
+      ...baseEventFields,
+      type: z.literal('directory.proposed'),
+      change: assistantDirectoryActionSchema,
+    })
+    .strict(),
+  z
+    .object({
+      ...baseEventFields,
+      type: z.literal('command.proposed'),
+      task: assistantLocalTaskSchema,
     })
     .strict(),
   z

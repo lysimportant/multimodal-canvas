@@ -64,8 +64,10 @@ describe('workspace preferences store', () => {
 
   it('资源栏默认紧凑，首次加载没有持久偏好也不会固定展开', async () => {
     expect(workspacePreferenceDefaults.isResourcePanelCollapsed).toBe(true);
+    expect(workspacePreferenceDefaults.isResourcePanelDocked).toBe(true);
     await useWorkspacePreferences.persist.rehydrate();
     expect(useWorkspacePreferences.getState().isResourcePanelCollapsed).toBe(true);
+    expect(useWorkspacePreferences.getState().isResourcePanelDocked).toBe(true);
   });
 
   it('节点形状默认圆角，可通过独立键恢复和清除', async () => {
@@ -150,9 +152,10 @@ describe('workspace preferences store', () => {
   it('新版显式固定会保存版本标记，刷新保留固定；再次收起也可恢复', async () => {
     useWorkspacePreferences.getState().setResourcePanelCollapsed(false);
     expect(window.localStorage.getItem(RESOURCE_PANEL_COLLAPSED_KEY)).toBe('false');
-    expect(window.localStorage.getItem(RESOURCE_PANEL_DRAWER_VERSION_KEY)).toBe('1');
+    expect(window.localStorage.getItem(RESOURCE_PANEL_DRAWER_VERSION_KEY)).toBe('2');
     await useWorkspacePreferences.persist.rehydrate();
     expect(useWorkspacePreferences.getState().isResourcePanelCollapsed).toBe(false);
+    expect(useWorkspacePreferences.getState().isResourcePanelDocked).toBe(false);
     useWorkspacePreferences.getState().setResourcePanelCollapsed((collapsed) => !collapsed);
     await useWorkspacePreferences.persist.rehydrate();
     expect(useWorkspacePreferences.getState().isResourcePanelCollapsed).toBe(true);
@@ -162,7 +165,7 @@ describe('workspace preferences store', () => {
     window.localStorage.setItem(RESOURCE_PANEL_COLLAPSED_KEY, 'false');
     await useWorkspacePreferences.persist.rehydrate();
     useWorkspacePreferences.getState().setCanvasTheme('sepia');
-    expect(window.localStorage.getItem(RESOURCE_PANEL_DRAWER_VERSION_KEY)).toBe('1');
+    expect(window.localStorage.getItem(RESOURCE_PANEL_DRAWER_VERSION_KEY)).toBe('2');
     await useWorkspacePreferences.persist.rehydrate();
     expect(useWorkspacePreferences.getState().isResourcePanelCollapsed).toBe(true);
     expect(useWorkspacePreferences.getState().canvasTheme).toBe('sepia');
@@ -170,6 +173,7 @@ describe('workspace preferences store', () => {
 
   it.each([
     ['1', 'invalid'],
+    ['2', 'invalid'],
     ['unknown', 'false'],
   ])('异常抽屉版本/值 %s/%s 安全回退到紧凑模式', async (version, collapsed) => {
     window.localStorage.setItem(RESOURCE_PANEL_DRAWER_VERSION_KEY, version);

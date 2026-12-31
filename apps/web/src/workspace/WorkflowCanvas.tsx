@@ -94,7 +94,11 @@ import {
   createGenerationBatchProjector,
   reconcileGenerationBatchChanges,
 } from './generation-batch-view';
-import { projectDraggingEdges, reuseNodeContentSnapshot } from './canvas-drag-performance';
+import {
+  projectDraggingEdges,
+  reuseNodeContentSnapshot,
+  useNodeStateIds,
+} from './canvas-drag-performance';
 import { DERIVED_LINEAGE_EDGE_PREFIX, buildDerivedLineageEdges } from './derived-lineage-edges';
 import type { NodeRunTarget } from './fork-generate-node';
 import {
@@ -576,12 +580,9 @@ export type WorkflowCanvasProps = {
   onEdgeEffectChange?: (effect: CanvasEdgeEffect) => void;
   /** 连线特效触发模式；默认 `focus`（仅选中/聚焦节点时播放）。 */
   edgeEffectMode?: CanvasEdgeEffectMode;
-  /** 切换连线特效触发模式。 */
-  onEdgeEffectModeChange?: (mode: CanvasEdgeEffectMode) => void;
   /** 是否显示画布连接线；隐藏后仅跳过 SVG 渲染，不影响连接关系与运行。 */
   showEdges?: boolean;
   /** 切换画布连接线显示/隐藏。 */
-  onShowEdgesChange?: (visible: boolean) => void;
   /** 底部工具栏清空按钮是否可用。 */
   canClearCanvas?: boolean;
   /** 底部工具栏撤销按钮是否可用。 */
@@ -719,17 +720,17 @@ function WorkflowCanvasSession({
   edgeEffect = canvasEdgeAppearanceDefaults.effect,
   onEdgeEffectChange,
   edgeEffectMode = 'focus',
-  onEdgeEffectModeChange,
   showEdges = true,
-  onShowEdgesChange,
   canClearCanvas,
   canUndo,
   canRedo,
   onOpenProjectHub,
 }: WorkflowCanvasProps) {
-  const canvasEdgePrototype =
-    typeof window !== 'undefined' &&
-    new URLSearchParams(window.location.search).get('canvasEdges') === 'canvas';
+  const virtualized = nodes.length >= VIRTUAL_CANVAS_RENDER_NODE_THRESHOLD;
+  const search = typeof window === 'undefined' ? '' : window.location.search;
+  const edgeRenderer = useMemo(() => new URLSearchParams(search).get('canvasEdges'), [search]);
+  // 与视口裁剪共用规模门槛。保留显式 canvas 入口和 svg 对照/回退入口。
+  const canvasEdgesEnabled = edgeRenderer === 'canvas' || (edgeRenderer === null && virtualized);
   const midjourneyActionValue = useMemo(
     () => (onMidjourneyAction ? { models, onAction: onMidjourneyAction } : null),
     [models, onMidjourneyAction],
@@ -758,7 +759,11 @@ function WorkflowCanvasSession({
   const portQueue = useMemo(
     () =>
       createCanvasPortQueue((updates) => {
-        flowStore.getState().updateNodeInternals(updates, { triggerFitView: false });
+        const flowState = flowStore.getState();
+        // React Flow normally exposes this method. Keep the queued callback
+        // harmless during provider teardown and lightweight test stores.
+        if (typeof flowState.updateNodeInternals !== 'function') return;
+        flowState.updateNodeInternals(updates, { triggerFitView: false });
       }),
     [flowStore],
   );
@@ -1135,9 +1140,7 @@ function WorkflowCanvasSession({
     (VideoInputRolePickerTarget & { selectedSourceIds?: readonly string[] }) | null
   >(null);
   /** 只按拖动成员缓存，避免每一帧都重建隐藏边对象并触发节点的连线订阅。 */
-  const draggingNodeIdsKey = JSON.stringify(
-    nodes.filter((node) => node.dragging).map((node) => node.id),
-  );
+  const draggingIds = useNodeStateIds(nodes, 'dragging');
   const retentionAssets = useMemo(
     () => new Map(assets.map((asset) => [asset.id, asset])),
     [assets],
@@ -1152,18 +1155,14 @@ function WorkflowCanvasSession({
     () => buildDerivedLineageEdges(contentNodes, edges, runRecords),
     [contentNodes, edges, runRecords],
   );
-  const draggingIds = useMemo(
-    () => JSON.parse(draggingNodeIdsKey) as string[],
-    [draggingNodeIdsKey],
-  );
   /** 拖动和批量折叠都只投影显示状态，不修改真实节点与连线。 */
   const projectBatches = useMemo(() => createGenerationBatchProjector(), []);
   const batchProjection = useMemo(
     () => projectBatches(nodes, displayEdgesWithLineage, contentNodes),
     [nodes, displayEdgesWithLineage, contentNodes, projectBatches],
   );
-  const virtualHandles =
-    canvasEdgePrototype && nodes.length >= VIRTUAL_CANVAS_RENDER_NODE_THRESHOLD;
+  const virtualHandles = canvasEdgesEnabled && virtualized;
+  const showCanvasEdges = canvasEdgesEnabled && showEdges && batchProjection.edges.length > 0;
   const projectInitialHandles = useMemo(() => createInitialHandleProjector(), []);
   const flowNodes = useMemo(
     () => (virtualHandles ? projectInitialHandles(batchProjection.nodes) : batchProjection.nodes),
@@ -1193,15 +1192,10 @@ function WorkflowCanvasSession({
     }
     return hiddenIds;
   }, [batchProjection.views]);
-  /** 选区签名在拖动或其他节点更新时保持稳定，避免向所有边广播无关变化。 */
-  const selectedNodeIdsSignature = JSON.stringify(
-    batchProjection.nodes.filter((node) => node.selected && !node.hidden).map((node) => node.id),
-  );
-  /** 选中节点的集合只用于边的视觉强调，不写回持久化边数据。 */
-  const selectedNodeIds = useMemo(
-    () => new Set(JSON.parse(selectedNodeIdsSignature) as string[]),
-    [selectedNodeIdsSignature],
-  );
+  /** 工具栏计数和边的视觉强调共用同一可见选区，纯位移不广播新集合。 */
+  const visibleSelection = useNodeStateIds(batchProjection.nodes, 'visibleSelected');
+  const selectedNodeIds = useMemo(() => new Set(visibleSelection), [visibleSelection]);
+  const selectionCount = visibleSelection.length;
   /** 事件读取最近提交的节点和回调，位置变化不向所有节点广播选择上下文。 */
   const nodeActionsRef = useRef({
     nodes,
@@ -1244,7 +1238,7 @@ function WorkflowCanvasSession({
     () => ({ views: batchProjection.views, onExpandedChange: onBatchExpandedChange }),
     [batchProjection.views, onBatchExpandedChange],
   );
-  const isNodeDragging = draggingNodeIdsKey !== '[]';
+  const isNodeDragging = draggingIds.length > 0;
   useLayoutEffect(() => {
     const nextSelectedId = selectedNode?.id ?? null;
     const prevSelectedId = previousSelectedIdRef.current;
@@ -1283,13 +1277,10 @@ function WorkflowCanvasSession({
     !batchProjection.views.get(editorCandidate.id)?.hidden
       ? editorCandidate
       : null;
-  const selectedResourceNodes = batchProjection.nodes.filter(
-    (node) => node.selected && !node.hidden,
-  );
   const suppressNodeInteractions =
     Boolean(referenceTargetId) ||
     isDragSelectionActive ||
-    selectedResourceNodes.length > 1 ||
+    selectionCount > 1 ||
     contextMenu?.kind === 'selection';
   /** 菜单打开后仍读取实时节点，避免恢复/SSE 更新被打开时的快照遮住。 */
   const currentContextMenu =
@@ -1299,7 +1290,7 @@ function WorkflowCanvasSession({
           node: nodes.find((node) => node.id === contextMenu.node.id) ?? contextMenu.node,
         }
       : contextMenu?.kind === 'selection'
-        ? { ...contextMenu, count: selectedResourceNodes.length }
+        ? { ...contextMenu, count: selectionCount }
         : contextMenu;
   /** 所有节点入口共用本地锁及服务端活动状态。 */
   const isNodeBusy = (node: AssetFlowNode) =>
@@ -2254,9 +2245,8 @@ function WorkflowCanvasSession({
       const selectedText = readSelectedText();
       const linkUrl = readContextLinkUrl(event.target);
       setContextMenu({
-        kind:
-          selectedResourceNodes.length > 0 && onAddSelectionGenerateNode ? 'selection' : 'canvas',
-        count: selectedResourceNodes.length,
+        kind: selectionCount > 0 && onAddSelectionGenerateNode ? 'selection' : 'canvas',
+        count: selectionCount,
         clientPosition: { x: event.clientX, y: event.clientY },
         flowPosition: screenToFlowPosition({ x: event.clientX, y: event.clientY }),
         returnFocusTo: getReturnFocusTarget(focusTarget),
@@ -2264,12 +2254,7 @@ function WorkflowCanvasSession({
         ...(linkUrl ? { linkUrl } : {}),
       });
     },
-    [
-      getReturnFocusTarget,
-      screenToFlowPosition,
-      selectedResourceNodes.length,
-      onAddSelectionGenerateNode,
-    ],
+    [getReturnFocusTarget, screenToFlowPosition, selectionCount, onAddSelectionGenerateNode],
   );
 
   /** React Flow 只提供节点双击回调，空白和选区从根元素接收冒泡的事件。 */
@@ -2301,7 +2286,7 @@ function WorkflowCanvasSession({
       ) {
         return;
       }
-      if (node.selected && selectedResourceNodes.length > 1 && onAddSelectionGenerateNode) {
+      if (node.selected && selectionCount > 1 && onAddSelectionGenerateNode) {
         // 第一次点击可能已打开成员编辑器，进入选区菜单时收起，避免挡住连线目标。
         setEditorClosedByDrag(true);
         openPaneMenu(event, event.currentTarget);
@@ -2330,7 +2315,7 @@ function WorkflowCanvasSession({
       canOpenDoubleClickMenu,
       getReturnFocusTarget,
       openPaneMenu,
-      selectedResourceNodes.length,
+      selectionCount,
       onAddSelectionGenerateNode,
     ],
   );
@@ -2773,7 +2758,7 @@ function WorkflowCanvasSession({
   const canvas = (
     <section
       ref={canvasAreaRef}
-      className={`canvas-area${quickEditorNode ? ' has-quick-editor' : ''}${draggingNodeIdsKey !== '[]' ? ' is-node-dragging' : ''}${viewportMoving.current ? ' is-viewport-moving' : ''}${tabSelectionActive ? ' is-tab-selecting' : ''}${selectionOnDrag ? ' is-pointer-selecting' : ''}${suppressNodeInteractions ? ' is-selection-mode' : ''}${referenceTargetId ? ' is-reference-picking' : ''}`}
+      className={`canvas-area${quickEditorNode ? ' has-quick-editor' : ''}${isNodeDragging ? ' is-node-dragging' : ''}${viewportMoving.current ? ' is-viewport-moving' : ''}${tabSelectionActive ? ' is-tab-selecting' : ''}${selectionOnDrag ? ' is-pointer-selecting' : ''}${suppressNodeInteractions ? ' is-selection-mode' : ''}${referenceTargetId ? ' is-reference-picking' : ''}`}
       data-reference-target={referenceTargetId ?? undefined}
       data-edge-path-style={edgePathStyle}
       data-edge-effect={edgeEffect}
@@ -2889,7 +2874,7 @@ function WorkflowCanvasSession({
           </Button>
         </div>
       )}
-      {selectedResourceNodes.length > 1 &&
+      {selectionCount > 1 &&
         !referenceTargetId &&
         (onArrangeSelection || onCreateGroup || onDeleteSelection) && (
           <div
@@ -2901,7 +2886,7 @@ function WorkflowCanvasSession({
           >
             <span className="canvas-selection-bar-count">
               <span>已选中 </span>
-              {selectedResourceNodes.length}
+              {selectionCount}
               <span> 个节点</span>
             </span>
             {onArrangeSelection && (
@@ -2942,7 +2927,7 @@ function WorkflowCanvasSession({
               <Button
                 type="button"
                 className="canvas-selection-bar-btn canvas-selection-bar-btn-compact"
-                aria-label={`为选中的 ${selectedResourceNodes.length} 个节点新建分组`}
+                aria-label={`为选中的 ${selectionCount} 个节点新建分组`}
                 title="新建分组"
                 onClick={onCreateGroup}
               >
@@ -2954,7 +2939,7 @@ function WorkflowCanvasSession({
               <Button
                 type="button"
                 className="canvas-selection-bar-btn canvas-selection-bar-btn-compact is-danger"
-                aria-label={`删除选中的 ${selectedResourceNodes.length} 个节点`}
+                aria-label={`删除选中的 ${selectionCount} 个节点`}
                 title="删除选中的节点"
                 onClick={onDeleteSelection}
               >
@@ -2977,7 +2962,6 @@ function WorkflowCanvasSession({
         onCreateGroup={onCreateGroup}
         onUndoCanvas={onUndoCanvas}
         onRedoCanvas={onRedoCanvas}
-        onOpenSearch={onOpenSearch}
         canvasTheme={canvasTheme}
         onThemeChange={onThemeChange}
         canvasBackground={background}
@@ -2986,10 +2970,6 @@ function WorkflowCanvasSession({
         onEdgePathStyleChange={onEdgePathStyleChange}
         canvasEdgeEffect={edgeEffect}
         onEdgeEffectChange={onEdgeEffectChange}
-        canvasEdgeEffectMode={edgeEffectMode}
-        onEdgeEffectModeChange={onEdgeEffectModeChange}
-        canvasShowEdges={showEdges}
-        onShowEdgesChange={onShowEdgesChange}
         canClearCanvas={canClearCanvas ?? (nodes.length > 0 || edges.length > 0)}
         canUndo={canUndo}
         canRedo={canRedo}
@@ -3117,10 +3097,7 @@ function WorkflowCanvasSession({
                                                         selectionMode={SelectionMode.Partial}
                                                         nodesDraggable={!referenceTargetId}
                                                         nodesConnectable={!referenceTargetId}
-                                                        onlyRenderVisibleElements={
-                                                          nodes.length >=
-                                                          VIRTUAL_CANVAS_RENDER_NODE_THRESHOLD
-                                                        }
+                                                        onlyRenderVisibleElements={virtualized}
                                                         elementsSelectable={!referenceTargetId}
                                                         panOnDrag={panOnDrag}
                                                         onSelectionEnd={handleSelectionEnd}
@@ -3208,15 +3185,12 @@ function WorkflowCanvasSession({
                                                         <CanvasZoomBadge
                                                           onResetZoom={handleResetZoom}
                                                         />
-                                                        {canvasEdgePrototype && showEdges && (
+                                                        {showCanvasEdges && (
                                                           <CanvasEdgeLayerPrototype
                                                             renderRevision={dragDisplayEdges}
                                                             fanout={fanout?.groups}
                                                             selected={selectedNodeIds}
                                                             dragging={draggingIds}
-                                                            selectionRevision={
-                                                              selectedNodeIdsSignature
-                                                            }
                                                             appearanceRevision={JSON.stringify([
                                                               canvasTheme,
                                                               edgeAppearance,
@@ -3264,7 +3238,7 @@ function WorkflowCanvasSession({
             nodeId={quickEditorNode.id}
             canvasAreaRef={canvasAreaRef}
             hidden={
-              draggingNodeIdsKey !== '[]' ||
+              isNodeDragging ||
               isDragSelectionActive ||
               contextMenu?.kind === 'selection' ||
               Boolean(referenceTargetId)

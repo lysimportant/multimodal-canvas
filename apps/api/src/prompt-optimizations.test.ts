@@ -823,13 +823,15 @@ describe('独立 Skill 提示词优化 API', () => {
     expect(started.statusCode).toBe(202);
     const runId = started.json().optimization.runId;
     await vi.waitFor(async () => expect((await ctx.runService.get(runId))?.status).toBe('failed'));
+    const persisted = await ctx.runService.get(runId);
+    expect(persisted?.error).toContain('JSON');
+    expect(persisted?.error).toContain('归档重试');
+    expect(persisted?.error).not.toContain('生成已完成');
     const read = await ctx.app.inject({ method: 'GET', url: `${ctx.url}/${runId}` });
     expect(read.json().optimization).toMatchObject({
       status: 'failed',
-      error: expect.stringContaining('JSON'),
+      error: '生成失败，请稍后重试（错误码：GENERATION_FAILED）',
     });
-    expect(read.json().optimization.error).toContain('归档重试');
-    expect(read.json().optimization.error).not.toContain('生成已完成');
     expect(read.json().optimization).not.toHaveProperty('promptDocument');
     const repeated = await ctx.app.inject({ method: 'POST', url: ctx.url, payload });
     expect(repeated.json().optimization).toMatchObject({ runId, status: 'failed' });

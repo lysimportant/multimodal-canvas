@@ -191,9 +191,16 @@ describe('缩略图展示与原文件隔离', () => {
     expect(fetch).toHaveBeenNthCalledWith(
       3,
       'http://localhost:3000/v1/assets/thumbnail-view/access-url',
-      expect.objectContaining({ method: 'POST', body: JSON.stringify({ version: 2 }) }),
+      expect.objectContaining({ method: 'POST' }),
       expect.anything(),
     );
+    const accessRequest = JSON.parse(String(fetch.mock.calls[2]?.[1]?.body)) as {
+      version?: number;
+      disposition?: string;
+      filename?: string;
+    };
+    expect(accessRequest).toMatchObject({ version: 2, disposition: 'attachment' });
+    expect(accessRequest.filename).toMatch(/\.png$/i);
     expect(directFetch).toHaveBeenCalledExactlyOnceWith(
       signedUrl,
       expect.objectContaining({ credentials: 'omit', redirect: 'error' }),

@@ -1,3 +1,4 @@
+import { useLayoutEffect, useMemo, useRef } from 'react';
 import type { AssetFlowNode, FlowEdge } from '../canvas-utils';
 import type { GenerationBatchView } from './generation-batch-view';
 
@@ -109,4 +110,33 @@ export function reuseNodeContentSnapshot(
       return next;
   }
   return previous;
+}
+
+type NodeState = 'selected' | 'visibleSelected' | 'dragging';
+
+/** 只改坐标时复用有序成员，不序列化整组选区。助手读真实选区，画布只强调可见节点。 */
+export function reuseNodeStateIds(
+  previous: readonly string[],
+  nodes: readonly Pick<AssetFlowNode, 'id' | 'selected' | 'dragging' | 'hidden'>[],
+  state: NodeState,
+): readonly string[] {
+  let count = 0;
+  let changed: string[] | undefined;
+  for (const node of nodes) {
+    if (state === 'dragging' ? !node.dragging : !node.selected) continue;
+    if (state === 'visibleSelected' && node.hidden) continue;
+    if (!changed && previous[count] !== node.id) changed = previous.slice(0, count);
+    changed?.push(node.id);
+    count++;
+  }
+  return changed ?? (count === previous.length ? previous : previous.slice(0, count));
+}
+
+export function useNodeStateIds(nodes: readonly AssetFlowNode[], state: NodeState) {
+  const previous = useRef<readonly string[]>([]);
+  const ids = useMemo(() => reuseNodeStateIds(previous.current, nodes, state), [nodes, state]);
+  useLayoutEffect(() => {
+    previous.current = ids;
+  }, [ids]);
+  return ids;
 }

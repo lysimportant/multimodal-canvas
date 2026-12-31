@@ -900,6 +900,118 @@ async function captureChromeCpuProfile(page: Page, perform: () => Promise<void>,
   }
 }
 
+/** 缺省参数验证用户直接进入项目的路径；显式 0 / 1 保留 SVG 对照和强制 Canvas。 */
+async function configurePerformanceEdges(page: Page, count: number) {
+  const mode = process.env.PERFORMANCE_CANVAS_EDGE_LAYER;
+  if (mode !== '0' && mode !== '1') return count >= 1_000;
+  await page.addInitScript(
+    (renderer) => {
+      const url = new URL(window.location.href);
+      url.searchParams.set('canvasEdges', renderer);
+      window.history.replaceState(null, '', url);
+    },
+    mode === '1' ? 'canvas' : 'svg',
+  );
+  return mode === '1';
+}
+
+test('大项目自动启用连线层，WebGL 不可用时用二维画布，丢失上下文时恢复 SVG', async ({
+  page,
+  baseURL,
+}) => {
+  test.skip(!process.env.PERFORMANCE_LABEL, '独立性能测试需声明版本');
+  const origin = new URL(baseURL!);
+  expect(['127.0.0.1', 'localhost', '[::1]']).toContain(origin.hostname);
+  expect(origin.port).not.toBe('8080');
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'OffscreenCanvas', { value: undefined, configurable: true });
+  });
+  const fixture = await installPerformanceFixture(page, 1_000);
+  await page.goto('/projects/performance-project');
+  const layer = page.locator('.canvas-edge-canvas-prototype');
+  await expect(layer).toHaveAttribute('data-ready', 'true', { timeout: 10_000 });
+  await expect(layer).toHaveAttribute('data-batch-count', '0');
+  const painted = page.locator('.canvas-flow-edge-path[data-canvas-painted="true"]');
+  await expect(painted.first()).toBeAttached();
+  await waitForVisualIdle(page);
+  const fallback = await layer.evaluate((canvas) => {
+    const edge = document.querySelector('.canvas-flow-edge-path[data-canvas-painted="true"]')!;
+    canvas.dispatchEvent(new Event('contextlost'));
+    return {
+      painted: document.querySelectorAll('[data-canvas-painted]').length,
+      opacity: getComputedStyle(edge).opacity,
+      visibility: getComputedStyle(canvas).visibility,
+    };
+  });
+  expect(fallback.painted).toBe(0);
+  expect(Number(fallback.opacity)).toBeGreaterThan(0);
+  expect(fallback.visibility).toBe('hidden');
+  await layer.dispatchEvent('contextrestored');
+  await expect(layer).toHaveAttribute('data-ready', 'true');
+  await expect(painted.first()).toBeAttached();
+  expect(fixture.errors).toEqual([]);
+});
+
+test('二维画布不可用时保留可见 SVG 连线', async ({ page, baseURL }) => {
+  test.skip(!process.env.PERFORMANCE_LABEL, '独立性能测试需声明版本');
+  const origin = new URL(baseURL!);
+  expect(['127.0.0.1', 'localhost', '[::1]']).toContain(origin.hostname);
+  expect(origin.port).not.toBe('8080');
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'OffscreenCanvas', { value: undefined, configurable: true });
+    HTMLCanvasElement.prototype.getContext = (() =>
+      null) as typeof HTMLCanvasElement.prototype.getContext;
+  });
+  const fixture = await installPerformanceFixture(page, 1_000);
+  await page.goto('/projects/performance-project');
+  const layer = page.locator('.canvas-edge-canvas-prototype');
+  await expect(layer).toHaveAttribute('data-ready', 'false', { timeout: 10_000 });
+  const path = page.locator('.canvas-flow-edge-path').first();
+  await expect(path).toBeAttached();
+  await expect(path).toHaveAttribute('d', /.+/);
+  await expect(path).not.toHaveAttribute('data-canvas-painted', 'true');
+  expect(fixture.errors).toEqual([]);
+});
+
+test('5,000 节点无已存视口时自动适配并绘制画面内连线', async ({ page }, testInfo) => {
+  test.skip(
+    !process.env.PERFORMANCE_LABEL ||
+      process.env.PERFORMANCE_NODES !== '5000' ||
+      process.env.PERFORMANCE_INITIAL_FIT !== '1',
+    '无已存视口启动检查需声明 5,000 节点与自动适配',
+  );
+  test.setTimeout(90_000);
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  const fixture = await installPerformanceFixture(page, 5_000);
+  const startedAt = performance.now();
+  await page.goto('/projects/performance-project');
+  const viewport = page.locator('.react-flow__viewport');
+  await expect(viewport).toBeAttached({ timeout: 60_000 });
+  const scale = () =>
+    viewport.evaluate((element) => new DOMMatrix(getComputedStyle(element).transform).a);
+  await expect.poll(scale).toBeLessThan(0.9);
+  await expect.poll(scale).toBeGreaterThanOrEqual(0.25);
+  const layer = page.locator('.canvas-edge-canvas-prototype');
+  await expect(layer).toHaveAttribute('data-ready', 'true', { timeout: 10_000 });
+  await expect
+    .poll(async () => Number(await layer.getAttribute('data-edge-count')))
+    .toBeGreaterThan(0);
+  expect(await page.locator('.react-flow__node').count()).toBeGreaterThan(0);
+  expect(await page.locator('.react-flow__node').count()).toBeLessThan(400);
+  expect(fixture.canvas().nodes).toHaveLength(5_000);
+  expect(fixture.canvas().edges).toHaveLength(4_999);
+  expect(fixture.errors).toEqual([]);
+  await testInfo.attach('initial-fit-summary.json', {
+    contentType: 'application/json',
+    body: JSON.stringify({
+      readyMs: performance.now() - startedAt,
+      scale: await scale(),
+      mountedNodes: await page.locator('.react-flow__node').count(),
+      canvasEdges: Number(await layer.getAttribute('data-edge-count')),
+    }),
+  });
+});
+
 test('混合大画布实际拖动和缩放帧间隔', async ({ page, baseURL }, testInfo) => {
   const count = Number(process.env.PERFORMANCE_NODES);
   test.skip(!process.env.PERFORMANCE_LABEL || !count, '独立性能测试需声明规模和版本');
@@ -908,22 +1020,13 @@ test('混合大画布实际拖动和缩放帧间隔', async ({ page, baseURL }, 
   expect(['127.0.0.1', 'localhost', '[::1]']).toContain(origin.hostname);
   expect(origin.port).not.toBe('8080');
   test.setTimeout(180_000);
-  const canvasEdgePrototype = process.env.PERFORMANCE_CANVAS_EDGE_LAYER === '1';
-  if (canvasEdgePrototype) {
-    await page.addInitScript(() => {
-      const url = new URL(window.location.href);
-      url.searchParams.set('canvasEdges', 'canvas');
-      window.history.replaceState(null, '', url);
-    });
-  }
+  const canvasEdgePrototype = await configurePerformanceEdges(page, count);
   await page.setViewportSize({ width: 1920, height: 1080 });
   const fixture = await installPerformanceFixture(page, count);
   const start = performance.now();
   await page.goto('/projects/performance-project');
   const initialAutoFit = process.env.PERFORMANCE_INITIAL_FIT === '1';
-  const requestedDragNodeId = initialAutoFit
-    ? 'node-500'
-    : (process.env.PERFORMANCE_DRAG_NODE ?? 'node-1');
+  const requestedDragNodeId = process.env.PERFORMANCE_DRAG_NODE ?? 'node-1';
   const node = page.locator(`.react-flow__node[data-id="${requestedDragNodeId}"]`);
   const failed = page.getByRole('heading', { name: '页面暂时无法打开' });
   await expect(
@@ -963,6 +1066,8 @@ test('混合大画布实际拖动和缩放帧间隔', async ({ page, baseURL }, 
     await expect
       .poll(async () => Number(await canvas.getAttribute('data-edge-count')))
       .toBeGreaterThan(0);
+  } else {
+    await expect(page.locator('.canvas-edge-canvas-prototype')).toHaveCount(0);
   }
   const webglRenderer = canvasEdgePrototype
     ? await page.evaluate(() => {
@@ -1262,14 +1367,7 @@ test('可选 Chromium 性能 trace：拖动与缩放', async ({ page, baseURL },
   expect(['127.0.0.1', 'localhost', '[::1]']).toContain(origin.hostname);
   expect(origin.port).not.toBe('8080');
   test.setTimeout(180_000);
-  const canvasEdgePrototype = process.env.PERFORMANCE_CANVAS_EDGE_LAYER === '1';
-  if (canvasEdgePrototype) {
-    await page.addInitScript(() => {
-      const url = new URL(window.location.href);
-      url.searchParams.set('canvasEdges', 'canvas');
-      window.history.replaceState(null, '', url);
-    });
-  }
+  const canvasEdgePrototype = await configurePerformanceEdges(page, count);
   await page.setViewportSize({ width: 1920, height: 1080 });
   const fixture = await installPerformanceFixture(page, count);
   await page.goto('/projects/performance-project');

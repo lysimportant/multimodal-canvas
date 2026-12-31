@@ -25,30 +25,31 @@ export function createFanoutProjector() {
       }
     | undefined;
   return (nodes: AssetFlowNode[], edges: FlowEdge[]) => {
-    // 拖动只替换位置对象。只检查 React Flow 端口/可见状态是否改变，跳过每帧
-    // 重建 5,000 个节点 Map 和遍历全部连线的分组投影。
-    if (
-      previous &&
-      previous.edges === edges &&
-      previous.nodes.length === nodes.length &&
-      nodes.every((node, index) => {
-        const prior = previous!.nodes[index]!;
-        const isSource = previous!.sourceIds.has(node.id);
-        const isTarget = previous!.targetIds.has(node.id);
-        return (
-          prior.id === node.id &&
-          (!isSource || Boolean(prior.hidden) === Boolean(node.hidden)) &&
-          (!isTarget ||
-            (prior.handles === node.handles &&
-              Boolean(prior.measured) === Boolean(node.measured) &&
-              Boolean(prior.hidden) === Boolean(node.hidden) &&
-              Boolean(prior.selected) === Boolean(node.selected) &&
-              Boolean(prior.dragging) === Boolean(node.dragging)))
-        );
-      })
-    ) {
-      previous.nodes = nodes;
-      return previous;
+    const cached = previous;
+    // 拖动时未变化的节点保留引用，只检查被替换节点的端口和显示状态。
+    if (cached?.edges === edges) {
+      if (cached.nodes === nodes) return cached;
+      if (
+        cached.nodes.length === nodes.length &&
+        nodes.every((node, index) => {
+          const prior = cached.nodes[index]!;
+          if (prior === node) return true;
+          const { id } = node;
+          if (prior.id !== id) return false;
+          if (!cached.targetIds.has(id))
+            return !cached.sourceIds.has(id) || Boolean(prior.hidden) === Boolean(node.hidden);
+          return (
+            prior.handles === node.handles &&
+            Boolean(prior.measured) === Boolean(node.measured) &&
+            Boolean(prior.hidden) === Boolean(node.hidden) &&
+            Boolean(prior.selected) === Boolean(node.selected) &&
+            Boolean(prior.dragging) === Boolean(node.dragging)
+          );
+        })
+      ) {
+        cached.nodes = nodes;
+        return cached;
+      }
     }
     const byId = new Map(nodes.map((node) => [node.id, node]));
     const counts = new Map<string, number>();
@@ -96,12 +97,17 @@ export function createFanoutProjector() {
       group.push(edge);
     }
     if (
-      previous &&
-      previous.groups.size === groups.size &&
-      sameEdges(previous.native, native) &&
-      [...groups].every(([id, group]) => sameEdges(previous!.groups.get(id), group))
-    )
-      return previous;
+      cached &&
+      cached.groups.size === groups.size &&
+      sameEdges(cached.native, native) &&
+      [...groups].every(([id, group]) => sameEdges(cached.groups.get(id), group))
+    ) {
+      cached.nodes = nodes;
+      cached.edges = edges;
+      cached.sourceIds = sourceIds;
+      cached.targetIds = targetIds;
+      return cached;
+    }
     previous = { nodes, edges, native: groups.size ? native : edges, groups, sourceIds, targetIds };
     return previous;
   };

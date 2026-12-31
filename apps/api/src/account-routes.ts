@@ -9,6 +9,7 @@ import { extractBearerToken } from './auth';
 import type { AuthStore } from './auth-store';
 import type { AssetStore, ManagementAsset } from './assets';
 import type { ProjectStore } from './projects';
+import { formatRunErrorForViewer } from './run-error-visibility';
 import { RunServiceError, type RunService } from './runs';
 
 /** 通用分页最大一百条，空值和无效枚举均明确拒绝。 */
@@ -348,7 +349,11 @@ export function registerAccountRoutes(app: FastifyInstance, options: AccountRout
           .parse(request.query);
         if (!admin && query.ownerId)
           throw new AccountServiceError('invalid_input', '我的任务不接受所有者参数');
-        const runs = (await managedRuns(options, admin ? query.ownerId : current.user.id)).filter(
+        const runs = (
+          await managedRuns(options, admin ? query.ownerId : current.user.id, {
+            detailedError: current.user.role === 'admin',
+          })
+        ).filter(
           (run) =>
             (!query.status || run.status === query.status) &&
             (!query.projectId || run.projectId === query.projectId),
@@ -381,7 +386,9 @@ export function registerAccountRoutes(app: FastifyInstance, options: AccountRout
         );
         return {
           run: {
-            ...managedRunDto(run.run, run.project, users),
+            ...managedRunDto(run.run, run.project, users, {
+              detailedError: current.user.role === 'admin',
+            }),
             ...(run.run.providerJob?.platformJobId?.trim()
               ? { platformJobId: run.run.providerJob.platformJobId }
               : {}),
@@ -408,7 +415,9 @@ export function registerAccountRoutes(app: FastifyInstance, options: AccountRout
         const users = new Map(
           (await options.store.listUsers()).map((user) => [user.id, toPublicUser(user)]),
         );
-        const dto = managedRunDto(authorized.run, authorized.project, users);
+        const dto = managedRunDto(authorized.run, authorized.project, users, {
+          detailedError: current.user.role === 'admin',
+        });
         if (!dto.recoverableVideo)
           throw new AccountServiceError(
             'recovery_unavailable',
@@ -452,7 +461,9 @@ export function registerAccountRoutes(app: FastifyInstance, options: AccountRout
         )
           throw new AccountServiceError('recovery_conflict', '恢复任务身份已变化', 409);
         return reply.code(202).send({
-          run: managedRunDto(recovered, authorized.project, users),
+          run: managedRunDto(recovered, authorized.project, users, {
+            detailedError: current.user.role === 'admin',
+          }),
           accepted: true,
         });
       }),
@@ -604,7 +615,11 @@ async function authorizedAsset(
   return asset;
 }
 /** 使用既有 RunService 获取真实任务；公开形状不包含快照内容、凭据或 Provider 原始响应。 */
-async function managedRuns(options: AccountRoutesOptions, ownerId?: string) {
+async function managedRuns(
+  options: AccountRoutesOptions,
+  ownerId?: string,
+  viewOptions: { detailedError?: boolean } = {},
+) {
   const projects = await options.projects.list(ownerId ? { ownerId } : {}, {
     includeArchived: true,
   });
@@ -620,7 +635,7 @@ async function managedRuns(options: AccountRoutesOptions, ownerId?: string) {
               (!ownerId || !run.userId || run.userId === ownerId) &&
               !(run.userId && project.ownerId && run.userId !== project.ownerId),
           )
-          .map((run) => managedRunDto(run, project, users)),
+          .map((run) => managedRunDto(run, project, users, viewOptions)),
       ),
     )
   ).flat();
@@ -665,6 +680,7 @@ function managedRunDto(
   run: RunRecord,
   project: { id: string; name: string; ownerId?: string },
   users: ReadonlyMap<string, ReturnType<typeof toPublicUser>>,
+  options: { detailedError?: boolean } = {},
 ): ManagedRunDto {
   const ownerId = run.userId ?? project.ownerId ?? null;
   const user = users.get(ownerId ?? '') ?? null;
@@ -697,7 +713,9 @@ function managedRunDto(
     ownerId,
     user,
     recoverableVideo,
-    ...(run.error ? { error: run.error } : {}),
+    ...(run.error
+      ? { error: formatRunErrorForViewer(run.error, Boolean(options.detailedError)) }
+      : {}),
     ...(run.result
       ? {
           result: {

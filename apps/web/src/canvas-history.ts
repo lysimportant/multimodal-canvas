@@ -1,5 +1,6 @@
 import type { RunRecord } from '@multimodal-canvas/domain';
 import type { AssetFlowNode } from './canvas-utils';
+import { pruneGroupMembers } from './canvas-utils';
 import { sameCanvasContent, type CanvasSnapshot } from './canvas-persistence';
 
 /** 历史仅保留最近 50 个不可变快照，避免随编辑时间无限增长。 */
@@ -81,6 +82,25 @@ export class CanvasHistory {
     const previous = this.past.at(-1);
     if (previous && sameCanvasContent(previous, current)) return;
     this.past = [...this.past.slice(1 - HISTORY_LIMIT), current];
+  }
+
+  /** 永久删除节点后，从可撤销快照中剔除它们，避免撤销恢复已删除资源的引用。 */
+  discardNodeIds(nodeIds: ReadonlySet<string>): void {
+    if (nodeIds.size === 0) return;
+    const discard = (snapshot: CanvasSnapshot): CanvasSnapshot => {
+      const nodes = snapshot.nodes.filter((node) => !nodeIds.has(node.id));
+      if (nodes.length === snapshot.nodes.length) return snapshot;
+      const retainedIds = new Set(nodes.map((node) => node.id));
+      return {
+        nodes,
+        edges: snapshot.edges.filter(
+          (edge) => retainedIds.has(edge.source) && retainedIds.has(edge.target),
+        ),
+        groups: pruneGroupMembers(snapshot.groups, retainedIds),
+      };
+    };
+    this.past = this.past.map(discard);
+    this.future = [];
   }
 
   /** 撤销一次实际编辑，跳过没有移动的拖拽等空事务；无历史时返回 undefined。 */

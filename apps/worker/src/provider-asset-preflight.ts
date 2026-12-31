@@ -6,8 +6,13 @@ import { normalizeProviderAssetEndpoint } from './startup-config.js';
  * 整个预检最长约三十秒，避免无限重试或长期占用 Worker。
  */
 const PREFLIGHT_TIMEOUT_MS = 15_000;
-/** 只对可判定为瞬时的网络层失败重试一次；HTTP、媒体与范围校验失败立即终止。 */
+/** 只对可判定为瞬时的网络层失败重试一次；HTTP、媒体与范围校验失败立即终止（429 另行有限退避重试）。 */
 const PREFLIGHT_MAX_ATTEMPTS = 2;
+/** HTTP 429 并发波峰最多尝试 3 次（含首次），退避时长受 Retry-After 限制且不超过 5 秒。 */
+const PREFLIGHT_MAX_RATE_LIMIT_ATTEMPTS = 3;
+const PREFLIGHT_DEFAULT_429_DELAY_MS = 1_000;
+const PREFLIGHT_MIN_429_DELAY_MS = 200;
+const PREFLIGHT_MAX_429_DELAY_MS = 5_000;
 /** 原因链与 AggregateError 子项的遍历深度上限。 */
 const MAX_ERROR_CAUSE_DEPTH = 6;
 
@@ -51,30 +56,44 @@ export type PreflightNetworkFailureStage = 'dns' | 'connection' | 'tls' | 'timeo
 
 /** 预检自身的可公开诊断，避免底层网络错误回显签名 URL。 */
 class ProviderAssetPreflightError extends Error {
-  /** 网络层瞬时失败允许在总尝试次数内重试；其余预检失败立即终止。 */
+  /** 网络层瞬时失败或 HTTP 429 允许在总尝试次数内重试；其余预检失败立即终止。 */
   readonly retryable: boolean;
+  /** 可选的重试退避毫秒数（例如由 HTTP 429 Retry-After 计算）。 */
+  readonly retryAfterMs?: number;
+  /** 覆盖默认最大尝试次数（HTTP 429 使用更宽松的有限重试上限）。 */
+  readonly maxAttempts?: number;
 
-  constructor(reason: string, options: { retryable?: boolean } = {}) {
+  constructor(
+    reason: string,
+    options: { retryable?: boolean; retryAfterMs?: number; maxAttempts?: number } = {},
+  ) {
     super(`参考素材公网可读性预检失败：${reason}；本次未提交生成请求。`);
     this.name = 'ProviderAssetPreflightError';
     this.retryable = options.retryable ?? false;
+    this.retryAfterMs = options.retryAfterMs;
+    this.maxAttempts = options.maxAttempts;
   }
 }
 
 /**
  * 创建生成前的只读素材检查器，不接收节点中的任意外部地址。
  *
- * 网络层失败（DNS、TCP、TLS 或十五秒超时）自动重试一次，让瞬时抖动不至于
- * 直接判定素材不可读；HTTP 状态、媒体类型、长度、范围与跳转失败不重试。
+ * 网络层失败（DNS、TCP、TLS 或十五秒超时）自动重试一次，HTTP 429 按 Retry-After
+ * 短退避最多尝试三次，让瞬时抖动或并发波峰不至于直接判定素材不可读；其余 HTTP、
+ * 媒体类型、长度、范围与跳转失败不重试。
  *
  * @param fetchImpl 可注入的网络适配器；默认使用进程 fetch，不发送登录凭据。
+ * @param options 可注入的等待函数，便于单元测试验证退避行为。
  * @returns 检查本站或 S3 刚签发地址的函数；最多读取首个非空块，然后取消响应体。
  * @throws 非公网 HTTPS、跳转、鉴权/版本失败、非媒体响应、空内容或超时均阻止生成；
  *   网络层失败时诊断会区分 DNS、连接与 TLS，只附带脱敏主机名和错误码。
  */
 export function createProviderAssetPreflight(
   fetchImpl: typeof fetch = fetch,
+  options: { sleep?: (ms: number) => Promise<void> } = {},
 ): ProviderAssetPreflight {
+  const sleep =
+    options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   return async (url, mediaType) => {
     assertPublicSignedUrl(url);
     for (let attempt = 1; ; attempt += 1) {
@@ -82,12 +101,13 @@ export function createProviderAssetPreflight(
         await runPreflightAttempt(fetchImpl, url, mediaType);
         return;
       } catch (error) {
-        if (
-          !(error instanceof ProviderAssetPreflightError) ||
-          !error.retryable ||
-          attempt >= PREFLIGHT_MAX_ATTEMPTS
-        ) {
+        if (!(error instanceof ProviderAssetPreflightError) || !error.retryable) {
           throw error;
+        }
+        const maxAttempts = error.maxAttempts ?? PREFLIGHT_MAX_ATTEMPTS;
+        if (attempt >= maxAttempts) throw error;
+        if (error.retryAfterMs && error.retryAfterMs > 0) {
+          await sleep(error.retryAfterMs);
         }
       }
     }
@@ -289,6 +309,23 @@ function assertMediaResponse(response: Response, mediaType: MediaType): void {
     throw new ProviderAssetPreflightError(
       '素材地址发生跳转，请将公网入口配置为可直接读取的素材路由',
     );
+  }
+  if (response.status === 429) {
+    const rawRetryAfter = response.headers.get('retry-after')?.trim();
+    const retrySeconds =
+      rawRetryAfter && /^\d+$/.test(rawRetryAfter) ? Number(rawRetryAfter) : undefined;
+    const retryAfterMs =
+      retrySeconds !== undefined && Number.isFinite(retrySeconds)
+        ? Math.min(
+            PREFLIGHT_MAX_429_DELAY_MS,
+            Math.max(PREFLIGHT_MIN_429_DELAY_MS, retrySeconds * 1000),
+          )
+        : PREFLIGHT_DEFAULT_429_DELAY_MS;
+    throw new ProviderAssetPreflightError('素材服务返回 HTTP 429', {
+      retryable: true,
+      retryAfterMs,
+      maxAttempts: PREFLIGHT_MAX_RATE_LIMIT_ATTEMPTS,
+    });
   }
   if (response.status !== 200 && response.status !== 206) {
     throw new ProviderAssetPreflightError(`素材服务返回 HTTP ${response.status}`);

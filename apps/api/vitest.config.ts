@@ -1,4 +1,16 @@
 import { defineConfig } from 'vitest/config';
+import { mkdirSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+// 与 Web 测试保持相同的可写临时目录，避免 Windows Turbo 任务在系统 Temp
+// 创建 Vitest 转换目录时触发 EPERM。
+if (process.platform === 'win32') {
+  const vitestTempRoot = fileURLToPath(new URL('../../.local-tests/vitest/api', import.meta.url));
+  mkdirSync(vitestTempRoot, { recursive: true });
+  process.env.TEMP = vitestTempRoot;
+  process.env.TMP = vitestTempRoot;
+  process.env.TMPDIR = vitestTempRoot;
+}
 
 /** API 测试通过环境变量切换 Provider 和部署模式，文件间必须串行隔离 process.env。 */
 export default defineConfig({

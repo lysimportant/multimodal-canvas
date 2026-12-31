@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
+  ASSISTANT_SKILL_TEXT_LIMIT,
+  assistantInstructionSettingsSchema,
   assistantTurnRequestFingerprintMaterial,
   canvasAssistantRequestIdSchema,
   canvasAssistantTurnRequestSchema,
@@ -14,6 +16,7 @@ import type { AuthenticatedSession } from './auth-service';
 import type { AssetStore } from './assets';
 import type { ProjectStore } from './projects';
 import type { PromptSkillStore } from './prompt-skill-store';
+import type { AssistantInstructionStore } from './assistant-instruction-store';
 import type { AiSettingsStoreLike } from './settings';
 import {
   AssistantUpstreamError,
@@ -42,6 +45,7 @@ export type CanvasAssistantStreamFnFactory = (input: {
 
 export type CanvasAssistantRouteOptions = {
   enabled?: boolean;
+  instructionStore: AssistantInstructionStore;
   turnStore: AssistantTurnStore;
   projectStore: ProjectStore;
   assetStore: AssetStore;
@@ -75,6 +79,52 @@ export function registerCanvasAssistantRoutes(
   options: CanvasAssistantRouteOptions,
 ): void {
   const isEnabled = () => options.enabled ?? process.env.CANVAS_ASSISTANT_ENABLED !== 'false';
+
+  const instructionUpdate = z
+    .object({
+      expectedAccountId: z.string().min(1),
+      settings: assistantInstructionSettingsSchema,
+    })
+    .strict();
+  const unavailable = (reply: FastifyReply) =>
+    sendAssistantError(
+      reply,
+      503,
+      'instructions_unavailable',
+      '账号前置指令暂时不可用，请稍后重试',
+    );
+
+  app.route({
+    method: ['GET', 'PATCH'],
+    url: '/v1/assistant/instructions',
+    handler: async (request, reply) => {
+      reply.header('cache-control', 'private, no-store');
+      const accountId = options.sessions.get(request)?.user.id;
+      if (!accountId) return sendAssistantError(reply, 401, 'authentication_required', '请先登录');
+      if (!isEnabled()) return unavailable(reply);
+      try {
+        if (request.method !== 'PATCH') {
+          return { accountId, settings: await options.instructionStore.get(accountId) };
+        }
+        const parsed = instructionUpdate.safeParse(request.body);
+        if (!parsed.success)
+          return sendAssistantError(reply, 400, 'invalid_request', '请检查前置指令内容和版本');
+        if (parsed.data.expectedAccountId !== accountId)
+          return sendAssistantError(reply, 403, 'account_changed', '当前登录账号已变化');
+        const settings = await options.instructionStore.save(accountId, parsed.data.settings);
+        if (!settings)
+          return sendAssistantError(
+            reply,
+            409,
+            'instructions_conflict',
+            '前置指令已在其他设备更新',
+          );
+        return { accountId, settings };
+      } catch {
+        return unavailable(reply);
+      }
+    },
+  });
 
   const authenticateAndAuthorizeProject = async (
     request: FastifyRequest,
@@ -117,9 +167,38 @@ export function registerCanvasAssistantRoutes(
         return sendAssistantError(reply, 400, 'invalid_request', '助手请求参数不符合协议合同');
       }
       const turnRequest = parsed.data;
+      // 旧客户端只在账号从未保存时使用内联指令。保存过的停用或清空同样以服务器为准。
+      let personal;
+      try {
+        personal = await options.instructionStore.get(auth.accountId);
+      } catch {
+        return unavailable(reply);
+      }
+      const expected = turnRequest.context?.instructionsRevision;
+      if (expected !== undefined && expected !== personal.revision)
+        return sendAssistantError(
+          reply,
+          409,
+          'instructions_conflict',
+          '账号前置指令已更新，本轮未执行。',
+        );
+      const effectiveRequest =
+        personal.revision === 0
+          ? turnRequest
+          : {
+              ...turnRequest,
+              context: {
+                references: [],
+                ...turnRequest.context,
+                instructions: personal.enabled ? personal.content : undefined,
+              },
+            };
 
       // 服务端重查并复验全部显式引用，拒绝跨项目/缺失素材或伪造指令
       const contextLines: string[] = [];
+      const selectedSkillIds = new Set<string>();
+      const skillInstructions: string[] = [];
+      let skillInstructionLength = 0;
       const canvasDoc = await options.projectStore.getCanvas(projectId, auth.scope);
       if (turnRequest.context?.selection) {
         const sel = turnRequest.context.selection;
@@ -159,18 +238,27 @@ export function registerCanvasAssistantRoutes(
             `引用固定版本素材：${asset.id}@v${pinned.version}（${asset.mediaType}，名称 ${asset.name}）`,
           );
         } else if (ref.type === 'skill') {
+          if (selectedSkillIds.has(ref.skillId)) continue;
           const skill = await options.promptSkillStore.get(auth.accountId, ref.skillId);
-          if (!skill) {
+          if (!skill || skill.enabled === false) {
             return sendAssistantError(
               reply,
               404,
               'invalid_request',
-              '引用的提示词技能不存在或不可见',
+              '引用的提示词技能不存在、已停用或无权访问',
             );
           }
-          contextLines.push(
-            `引用技能：${skill.id}（${skill.name}；请先调用 get_prompt_skill 读取完整 instruction）`,
-          );
+          skillInstructionLength += skill.instruction.length;
+          if (skillInstructionLength > ASSISTANT_SKILL_TEXT_LIMIT) {
+            return sendAssistantError(
+              reply,
+              400,
+              'invalid_request',
+              `引用技能的指令合计超过 ${ASSISTANT_SKILL_TEXT_LIMIT} 字符，请减少选择`,
+            );
+          }
+          skillInstructions.push(skill.instruction);
+          selectedSkillIds.add(ref.skillId);
         }
       }
 
@@ -296,10 +384,11 @@ export function registerCanvasAssistantRoutes(
       try {
         const result = await runCanvasAssistantTurn({
           projectId,
-          request: turnRequest,
+          request: effectiveRequest,
           model,
           streamFn,
           contextSummary: contextLines.join('\n'),
+          skillInstructions,
           maxSteps: options.maxSteps,
           timeoutMs: options.turnTimeoutMs,
           signal: abortController.signal,

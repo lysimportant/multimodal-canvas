@@ -7,7 +7,47 @@ import {
   projectDraggingEdges,
   reuseGenerationBatchViews,
   reuseNodeContentSnapshot,
+  reuseNodeStateIds,
 } from './canvas-drag-performance';
+
+it('拖动复用助手选区，取消、替换、重排和清空时发布最新有序 ID', () => {
+  const previous = ['a', 'b'];
+  const a = { id: 'a', selected: true, position: { x: 10, y: 20 } };
+  const b = { id: 'b', selected: true };
+  expect(reuseNodeStateIds(previous, [a, { id: 'c' }, b], 'selected')).toBe(previous);
+  expect(reuseNodeStateIds(previous, [a, { ...b, selected: false }], 'selected')).toEqual(['a']);
+  expect(reuseNodeStateIds(previous, [a, { id: 'c', selected: true }], 'selected')).toEqual([
+    'a',
+    'c',
+  ]);
+  expect(reuseNodeStateIds(previous, [b, a], 'selected')).toEqual(['b', 'a']);
+  expect(reuseNodeStateIds(previous, [], 'selected')).toEqual([]);
+  expect(reuseNodeStateIds([], [a, b], 'selected')).toEqual(previous);
+});
+
+it('大选区仅坐标变化时复用 ID，隐藏只影响可见选区，拖动独立于选择', () => {
+  const nodes = Array.from({ length: 5000 }, (_, index) => ({
+    id: String(index),
+    selected: true,
+    hidden: index === 1,
+    dragging: index === 2,
+  }));
+  const selected = reuseNodeStateIds([], nodes, 'selected');
+  const visible = reuseNodeStateIds([], nodes, 'visibleSelected');
+  const dragging = reuseNodeStateIds([], nodes, 'dragging');
+  expect(selected).toHaveLength(5000);
+  expect(visible).toHaveLength(4999);
+  expect(visible).not.toContain('1');
+  expect(dragging).toEqual(['2']);
+  const moved = nodes.map((node) => ({ ...node, position: { x: 200, y: 10 } }));
+  expect(reuseNodeStateIds(selected, moved, 'selected')).toBe(selected);
+  expect(reuseNodeStateIds(visible, moved, 'visibleSelected')).toBe(visible);
+  expect(reuseNodeStateIds(dragging, moved, 'dragging')).toBe(dragging);
+  moved[1]!.hidden = false;
+  moved[2]!.dragging = false;
+  expect(reuseNodeStateIds(visible, moved, 'visibleSelected')).toEqual(selected);
+  expect(reuseNodeStateIds(dragging, moved, 'dragging')).toEqual([]);
+});
 
 /** 不含几何坐标的批次状态；位置变化不能改变这些节点交互语义。 */
 const collapsed: GenerationBatchView = {

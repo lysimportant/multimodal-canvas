@@ -11,7 +11,7 @@ import {
   within,
 } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Profiler, useState, type ComponentProps } from 'react';
 import { createStore } from 'zustand';
 
@@ -22,6 +22,10 @@ import type { CanvasUploadProgress } from '../upload-utils';
 import * as assetDownload from './node-asset-download';
 import * as exportDownload from '../export-utils';
 import { ResourcePanel } from './ResourcePanel';
+
+beforeEach(() => {
+  useWorkspacePreferences.setState({ isResourcePanelDocked: false });
+});
 
 /** 将 Profiler 放在资源预览内部，仅统计侧栏实际更新的子树，不统计外层父级提交。 */
 const previewProfiler = vi.hoisted(() => ({ onRender: vi.fn() }));
@@ -50,6 +54,11 @@ function panelProps(
     uploadProgress: createStore<CanvasUploadProgress | null>(() => null),
     onToggleArchived: vi.fn(),
     onFilterChange: vi.fn(),
+    canvasShowEdges: true,
+    canvasEdgeEffectMode: 'focus',
+    onShowEdgesChange: vi.fn(),
+    onEdgeEffectModeChange: vi.fn(),
+    onOpenSearch: vi.fn(),
     onQueryChange: vi.fn(),
     onFilesSelected: vi.fn(),
     onAssetDragStart: vi.fn(),
@@ -169,6 +178,11 @@ function ResourcePanelHarness({
         )}
         onToggleArchived={vi.fn()}
         onFilterChange={setActiveFilter}
+        canvasShowEdges={true}
+        canvasEdgeEffectMode="focus"
+        onShowEdgesChange={vi.fn()}
+        onEdgeEffectModeChange={vi.fn()}
+        onOpenSearch={vi.fn()}
         onQueryChange={(value) => {
           onQueryCommit(value);
           setQuery(value);
@@ -385,7 +399,7 @@ describe('ResourcePanel search input', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
-  it('uses the former title area for the resource selector and actions', () => {
+  it('标题区保留资源类型、上传和折叠，不显示归档入口', () => {
     render(<ResourcePanelHarness onQueryCommit={vi.fn()} />);
 
     const heading = document.querySelector('.resource-panel-heading');
@@ -393,11 +407,11 @@ describe('ResourcePanel search input', () => {
     expect(heading).toContainElement(filter);
     expect(filter.closest('.ant-select')).toHaveClass('ant-select-borderless');
     expect(heading).toContainElement(screen.getByRole('button', { name: '上传资源' }));
-    expect(heading).toContainElement(screen.getByRole('button', { name: '查看已归档资源' }));
+    expect(screen.queryByRole('button', { name: '查看已归档资源' })).not.toBeInTheDocument();
     expect(heading).toContainElement(screen.getByRole('button', { name: '折叠资源栏' }));
     expect(
       heading!.querySelectorAll(':scope > .compact-select, :scope > .icon-button'),
-    ).toHaveLength(4);
+    ).toHaveLength(3);
     expect(screen.queryByText('资源库')).not.toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: '项目资源' })).not.toBeInTheDocument();
   });
@@ -554,8 +568,9 @@ describe('ResourcePanel 左侧贴边工具栏', () => {
     await user.unhover(panel);
     await user.hover(panel);
     expect(panel).toHaveClass('is-docked');
-    expect(within(panel).getAllByRole('button')).toEqual([restore]);
-    expect(screen.queryByRole('group', { name: '资源分类' })).not.toBeInTheDocument();
+    expect(within(panel).getAllByRole('button')).toHaveLength(9);
+    expect(screen.getByRole('navigation', { name: '资源类型' })).toBeInTheDocument();
+    expect(screen.getByRole('navigation', { name: '画布操作' })).toBeInTheDocument();
     expect(restore).toHaveFocus();
     await user.keyboard('{Enter}');
     expect(panel).toHaveClass('is-collapsed');
@@ -571,6 +586,31 @@ describe('ResourcePanel 左侧贴边工具栏', () => {
     expect(filters.getByRole('button', { name: '图片', pressed: true })).toHaveFocus();
     expect(screen.getByRole('button', { name: '预览 图片参考' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '预览 中文参考素材' })).not.toBeInTheDocument();
+  });
+
+  it('窄侧栏媒体图标点选后展开相应资源列表', async () => {
+    const user = userEvent.setup();
+    render(<ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed />);
+    await user.click(screen.getByRole('button', { name: '收至左侧' }));
+    await user.click(screen.getByRole('button', { name: '图片' }));
+    expect(screen.getByRole('combobox', { name: '资源类型' })).toBeVisible();
+    expect(screen.getByRole('button', { name: '预览 图片参考' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '查看已归档资源' })).not.toBeInTheDocument();
+  });
+
+  it('窄侧栏中部操作分别控制连线、连线流光和搜索', async () => {
+    const user = userEvent.setup();
+    const props = panelProps({ collapsed: true });
+    useWorkspacePreferences.getState().setResourcePanelDocked(true);
+    render(<ResourcePanel {...props} />);
+    const actions = within(screen.getByRole('navigation', { name: '画布操作' }));
+
+    await user.click(actions.getByRole('button', { name: '隐藏连线' }));
+    expect(props.onShowEdgesChange).toHaveBeenCalledExactlyOnceWith(false);
+    await user.click(actions.getByRole('button', { name: '关闭连线流光' }));
+    expect(props.onEdgeEffectModeChange).toHaveBeenCalledExactlyOnceWith('off');
+    await user.click(actions.getByRole('button', { name: '搜索' }));
+    expect(props.onOpenSearch).toHaveBeenCalledExactlyOnceWith();
   });
 
   it('刷新后恢复贴边，移动抽屉保持原布局和桌面偏好', async () => {
@@ -599,14 +639,14 @@ describe('ResourcePanel 自动收起抽屉', () => {
     vi.restoreAllMocks();
   });
 
-  it('紧凑时保留筛选、上传、归档、搜索和下箭头，只让资源列表退出交互', () => {
+  it('紧凑时保留筛选、上传和搜索，移除归档入口并让资源列表退出交互', () => {
     render(<ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed />);
     const panel = screen.getByRole('complementary', { name: '项目资源' });
     const toggle = screen.getByRole('button', { name: '展开资源栏' });
     expect(panel).toHaveClass('is-collapsed');
     expect(screen.getByRole('combobox', { name: '资源类型' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '上传资源' })).toBeEnabled();
-    expect(screen.getByRole('button', { name: '查看已归档资源' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '查看已归档资源' })).not.toBeInTheDocument();
     expect(screen.getByPlaceholderText('搜索资源')).toBeInTheDocument();
     expect(
       within(screen.getByRole('group', { name: '资源分类' })).getAllByRole('button'),
@@ -955,8 +995,8 @@ describe('ResourcePanel 服务端分页', () => {
       value: 'audio',
       label: '音频',
     });
-    await user.click(screen.getByRole('button', { name: '查看已归档资源' }));
-    expect(props.onToggleArchived).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', { name: /查看已归档资源|查看可用资源/ })).toBeNull();
+    expect(props.onToggleArchived).not.toHaveBeenCalled();
   });
 
   it('加载和失败不同于空数据，错误可以重试且不展示过期卡片', () => {
@@ -1039,16 +1079,7 @@ describe('ResourcePanel 服务端分页', () => {
   });
 
   it('选择使用完整资源；翻页不替换已打开预览和原文件下载目标', async () => {
-    const downloadResult = {
-      blob: new Blob(['original'], { type: 'image/png' }),
-      filename: 'original.png',
-    };
-    const fetchDownload = vi
-      .spyOn(assetDownload, 'fetchNodeAssetDownload')
-      .mockResolvedValue(downloadResult);
-    const saveDownload = vi
-      .spyOn(exportDownload, 'downloadProjectExport')
-      .mockImplementation(() => {});
+    const runDownload = vi.spyOn(assetDownload, 'downloadNodeAsset').mockResolvedValue(undefined);
     const props = panelProps({ assets: [assets[2]], pagination: paginationProps() });
     const view = render(<ResourcePanel {...props} />);
     const user = userEvent.setup();
@@ -1067,8 +1098,8 @@ describe('ResourcePanel 服务端分页', () => {
     expect(dialog).toBeInTheDocument();
     expect(dialog.querySelector('img')).toHaveAttribute('src', assets[2].contentUrl);
     await user.click(within(dialog).getByRole('button', { name: '下载原文件' }));
-    await waitFor(() => expect(saveDownload).toHaveBeenCalledExactlyOnceWith(downloadResult));
-    expect(fetchDownload).toHaveBeenCalledExactlyOnceWith(assets[2], expect.any(AbortSignal));
+    await waitFor(() => expect(runDownload).toHaveBeenCalledOnce());
+    expect(runDownload).toHaveBeenCalledWith(assets[2], { signal: expect.any(AbortSignal) });
   });
 
   it('归档页禁止拖拽和添加，仍支持恢复、预览与永久删除确认', async () => {

@@ -1165,7 +1165,7 @@ h2 {
 
 .canvas-loading-overlay {
   align-items: center;
-  background: color-mix(in srgb, var(--mc-canvas-bg, #f7f8fa) 72%, transparent);
+  background: color-mix(in srgb, var(--mc-canvas) 72%, transparent);
   backdrop-filter: blur(2px);
   display: flex;
   inset: 0;

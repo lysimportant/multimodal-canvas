@@ -1,9 +1,12 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type RefObject,
@@ -19,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { isImeKeyboardEvent } from '../ime';
+import { useAssistantWindowMotion, type AssistantMotion } from './assistant-window-motion';
 import './assistant-window.css';
 
 export type AssistantDesktopMode = 'ball' | 'card' | 'window' | 'maximized' | 'sidebar';
@@ -30,20 +34,57 @@ export type AssistantRect = { x: number; y: number; width: number; height: numbe
 export type AssistantViewport = { width: number; height: number };
 
 export const ASSISTANT_BALL_SIZE = 48;
-export const ASSISTANT_CARD_DEFAULT = { width: 420, height: 560 } as const;
-export const ASSISTANT_WINDOW_DEFAULT = { width: 900, height: 700 } as const;
+export const ASSISTANT_CARD_DEFAULT = { width: 600, height: 760 } as const;
+export const ASSISTANT_WINDOW_DEFAULT = { width: 900, height: 760 } as const;
 export const ASSISTANT_SIDEBAR_MIN = 320;
 export const ASSISTANT_SIDEBAR_MAX = 640;
 export const ASSISTANT_SIDEBAR_DEFAULT = 400;
 export const ASSISTANT_ZOOM_SAFE_AREA = { width: 220, height: 96 } as const;
 const VIEWPORT_MARGIN = 16;
+const BALL_CARD_GAP = 44;
+const BALL_FLOW_SPREAD = 84;
+const PANEL_FLOW_CORNER_INSET = 22;
+const LOWER_RIGHT_FLOW_SPREAD = 52;
+const LOWER_RIGHT_FLOW_X_INSET = 14;
+const LOWER_RIGHT_FLOW_Y_INSET = 22;
 const DRAG_CLICK_THRESHOLD_PX = 5;
 const STORAGE_KEY = 'canvas-assistant-window-prefs-v1';
+
+type ResizableMode = 'card' | 'window';
+type PanelSize = Pick<AssistantRect, 'width' | 'height'>;
+type FloatingLayout = { rect: AssistantRect };
+const resizeEdges = ['n', 'ne', 'e', 'se', 's', 'sw', 'w', 'nw'] as const;
+type ResizeEdge = (typeof resizeEdges)[number];
+const resizeEdgeLabels: Partial<Record<ResizeEdge, string>> = {
+  n: '上边',
+  e: '右边',
+  s: '下边',
+  w: '左边',
+};
+type FloatingGestureTarget = {
+  kind: ResizableMode;
+  rect: AssistantRect;
+  ball: AssistantPoint;
+  edge?: ResizeEdge;
+  fromBall?: boolean;
+};
+type GestureTarget =
+  | { kind: 'ball'; position: AssistantPoint }
+  | { kind: 'sidebar'; width: number }
+  | FloatingGestureTarget;
+type PointerGesture = {
+  target: GestureTarget;
+  pointerId: number;
+  start: AssistantPoint;
+  offset: AssistantPoint;
+  moved: boolean;
+};
 
 type StoredPrefs = {
   ballXRatio?: number;
   ballYRatio?: number;
   ballEdge?: 'left' | 'right';
+  cardSize?: PanelSize;
   windowRect?: AssistantRect;
   sidebarWidth?: number;
 };
@@ -70,8 +111,8 @@ function writeStoredPrefs(prefs: StoredPrefs): void {
 function currentViewport(): AssistantViewport {
   if (typeof window === 'undefined') return { width: 1440, height: 900 };
   return {
-    width: Math.max(320, window.innerWidth || 1440),
-    height: Math.max(480, window.innerHeight || 900),
+    width: window.innerWidth || 1440,
+    height: window.innerHeight || 900,
   };
 }
 
@@ -135,24 +176,44 @@ function ballPositionFromPrefs(prefs: StoredPrefs, viewport: AssistantViewport):
   return clampBallPosition({ x: rawX, y: ratio * maxY }, viewport);
 }
 
-const BALL_CARD_GAP = 12;
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, Number.isFinite(value) ? Math.round(value) : min));
+}
 
-/** 约束小卡位置在视口内并避让左下缩放控件。 */
-export function clampCardRect(rect: AssistantRect, viewport: AssistantViewport): AssistantRect {
-  const width = Math.min(
-    Math.max(280, Math.round(rect.width)),
-    Math.max(280, viewport.width - VIEWPORT_MARGIN * 2),
+function panelSizeLimits(mode: ResizableMode, viewport: AssistantViewport) {
+  // 至少留出一侧供浮球停靠，让窗口拖到任意位置都可保持分离。
+  const maxWidth = Math.max(
+    1,
+    viewport.width - (2 * VIEWPORT_MARGIN + ASSISTANT_BALL_SIZE + BALL_CARD_GAP),
   );
-  const height = Math.min(
-    Math.max(320, Math.round(rect.height)),
-    Math.max(320, viewport.height - VIEWPORT_MARGIN * 2),
+  const maxHeight = Math.max(1, viewport.height - VIEWPORT_MARGIN * 2);
+  return {
+    maxWidth,
+    maxHeight,
+    minWidth: Math.min(maxWidth, mode === 'card' ? 280 : 360),
+    minHeight: Math.min(maxHeight, mode === 'card' ? 320 : 360),
+  };
+}
+
+function constrainFloatingRect(
+  rect: AssistantRect,
+  viewport: AssistantViewport,
+  mode: ResizableMode,
+): AssistantRect {
+  const { minWidth, minHeight, maxWidth, maxHeight } = panelSizeLimits(mode, viewport);
+  const width = clamp(rect.width, minWidth, maxWidth);
+  const height = clamp(rect.height, minHeight, maxHeight);
+  const x = clamp(
+    rect.x,
+    VIEWPORT_MARGIN,
+    Math.max(
+      VIEWPORT_MARGIN,
+      viewport.width - width - VIEWPORT_MARGIN - BALL_CARD_GAP - ASSISTANT_BALL_SIZE,
+    ),
   );
-  const x = Math.min(
-    Math.max(VIEWPORT_MARGIN, Math.round(rect.x)),
-    Math.max(VIEWPORT_MARGIN, viewport.width - width - VIEWPORT_MARGIN),
-  );
-  let y = Math.min(
-    Math.max(VIEWPORT_MARGIN, Math.round(rect.y)),
+  let y = clamp(
+    rect.y,
+    VIEWPORT_MARGIN,
     Math.max(VIEWPORT_MARGIN, viewport.height - height - VIEWPORT_MARGIN),
   );
   const overlapsZoom =
@@ -167,71 +228,174 @@ export function clampCardRect(rect: AssistantRect, viewport: AssistantViewport):
   return { x, y, width, height };
 }
 
-/** 计算小卡展开区域：优先停在悬浮球上方并留出间距，避免遮挡悬浮球。 */
+/** 约束小卡位置在视口内并避让左下缩放控件。 */
+export function clampCardRect(rect: AssistantRect, viewport: AssistantViewport): AssistantRect {
+  return constrainFloatingRect(rect, viewport, 'card');
+}
+
+/** 计算小卡展开区域，让悬浮球固定在卡片右下角外侧。 */
 export function computeCardRect(
   ballPos: AssistantPoint,
   viewport: AssistantViewport,
+  size: PanelSize = ASSISTANT_CARD_DEFAULT,
 ): AssistantRect {
-  const width = Math.min(
-    ASSISTANT_CARD_DEFAULT.width,
-    Math.max(280, viewport.width - VIEWPORT_MARGIN * 2),
+  const { width, height } = clampCardRect({ x: 0, y: 0, ...size }, viewport);
+  return clampCardRect(
+    {
+      x: ballPos.x - BALL_CARD_GAP - width,
+      y: ballPos.y + ASSISTANT_BALL_SIZE - height,
+      width,
+      height,
+    },
+    viewport,
   );
-  const height = Math.min(
-    ASSISTANT_CARD_DEFAULT.height,
-    Math.max(320, viewport.height - VIEWPORT_MARGIN * 2),
-  );
-  const ballCenterX = ballPos.x + ASSISTANT_BALL_SIZE / 2;
-  const preferLeftAlign = ballCenterX < viewport.width / 2;
-  const spaceAbove = ballPos.y - BALL_CARD_GAP - VIEWPORT_MARGIN;
-  const spaceBelow =
-    viewport.height - VIEWPORT_MARGIN - (ballPos.y + ASSISTANT_BALL_SIZE + BALL_CARD_GAP);
-
-  let x: number;
-  let y: number;
-  if (spaceAbove >= height) {
-    x = preferLeftAlign ? ballPos.x : ballPos.x + ASSISTANT_BALL_SIZE - width;
-    y = ballPos.y - height - BALL_CARD_GAP;
-  } else if (spaceBelow >= height) {
-    x = preferLeftAlign ? ballPos.x : ballPos.x + ASSISTANT_BALL_SIZE - width;
-    y = ballPos.y + ASSISTANT_BALL_SIZE + BALL_CARD_GAP;
-  } else {
-    const spaceLeft = ballPos.x - BALL_CARD_GAP - VIEWPORT_MARGIN;
-    const spaceRight =
-      viewport.width - VIEWPORT_MARGIN - (ballPos.x + ASSISTANT_BALL_SIZE + BALL_CARD_GAP);
-    x =
-      spaceRight >= spaceLeft
-        ? ballPos.x + ASSISTANT_BALL_SIZE + BALL_CARD_GAP
-        : ballPos.x - width - BALL_CARD_GAP;
-    y = ballPos.y + ASSISTANT_BALL_SIZE / 2 - height / 2;
-  }
-
-  return clampCardRect({ x, y, width, height }, viewport);
 }
 
 /** 约束大窗位置与尺寸，确保随视口变化后仍保留画布可见操作区。 */
 export function computeWindowRect(rect: AssistantRect, viewport: AssistantViewport): AssistantRect {
-  const maxWidth = Math.max(360, viewport.width - VIEWPORT_MARGIN * 2);
-  const maxHeight = Math.max(360, viewport.height - VIEWPORT_MARGIN * 2);
-  const width = Math.min(maxWidth, Math.max(360, Math.round(rect.width)));
-  const height = Math.min(maxHeight, Math.max(360, Math.round(rect.height)));
-  const x = Math.min(
-    Math.max(VIEWPORT_MARGIN, Math.round(rect.x)),
-    Math.max(VIEWPORT_MARGIN, viewport.width - width - VIEWPORT_MARGIN),
+  return constrainFloatingRect(rect, viewport, 'window');
+}
+
+/** 缩放活动边时固定对边，直到碰到最小尺寸或视口边界。 */
+export function resizeAssistantRect(
+  rect: AssistantRect,
+  edge: ResizeEdge,
+  offset: AssistantPoint,
+  viewport: AssistantViewport,
+  mode: ResizableMode,
+): AssistantRect {
+  const limits = panelSizeLimits(mode, viewport);
+  const west = edge.includes('w');
+  const north = edge.includes('n');
+  const right = rect.x + rect.width;
+  const bottom = rect.y + rect.height;
+  const width = clamp(
+    rect.width + (west ? -offset.x : edge.includes('e') ? offset.x : 0),
+    limits.minWidth,
+    Math.min(
+      limits.maxWidth,
+      west
+        ? right - VIEWPORT_MARGIN
+        : viewport.width - rect.x - VIEWPORT_MARGIN - BALL_CARD_GAP - ASSISTANT_BALL_SIZE,
+    ),
   );
-  let y = Math.min(
-    Math.max(VIEWPORT_MARGIN, Math.round(rect.y)),
-    Math.max(VIEWPORT_MARGIN, viewport.height - height - VIEWPORT_MARGIN),
+  const height = clamp(
+    rect.height + (north ? -offset.y : edge.includes('s') ? offset.y : 0),
+    limits.minHeight,
+    Math.min(
+      limits.maxHeight,
+      north ? bottom - VIEWPORT_MARGIN : viewport.height - rect.y - VIEWPORT_MARGIN,
+    ),
   );
-  const overlapsZoom =
-    x < ASSISTANT_ZOOM_SAFE_AREA.width &&
-    y + height > viewport.height - ASSISTANT_ZOOM_SAFE_AREA.height;
-  if (
-    overlapsZoom &&
-    viewport.height - ASSISTANT_ZOOM_SAFE_AREA.height - height - 8 >= VIEWPORT_MARGIN
-  ) {
-    y = viewport.height - ASSISTANT_ZOOM_SAFE_AREA.height - height - 8;
+  return constrainFloatingRect(
+    { x: west ? right - width : rect.x, y: north ? bottom - height : rect.y, width, height },
+    viewport,
+    mode,
+  );
+}
+
+/** 选择离原锚点最近且不会覆盖浮窗的停靠点。 */
+export function computeAttachedBallPosition(
+  rect: AssistantRect,
+  viewport: AssistantViewport,
+  _preferred?: AssistantPoint,
+): AssistantPoint {
+  const right = rect.x + rect.width;
+  const bottom = rect.y + rect.height;
+  return clampBallPosition(
+    {
+      x: right + BALL_CARD_GAP,
+      y: bottom - ASSISTANT_BALL_SIZE,
+    },
+    viewport,
+  );
+}
+
+/** Attach to a straight edge, with room for the full fan before the panel corners. */
+export function computeAssistantBallFlow(ball: AssistantPoint, panel: AssistantRect) {
+  const radius = ASSISTANT_BALL_SIZE / 2;
+  const center = { x: ball.x + radius, y: ball.y + radius };
+  const right = panel.x + panel.width;
+  const bottom = panel.y + panel.height;
+  const candidates: Array<{ end: AssistantPoint; spread: number }> = [];
+  if (center.x < panel.x || center.x > right) {
+    const lowerRightDock = center.x > right && center.y >= bottom - ASSISTANT_BALL_SIZE;
+    const spread = Math.min(
+      lowerRightDock ? LOWER_RIGHT_FLOW_SPREAD : BALL_FLOW_SPREAD,
+      panel.height - 2 * PANEL_FLOW_CORNER_INSET,
+    );
+    const halfSpread = spread / 2;
+    const inset = PANEL_FLOW_CORNER_INSET + halfSpread;
+    if (spread > 8) {
+      candidates.push({
+        end: {
+          x: lowerRightDock
+            ? Math.max(panel.x, right - LOWER_RIGHT_FLOW_X_INSET)
+            : center.x < panel.x
+              ? panel.x
+              : right,
+          y: lowerRightDock
+            ? clamp(
+                center.y - LOWER_RIGHT_FLOW_Y_INSET,
+                panel.y + PANEL_FLOW_CORNER_INSET,
+                bottom - PANEL_FLOW_CORNER_INSET,
+              )
+            : center.y < panel.y + halfSpread
+              ? panel.y + inset
+              : center.y > bottom - halfSpread
+                ? center.y
+                : clamp(center.y, panel.y + inset, bottom - inset),
+        },
+        spread,
+      });
+    }
   }
-  return { x, y, width, height };
+  if (center.y < panel.y || center.y > bottom) {
+    const spread = Math.min(BALL_FLOW_SPREAD, panel.width - 2 * PANEL_FLOW_CORNER_INSET);
+    const inset = PANEL_FLOW_CORNER_INSET + spread / 2;
+    if (spread > 8) {
+      candidates.push({
+        end: {
+          x: clamp(center.x, panel.x + inset, right - inset),
+          y: center.y < panel.y ? panel.y : bottom,
+        },
+        spread,
+      });
+    }
+  }
+  const distanceTo = (point: AssistantPoint) => Math.hypot(point.x - center.x, point.y - center.y);
+  const nearest = candidates.sort((a, b) => distanceTo(a.end) - distanceTo(b.end))[0];
+  if (!nearest) return null;
+
+  const { end, spread } = nearest;
+  const distance = distanceTo(end);
+  if (distance <= radius) return null;
+  const dx = end.x - center.x;
+  const dy = end.y - center.y;
+  const startDistance = radius - 2;
+  // 水流可以斜着靠近圆角，但宽端要平贴卡片边缘。
+  const horizontal = center.x < panel.x || center.x > right;
+  const edge: 'left' | 'right' | 'top' | 'bottom' = horizontal
+    ? dx > 0
+      ? 'left'
+      : 'right'
+    : dy > 0
+      ? 'top'
+      : 'bottom';
+  const acrossX = horizontal ? 0 : -Math.sign(dy);
+  const acrossY = horizontal ? Math.sign(dx) : 0;
+  return {
+    start: {
+      x: center.x + (dx / distance) * startDistance,
+      y: center.y + (dy / distance) * startDistance,
+    },
+    end,
+    edge,
+    transform: `matrix(${dx / distance}, ${dy / distance}, ${acrossX}, ${acrossY}, 0, 0)`,
+    angle: Math.atan2(dy, dx),
+    length: distance - startDistance + 2,
+    spread,
+  };
 }
 
 /** 约束固定侧栏宽度。 */
@@ -317,8 +481,10 @@ export function AssistantWindowShell({
   headerExtra,
   children,
 }: AssistantWindowShellProps) {
-  const initialViewport = currentViewport();
-  const initialPrefs = readStoredPrefs();
+  const [{ viewport: initialViewport, prefs: initialPrefs }] = useState(() => ({
+    viewport: currentViewport(),
+    prefs: readStoredPrefs(),
+  }));
 
   // 每次进入画布默认关闭侧栏并显示 48x48 悬浮球
   const [desktopMode, setDesktopMode] = useState<AssistantDesktopMode>('ball');
@@ -328,42 +494,45 @@ export function AssistantWindowShell({
   const [ballPos, setBallPos] = useState<AssistantPoint>(() =>
     ballPositionFromPrefs(initialPrefs, initialViewport),
   );
-  const [cardPosOverride, setCardPosOverride] = useState<AssistantPoint | null>(null);
-  const [isEmerging, setIsEmerging] = useState(false);
+  const [cardLayout, setCardLayout] = useState<FloatingLayout | null>(null);
+  const [motion, setMotion] = useState<AssistantMotion | null>(null);
+  const localBallRef = useRef<HTMLButtonElement>(null);
+  const toggleRef = ballRef ?? localBallRef;
   const [ballPulse, setBallPulse] = useState<'open' | 'close' | null>(null);
-  const [windowRect, setWindowRect] = useState<AssistantRect>(() =>
-    computeWindowRect(
-      initialPrefs.windowRect ?? {
-        x: Math.round((initialViewport.width - ASSISTANT_WINDOW_DEFAULT.width) / 2),
-        y: Math.round((initialViewport.height - ASSISTANT_WINDOW_DEFAULT.height) / 2),
-        width: ASSISTANT_WINDOW_DEFAULT.width,
-        height: ASSISTANT_WINDOW_DEFAULT.height,
-      },
-      initialViewport,
-    ),
-  );
-  const [sidebarWidth, setSidebarWidth] = useState<number>(() =>
-    clampSidebarWidth(
-      initialPrefs.sidebarWidth ?? ASSISTANT_SIDEBAR_DEFAULT,
-      initialViewport.width,
-    ),
+  const [windowLayout, setWindowLayout] = useState<FloatingLayout>(() => ({
+    rect: initialPrefs.windowRect ?? {
+      x: Math.round((initialViewport.width - ASSISTANT_WINDOW_DEFAULT.width) / 2),
+      y: Math.round((initialViewport.height - ASSISTANT_WINDOW_DEFAULT.height) / 2),
+      width: ASSISTANT_WINDOW_DEFAULT.width,
+      height: ASSISTANT_WINDOW_DEFAULT.height,
+    },
+  }));
+  const [preferredSidebarWidth, setSidebarWidth] = useState(
+    initialPrefs.sidebarWidth ?? ASSISTANT_SIDEBAR_DEFAULT,
   );
 
-  const dragStateRef = useRef<{
-    kind: 'ball' | 'card' | 'window' | 'resize' | 'sidebar';
-    pointerId: number;
-    startX: number;
-    startY: number;
-    originX: number;
-    originY: number;
-    originW: number;
-    originH: number;
-    moved: boolean;
-  } | null>(null);
-
+  const dragStateRef = useRef<PointerGesture | null>(null);
   const prefsRef = useRef<StoredPrefs>(initialPrefs);
   const lastBallDragMovedRef = useRef(false);
   const pulseTimerRef = useRef<number | null>(null);
+  const sidebarWidth = clampSidebarWidth(preferredSidebarWidth, viewport.width);
+  const activeCardRect = cardLayout
+    ? clampCardRect(cardLayout.rect, viewport)
+    : computeCardRect(ballPos, viewport, prefsRef.current.cardSize);
+  const windowRect = computeWindowRect(windowLayout.rect, viewport);
+  const mode = isMobile ? mobileMode : desktopMode;
+  const isCollapsed = mode === 'ball';
+  // 收起立即生效；只在退场时保留原布局供动画使用。
+  const retracting =
+    isCollapsed &&
+    motion?.phase === 'close' &&
+    isMobile === (motion.mode === 'half' || motion.mode === 'full');
+  const stateAttr = retracting ? motion.mode : mode;
+  const floatingMode = stateAttr === 'card' || stateAttr === 'window' ? stateAttr : null;
+  const floatingRect = floatingMode === 'card' ? activeCardRect : windowRect;
+  const displayedBall = floatingMode
+    ? computeAttachedBallPosition(floatingRect, viewport)
+    : ballPos;
   const triggerBallPulse = useCallback((kind: 'open' | 'close') => {
     setBallPulse(kind);
     if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
@@ -372,7 +541,7 @@ export function AssistantWindowShell({
         pulseTimerRef.current = null;
         setBallPulse(null);
       },
-      kind === 'open' ? 420 : 280,
+      kind === 'open' ? 420 : 360,
     );
   }, []);
   useEffect(() => {
@@ -380,30 +549,63 @@ export function AssistantWindowShell({
       if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
     };
   }, []);
-  const setDesktopModeAndNotify = useCallback(
-    (next: AssistantDesktopMode) => {
-      setDesktopMode((prev) => {
-        if (prev === 'ball' && next === 'card') {
-          setIsEmerging(true);
-          triggerBallPulse('open');
-        } else if (next !== 'card') {
-          setIsEmerging(false);
-        }
-        return next;
-      });
-      onModeChange?.(next);
-    },
-    [onModeChange, triggerBallPulse],
+  const centerX = displayedBall.x + ASSISTANT_BALL_SIZE / 2;
+  const centerY = displayedBall.y + ASSISTANT_BALL_SIZE / 2;
+  const flow = floatingMode ? computeAssistantBallFlow(displayedBall, floatingRect) : null;
+  const { panelRef, flowRef } = useAssistantWindowMotion(
+    motion,
+    setMotion,
+    { x: centerX, y: centerY },
+    flow,
   );
-  const setMobileModeAndNotify = useCallback(
-    (next: AssistantMobileMode) => {
-      setMobileMode((prev) => {
-        if (prev === 'ball' && next === 'half') triggerBallPulse('open');
-        return next;
-      });
+  const wasCollapsed = useRef(true);
+  useLayoutEffect(() => {
+    if (isCollapsed && !wasCollapsed.current) toggleRef.current?.focus({ preventScroll: true });
+    wasCollapsed.current = isCollapsed;
+  }, [isCollapsed, toggleRef]);
+
+  const changeMode = useCallback(
+    (requested: AssistantDesktopMode | AssistantMobileMode) => {
+      dragStateRef.current = null;
+      const next = retracting && requested !== 'ball' ? motion.mode : requested;
+      if (next === mode) return;
+      if (isCollapsed || next === 'ball') {
+        const phase = isCollapsed ? 'open' : 'close';
+        const surface = next === 'ball' ? mode : next;
+        if (
+          next === 'ball' &&
+          floatingMode &&
+          (displayedBall.x !== ballPos.x || displayedBall.y !== ballPos.y)
+        ) {
+          // 视口边缘可能触发重新停靠，退场时保持正在显示的卡片和球的位置。
+          if (floatingMode === 'card') setCardLayout({ rect: floatingRect });
+          setBallPos(displayedBall);
+        }
+        if (
+          surface !== 'ball' &&
+          !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+        ) {
+          setMotion({ phase, mode: surface });
+          triggerBallPulse(phase);
+        } else setMotion(null);
+      } else setMotion(null);
+      if (next === 'half' || next === 'full' || (next === 'ball' && isMobile)) setMobileMode(next);
+      else setDesktopMode(next);
       onModeChange?.(next);
     },
-    [onModeChange, triggerBallPulse],
+    [
+      mode,
+      isMobile,
+      isCollapsed,
+      retracting,
+      motion,
+      floatingMode,
+      displayedBall,
+      ballPos,
+      floatingRect,
+      onModeChange,
+      triggerBallPulse,
+    ],
   );
 
   useEffect(() => {
@@ -413,22 +615,10 @@ export function AssistantWindowShell({
   useEffect(() => {
     const handleResize = () => {
       const next = currentViewport();
+      dragStateRef.current = null;
+      setMotion(null);
       setViewport(next);
-      setBallPos((prev) => {
-        const clamped = clampBallPosition(prev, next);
-        setCardPosOverride((prevCard) => {
-          if (!prevCard) return null;
-          const base = computeCardRect(clamped, next);
-          const bounded = clampCardRect(
-            { x: prevCard.x, y: prevCard.y, width: base.width, height: base.height },
-            next,
-          );
-          return { x: bounded.x, y: bounded.y };
-        });
-        return clamped;
-      });
-      setWindowRect((prev) => computeWindowRect(prev, next));
-      setSidebarWidth((prev) => clampSidebarWidth(prev, next.width));
+      setBallPos((prev) => clampBallPosition(prev, next));
     };
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
@@ -441,9 +631,9 @@ export function AssistantWindowShell({
       if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === 'a') {
         event.preventDefault();
         if (isMobile) {
-          if (mobileMode === 'ball') setMobileModeAndNotify('half');
+          if (mobileMode === 'ball') changeMode('half');
         } else if (desktopMode === 'ball') {
-          setDesktopModeAndNotify('card');
+          changeMode('card');
         }
         queueMicrotask(() => onFocusInput?.());
         return;
@@ -461,8 +651,7 @@ export function AssistantWindowShell({
         event.preventDefault();
         event.stopPropagation();
         if (step.kind === 'close_picker') onClosePicker?.();
-        else if (step.kind === 'mobile') setMobileModeAndNotify(step.mode);
-        else setDesktopModeAndNotify(step.mode);
+        else changeMode(step.mode);
       }
     };
     window.addEventListener('keydown', handleKeyDown, true);
@@ -475,181 +664,168 @@ export function AssistantWindowShell({
     onClosePicker,
     onFocusInput,
     previousFloatingMode,
-    setDesktopModeAndNotify,
-    setMobileModeAndNotify,
+    changeMode,
   ]);
 
+  const beginGesture = (event: ReactPointerEvent<HTMLElement>, target: GestureTarget) => {
+    if (event.button !== 0 || dragStateRef.current) return;
+    dragStateRef.current = {
+      target,
+      pointerId: event.pointerId,
+      start: { x: event.clientX, y: event.clientY },
+      offset: { x: 0, y: 0 },
+      moved: false,
+    };
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+  };
+
   const handleBallPointerDown = (event: ReactPointerEvent<HTMLButtonElement>) => {
-    dragStateRef.current = {
-      kind: 'ball',
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      originX: ballPos.x,
-      originY: ballPos.y,
-      originW: ASSISTANT_BALL_SIZE,
-      originH: ASSISTANT_BALL_SIZE,
-      moved: false,
-    };
-    event.currentTarget.setPointerCapture?.(event.pointerId);
-  };
-
-  const baseCardRect = computeCardRect(ballPos, viewport);
-  const activeCardRect = cardPosOverride
-    ? clampCardRect(
-        {
-          x: cardPosOverride.x,
-          y: cardPosOverride.y,
-          width: baseCardRect.width,
-          height: baseCardRect.height,
-        },
-        viewport,
-      )
-    : baseCardRect;
-
-  const handleHeaderDragStart = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (isMobile || (desktopMode !== 'card' && desktopMode !== 'window')) return;
-    if ((event.target as Element).closest('button')) return;
-    if (desktopMode === 'card') {
-      setIsEmerging(false);
-      dragStateRef.current = {
-        kind: 'card',
-        pointerId: event.pointerId,
-        startX: event.clientX,
-        startY: event.clientY,
-        originX: activeCardRect.x,
-        originY: activeCardRect.y,
-        originW: activeCardRect.width,
-        originH: activeCardRect.height,
-        moved: false,
-      };
+    if (floatingMode && !isCollapsed) {
+      beginGesture(event, {
+        kind: floatingMode,
+        rect: floatingRect,
+        ball: displayedBall,
+        fromBall: true,
+      });
     } else {
-      dragStateRef.current = {
-        kind: 'window',
-        pointerId: event.pointerId,
-        startX: event.clientX,
-        startY: event.clientY,
-        originX: windowRect.x,
-        originY: windowRect.y,
-        originW: windowRect.width,
-        originH: windowRect.height,
-        moved: false,
-      };
+      beginGesture(event, { kind: 'ball', position: displayedBall });
     }
-    event.currentTarget.setPointerCapture?.(event.pointerId);
   };
 
-  const handleWindowResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
+  const handleHeaderDragStart = (event: ReactPointerEvent<HTMLElement>) => {
+    if (!floatingMode || (event.target as Element).closest('button, input, select, textarea, a'))
+      return;
+    beginGesture(event, { kind: floatingMode, rect: floatingRect, ball: displayedBall });
+  };
+
+  const handlePanelResizeStart = (event: ReactPointerEvent<HTMLDivElement>, edge: ResizeEdge) => {
+    if (!floatingMode) return;
     event.stopPropagation();
-    dragStateRef.current = {
-      kind: 'resize',
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      originX: windowRect.x,
-      originY: windowRect.y,
-      originW: windowRect.width,
-      originH: windowRect.height,
-      moved: false,
-    };
-    event.currentTarget.setPointerCapture?.(event.pointerId);
+    beginGesture(event, { kind: floatingMode, rect: floatingRect, ball: displayedBall, edge });
   };
 
   const handleSidebarResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.stopPropagation();
-    dragStateRef.current = {
-      kind: 'sidebar',
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      originX: 0,
-      originY: 0,
-      originW: sidebarWidth,
-      originH: 0,
-      moved: false,
-    };
-    event.currentTarget.setPointerCapture?.(event.pointerId);
+    beginGesture(event, { kind: 'sidebar', width: sidebarWidth });
+  };
+
+  const rememberGeometry = useCallback(
+    (patch: StoredPrefs, ball?: AssistantPoint) => {
+      if (ball) {
+        setBallPos(ball);
+        const { ballEdge: _legacyEdge, ...prefs } = prefsRef.current;
+        prefsRef.current = {
+          ...prefs,
+          ballXRatio: ball.x / Math.max(1, viewport.width - ASSISTANT_BALL_SIZE),
+          ballYRatio: ball.y / Math.max(1, viewport.height - ASSISTANT_BALL_SIZE),
+        };
+      }
+      prefsRef.current = { ...prefsRef.current, ...patch };
+      writeStoredPrefs(prefsRef.current);
+    },
+    [viewport],
+  );
+
+  const applyFloatingGesture = useCallback(
+    (target: FloatingGestureTarget, offset: AssistantPoint, done: boolean) => {
+      const original = target.rect;
+      const rect = target.edge
+        ? resizeAssistantRect(original, target.edge, offset, viewport, target.kind)
+        : constrainFloatingRect(
+            { ...original, x: original.x + offset.x, y: original.y + offset.y },
+            viewport,
+            target.kind,
+          );
+      if (target.kind === 'card') setCardLayout({ rect });
+      else setWindowLayout({ rect });
+      if (done) {
+        const prefs =
+          target.kind === 'card'
+            ? { cardSize: { width: rect.width, height: rect.height } }
+            : { windowRect: rect };
+        rememberGeometry(prefs, computeAttachedBallPosition(rect, viewport));
+      }
+    },
+    [rememberGeometry, viewport],
+  );
+
+  const handlePanelResizeKeyDown = (
+    event: ReactKeyboardEvent<HTMLDivElement>,
+    edge: ResizeEdge,
+  ) => {
+    if (!floatingMode || isImeKeyboardEvent(event.nativeEvent)) return;
+    const horizontal = edge === 'w' || edge === 'e';
+    const backward = horizontal ? 'ArrowLeft' : 'ArrowUp';
+    const forward = horizontal ? 'ArrowRight' : 'ArrowDown';
+    if (event.key !== backward && event.key !== forward) return;
+    const step = event.shiftKey ? 32 : 8;
+    const delta = event.key === backward ? -step : step;
+    event.preventDefault();
+    event.stopPropagation();
+    setMotion(null);
+    applyFloatingGesture(
+      { kind: floatingMode, rect: floatingRect, ball: displayedBall, edge },
+      horizontal ? { x: delta, y: 0 } : { x: 0, y: delta },
+      true,
+    );
   };
 
   useEffect(() => {
-    const onMove = (event: PointerEvent) => {
-      const drag = dragStateRef.current;
-      if (!drag || drag.pointerId !== event.pointerId) return;
-      const dx = event.clientX - drag.startX;
-      const dy = event.clientY - drag.startY;
-      if (Math.hypot(dx, dy) > DRAG_CLICK_THRESHOLD_PX) drag.moved = true;
-
-      if (drag.kind === 'ball') {
-        setBallPos(clampBallPosition({ x: drag.originX + dx, y: drag.originY + dy }, viewport));
-      } else if (drag.kind === 'card') {
-        const clamped = clampCardRect(
-          {
-            x: drag.originX + dx,
-            y: drag.originY + dy,
-            width: drag.originW,
-            height: drag.originH,
-          },
+    let frame: number | null = null;
+    const applyGesture = ({ target, offset }: PointerGesture, done: boolean) => {
+      if (target.kind === 'ball') {
+        const nextBall = clampBallPosition(
+          { x: target.position.x + offset.x, y: target.position.y + offset.y },
           viewport,
         );
-        setCardPosOverride({ x: clamped.x, y: clamped.y });
-      } else if (drag.kind === 'window') {
-        setWindowRect(
-          computeWindowRect(
-            {
-              x: drag.originX + dx,
-              y: drag.originY + dy,
-              width: drag.originW,
-              height: drag.originH,
-            },
-            viewport,
-          ),
-        );
-      } else if (drag.kind === 'resize') {
-        setWindowRect(
-          computeWindowRect(
-            {
-              x: drag.originX,
-              y: drag.originY,
-              width: drag.originW + dx,
-              height: drag.originH + dy,
-            },
-            viewport,
-          ),
-        );
-      } else if (drag.kind === 'sidebar') {
-        setSidebarWidth(clampSidebarWidth(drag.originW - dx, viewport.width));
+        setBallPos(nextBall);
+        if (done) {
+          setCardLayout(null);
+          rememberGeometry({}, nextBall);
+        }
+        return;
+      }
+      if (target.kind === 'sidebar') {
+        const width = clampSidebarWidth(target.width - offset.x, viewport.width);
+        setSidebarWidth(width);
+        if (done) rememberGeometry({ sidebarWidth: width });
+        return;
+      }
+      applyFloatingGesture(target, offset, done);
+    };
+    const trackPointer = (gesture: PointerGesture, event: PointerEvent) => {
+      gesture.offset = { x: event.clientX - gesture.start.x, y: event.clientY - gesture.start.y };
+      if (Math.hypot(gesture.offset.x, gesture.offset.y) > DRAG_CLICK_THRESHOLD_PX) {
+        gesture.moved = true;
       }
     };
-
+    const onMove = (event: PointerEvent) => {
+      const gesture = dragStateRef.current;
+      if (!gesture || gesture.pointerId !== event.pointerId) return;
+      trackPointer(gesture, event);
+      if (!gesture.moved || frame !== null) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = null;
+        if (dragStateRef.current === gesture) {
+          setMotion(null);
+          applyGesture(gesture, false);
+        }
+      });
+    };
     const onUp = (event: PointerEvent) => {
-      const drag = dragStateRef.current;
-      if (!drag || drag.pointerId !== event.pointerId) return;
+      const gesture = dragStateRef.current;
+      if (!gesture || gesture.pointerId !== event.pointerId) return;
       dragStateRef.current = null;
-      if (drag.kind === 'ball') {
-        lastBallDragMovedRef.current = drag.moved;
-        const dx = event.clientX - drag.startX;
-        const dy = event.clientY - drag.startY;
-        const nextPos = clampBallPosition({ x: drag.originX + dx, y: drag.originY + dy }, viewport);
-        setBallPos(nextPos);
-        if (drag.moved) setCardPosOverride(null);
-        const { ballEdge: _legacyEdge, ...restPrefs } = prefsRef.current;
-        const nextPrefs: StoredPrefs = {
-          ...restPrefs,
-          ballXRatio: nextPos.x / Math.max(1, viewport.width - ASSISTANT_BALL_SIZE),
-          ballYRatio: nextPos.y / Math.max(1, viewport.height - ASSISTANT_BALL_SIZE),
-        };
-        prefsRef.current = nextPrefs;
-        writeStoredPrefs(nextPrefs);
-      } else if (drag.kind === 'card') {
-        // 小卡位置已通过 cardPosOverride 实时更新
-      } else if (drag.kind === 'window' || drag.kind === 'resize') {
-        const nextPrefs: StoredPrefs = { ...prefsRef.current, windowRect };
-        prefsRef.current = nextPrefs;
-        writeStoredPrefs(nextPrefs);
-      } else if (drag.kind === 'sidebar') {
-        const nextPrefs: StoredPrefs = { ...prefsRef.current, sidebarWidth };
-        prefsRef.current = nextPrefs;
-        writeStoredPrefs(nextPrefs);
+      if (frame !== null) window.cancelAnimationFrame(frame);
+      frame = null;
+      if (event.type !== 'pointercancel') trackPointer(gesture, event);
+      const { target } = gesture;
+      if (target.kind === 'ball' || (target.kind !== 'sidebar' && target.fromBall)) {
+        lastBallDragMovedRef.current = gesture.moved;
+      }
+      if (gesture.moved) {
+        setMotion(null);
+        applyGesture(gesture, true);
       }
     };
 
@@ -657,13 +833,12 @@ export function AssistantWindowShell({
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
     return () => {
+      if (frame !== null) window.cancelAnimationFrame(frame);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
     };
-  }, [sidebarWidth, viewport, windowRect]);
-
-  const isCollapsed = isMobile ? mobileMode === 'ball' : desktopMode === 'ball';
+  }, [applyFloatingGesture, rememberGeometry, viewport]);
 
   const handleBallClick = () => {
     if (lastBallDragMovedRef.current) {
@@ -671,67 +846,41 @@ export function AssistantWindowShell({
       return;
     }
     if (isCollapsed) {
-      if (isMobile) {
-        setMobileModeAndNotify('half');
-      } else {
-        setDesktopModeAndNotify('card');
-      }
+      changeMode(isMobile ? 'half' : 'card');
       queueMicrotask(() => onFocusInput?.());
-      return;
-    }
-    triggerBallPulse('close');
-    if (isMobile) {
-      setMobileModeAndNotify('ball');
-    } else {
-      setDesktopModeAndNotify('ball');
-    }
+    } else changeMode('ball');
   };
 
   const toggleSidebar = () => {
     if (desktopMode === 'sidebar') {
-      setDesktopModeAndNotify(previousFloatingMode);
+      changeMode(previousFloatingMode);
     } else {
       if (desktopMode !== 'ball') setPreviousFloatingMode(desktopMode);
-      setDesktopModeAndNotify('sidebar');
+      changeMode('sidebar');
     }
   };
 
-  const handleTitleBarDoubleClick = () => {
-    if (isMobile) return;
+  const handleTitleBarDoubleClick = (event: ReactMouseEvent<HTMLElement>) => {
+    if (isMobile || (event.target as Element).closest('button, input, select, textarea, a')) return;
     const next = resolveTitleBarDoubleClick(desktopMode);
-    if (next) setDesktopModeAndNotify(next);
+    if (next) changeMode(next);
   };
 
-  const showBall =
-    isCollapsed ||
-    (!isMobile && (desktopMode === 'card' || desktopMode === 'window')) ||
-    (isMobile && mobileMode === 'half');
+  const showBall = isCollapsed || Boolean(floatingMode);
 
-  const originX = Math.round(ballPos.x + ASSISTANT_BALL_SIZE / 2 - activeCardRect.x);
-  const originY = Math.round(ballPos.y + ASSISTANT_BALL_SIZE / 2 - activeCardRect.y);
-  const activeStyle: CSSProperties | undefined = isMobile
-    ? undefined
-    : desktopMode === 'card'
-      ? ({
-          left: `${activeCardRect.x}px`,
-          top: `${activeCardRect.y}px`,
-          width: `${activeCardRect.width}px`,
-          height: `${activeCardRect.height}px`,
-          '--assistant-origin-x': `${originX}px`,
-          '--assistant-origin-y': `${originY}px`,
-        } as CSSProperties)
-      : desktopMode === 'window'
-        ? {
-            left: `${windowRect.x}px`,
-            top: `${windowRect.y}px`,
-            width: `${windowRect.width}px`,
-            height: `${windowRect.height}px`,
-          }
-        : desktopMode === 'sidebar'
-          ? { width: `${sidebarWidth}px` }
-          : undefined;
+  const activeStyle: CSSProperties | undefined = floatingMode
+    ? ({
+        left: floatingRect.x,
+        top: floatingRect.y,
+        width: floatingRect.width,
+        height: floatingRect.height,
+        '--assistant-origin-x': centerX - floatingRect.x + 'px',
+        '--assistant-origin-y': centerY - floatingRect.y + 'px',
+      } as CSSProperties)
+    : stateAttr === 'sidebar'
+      ? { width: sidebarWidth }
+      : undefined;
 
-  const stateAttr = isMobile ? mobileMode : desktopMode;
   const ballClassName = [
     'canvas-assistant-ball',
     isStreaming ? 'is-streaming' : '',
@@ -745,14 +894,40 @@ export function AssistantWindowShell({
 
   return (
     <>
+      {flow ? (
+        <span
+          ref={flowRef}
+          className="canvas-assistant-ball-flow"
+          data-motion={motion?.phase}
+          data-active={isStreaming || dropActive || Boolean(dragStateRef.current?.moved)}
+          aria-hidden="true"
+          style={{
+            left: flow.start.x,
+            top: flow.start.y - flow.spread / 2,
+            width: flow.length,
+            height: flow.spread,
+            transform: flow.transform,
+          }}
+        >
+          <svg viewBox="0 0 100 100" preserveAspectRatio="none" focusable="false">
+            <path pathLength="100" d="M0 46 C36 44 62 7 100 4" />
+            <path pathLength="100" d="M0 48 C42 48 69 17 100 19" />
+            <path pathLength="100" d="M0 49 C50 48 74 31 100 33" />
+            <path pathLength="100" d="M0 50 Q48 49 100 51" />
+            <path pathLength="100" d="M0 51 C43 52 65 68 100 67" />
+            <path pathLength="100" d="M0 52 C34 52 60 81 100 82" />
+            <path pathLength="100" d="M0 54 C36 56 62 93 100 96" />
+          </svg>
+        </span>
+      ) : null}
       {showBall ? (
         <button
-          ref={ballRef}
+          ref={toggleRef}
           type="button"
           className={ballClassName}
           style={{
-            left: `${ballPos.x}px`,
-            top: `${ballPos.y}px`,
+            left: `${displayedBall.x}px`,
+            top: `${displayedBall.y}px`,
             width: `${ASSISTANT_BALL_SIZE}px`,
             height: `${ASSISTANT_BALL_SIZE}px`,
           }}
@@ -785,20 +960,19 @@ export function AssistantWindowShell({
         </button>
       ) : null}
 
-      {!isCollapsed ? (
+      {stateAttr !== 'ball' ? (
         <section
-          className={`canvas-assistant-panel is-${stateAttr}${isMobile ? ' is-mobile' : ''}${dropActive ? ' is-drop-active' : ''}${!isMobile && desktopMode === 'card' && isEmerging ? ' is-emerging' : ''}`}
+          ref={panelRef}
+          className={`canvas-assistant-panel is-${stateAttr}${isMobile ? ' is-mobile' : ''}${dropActive ? ' is-drop-active' : ''}${retracting ? ' is-retracting' : motion?.phase === 'open' ? ' is-emerging' : ''}`}
           style={activeStyle}
           aria-label={title}
           data-assistant-state={stateAttr}
-          data-assistant-drop-zone="true"
-          onAnimationEnd={(event) => {
-            if (event.target === event.currentTarget && isEmerging) {
-              setIsEmerging(false);
-            }
-          }}
+          data-assistant-drop-zone={retracting ? undefined : 'true'}
+          aria-hidden={retracting || undefined}
+          inert={retracting}
         >
-          {!isMobile && desktopMode === 'sidebar' ? (
+          {motion && <span className="canvas-assistant-water-wash" aria-hidden="true" />}
+          {!isMobile && stateAttr === 'sidebar' ? (
             <div
               className="canvas-assistant-sidebar-resizer"
               role="separator"
@@ -827,39 +1001,39 @@ export function AssistantWindowShell({
                   <button
                     type="button"
                     className="canvas-assistant-icon-btn"
-                    aria-label={mobileMode === 'full' ? '切换半屏' : '展开全屏'}
-                    onClick={() => setMobileModeAndNotify(mobileMode === 'full' ? 'half' : 'full')}
+                    aria-label={stateAttr === 'full' ? '切换半屏' : '展开全屏'}
+                    onClick={() => changeMode(stateAttr === 'full' ? 'half' : 'full')}
                   >
-                    {mobileMode === 'full' ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+                    {stateAttr === 'full' ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
                   </button>
                   <button
                     type="button"
                     className="canvas-assistant-icon-btn"
                     aria-label="返回画布"
-                    onClick={() => setMobileModeAndNotify('ball')}
+                    onClick={() => changeMode('ball')}
                   >
                     <X size={15} />
                   </button>
                 </>
               ) : (
                 <>
-                  {desktopMode === 'card' ? (
+                  {stateAttr === 'card' ? (
                     <button
                       type="button"
                       className="canvas-assistant-icon-btn"
                       aria-label="放大为大窗"
-                      onClick={() => setDesktopModeAndNotify('window')}
+                      onClick={() => changeMode('window')}
                     >
                       <Maximize2 size={14} />
                     </button>
                   ) : null}
-                  {desktopMode === 'window' ? (
+                  {stateAttr === 'window' ? (
                     <>
                       <button
                         type="button"
                         className="canvas-assistant-icon-btn"
                         aria-label="退回小卡"
-                        onClick={() => setDesktopModeAndNotify('card')}
+                        onClick={() => changeMode('card')}
                       >
                         <Minus size={14} />
                       </button>
@@ -867,27 +1041,27 @@ export function AssistantWindowShell({
                         type="button"
                         className="canvas-assistant-icon-btn"
                         aria-label="最大化助手窗口"
-                        onClick={() => setDesktopModeAndNotify('maximized')}
+                        onClick={() => changeMode('maximized')}
                       >
                         <Maximize2 size={14} />
                       </button>
                     </>
                   ) : null}
-                  {desktopMode === 'maximized' ? (
+                  {stateAttr === 'maximized' ? (
                     <button
                       type="button"
                       className="canvas-assistant-icon-btn"
                       aria-label="还原大窗"
-                      onClick={() => setDesktopModeAndNotify('window')}
+                      onClick={() => changeMode('window')}
                     >
                       <Square size={13} />
                     </button>
                   ) : null}
                   <button
                     type="button"
-                    className={`canvas-assistant-icon-btn${desktopMode === 'sidebar' ? ' is-active' : ''}`}
-                    aria-label={desktopMode === 'sidebar' ? '取消固定侧栏' : '固定为侧栏'}
-                    aria-pressed={desktopMode === 'sidebar'}
+                    className={`canvas-assistant-icon-btn${stateAttr === 'sidebar' ? ' is-active' : ''}`}
+                    aria-label={stateAttr === 'sidebar' ? '取消固定侧栏' : '固定为侧栏'}
+                    aria-pressed={stateAttr === 'sidebar'}
                     onClick={toggleSidebar}
                   >
                     <PanelRight size={14} />
@@ -896,7 +1070,7 @@ export function AssistantWindowShell({
                     type="button"
                     className="canvas-assistant-icon-btn"
                     aria-label="收起为悬浮球"
-                    onClick={() => setDesktopModeAndNotify('ball')}
+                    onClick={() => changeMode('ball')}
                   >
                     <X size={15} />
                   </button>
@@ -907,13 +1081,36 @@ export function AssistantWindowShell({
 
           <div className="canvas-assistant-body">{children}</div>
 
-          {!isMobile && desktopMode === 'window' ? (
-            <div
-              className="canvas-assistant-resize-handle"
-              aria-label="缩放助手窗口"
-              onPointerDown={handleWindowResizeStart}
-            />
-          ) : null}
+          {floatingMode
+            ? resizeEdges.map((edge) => {
+                const label = resizeEdgeLabels[edge];
+                const vertical = edge === 'w' || edge === 'e';
+                const limits = panelSizeLimits(floatingMode, viewport);
+                const accessibility = label
+                  ? {
+                      role: 'separator',
+                      tabIndex: 0,
+                      'aria-label': `调整助手窗口${label}`,
+                      'aria-orientation': vertical
+                        ? ('vertical' as const)
+                        : ('horizontal' as const),
+                      'aria-valuenow': vertical ? floatingRect.width : floatingRect.height,
+                      'aria-valuemin': vertical ? limits.minWidth : limits.minHeight,
+                      'aria-valuemax': vertical ? limits.maxWidth : limits.maxHeight,
+                    }
+                  : { 'aria-hidden': true };
+                return (
+                  <div
+                    key={edge}
+                    className="canvas-assistant-resize-handle"
+                    data-assistant-resize-edge={edge}
+                    {...accessibility}
+                    onPointerDown={(event) => handlePanelResizeStart(event, edge)}
+                    onKeyDown={(event) => handlePanelResizeKeyDown(event, edge)}
+                  />
+                );
+              })
+            : null}
         </section>
       ) : null}
     </>

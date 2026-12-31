@@ -241,6 +241,43 @@ export async function downloadNodeAsset(
             triggerBrowserDownloadUrl(resolved, filename);
             return;
           }
+          // attachment 授权已经返回外部签名地址时直接读取该地址，避免随后回退到
+          // fetchNodeAssetDownload 再次申请 access-url。外部地址只带匿名请求，不带站点凭据。
+          if (
+            resolvedUrl &&
+            (resolvedUrl.protocol === 'http:' || resolvedUrl.protocol === 'https:') &&
+            !resolvedUrl.username &&
+            !resolvedUrl.password &&
+            !isApiOriginUrl(resolved, API_BASE_URL, window.location.href)
+          ) {
+            try {
+              const direct = await fetch(resolved, {
+                cache: 'no-store',
+                credentials: 'omit',
+                redirect: 'error',
+                referrerPolicy: 'no-referrer',
+                signal,
+              });
+              if (!direct.ok) throw new Error(`下载失败（${direct.status}）`);
+              const blob = await direct.blob();
+              signal?.throwIfAborted();
+              if (blob.size === 0) throw new Error('下载内容为空，请重试');
+              const responseMime = blob.type.split(';')[0].trim().toLowerCase();
+              downloadProjectExport({
+                blob,
+                filename: filenameFromContentDisposition(
+                  direct.headers.get('content-disposition'),
+                  filename,
+                ),
+                ...(node ? { node } : {}),
+                ...(!responseMime ? { mimeType: asset.mimeType } : {}),
+              });
+              return;
+            } catch (error) {
+              if (signal?.aborted) throw error;
+              // 外部签名地址可能已过期，继续走固定版本 API 回退流程。
+            }
+          }
         }
       }
     }

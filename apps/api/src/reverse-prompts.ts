@@ -169,7 +169,12 @@ export function isReversePromptRun(
 }
 
 /** 返回独立分析及冻结的模型／凭据标识；不返回密钥、凭据版本、授权快照或请求正文。 */
-export function publicReversePromptAnalysis(run: RunRecord) {
+import { formatRunErrorForViewer } from './run-error-visibility';
+
+export function publicReversePromptAnalysis(
+  run: RunRecord,
+  options: { detailedError?: boolean } = {},
+) {
   const source = run.snapshot.reversePrompt!;
   const credentialId =
     run.snapshot.nodeCredentialReferences?.[run.snapshot.targetNodeId]?.credentialId ??
@@ -201,7 +206,7 @@ export function publicReversePromptAnalysis(run: RunRecord) {
     ...(credentialId ? { credentialId } : {}),
     ...(result && status === 'succeeded' ? result : {}),
     ...(run.error
-      ? { error: run.error }
+      ? { error: formatRunErrorForViewer(run.error, Boolean(options.detailedError)) }
       : status === 'failed' && !result
         ? { error: '反推任务未返回有效的详细提示词和整体摘要' }
         : {}),

@@ -1076,12 +1076,16 @@ function isNodeRunning(status: RunStatus | undefined): boolean {
 /** 只有切入和切出编辑器的节点需要刷新内容，其他节点复用原有子树。 */
 export function AssetNode(props: NodeProps<AssetFlowNode>) {
   const editorId = useContext(NodeQuickEditorIdContext);
-  return <AssetNodeContent {...props} editing={editorId === props.id} />;
+  // 断点变化需要穿透节点内容的 memo。否则 React Flow 复用节点实例时，
+  // 桌面/移动切换会继续显示旧的操作入口。
+  const mobile = useMobileWorkspace();
+  return <AssetNodeContent {...props} editing={editorId === props.id} mobile={mobile} />;
 }
 
 /** 展示节点占位或产物；生成节点的控制栏悬浮在内容上方，不参与尺寸计算。 */
 const AssetNodeContent = memo(function AssetNodeContent({
   editing,
+  mobile,
   id,
   data,
   selected,
@@ -1090,8 +1094,7 @@ const AssetNodeContent = memo(function AssetNodeContent({
   positionAbsoluteY,
   width,
   height,
-}: NodeProps<AssetFlowNode> & { editing: boolean }) {
-  const mobile = useMobileWorkspace();
+}: NodeProps<AssetFlowNode> & { editing: boolean; mobile: boolean }) {
   const setHandleExpanded = useNodeHandleMotion(id);
   const [mobileActionsOpen, setMobileActionsOpen] = useState(false);
   const largeCanvas = useContext(CanvasPerformanceContext);

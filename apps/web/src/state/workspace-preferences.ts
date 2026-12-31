@@ -32,7 +32,7 @@ export const CANVAS_SHOW_EDGES_KEY = 'multimodal-canvas:show-edges';
 /** 用户显式固定/收起的资源栏状态；只有抽屉版本标记有效时才恢复旧布尔值。 */
 export const RESOURCE_PANEL_COLLAPSED_KEY = 'multimodal-canvas:resource-panel-collapsed';
 export const RESOURCE_PANEL_DOCKED_KEY = 'multimodal-canvas:resource-panel-docked';
-/** 区分旧版默认展开和新版主动固定，未标记的浏览器统一启用紧凑抽屉。 */
+/** 区分旧版抽屉布局和窄侧栏布局，未标记的浏览器统一启用窄侧栏。 */
 export const RESOURCE_PANEL_DRAWER_VERSION_KEY = 'multimodal-canvas:resource-panel-drawer-version';
 export const IMAGE_EDIT_SOURCE_CARD_KEY = 'multimodal-canvas:image-edit-source-card';
 /** 仅用于删除已退役偏好，不恢复或写入自动生成状态。 */
@@ -104,7 +104,7 @@ export const workspacePreferenceDefaults: PreferenceValues = {
   canvasEdgeEffectMode: 'focus',
   canvasShowEdges: true,
   isResourcePanelCollapsed: true,
-  isResourcePanelDocked: false,
+  isResourcePanelDocked: true,
   showImageEditSourceCard: true,
   defaultGenerationCount: DEFAULT_GENERATION_COUNT,
   autoFocusNewNodes: true,
@@ -218,8 +218,8 @@ function parsePreferences(storage: Storage): PreferenceValues | null {
       ? (rawEffectMode as CanvasEdgeEffectMode)
       : workspacePreferenceDefaults.canvasEdgeEffectMode,
     canvasShowEdges: rawShowEdges !== 'false',
-    isResourcePanelCollapsed: drawerVersion !== '1' || rawCollapsed !== 'false',
-    isResourcePanelDocked: rawDocked === 'true',
+    isResourcePanelCollapsed: drawerVersion === '2' ? rawCollapsed !== 'false' : true,
+    isResourcePanelDocked: drawerVersion === '2' ? rawDocked !== 'false' : true,
     showImageEditSourceCard: rawSourceCard !== 'false',
     defaultGenerationCount: isValidGenerationCount(Number(rawGenerationCount))
       ? Number(rawGenerationCount)
@@ -258,7 +258,7 @@ const preferenceStorage: StateStorage = {
       storage.removeItem(CANVAS_EDGE_STYLE_KEY);
       storage.setItem(RESOURCE_PANEL_COLLAPSED_KEY, String(state.isResourcePanelCollapsed));
       storage.setItem(RESOURCE_PANEL_DOCKED_KEY, String(state.isResourcePanelDocked));
-      storage.setItem(RESOURCE_PANEL_DRAWER_VERSION_KEY, '1');
+      storage.setItem(RESOURCE_PANEL_DRAWER_VERSION_KEY, '2');
       storage.setItem(IMAGE_EDIT_SOURCE_CARD_KEY, String(state.showImageEditSourceCard));
       storage.removeItem(AUTO_REVERSE_PROMPT_KEY);
       storage.setItem(DEFAULT_GENERATION_COUNT_KEY, String(state.defaultGenerationCount));

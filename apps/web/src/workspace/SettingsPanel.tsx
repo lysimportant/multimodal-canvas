@@ -225,7 +225,6 @@ function CustomApiSection() {
     if (!entry.baseUrl.trim() || !entry.apiKey.trim()) return;
     setTestingKeys((prev) => new Set([...prev, mediaType]));
     try {
-      const { fetchCustomGroupModels } = await import('../query/models');
       const models = await fetchCustomGroupModels({
         mediaType,
         baseUrl: entry.baseUrl,

@@ -32,19 +32,27 @@ import {
   WorkspacePage,
 } from './pages';
 import { AuthenticationPage } from './authentication/AuthenticationPage';
-import { SettingsPanel } from './workspace/SettingsPanel';
 import { RouteLoading } from './startup/RouteFallback';
 import { SessionLoading } from './startup/SessionLoading';
 import { getCustomApiVisibleForUsers } from './state/workspace-preferences';
 
-const WorkspaceApp = lazy(() =>
-  import('./CanvasApplication').then((module) => ({ default: module.WorkspaceApp })),
-);
+let canvasModule: Promise<typeof import('./CanvasApplication')> | undefined;
+function loadCanvas() {
+  return (canvasModule ??= import('./CanvasApplication').catch((error: unknown) => {
+    // 预取失败后，允许进入项目时重新加载。
+    canvasModule = undefined;
+    throw error;
+  }));
+}
+const WorkspaceApp = lazy(() => loadCanvas().then((module) => ({ default: module.WorkspaceApp })));
 const ProjectCreateDialog = lazy(() =>
-  import('./CanvasApplication').then((module) => ({ default: module.ProjectCreateDialog })),
+  loadCanvas().then((module) => ({ default: module.ProjectCreateDialog })),
 );
 const ManagementPage = lazy(() =>
   import('./management').then((module) => ({ default: module.ManagementPage })),
+);
+const SettingsPanel = lazy(() =>
+  import('./workspace/SettingsPanel').then((module) => ({ default: module.SettingsPanel })),
 );
 
 /** 登录页可恢复的业务意图，只打开新建表单，不自动提交项目或生成请求。 */
@@ -371,14 +379,16 @@ function RoutedApplication({ route, authUser, onRequestLogin, onLoggedOut }: Rou
         onRetry={() => void projectQuery.refetch()}
       >
         {!settingsError && (!hasProjectContext || projectQuery.data) ? (
-          <SettingsPanel
-            presentation="page"
-            projectId={route.projectId ?? null}
-            projectName={projectQuery.data?.name ?? '平台全局'}
-            onClose={() => navigate(appPaths.workspace)}
-            onNotice={setPageNotice}
-            isAdmin={authUser?.role === 'admin' || getCustomApiVisibleForUsers()}
-          />
+          <Suspense fallback={<SessionLoading />}>
+            <SettingsPanel
+              presentation="page"
+              projectId={route.projectId ?? null}
+              projectName={projectQuery.data?.name ?? '平台全局'}
+              onClose={() => navigate(appPaths.workspace)}
+              onNotice={setPageNotice}
+              isAdmin={authUser?.role === 'admin' || getCustomApiVisibleForUsers()}
+            />
+          </Suspense>
         ) : null}
       </SettingsPage>
     );
@@ -441,6 +451,12 @@ function RoutedApplication({ route, authUser, onRequestLogin, onLoggedOut }: Rou
 
 export function AppRouteShell(props: RouteShellProps) {
   const { route, authUser } = props;
+  useEffect(() => {
+    // 登录恢复后与项目查询并行下载，模块加载失败仍由实际挂载时的路由边界处理。
+    if (authUser && (route.id === 'project' || route.id === 'home')) {
+      void loadCanvas().catch(() => {});
+    }
+  }, [authUser, route.id]);
   if (route.id === 'authentication') return <AuthenticationPage authUser={authUser} />;
   if (route.id === 'home') {
     return authUser ? (

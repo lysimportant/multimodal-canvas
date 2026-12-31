@@ -131,7 +131,6 @@ describe('Provider 素材公网预检', () => {
     { status: 404, message: '所选冻结版本' },
     { status: 410, message: '所选冻结版本' },
     { status: 302, message: '发生跳转' },
-    { status: 429, message: 'HTTP 429' },
     { status: 500, message: 'HTTP 500' },
   ])('拒绝 HTTP $status，诊断不包含响应正文或跳转地址', async ({ status, message }) => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
@@ -148,6 +147,52 @@ describe('Provider 素材公网预检', () => {
     expect(error.message).toContain('本次未提交生成请求');
     expect(error.message).not.toMatch(/synthetic-secret|another-secret|secret body|https:/);
     expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it('HTTP 429 按 Retry-After 退避重试并在后续 206 时通过', async () => {
+    const sleep = vi.fn<(ms: number) => Promise<void>>().mockResolvedValue(undefined);
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response('rate limited', { status: 429, headers: { 'retry-after': '2' } }),
+      )
+      .mockResolvedValueOnce(
+        new Response('x', {
+          status: 206,
+          headers: {
+            'content-type': 'image/png',
+            'content-length': '1',
+            'content-range': 'bytes 0-0/10',
+          },
+        }),
+      );
+    await expect(
+      createProviderAssetPreflight(fetchImpl, { sleep })(signedUrl, 'image'),
+    ).resolves.toBeUndefined();
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(sleep).toHaveBeenCalledWith(2000);
+  });
+
+  it('持续 HTTP 429 最多尝试 3 次后抛出不含敏感信息的错误', async () => {
+    const sleep = vi.fn<(ms: number) => Promise<void>>().mockResolvedValue(undefined);
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(
+      async () =>
+        new Response(`secret body ${signedUrl}`, {
+          status: 429,
+          headers: { 'retry-after': '60' },
+        }),
+    );
+    const error = await createProviderAssetPreflight(fetchImpl, { sleep })(
+      signedUrl,
+      'image',
+    ).catch((err) => err);
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toBe(
+      '参考素材公网可读性预检失败：素材服务返回 HTTP 429；本次未提交生成请求。',
+    );
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(sleep).toHaveBeenCalledTimes(2);
+    expect(sleep).toHaveBeenCalledWith(5000);
   });
 
   it.each([

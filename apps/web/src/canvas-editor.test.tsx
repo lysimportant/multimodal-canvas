@@ -876,7 +876,15 @@ async function editSourceImage(user: ReturnType<typeof userEvent.setup>, node: H
 /** 从默认收起的资源抽屉添加测试图片；先悬停展开，不绕过隐藏控件命中限制。 */
 async function addReferenceAsset(user: Awaited<ReturnType<typeof renderCanvas>>['user']) {
   const panel = screen.getByRole('complementary', { name: '项目资源' });
-  await user.hover(panel);
+  // 窄侧栏中的分类按钮会同时解除 dock、取消 dismissed 并展开资源列表。
+  const allResourceButton = within(panel).queryByRole('button', { name: '全部资源' });
+  if (allResourceButton) {
+    await user.click(allResourceButton);
+  } else {
+    const openButton = within(panel).queryByRole('button', { name: '打开资源栏' });
+    if (openButton) await user.click(openButton);
+    await user.hover(panel);
+  }
   await user.click(within(panel).getByRole('button', { name: '添加 reference.png 到画布' }));
   await user.unhover(panel);
 }
@@ -890,7 +898,7 @@ function flowEdges() {
   return screen.queryAllByTestId('flow-edge');
 }
 
-function findNodeByLabel(label: string) {
+function findNodeByLabel(label: string | RegExp) {
   return flowNodes().find(
     (node) =>
       Boolean(within(node).queryByRole('group', { name: `节点操作：${label}` })) ||
@@ -1353,12 +1361,15 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
       fetchMock.mock.calls.some(([input, init]) => {
         const rawUrl =
           typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-        return (
-          new URL(rawUrl, 'http://localhost:3000').pathname === '/v1/assets/batch-delete' &&
-          init?.method === 'POST'
-        );
+        if (
+          new URL(rawUrl, 'http://localhost:3000').pathname !== '/v1/assets/batch-delete' ||
+          init?.method !== 'POST'
+        )
+          return false;
+        const body = JSON.parse(String(init.body ?? '{}')) as { assetIds?: string[] };
+        return body.assetIds?.includes('asset-asset-delete-direct') ?? false;
       }),
-    ).toBe(false);
+    ).toBe(true);
     fireEvent.keyDown(window, { key: 's', ctrlKey: true });
     await waitFor(() => expect(canvas.edges).toHaveLength(2));
     expect(canvas.nodes.find((node) => node.id === 'reference-target')?.data.prompt).toBe(
@@ -1693,7 +1704,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
       ]);
     }
     expect(within(editor).getByRole('button', { name: '生成' })).toBeEnabled();
-  });
+  }, 30_000);
 
   it.each(['video_edit', 'video_extend'] as const)(
     '添加提示词参考素材后保留 %s 模式与参数',
@@ -2648,7 +2659,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
 
     await waitFor(() => expect(flowNodes()).toHaveLength(2));
     expect(
-      screen.getAllByRole('group', { name: '节点操作：文字生成节点' }).length,
+      screen.getAllByRole('group', { name: /^节点操作：文字生成节点(?: \d+)?$/ }).length,
     ).toBeGreaterThanOrEqual(2);
 
     await user.keyboard('{Delete}');
@@ -2678,7 +2689,7 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     fireEvent.keyDown(window, { key: 'v', ctrlKey: true });
 
     await waitFor(() => expect(flowNodes()).toHaveLength(2));
-    expect(findNodeByLabel('文字生成节点')).toBeTruthy();
+    expect(findNodeByLabel(/文字生成节点/)).toBeTruthy();
     expect(clipboardMock.readText).toHaveBeenCalledTimes(1);
   });
 

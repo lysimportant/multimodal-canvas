@@ -2,18 +2,21 @@ import { Button, Input, FilePicker, type FilePickerHandle } from '@multimodal-ca
 import { Alert, Button as AntdButton, Checkbox, Modal, Select } from 'antd';
 import { useStore, type StoreApi } from 'zustand';
 import {
-  Archive,
   Clock3,
   LoaderCircle,
   History,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Eye,
+  EyeOff,
+  LayoutGrid,
   PanelLeftClose,
   Pencil,
   Plus,
   RotateCcw,
   Search,
+  Sparkles,
   SquarePlus,
   Upload,
   Trash2,
@@ -35,6 +38,7 @@ import { useImeDraft } from '../ime';
 import { useWorkspacePreferences } from '../state/workspace-preferences';
 import type { ProjectAssetPagination } from '../use-project-assets';
 import type { CanvasUploadProgress } from '../upload-utils';
+import type { CanvasEdgeEffectMode } from './canvas-edge-appearance';
 import { AssetPreview, AssetViewerDialog } from './AssetPreview';
 import { AssetGenerationHistory } from './AssetGenerationHistory';
 import { useMobileWorkspace } from './MobileWorkspacePanel';
@@ -43,7 +47,7 @@ import {
   getAssetRetention,
   useAssetExpiryClock,
 } from './asset-retention';
-import { mediaLabels, type AssetFilter } from './contracts';
+import { mediaIcons, mediaLabels, type AssetFilter } from './contracts';
 import './CompactSelect.css';
 import './ResourcePanel.css';
 
@@ -98,9 +102,13 @@ export const ResourcePanel = memo(function ResourcePanel({
   query,
   projectOnly = false,
   uploadProgress,
-  onToggleArchived,
   onToggleProjectOnly,
   onFilterChange,
+  canvasShowEdges,
+  canvasEdgeEffectMode,
+  onShowEdgesChange,
+  onEdgeEffectModeChange,
+  onOpenSearch,
   onQueryChange,
   onFilesSelected,
   onAssetDragStart,
@@ -130,6 +138,11 @@ export const ResourcePanel = memo(function ResourcePanel({
   onToggleArchived: () => void;
   onToggleProjectOnly?: () => void;
   onFilterChange: (filter: AssetFilter) => void;
+  canvasShowEdges: boolean;
+  canvasEdgeEffectMode: CanvasEdgeEffectMode;
+  onShowEdgesChange: (visible: boolean) => void;
+  onEdgeEffectModeChange: (mode: CanvasEdgeEffectMode) => void;
+  onOpenSearch: () => void;
   onQueryChange: (query: string) => void;
   onFilesSelected: (files: FileList | File[]) => void;
   onAssetDragStart: (event: DragEvent, asset: Asset) => void;
@@ -435,16 +448,6 @@ export const ResourcePanel = memo(function ResourcePanel({
           {isUploading ? <LoaderCircle className="spin" size={17} /> : <Plus size={18} />}
         </Button>
         <Button
-          type="button"
-          hidden={rail}
-          className={`icon-button archive-filter-icon ${showArchived ? 'is-active' : ''}`}
-          aria-label={showArchived ? '查看可用资源' : '查看已归档资源'}
-          title={showArchived ? '查看可用资源' : '查看已归档资源'}
-          onClick={onToggleArchived}
-        >
-          <Archive size={18} aria-hidden="true" />
-        </Button>
-        <Button
           ref={collapseButtonRef}
           hidden={rail}
           type="button"
@@ -502,6 +505,70 @@ export const ResourcePanel = memo(function ResourcePanel({
           </Button>
         ))}
       </div>
+      {rail ? (
+        <nav className="resource-sidebar-filters" aria-label="资源类型">
+          {quickResourceFilters.map((filter) => {
+            const Icon = filter === 'all' ? LayoutGrid : mediaIcons[filter];
+            const label = filter === 'all' ? '全部资源' : mediaLabels[filter];
+            return (
+              <Button
+                key={filter}
+                type="button"
+                className={`resource-sidebar-filter${activeFilter === filter ? ' is-active' : ''}`}
+                aria-label={label}
+                aria-pressed={activeFilter === filter}
+                title={label}
+                onClick={() => {
+                  onFilterChange(filter);
+                  setDocked(false);
+                  setDismissed(false);
+                  setFocusInside(true);
+                  if (collapsed) onToggleCollapsed();
+                }}
+              >
+                <Icon size={17} aria-hidden="true" />
+              </Button>
+            );
+          })}
+        </nav>
+      ) : null}
+      {rail ? (
+        <nav className="resource-sidebar-actions" aria-label="画布操作">
+          <Button
+            type="button"
+            className="resource-sidebar-filter"
+            aria-label={canvasShowEdges ? '隐藏连线' : '显示连线'}
+            aria-pressed={!canvasShowEdges}
+            title={canvasShowEdges ? '隐藏连线' : '显示连线'}
+            onClick={() => onShowEdgesChange(!canvasShowEdges)}
+          >
+            {canvasShowEdges ? (
+              <Eye size={17} aria-hidden="true" />
+            ) : (
+              <EyeOff size={17} aria-hidden="true" />
+            )}
+          </Button>
+          <Button
+            type="button"
+            className={`resource-sidebar-filter${canvasEdgeEffectMode !== 'off' ? ' is-active' : ''}`}
+            aria-label={canvasEdgeEffectMode === 'off' ? '开启连线流光' : '关闭连线流光'}
+            aria-pressed={canvasEdgeEffectMode !== 'off'}
+            title={canvasEdgeEffectMode === 'off' ? '开启连线流光' : '关闭连线流光'}
+            onClick={() => onEdgeEffectModeChange(canvasEdgeEffectMode === 'off' ? 'focus' : 'off')}
+          >
+            <Sparkles size={17} aria-hidden="true" />
+          </Button>
+          <Button
+            type="button"
+            className="resource-sidebar-filter"
+            aria-label="搜索"
+            title="搜索"
+            onClick={() => onOpenSearch()}
+          >
+            <Search size={17} aria-hidden="true" />
+          </Button>
+        </nav>
+      ) : null}
       {onToggleProjectOnly ? (
         <div className="resource-scope-toolbar" hidden={rail}>
           <Checkbox

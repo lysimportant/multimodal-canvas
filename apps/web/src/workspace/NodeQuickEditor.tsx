@@ -774,6 +774,12 @@ export function NodeQuickEditor({
     currentCredentialId,
     currentModelIsMissing,
   );
+  const visibleModelAliases = availableModels
+    .filter((model) => model.mediaTypes.includes(node.data.mediaType))
+    .map((model) => model.id);
+  const hasDuplicateVisibleModelAlias =
+    new Set(visibleModelAliases).size !== visibleModelAliases.length;
+  const showAllInitialModelOptions = currentModelIsMissing || hasDuplicateVisibleModelAlias;
   const recreationSourceAsset = node.data.videoRecreation
     ? assets.find(
         (asset) =>
@@ -1710,6 +1716,7 @@ export function NodeQuickEditor({
           className="node-quick-editor-select-group"
           placement={topPopupPlacement}
           optionLayout="two-column"
+          showAllInitialOptions={showAllInitialModelOptions}
           placeholder="请选择模型"
           searchable
           groupFilterable
@@ -2735,6 +2742,7 @@ export function NodeParameterSelect({
   placement = 'topLeft',
   optionLayout = 'list',
   showOptionValue = false,
+  showAllInitialOptions = false,
   searchable = false,
   groupFilterable = false,
   placeholder = '未设置',
@@ -2751,6 +2759,7 @@ export function NodeParameterSelect({
   optionLayout?: 'list' | 'grid' | 'two-column';
   /** 推理档位等枚举同时展示原始请求值，保留已有可访问名称。 */
   showOptionValue?: boolean;
+  showAllInitialOptions?: boolean;
   /** 下拉面板顶部显示搜索框，方便长模型列表快速过滤。 */
   searchable?: boolean;
   /** 在搜索框旁展示分组筛选下拉，默认全部。 */
@@ -2912,7 +2921,9 @@ export function NodeParameterSelect({
         : defaultCategory
     : '';
   const paneEntries = isMasterDetail
-    ? effectiveCategory === ALL_RESULTS_CATEGORY || !effectiveCategory
+    ? effectiveCategory === ALL_RESULTS_CATEGORY ||
+      !effectiveCategory ||
+      (showAllInitialOptions && !selectedCategory && !searchScopedCategory)
       ? visibleEntries
       : visibleEntries.filter((option) => optionCategories(option).includes(effectiveCategory))
     : visibleEntries;
@@ -3259,7 +3270,8 @@ export function NodeParameterSelect({
                 )}
                 {isMasterDetail &&
                   option.data.trailingLabel &&
-                  option.data.trailingLabel !== effectiveCategory && (
+                  (option.data.trailingLabel !== effectiveCategory ||
+                    (showAllInitialOptions && !selectedCategory && !searchScopedCategory)) && (
                     <span className="node-parameter-group-pill">{option.data.trailingLabel}</span>
                   )}
               </span>

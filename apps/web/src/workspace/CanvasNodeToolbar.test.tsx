@@ -139,7 +139,6 @@ describe('CanvasNodeToolbar', () => {
         onArrangeNodes={vi.fn()}
         canArrangeNodes={false}
         onUndoCanvas={vi.fn()}
-        onOpenSearch={vi.fn()}
       />,
     );
     const trigger = screen.getByRole('button', { name: '节点工具' });
@@ -151,7 +150,9 @@ describe('CanvasNodeToolbar', () => {
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
     await user.keyboard(' ');
     await user.tab();
-    expect(screen.getByRole('button', { name: '搜索' })).toHaveFocus();
+    expect(screen.queryByRole('button', { name: '搜索' })).not.toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(trigger).toHaveFocus();
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
   });
 
@@ -273,15 +274,12 @@ describe('CanvasNodeToolbar', () => {
     expect(capsuleLevel).toBeLessThan(quickEditorLevel);
   });
 
-  it('移除底部主题和工作台入口后仍可使用搜索', async () => {
-    const user = userEvent.setup();
+  it('搜索入口已移至左侧工具栏，底部工具不重复显示', () => {
     const onOpenSkillWorkbench = vi.fn();
-    const onOpenSearch = vi.fn();
     render(
       <CanvasNodeToolbar
         onAddGenerateNode={vi.fn()}
         onOpenSkillWorkbench={onOpenSkillWorkbench}
-        onOpenSearch={onOpenSearch}
         canvasTheme="dark"
         onThemeChange={vi.fn()}
         canvasBackground="dots"
@@ -291,7 +289,6 @@ describe('CanvasNodeToolbar', () => {
     expect(screen.queryByRole('group', { name: '节点组' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '技能工作台' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /外观/ })).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '搜索' }));
-    expect(onOpenSearch).toHaveBeenCalledOnce();
+    expect(screen.queryByRole('button', { name: '搜索' })).not.toBeInTheDocument();
   });
 });

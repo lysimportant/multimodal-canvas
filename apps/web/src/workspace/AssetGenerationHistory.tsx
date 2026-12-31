@@ -1,6 +1,6 @@
 import { Button } from '@multimodal-canvas/ui';
 import { Select } from 'antd';
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { Eye } from 'lucide-react';
 import type { Asset } from '@multimodal-canvas/domain';
 import { apiFetch } from '../auth-client';
@@ -8,7 +8,11 @@ import { fetchAssetVersions, type AssetVersionSummary } from '../result-versions
 import { fetchAssetRequestPrompt, saveRequestPromptSummary } from '../request-prompts';
 import { API_BASE_URL } from './contracts';
 import { AssetViewerDialog } from './AssetPreview';
-import { RequestPromptDialog, type RequestPromptDialogState } from './RequestPromptDialog';
+import type { RequestPromptDialogState } from './RequestPromptDialog';
+
+const RequestPromptDialog = lazy(() =>
+  import('./RequestPromptDialog').then((module) => ({ default: module.RequestPromptDialog })),
+);
 
 /**
  * 资源版本历史入口；删除原节点后仍按资产权限查询说明、摘要和耗时。
@@ -77,57 +81,59 @@ export function AssetGenerationHistory({ asset, onClose }: { asset: Asset; onClo
   const selected = versions.find((entry) => entry.version === version);
   return (
     <>
-      <RequestPromptDialog
-        state={state}
-        open={!previewOpen}
-        triggerId={`asset-history-${asset.id}`}
-        onClose={onClose}
-        onRetry={() => setRetry((current) => current + 1)}
-        versionActions={
-          <div className="request-prompt-block-head">
-            <label>
-              结果版本{' '}
-              <Select<number>
-                aria-label="结果版本"
-                value={version}
-                virtual={false}
-                options={versions.map((entry) => ({
-                  value: entry.version,
-                  label: `v${entry.version}`,
-                }))}
-                onChange={setVersion}
-              />
-            </label>
-            <Button
-              className="icon-button"
-              type="button"
-              aria-label="预览此版本"
-              title="预览此版本"
-              disabled={!selected}
-              onClick={() => setPreviewOpen(true)}
-            >
-              <Eye size={16} />
-            </Button>
-          </div>
-        }
-        onSaveSummary={
-          state.status === 'ready' && state.recordId && version
-            ? async (summary) => {
-                const savedState = state;
-                const record = await saveRequestPromptSummary(
-                  asset.id,
-                  version,
-                  savedState.recordId!,
-                  summary,
-                  API_BASE_URL,
-                );
-                setState((current) =>
-                  current === savedState ? { ...savedState, record } : current,
-                );
-              }
-            : undefined
-        }
-      />
+      <Suspense fallback={null}>
+        <RequestPromptDialog
+          state={state}
+          open={!previewOpen}
+          triggerId={`asset-history-${asset.id}`}
+          onClose={onClose}
+          onRetry={() => setRetry((current) => current + 1)}
+          versionActions={
+            <div className="request-prompt-block-head">
+              <label>
+                结果版本{' '}
+                <Select<number>
+                  aria-label="结果版本"
+                  value={version}
+                  virtual={false}
+                  options={versions.map((entry) => ({
+                    value: entry.version,
+                    label: `v${entry.version}`,
+                  }))}
+                  onChange={setVersion}
+                />
+              </label>
+              <Button
+                className="icon-button"
+                type="button"
+                aria-label="预览此版本"
+                title="预览此版本"
+                disabled={!selected}
+                onClick={() => setPreviewOpen(true)}
+              >
+                <Eye size={16} />
+              </Button>
+            </div>
+          }
+          onSaveSummary={
+            state.status === 'ready' && state.recordId && version
+              ? async (summary) => {
+                  const savedState = state;
+                  const record = await saveRequestPromptSummary(
+                    asset.id,
+                    version,
+                    savedState.recordId!,
+                    summary,
+                    API_BASE_URL,
+                  );
+                  setState((current) =>
+                    current === savedState ? { ...savedState, record } : current,
+                  );
+                }
+              : undefined
+          }
+        />
+      </Suspense>
       {previewOpen && selected ? (
         <AssetViewerDialog
           asset={{ ...asset, contentUrl: selected.contentUrl, sizeBytes: selected.sizeBytes }}

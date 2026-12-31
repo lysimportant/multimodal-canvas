@@ -437,7 +437,7 @@ describe('Provider frozen asset access route', () => {
     }
   });
 
-  it('applies the shared rate limiter before reading provider bytes', async () => {
+  it('skips the shared rate limiter for a valid provider signature', async () => {
     const context = await fixture();
     const consume = vi.fn(async (_key: string, options: { limit: number; windowMs: number }) => ({
       allowed: false,
@@ -458,12 +458,9 @@ describe('Provider frozen asset access route', () => {
         method: 'GET',
         url: `${providerAssetAccessPath(context.asset.id, 1)}?access_token=${encodeURIComponent(context.token())}`,
       });
-      expect(response.statusCode).toBe(429);
-      expect(response.headers['retry-after']).toBe('1');
-      expect(consume).toHaveBeenCalledWith(
-        expect.stringMatching(/^provider-asset:/),
-        expect.objectContaining({ limit: 120, windowMs: 60_000 }),
-      );
+      expect(response.statusCode).toBe(200);
+      expect(response.rawPayload).toEqual(Buffer.from('0123456789'));
+      expect(consume).not.toHaveBeenCalled();
     } finally {
       await app.close();
       await context.app.close();
