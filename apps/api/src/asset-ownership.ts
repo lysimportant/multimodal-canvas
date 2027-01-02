@@ -129,6 +129,9 @@ export function withAssetOwnershipPolicy(store: AssetStore, projects: ProjectSto
         }
       : {}),
     create: (input) => store.create(input),
+    ...(store.createFromUploadFile
+      ? { createFromUploadFile: store.createFromUploadFile.bind(store) }
+      : {}),
     // 到期清理与孤儿回收是全库维护动作，不经过单资源授权检查，直接透传给底层仓库。
     ...(store.expireGeneratedAssets
       ? { expireGeneratedAssets: (now?: number) => store.expireGeneratedAssets!(now) }

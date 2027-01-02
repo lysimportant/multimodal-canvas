@@ -1,7 +1,7 @@
 import { execFile as execFileCallback } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { extname, join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 
 import type { MediaType } from '@multimodal-canvas/domain';
@@ -10,12 +10,12 @@ import { readImageMetadata } from './image-metadata';
 const execFile = promisify(execFileCallback);
 
 export type MediaProbeInput = {
-  content: Buffer;
   mimeType: string;
   mediaType: MediaType;
-  /** 仅由服务器用受控的会话键或固定版本键构造，绝不接受请求中的路径。 */
+  /** 仅由服务器用受控的会话键或固定版本键构造的绝对文件路径。 */
   localSource?: string;
-};
+  signal?: AbortSignal;
+} & ({ content: Buffer } | { content?: never; localSource: string });
 
 export type MediaProbeMetadata = Record<string, unknown>;
 
@@ -23,14 +23,25 @@ export type MediaProbeMetadata = Record<string, unknown>;
 async function withMediaSource<T>(
   input: MediaProbeInput,
   purpose: 'probe' | 'derivatives',
-  run: (path: string) => Promise<T>,
+  run: (path: string, signal?: AbortSignal) => Promise<T>,
 ): Promise<T> {
-  if (input.localSource) return run(input.localSource);
+  const { content, localSource, signal } = input;
+  const runSource = async (path: string) => {
+    signal?.throwIfAborted();
+    const result = await (signal ? run(path, signal) : run(path));
+    signal?.throwIfAborted();
+    return result;
+  };
+  if (localSource) {
+    if (!isAbsolute(localSource)) throw new Error('media source must be an absolute file path');
+    return runSource(localSource);
+  }
+  if (content === undefined) throw new Error('media source is required');
   const directory = await mkdtemp(join(tmpdir(), `multimodal-canvas-${purpose}-`));
   const source = join(directory, `input${extensionForMime(input.mimeType, input.mediaType)}`);
   try {
-    await writeFile(source, input.content, { flag: 'wx' });
-    return await run(source);
+    await writeFile(source, content, { flag: 'wx', signal });
+    return await runSource(source);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -83,19 +94,24 @@ type FfprobeResult = {
   }>;
 };
 
-type FfprobeRunner = (binary: string, args: string[], timeoutMs: number) => Promise<string>;
+type MediaRunner<T> = (
+  binary: string,
+  args: string[],
+  timeoutMs: number,
+  signal?: AbortSignal,
+) => Promise<T>;
 
 export type FfprobeMediaMetadataExtractorOptions = {
   binary?: string;
   timeoutMs?: number;
-  runner?: FfprobeRunner;
+  runner?: MediaRunner<string>;
 };
 
 /** Reads common image headers directly and uses ffprobe for other media. */
 export class FfprobeMediaMetadataExtractor implements MediaMetadataExtractor {
   private readonly binary: string;
   private readonly timeoutMs: number;
-  private readonly runner: FfprobeRunner;
+  private readonly runner: MediaRunner<string>;
 
   constructor(options: FfprobeMediaMetadataExtractorOptions = {}) {
     this.binary = options.binary ?? process.env.FFPROBE_PATH ?? 'ffprobe';
@@ -104,11 +120,12 @@ export class FfprobeMediaMetadataExtractor implements MediaMetadataExtractor {
   }
 
   async extract(input: MediaProbeInput): Promise<MediaProbeMetadata> {
-    if (input.mediaType === 'image') {
+    input.signal?.throwIfAborted();
+    if (input.mediaType === 'image' && input.content !== undefined) {
       const metadata = readImageMetadata(input.content, input.mimeType);
       if (metadata) return metadata;
     }
-    return withMediaSource(input, 'probe', async (filePath) => {
+    return withMediaSource(input, 'probe', async (filePath, ...signal) => {
       const stdout = await this.runner(
         this.binary,
         [
@@ -123,40 +140,40 @@ export class FfprobeMediaMetadataExtractor implements MediaMetadataExtractor {
           filePath,
         ],
         this.timeoutMs,
+        ...signal,
       );
       return normalizeFfprobeOutput(JSON.parse(stdout) as FfprobeResult);
     });
   }
 }
 
-type FfmpegRunner = (binary: string, args: string[], timeoutMs: number) => Promise<Buffer>;
-
 export type FfmpegMediaDerivativeGeneratorOptions = {
   binary?: string;
   timeoutMs?: number;
-  runner?: FfmpegRunner;
+  runner?: MediaRunner<Buffer>;
 };
 
 /** Generates provider-neutral previews with the optional ffmpeg binary. */
 export class FfmpegMediaDerivativeGenerator implements MediaDerivativeGenerator {
   private readonly binary: string;
   private readonly timeoutMs: number;
-  private readonly runner: FfmpegRunner;
+  private readonly runner: MediaRunner<Buffer>;
 
   constructor(options: FfmpegMediaDerivativeGeneratorOptions = {}) {
     this.binary = options.binary ?? process.env.FFMPEG_PATH ?? 'ffmpeg';
     this.timeoutMs = validateTimeout(options.timeoutMs ?? 30_000);
     const runner = options.runner ?? defaultFfmpegRunner;
-    this.runner = async (binary, args, timeoutMs) => {
-      const content = await runner(binary, args, timeoutMs);
+    this.runner = async (...args) => {
+      const content = await runner(...args);
       if (content.byteLength === 0) throw new Error('media derivative output is empty');
       return content;
     };
   }
 
   async generate(input: MediaProbeInput): Promise<MediaDerivative[]> {
+    input.signal?.throwIfAborted();
     if (input.mediaType === 'text') return [];
-    return withMediaSource<MediaDerivative[]>(input, 'derivatives', async (sourcePath) => {
+    return withMediaSource<MediaDerivative[]>(input, 'derivatives', async (path, ...signal) => {
       const filterThreads =
         input.mediaType === 'audio' ? '-filter_complex_threads' : '-filter_threads';
       const commonArgs = [
@@ -168,7 +185,7 @@ export class FfmpegMediaDerivativeGenerator implements MediaDerivativeGenerator 
         '-protocol_whitelist',
         'file,pipe',
       ];
-      const inputArgs = ['-threads', '1', '-i', sourcePath];
+      const inputArgs = ['-threads', '1', '-i', path];
       const outputArgs = ['-frames:v', '1', '-threads', '1'];
       if (input.mediaType === 'image') {
         return [
@@ -189,6 +206,7 @@ export class FfmpegMediaDerivativeGenerator implements MediaDerivativeGenerator 
                 'pipe:1',
               ],
               this.timeoutMs,
+              ...signal,
             ),
           },
         ];
@@ -213,6 +231,7 @@ export class FfmpegMediaDerivativeGenerator implements MediaDerivativeGenerator 
                 'pipe:1',
               ],
               this.timeoutMs,
+              ...signal,
             ),
           },
         ];
@@ -237,6 +256,7 @@ export class FfmpegMediaDerivativeGenerator implements MediaDerivativeGenerator 
                 'pipe:1',
               ],
               this.timeoutMs,
+              ...signal,
             ),
           },
         ];
@@ -269,35 +289,47 @@ function normalizeFfprobeOutput(result: FfprobeResult): MediaProbeMetadata {
   return metadata;
 }
 
-function defaultFfprobeRunner(binary: string, args: string[], timeoutMs: number): Promise<string> {
+const defaultFfprobeRunner: MediaRunner<string> = (binary, args, timeoutMs, signal) => {
   return execFile(binary, args, {
     timeout: timeoutMs,
     maxBuffer: 2 * 1024 * 1024,
     windowsHide: true,
+    signal,
   }).then(
     ({ stdout }) => String(stdout),
     () => {
+      signal?.throwIfAborted();
       throw new Error('media metadata probe failed or timed out');
     },
   );
-}
+};
 
-function defaultFfmpegRunner(binary: string, args: string[], timeoutMs: number): Promise<Buffer> {
+const defaultFfmpegRunner: MediaRunner<Buffer> = (binary, args, timeoutMs, signal) => {
   return new Promise((resolve, reject) => {
     execFileCallback(
       binary,
       args,
-      { timeout: timeoutMs, maxBuffer: 20 * 1024 * 1024, encoding: 'buffer', windowsHide: true },
+      {
+        timeout: timeoutMs,
+        maxBuffer: 20 * 1024 * 1024,
+        encoding: 'buffer',
+        windowsHide: true,
+        signal,
+      },
       (error, stdout) => {
         if (error) {
-          reject(new Error('media derivative generation failed or timed out'));
+          reject(
+            signal?.aborted
+              ? signal.reason
+              : new Error('media derivative generation failed or timed out'),
+          );
           return;
         }
         resolve(Buffer.from(stdout));
       },
     );
   });
-}
+};
 
 /** 校验子进程超时，单位毫秒；禁止零值、非整数和溢出使超时保护失效。 */
 function validateTimeout(value: number): number {

@@ -1,7 +1,8 @@
-import { access, readFile } from 'node:fs/promises';
-import { basename, dirname } from 'node:path';
+import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import { crc32 } from 'node:zlib';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import {
   FfmpegMediaDerivativeGenerator,
@@ -32,6 +33,89 @@ const extendedWebp = Buffer.from(
   'UklGRkoAAABXRUJQVlA4WAoAAAAQAAAABAAAAwAAQUxQSAkAAAABBxAREYiI/gcAVlA4IBoAAAAwAQCdASoFAAQAAUAmJaQAA3AA/v03NWgoAA==',
   'base64',
 );
+
+describe('controlled local media sources', () => {
+  it('probes and generates image previews directly from a file without a Buffer input', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'canvas-media-source-test-'));
+    onTestFinished(() => rm(directory, { recursive: true, force: true }));
+    const localSource = join(directory, 'source.png');
+    await writeFile(localSource, png);
+    const input = { localSource, mimeType: 'image/png', mediaType: 'image' } as const;
+    const extractor = new FfprobeMediaMetadataExtractor({
+      runner: async (_binary, args) => {
+        expect(args.at(-1)).toBe(localSource);
+        return JSON.stringify({ streams: [{ codec_name: 'png', width: 3, height: 2 }] });
+      },
+    });
+    const generator = new FfmpegMediaDerivativeGenerator({
+      runner: async (_binary, args) => {
+        expect(args[args.indexOf('-i') + 1]).toBe(localSource);
+        return jpeg;
+      },
+    });
+
+    await expect(extractor.extract(input)).resolves.toEqual({ codec: 'png', width: 3, height: 2 });
+    await expect(generator.generate(input)).resolves.toEqual([
+      { kind: 'thumbnail', mimeType: 'image/jpeg', content: jpeg },
+    ]);
+    await expect(readFile(localSource)).resolves.toEqual(png);
+  });
+
+  it('rejects relative file paths before starting a media tool', async () => {
+    const runner = vi.fn();
+    const extractor = new FfprobeMediaMetadataExtractor({ runner });
+    await expect(
+      extractor.extract({ localSource: 'source.mp4', mimeType: 'video/mp4', mediaType: 'video' }),
+    ).rejects.toThrow('absolute file path');
+    expect(runner).not.toHaveBeenCalled();
+  });
+});
+
+describe('media cancellation', () => {
+  it('rejects a pre-aborted request even when image headers can be read directly', async () => {
+    const signal = AbortSignal.abort();
+    const input = { content: png, mimeType: 'image/png', mediaType: 'image', signal } as const;
+    await expect(new FfprobeMediaMetadataExtractor().extract(input)).rejects.toBe(signal.reason);
+    await expect(new FfmpegMediaDerivativeGenerator().generate(input)).rejects.toBe(signal.reason);
+  });
+
+  it.each(['probe', 'derivatives'] as const)(
+    'forwards cancellation to the %s runner and removes the staging directory',
+    async (purpose) => {
+      const controller = new AbortController();
+      const { signal } = controller;
+      let directory = '';
+      const runner = vi.fn(
+        async (_binary: string, args: string[], _timeoutMs: number, runnerSignal?: AbortSignal) => {
+          const sourcePath = purpose === 'probe' ? args.at(-1)! : args[args.indexOf('-i') + 1]!;
+          directory = dirname(sourcePath);
+          await access(sourcePath);
+          expect(runnerSignal).toBe(signal);
+          return new Promise<never>((_resolve, reject) => {
+            runnerSignal!.addEventListener('abort', () => reject(runnerSignal!.reason), {
+              once: true,
+            });
+            controller.abort();
+          });
+        },
+      );
+      const input = {
+        content: Buffer.from('synthetic video'),
+        mimeType: 'video/mp4',
+        mediaType: 'video',
+        signal,
+      } as const;
+      const result =
+        purpose === 'probe'
+          ? new FfprobeMediaMetadataExtractor({ runner }).extract(input)
+          : new FfmpegMediaDerivativeGenerator({ runner }).generate(input);
+
+      await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+      expect(runner).toHaveBeenCalledOnce();
+      await expect(access(directory)).rejects.toMatchObject({ code: 'ENOENT' });
+    },
+  );
+});
 
 describe('media metadata extraction', () => {
   it.each([0, -1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648])(

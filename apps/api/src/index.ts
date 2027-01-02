@@ -25,6 +25,7 @@ import { PrismaWebhookEventStore } from './webhooks';
 import { FfmpegMediaDerivativeGenerator, FfprobeMediaMetadataExtractor } from './media';
 import { createVideoAudioExtractor } from './video-audio';
 import { DIRECT_UPLOAD_TTL_MS, PrismaUploadSessionStore } from './upload-sessions';
+import { checkUploadSpool } from './upload-spool';
 import { localUploadConfig, LocalUploadVolume } from './local-uploads';
 import { UploadArchiver } from './upload-archiver';
 import { PrismaRunPersistence } from './run-persistence';
@@ -241,6 +242,7 @@ const mediaDerivativeGenerator = ffmpegEnabled
   ? new FfmpegMediaDerivativeGenerator({ binary: process.env.FFMPEG_PATH })
   : undefined;
 const app = buildApp({
+  uploadSpoolDirectory: await checkUploadSpool(process.env.API_UPLOAD_SPOOL_DIR),
   localFirstUploads: uploadConfig.localFirst,
   localUploadSource: localUploads?.sessionSource.bind(localUploads),
   newApiAccount,

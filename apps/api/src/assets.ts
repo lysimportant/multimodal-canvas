@@ -19,6 +19,7 @@ import type { Asset, AssetStatus, MediaType } from '@multimodal-canvas/domain';
 import type { AssetByteRange } from './asset-shares';
 import type { LocalUploadVolume } from './local-uploads';
 import type { ResultMediaCache } from './result-media-cache';
+import { putUploadFile } from './upload-file-writer';
 import {
   isGeneratedAsset,
   isGeneratedAssetExpired,
@@ -52,6 +53,13 @@ type BlobDeleteFailure = { key: string; error: unknown };
 /** Object storage boundary used by asset metadata stores. */
 export interface BlobStore {
   put(key: string, content: Buffer, contentType?: string): Promise<void>;
+  putFile?(
+    key: string,
+    filePath: string,
+    sizeBytes: number,
+    contentType?: string,
+    signal?: AbortSignal,
+  ): Promise<void>;
   get(key: string): Promise<Buffer | undefined>;
   delete(key: string): Promise<void>;
   /** 删除指定键并报告未能删除的对象。 */
@@ -140,6 +148,7 @@ export async function uploadDigest(content: Buffer, algorithm: 'sha256' | 'md5')
 export class S3BlobStore implements BlobStore {
   private readonly client: S3Client;
   private readonly writer?: S3Client;
+  private readonly fileWriter: S3Client;
   private readonly readSigner?: S3Client;
 
   private get writeClient(): S3Client {
@@ -175,6 +184,13 @@ export class S3BlobStore implements BlobStore {
       ...shared,
       ...(readCredentials ? { credentials: readCredentials } : {}),
     });
+    // 文件流不可重放，OSS 的普通 PUT 需要确定的长度，不使用 aws-chunked 尾部校验。
+    this.fileWriter = new S3Client({
+      ...shared,
+      credentials: options.writeCredentials ?? readCredentials,
+      requestChecksumCalculation: 'WHEN_REQUIRED',
+      maxAttempts: 1,
+    });
     if (isHongKongOssStorage(options.region, options.endpoint)) {
       if (
         !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket) ||
@@ -199,6 +215,24 @@ export class S3BlobStore implements BlobStore {
         throw new Error('missing object storage write credentials');
       this.writer = new S3Client({ ...shared, credentials: options.writeCredentials });
     }
+  }
+
+  async putFile(
+    key: string,
+    filePath: string,
+    sizeBytes: number,
+    contentType?: string,
+    signal?: AbortSignal,
+  ) {
+    return putUploadFile(
+      this.fileWriter,
+      this.bucket,
+      key,
+      filePath,
+      sizeBytes,
+      this.presignUsesStoredContentType ? validStorageContentType(contentType) : undefined,
+      signal,
+    );
   }
 
   async put(key: string, content: Buffer, contentType?: string) {
@@ -613,6 +647,13 @@ export type CreateAssetInput = {
 
 export type UpdateAssetInput = { name?: string; tags?: string[] };
 
+type CreateFileAssetInput = Omit<CreateAssetInput, 'content' | 'localUpload' | 'remoteUpload'> & {
+  remoteUpload: NonNullable<CreateAssetInput['remoteUpload']>;
+  filePath: string;
+  sizeBytes: number;
+  signal: AbortSignal;
+};
+
 export type CreateAssetVersionInput = {
   content: Buffer;
   metadata?: Record<string, unknown>;
@@ -811,6 +852,8 @@ export interface AssetStore {
    */
   pruneOrphanAssets?(now?: number): Promise<AssetEvictionResult>;
   create(input: CreateAssetInput): Promise<StoredAsset>;
+  /** 文件由本次请求持有，事务确认后仅返回公开元数据。 */
+  createFromUploadFile?(input: CreateFileAssetInput): Promise<Asset>;
   list(scope?: AssetScope, options?: AssetListOptions): Promise<Asset[]>;
   /** 按授权范围的先后顺序去重分页；旧仓库未实现时，API 可继续使用 list/count。 */
   listPage?(scopes: readonly AssetScope[], options?: AssetListOptions): Promise<AssetListPage>;
@@ -1496,6 +1539,10 @@ export class PrismaAssetStore implements AssetStore {
     return session.usesDatabase(this.prisma);
   }
 
+  get supportsUploadFile() {
+    return !!this.primaryBlobStore.putFile;
+  }
+
   async missingStoredAssetIds(ids: readonly string[]): Promise<string[]> {
     // 导入的旧画布也可能含非数据库 ID，不能把它们传给 UUID 列。
     const candidates = ids.filter((id) =>
@@ -1646,30 +1693,53 @@ export class PrismaAssetStore implements AssetStore {
 
   /** 创建源资源、版本和旁路预览；失败时只清理本次新键，不触碰旧布局对象。 */
   async create(input: CreateAssetInput): Promise<StoredAsset> {
+    const asset = await this.persistAsset(input);
+    return {
+      ...asset,
+      content: input.localUpload || input.remoteUpload ? input.content : Buffer.from(input.content),
+    };
+  }
+
+  async createFromUploadFile(input: CreateFileAssetInput): Promise<Asset> {
+    if (!this.supportsUploadFile) throw new Error('file upload storage is unavailable');
+    return this.persistAsset(input);
+  }
+
+  private async persistAsset(input: CreateAssetInput | CreateFileAssetInput): Promise<Asset> {
     const id = randomUUID();
     // 分阶段上传的 complete 刚刚完整复核过会话摘要，multipart 则在此计算。
-    const upload = input.localUpload ?? input.remoteUpload;
-    const hash =
-      upload?.verifiedSha256 ?? (await uploadDigest(input.content, 'sha256')).toString('hex');
+    const local = 'localUpload' in input ? input.localUpload : undefined;
+    const upload = local ?? input.remoteUpload;
+    const file = 'filePath' in input ? input : undefined;
+    const sizeBytes = 'content' in input ? input.content.byteLength : input.sizeBytes;
+    const hash = 'content' in input
+      ? upload?.verifiedSha256 ?? (await uploadDigest(input.content, 'sha256')).toString('hex')
+      : input.remoteUpload.verifiedSha256;
     const contentKey = this.versionKey(id, 1, input.mediaType);
     const derivatives = mapDerivativeInputs(id, input.derivatives);
     const derivedMetadata = metadataWithDerivatives(input.metadata, derivatives, id);
     const assetMetadata = withLatestVersionMetadata(derivedMetadata, 1);
     let readyToCommit = false;
     try {
-      if (input.localUpload) {
+      if ('filePath' in input) {
+        await this.primaryBlobStore.putFile!(
+          contentKey, input.filePath, input.sizeBytes, input.mimeType, input.signal,
+        );
+      } else if (input.localUpload) {
         if (!this.localUploads || derivatives.length) throw new Error('invalid local upload');
         await this.localUploads.stage(id, contentKey, input.content, input.localUpload.uploadId);
       } else {
         await this.blobStore.put(contentKey, input.content, input.mimeType);
       }
       for (const derivative of derivatives) {
+        file?.signal.throwIfAborted();
         await this.blobStore.put(
           this.derivativeKey(contentKey, derivative.kind),
           derivative.content,
           derivative.mimeType,
         );
       }
+      file?.signal.throwIfAborted();
       const row = await this.prisma.$transaction(async (transaction) => {
         if (upload?.uploadId) {
           const consumed = await transaction.uploadSession.deleteMany({
@@ -1696,7 +1766,7 @@ export class PrismaAssetStore implements AssetStore {
             name: input.name,
             mediaType: toPrismaMediaType(input.mediaType),
             mimeType: input.mimeType,
-            sizeBytes: BigInt(input.content.byteLength),
+            sizeBytes: BigInt(sizeBytes),
             sha256: hash,
             contentKey,
             tags: input.tags ?? [],
@@ -1707,7 +1777,7 @@ export class PrismaAssetStore implements AssetStore {
           data: {
             assetId: asset.id,
             version: 1,
-            sizeBytes: BigInt(input.content.byteLength),
+            sizeBytes: BigInt(sizeBytes),
             sha256: hash,
             contentKey,
             ...(input.metadata ? { metadata: input.metadata as Prisma.InputJsonValue } : {}),
@@ -1717,16 +1787,13 @@ export class PrismaAssetStore implements AssetStore {
         readyToCommit = true;
         return asset;
       });
-      if (input.localUpload?.uploadId) {
-        await this.localUploads!.releaseSession(input.localUpload.uploadId);
+      if (local?.uploadId) {
+        await this.localUploads!.releaseSession(local.uploadId);
       }
-      return {
-        ...mapAsset(row, this.contentUrl, 1),
-        content: upload ? input.content : Buffer.from(input.content),
-      };
+      return mapAsset(row, this.contentUrl, 1);
     } catch (error) {
       // 本地任务由后台复核。提交回执丢失时也要保留可能已入库的远端对象。
-      if (input.localUpload || readyToCommit) throw error;
+      if (local || readyToCommit) throw error;
       // 回滚失败只留下孤儿对象，交给孤儿回收器兜底，但必须留下可诊断的日志。
       const rollback = (key: string) =>
         this.blobStore.delete(key).catch((cleanupError: unknown) => {

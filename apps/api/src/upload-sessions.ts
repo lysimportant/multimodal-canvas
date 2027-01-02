@@ -29,6 +29,8 @@ export type UploadSession = UploadSessionInput & {
   remote?: {
     contentKey: string;
     usesDatabase(client: PrismaClient): boolean;
+    open?(signal: AbortSignal): ReturnType<NonNullable<BlobStore['open']>>;
+    putFile?(path: string, sizeBytes: number, signal: AbortSignal): Promise<void>;
     release(): Promise<void>;
   };
   uploadId: string;
@@ -177,9 +179,17 @@ export class PrismaUploadSessionStore implements UploadSessionStore {
     const session = mapRow(row);
     if (!session.local) {
       const { contentKey } = row;
+      const { blobStore } = this.options;
       session.remote = {
         contentKey,
         usesDatabase: (client) => client === this.prisma,
+        ...(blobStore.open
+          ? { open: (signal: AbortSignal) => blobStore.open!(contentKey, undefined, undefined, signal) }
+          : {}),
+        ...(blobStore.putFile
+          ? { putFile: (path: string, sizeBytes: number, signal: AbortSignal) =>
+              blobStore.putFile!(contentKey, path, sizeBytes, undefined, signal) }
+          : {}),
         release: () => this.options.blobStore.delete(contentKey),
       };
     }

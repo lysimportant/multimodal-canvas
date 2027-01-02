@@ -153,6 +153,7 @@ import {
   type UploadSessionScope,
   type UploadSessionStore,
 } from './upload-sessions';
+import { MAX_UPLOAD_BYTES, withUploadBody, type UploadBody } from './upload-spool';
 import {
   createEnvironmentObservability,
   sanitizeExceptionForObservability,
@@ -280,6 +281,8 @@ export type BuildAppOptions = {
   mediaDerivativeGenerator?: MediaDerivativeGenerator;
   videoAudioExtractor?: VideoAudioExtractor;
   uploadSessionStore?: UploadSessionStore;
+  /** 服务器独立磁盘目录，未配置时沿用原有上传适配器。 */
+  uploadSpoolDirectory?: string;
   /** multipart 手动上传走本地卷；分阶段上传以创建会话时的位置为准。 */
   localFirstUploads?: boolean;
   localUploadSource?: (uploadId: string) => string;
@@ -356,7 +359,6 @@ const trimAudioSchema = audioProcessingSchema
   .refine(({ startMs, endMs }) => startMs < endMs)
   .transform(({ startMs, endMs, ...source }) => ({ ...source, range: { startMs, endMs } }));
 
-const MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
 // 通用请求体和 SSE 保留各自配置上限。
 const MAX_CONFIGURED_BYTES = 100 * 1024 * 1024;
 // multipart 边界和文件头不计入单文件的 512 MB 限额。
@@ -5063,7 +5065,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     projectId?: string,
   ) => {
     const { name, mimeType, content } = file;
-    const validation = validateUploadContent(name, mimeType, content);
+    const validation = validateUploadContent(name, mimeType, content.byteLength);
     if (!validation.ok)
       return reply
         .code(validation.status)
@@ -5203,34 +5205,76 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     });
   });
 
-  app.put<{ Params: { uploadId: string }; Body: Buffer }>(
-    '/v1/assets/uploads/:uploadId',
-    { bodyLimit: MAX_UPLOAD_BYTES },
-    async (request, reply) => {
-      const scope = uploadScope(requestPrincipals, request);
-      const upload = await uploadSessionStore.get(request.params.uploadId, scope);
-      if (!upload) return reply.code(404).send({ error: 'upload not found' });
-      if (isUploadExpired(upload)) {
-        await uploadSessionStore.delete(request.params.uploadId, scope);
-        return reply.code(410).send({
-          error: 'upload session expired; please upload the file again',
-          code: 'upload_expired',
-        });
-      }
-      const content = Buffer.isBuffer(request.body) ? request.body : Buffer.from([]);
-      if (content.byteLength > MAX_UPLOAD_BYTES || upload.sizeBytes > MAX_UPLOAD_BYTES)
-        return reply.code(413).send(UPLOAD_LIMIT_ERROR);
-      if (content.byteLength !== upload.sizeBytes) {
-        return reply.code(400).send({ error: 'uploaded size does not match initialization' });
-      }
-      const actualSha256 = (await uploadDigest(content, 'sha256')).toString('hex');
-      if (actualSha256 !== upload.sha256) {
-        return reply.code(400).send({ error: 'uploaded SHA-256 does not match initialization' });
-      }
-      await uploadSessionStore.putContent(upload.uploadId, content, scope);
-      return reply.code(204).send();
-    },
-  );
+  // 只在该子路由接管二进制流，其他端点继续使用 Fastify 的解析和体积检查。
+  app.register(async (uploads) => {
+    if (options.uploadSpoolDirectory) {
+      uploads.removeContentTypeParser('application/octet-stream');
+      uploads.addContentTypeParser('application/octet-stream', (_request, payload, done) => {
+        done(null, payload);
+      });
+      uploads.addHook('onSend', async (request, reply, payload) => {
+        if (!request.raw.complete && !request.raw.readableEnded) {
+          // 提前拒绝不能直接 destroy 请求，否则错误响应也会丢失。
+          reply.header('connection', 'close');
+        }
+        return payload;
+      });
+    }
+    uploads.put<{ Params: { uploadId: string }; Body: Buffer | Readable }>(
+      '/v1/assets/uploads/:uploadId',
+      { bodyLimit: MAX_UPLOAD_BYTES },
+      async (request, reply) => {
+        const contentLength = request.headers['content-length'];
+        if (contentLength && Number(contentLength) > MAX_UPLOAD_BYTES)
+          return reply.code(413).send(UPLOAD_LIMIT_ERROR);
+        const scope = uploadScope(requestPrincipals, request);
+        const controller = new AbortController();
+        const cancel = () => controller.abort();
+        request.raw.once('error', cancel);
+        reply.raw.once('close', cancel);
+        try {
+          const upload = await uploadSessionStore.get(request.params.uploadId, scope);
+          if (!upload) return reply.code(404).send({ error: 'upload not found' });
+          if (isUploadExpired(upload)) {
+            await uploadSessionStore.delete(request.params.uploadId, scope);
+            return reply.code(410).send({
+              error: 'upload session expired; please upload the file again',
+              code: 'upload_expired',
+            });
+          }
+          if (upload.sizeBytes > MAX_UPLOAD_BYTES) return reply.code(413).send(UPLOAD_LIMIT_ERROR);
+          const body = request.body;
+          const streaming = body instanceof Readable;
+          const source = streaming ? body : Readable.from(Buffer.isBuffer(body) ? [body] : []);
+          const result = await withUploadBody(source, {
+            directory: streaming && upload.remote?.putFile ? options.uploadSpoolDirectory : undefined,
+            sizeBytes: upload.sizeBytes,
+            http: streaming,
+            contentLength: streaming && contentLength ? Number(contentLength) : undefined,
+            signal: controller.signal,
+            cleanupFailed: () => request.log.warn('upload spool cleanup failed'),
+          }, async (verified) => {
+            if (verified.kind === 'tooLarge') return 'tooLarge';
+            if (verified.kind === 'wrongSize') return 'wrongSize';
+            if (verified.sha256 !== upload.sha256) return 'digest';
+            if (verified.kind === 'file') {
+              await upload.remote!.putFile!(verified.path, verified.sizeBytes, controller.signal);
+            } else {
+              await uploadSessionStore.putContent(upload.uploadId, verified.content, scope);
+            }
+            return 'stored';
+          });
+          if (result === 'tooLarge') return reply.code(413).send(UPLOAD_LIMIT_ERROR);
+          if (result === 'wrongSize') return reply.code(400).send({ error: 'uploaded size does not match initialization' });
+          if (result === 'digest') return reply.code(400).send({ error: 'uploaded SHA-256 does not match initialization' });
+          return reply.code(204).send();
+        } finally {
+          request.raw.off('error', cancel);
+          reply.raw.off('close', cancel);
+        }
+      },
+    );
+  });
 
   app.post('/v1/assets/uploads/complete', async (request, reply) => {
     const result = z
@@ -5272,78 +5316,103 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       !(await findUploadProject(projectId, projectScope(requestPrincipals, request)))
     )
       return reply.code(404).send({ error: 'project not found' });
-    const content = await uploadSessionStore.getContent(upload.uploadId, scope);
-    if (!content) return reply.code(409).send({ error: 'upload content is not ready' });
-    const validation = validateUploadContent(upload.name, upload.mimeType, content);
-    if (!validation.ok && validation.status === 413) {
-      await uploadSessionStore.delete(result.data.uploadId, scope);
-      return reply.code(413).send(UPLOAD_LIMIT_ERROR);
-    }
-    if (
-      !validation.ok ||
-      content.byteLength !== upload.sizeBytes ||
-      (await uploadDigest(content, 'sha256')).toString('hex') !== upload.sha256
-    ) {
-      await uploadSessionStore.delete(result.data.uploadId, scope);
-      return reply.code(400).send({ error: 'uploaded content failed integrity validation' });
-    }
-    const metadata = await tryExtractMediaMetadata(
-      mediaMetadataExtractor,
-      {
-        content,
-        mimeType: upload.mimeType,
-        mediaType: validation.mediaType,
-        ...(upload.local ? { localSource: options.localUploadSource?.(upload.uploadId) } : {}),
-      },
-      request.log,
-    );
-    const derivatives = upload.local
-      ? undefined
-      : await tryGenerateMediaDerivatives(
-          mediaDerivativeGenerator,
-          { content, mimeType: upload.mimeType, mediaType: validation.mediaType },
-          request.log,
-        );
-    const remote =
-      upload.remote &&
+    const remote = upload.remote &&
       sourceAssetStore instanceof PrismaAssetStore &&
       sourceAssetStore.canConsumeSession(upload.remote)
-        ? upload.remote
-        : undefined;
-    const asset = await assetStore.create({
-      name: upload.name,
-      ...(remote
-        ? {
-            remoteUpload: {
-              uploadId: upload.uploadId,
-              contentKey: remote.contentKey,
-              verifiedSha256: upload.sha256,
-            },
-          }
-        : {}),
-      ...(upload.local
-        ? { localUpload: { uploadId: upload.uploadId, verifiedSha256: upload.sha256 } }
-        : {}),
-      mediaType: validation.mediaType,
-      mimeType: upload.mimeType,
-      content,
-      tags: upload.tags,
-      ...(projectId !== undefined ? { projectId } : {}),
-      ...(derivatives ? { derivatives } : {}),
-      ...(metadata ? { metadata } : {}),
-      ...ownerInput(requestPrincipals, request),
-    });
-    if (remote) {
-      try {
-        await remote.release();
-      } catch {
-        request.log.warn({ assetId: asset.id }, 'committed upload staging cleanup failed');
+      ? upload.remote
+      : undefined;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const cancel = () => controller.abort();
+    const finish = async (body: UploadBody) => {
+      signal.throwIfAborted();
+      if (body.kind === 'tooLarge') {
+        await uploadSessionStore.delete(upload.uploadId, scope);
+        return { status: 413, payload: UPLOAD_LIMIT_ERROR };
       }
-    } else if (!upload.local) {
-      await uploadSessionStore.delete(result.data.uploadId, scope);
+      const validation = validateUploadContent(upload.name, upload.mimeType, upload.sizeBytes);
+      if (!validation.ok || body.kind === 'wrongSize' || body.sha256 !== upload.sha256) {
+        await uploadSessionStore.delete(upload.uploadId, scope);
+        return { status: 400, payload: { error: 'uploaded content failed integrity validation' } };
+      }
+      const media = { mimeType: upload.mimeType, mediaType: validation.mediaType };
+      const input: MediaProbeInput = body.kind === 'file'
+        ? { ...media, localSource: body.path, signal }
+        : { ...media, content: body.content, ...(upload.local ? { localSource: options.localUploadSource?.(upload.uploadId) } : {}) };
+      const metadata = await tryExtractMediaMetadata(mediaMetadataExtractor, input, request.log);
+      signal.throwIfAborted();
+      const derivatives = upload.local
+        ? undefined
+        : await tryGenerateMediaDerivatives(mediaDerivativeGenerator, input, request.log);
+      signal.throwIfAborted();
+      const properties = {
+        name: upload.name,
+        ...media,
+        tags: upload.tags,
+        ...(projectId !== undefined ? { projectId } : {}),
+        ...(derivatives ? { derivatives } : {}),
+        ...(metadata ? { metadata } : {}),
+        ...ownerInput(requestPrincipals, request),
+      };
+      const remoteUpload = remote && {
+        uploadId: upload.uploadId,
+        contentKey: remote.contentKey,
+        verifiedSha256: body.sha256,
+      };
+      let asset: Asset;
+      if (body.kind === 'file') {
+        if (!remoteUpload || !assetStore.createFromUploadFile) throw new Error('invalid upload storage');
+        asset = await assetStore.createFromUploadFile({
+          ...properties, remoteUpload, filePath: body.path, sizeBytes: body.sizeBytes, signal,
+        });
+      } else {
+        const { content: _content, ...created } = await assetStore.create({
+          ...properties,
+          ...(remoteUpload ? { remoteUpload } : {}),
+          ...(upload.local ? { localUpload: { uploadId: upload.uploadId, verifiedSha256: body.sha256 } } : {}),
+          content: body.content,
+        });
+        asset = created;
+      }
+      if (remote) {
+        try {
+          await remote.release();
+        } catch {
+          request.log.warn({ assetId: asset.id }, 'committed upload staging cleanup failed');
+        }
+      } else if (!upload.local) {
+        await uploadSessionStore.delete(upload.uploadId, scope);
+      }
+      return { status: 201, payload: { asset } };
+    };
+
+    if (options.uploadSpoolDirectory && remote?.open &&
+        sourceAssetStore instanceof PrismaAssetStore && sourceAssetStore.supportsUploadFile) {
+      reply.raw.once('close', cancel);
+      try {
+        if (reply.raw.destroyed) return reply;
+        const stream = await remote.open(signal);
+        if (!stream) return reply.code(409).send({ error: 'upload content is not ready' });
+        const response = await withUploadBody(stream, {
+          sizeBytes: upload.sizeBytes,
+          directory: options.uploadSpoolDirectory,
+          signal,
+          cleanupFailed: () => request.log.warn('upload spool cleanup failed'),
+        }, finish);
+        return reply.code(response.status).send(response.payload);
+      } finally {
+        reply.raw.off('close', cancel);
+      }
     }
-    const { content: _content, ...response } = asset;
-    return reply.code(201).send({ asset: response });
+    const content = await uploadSessionStore.getContent(upload.uploadId, scope);
+    if (!content) return reply.code(409).send({ error: 'upload content is not ready' });
+    const sizeBytes = content.byteLength;
+    const response = await finish(
+      sizeBytes > MAX_UPLOAD_BYTES ? { kind: 'tooLarge' }
+        : sizeBytes !== upload.sizeBytes ? { kind: 'wrongSize' }
+        : { kind: 'buffer', content, sizeBytes, sha256: (await uploadDigest(content, 'sha256')).toString('hex') },
+    );
+    return reply.code(response.status).send(response.payload);
   });
 
   const processAudio =
@@ -6790,12 +6859,12 @@ function extensionForResultMime(mimeType: string, mediaType: 'text' | 'image' | 
 function validateUploadContent(
   name: string,
   mimeType: string,
-  content: Buffer,
+  sizeBytes: number,
 ):
   | { ok: true; mediaType: Exclude<ReturnType<typeof detectMediaType>, undefined> }
   | { ok: false; status: 400 | 413 | 415; error: string } {
-  if (content.byteLength === 0) return { ok: false, status: 400, error: 'file cannot be empty' };
-  if (content.byteLength > MAX_UPLOAD_BYTES) {
+  if (sizeBytes === 0) return { ok: false, status: 400, error: 'file cannot be empty' };
+  if (sizeBytes > MAX_UPLOAD_BYTES) {
     return { ok: false, status: 413, error: UPLOAD_LIMIT_ERROR.error };
   }
   const mediaType = detectMediaType(name, mimeType);

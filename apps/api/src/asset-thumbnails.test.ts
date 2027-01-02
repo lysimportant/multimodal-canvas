@@ -175,6 +175,7 @@ describe('版本缩略图与有界缓存', () => {
     const generate = generator();
     generate.generate.mockImplementation(async (input) => {
       await gate;
+      if (!input.content) throw new Error('expected buffered thumbnail input');
       return [{ kind: 'thumbnail', mimeType: 'image/jpeg', content: Buffer.from(input.content) }];
     });
     const read = vi.spyOn(store, 'getVersionContent');
@@ -304,6 +305,7 @@ describe('版本缩略图与有界缓存', () => {
     const generate = generator();
     generate.generate.mockImplementationOnce(async (input) => {
       await store.createVersion(asset.id, { content: Buffer.from('two') });
+      if (!input.content) throw new Error('expected buffered thumbnail input');
       return [{ kind: 'thumbnail', mimeType: 'image/jpeg', content: Buffer.from(input.content) }];
     });
     const service = new AssetThumbnailService(store, generate);
