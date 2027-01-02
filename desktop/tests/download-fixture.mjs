@@ -104,7 +104,9 @@ export function createDownloadFixture() {
           actual.update(chunk);
         }
         if (byteCount !== definition.size) {
-          throw new Error(`Unexpected size for ${filePath}: expected ${definition.size}, got ${byteCount}`);
+          throw new Error(
+            `Unexpected size for ${filePath}: expected ${definition.size}, got ${byteCount}`,
+          );
         }
         const expected = createHash('sha256');
         for (const chunk of downloadChunks(definition)) expected.update(chunk);
