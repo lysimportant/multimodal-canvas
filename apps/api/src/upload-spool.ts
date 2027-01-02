@@ -8,7 +8,7 @@ const MEMORY_THRESHOLD = 2 * 1024 * 1024;
 export const MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
 
 export type UploadBody =
-  | { kind: 'file'; path: string; sizeBytes: number; sha256: string }
+  | { kind: 'file'; path: string; sizeBytes: number; sha256: string; contentMD5: string }
   | { kind: 'buffer'; content: Buffer; sizeBytes: number; sha256: string }
   | { kind: 'tooLarge' }
   | { kind: 'wrongSize' };
@@ -54,7 +54,9 @@ export async function withUploadBody<T>(
   let sinceYield = 0;
   // 等待文件打开时也可能发生上游断流，先接住错误，迭代器会传播对应的异常。
   const onError = () => {};
-  const cancel = () => { if (!options.http) source.destroy(); };
+  const cancel = () => {
+    if (!options.http) source.destroy();
+  };
   source.on('error', onError);
   signal.addEventListener('abort', cancel, { once: true });
   try {
@@ -65,7 +67,10 @@ export async function withUploadBody<T>(
       path = name;
     }
     let tooLarge = false;
+    // 文件上传使用普通定长 PUT，在同一遍读取时计算对象存储可验证的传输校验值。
+    const md5 = file ? createHash('md5') : undefined;
     try {
+      signal.throwIfAborted();
       for await (const chunk of source.iterator({ destroyOnReturn: false })) {
         signal.throwIfAborted();
         const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -76,6 +81,7 @@ export async function withUploadBody<T>(
         }
         // 会话小而实际对象大时，仍按实收长度检查 413，绝不把超出的内容积在内存。
         if (total > sizeBytes) continue;
+        if (!file) chunks.push(bytes);
         for (let offset = 0; offset < bytes.length; offset += MEMORY_THRESHOLD) {
           const part = bytes.subarray(offset, offset + MEMORY_THRESHOLD);
           if (sinceYield >= MEMORY_THRESHOLD) {
@@ -84,9 +90,9 @@ export async function withUploadBody<T>(
             sinceYield = 0;
           }
           hash.update(part);
+          md5?.update(part);
           sinceYield += part.length;
           if (file) await file.writeFile(part);
-          else chunks.push(part);
         }
       }
     } finally {
@@ -96,13 +102,22 @@ export async function withUploadBody<T>(
     signal.throwIfAborted();
     if (tooLarge) return await consume({ kind: 'tooLarge' });
     if (options.contentLength !== undefined && total !== options.contentLength) {
-      throw Object.assign(new Error('invalid content length'), { code: 'FST_ERR_CTP_INVALID_CONTENT_LENGTH' });
+      throw Object.assign(new Error('invalid content length'), {
+        code: 'FST_ERR_CTP_INVALID_CONTENT_LENGTH',
+      });
     }
     if (total !== sizeBytes) return await consume({ kind: 'wrongSize' });
     const sha256 = hash.digest('hex');
-    return await consume(path
-      ? { kind: 'file', path, sizeBytes, sha256 }
-      : { kind: 'buffer', content: chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total), sizeBytes, sha256 });
+    return await consume(
+      path && md5
+        ? { kind: 'file', path, sizeBytes, sha256, contentMD5: md5.digest('base64') }
+        : {
+            kind: 'buffer',
+            content: chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total),
+            sizeBytes,
+            sha256,
+          },
+    );
   } finally {
     signal.removeEventListener('abort', cancel);
     if (!options.http && !source.destroyed) source.destroy();

@@ -37,10 +37,15 @@ export async function fetchAssetVersions(
   assetId: string,
   apiBaseUrl: string,
   fetcher: typeof fetch = fetch,
+  signal?: AbortSignal,
 ): Promise<AssetVersionSummary[]> {
+  signal?.throwIfAborted();
   const baseUrl = apiBaseUrl.replace(/\/$/, '');
-  const response = await fetcher(`${baseUrl}/v1/assets/${encodeURIComponent(assetId)}/versions`);
+  const url = `${baseUrl}/v1/assets/${encodeURIComponent(assetId)}/versions`;
+  const response = await (signal ? fetcher(url, { signal }) : fetcher(url));
+  signal?.throwIfAborted();
   const payload = (await response.json().catch(() => ({}))) as AssetVersionsResponse;
+  signal?.throwIfAborted();
   if (!response.ok) {
     throw new Error(payload.error ?? '结果版本加载失败');
   }

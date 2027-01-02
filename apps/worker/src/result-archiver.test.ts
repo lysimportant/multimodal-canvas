@@ -690,6 +690,91 @@ describe('S3 普通文件流上传', () => {
 });
 
 describe('PrismaResultAssetArchiver', () => {
+  it('lets a small buffered result advance while large buffered results are being hashed', async () => {
+    const results = [
+      { runId: 'buffered-large-a', content: Buffer.alloc(6 * 1024 * 1024 + 13, 41) },
+      { runId: 'buffered-large-b', content: Buffer.alloc(4 * 1024 * 1024 + 7, 83) },
+      { runId: 'buffered-small', content: Buffer.from('small synthetic image') },
+    ];
+    const record = vi.fn(async (_data: Record<string, unknown>) => undefined);
+    const put = vi.fn<ResultBlobStore['put']>();
+    const extract = vi.fn(async (input: { content?: Buffer }) => ({
+      byteLength: input.content?.byteLength,
+    }));
+    const archiver = new PrismaResultAssetArchiver(fakePrisma(record), {
+      blobStore: { put, delete: vi.fn() },
+      metadataExtractor: { extract },
+    });
+    const firstTurn = new Promise<number | undefined>((resolve) => {
+      setImmediate(() => resolve(extract.mock.calls[0]?.[0].content?.length));
+    });
+    const pending = results.map(({ runId, content }) =>
+      archiver.archive({
+        runId,
+        snapshot,
+        result: { ...result, mediaType: 'image' },
+        providerJob,
+        archiveInput: { mediaType: 'image', mimeType: 'image/png', content },
+      }),
+    );
+
+    const [firstProbedSize, archived] = await Promise.all([firstTurn, Promise.all(pending)]);
+
+    expect(firstProbedSize).toBe(results[2]!.content.length);
+    expect(extract).toHaveBeenCalledTimes(3);
+    expect(put).toHaveBeenCalledTimes(3);
+    expect(record).toHaveBeenCalledTimes(6);
+    for (const [index, { content }] of results.entries()) {
+      const sha256 = createHash('sha256').update(content).digest('hex');
+      const asset = archived[index]!;
+      expect(asset).toMatchObject({ sha256, sizeBytes: content.byteLength, version: 1 });
+      const contentKey = `assets/${asset.assetId}/v1-${sha256}`;
+      const source = put.mock.calls.find(([key]) => key === contentKey);
+      expect(source?.[1]).toBe(content);
+      expect(record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          assetId: asset.assetId,
+          version: 1,
+          sha256,
+          sizeBytes: BigInt(content.byteLength),
+          contentKey,
+        }),
+      );
+    }
+  });
+
+  it('stops hashing a cancelled buffered result before probing, uploading or committing', async () => {
+    const record = vi.fn(async (_data: Record<string, unknown>) => undefined);
+    const put = vi.fn<ResultBlobStore['put']>();
+    const remove = vi.fn<ResultBlobStore['delete']>();
+    const extract = vi.fn(async () => ({}));
+    const archiver = new PrismaResultAssetArchiver(fakePrisma(record), {
+      blobStore: { put, delete: remove },
+      metadataExtractor: { extract },
+    });
+    const controller = new AbortController();
+    const content = Buffer.alloc(6 * 1024 * 1024, 41);
+    const cancel = setImmediate(() => controller.abort());
+    try {
+      await expect(
+        archiver.archive({
+          runId: 'buffered-cancellation',
+          snapshot,
+          result: { ...result, mediaType: 'image' },
+          providerJob,
+          archiveInput: { mediaType: 'image', mimeType: 'image/png', content },
+          signal: controller.signal,
+        }),
+      ).rejects.toMatchObject({ name: 'WorkerCancellationError' });
+      expect(extract).not.toHaveBeenCalled();
+      expect(put).not.toHaveBeenCalled();
+      expect(remove).not.toHaveBeenCalled();
+      expect(record).not.toHaveBeenCalled();
+    } finally {
+      clearImmediate(cancel);
+    }
+  });
+
   it('rejects DNS rebinding at the actual socket lookup without connecting to loopback', async () => {
     let requests = 0;
     const server = createServer((_request, response) => {

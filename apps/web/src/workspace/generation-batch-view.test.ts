@@ -1,4 +1,4 @@
-import { applyNodeChanges } from '@xyflow/react';
+import { applyNodeChanges, type NodeChange } from '@xyflow/react';
 import { describe, expect, it } from 'vitest';
 import type { AssetFlowNode, FlowEdge } from '../canvas-utils';
 import {
@@ -215,6 +215,69 @@ describe('批量卡牌显示投影', () => {
       expect(node.className?.split(' ')).not.toContain('is-generation-batch-dragging');
     }
     expect(settled.map((node) => node.position)).toEqual(moved.map((node) => node.position));
+  });
+
+  it('千节点多选拖动只读取一次画布成员，保持变更顺序与真实坐标', () => {
+    const batchCount = 334;
+    const batches = Array.from({ length: batchCount }, (_, batchIndex) =>
+      batchNodes().map((node, index) => ({
+        ...node,
+        id: `batch-${batchIndex}-${index}`,
+        position: { x: node.position.x, y: node.position.y + batchIndex * 300 },
+        data: {
+          ...node.data,
+          generationBatch: {
+            id: `batch-${batchIndex}`,
+            rootNodeId: `batch-${batchIndex}-0`,
+            index,
+          },
+        },
+      })),
+    );
+    const nodes = [
+      ...batches.map(([root]) => root!),
+      ...batches.map(([, , back]) => back!),
+      ...batches.map(([, middle]) => middle!),
+    ];
+    const { views } = projectGenerationBatches(nodes, []);
+    let nodeReads = 0;
+    const countedNodes = new Proxy(nodes, {
+      get(target, key, receiver) {
+        if (typeof key === 'string' && /^\d+$/.test(key)) nodeReads++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const delta = { x: 30, y: -15 };
+    const shift = ({ position }: AssetFlowNode) => ({
+      x: position.x + delta.x,
+      y: position.y + delta.y,
+    });
+    const reversedBatches = [...batches].reverse();
+    const roots = reversedBatches.map(([root]) => ({
+      id: root!.id,
+      type: 'position' as const,
+      position: shift(root!),
+      dragging: true,
+    }));
+    const selection = { id: nodes[0]!.id, type: 'select', selected: true } as const;
+    const changes: NodeChange<AssetFlowNode>[] = [
+      selection,
+      ...roots,
+      { id: batches[0]![1]!.id, type: 'select', selected: true },
+      { id: batches[0]![1]!.id, type: 'position', position: { x: 0, y: 0 } },
+    ];
+
+    const result = reconcileGenerationBatchChanges(changes, countedNodes, views);
+
+    expect(nodeReads).toBe(nodes.length);
+    expect(result.slice(0, roots.length + 1)).toEqual([selection, ...roots]);
+    expect(result.slice(roots.length + 1).map((change) => 'id' in change && change.id)).toEqual(
+      reversedBatches.flatMap(([, middle, back]) => [back!.id, middle!.id]),
+    );
+    const moved = applyNodeChanges(result, nodes);
+    expect(moved.map((node) => node.position)).toEqual(nodes.map(shift));
+    expect(moved.filter((node) => node.selected).map((node) => node.id)).toEqual([selection.id]);
+    expect(moved.every((node) => node.dragging)).toBe(true);
   });
 
   it('展开后移动首节点只影响自己，独立节点的尺寸变化继续传给原有处理器', () => {

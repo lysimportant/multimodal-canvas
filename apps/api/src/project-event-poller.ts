@@ -2,7 +2,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { RunRecord } from '@multimodal-canvas/domain';
 import type { ProjectScope, ProjectStore } from './projects';
 import { PROJECT_RUN_CHANGE_PAGE_SIZE, type ProjectRunChangeCursor } from './run-persistence';
-import type { RunService } from './runs';
+import { listLatestProjectRuns, type RunService } from './runs';
 
 const POLL_INTERVAL_MS = 500;
 const SSE_RUN_DETAIL_BATCH_SIZE = 16;
@@ -18,6 +18,29 @@ export type ProjectEventSubscriber = {
 
 type Subscription = { subscriber: ProjectEventSubscriber };
 type PollRound = Map<Subscription, number>;
+
+/** Share the initial run read and its start time while the query is in flight. */
+export function createProjectRunReplayReader(runService: RunService) {
+  const pendingReads = new Map<string, Promise<{ startedAt: Date; runs: RunRecord[] }>>();
+
+  return (ownerId: string | undefined, projectId: string, latestOnly: boolean) => {
+    const key = JSON.stringify([ownerId, projectId, latestOnly]);
+    const pending = pendingReads.get(key);
+    if (pending) return pending;
+
+    const startedAt = new Date();
+    const read = Promise.resolve()
+      .then(async () => {
+        const runs = latestOnly
+          ? await listLatestProjectRuns(runService, projectId)
+          : await runService.listByProject(projectId);
+        return { startedAt, runs };
+      })
+      .finally(() => pendingReads.delete(key));
+    pendingReads.set(key, read);
+    return read;
+  };
+}
 
 function earliestCursor(recipients: PollRound) {
   let earliest = Infinity;

@@ -28,24 +28,23 @@ export function AssetGenerationHistory({ asset, onClose }: { asset: Asset; onClo
   const [previewOpen, setPreviewOpen] = useState(false);
 
   useEffect(() => {
-    let active = true;
-    void fetchAssetVersions(asset.id, API_BASE_URL, apiFetch)
+    const controller = new AbortController();
+    const { signal } = controller;
+    void fetchAssetVersions(asset.id, API_BASE_URL, apiFetch, signal)
       .then((records) => {
-        if (!active) return;
+        if (signal.aborted) return;
         setVersions(records);
         setVersion((current) => current ?? records.at(-1)?.version);
         if (!records.length) setState({ status: 'missing' });
       })
       .catch((error: unknown) => {
-        if (active)
+        if (!signal.aborted)
           setState({
             status: 'failed',
             message: error instanceof Error ? error.message : '版本加载失败',
           });
       });
-    return () => {
-      active = false;
-    };
+    return () => controller.abort();
   }, [asset.id, retry]);
 
   useEffect(() => {

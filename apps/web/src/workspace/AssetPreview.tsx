@@ -1759,6 +1759,7 @@ export function AssetViewerDialog({
  * 音频只在播放控件上隔离拖动，外围留白仍可移动节点。
  */
 type PreviewMediaElement = HTMLImageElement | HTMLVideoElement;
+type ImagePrefetchIntent = 'pointer' | 'focus';
 type PreviewPress = {
   enabled: boolean;
   released: boolean;
@@ -1821,6 +1822,25 @@ function MediaArtifactPreview({
   const [loadState, setLoadState] = useState<AssetPreviewLoadState>('loading');
   const failedInline = loadState === 'error';
   const [viewerOpen, setViewerOpen] = useState(false);
+  const imagePrefetch = useRef<Partial<Record<ImagePrefetchIntent, () => void>>>({});
+  const restoringPreviewFocus = useRef(false);
+  useEffect(() => {
+    return () => {
+      imagePrefetch.current.pointer?.();
+      imagePrefetch.current.focus?.();
+      imagePrefetch.current = {};
+    };
+  }, [
+    allowOpen,
+    asset.contentUrl,
+    asset.id,
+    asset.latestVersion,
+    canvasNode,
+    isThumbnail,
+    kind,
+    mediaClickPreviewEnabled,
+    viewerOpen,
+  ]);
   const [videoPlaying, setVideoPlaying] = useState(false);
   const [videoStarted, setVideoStarted] = useState(false);
   const [videoWaiting, setVideoWaiting] = useState(false);
@@ -2145,9 +2165,18 @@ function MediaArtifactPreview({
   const cancelMediaPress = () => {
     if (previewPress.current) previewPress.current.enabled = false;
   };
-  const prefetchMedia = () => {
+  const startImagePrefetch = (source: ImagePrefetchIntent) => {
+    if (kind !== 'image' || !isThumbnail || viewerOpen || imagePrefetch.current[source]) return;
+    const release = prefetchOriginalImage(resolveOriginalImageAsset(asset));
+    if (release) imagePrefetch.current[source] = release;
+  };
+  const stopImagePrefetch = (source: ImagePrefetchIntent) => {
+    imagePrefetch.current[source]?.();
+    delete imagePrefetch.current[source];
+  };
+  const prefetchMedia = (source: ImagePrefetchIntent) => {
     if (!mediaClickPreviewEnabled) return;
-    if (kind === 'image' && isThumbnail) prefetchOriginalImage(resolveOriginalImageAsset(asset));
+    startImagePrefetch(source);
     intent.schedule();
   };
   const mediaPreviewProps = canActivateMedia
@@ -2168,9 +2197,13 @@ function MediaArtifactPreview({
                 }
               },
               onFocus: (event: ReactFocusEvent<PreviewMediaElement>) => {
-                if (event.currentTarget.matches(':focus-visible')) prefetchMedia();
+                if (restoringPreviewFocus.current) return;
+                if (event.currentTarget.matches(':focus-visible')) prefetchMedia('focus');
               },
-              onBlur: intent.stop,
+              onBlur: () => {
+                stopImagePrefetch('focus');
+                intent.stop();
+              },
             }
           : {}),
         onPointerDown: (event: ReactPointerEvent<PreviewMediaElement>) => {
@@ -2186,6 +2219,7 @@ function MediaArtifactPreview({
           };
         },
         onPointerCancel: () => {
+          stopImagePrefetch('pointer');
           if (canvasMedia) cancelMediaPress();
           else previewPress.current = null;
         },
@@ -2193,13 +2227,14 @@ function MediaArtifactPreview({
         onPointerUp: canvasMedia ? trackMediaPress : undefined,
         onPointerEnter: canvasMedia
           ? (event: ReactPointerEvent<PreviewMediaElement>) => {
-              if (event.pointerType === 'mouse') prefetchMedia();
+              if (event.pointerType === 'mouse') prefetchMedia('pointer');
             }
           : undefined,
         onPointerLeave: canvasMedia
           ? () => {
               // 触屏先抬起并离开画面，随后才触发 click。
               if (!previewPress.current?.released) cancelMediaPress();
+              stopImagePrefetch('pointer');
               intent.stop();
             }
           : undefined,
@@ -2445,11 +2480,14 @@ function MediaArtifactPreview({
       aria-label={previewName}
       title={`预览${mediaKindLabel(kind)}`}
       onPointerEnter={(event) => {
-        if (kind === 'image' && isThumbnail)
-          prefetchOriginalImage(resolveOriginalImageAsset(asset));
+        startImagePrefetch('pointer');
         if (event.pointerType === 'mouse') intent.schedule();
       }}
-      onPointerLeave={intent.stop}
+      onPointerLeave={() => {
+        stopImagePrefetch('pointer');
+        intent.stop();
+      }}
+      onPointerCancel={() => stopImagePrefetch('pointer')}
       onFocus={(event) => {
         if (event.currentTarget.matches(':focus-visible')) intent.schedule();
       }}
@@ -2535,7 +2573,12 @@ function MediaArtifactPreview({
                   const media = kind === 'image' ? imageRef.current : videoRef.current;
                   if (!media?.isConnected) return;
                   event.preventDefault();
-                  media.focus({ preventScroll: true });
+                  restoringPreviewFocus.current = kind === 'image';
+                  try {
+                    media.focus({ preventScroll: true });
+                  } finally {
+                    restoringPreviewFocus.current = false;
+                  }
                 }
               : undefined
           }

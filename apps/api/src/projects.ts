@@ -61,6 +61,10 @@ export type CanvasPositionsPatch = {
   positions: { id: string; x: number; y: number }[];
 };
 
+export type CanvasLayoutPatch = CanvasPositionsPatch & {
+  groupPositions: CanvasPositionsPatch['positions'];
+};
+
 export type CanvasNodeChangeCounts = {
   updated: number;
   moved: number;
@@ -97,6 +101,7 @@ export interface ProjectStore {
     patch: CanvasPositionsPatch,
     scope?: ProjectScope,
   ): Promise<number>;
+  updateCanvasLayout?(id: string, patch: CanvasLayoutPatch, scope?: ProjectScope): Promise<number>;
   getModelDefaults(id: string, scope?: ProjectScope): Promise<ProjectModelDefaults | undefined>;
   updateModelDefaults(
     id: string,
@@ -131,11 +136,37 @@ function assertValidCanvasPositions(positions: CanvasPositionsPatch['positions']
     if (!id || ids.has(id) || !Number.isFinite(x) || !Number.isFinite(y)) {
       throw new ProjectStoreError(
         'invalid_positions',
-        'canvas positions require unique node IDs and finite coordinates',
+        'canvas positions require unique IDs and finite coordinates',
       );
     }
     ids.add(id);
   }
+}
+
+function moveCanvasGroups(
+  stored: unknown,
+  positions: CanvasLayoutPatch['groupPositions'],
+): CanvasGroup[] {
+  if (!canvasGroupSchema.array().safeParse(stored).success) {
+    throw new ProjectStoreError('invalid_positions', 'canvas groups are missing or invalid');
+  }
+  // 校验后仍从原始 JSON 复制，避免解析器裁掉扩展字段或规范化组名。
+  const pending = new Map(positions.map(({ id, x, y }) => [id, { x, y }]));
+  const seen = new Set<string>();
+  const groups = (stored as CanvasGroup[]).map((group) => {
+    if (seen.has(group.id)) {
+      throw new ProjectStoreError('invalid_positions', 'canvas group IDs must be unique');
+    }
+    seen.add(group.id);
+    const position = pending.get(group.id);
+    if (!position) return group;
+    pending.delete(group.id);
+    return { ...group, position: { ...group.position, ...position } };
+  });
+  if (pending.size) {
+    throw new ProjectStoreError('invalid_positions', 'canvas positions reference a missing group');
+  }
+  return groups;
 }
 
 /** 标签和位置不改变素材绑定；同一 ID 换固定版本、类型或模式则是新绑定。 */
@@ -287,12 +318,22 @@ export class MemoryProjectStore implements ProjectStore {
     return nextCanvas;
   }
 
-  async updateCanvasPositions(
+  updateCanvasPositions(id: string, patch: CanvasPositionsPatch, scope?: ProjectScope) {
+    return this.writeCanvasPositions(id, patch, scope);
+  }
+
+  updateCanvasLayout(id: string, patch: CanvasLayoutPatch, scope?: ProjectScope) {
+    return this.writeCanvasPositions(id, patch, scope, patch.groupPositions);
+  }
+
+  private async writeCanvasPositions(
     id: string,
     patch: CanvasPositionsPatch,
     scope: ProjectScope = {},
+    groupPositions?: CanvasLayoutPatch['groupPositions'],
   ): Promise<number> {
-    assertValidCanvasPositions(patch.positions);
+    if (groupPositions) assertValidCanvasPositions(groupPositions);
+    if (!groupPositions || patch.positions.length) assertValidCanvasPositions(patch.positions);
     const project = this.projects.get(id);
     if (!project || (scope.ownerId && project.ownerId !== scope.ownerId)) {
       throw new ProjectStoreError('not_found', 'project not found');
@@ -305,6 +346,7 @@ export class MemoryProjectStore implements ProjectStore {
       );
     }
 
+    const groups = groupPositions && moveCanvasGroups(project.canvas.groups, groupPositions);
     const positionsById = new Map(patch.positions.map(({ id, x, y }) => [id, { x, y }]));
     const nodes = project.canvas.nodes.map((node) => {
       const position = positionsById.get(node.id);
@@ -319,7 +361,7 @@ export class MemoryProjectStore implements ProjectStore {
     const revision = patch.revision + 1;
     this.projects.set(id, {
       ...project,
-      canvas: { ...project.canvas, revision, nodes },
+      canvas: { ...project.canvas, revision, nodes, ...(groups && { groups }) },
       updatedAt: this.nextTimestamp(),
     });
     return revision;
@@ -1337,12 +1379,22 @@ export class PrismaProjectStore implements ProjectStore {
     return nextDocument;
   }
 
-  async updateCanvasPositions(
+  updateCanvasPositions(id: string, patch: CanvasPositionsPatch, scope?: ProjectScope) {
+    return this.writeCanvasPositions(id, patch, scope);
+  }
+
+  updateCanvasLayout(id: string, patch: CanvasLayoutPatch, scope?: ProjectScope) {
+    return this.writeCanvasPositions(id, patch, scope, patch.groupPositions);
+  }
+
+  private async writeCanvasPositions(
     id: string,
     patch: CanvasPositionsPatch,
     scope: ProjectScope = {},
+    groupPositions?: CanvasLayoutPatch['groupPositions'],
   ): Promise<number> {
-    assertValidCanvasPositions(patch.positions);
+    if (groupPositions) assertValidCanvasPositions(groupPositions);
+    if (!groupPositions || patch.positions.length) assertValidCanvasPositions(patch.positions);
     const projectWhere = { id, ...(scope.ownerId ? { ownerId: scope.ownerId } : {}) };
     const canvasWhere = {
       projectId: id,
@@ -1355,7 +1407,7 @@ export class PrismaProjectStore implements ProjectStore {
           .updateManyAndReturn({
             where: { ...canvasWhere, revision: patch.revision },
             data: { revision: { increment: 1 } },
-            select: { id: true, revision: true },
+            select: { id: true, revision: true, ...(groupPositions && { groups: true }) },
           })
           .catch((error: unknown) => {
             // Prisma 拒绝无法匹配项目的 UUID 参数，而不会返回零行。
@@ -1375,6 +1427,15 @@ export class PrismaProjectStore implements ProjectStore {
             'canvas revision is stale',
             current.revision,
           );
+        }
+
+        if (groupPositions) {
+          const groups = moveCanvasGroups(canvas.groups, groupPositions);
+          await transaction.canvas.update({
+            where: { id: canvas.id },
+            data: { groups },
+            select: { id: true },
+          });
         }
 
         const batchSize = 500;

@@ -1,4 +1,7 @@
 import { createHash } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { PrismaClient } from '@prisma/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryBlobStore, PrismaAssetStore } from './assets';
@@ -26,19 +29,27 @@ const metadata = {
   sha256: createHash('sha256').update(content).digest('hex'),
 };
 const apps: App[] = [];
+const directories: string[] = [];
 
 afterEach(async () => {
   await Promise.all(apps.splice(0).map((app) => app.close()));
+  await Promise.all(directories.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
 });
 
-async function fixture({ loseCommitResponse = false } = {}) {
+async function fixture({ loseCommitResponse = false, spool = false } = {}) {
   vi.stubEnv('API_JWT_SECRET', 'synthetic-test-secret');
   const auth = new TestAuthContext();
   const owner = await auth.session({ email: 'upload-owner@example.test' });
   const headers = { authorization: `Bearer ${owner.accessToken}` };
   const blobStore = new MemoryBlobStore();
+  const directory = spool ? await mkdtemp(join(tmpdir(), 'upload-receipt-')) : undefined;
+  if (directory) {
+    directories.push(directory);
+    // 小文件仍在内存校验，文件流能力仅用于协商。
+    Object.assign(blobStore, { putFile: vi.fn().mockRejectedValue(new Error('unexpected file')) });
+  }
   const sessions = new Map<string, SessionRow>();
   const assets: Row[] = [];
   const versions: Row[] = [];
@@ -55,7 +66,13 @@ async function fixture({ loseCommitResponse = false } = {}) {
       return row && (where.ownerId === undefined || row.ownerId === where.ownerId) ? row : null;
     },
     findUnique: async ({ where }: { where: SessionLookup }) => sessions.get(where.uploadId) ?? null,
-    delete: async ({ where }: { where: SessionLookup }) => sessions.delete(where.uploadId),
+    delete: async ({ where }: { where: SessionLookup }) => {
+      const row = sessions.get(where.uploadId);
+      if (!row || (where.ownerId !== undefined && row.ownerId !== where.ownerId))
+        throw Object.assign(new Error('session missing'), { code: 'P2025' });
+      sessions.delete(where.uploadId);
+      return row;
+    },
   };
 
   function transactionClient() {
@@ -116,7 +133,12 @@ async function fixture({ loseCommitResponse = false } = {}) {
     },
   } as unknown as PrismaClient;
 
-  function makeApp({ separateSessionClient = false } = {}) {
+  function makeApp({
+    separateSessionClient = false,
+    presigned = false,
+    localFirst = false,
+    disableSpool = false,
+  } = {}) {
     const sessionClient = separateSessionClient
       ? ({ uploadSession } as unknown as PrismaClient)
       : prisma;
@@ -124,13 +146,20 @@ async function fixture({ loseCommitResponse = false } = {}) {
       ...auth.appOptions,
       logger: false,
       assetStore: new PrismaAssetStore(prisma, { blobStore }),
-      uploadSessionStore: new PrismaUploadSessionStore(sessionClient, { blobStore }),
+      ...(directory && !disableSpool ? { uploadSpoolDirectory: directory } : {}),
+      uploadSessionStore: new PrismaUploadSessionStore(sessionClient, {
+        blobStore,
+        ...(localFirst ? { localFirst, localStore: blobStore } : {}),
+        ...(presigned
+          ? { uploadUrlForKey: async (key: string) => `https://storage.test/${key}` }
+          : {}),
+      }),
     });
     apps.push(app);
     return app;
   }
 
-  async function prepare(app: App) {
+  async function initialize(app: App) {
     const init = await app.inject({
       method: 'POST',
       url: '/v1/assets/uploads/init',
@@ -138,20 +167,22 @@ async function fixture({ loseCommitResponse = false } = {}) {
       payload: metadata,
     });
     expect(init.statusCode, init.body).toBe(201);
-    const { uploadId, uploadUrl, completeUrl } = init.json<{
+    const session = init.json<{
       uploadId: string;
       uploadUrl: string;
       completeUrl: string;
+      inlineCompletion?: boolean;
     }>();
-    const staged = await app.inject({
-      method: 'PUT',
-      url: uploadUrl,
-      headers: { ...headers, 'content-type': 'application/octet-stream' },
-      payload: content,
-    });
-    expect(staged.statusCode, staged.body).toBe(204);
+    const { uploadId, uploadUrl, completeUrl } = session;
     return {
-      uploadId,
+      ...session,
+      put: (target: App, query = '') =>
+        target.inject({
+          method: 'PUT',
+          url: uploadUrl + query,
+          headers: { ...headers, 'content-type': 'application/octet-stream' },
+          payload: content,
+        }),
       contentKey: `uploads/${uploadId}`,
       complete: (target: App) =>
         target.inject({
@@ -163,8 +194,16 @@ async function fixture({ loseCommitResponse = false } = {}) {
     };
   }
 
+  async function prepare(app: App) {
+    const session = await initialize(app);
+    const staged = await session.put(app);
+    expect(staged.statusCode, staged.body).toBe(204);
+    return session;
+  }
+
   return {
     makeApp,
+    initialize,
     prepare,
     blobStore,
     sessions,
@@ -176,6 +215,74 @@ async function fixture({ loseCommitResponse = false } = {}) {
 }
 
 describe('durable upload completion', () => {
+  it('only advertises inline completion on compatible transactional proxies', async () => {
+    const f = await fixture({ spool: true });
+    for (const options of [
+      { separateSessionClient: true },
+      { presigned: true },
+      { localFirst: true },
+      { disableSpool: true },
+    ]) {
+      const upload = await f.initialize(f.makeApp(options));
+      expect(upload).not.toHaveProperty('inlineCompletion');
+    }
+  });
+
+  it('can complete once after a proxy without the capability responds with 204', async () => {
+    const f = await fixture({ spool: true });
+    const app = f.makeApp();
+    const upload = await f.initialize(app);
+    expect(upload.inlineCompletion).toBe(true);
+    const staged = await upload.put(f.makeApp({ disableSpool: true }), '?complete=personal');
+    expect(staged.statusCode, staged.body).toBe(204);
+    expect(f.assets).toHaveLength(0);
+    const reply = await upload.complete(app);
+    expect(reply.statusCode, reply.body).toBe(201);
+    expect(f.versions).toHaveLength(1);
+    expect(f.sessions.size).toBe(0);
+  });
+
+  it('acknowledges inline commits before slow cleanup and drains it on shutdown', async () => {
+    const f = await fixture({ spool: true });
+    const app = f.makeApp();
+    const upload = await f.initialize(app);
+    let fail!: (error: Error) => void;
+    const pending = new Promise<void>((_, reject) => {
+      fail = reject;
+    });
+    const deleted = vi.spyOn(f.blobStore, 'delete').mockReturnValue(pending);
+    try {
+      const reply = await upload.put(app, '?complete=personal');
+      expect(reply.statusCode, reply.body).toBe(201);
+      expect(deleted).toHaveBeenCalledExactlyOnceWith(upload.contentKey, expect.any(AbortSignal));
+      let closed = false;
+      const closing = app.close().then(() => {
+        closed = true;
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(closed).toBe(false);
+      fail(new Error('synthetic cleanup failure'));
+      await closing;
+      expect(await f.blobStore.get(String(f.versions[0]?.contentKey))).toEqual(content);
+      expect(f.sessions.size).toBe(0);
+    } finally {
+      fail(new Error('synthetic cleanup failure'));
+    }
+  });
+
+  it('preserves the inline asset after losing the commit response', async () => {
+    const f = await fixture({ spool: true, loseCommitResponse: true });
+    const app = f.makeApp();
+    const upload = await f.initialize(app);
+    const deleted = vi.spyOn(f.blobStore, 'delete');
+    const reply = await upload.put(app, '?complete=personal');
+    expect(reply.statusCode).toBe(500);
+    expect(f.sessions.size).toBe(0);
+    expect(f.versions).toHaveLength(1);
+    expect(await f.blobStore.get(String(f.versions[0]?.contentKey))).toEqual(content);
+    expect(deleted).not.toHaveBeenCalled();
+  });
+
   it('leaves session cleanup to the session store when the Prisma clients differ', async () => {
     const f = await fixture();
     const app = f.makeApp({ separateSessionClient: true });

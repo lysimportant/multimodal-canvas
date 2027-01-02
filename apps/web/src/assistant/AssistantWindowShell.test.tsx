@@ -49,6 +49,14 @@ describe('AssistantWindowShell geometry helpers', () => {
     expect(clampSidebarWidth(200, 1440)).toBe(320);
   });
 
+  it('keeps the ball above the right-hand zoom badge on narrow phones', () => {
+    const viewport = { width: 320, height: 640 };
+    const point = clampBallPosition({ x: 256, y: 485 }, viewport);
+    expect(point.x).toBe(256);
+    expect(point.y + ASSISTANT_BALL_SIZE).toBeLessThanOrEqual(640 - 109 - 28 - 8);
+    expect(clampBallPosition({ x: 256, y: 260 }, viewport)).toEqual({ x: 256, y: 260 });
+  });
+
   it('snaps ball to nearest edge and keeps clear of bottom-left zoom safe area', () => {
     const viewport = { width: 1280, height: 800 };
     const clamped = clampBallPosition({ x: 40, y: 760 }, viewport);

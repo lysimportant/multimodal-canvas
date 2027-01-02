@@ -82,6 +82,37 @@ describe('Skill 工作台资源上传', () => {
     });
   });
 
+  it('摘要与上传复用原始缓冲，结果不明时不重发', async () => {
+    const content = new TextEncoder().encode('fixture').buffer;
+    const file = new File([content], 'fixture.txt', { type: 'text/plain' });
+    const read = vi.fn().mockResolvedValue(content);
+    Object.defineProperty(file, 'arrayBuffer', { value: read });
+    const fetcher = vi.fn().mockResolvedValueOnce(
+      Response.json({
+        uploadId: 'fixture',
+        uploadUrl: '/v1/assets/uploads/fixture',
+        completeUrl: '/v1/assets/uploads/complete',
+        inlineCompletion: true,
+      }),
+    );
+    vi.stubGlobal('fetch', fetcher);
+    vi.stubGlobal(
+      'XMLHttpRequest',
+      class extends FakeXMLHttpRequest {
+        status = 502;
+      },
+    );
+    await expect(uploadSkillWorkbenchAsset(file)).rejects.toThrow('请先刷新资源库核对');
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(FakeXMLHttpRequest.instances).toHaveLength(1);
+    expect(FakeXMLHttpRequest.instances[0]?.body).toBe(content);
+    expect(FakeXMLHttpRequest.instances[0]?.open).toHaveBeenCalledWith(
+      'PUT',
+      expect.stringMatching(/\/fixture\?complete=personal$/),
+    );
+  });
+
   it('空文件在初始化前拒绝，不发送任何写请求', async () => {
     const fetcher = vi.fn();
     vi.stubGlobal('fetch', fetcher);

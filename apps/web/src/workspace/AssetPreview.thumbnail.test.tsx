@@ -1,11 +1,13 @@
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { StrictMode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Asset } from '@multimodal-canvas/domain';
 import * as auth from '../auth-client';
 import * as exports from '../export-utils';
-import { AssetPreview } from './AssetPreview';
-import { clearOriginalImageCache } from './image-original-cache';
+import { AssetPreview, AssetViewerDialog } from './AssetPreview';
+import { clearOriginalImageCache, useCachedOriginalImage } from './image-original-cache';
 import { clearImageThumbnailCache } from './image-thumbnail-cache';
 
 /** 独立合成的原文件版本，避免测试读取真实项目。 */
@@ -39,6 +41,29 @@ function thumb() {
       'x-original-height': '2160',
     },
   });
+}
+
+function original() {
+  return new Response('synthetic original', { headers: { 'content-type': 'image/png' } });
+}
+
+function mockPendingOriginals() {
+  const reads: Array<{
+    url: string;
+    signal: AbortSignal;
+    finish: () => void;
+  }> = [];
+  vi.spyOn(auth, 'apiFetch').mockImplementation(async (url, init) => {
+    if (String(url).endsWith('/derivatives/thumbnail')) return thumb();
+    if (String(url).endsWith('/content') && init?.signal) {
+      const signal = init.signal;
+      return new Promise<Response>((resolve) => {
+        reads.push({ url: String(url), signal, finish: () => resolve(original()) });
+      });
+    }
+    throw new Error(`非预期测试请求 ${url}`);
+  });
+  return reads;
 }
 
 function syntheticOssDownloadUrl(): string {
@@ -285,6 +310,141 @@ describe('缩略图展示与原文件隔离', () => {
     );
     expect(fetch.mock.calls.every(([url]) => String(url).endsWith('/derivatives/thumbnail'))).toBe(
       true,
+    );
+  });
+});
+
+describe('固定版本原图请求生命周期', () => {
+  it('指针离开取消预热，重新打开后把进行中的预热交给大图预览', async () => {
+    const reads = mockPendingOriginals();
+    const view = render(<AssetPreview asset={asset} thumbnail mode="content" />);
+    const expand = await screen.findByRole('button', { name: `预览图片：${asset.name}` });
+    fireEvent.pointerEnter(expand);
+    expect(reads).toHaveLength(1);
+    fireEvent.pointerLeave(expand);
+    await waitFor(() => expect(reads[0].signal.aborted).toBe(true));
+
+    fireEvent.pointerEnter(expand);
+    expect(reads).toHaveLength(2);
+    fireEvent.click(expand);
+    fireEvent.pointerLeave(expand);
+    await act(async () => {});
+    expect(reads).toHaveLength(2);
+    expect(reads[1].signal.aborted).toBe(false);
+    view.unmount();
+    await waitFor(() => expect(reads[1].signal.aborted).toBe(true));
+  });
+
+  it('键盘失焦取消预热，关闭对话框恢复焦点时不发起新的原图请求', async () => {
+    const reads = mockPendingOriginals();
+    const user = userEvent.setup();
+    render(
+      <>
+        <AssetPreview asset={asset} thumbnail canvasNode mode="content" />
+        <button type="button">下一个控件</button>
+      </>,
+    );
+    const media = await screen.findByRole('button', { name: `预览图片：${asset.name}` });
+    await user.tab();
+    expect(media).toHaveFocus();
+    expect(reads).toHaveLength(1);
+    await user.tab();
+    expect(reads[0].signal.aborted).toBe(true);
+
+    await user.tab({ shift: true });
+    expect(reads).toHaveLength(2);
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(screen.getByRole('dialog')).toBeVisible());
+    expect(reads[1].signal.aborted).toBe(false);
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(media).toHaveFocus());
+    expect(reads[1].signal.aborted).toBe(true);
+    expect(reads).toHaveLength(2);
+  });
+
+  it('切换原图中止旧版本请求，迟到的旧版本不能覆盖新版本', async () => {
+    const reads = mockPendingOriginals();
+    const view = render(<AssetViewerDialog asset={asset} open onOpenChange={vi.fn()} />);
+    const next = {
+      ...asset,
+      latestVersion: 3,
+      contentUrl: '/v1/assets/thumbnail-view/versions/3/content',
+    };
+    view.rerender(<AssetViewerDialog asset={next} open onOpenChange={vi.fn()} />);
+    expect(reads.map(({ url }) => url)).toEqual([
+      `http://localhost:3000${asset.contentUrl}`,
+      `http://localhost:3000${next.contentUrl}`,
+    ]);
+    await waitFor(() => expect(reads[0].signal.aborted).toBe(true));
+    expect(reads[1].signal.aborted).toBe(false);
+    await act(async () => reads[1].finish());
+    const image = await within(screen.getByRole('dialog')).findByAltText(asset.name);
+    expect(image).toHaveAttribute('src', 'blob:preview-1');
+    await act(async () => reads[0].finish());
+    expect(URL.createObjectURL).toHaveBeenCalledTimes(1);
+    expect(image).toHaveAttribute('src', 'blob:preview-1');
+  });
+
+  it('同图多个消费者与 StrictMode 重挂共享请求，最后一个离开才中止', async () => {
+    function OriginalConsumer() {
+      useCachedOriginalImage(asset, true, 0);
+      return null;
+    }
+
+    const reads = mockPendingOriginals();
+    const view = render(
+      <StrictMode>
+        <OriginalConsumer key="first" />
+        <OriginalConsumer key="second" />
+      </StrictMode>,
+    );
+    await act(async () => {});
+    expect(reads).toHaveLength(1);
+    expect(reads[0].signal.aborted).toBe(false);
+    view.rerender(
+      <StrictMode>
+        <OriginalConsumer key="second" />
+      </StrictMode>,
+    );
+    await act(async () => {});
+    expect(reads[0].signal.aborted).toBe(false);
+    view.unmount();
+    await waitFor(() => expect(reads[0].signal.aborted).toBe(true));
+  });
+
+  it('卸载已完成的原图预览后仍复用固定版本缓存，会话变更时撤销旧图', async () => {
+    const reads = mockPendingOriginals();
+    const viewer = <AssetViewerDialog asset={asset} open onOpenChange={vi.fn()} />;
+    const view = render(viewer);
+    await act(async () => reads[0].finish());
+    expect(await within(screen.getByRole('dialog')).findByAltText(asset.name)).toHaveAttribute(
+      'src',
+      'blob:preview-1',
+    );
+    view.unmount();
+    render(viewer);
+    expect(await within(screen.getByRole('dialog')).findByAltText(asset.name)).toHaveAttribute(
+      'src',
+      'blob:preview-1',
+    );
+    expect(reads).toHaveLength(1);
+    expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+    act(() => {
+      auth.persistAuthSession({
+        user: {
+          id: 'second-thumbnail-user',
+          email: 'second-thumbnail@example.test',
+          role: 'user',
+          createdAt: '2026-01-01',
+        },
+      });
+    });
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:preview-1');
+    expect(reads).toHaveLength(2);
+    await act(async () => reads[1].finish());
+    expect(await within(screen.getByRole('dialog')).findByAltText(asset.name)).toHaveAttribute(
+      'src',
+      'blob:preview-2',
     );
   });
 });

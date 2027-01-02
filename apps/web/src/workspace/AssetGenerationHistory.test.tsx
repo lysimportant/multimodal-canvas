@@ -156,6 +156,28 @@ describe('资源版本生成记录', () => {
     expect(select.closest('.ant-select')).toHaveTextContent('v1');
   });
 
+  it('切换素材及卸载时取消挂起的版本列表读取', async () => {
+    const versionReads = vi.mocked(fetchAssetVersions);
+    versionReads.mockImplementation(() => new Promise(() => {}));
+    const onClose = vi.fn();
+    const { rerender, unmount } = render(
+      <AssetGenerationHistory asset={asset} onClose={onClose} />,
+    );
+    await findHistoryDialog();
+    const firstSignal = versionReads.mock.calls[0]![3];
+    expect(firstSignal?.aborted).toBe(false);
+
+    const nextAsset = { ...asset, id: 'next-asset' };
+    rerender(<AssetGenerationHistory asset={nextAsset} onClose={onClose} />);
+    const secondSignal = versionReads.mock.calls[1]![3];
+    expect(firstSignal?.aborted).toBe(true);
+    expect(secondSignal?.aborted).toBe(false);
+    expect(versionReads.mock.calls[1]![0]).toBe(nextAsset.id);
+
+    unmount();
+    expect(secondSignal?.aborted).toBe(true);
+  });
+
   it('摘要保存中切到手动版本，迟到保存不恢复上一版记录', async () => {
     vi.mocked(fetchAssetRequestPrompt).mockImplementation(async (_id, version) =>
       version === 1 ? prompt(1) : { record: null, records: [] },

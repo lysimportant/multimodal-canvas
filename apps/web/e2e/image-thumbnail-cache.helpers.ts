@@ -317,6 +317,11 @@ export async function installFixture(
       errors.push(`阻止非fixture API origin：${url.origin}${path}`);
       return route.abort('blockedbyclient');
     }
+    if (
+      (method === 'GET' && path === '/v1/account/newapi') ||
+      (method === 'POST' && path === '/v1/account/newapi/sync')
+    )
+      return json(route, { account: { status: 'active', groups: [], credits: 120 } });
     const media =
       /^\/v1\/assets\/(image-thumb-\d+)(?:\/versions\/(\d+))?\/(content|derivatives\/thumbnail|access-url)$/.exec(
         path,
@@ -403,8 +408,6 @@ export async function installFixture(
         },
       });
     }
-    if (method === 'GET' && path === '/v1/account/newapi')
-      return json(route, { account: { status: 'active', groups: [], credits: 120 } });
     if (path === '/v1/auth/me') return json(route, { user });
     if (path === '/v1/projects') return json(route, { projects: [project] });
     if (path === `/v1/projects/${project.id}`) return json(route, { project });

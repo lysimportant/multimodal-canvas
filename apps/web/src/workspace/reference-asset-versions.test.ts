@@ -167,4 +167,90 @@ describe('hydrateMissingReferenceAssetVersions', () => {
     expect(resolved).toHaveLength(1);
     expect(resolved[0]).toMatchObject({ id: 'asset-ok', latestVersion: 3 });
   });
+
+  it('同资产只读取一次，按来源顺序返回且保留目录条目', async () => {
+    const otherSource: AssetFlowNode = {
+      ...source,
+      id: 'other-node',
+      data: {
+        ...source.data,
+        assetId: 'asset-other',
+        contentUrl: '/v1/assets/asset-other/content',
+      },
+    };
+    const repeatSource: AssetFlowNode = { ...source, id: 'repeat-node' };
+    const firstCatalogEntry = { ...seed, name: '自定义素材名' };
+    const duplicateCatalogEntry = { ...seed, name: '重复目录条目' };
+    let completeFirstRead!: (response: Response) => void;
+    const fetcher = vi.fn<typeof fetch>(async (url) => {
+      if (String(url).includes('asset_6')) {
+        return new Promise((resolve) => {
+          completeFirstRead = resolve;
+        });
+      }
+      return Response.json({
+        versions: [{ ...versionSummary(3), assetId: 'asset-other' }],
+      });
+    });
+
+    const pending = hydrateMissingReferenceAssetVersions(
+      [source, otherSource, repeatSource],
+      [firstCatalogEntry, duplicateCatalogEntry],
+      { fetcher },
+    );
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    completeFirstRead(Response.json({ versions: [versionSummary(2), versionSummary(1)] }));
+
+    await expect(pending).resolves.toEqual([
+      { ...firstCatalogEntry, latestVersion: 2 },
+      expect.objectContaining({ id: 'asset-other', latestVersion: 3 }),
+    ]);
+  });
+
+  it('单条取消且整批未取消时保留其它已解析条目', async () => {
+    const otherSource: AssetFlowNode = {
+      ...source,
+      id: 'other-node',
+      data: {
+        ...source.data,
+        assetId: 'asset-other',
+        contentUrl: '/v1/assets/asset-other/content',
+      },
+    };
+    const controller = new AbortController();
+    const fetcher = vi.fn<typeof fetch>(async (url) => {
+      if (String(url).includes('asset-other')) throw new DOMException('此条读取取消', 'AbortError');
+      return Response.json({ versions: [versionSummary(2)] });
+    });
+
+    await expect(
+      hydrateMissingReferenceAssetVersions([source, otherSource], [seed], {
+        fetcher,
+        signal: controller.signal,
+      }),
+    ).resolves.toEqual([{ ...seed, latestVersion: 2 }]);
+  });
+
+  it('终止尚未完成的读取并取消整批结果', async () => {
+    const controller = new AbortController();
+    const fetcher = vi.fn<typeof fetch>(
+      (_, init) =>
+        new Promise((_, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+            once: true,
+          });
+        }),
+    );
+    const pending = hydrateMissingReferenceAssetVersions([source], [seed], {
+      fetcher,
+      signal: controller.signal,
+    });
+    expect(fetcher).toHaveBeenCalledWith(expect.stringContaining('/v1/assets/asset_6/versions'), {
+      signal: controller.signal,
+    });
+
+    controller.abort();
+
+    await expect(pending).rejects.toBe(controller.signal.reason);
+  });
 });

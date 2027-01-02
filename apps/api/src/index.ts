@@ -37,6 +37,7 @@ import { assertApiStartupConfiguration } from './startup-config';
 import { resolveS3DownloadMode, resolveS3UploadMode } from './upload-transport';
 
 assertApiStartupConfiguration();
+const uploadSpoolDirectory = await checkUploadSpool(process.env.API_UPLOAD_SPOOL_DIR);
 
 const s3Endpoint = process.env.S3_ENDPOINT;
 const s3Region = process.env.S3_REGION;
@@ -242,7 +243,7 @@ const mediaDerivativeGenerator = ffmpegEnabled
   ? new FfmpegMediaDerivativeGenerator({ binary: process.env.FFMPEG_PATH })
   : undefined;
 const app = buildApp({
-  uploadSpoolDirectory: await checkUploadSpool(process.env.API_UPLOAD_SPOOL_DIR),
+  uploadSpoolDirectory,
   localFirstUploads: uploadConfig.localFirst,
   localUploadSource: localUploads?.sessionSource.bind(localUploads),
   newApiAccount,

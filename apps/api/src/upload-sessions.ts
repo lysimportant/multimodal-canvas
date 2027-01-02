@@ -30,8 +30,13 @@ export type UploadSession = UploadSessionInput & {
     contentKey: string;
     usesDatabase(client: PrismaClient): boolean;
     open?(signal: AbortSignal): ReturnType<NonNullable<BlobStore['open']>>;
-    putFile?(path: string, sizeBytes: number, signal: AbortSignal): Promise<void>;
-    release(): Promise<void>;
+    putFile?(
+      path: string,
+      sizeBytes: number,
+      signal: AbortSignal,
+      contentMD5: string,
+    ): Promise<void>;
+    release(signal?: AbortSignal): Promise<void>;
   };
   uploadId: string;
   createdAt: number;
@@ -148,6 +153,17 @@ export class PrismaUploadSessionStore implements UploadSessionStore {
     return this.options.localStore;
   }
 
+  /** 预签名直传和本地归档继续使用各自的完成协议。 */
+  get supportsInlineCompletion(): boolean {
+    return (
+      !this.options.localFirst && !this.options.uploadUrlForKey && !!this.options.blobStore.putFile
+    );
+  }
+
+  usesDatabase(client: PrismaClient): boolean {
+    return client === this.prisma;
+  }
+
   async create(input: UploadSessionInput): Promise<UploadSession> {
     const createdAt = new Date(this.now());
     const expiresAt = new Date(createdAt.getTime() + DIRECT_UPLOAD_TTL_MS);
@@ -182,15 +198,54 @@ export class PrismaUploadSessionStore implements UploadSessionStore {
       const { blobStore } = this.options;
       session.remote = {
         contentKey,
-        usesDatabase: (client) => client === this.prisma,
+        usesDatabase: (client) => this.usesDatabase(client),
         ...(blobStore.open
-          ? { open: (signal: AbortSignal) => blobStore.open!(contentKey, undefined, undefined, signal) }
+          ? {
+              open: (signal: AbortSignal) =>
+                blobStore.open!(contentKey, undefined, undefined, signal),
+            }
           : {}),
         ...(blobStore.putFile
-          ? { putFile: (path: string, sizeBytes: number, signal: AbortSignal) =>
-              blobStore.putFile!(contentKey, path, sizeBytes, undefined, signal) }
+          ? {
+              putFile: async (
+                path: string,
+                sizeBytes: number,
+                signal: AbortSignal,
+                contentMD5: string,
+              ) => {
+                // 接收请求体期间，另一个实例可能已经完成了同一会话。不要跨网络持有事务。
+                const active = () =>
+                  this.prisma.uploadSession.findFirst({
+                    where: { uploadId, ownerId: row.ownerId, contentKey, sha256: row.sha256 },
+                    select: { uploadId: true },
+                  });
+                const conflict = () =>
+                  Object.assign(new Error('upload session already consumed'), {
+                    code: 'UPLOAD_CONFLICT',
+                  });
+                signal.throwIfAborted();
+                if (!(await active())) throw conflict();
+                signal.throwIfAborted();
+                await blobStore.putFile!(
+                  contentKey,
+                  path,
+                  sizeBytes,
+                  undefined,
+                  signal,
+                  contentMD5,
+                );
+                // 每个会话独占一个随机暂存键，正式版本键不同。迟到的 PUT 不能复活已消费的暂存对象。
+                if (!(await active())) {
+                  await blobStore
+                    .delete(contentKey)
+                    .catch(() => console.warn('late upload staging cleanup failed'));
+                  throw conflict();
+                }
+              },
+            }
           : {}),
-        release: () => this.options.blobStore.delete(contentKey),
+        release: (signal) =>
+          signal ? blobStore.delete(contentKey, signal) : blobStore.delete(contentKey),
       };
     }
     return session;
@@ -205,8 +260,24 @@ export class PrismaUploadSessionStore implements UploadSessionStore {
       where: { uploadId, ...scopeWhere(scope) },
       select: { contentKey: true },
     });
-    if (!row) throw new Error('upload session not found');
+    if (!row)
+      throw Object.assign(new Error('upload session not found'), { code: 'UPLOAD_CONFLICT' });
     await this.store(row.contentKey).put(row.contentKey, content);
+    // 缓冲的小文件也可能在写入期间被另一个 API 实例完成。
+    if (this.supportsInlineCompletion && !row.contentKey.startsWith(LOCAL_SESSION_PREFIX + '/')) {
+      const active = await this.prisma.uploadSession.findFirst({
+        where: { uploadId, ...scopeWhere(scope), contentKey: row.contentKey },
+        select: { uploadId: true },
+      });
+      if (!active) {
+        await this.options.blobStore
+          .delete(row.contentKey)
+          .catch(() => console.warn('late upload staging cleanup failed'));
+        throw Object.assign(new Error('upload session already consumed'), {
+          code: 'UPLOAD_CONFLICT',
+        });
+      }
+    }
   }
 
   async getContent(uploadId: string, scope: UploadSessionScope = {}): Promise<Buffer | undefined> {
@@ -218,14 +289,15 @@ export class PrismaUploadSessionStore implements UploadSessionStore {
   }
 
   async delete(uploadId: string, scope: UploadSessionScope = {}): Promise<void> {
-    const session = await this.get(uploadId, scope);
-    if (!session) return;
-    const row = await this.prisma.uploadSession.findUnique({
-      where: { uploadId },
-      select: { contentKey: true },
-    });
+    // 由数据库同时检查归属并返回刚删除的键。并发完成或清理已消费该行时保持幂等。
+    const row = await this.prisma.uploadSession
+      .delete({ where: { uploadId, ...scopeWhere(scope) }, select: { contentKey: true } })
+      .catch((error: unknown) => {
+        if (error && typeof error === 'object' && 'code' in error && error.code === 'P2025')
+          return null;
+        throw error;
+      });
     if (!row) return;
-    await this.prisma.uploadSession.delete({ where: { uploadId } });
     await this.store(row.contentKey)
       .delete(row.contentKey)
       .catch(() => undefined);

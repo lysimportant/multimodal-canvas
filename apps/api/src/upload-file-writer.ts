@@ -10,6 +10,7 @@ export async function putUploadFile(
   sizeBytes: number,
   contentType?: string,
   signal?: AbortSignal,
+  contentMD5?: string,
 ): Promise<void> {
   signal?.throwIfAborted();
 
@@ -30,6 +31,7 @@ export async function putUploadFile(
         Key: key,
         Body: file,
         ContentLength: sizeBytes,
+        ...(contentMD5 ? { ContentMD5: contentMD5 } : {}),
         ...(contentType !== undefined ? { ContentType: contentType } : {}),
       }),
       { abortSignal },

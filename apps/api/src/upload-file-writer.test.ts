@@ -1,4 +1,5 @@
 import type { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { createHash } from 'node:crypto';
 import { getEventListeners, once } from 'node:events';
 import { ReadStream } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -40,7 +41,17 @@ describe('putUploadFile', () => {
       for await (const chunk of input.Body as ReadStream) chunks.push(chunk);
     });
 
-    await putUploadFile(client, bucket, key, filePath, content.length, 'application/octet-stream');
+    const md5 = createHash('md5').update(content).digest('base64');
+    await putUploadFile(
+      client,
+      bucket,
+      key,
+      filePath,
+      content.length,
+      'application/octet-stream',
+      undefined,
+      md5,
+    );
 
     expect(send).toHaveBeenCalledTimes(1);
     const [{ input }, { abortSignal }] = send.mock.calls[0];
@@ -48,6 +59,7 @@ describe('putUploadFile', () => {
       Bucket: bucket,
       Key: key,
       ContentLength: content.length,
+      ContentMD5: md5,
       ContentType: 'application/octet-stream',
     });
     expect(chunks.length).toBeGreaterThan(1);

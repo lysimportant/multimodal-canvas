@@ -40,6 +40,8 @@ export const ASSISTANT_SIDEBAR_MIN = 320;
 export const ASSISTANT_SIDEBAR_MAX = 960;
 export const ASSISTANT_SIDEBAR_DEFAULT = 680;
 export const ASSISTANT_ZOOM_SAFE_AREA = { width: 220, height: 96 } as const;
+// 窄屏缩放百分比移到右侧控件上方，底距 109px，按钮高 28px。
+const MOBILE_ZOOM_SAFE_AREA = { width: 80, height: 137 } as const;
 const VIEWPORT_MARGIN = 16;
 const BALL_CARD_GAP = 44;
 const BALL_FLOW_SPREAD = 84;
@@ -129,23 +131,24 @@ function currentViewport(): AssistantViewport {
   };
 }
 
-/** 约束悬浮球位置在视口内并避让左下角画布缩放控件。 */
+/** 约束悬浮球位置在视口内，并避让画布缩放控件。 */
 export function clampBallPosition(
   pos: AssistantPoint,
   viewport: AssistantViewport,
 ): AssistantPoint {
   const maxX = Math.max(VIEWPORT_MARGIN, viewport.width - ASSISTANT_BALL_SIZE - VIEWPORT_MARGIN);
   const maxY = Math.max(VIEWPORT_MARGIN, viewport.height - ASSISTANT_BALL_SIZE - VIEWPORT_MARGIN);
-  let x = Math.min(maxX, Math.max(VIEWPORT_MARGIN, Math.round(pos.x)));
+  const x = Math.min(maxX, Math.max(VIEWPORT_MARGIN, Math.round(pos.x)));
   let y = Math.min(maxY, Math.max(VIEWPORT_MARGIN, Math.round(pos.y)));
 
-  const inZoomX = x < ASSISTANT_ZOOM_SAFE_AREA.width;
-  const inZoomY = y + ASSISTANT_BALL_SIZE > viewport.height - ASSISTANT_ZOOM_SAFE_AREA.height;
-  if (inZoomX && inZoomY) {
-    y = Math.max(
-      VIEWPORT_MARGIN,
-      viewport.height - ASSISTANT_ZOOM_SAFE_AREA.height - ASSISTANT_BALL_SIZE - 8,
-    );
+  const mobileRight =
+    viewport.width <= 500 && x + ASSISTANT_BALL_SIZE > viewport.width - MOBILE_ZOOM_SAFE_AREA.width;
+  const clearance = mobileRight ? MOBILE_ZOOM_SAFE_AREA.height : ASSISTANT_ZOOM_SAFE_AREA.height;
+  if (
+    (mobileRight || x < ASSISTANT_ZOOM_SAFE_AREA.width) &&
+    y + ASSISTANT_BALL_SIZE > viewport.height - clearance
+  ) {
+    y = Math.max(VIEWPORT_MARGIN, viewport.height - clearance - ASSISTANT_BALL_SIZE - 8);
   }
   return { x, y };
 }

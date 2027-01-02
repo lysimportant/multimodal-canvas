@@ -61,7 +61,9 @@ import {
   INTERNAL_WORKBENCH_PROJECT_NAME,
   MemoryProjectStore,
   ProjectStoreError,
+  type CanvasLayoutPatch,
   type CanvasNodeChangeCounts,
+  type CanvasPositionsPatch,
   type ProjectModelDefaults,
   type ProjectScope,
   type ProjectStore,
@@ -79,7 +81,7 @@ import {
 import { withConnectedImageResults } from './connected-image-results';
 import { withConnectedTextInputs } from './connected-text-inputs';
 import { withConnectedVideoResults } from './connected-video-results';
-import { createProjectEventPoller } from './project-event-poller';
+import { createProjectEventPoller, createProjectRunReplayReader } from './project-event-poller';
 import { RunImageParameterError, validateRunImageParameters } from './run-image-parameters';
 import { ExecutionError } from '@multimodal-canvas/execution';
 import {
@@ -150,6 +152,8 @@ import {
 import { VideoAudioError, type VideoAudioExtractor } from './video-audio';
 import {
   MemoryUploadSessionStore,
+  PrismaUploadSessionStore,
+  type UploadSession,
   type UploadSessionScope,
   type UploadSessionStore,
 } from './upload-sessions';
@@ -327,19 +331,24 @@ const AUDIO_TRIM_ERROR_MESSAGES: Record<VideoAudioError['code'], string> = {
 };
 
 // 仅接受绝对坐标。不能静默剥离调用方本想保存的内容、素材或连线。
+const coordinateList = (minimum: number) =>
+  z
+    .array(
+      z.object({ id: z.string().min(1), x: z.number().finite(), y: z.number().finite() }).strict(),
+    )
+    .min(minimum)
+    .refine((positions) => new Set(positions.map(({ id }) => id)).size === positions.length);
+
 const canvasPositionsSchema = z
   .object({
     revision: z.number().int().nonnegative().max(2_147_483_646),
-    positions: z
-      .array(
-        z
-          .object({ id: z.string().min(1), x: z.number().finite(), y: z.number().finite() })
-          .strict(),
-      )
-      .min(1)
-      .refine((positions) => new Set(positions.map(({ id }) => id)).size === positions.length),
+    positions: coordinateList(1),
   })
   .strict();
+const canvasLayoutSchema = canvasPositionsSchema.extend({
+  positions: coordinateList(0),
+  groupPositions: coordinateList(1),
+});
 
 const audioProcessingSchema = z
   .object({
@@ -369,6 +378,12 @@ const UPLOAD_LIMIT_ERROR = {
   maxBytes: MAX_UPLOAD_BYTES,
 };
 const uploadFileNameSchema = z.string().trim().min(1).max(240);
+const uploadProjectIdSchema = z.string().trim().min(1).max(512);
+// 显式区分个人和项目，避免缺少 projectId 时误把项目素材保存到个人库。
+const inlineUploadSchema = z.discriminatedUnion('complete', [
+  z.object({ complete: z.literal('personal') }).strict(),
+  z.object({ complete: z.literal('project'), projectId: uploadProjectIdSchema }).strict(),
+]);
 const DEFAULT_BODY_LIMIT_BYTES = 16 * 1024 * 1024;
 const DEFAULT_SSE_MAX_BYTES = 5 * 1024 * 1024;
 const DEFAULT_SSE_MAX_EVENT_BYTES = 256 * 1024;
@@ -1802,6 +1817,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   });
   const eventStreamCleanups = new Set<() => void>();
   const subscribeToProjectEvents = createProjectEventPoller(projectStore, runService);
+  const readProjectRunReplay = createProjectRunReplayReader(runService);
   let closingEventStreams = false;
   const uploadSessionStore = options.uploadSessionStore ?? new MemoryUploadSessionStore();
   const authToken = process.env.API_AUTH_TOKEN?.trim();
@@ -1898,6 +1914,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       'x-server-time',
       'x-canvas-body-limit-bytes',
       'x-canvas-positions',
+      'x-canvas-layout',
       'etag',
       'x-original-width',
       'x-original-height',
@@ -2897,6 +2914,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       reply.header('x-canvas-body-limit-bytes', bodyLimitBytes);
       if (projectStore.updateCanvasPositions && !requestAgentScopes.has(request))
         reply.header('x-canvas-positions', '1');
+      if (projectStore.updateCanvasLayout && !requestAgentScopes.has(request))
+        reply.header('x-canvas-layout', '1');
       return {
         canvas,
         ...(await canvasDeletionInfo(canvas)),
@@ -3425,7 +3444,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         );
       };
 
-      // 每个新连接从自己的回放起点补读，避免沿用其他标签页的游标而漏掉并发更新。
+      // 同时重连时仅共享在途查询。晚加入者也必须从该查询开始前补读，不能用加入时间。
       const replay = async () => {
         try {
           if (drain) await drain;
@@ -3437,10 +3456,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           publishRevision(revision);
           if (drain) await drain;
           if (closed) return;
-          const replayStartedAt = new Date();
-          const runs = latestOnly
-            ? await listLatestProjectRuns(runService, projectId)
-            : await runService.listByProject(projectId);
+          const { startedAt: replayStartedAt, runs } = await readProjectRunReplay(
+            scope.ownerId,
+            projectId,
+            latestOnly,
+          );
           let newest: Date | undefined;
           for (const run of runs) {
             if (closed) return;
@@ -3473,44 +3493,70 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     },
   );
 
-  app.patch<{ Params: { projectId: string } }>(
-    '/v1/projects/:projectId/canvas/positions',
-    async (request, reply) => {
-      if (!projectStore.updateCanvasPositions) {
-        return reply.code(501).send({
-          code: 'canvas_positions_unsupported',
-          error: 'canvas position updates are not supported',
-        });
-      }
-      const result = canvasPositionsSchema.safeParse(request.body);
-      if (!result.success) {
-        return reply
-          .code(400)
-          .send({ code: 'invalid_positions', error: 'invalid canvas positions' });
-      }
-      try {
-        const revision = await projectStore.updateCanvasPositions(
-          request.params.projectId,
-          result.data,
-          projectScope(requestPrincipals, request),
-        );
-        const updatedCount = result.data.positions.length;
-        if (updatedCount > 1)
-          request.log.info({ mode: 'positions', revision, updatedCount }, 'canvas batch saved');
-        return { revision, updatedCount };
-      } catch (error) {
-        if (!(error instanceof ProjectStoreError)) throw error;
-        if (error.code === 'not_found') return reply.code(404).send({ error: error.message });
-        if (error.code === 'revision_conflict') {
-          return reply.code(409).send({ error: error.message, revision: error.revision });
+  function registerCoordinatePatch<
+    T extends CanvasPositionsPatch & { groupPositions?: CanvasLayoutPatch['groupPositions'] },
+  >(
+    mode: 'positions' | 'layout',
+    schema: z.ZodType<T>,
+    getWriter: () => ((id: string, patch: T, scope: ProjectScope) => Promise<number>) | undefined,
+  ) {
+    app.patch<{ Params: { projectId: string } }>(
+      `/v1/projects/:projectId/canvas/${mode}`,
+      async (request, reply) => {
+        const write = getWriter();
+        if (!write) {
+          return reply.code(501).send({
+            code: `canvas_${mode}_unsupported`,
+            error:
+              mode === 'layout'
+                ? 'canvas layout updates are not supported'
+                : 'canvas position updates are not supported',
+          });
         }
-        if (error.code === 'invalid_positions') {
-          return reply.code(400).send({ code: error.code, error: error.message });
+        const result = schema.safeParse(request.body);
+        if (!result.success) {
+          return reply
+            .code(400)
+            .send({ code: 'invalid_positions', error: 'invalid canvas positions' });
         }
-        throw error;
-      }
-    },
+        const patch = result.data;
+        try {
+          const revision = await write.call(
+            projectStore,
+            request.params.projectId,
+            patch,
+            projectScope(requestPrincipals, request),
+          );
+          const receipt = {
+            revision,
+            updatedCount: patch.positions.length,
+            ...(patch.groupPositions && { updatedGroupCount: patch.groupPositions.length }),
+          };
+          if (patch.groupPositions || receipt.updatedCount > 1) {
+            request.log.info({ mode, ...receipt }, 'canvas batch saved');
+          }
+          return receipt;
+        } catch (error) {
+          if (!(error instanceof ProjectStoreError)) throw error;
+          if (error.code === 'not_found') return reply.code(404).send({ error: error.message });
+          if (error.code === 'revision_conflict') {
+            return reply.code(409).send({ error: error.message, revision: error.revision });
+          }
+          if (error.code === 'invalid_positions') {
+            return reply.code(400).send({ code: error.code, error: error.message });
+          }
+          throw error;
+        }
+      },
+    );
+  }
+
+  registerCoordinatePatch(
+    'positions',
+    canvasPositionsSchema,
+    () => projectStore.updateCanvasPositions,
   );
+  registerCoordinatePatch('layout', canvasLayoutSchema, () => projectStore.updateCanvasLayout);
 
   app.patch<{ Params: { projectId: string } }>(
     '/v1/projects/:projectId/canvas',
@@ -5171,6 +5217,15 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     },
   );
 
+  const inlineCompletion = Boolean(
+    options.uploadSpoolDirectory &&
+    uploadSessionStore instanceof PrismaUploadSessionStore &&
+    uploadSessionStore.supportsInlineCompletion &&
+    sourceAssetStore instanceof PrismaAssetStore &&
+    sourceAssetStore.supportsUploadFile &&
+    sourceAssetStore.canConsumeSession(uploadSessionStore),
+  );
+
   app.post('/v1/assets/uploads/init', async (request, reply) => {
     const result = z
       .object({
@@ -5200,10 +5255,118 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     return reply.code(201).send({
       uploadId: upload.uploadId,
       uploadUrl: externalUploadUrl ?? `/v1/assets/uploads/${upload.uploadId}`,
+      ...(inlineCompletion && !externalUploadUrl && !upload.local
+        ? { inlineCompletion: true }
+        : {}),
       completeUrl: '/v1/assets/uploads/complete',
       expiresAt: new Date(upload.expiresAt).toISOString(),
     });
   });
+
+  const transactionalUpload = (upload: UploadSession) =>
+    upload.remote &&
+    sourceAssetStore instanceof PrismaAssetStore &&
+    sourceAssetStore.canConsumeSession(upload.remote)
+      ? upload.remote
+      : undefined;
+
+  // 旧客户端可能同时在写该会话的暂存键。提交后立即清理，慢 DELETE 不阻塞新协议的回执。
+  const cleanupTimeoutMs = 3_000;
+  const pendingUploadCleanups = new Set<Promise<void>>();
+  function releaseInlineStaging(remote: NonNullable<UploadSession['remote']>, assetId: string) {
+    const cleanup = (async () => {
+      try {
+        await remote.release(AbortSignal.timeout(cleanupTimeoutMs));
+      } catch {
+        app.log.warn({ assetId }, 'committed upload staging cleanup failed');
+      }
+    })();
+    pendingUploadCleanups.add(cleanup);
+    void cleanup.then(() => pendingUploadCleanups.delete(cleanup));
+  }
+
+  // 两条协议共用探测、原件写入和原子消费，传输过程中不持有数据库事务。
+  async function finishUpload(
+    request: FastifyRequest,
+    upload: UploadSession,
+    body: Extract<UploadBody, { kind: 'buffer' | 'file' }>,
+    projectId: string | undefined,
+    signal: AbortSignal,
+  ) {
+    signal.throwIfAborted();
+    const remote = transactionalUpload(upload);
+    const scope = uploadScope(requestPrincipals, request);
+    const validation = validateUploadContent(upload.name, upload.mimeType, upload.sizeBytes);
+    if (!validation.ok) {
+      if (request.method === 'POST') await uploadSessionStore.delete(upload.uploadId, scope);
+      return { status: 400, payload: { error: 'uploaded content failed integrity validation' } };
+    }
+    const media = { mimeType: upload.mimeType, mediaType: validation.mediaType };
+    const input: MediaProbeInput =
+      body.kind === 'file'
+        ? { ...media, localSource: body.path, signal }
+        : {
+            ...media,
+            content: body.content,
+            ...(remote && options.uploadSpoolDirectory ? { signal } : {}),
+            ...(upload.local ? { localSource: options.localUploadSource?.(upload.uploadId) } : {}),
+          };
+    const metadata = await tryExtractMediaMetadata(mediaMetadataExtractor, input, request.log);
+    signal.throwIfAborted();
+    const derivatives = upload.local
+      ? undefined
+      : await tryGenerateMediaDerivatives(mediaDerivativeGenerator, input, request.log);
+    signal.throwIfAborted();
+    const properties = {
+      name: upload.name,
+      ...media,
+      tags: upload.tags,
+      ...(projectId !== undefined ? { projectId } : {}),
+      ...(derivatives ? { derivatives } : {}),
+      ...(metadata ? { metadata } : {}),
+      ...ownerInput(requestPrincipals, request),
+    };
+    const remoteUpload = remote && {
+      uploadId: upload.uploadId,
+      contentKey: remote.contentKey,
+      verifiedSha256: body.sha256,
+    };
+    let asset: Asset;
+    if (body.kind === 'file') {
+      if (!remoteUpload || !assetStore.createFromUploadFile)
+        throw new Error('invalid upload storage');
+      asset = await assetStore.createFromUploadFile({
+        ...properties,
+        remoteUpload,
+        filePath: body.path,
+        sizeBytes: body.sizeBytes,
+        signal,
+        contentMD5: body.contentMD5,
+      });
+    } else {
+      const { content: _content, ...created } = await assetStore.create({
+        ...properties,
+        ...(remoteUpload ? { remoteUpload, signal } : {}),
+        ...(upload.local
+          ? { localUpload: { uploadId: upload.uploadId, verifiedSha256: body.sha256 } }
+          : {}),
+        content: body.content,
+      });
+      asset = created;
+    }
+    if (remote && request.method === 'PUT') {
+      releaseInlineStaging(remote, asset.id);
+    } else if (remote) {
+      try {
+        await remote.release();
+      } catch {
+        request.log.warn({ assetId: asset.id }, 'committed upload staging cleanup failed');
+      }
+    } else if (!upload.local) {
+      await uploadSessionStore.delete(upload.uploadId, scope);
+    }
+    return { status: 201, payload: { asset } };
+  }
 
   // 只在该子路由接管二进制流，其他端点继续使用 Fastify 的解析和体积检查。
   app.register(async (uploads) => {
@@ -5220,60 +5383,105 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         return payload;
       });
     }
-    uploads.put<{ Params: { uploadId: string }; Body: Buffer | Readable }>(
-      '/v1/assets/uploads/:uploadId',
-      { bodyLimit: MAX_UPLOAD_BYTES },
-      async (request, reply) => {
-        const contentLength = request.headers['content-length'];
-        if (contentLength && Number(contentLength) > MAX_UPLOAD_BYTES)
-          return reply.code(413).send(UPLOAD_LIMIT_ERROR);
-        const scope = uploadScope(requestPrincipals, request);
-        const controller = new AbortController();
-        const cancel = () => controller.abort();
-        request.raw.once('error', cancel);
-        reply.raw.once('close', cancel);
-        try {
-          const upload = await uploadSessionStore.get(request.params.uploadId, scope);
-          if (!upload) return reply.code(404).send({ error: 'upload not found' });
-          if (isUploadExpired(upload)) {
-            await uploadSessionStore.delete(request.params.uploadId, scope);
-            return reply.code(410).send({
-              error: 'upload session expired; please upload the file again',
-              code: 'upload_expired',
-            });
-          }
-          if (upload.sizeBytes > MAX_UPLOAD_BYTES) return reply.code(413).send(UPLOAD_LIMIT_ERROR);
-          const body = request.body;
-          const streaming = body instanceof Readable;
-          const source = streaming ? body : Readable.from(Buffer.isBuffer(body) ? [body] : []);
-          const result = await withUploadBody(source, {
-            directory: streaming && upload.remote?.putFile ? options.uploadSpoolDirectory : undefined,
+    uploads.put<{
+      Params: { uploadId: string };
+      Body: Buffer | Readable;
+      Querystring: Record<string, unknown>;
+    }>('/v1/assets/uploads/:uploadId', { bodyLimit: MAX_UPLOAD_BYTES }, async (request, reply) => {
+      const contentLength = request.headers['content-length'];
+      if (contentLength && Number(contentLength) > MAX_UPLOAD_BYTES)
+        return reply.code(413).send(UPLOAD_LIMIT_ERROR);
+      const scope = uploadScope(requestPrincipals, request);
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      request.raw.once('error', cancel);
+      reply.raw.once('close', cancel);
+      try {
+        const upload = await uploadSessionStore.get(request.params.uploadId, scope);
+        if (!upload) return reply.code(404).send({ error: 'upload not found' });
+        if (isUploadExpired(upload)) {
+          await uploadSessionStore.delete(request.params.uploadId, scope);
+          return reply.code(410).send({
+            error: 'upload session expired; please upload the file again',
+            code: 'upload_expired',
+          });
+        }
+        if (upload.sizeBytes > MAX_UPLOAD_BYTES) return reply.code(413).send(UPLOAD_LIMIT_ERROR);
+        const body = request.body;
+        const streaming = body instanceof Readable;
+        let destination: z.infer<typeof inlineUploadSchema> | undefined;
+        if (
+          inlineCompletion &&
+          upload.remote?.putFile &&
+          ('complete' in request.query || 'projectId' in request.query)
+        ) {
+          const parsed = inlineUploadSchema.safeParse(request.query);
+          if (!parsed.success) return reply.code(400).send({ error: 'invalid upload destination' });
+          if (!streaming) return reply.code(415).send({ error: 'expected binary upload' });
+          destination = parsed.data;
+          if (
+            destination.complete === 'project' &&
+            !(await findUploadProject(
+              destination.projectId,
+              projectScope(requestPrincipals, request),
+            ))
+          )
+            return reply.code(404).send({ error: 'project not found' });
+        }
+        const source = streaming ? body : Readable.from(Buffer.isBuffer(body) ? [body] : []);
+        const result = await withUploadBody(
+          source,
+          {
+            directory:
+              streaming && upload.remote?.putFile ? options.uploadSpoolDirectory : undefined,
             sizeBytes: upload.sizeBytes,
             http: streaming,
             contentLength: streaming && contentLength ? Number(contentLength) : undefined,
             signal: controller.signal,
             cleanupFailed: () => request.log.warn('upload spool cleanup failed'),
-          }, async (verified) => {
+          },
+          async (verified) => {
             if (verified.kind === 'tooLarge') return 'tooLarge';
             if (verified.kind === 'wrongSize') return 'wrongSize';
             if (verified.sha256 !== upload.sha256) return 'digest';
+            if (isUploadExpired(upload)) return 'expired';
+            if (destination) {
+              const projectId =
+                destination.complete === 'project' ? destination.projectId : undefined;
+              return finishUpload(request, upload, verified, projectId, controller.signal);
+            }
             if (verified.kind === 'file') {
-              await upload.remote!.putFile!(verified.path, verified.sizeBytes, controller.signal);
+              await upload.remote!.putFile!(
+                verified.path,
+                verified.sizeBytes,
+                controller.signal,
+                verified.contentMD5,
+              );
             } else {
               await uploadSessionStore.putContent(upload.uploadId, verified.content, scope);
             }
             return 'stored';
+          },
+        );
+        if (typeof result === 'object') return reply.code(result.status).send(result.payload);
+        if (result === 'tooLarge') return reply.code(413).send(UPLOAD_LIMIT_ERROR);
+        if (result === 'expired') {
+          await uploadSessionStore.delete(upload.uploadId, scope);
+          return reply.code(410).send({
+            error: 'upload session expired; please upload the file again',
+            code: 'upload_expired',
           });
-          if (result === 'tooLarge') return reply.code(413).send(UPLOAD_LIMIT_ERROR);
-          if (result === 'wrongSize') return reply.code(400).send({ error: 'uploaded size does not match initialization' });
-          if (result === 'digest') return reply.code(400).send({ error: 'uploaded SHA-256 does not match initialization' });
-          return reply.code(204).send();
-        } finally {
-          request.raw.off('error', cancel);
-          reply.raw.off('close', cancel);
         }
-      },
-    );
+        if (result === 'wrongSize')
+          return reply.code(400).send({ error: 'uploaded size does not match initialization' });
+        if (result === 'digest')
+          return reply.code(400).send({ error: 'uploaded SHA-256 does not match initialization' });
+        return reply.code(204).send();
+      } finally {
+        request.raw.off('error', cancel);
+        reply.raw.off('close', cancel);
+      }
+    });
   });
 
   app.post('/v1/assets/uploads/complete', async (request, reply) => {
@@ -5284,7 +5492,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         mimeType: z.string().min(1),
         sizeBytes: z.number().int().positive(),
         sha256: z.string().regex(/^[a-f0-9]{64}$/i),
-        projectId: z.string().trim().min(1).max(512).optional(),
+        projectId: uploadProjectIdSchema.optional(),
       })
       .strict()
       .safeParse(request.body);
@@ -5316,11 +5524,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       !(await findUploadProject(projectId, projectScope(requestPrincipals, request)))
     )
       return reply.code(404).send({ error: 'project not found' });
-    const remote = upload.remote &&
-      sourceAssetStore instanceof PrismaAssetStore &&
-      sourceAssetStore.canConsumeSession(upload.remote)
-      ? upload.remote
-      : undefined;
+    const remote = transactionalUpload(upload);
     const controller = new AbortController();
     const { signal } = controller;
     const cancel = () => controller.abort();
@@ -5330,75 +5534,34 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         await uploadSessionStore.delete(upload.uploadId, scope);
         return { status: 413, payload: UPLOAD_LIMIT_ERROR };
       }
-      const validation = validateUploadContent(upload.name, upload.mimeType, upload.sizeBytes);
-      if (!validation.ok || body.kind === 'wrongSize' || body.sha256 !== upload.sha256) {
+      if (body.kind === 'wrongSize' || body.sha256 !== upload.sha256) {
         await uploadSessionStore.delete(upload.uploadId, scope);
         return { status: 400, payload: { error: 'uploaded content failed integrity validation' } };
       }
-      const media = { mimeType: upload.mimeType, mediaType: validation.mediaType };
-      const input: MediaProbeInput = body.kind === 'file'
-        ? { ...media, localSource: body.path, signal }
-        : { ...media, content: body.content, ...(upload.local ? { localSource: options.localUploadSource?.(upload.uploadId) } : {}) };
-      const metadata = await tryExtractMediaMetadata(mediaMetadataExtractor, input, request.log);
-      signal.throwIfAborted();
-      const derivatives = upload.local
-        ? undefined
-        : await tryGenerateMediaDerivatives(mediaDerivativeGenerator, input, request.log);
-      signal.throwIfAborted();
-      const properties = {
-        name: upload.name,
-        ...media,
-        tags: upload.tags,
-        ...(projectId !== undefined ? { projectId } : {}),
-        ...(derivatives ? { derivatives } : {}),
-        ...(metadata ? { metadata } : {}),
-        ...ownerInput(requestPrincipals, request),
-      };
-      const remoteUpload = remote && {
-        uploadId: upload.uploadId,
-        contentKey: remote.contentKey,
-        verifiedSha256: body.sha256,
-      };
-      let asset: Asset;
-      if (body.kind === 'file') {
-        if (!remoteUpload || !assetStore.createFromUploadFile) throw new Error('invalid upload storage');
-        asset = await assetStore.createFromUploadFile({
-          ...properties, remoteUpload, filePath: body.path, sizeBytes: body.sizeBytes, signal,
-        });
-      } else {
-        const { content: _content, ...created } = await assetStore.create({
-          ...properties,
-          ...(remoteUpload ? { remoteUpload } : {}),
-          ...(upload.local ? { localUpload: { uploadId: upload.uploadId, verifiedSha256: body.sha256 } } : {}),
-          content: body.content,
-        });
-        asset = created;
-      }
-      if (remote) {
-        try {
-          await remote.release();
-        } catch {
-          request.log.warn({ assetId: asset.id }, 'committed upload staging cleanup failed');
-        }
-      } else if (!upload.local) {
-        await uploadSessionStore.delete(upload.uploadId, scope);
-      }
-      return { status: 201, payload: { asset } };
+      return finishUpload(request, upload, body, projectId, signal);
     };
 
-    if (options.uploadSpoolDirectory && remote?.open &&
-        sourceAssetStore instanceof PrismaAssetStore && sourceAssetStore.supportsUploadFile) {
+    if (
+      options.uploadSpoolDirectory &&
+      remote?.open &&
+      sourceAssetStore instanceof PrismaAssetStore &&
+      sourceAssetStore.supportsUploadFile
+    ) {
       reply.raw.once('close', cancel);
       try {
         if (reply.raw.destroyed) return reply;
         const stream = await remote.open(signal);
         if (!stream) return reply.code(409).send({ error: 'upload content is not ready' });
-        const response = await withUploadBody(stream, {
-          sizeBytes: upload.sizeBytes,
-          directory: options.uploadSpoolDirectory,
-          signal,
-          cleanupFailed: () => request.log.warn('upload spool cleanup failed'),
-        }, finish);
+        const response = await withUploadBody(
+          stream,
+          {
+            sizeBytes: upload.sizeBytes,
+            directory: options.uploadSpoolDirectory,
+            signal,
+            cleanupFailed: () => request.log.warn('upload spool cleanup failed'),
+          },
+          finish,
+        );
         return reply.code(response.status).send(response.payload);
       } finally {
         reply.raw.off('close', cancel);
@@ -5408,9 +5571,16 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     if (!content) return reply.code(409).send({ error: 'upload content is not ready' });
     const sizeBytes = content.byteLength;
     const response = await finish(
-      sizeBytes > MAX_UPLOAD_BYTES ? { kind: 'tooLarge' }
-        : sizeBytes !== upload.sizeBytes ? { kind: 'wrongSize' }
-        : { kind: 'buffer', content, sizeBytes, sha256: (await uploadDigest(content, 'sha256')).toString('hex') },
+      sizeBytes > MAX_UPLOAD_BYTES
+        ? { kind: 'tooLarge' }
+        : sizeBytes !== upload.sizeBytes
+          ? { kind: 'wrongSize' }
+          : {
+              kind: 'buffer',
+              content,
+              sizeBytes,
+              sha256: (await uploadDigest(content, 'sha256')).toString('hex'),
+            },
     );
     return reply.code(response.status).send(response.payload);
   });
@@ -6426,6 +6596,20 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   );
 
   app.addHook('onClose', async () => {
+    if (pendingUploadCleanups.size) {
+      // 某些第三方存储可能不响应 abort，不能因此无限期阻止关停。
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.all(pendingUploadCleanups),
+          new Promise<void>((resolve) => {
+            timeout = setTimeout(resolve, cleanupTimeoutMs);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
     await uploadSessionStore.close?.();
     await runService.close();
     await (projectStore as ProjectStore).close?.();

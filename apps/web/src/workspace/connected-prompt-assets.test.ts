@@ -6,6 +6,7 @@ import {
   collectCanvasPromptAssets,
   collectConnectedPromptAssets,
   createSelectedNodesPromptDocument,
+  missingReferenceAssetVersions,
 } from './connected-prompt-assets';
 
 const parent = {
@@ -36,6 +37,100 @@ const child = {
     imageEditSource: { sourceNodeId: 'node_parent', assetId: 'asset_result', version: 2 },
   },
 } as AssetFlowNode;
+
+describe('missingReferenceAssetVersions', () => {
+  function source(nodeId: string, assetId: string): AssetFlowNode {
+    return {
+      ...parent,
+      id: nodeId,
+      data: {
+        label: nodeId,
+        mediaType: 'image',
+        mode: 'source',
+        assetId,
+        contentUrl: `/v1/assets/${assetId}/content`,
+      },
+    };
+  }
+
+  function catalogAsset(id: string, latestVersion?: number): Asset {
+    return {
+      id,
+      name: id,
+      mediaType: 'image',
+      mimeType: 'image/png',
+      status: 'ready',
+      sizeBytes: 1,
+      tags: [],
+      latestVersion,
+      contentUrl: `/v1/assets/${id}/content`,
+    };
+  }
+
+  it('保留资产首次出现顺序、最后一个可补齐来源和目录首条记录', () => {
+    const unknownResult: AssetFlowNode = {
+      ...parent,
+      id: 'unknown-result',
+      data: { ...parent.data, resultAsset: { assetId: 'unversioned-result' } },
+    };
+    expect(
+      missingReferenceAssetVersions(
+        [
+          source('first-a', 'a'),
+          source('first-b', 'b'),
+          source('first-c', 'c'),
+          source('last-a', 'a'),
+          parent,
+          unknownResult,
+        ],
+        [catalogAsset('a'), catalogAsset('a', 7), catalogAsset('c', 3), catalogAsset('c')],
+      ),
+    ).toEqual([
+      { sourceNodeId: 'last-a', assetId: 'a', label: 'last-a' },
+      { sourceNodeId: 'first-b', assetId: 'b', label: 'first-b' },
+    ]);
+  });
+
+  it('没有待检查来源时跳过目录，单一目标命中即停止查找', () => {
+    let reads = 0;
+    const catalog = [catalogAsset('a', 7), catalogAsset('b')].map((asset) => ({
+      ...asset,
+      get id() {
+        reads += 1;
+        return asset.id;
+      },
+    }));
+
+    expect(missingReferenceAssetVersions([parent], catalog)).toEqual([]);
+    expect(reads).toBe(0);
+    expect(missingReferenceAssetVersions([source('first-a', 'a')], catalog)).toEqual([]);
+    expect(reads).toBe(1);
+  });
+
+  it('为 1,000 个待检查来源仅扫描目录一次', () => {
+    let reads = 0;
+    const sources = Array.from({ length: 1_000 }, (_, index) =>
+      source(`node-${index}`, `asset-${index}`),
+    );
+    const catalog = sources
+      .map((_, index) => catalogAsset(`asset-${index}`, index % 2 === 0 ? 1 : undefined))
+      .reverse()
+      .map((asset) => ({
+        ...asset,
+        get id() {
+          reads += 1;
+          return asset.id;
+        },
+      }));
+
+    const missing = missingReferenceAssetVersions(sources, catalog);
+
+    expect(reads).toBe(catalog.length);
+    expect(missing.map((target) => target.sourceNodeId)).toEqual(
+      sources.filter((_, index) => index % 2 === 1).map((candidate) => candidate.id),
+    );
+  });
+});
 
 describe('collectConnectedPromptAssets', () => {
   it('停用来源不进入资源条，重复有效图片仍保留独立角色绑定', () => {

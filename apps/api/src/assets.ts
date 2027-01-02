@@ -1,5 +1,7 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdir, open as openFile, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { Agent as HttpAgent } from 'node:http';
+import { Agent as HttpsAgent } from 'node:https';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { setImmediate as yieldToRequests } from 'node:timers/promises';
@@ -52,16 +54,17 @@ type BlobDeleteFailure = { key: string; error: unknown };
 
 /** Object storage boundary used by asset metadata stores. */
 export interface BlobStore {
-  put(key: string, content: Buffer, contentType?: string): Promise<void>;
+  put(key: string, content: Buffer, contentType?: string, signal?: AbortSignal): Promise<void>;
   putFile?(
     key: string,
     filePath: string,
     sizeBytes: number,
     contentType?: string,
     signal?: AbortSignal,
+    contentMD5?: string,
   ): Promise<void>;
   get(key: string): Promise<Buffer | undefined>;
-  delete(key: string): Promise<void>;
+  delete(key: string, signal?: AbortSignal): Promise<void>;
   /** 删除指定键并报告未能删除的对象。 */
   deleteBatch?(keys: readonly string[]): Promise<BlobDeleteFailure[]>;
   /** 可选的无内容存在性检查；只有对象缺失返回 false，权限及传输错误必须抛出。 */
@@ -149,6 +152,7 @@ export class S3BlobStore implements BlobStore {
   private readonly client: S3Client;
   private readonly writer?: S3Client;
   private readonly fileWriter: S3Client;
+  private readonly stagingCleanup: S3Client;
   private readonly readSigner?: S3Client;
 
   private get writeClient(): S3Client {
@@ -191,6 +195,16 @@ export class S3BlobStore implements BlobStore {
       requestChecksumCalculation: 'WHEN_REQUIRED',
       maxAttempts: 1,
     });
+    // 仅后台暂存清理使用独立的小连接池，慢 DELETE 不占用上传、预览或下载连接。
+    this.stagingCleanup = new S3Client({
+      ...shared,
+      credentials: options.writeCredentials ?? readCredentials,
+      maxAttempts: 1,
+      requestHandler: {
+        httpAgent: new HttpAgent({ keepAlive: true, maxSockets: 4 }),
+        httpsAgent: new HttpsAgent({ keepAlive: true, maxSockets: 4 }),
+      },
+    });
     if (isHongKongOssStorage(options.region, options.endpoint)) {
       if (
         !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket) ||
@@ -223,6 +237,7 @@ export class S3BlobStore implements BlobStore {
     sizeBytes: number,
     contentType?: string,
     signal?: AbortSignal,
+    contentMD5?: string,
   ) {
     return putUploadFile(
       this.fileWriter,
@@ -232,21 +247,23 @@ export class S3BlobStore implements BlobStore {
       sizeBytes,
       this.presignUsesStoredContentType ? validStorageContentType(contentType) : undefined,
       signal,
+      contentMD5,
     );
   }
 
-  async put(key: string, content: Buffer, contentType?: string) {
+  async put(key: string, content: Buffer, contentType?: string, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     const mimeType = this.presignUsesStoredContentType
       ? validStorageContentType(contentType)
       : undefined;
-    await this.writeClient.send(
-      new PutObjectCommand({
-        Bucket: this.bucket,
-        Key: key,
-        Body: content,
-        ...(mimeType ? { ContentType: mimeType } : {}),
-      }),
-    );
+    const command = new PutObjectCommand({
+      Bucket: this.bucket,
+      Key: key,
+      Body: content,
+      ...(mimeType ? { ContentType: mimeType } : {}),
+    });
+    if (signal) await this.writeClient.send(command, { abortSignal: signal });
+    else await this.writeClient.send(command);
   }
 
   /** 单次 PUT 由对象存储验证 Content-MD5。中断恢复时先核对同键对象，不重复传输已写完的原件。 */
@@ -371,8 +388,10 @@ export class S3BlobStore implements BlobStore {
     }
   }
 
-  async delete(key: string) {
-    await this.writeClient.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }));
+  async delete(key: string, signal?: AbortSignal) {
+    const command = new DeleteObjectCommand({ Bucket: this.bucket, Key: key });
+    if (signal) await this.stagingCleanup.send(command, { abortSignal: signal });
+    else await this.writeClient.send(command);
   }
 
   async deleteBatch(keys: readonly string[]): Promise<BlobDeleteFailure[]> {
@@ -630,8 +649,10 @@ export type AssetOwnership = { ownerId: string | null; projectId: string | null 
 export type CreateAssetInput = {
   /** 内部手动上传标志。会话在写入固定版本的同一事务中消费。 */
   localUpload?: { uploadId?: string; verifiedSha256?: string };
-  /** 内部完成路径，摘要已经由路由对实际下载内容复核。 */
+  /** 内部完成路径，摘要已经由路由对实际接收的内容复核。 */
   remoteUpload?: { uploadId: string; contentKey: string; verifiedSha256: string };
+  /** 仅在进入持久化事务前响应上传取消。 */
+  signal?: AbortSignal;
   name: string;
   mediaType: MediaType;
   mimeType: string;
@@ -650,6 +671,7 @@ export type UpdateAssetInput = { name?: string; tags?: string[] };
 type CreateFileAssetInput = Omit<CreateAssetInput, 'content' | 'localUpload' | 'remoteUpload'> & {
   remoteUpload: NonNullable<CreateAssetInput['remoteUpload']>;
   filePath: string;
+  contentMD5: string;
   sizeBytes: number;
   signal: AbortSignal;
 };
@@ -1710,11 +1732,13 @@ export class PrismaAssetStore implements AssetStore {
     // 分阶段上传的 complete 刚刚完整复核过会话摘要，multipart 则在此计算。
     const local = 'localUpload' in input ? input.localUpload : undefined;
     const upload = local ?? input.remoteUpload;
-    const file = 'filePath' in input ? input : undefined;
+    const { signal } = input;
+    signal?.throwIfAborted();
     const sizeBytes = 'content' in input ? input.content.byteLength : input.sizeBytes;
-    const hash = 'content' in input
-      ? upload?.verifiedSha256 ?? (await uploadDigest(input.content, 'sha256')).toString('hex')
-      : input.remoteUpload.verifiedSha256;
+    const hash =
+      'content' in input
+        ? (upload?.verifiedSha256 ?? (await uploadDigest(input.content, 'sha256')).toString('hex'))
+        : input.remoteUpload.verifiedSha256;
     const contentKey = this.versionKey(id, 1, input.mediaType);
     const derivatives = mapDerivativeInputs(id, input.derivatives);
     const derivedMetadata = metadataWithDerivatives(input.metadata, derivatives, id);
@@ -1723,23 +1747,30 @@ export class PrismaAssetStore implements AssetStore {
     try {
       if ('filePath' in input) {
         await this.primaryBlobStore.putFile!(
-          contentKey, input.filePath, input.sizeBytes, input.mimeType, input.signal,
+          contentKey,
+          input.filePath,
+          input.sizeBytes,
+          input.mimeType,
+          input.signal,
+          input.contentMD5,
         );
       } else if (input.localUpload) {
         if (!this.localUploads || derivatives.length) throw new Error('invalid local upload');
         await this.localUploads.stage(id, contentKey, input.content, input.localUpload.uploadId);
       } else {
-        await this.blobStore.put(contentKey, input.content, input.mimeType);
+        if (signal) await this.blobStore.put(contentKey, input.content, input.mimeType, signal);
+        else await this.blobStore.put(contentKey, input.content, input.mimeType);
       }
       for (const derivative of derivatives) {
-        file?.signal.throwIfAborted();
+        signal?.throwIfAborted();
         await this.blobStore.put(
           this.derivativeKey(contentKey, derivative.kind),
           derivative.content,
           derivative.mimeType,
+          signal,
         );
       }
-      file?.signal.throwIfAborted();
+      signal?.throwIfAborted();
       const row = await this.prisma.$transaction(async (transaction) => {
         if (upload?.uploadId) {
           const consumed = await transaction.uploadSession.deleteMany({

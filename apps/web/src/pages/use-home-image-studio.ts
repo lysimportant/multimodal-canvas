@@ -12,14 +12,13 @@ import {
 } from '@multimodal-canvas/domain';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import {
-  apiFetch,
-  getAuthSessionGeneration,
-  readAuthSession,
-  readStoredAuthSession,
-  verifyUnauthorized,
-} from '../auth-client';
+import { apiFetch, getAuthSessionGeneration, readAuthSession } from '../auth-client';
 import { submitGenerationRequest } from '../generation-client';
+import {
+  isUploadSession,
+  transferInitializedUpload,
+  type UploadInitResult,
+} from '../inline-upload';
 import {
   fetchPromptOptimization,
   submitPromptOptimization,
@@ -33,7 +32,6 @@ import {
   buildUploadCompletePayload,
   buildUploadInitPayload,
   resolveCompleteUrl,
-  resolveUploadUrl,
   sha256Hex,
   UPLOAD_TIMEOUT_MS,
   uploadFailureMessage,
@@ -260,17 +258,16 @@ function makeUniqueId(prefix: string, seqRef: { current: number }): string {
   return `${prefix}_${Date.now()}_${seqRef.current}`;
 }
 
-async function readFileBytes(file: File): Promise<Uint8Array<ArrayBuffer>> {
-  const buffer =
-    typeof file.arrayBuffer === 'function'
-      ? await file.arrayBuffer()
-      : await new Response(file).arrayBuffer();
-  return new Uint8Array(buffer);
+async function readFileBytes(file: File): Promise<ArrayBuffer> {
+  return typeof file.arrayBuffer === 'function'
+    ? file.arrayBuffer()
+    : new Response(file).arrayBuffer();
 }
 
 async function uploadSingleTempFile(
   file: File,
   signal: AbortSignal,
+  expectedAuthGeneration: number,
   onProgress: (percent: number) => void,
 ): Promise<Asset> {
   assertUploadSize(file);
@@ -285,97 +282,56 @@ async function uploadSingleTempFile(
     sha256,
   };
 
-  const initResponse = await apiFetch(`${API_BASE_URL}/v1/assets/uploads/init`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(buildUploadInitPayload(metadata)),
-    signal: uploadSignal(),
-  });
-  const initResult = (await initResponse.json().catch(() => ({}))) as {
-    uploadId?: string;
-    uploadUrl?: string;
-    completeUrl?: string;
-    error?: string;
-  };
-  if (
-    !initResponse.ok ||
-    !initResult.uploadId ||
-    !initResult.uploadUrl ||
-    !initResult.completeUrl
-  ) {
-    throw new Error(uploadFailureMessage(file.name, initResponse.status, initResult.error));
-  }
-
-  const uploadUrl = resolveUploadUrl(initResult.uploadUrl, API_BASE_URL);
-  const uploadGeneration = getAuthSessionGeneration();
-  const uploadExpiresAt = readStoredAuthSession()?.expiresAt;
-  signal.throwIfAborted();
-
-  if (typeof XMLHttpRequest !== 'undefined') {
-    await new Promise<void>((resolve, reject) => {
-      const request = new XMLHttpRequest();
-      request.open('PUT', uploadUrl);
-      request.withCredentials = true;
-      request.timeout = UPLOAD_TIMEOUT_MS;
-      request.setRequestHeader('content-type', 'application/octet-stream');
-      request.upload.onprogress = (event) => {
-        if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 90));
-      };
-      request.onerror = () => reject(new Error(`${file.name} 上传请求失败`));
-      request.ontimeout = () => reject(new Error(`${file.name} 上传超时，请检查网络后重试`));
-      const abortUpload = () => request.abort();
-      signal.addEventListener('abort', abortUpload, { once: true });
-      request.onabort = () => reject(signal.reason);
-      request.onloadend = () => signal.removeEventListener('abort', abortUpload);
-      request.onload = () => {
-        if (request.status < 200 || request.status >= 300) {
-          if (request.status === 401) {
-            void verifyUnauthorized(API_BASE_URL, uploadGeneration, uploadExpiresAt);
-          }
-          reject(new Error(uploadFailureMessage(file.name, request.status)));
-          return;
-        }
-        onProgress(90);
-        resolve();
-      };
-      request.send(content);
-    });
-  } else {
-    const putResponse = await fetch(uploadUrl, {
-      method: 'PUT',
-      credentials: 'include',
-      headers: { 'content-type': 'application/octet-stream' },
-      body: content,
-      signal: uploadSignal(),
-    });
-    if (!putResponse.ok) {
-      if (putResponse.status === 401) {
-        void verifyUnauthorized(API_BASE_URL, uploadGeneration, uploadExpiresAt);
-      }
-      throw new Error(uploadFailureMessage(file.name, putResponse.status));
-    }
-    onProgress(90);
-  }
-
-  signal.throwIfAborted();
-  const completeResponse = await apiFetch(
-    resolveCompleteUrl(initResult.completeUrl, API_BASE_URL),
+  const initResponse = await apiFetch(
+    `${API_BASE_URL}/v1/assets/uploads/init`,
     {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(buildUploadCompletePayload(initResult.uploadId, metadata)),
+      body: JSON.stringify(buildUploadInitPayload(metadata)),
       signal: uploadSignal(),
     },
+    { expectedAuthGeneration },
   );
-  const completeResult = (await completeResponse.json().catch(() => ({}))) as {
-    asset?: Asset;
-    error?: string;
-  };
-  if (!completeResponse.ok || !completeResult.asset) {
-    throw new Error(uploadFailureMessage(file.name, completeResponse.status, completeResult.error));
+  const initResult = (await initResponse.json().catch(() => null)) as UploadInitResult | null;
+  if (!initResponse.ok || !isUploadSession(initResult)) {
+    throw new Error(uploadFailureMessage(file.name, initResponse.status, initResult?.error));
   }
+
+  const asset = await transferInitializedUpload({
+    session: initResult,
+    apiBaseUrl: API_BASE_URL,
+    metadata,
+    body: content,
+    expectedAuthGeneration,
+    signal,
+    onProgress: (progress) => {
+      if (progress.phase === 'confirming') onProgress(90);
+      else if (progress.fraction !== null) onProgress(Math.round(progress.fraction * 90));
+    },
+    complete: () =>
+      apiFetch(
+        resolveCompleteUrl(initResult.completeUrl, API_BASE_URL),
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(buildUploadCompletePayload(initResult.uploadId, metadata)),
+          signal: uploadSignal(),
+        },
+        { expectedAuthGeneration },
+      ),
+    readCompletedAsset: async (response) => {
+      const result = (await response.json().catch(() => null)) as {
+        asset?: Asset;
+        error?: string;
+      } | null;
+      if (!response.ok || !result?.asset) {
+        throw new Error(uploadFailureMessage(file.name, response.status, result?.error));
+      }
+      return result.asset;
+    },
+  });
   onProgress(100);
-  return completeResult.asset;
+  return asset;
 }
 
 /**
@@ -638,18 +594,23 @@ export function useHomeImageStudio({
         uploadAbortRef.current.set(localId, controller);
 
         try {
-          const asset = await uploadSingleTempFile(file, controller.signal, (progress) => {
-            if (
-              !mountedRef.current ||
-              controller.signal.aborted ||
-              getAuthSessionGeneration() !== expectedAuthGeneration
-            ) {
-              return;
-            }
-            setTempFiles((current) =>
-              current.map((item) => (item.localId === localId ? { ...item, progress } : item)),
-            );
-          });
+          const asset = await uploadSingleTempFile(
+            file,
+            controller.signal,
+            expectedAuthGeneration,
+            (progress) => {
+              if (
+                !mountedRef.current ||
+                controller.signal.aborted ||
+                getAuthSessionGeneration() !== expectedAuthGeneration
+              ) {
+                return;
+              }
+              setTempFiles((current) =>
+                current.map((item) => (item.localId === localId ? { ...item, progress } : item)),
+              );
+            },
+          );
           if (
             !mountedRef.current ||
             controller.signal.aborted ||
@@ -665,7 +626,12 @@ export function useHomeImageStudio({
             ),
           );
         } catch (error) {
-          if (!mountedRef.current || controller.signal.aborted) return;
+          if (
+            !mountedRef.current ||
+            controller.signal.aborted ||
+            getAuthSessionGeneration() !== expectedAuthGeneration
+          )
+            return;
           const message = error instanceof Error ? error.message : `${file.name} 上传失败`;
           setTempFiles((current) =>
             current.map((item) =>

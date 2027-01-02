@@ -4,8 +4,9 @@ import { type RunRecord } from '@multimodal-canvas/domain';
 import { expect, it, vi } from 'vitest';
 
 import { buildApp } from './fixtures/test-app';
+import { createProjectRunReplayReader } from './project-event-poller';
 import { MemoryProjectStore } from './projects';
-import { createRunSnapshot, MemoryRunService } from './runs';
+import { createRunSnapshot, MemoryRunService, type RunService } from './runs';
 
 function fixtureRun(projectId: string, id: string, status: RunRecord['status']): RunRecord {
   const snapshot = createRunSnapshot(
@@ -90,7 +91,7 @@ async function createEventFixture(onResponse?: (name: string, response: ServerRe
 
   const address = await app.listen({ port: 0, host: '127.0.0.1' });
   const clients: AbortController[] = [];
-  async function open(name: string, projectId: string, seed: RunRecord) {
+  async function connect(name: string, projectId: string, latestOnly = false) {
     const controller = new AbortController();
     clients.push(controller);
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(4_000)]);
@@ -99,7 +100,10 @@ async function createEventFixture(onResponse?: (name: string, response: ServerRe
         `${address}/v1/projects/${projectId}/events`,
         {
           agent: false,
-          headers: { 'x-test-stream': name },
+          headers: {
+            'x-test-stream': name,
+            ...(latestOnly ? { 'x-canvas-run-view': 'latest' } : {}),
+          },
           signal,
         },
         resolve,
@@ -134,11 +138,13 @@ async function createEventFixture(onResponse?: (name: string, response: ServerRe
         if (matches(frame)) return [...frames];
       }
     }
-    await readThrough((frame) => frame.includes(`"id":"${seed.id}"`));
     return {
       response: connection.response,
       closed,
       signal,
+      readThroughCanvas: () => readThrough((frame) => frame.startsWith('event: canvas.updated\n')),
+      readThroughRun: (run: RunRecord) =>
+        readThrough((frame) => frame.includes(`"id":"${run.id}"`)),
       checkpoint() {
         // A comment written after a tick lets the client drain all preceding frames without sleeping.
         connection.response.write(': test checkpoint\n\n');
@@ -149,6 +155,11 @@ async function createEventFixture(onResponse?: (name: string, response: ServerRe
         await Promise.all([closed, connection.closed]);
       },
     };
+  }
+  async function open(name: string, projectId: string, seed: RunRecord) {
+    const connection = await connect(name, projectId);
+    await connection.readThroughRun(seed);
+    return connection;
   }
 
   const reads = (id: string) => ({
@@ -168,6 +179,7 @@ async function createEventFixture(onResponse?: (name: string, response: ServerRe
   return {
     app,
     projectStore,
+    connect,
     open,
     revision,
     initial,
@@ -196,6 +208,102 @@ function blockAfterRun(response: ServerResponse, runId: string) {
     return false;
   });
 }
+
+it('shares replay across eight SSE connections and catches up after the first one disconnects', async () => {
+  const fixture = await createEventFixture();
+  const { projectStore, connect, replay, changed, changes } = fixture;
+  let releaseRead!: (runs: RunRecord[]) => void;
+  const pendingRuns = new Promise<RunRecord[]>((resolve) => {
+    releaseRead = resolve;
+  });
+
+  try {
+    const project = await projectStore.create({ name: 'Shared initial replay' });
+    const seed = fixtureRun(project.id, 'shared-replay-seed', 'queued');
+    replay.mockImplementation(() => pendingRuns);
+    const startedAt = new Date();
+    const first = await connect('first', project.id, true);
+    const initialFrames = [ready(project.id, project.name), canvas(project.id, 0)];
+    expect(await first.readThroughCanvas()).toMatchObject(initialFrames);
+    expect(replay).toHaveBeenCalledExactlyOnceWith(project.id);
+
+    await vi.advanceTimersByTimeAsync(1);
+    const updated = fixtureRun(project.id, 'changed-during-replay', 'processing');
+    changed.set(updated.id, updated);
+    await vi.advanceTimersByTimeAsync(1);
+    const followers = await Promise.all(
+      Array.from({ length: 7 }, (_, index) => connect(`follower-${index}`, project.id, true)),
+    );
+    for (const client of followers) {
+      expect(await client.readThroughCanvas()).toMatchObject(initialFrames);
+    }
+    expect(replay).toHaveBeenCalledExactlyOnceWith(project.id);
+
+    await first.close();
+    releaseRead([seed]);
+    for (const client of followers) {
+      expect(await client.readThroughRun(seed)).toMatchObject([...initialFrames, runUpdate(seed)]);
+    }
+
+    await vi.advanceTimersByTimeAsync(500);
+    for (const client of followers) {
+      expect(await client.checkpoint()).toMatchObject([
+        ...initialFrames,
+        runUpdate(seed),
+        runUpdate(updated),
+      ]);
+    }
+    expect(replay).toHaveBeenCalledExactlyOnceWith(project.id);
+    expect(changes).toHaveBeenCalledExactlyOnceWith(project.id, startedAt);
+  } finally {
+    releaseRead([]);
+    await fixture.dispose();
+  }
+});
+
+it('isolates replay reads by account, project and latest-only view', async () => {
+  const runService = new MemoryRunService();
+  const listByProject = vi.spyOn(runService, 'listByProject').mockResolvedValue([]);
+  const listLatestByProject = vi
+    .fn<NonNullable<RunService['listLatestByProject']>>()
+    .mockResolvedValue([]);
+  const reader = createProjectRunReplayReader(Object.assign(runService, { listLatestByProject }));
+
+  await Promise.all([
+    reader('owner-a', 'project-a', false),
+    reader('owner-b', 'project-a', false),
+    reader('owner-a', 'project-b', false),
+    reader('owner-a', 'project-a', true),
+    reader(undefined, 'project-a', false),
+  ]);
+
+  expect(listByProject.mock.calls).toEqual([
+    ['project-a'],
+    ['project-a'],
+    ['project-b'],
+    ['project-a'],
+  ]);
+  expect(listLatestByProject).toHaveBeenCalledExactlyOnceWith('project-a');
+});
+
+it('clears a failed replay read so a later connection can retry', async () => {
+  const failure = new Error('synthetic replay read failure');
+  const runService = new MemoryRunService();
+  const listByProject = vi
+    .spyOn(runService, 'listByProject')
+    .mockRejectedValueOnce(failure)
+    .mockResolvedValueOnce([]);
+  const reader = createProjectRunReplayReader(runService);
+
+  await Promise.all([
+    expect(reader('owner-a', 'project-a', false)).rejects.toBe(failure),
+    expect(reader('owner-a', 'project-a', false)).rejects.toBe(failure),
+  ]);
+  expect(listByProject).toHaveBeenCalledOnce();
+  await expect(reader('owner-a', 'project-a', false)).resolves.toMatchObject({ runs: [] });
+
+  expect(listByProject).toHaveBeenCalledTimes(2);
+});
 
 it('shares one incremental project poll among staggered SSE connections and stops when they leave', async () => {
   const fixture = await createEventFixture();

@@ -97,6 +97,7 @@ async function installFixture(page: Page, source: CanvasDocument = initialCanvas
     if (message.type() === 'error') errors.push(message.text());
   });
   await page.addInitScript(() => {
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
     localStorage.setItem(
       'multimodal-canvas:auth-session',
       JSON.stringify({
@@ -138,6 +139,8 @@ async function installFixture(page: Page, source: CanvasDocument = initialCanvas
     }
     if (path.endsWith('/events'))
       return route.fulfill({ contentType: 'text/event-stream', body: ': ready\n\n' });
+    if (path === '/v1/account/newapi')
+      return json(route, { account: { status: 'active', groups: [], credits: 120 } });
     if (path === '/v1/projects') return json(route, { projects: [project] });
     if (path === `/v1/projects/${project.id}`) return json(route, { project });
     if (path.endsWith('/canvas')) {
@@ -159,6 +162,11 @@ async function installFixture(page: Page, source: CanvasDocument = initialCanvas
   await page.goto(`/projects/${project.id}`);
   await expect(page.locator('.react-flow__node')).toHaveCount(3, { timeout: 60_000 });
   return { errors, canvas: () => canvas };
+}
+
+async function useNodeTool(page: Page, name: '画布撤销' | '画布重做' | '整理画布节点') {
+  await page.getByRole('button', { name: '节点工具', exact: true }).hover();
+  await page.getByRole('button', { name, exact: true }).click();
 }
 
 /** 使用真实鼠标从目标中心拖动，位移单位为屏幕像素。 */
@@ -202,13 +210,11 @@ test('已有空组覆盖节点：首次整组拖动补齐成员，撤销重做�
     );
   }
   expect(moved.nodes[2]).toEqual(source.nodes[2]);
-  await page.getByRole('button', { name: '画布编辑工具', exact: true }).hover();
-  await page.getByRole('button', { name: '撤销', exact: true }).click();
+  await useNodeTool(page, '画布撤销');
   await save(page);
   expect(fixture.canvas().groups).toEqual(source.groups);
   expect(fixture.canvas().nodes).toEqual(source.nodes);
-  await page.getByRole('button', { name: '画布编辑工具', exact: true }).hover();
-  await page.getByRole('button', { name: '重做', exact: true }).click();
+  await useNodeTool(page, '画布重做');
   await save(page);
   expect(fixture.canvas().groups).toEqual(moved.groups);
   await page.reload({ waitUntil: 'domcontentloaded' });
@@ -233,12 +239,10 @@ test('放大组框吸纳未归属节点，不移动节点，缩放和归属共�
   expect(fixture.canvas().groups![0]!.nodeIds).toEqual(['text-member', 'image-member']);
   expect(fixture.canvas().nodes).toEqual(source.nodes);
   const resized = structuredClone(fixture.canvas());
-  await page.getByRole('button', { name: '画布编辑工具', exact: true }).hover();
-  await page.getByRole('button', { name: '撤销', exact: true }).click();
+  await useNodeTool(page, '画布撤销');
   await save(page);
   expect(fixture.canvas().groups).toEqual(source.groups);
-  await page.getByRole('button', { name: '画布编辑工具', exact: true }).hover();
-  await page.getByRole('button', { name: '重做', exact: true }).click();
+  await useNodeTool(page, '画布重做');
   await save(page);
   expect(fixture.canvas().groups).toEqual(resized.groups);
   await drag(page, group.locator('.canvas-group-name'), 30, 20);
@@ -276,12 +280,10 @@ test('新建组立即归纳框内节点，创建和归属可一步撤销重做',
   expect(enclosed.length).toBeGreaterThan(0);
   expect(created.nodeIds).toEqual(enclosed);
   expect(fixture.canvas().nodes).toEqual(source.nodes);
-  await page.getByRole('button', { name: '画布编辑工具', exact: true }).hover();
-  await page.getByRole('button', { name: '撤销', exact: true }).click();
+  await useNodeTool(page, '画布撤销');
   await save(page);
   expect(fixture.canvas().groups).toEqual([]);
-  await page.getByRole('button', { name: '画布编辑工具', exact: true }).hover();
-  await page.getByRole('button', { name: '重做', exact: true }).click();
+  await useNodeTool(page, '画布重做');
   await save(page);
   expect(fixture.canvas().groups).toEqual([created]);
   expect(fixture.errors).toEqual([]);
@@ -292,8 +294,7 @@ test('整理先补齐旧空组成员，再布局；节点尺寸和连线保留�
   const source = structuredClone(initialCanvas);
   source.groups![0]!.nodeIds = [];
   const fixture = await installFixture(page, source);
-  await page.getByRole('button', { name: '画布编辑工具', exact: true }).hover();
-  await page.getByRole('button', { name: '整理节点', exact: true }).click();
+  await useNodeTool(page, '整理画布节点');
   await save(page);
   const arranged = structuredClone(fixture.canvas());
   expect(arranged.groups![0]!.nodeIds).toEqual(['text-member', 'image-member']);
@@ -301,13 +302,11 @@ test('整理先补齐旧空组成员，再布局；节点尺寸和连线保留�
   expect(arranged.nodes.map(({ position, ...node }) => node)).toEqual(
     source.nodes.map(({ position, ...node }) => node),
   );
-  await page.getByRole('button', { name: '画布编辑工具', exact: true }).hover();
-  await page.getByRole('button', { name: '撤销', exact: true }).click();
+  await useNodeTool(page, '画布撤销');
   await save(page);
   expect(fixture.canvas().groups).toEqual(source.groups);
   expect(fixture.canvas().nodes).toEqual(source.nodes);
-  await page.getByRole('button', { name: '画布编辑工具', exact: true }).hover();
-  await page.getByRole('button', { name: '重做', exact: true }).click();
+  await useNodeTool(page, '画布重做');
   await save(page);
   expect(fixture.canvas().groups).toEqual(arranged.groups);
   expect(fixture.errors).toEqual([]);

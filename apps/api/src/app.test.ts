@@ -307,6 +307,23 @@ describe('OpenAPI endpoint', () => {
     expect(response.statusCode).toBe(200);
     const { paths, components } = response.json();
     const completion = paths['/v1/assets/uploads/complete'].post;
+    const init = components.schemas.UploadInitialization;
+    expect(init.required).not.toContain('inlineCompletion');
+    expect(init.properties.inlineCompletion.type).toBe('boolean');
+    const put = paths['/v1/assets/uploads/{uploadId}'].put;
+    expect(put.parameters).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: 'complete',
+          in: 'query',
+          schema: { type: 'string', enum: ['personal', 'project'] },
+        }),
+        expect.objectContaining({ name: 'projectId', in: 'query' }),
+      ]),
+    );
+    expect(put.responses['201'].content).toEqual(completion.responses['201'].content);
+    expect(put.responses['204'].description).toContain('POST');
+    expect(put.responses['409']).toBeDefined();
     expect(completion.requestBody.content['application/json'].schema).toEqual({
       $ref: '#/components/schemas/UploadCompletion',
     });

@@ -9,6 +9,7 @@ import { isIP } from 'node:net';
 import { request as requestHttp } from 'node:http';
 import { request as requestHttps } from 'node:https';
 import { pipeline, Readable, Transform } from 'node:stream';
+import { setImmediate as yieldToRequests } from 'node:timers/promises';
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import { promisify } from 'node:util';
 import { DeleteObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
@@ -52,6 +53,7 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3
 const DEFAULT_FETCH_TIMEOUT_MS = 120_000;
 const DEFAULT_S3_TIMEOUT_MS = 300_000;
 const DEFAULT_S3_DELETE_TIMEOUT_MS = 30_000;
+const BUFFERED_RESULT_HASH_CHUNK_BYTES = 2 * 1024 * 1024;
 const MIRROR_VIDEO_UPLOAD_BYTES_PER_SECOND = 128 * 1024;
 const MAX_MIRROR_VIDEO_UPLOAD_TIMEOUT_MS = 15 * 60_000;
 const DEFAULT_FFPROBE_TIMEOUT_MS = 10_000;
@@ -860,7 +862,11 @@ export class PrismaResultAssetArchiver {
       throw new Error('provider returned an empty result payload');
     }
     this.assertWithinLimit(sizeBytes);
-    const digest = content ? sha256Hex(content) : source.downloaded!.sha256;
+    const digest = !content
+      ? source.downloaded!.sha256
+      : content.byteLength <= BUFFERED_RESULT_HASH_CHUNK_BYTES
+        ? sha256Hex(content)
+        : await hashLargeBufferedResult(content, input.signal);
 
     const probeInput: ResultMediaProbeInput = {
       ...(content ? { content } : {}),
@@ -1995,6 +2001,19 @@ export function describeArchiveFailureStage(error: unknown): ArchiveFailureStage
 
 function sha256Hex(value: Buffer | string): string {
   return createHash('sha256').update(value).digest('hex');
+}
+
+/** 大结果只用 Buffer 视图，并在块间让出事件循环以处理其他归档及取消。 */
+async function hashLargeBufferedResult(content: Buffer, signal?: AbortSignal): Promise<string> {
+  const hash = createHash('sha256');
+  for (let offset = 0; offset < content.byteLength; offset += BUFFERED_RESULT_HASH_CHUNK_BYTES) {
+    if (offset > 0) {
+      await yieldToRequests();
+      throwIfCancelled(signal);
+    }
+    hash.update(content.subarray(offset, offset + BUFFERED_RESULT_HASH_CHUNK_BYTES));
+  }
+  return hash.digest('hex');
 }
 
 /** 归一 fetch 初始化器里的 headers，保持原样传给受信任的下载适配器。 */

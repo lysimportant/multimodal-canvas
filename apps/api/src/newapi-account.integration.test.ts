@@ -1557,6 +1557,86 @@ describe.skipIf(!databaseUrl)('New API 本人身份与分组隔离', () => {
     }
   });
 
+  it('布局保存保留组扩展字段，末批缺失时回滚组框，并发时组和节点只采用同一赢家', async () => {
+    const session = await login();
+    const store = new PrismaProjectStore(prisma);
+    const owner = { ownerId: session.user.id };
+    const project = await store.create({ name: 'Layout patch' }, owner);
+    const nodes = Array.from({ length: 501 }, (_, i) => ({
+      id: `layout-${i}`,
+      type: 'text' as const,
+      position: { x: i, y: i },
+      data: { label: `Node ${i}`, mediaType: 'text' as const, mode: 'source' as const },
+    }));
+    const group = {
+      id: 'group',
+      name: 'Group',
+      position: { x: 0, y: 0 },
+      width: 900,
+      height: 900,
+      nodeIds: nodes.slice(0, 500).map((node) => node.id),
+    };
+    await store.updateCanvas(project.id, { revision: 0, nodes, edges: [], groups: [group] }, owner);
+    const extended = { ...group, extra: { color: 'blue' }, position: { ...group.position, z: 7 } };
+    await prisma.canvas.update({ where: { projectId: project.id }, data: { groups: [extended] } });
+    const readGroups = async () =>
+      (
+        await prisma.canvas.findUniqueOrThrow({
+          where: { projectId: project.id },
+          select: { groups: true },
+        })
+      ).groups;
+    const app = buildSessionApp();
+    try {
+      const save = (offset: number, missing = false) =>
+        app.inject({
+          method: 'PATCH',
+          url: `/v1/projects/${project.id}/canvas/layout`,
+          headers: { cookie: `canvas_session=${session.accessToken}` },
+          payload: {
+            revision: 1,
+            positions: nodes.map(({ id }, i) => ({
+              id: missing && i === 500 ? 'absent' : id,
+              x: i + offset,
+              y: i + offset,
+            })),
+            groupPositions: [{ id: group.id, x: offset, y: offset }],
+          },
+        });
+      expect((await save(-999, true)).statusCode).toBe(400);
+      expect(await readGroups()).toEqual([extended]);
+      expect(await store.getCanvasRevision(project.id, owner)).toBe(1);
+      expect(
+        await prisma.canvasNode.count({
+          where: { canvas: { projectId: project.id }, positionX: { lt: 0 } },
+        }),
+      ).toBe(0);
+      const results = await Promise.all([save(20), save(40)]);
+      expect(results.map((r) => r.statusCode).sort()).toEqual([200, 409]);
+      expect(results.find((r) => r.statusCode === 409)!.json().revision).toBe(2);
+      expect(results.find((r) => r.statusCode === 200)!.json()).toEqual({
+        revision: 2,
+        updatedCount: 501,
+        updatedGroupCount: 1,
+      });
+      const offset = results[0].statusCode === 200 ? 20 : 40;
+      expect(await readGroups()).toEqual([
+        { ...extended, position: { x: offset, y: offset, z: 7 } },
+      ]);
+      const saved = await store.getCanvas(project.id, owner);
+      expect(saved!.nodes).toHaveLength(501);
+      expect(
+        saved!.nodes.every(({ id, position }) => {
+          const expected = Number(id.slice('layout-'.length)) + offset;
+          return position.x === expected && position.y === expected;
+        }),
+      ).toBe(true);
+    } finally {
+      await app.close();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('持久化回读保留显式视频模式、完成动作与首帧，上游判定缺尾帧的请求', async () => {
     const session = await login();
     const store = new PrismaProjectStore(prisma);

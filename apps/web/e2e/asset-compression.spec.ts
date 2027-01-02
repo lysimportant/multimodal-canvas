@@ -117,10 +117,16 @@ for (const { width, jpeg } of [
     await expect
       .poll(() => dialog.locator('img').evaluate((img: HTMLImageElement) => img.naturalWidth))
       .toBe(320);
+    await page.clock.setFixedTime(
+      await page.evaluate(() => new Date(2027, 0, 2, 10, 20).getTime()),
+    );
     const downloadPromise = page.waitForEvent('download');
     await dialog.getByRole('button', { name: '无损压缩副本' }).click();
     const download = await downloadPromise;
-    expect(download.suggestedFilename()).toBe(jpeg ? '合成-无损压缩.jpg' : '合成-无损压缩.png');
+    const host = new URL(baseURL).host.replace(':', '_');
+    expect(download.suggestedFilename()).toBe(
+      `LoveTV漫剧画布_${host}_合成-无损压缩_20270102-1020.${jpeg ? 'jpg' : 'png'}`,
+    );
     const output = await readFile((await download.path())!);
     expect(output.length).toBeLessThan(source.length);
     if (jpeg) {

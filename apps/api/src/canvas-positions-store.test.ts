@@ -59,6 +59,7 @@ function createPrismaFixture(nodeCount = 1) {
   const state = {
     revision: 1,
     updatedAt: initialUpdatedAt,
+    groups: structuredClone(originalCanvas.groups ?? []),
     nodes: new Map(
       [
         ...availableNodes,
@@ -80,9 +81,15 @@ function createPrismaFixture(nodeCount = 1) {
       updateManyAndReturn: vi.fn(
         async ({ where }: { where: CanvasWhere & { revision: number } }) => {
           if (!matchesCanvas(where) || where.revision !== draft.revision) return [];
-          return [{ id: canvasId, revision: ++draft.revision }];
+          return [
+            { id: canvasId, revision: ++draft.revision, groups: structuredClone(draft.groups) },
+          ];
         },
       ),
+      update: vi.fn(async ({ data }: { data: { groups: typeof state.groups } }) => {
+        draft.groups = structuredClone(data.groups);
+        return { id: canvasId };
+      }),
       findFirst: vi.fn(async ({ where }: { where: CanvasWhere }) =>
         matchesCanvas(where) ? { revision: draft.revision } : null,
       ),
@@ -145,6 +152,36 @@ describe('MemoryProjectStore position patches', () => {
     expect(canvas.nodes[0]?.position).toEqual({ x: 0, y: 0 });
   });
 
+  it('updates groups and nodes atomically and rejects a missing group without advancing revision', async () => {
+    const { store, id, canvas } = await createMemoryFixture();
+    await expect(
+      store.updateCanvasLayout(
+        id,
+        {
+          revision: 1,
+          positions: [moved],
+          groupPositions: [{ id: 'group-1', x: 99, y: 101 }],
+        },
+        owner,
+      ),
+    ).resolves.toBe(2);
+    await expect(store.getCanvas(id, owner)).resolves.toMatchObject({
+      groups: [{ ...canvas.groups![0], position: { x: 99, y: 101 } }],
+      nodes: [{ ...canvas.nodes[0], position: { x: moved.x, y: moved.y } }, canvas.nodes[1]],
+    });
+    await expect(
+      store.updateCanvasLayout(
+        id,
+        { revision: 2, positions: [], groupPositions: [{ id: 'missing', x: 0, y: 0 }] },
+        owner,
+      ),
+    ).rejects.toMatchObject({ code: 'invalid_positions' });
+    await expect(store.getCanvas(id, owner)).resolves.toMatchObject({
+      revision: 2,
+      groups: [{ id: 'group-1', position: { x: 99, y: 101 } }],
+    });
+  });
+
   it('checks ownership and conflicts and preserves the canvas when a node is missing', async () => {
     const { store, id, canvas } = await createMemoryFixture();
     const originalProject = await store.get(id, owner);
@@ -201,6 +238,62 @@ describe('PrismaProjectStore position patches', () => {
     });
     expect(state.nodes.get(moved.id)).toMatchObject({ ...moved, label: 'original' });
     expect(state.updatedAt.getTime()).toBeGreaterThan(initialUpdatedAt.getTime());
+  });
+
+  it('locks and updates stored groups with the node batch in one revision', async () => {
+    const { store, transaction, state } = createPrismaFixture();
+    await expect(
+      store.updateCanvasLayout(
+        projectId,
+        {
+          revision: 1,
+          positions: [moved],
+          groupPositions: [{ id: 'group-1', x: 300, y: 400 }],
+        },
+        owner,
+      ),
+    ).resolves.toBe(2);
+    expect(transaction.canvas.updateManyAndReturn).toHaveBeenCalledWith({
+      where: { projectId, project: owner, revision: 1 },
+      data: { revision: { increment: 1 } },
+      select: { id: true, revision: true, groups: true },
+    });
+    expect(transaction.canvas.update).toHaveBeenCalledWith({
+      where: { id: canvasId },
+      data: {
+        groups: [{ ...originalCanvas.groups![0], position: { x: 300, y: 400 } }],
+      },
+      select: { id: true },
+    });
+    expect(transaction.$executeRaw).toHaveBeenCalledTimes(1);
+    expect(state.revision).toBe(2);
+    expect(state.groups[0]).toMatchObject({
+      ...originalCanvas.groups![0],
+      position: { x: 300, y: 400 },
+    });
+    expect(state.nodes.get(moved.id)).toMatchObject({ ...moved, label: 'original' });
+  });
+
+  it('rolls back a layout batch when a later group ID is missing', async () => {
+    const { store, transaction, state, initialUpdatedAt } = createPrismaFixture();
+    await expect(
+      store.updateCanvasLayout(
+        projectId,
+        {
+          revision: 1,
+          positions: [moved],
+          groupPositions: [{ id: 'deleted-group', x: 300, y: 400 }],
+        },
+        owner,
+      ),
+    ).rejects.toMatchObject({ code: 'invalid_positions' });
+    expect(transaction.$executeRaw).not.toHaveBeenCalled();
+    expect(transaction.canvas.update).not.toHaveBeenCalled();
+    expect(transaction.project.updateMany).not.toHaveBeenCalled();
+    expect(state.revision).toBe(1);
+    expect(state.groups).toEqual(originalCanvas.groups);
+    expect(state.nodes.get(moved.id)).toMatchObject({ x: 0, y: 0 });
+    expect(state.updatedAt).toEqual(initialUpdatedAt);
   });
 
   it('applies more than 500 positions in one revision across parameterized batches', async () => {

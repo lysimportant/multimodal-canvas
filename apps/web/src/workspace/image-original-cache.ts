@@ -47,7 +47,7 @@ export function clearOriginalImageCache(): void {
 function prune(): void {
   let totalBytes = [...liveEntries].reduce((sum, entry) => sum + entry.bytes, 0);
   const idle = [...cache.entries()]
-    .filter(([, entry]) => entry.refs === 0)
+    .filter(([, entry]) => entry.refs === 0 && entry.objectUrl)
     .sort((a, b) => a[1].usedAt - b[1].usedAt);
   for (const [key, entry] of idle) {
     if (cache.size <= MAX_ORIGINAL_ENTRIES && totalBytes <= MAX_ORIGINAL_IDLE_BYTES) break;
@@ -135,19 +135,30 @@ function acquireOriginalImage(
     release: () => {
       if (released) return;
       released = true;
-      leased.refs = Math.max(0, leased.refs - 1);
+      leased.refs--;
       leased.usedAt = Date.now();
-      prune();
+      if (leased.refs !== 0) return;
+      if (leased.objectUrl) {
+        prune();
+        return;
+      }
+      // 预热交给对话框和 StrictMode 重挂都可能在同一轮释放后重新获取。
+      queueMicrotask(() => {
+        if (leased.refs !== 0 || leased.objectUrl || cache.get(key) !== leased) return;
+        cache.delete(key);
+        dispose(leased);
+      });
     },
   };
 }
 
-/** 鼠标悬停于放大按钮时预热固定版本原图，点击预览时直接命中内存缓存。 */
-export function prefetchOriginalImage(asset: Asset): void {
+/** 预热固定版本原图，返回释放当前悬停或聚焦引用的函数。 */
+export function prefetchOriginalImage(asset: Asset): (() => void) | undefined {
   const url = getVersionedOriginalImageUrl(asset);
   if (!url) return;
   const lease = acquireOriginalImage(url, 0);
   void lease.promise.catch(() => undefined).finally(() => lease.release());
+  return lease.release;
 }
 
 /** 为大图预览对话框提供会话隔离的固定版本原图 Blob 缓存，失败时允许外层平滑回退到签名地址。 */

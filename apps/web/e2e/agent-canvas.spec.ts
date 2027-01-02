@@ -60,6 +60,7 @@ async function installAgentFixture(page: Page, baseURL: string | undefined) {
   // 面板只使用服务器连接地址；本地探测接口未放行，误调用会被隔离夹具拦截并计数。
   const connectionPath = `/v1/projects/${project.id}/agent-url-connections`;
   await page.addInitScript(() => {
+    localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
     localStorage.setItem('multimodal-canvas:resource-panel-collapsed', 'true');
     localStorage.setItem('multimodal-canvas:resource-panel-drawer-version', '1');
   });
@@ -278,7 +279,7 @@ test.describe('外部画布同步与草稿保护', () => {
       canvas.nodes.push({
         id: 'agent-created-node',
         type: 'text',
-        position: { x: 380, y: 110 },
+        position: { x: 380, y: 270 },
         width: 220,
         height: 160,
         data: { label: 'Agent 新节点', mediaType: 'text', mode: 'generate', enabled: true },
@@ -295,10 +296,15 @@ test.describe('外部画布同步与草稿保护', () => {
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     await expect(page.locator('.react-flow__node')).toHaveCount(2);
     await expect(page.locator('.react-flow__node[data-id="agent-created-node"]')).toBeVisible();
-    await expect(page.locator('.react-flow__edge[data-id="agent-created-edge"]')).toBeVisible();
+    const edge = page.getByTestId('rf__edge-agent-created-edge');
+    await expect(edge).toHaveAttribute('aria-label', `Edge from ${nodeId} to agent-created-node`);
+    const path = edge.locator('.react-flow__edge-path');
+    await expect(path).toBeVisible();
+    await expect(path).toHaveCSS('opacity', '1');
+    const source = page.getByTestId(`rf__node-${nodeId}`);
     await expect(
-      page.locator(`.react-flow__node[data-id="${nodeId}"] .flow-node-label-button`),
-    ).toHaveAttribute('aria-label', `重命名节点：${remoteLabel}`);
+      source.getByRole('button', { name: `重命名：${remoteLabel}`, exact: true }),
+    ).toBeVisible();
     await expect(page.getByRole('status', { name: '已同步外部更新', exact: true })).toBeVisible();
     await expect(page.getByRole('dialog', { name: '画布存在外部更新' })).toHaveCount(0);
     expect(agent.canvasWrites).toHaveLength(0);
@@ -322,17 +328,25 @@ for (const width of [1440, 390]) {
       if (width < 600) {
         await node.hover();
         await node.getByRole('button', { name: '节点操作：' + initialLabel, exact: true }).click();
-      } else {
-        await node.click();
-      }
-      await page.getByRole('button', { name: '重命名节点：' + initialLabel, exact: true }).click();
-      const rename = page.getByRole('dialog', { name: '重命名节点', exact: true });
-      await rename.getByRole('textbox', { name: '编辑节点名称', exact: true }).fill(localLabel);
-      await rename.getByRole('button', { name: '保存', exact: true }).click();
-      if (width < 600)
+        const actions = page.getByRole('dialog', {
+          name: '节点操作：' + initialLabel,
+          exact: true,
+        });
+        await actions
+          .getByRole('button', { name: '重命名节点：' + initialLabel, exact: true })
+          .click();
+        const rename = page.getByRole('dialog', { name: '重命名节点', exact: true });
+        await rename.getByRole('textbox', { name: '编辑节点名称', exact: true }).fill(localLabel);
+        await rename.getByRole('button', { name: '保存', exact: true }).click();
         await page
           .getByRole('button', { name: '关闭节点操作：' + localLabel, exact: true })
           .click();
+      } else {
+        await node.getByRole('button', { name: '重命名：' + initialLabel, exact: true }).click();
+        const rename = node.getByRole('textbox', { name: '编辑节点名称', exact: true });
+        await rename.fill(localLabel);
+        await rename.press('Enter');
+      }
       await expect.poll(agent.isSavePending).toBe(true);
       agent.updateRemote((canvas) => {
         canvas.nodes[0]!.data.label = remoteLabel;
@@ -357,6 +371,7 @@ for (const width of [1440, 390]) {
       await expectNoHorizontalOverflow(page.locator('html'));
       await expectNoHorizontalOverflow(page.locator('.topbar'));
       expect(agent.canvasWrites).toHaveLength(1);
+      expect(agent.canvasWrites[0]?.nodes[0]?.data.label).toBe(localLabel);
       expect(agent.canvas().nodes[0]!.data.label).toBe('后续最新名称');
     });
 

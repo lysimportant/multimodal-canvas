@@ -1155,6 +1155,10 @@ export const openApiDocument = {
                 description: '值为 1 时可使用独立坐标保存接口。未提供时使用完整画布保存。',
                 schema: { type: 'string', enum: ['1'] },
               },
+              'x-canvas-layout': {
+                description: '值为 1 时可使用分组和节点坐标原子保存接口。',
+                schema: { type: 'string', enum: ['1'] },
+              },
             },
           ),
           '404': response('Not found', errorSchema),
@@ -1232,6 +1236,49 @@ export const openApiDocument = {
           '404': response('Project not found', errorSchema),
           '409': response('Revision conflict', errorSchema),
           '501': response('Position updates unsupported by this store', errorSchema),
+        },
+      },
+    },
+    '/v1/projects/{projectId}/canvas/layout': {
+      patch: {
+        tags: ['projects'],
+        description:
+          '原子更新已有组和节点的绝对坐标。组坐标必填且非空，节点坐标可以为空。名称、尺寸、成员或其他画布内容发生变化时须提交完整画布。',
+        parameters: [{ $ref: '#/components/parameters/ProjectId' }],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['revision', 'positions', 'groupPositions'],
+                properties: {
+                  revision: { type: 'integer', minimum: 0, maximum: 2_147_483_646 },
+                  positions: { $ref: '#/components/schemas/CanvasPositionList' },
+                  groupPositions: {
+                    allOf: [{ $ref: '#/components/schemas/CanvasPositionList' }],
+                    minItems: 1,
+                  },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          '200': response('Canvas layout saved', {
+            type: 'object',
+            required: ['revision', 'updatedCount', 'updatedGroupCount'],
+            properties: {
+              revision: { type: 'integer', minimum: 1 },
+              updatedCount: { type: 'integer', minimum: 0 },
+              updatedGroupCount: { type: 'integer', minimum: 1 },
+            },
+          }),
+          '400': response('Invalid positions or missing target', errorSchema),
+          '404': response('Project not found', errorSchema),
+          '409': response('Revision conflict', errorSchema),
+          '501': response('Layout updates unsupported by this store', errorSchema),
         },
       },
     },
@@ -1588,16 +1635,39 @@ export const openApiDocument = {
     '/v1/assets/uploads/{uploadId}': {
       put: {
         tags: ['assets'],
-        parameters: [{ $ref: '#/components/parameters/UploadId' }],
+        description:
+          'Only request completion on the API proxy URL when init advertises inlineCompletion. A 201 response finishes the upload. On 204 send the original POST completion metadata, including projectId when applicable. Never replay the file automatically after an uncertain response.',
+        parameters: [
+          { $ref: '#/components/parameters/UploadId' },
+          {
+            name: 'complete',
+            in: 'query',
+            schema: { type: 'string', enum: ['personal', 'project'] },
+            description: 'Omit for a staged upload. Personal uploads must omit projectId.',
+          },
+          {
+            name: 'projectId',
+            in: 'query',
+            schema: { type: 'string', minLength: 1, maxLength: 512, pattern: '\\S' },
+            description:
+              'Required only when complete=project. The project must belong to the caller.',
+          },
+        ],
         requestBody: {
           required: true,
           content: { 'application/octet-stream': { schema: { type: 'string', format: 'binary' } } },
         },
         responses: {
-          '204': response('Upload bytes accepted'),
+          '201': response(
+            'Upload committed with its first version',
+            envelope('asset', assetSchema),
+          ),
+          '204': response('Upload bytes accepted. POST completion is still required.'),
           '507': response('Upload volume full (upload_storage_full)', errorSchema),
-          '400': response('Integrity validation failed', errorSchema),
-          '404': response('Upload not found', errorSchema),
+          '400': response('Invalid destination or integrity validation failed', errorSchema),
+          '404': response('Upload not found or project unavailable', errorSchema),
+          '409': response('Upload session already consumed', errorSchema),
+          '415': response('Expected application/octet-stream', errorSchema),
           '410': response('Upload session expired; upload again (upload_expired)', errorSchema),
           '413': response('File exceeds the 512 MB upload limit (upload_too_large)', errorSchema),
         },
@@ -2985,6 +3055,19 @@ export const openApiDocument = {
       },
       Project: projectSchema,
       Canvas: canvasSchema,
+      CanvasPositionList: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['id', 'x', 'y'],
+          properties: {
+            id: { type: 'string', minLength: 1 },
+            x: { type: 'number' },
+            y: { type: 'number' },
+          },
+        },
+      },
       ProjectModelDefaults: projectModelDefaultsSchema,
       MentionBinding: mentionBindingSchema,
       PromptMention: promptMentionSchema,
@@ -3011,6 +3094,11 @@ export const openApiDocument = {
           uploadId: { type: 'string' },
           uploadUrl: { type: 'string' },
           completeUrl: { type: 'string' },
+          inlineCompletion: {
+            type: 'boolean',
+            description:
+              'When true, the API proxy can return the asset in the PUT response. Never add query parameters to presigned upload URLs.',
+          },
           expiresAt: { type: 'string', format: 'date-time' },
         },
       },

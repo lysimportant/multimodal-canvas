@@ -766,7 +766,8 @@ export function resizeCanvasGroup(
   nodes: readonly AssetFlowNode[],
   size: { width: number; height: number },
 ): CanvasGroup {
-  const members = nodes.filter((node) => group.nodeIds.includes(node.id));
+  const memberIds = new Set(group.nodeIds);
+  const members = nodes.filter((node) => memberIds.has(node.id));
   const bounds = nodesBoundingBox(members);
   const requiredLeft = bounds ? bounds.x - CANVAS_GROUP_PADDING : group.position.x;
   const requiredTop = bounds ? bounds.y - CANVAS_GROUP_PADDING : group.position.y;

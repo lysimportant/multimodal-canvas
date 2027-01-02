@@ -1,5 +1,5 @@
 import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { crc32 } from 'node:zlib';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
@@ -115,6 +115,82 @@ describe('media cancellation', () => {
       await expect(access(directory)).rejects.toMatchObject({ code: 'ENOENT' });
     },
   );
+});
+
+describe('shared local media process queue', () => {
+  it('starts both tools in FIFO order, spends the waiting budget and releases failed slots', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const slots = Math.min(4, Math.max(1, availableParallelism()));
+    const input = {
+      localSource: join(tmpdir(), 'synthetic-queue-source.mp4'),
+      mimeType: 'video/mp4',
+      mediaType: 'video',
+    } as const;
+    let release!: () => void;
+    const running = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const starts: string[] = [];
+    const slowProbe = vi.fn(async () => {
+      await running;
+      throw new Error('synthetic probe failure');
+    });
+    const preview = vi.fn(async (_binary: string, _args: string[], _timeoutMs: number) => {
+      starts.push('preview');
+      return jpeg;
+    });
+    const finalProbe = vi.fn(async () => {
+      starts.push('probe');
+      return '{}';
+    });
+    const forbidden = vi.fn(async () => '{}');
+    const controller = new AbortController();
+    const cancelReason = new Error('synthetic cancellation');
+
+    try {
+      const extractor = new FfprobeMediaMetadataExtractor({ runner: slowProbe });
+      const incumbents = Promise.allSettled(
+        Array.from({ length: slots }, () => extractor.extract(input)),
+      );
+      const canceled = new FfprobeMediaMetadataExtractor({ runner: forbidden }).extract({
+        ...input,
+        signal: controller.signal,
+      });
+      const expired = new FfprobeMediaMetadataExtractor({
+        timeoutMs: 20,
+        runner: forbidden,
+      }).extract(input);
+      const next = new FfmpegMediaDerivativeGenerator({ timeoutMs: 100, runner: preview }).generate(
+        input,
+      );
+      const last = new FfprobeMediaMetadataExtractor({ runner: finalProbe }).extract(input);
+      const checkCanceled = expect(canceled).rejects.toBe(cancelReason);
+      const checkExpired = expect(expired).rejects.toThrow('timed out in queue');
+      expect(slowProbe).toHaveBeenCalledTimes(slots);
+      expect(starts).toEqual([]);
+
+      controller.abort(cancelReason);
+      await vi.advanceTimersByTimeAsync(30);
+      await checkExpired;
+      await checkCanceled;
+      expect(forbidden).not.toHaveBeenCalled();
+      expect(starts).toEqual([]);
+
+      release();
+      const outcomes = await incumbents;
+      expect(outcomes.every((outcome) => outcome.status === 'rejected')).toBe(true);
+      await expect(next).resolves.toEqual([
+        { kind: 'poster', mimeType: 'image/jpeg', content: jpeg },
+      ]);
+      await expect(last).resolves.toEqual({});
+      expect(starts).toEqual(['preview', 'probe']);
+      expect(preview).toHaveBeenCalledExactlyOnceWith(expect.any(String), expect.any(Array), 70);
+      expect(forbidden).not.toHaveBeenCalled();
+    } finally {
+      release();
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('media metadata extraction', () => {
@@ -244,6 +320,7 @@ describe('media metadata extraction', () => {
     const extractor = new FfprobeMediaMetadataExtractor({
       runner: async (_binary, args) => {
         expect(args[0]).toBe('-v');
+        expect(args.slice(-3, -1)).toEqual(['-threads', '1']);
         expect(args.at(-1)).toMatch(/input\.mp4$/);
         return JSON.stringify({
           format: { format_name: 'mov,mp4', duration: '12.5', size: '2048' },

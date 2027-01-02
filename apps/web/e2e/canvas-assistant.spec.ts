@@ -11,6 +11,15 @@ import type {
 test.use({ serviceWorkers: 'block' });
 
 const CREDENTIAL_ID = '00000000-0000-4000-8000-000000000001';
+const DEFAULT_MODEL = {
+  id: 'gemini-4-hydrogen-times',
+  name: 'gemini-4-hydrogen-times',
+  group: 'gemini-漫剧专用',
+  credentialId: CREDENTIAL_ID,
+  mediaTypes: ['text'],
+  available: true,
+  refreshedAt: '2026-12-29T00:00:00.000Z',
+};
 const projectId = 'project-assistant-e2e';
 const projectPath = `/projects/${projectId}`;
 
@@ -88,6 +97,13 @@ async function setupMockBackend(
         status: 'active',
         groups: [
           { group: 'default', credentialId: CREDENTIAL_ID, status: 'active', modelCount: 1 },
+          { group: '0.2', credentialId: CREDENTIAL_ID, status: 'active', modelCount: 1 },
+          {
+            group: DEFAULT_MODEL.group,
+            credentialId: CREDENTIAL_ID,
+            status: 'active',
+            modelCount: 1,
+          },
         ],
       });
       return;
@@ -138,6 +154,7 @@ async function setupMockBackend(
     if (pathname === '/v1/models') {
       await json(route, {
         models: [
+          DEFAULT_MODEL,
           {
             id: 'gpt-5.6',
             name: 'GPT 5.6',
@@ -158,6 +175,10 @@ async function setupMockBackend(
           },
         ],
       });
+      return;
+    }
+    if (pathname === '/v1/assistant/network' && method === 'GET') {
+      await json(route, { enabled: false, revision: 0 });
       return;
     }
     if (pathname === '/v1/assistant/instructions') {
@@ -384,7 +405,17 @@ for (const { device, width, height, theme } of [
       await page.getByRole('button', { name: /打开画布助手/ }).click();
       const panel = page.getByRole('region', { name: '画布助手' });
       const trigger = panel.getByRole('button', { name: '选择对话模型' });
-      await expect(trigger).toContainText('0.2 · 6.3Astra');
+      const popup = panel.getByRole('dialog', { name: '对话模型列表' });
+      const groups = popup.getByRole('group', { name: '模型分组' });
+      const list = popup.getByRole('listbox', { name: '模型选项' });
+      const search = popup.getByRole('searchbox', { name: '搜索对话模型' });
+      const group = (name: string) => groups.getByRole('button', { name, exact: true });
+      const option = (name: string) => list.getByRole('option', { name, exact: true });
+      await expect(trigger).toHaveText('选择模型');
+      await trigger.click();
+      await group('0.2').click();
+      await option('0.2 · 6.3Astra').click();
+      await expect(trigger).toHaveText('0.2 · 6.3Astra');
       await trigger.click();
       await page.evaluate(
         (theme) =>
@@ -393,13 +424,8 @@ for (const { device, width, height, theme } of [
             .forEach((el) => el.setAttribute('data-theme', theme)),
         theme,
       );
-      const popup = panel.getByRole('dialog', { name: '对话模型列表' });
-      const groups = popup.getByRole('group', { name: '模型分组' });
-      const list = popup.getByRole('listbox', { name: '模型选项' });
-      const search = popup.getByRole('searchbox', { name: '搜索对话模型' });
-      const group = (name: string) => groups.getByRole('button', { name, exact: true });
-      const option = (name: string) => list.getByRole('option', { name, exact: true });
       await expect(group('0.2')).toHaveAttribute('aria-pressed', 'true');
+      await expect(option('0.2 · 6.3Astra')).toHaveAttribute('aria-selected', 'true');
       await expect(option('0.2 · 6.3Astra')).toHaveText('6.3Astra');
       if (touch) await expect(search).not.toBeFocused();
       else await expect(search).toBeFocused();
@@ -493,8 +519,8 @@ test('desktop five modes, Alt+A/Esc cascade, streaming reply, and node locate', 
   await expect(toggleBall).toBeVisible();
 
   const modelTrigger = page.getByRole('button', { name: '选择对话模型' });
-  await expect(modelTrigger).toContainText('0.2 · 6.3Astra');
-  await expect(page.getByRole('button', { name: '推理强度' })).toContainText('Xhigh');
+  await expect(modelTrigger).toHaveText(`${DEFAULT_MODEL.group} · ${DEFAULT_MODEL.id}`);
+  await expect(page.getByRole('button', { name: '推理强度' })).toHaveText('high');
   await modelTrigger.click();
   await page
     .getByRole('group', { name: '模型分组' })
@@ -820,13 +846,13 @@ test('desktop card moves with its ball and resizes from the left edge', async ({
   const panel = page.getByRole('region', { name: '画布助手' });
   const ball = page.getByRole('button', { name: '收起画布助手' });
   await expect(panel).not.toHaveClass(/is-emerging/);
-  await expect(panel).toHaveCSS('width', '600px');
+  await expect(panel).toHaveCSS('width', '760px');
   await expect(panel).toHaveCSS('height', '760px');
   await expect(page.locator('.canvas-assistant-ball-flow')).toBeVisible();
   const before = (await panel.boundingBox())!;
   const center = async () => ball.evaluate((el) => el.offsetLeft + el.offsetWidth / 2);
   const start = await center();
-  const header = (await panel.locator('header').boundingBox())!;
+  const header = (await panel.locator(':scope > .canvas-assistant-header').boundingBox())!;
   await page.mouse.move(header.x + 210, header.y + 18);
   await page.mouse.down();
   await page.mouse.move(header.x + 110, header.y + 18, { steps: 8 });
@@ -839,7 +865,7 @@ test('desktop card moves with its ball and resizes from the left edge', async ({
   await page.mouse.down();
   await page.mouse.move(handle.x + handle.width / 2 - 70, handle.y + 80, { steps: 5 });
   await page.mouse.up();
-  await expect(panel).toHaveCSS('width', '670px');
+  await expect(panel).toHaveCSS('width', '830px');
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await expect(page.locator('.canvas-assistant-ball-flow')).toHaveCSS('animation-name', 'none');
   await page.getByLabel('向画布助手提问').fill('请检查第一幕的镜头衔接和角色动作。');

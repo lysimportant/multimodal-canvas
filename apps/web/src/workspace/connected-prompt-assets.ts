@@ -360,8 +360,23 @@ export function missingReferenceAssetVersions(
     // 生成结果的版本必须来自冻结回显，不能用资源目录最新版替代。
     const isManualUpload = source.data.mode === 'source' || Boolean(source.data.manualOutput);
     if (!isManualUpload || result) continue;
-    if (assets.find((asset) => asset.id === assetId)?.latestVersion !== undefined) continue;
     missing.set(assetId, { sourceNodeId: source.id, assetId, label: source.data.label });
+  }
+
+  if (missing.size <= 1) {
+    const target = missing.values().next().value;
+    if (!target || assets.find((asset) => asset.id === target.assetId)?.latestVersion !== undefined)
+      return [];
+    return [target];
+  }
+
+  // 每个目标仅检查目录里首次出现的条目，目录之外的目标继续保留。
+  const unchecked = new Set(missing.keys());
+  for (const asset of assets) {
+    const { id } = asset;
+    if (!unchecked.delete(id)) continue;
+    if (asset.latestVersion !== undefined) missing.delete(id);
+    if (unchecked.size === 0) break;
   }
   return [...missing.values()];
 }

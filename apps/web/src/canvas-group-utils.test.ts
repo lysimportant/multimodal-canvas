@@ -189,6 +189,23 @@ describe('group transform', () => {
     ).toBeUndefined();
   });
 
+  it('千节点画布调整大组时只遍历一次成员 ID，并忽略组外节点', () => {
+    const nodes = Array.from({ length: 1_000 }, (_, i) => node(String(i), i * 5, 50));
+    let reads = 0;
+    const nodeIds = new Proxy(
+      nodes.slice(0, 500).map((n) => n.id),
+      {
+        get(target, key, receiver) {
+          if (typeof key === 'string' && /^\d+$/.test(key)) reads++;
+          return Reflect.get(target, key, receiver);
+        },
+      },
+    );
+    const resized = resizeCanvasGroup(group({ nodeIds }), nodes, { width: 150, height: 150 });
+    expect(resized.width).toBe(499 * 5 + 200 + 2 * CANVAS_GROUP_PADDING);
+    expect(reads).toBe(500);
+  });
+
   it('缩小到成员包围盒以下时被夹住，成员不会被挤出组', () => {
     const target = group({
       id: 'g1',

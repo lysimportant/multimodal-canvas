@@ -42,22 +42,21 @@ for (const { name, withEdges, expectedRows } of [
       const positions = original.nodes.map((node) => positionsById.get(node.id)!);
       const errors: string[] = [];
       page.on('pageerror', (error) => errors.push(error.message));
+      await page.addInitScript(() => {
+        localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
+      });
       await page.goto('/projects/' + project.id);
       await expect(page.locator('.react-flow__node')).toHaveCount(61, { timeout: 60_000 });
+      const tools = page.getByRole('button', { name: '节点工具', exact: true });
       const arrange = page.getByRole('button', { name: '整理画布节点', exact: true });
-      const topArrange = page.getByRole('button', { name: '整理节点', exact: true });
-      for (const button of [topArrange, arrange]) {
-        await page
-          .getByRole('button', {
-            name: button === topArrange ? '画布编辑工具' : '节点工具',
-            exact: true,
-          })
-          .hover();
+      const checkArrange = async (button: typeof arrange) => {
         await expect(button).toBeVisible();
         await expect(button).toBeEnabled();
         await expect(button).toHaveAttribute('title', /每行最多 5 个/);
         await expect(button).toHaveAttribute('title', /相连节点按层级排列/);
-      }
+      };
+      await tools.hover();
+      await checkArrange(arrange);
       await arrange.click();
       await expect
         .poll(() => fixture.canvas().nodes.map((node) => node.position))
@@ -83,19 +82,25 @@ for (const { name, withEdges, expectedRows } of [
       await expect(page.locator('.react-flow__node').first()).toHaveCSS('width', '220px');
       await expect(page.locator('.react-flow__node').first()).toHaveCSS('height', '160px');
       const writes = fixture.counts().canvasWrites;
-      await page.getByRole('button', { name: '画布编辑工具', exact: true }).hover();
+      // 第二个整理入口在手机画布菜单，跨断点重复操作也不应写入或产生撤销步骤。
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.getByRole('button', { name: '打开画布菜单', exact: true }).click();
+      const topArrange = page.getByRole('button', { name: '整理节点', exact: true });
+      await checkArrange(topArrange);
       await topArrange.click();
       await settleFrames(page);
       expect(fixture.canvas().nodes).toEqual(arranged.nodes);
       expect(fixture.counts().canvasWrites).toBe(writes);
-      await page.getByRole('button', { name: '画布编辑工具', exact: true }).hover();
-      await page.getByRole('button', { name: '撤销', exact: true }).click();
+      await page.setViewportSize({ width: 1600, height: 900 });
+      await tools.hover();
+      const undo = page.getByRole('button', { name: '画布撤销', exact: true });
+      await undo.click();
       await expect.poll(() => fixture.canvas().nodes).toEqual(original.nodes);
       expect(fixture.canvas().edges).toEqual(original.edges);
       expect(fixture.canvas().groups ?? []).toEqual(original.groups ?? []);
-      await expect(page.getByRole('button', { name: '撤销', exact: true })).toBeDisabled();
-      await page.getByRole('button', { name: '画布编辑工具', exact: true }).hover();
-      await page.getByRole('button', { name: '重做', exact: true }).click();
+      await tools.hover();
+      await expect(undo).toBeDisabled();
+      await page.getByRole('button', { name: '画布重做', exact: true }).click();
       await expect.poll(() => fixture.canvas().nodes).toEqual(arranged.nodes);
       expect(fixture.canvas().edges).toEqual(original.edges);
       expect(fixture.counts().canvasWrites).toBe(writes + 2);
@@ -117,6 +122,34 @@ for (const { name, withEdges, expectedRows } of [
     },
   );
 }
+
+test.describe('手机画布菜单', () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
+
+  test('无需鼠标悬停，直接轻触整理节点并保存一次', async ({ page, baseURL }) => {
+    const fixture = await installFixture(page, baseURL, {
+      nodes: 3,
+      imageNodes: 0,
+      sidebarImages: 0,
+    });
+    await page.addInitScript(() => {
+      localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
+    });
+    await page.goto('/projects/' + project.id);
+    await expect(page.locator('.react-flow__node')).toHaveCount(3);
+    await page.getByRole('button', { name: '打开画布菜单', exact: true }).tap();
+    const menu = page.getByRole('dialog', { name: '画布菜单', exact: true });
+    await menu.getByRole('button', { name: '整理节点', exact: true }).tap();
+    await expect.poll(() => fixture.counts().canvasWrites).toBe(1);
+    expect(fixture.canvas().nodes.map((node) => node.position)).toEqual([
+      { x: 90, y: 110 },
+      { x: 370, y: 110 },
+      { x: 650, y: 110 },
+    ]);
+    expect(fixture.counts().blockedRequests).toBe(0);
+    expect(fixture.errors).toEqual([]);
+  });
+});
 
 /** 以真实节点 DOM 外框验证 0→1、0→2 的横向层级及父节点居中，只写合成画布。 */
 test('整理三节点分叉将父节点放在第一列并居中于第二列的两个子节点', async ({

@@ -2555,20 +2555,23 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
 
     // 空组：没有选区时在视口中心创建固定尺寸区域。
     await user.click(await nodeTool(user, '新建分组'));
-    const group = await screen.findByRole('button', { name: /^组 1/ });
+    const groupLayer = within(document.querySelector<HTMLElement>('.canvas-group-layer')!);
+    const group = await groupLayer.findByRole('button', { name: /^组 1/ });
     expect(group).toBeTruthy();
     expect(within(group).getByText('0')).toBeTruthy();
 
     // 建两个节点并框选成组。
-    await user.click(screen.getByRole('button', { name: '新建图片生成节点' }));
-    await user.click(screen.getByRole('button', { name: '新建文字生成节点' }));
+    const tools = within(screen.getByLabelText('创建节点'));
+    await user.click(tools.getByRole('button', { name: '新建图片生成节点' }));
+    await user.click(tools.getByRole('button', { name: '新建文字生成节点' }));
     const imageNode = findNodeByLabel('图片生成节点')!;
     const textNode = findNodeByLabel('文字生成节点')!;
     await user.click(imageNode);
     await user.keyboard('{Control>}a{/Control}');
     await user.click(await nodeTool(user, '新建分组'));
 
-    await waitFor(() => expect(screen.getByRole('button', { name: /^组 2/ })).toBeInTheDocument());
+    const second = await groupLayer.findByRole('button', { name: /^组 2/ });
+    expect(second).toBeInTheDocument();
     expect(screen.getAllByText('2').length).toBeGreaterThan(0);
 
     // 组只表达布局：不进入运行图，也不改变节点数量。
@@ -2576,10 +2579,10 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     expect(textNode).toBeTruthy();
 
     // 解散后成员与连线保留，区域移除。
-    await user.click(screen.getByRole('button', { name: /^组 2/ }));
+    await user.click(second);
     await user.click(screen.getByLabelText('解散组 组 2'));
     await waitFor(() =>
-      expect(screen.queryByRole('button', { name: /^组 2/ })).not.toBeInTheDocument(),
+      expect(groupLayer.queryByRole('button', { name: /^组 2/ })).not.toBeInTheDocument(),
     );
     expect(flowNodes()).toHaveLength(2);
   });

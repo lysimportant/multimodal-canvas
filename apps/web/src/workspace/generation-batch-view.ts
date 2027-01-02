@@ -208,25 +208,38 @@ export function reconcileGenerationBatchChanges(
   nodes: AssetFlowNode[],
   views: ReadonlyMap<string, GenerationBatchView>,
 ): NodeChange<AssetFlowNode>[] {
-  const result = changes.filter(
-    (change) =>
-      !(
-        'id' in change &&
-        views.get(change.id)?.hidden &&
-        (change.type === 'position' || (change.type === 'select' && change.selected))
-      ),
-  );
+  const result: NodeChange<AssetFlowNode>[] = [];
+  const rootChanges: Extract<NodeChange<AssetFlowNode>, { type: 'position' }>[] = [];
   for (const change of changes) {
-    if (change.type !== 'position') continue;
-    const view = views.get(change.id);
-    if (!view || view.expanded || view.rootNodeId !== change.id) continue;
-    const root = nodes.find((node) => node.id === change.id);
+    const view = 'id' in change ? views.get(change.id) : undefined;
+    const projectionChange =
+      change.type === 'position' || (change.type === 'select' && change.selected);
+    if (!(view?.hidden && projectionChange)) result.push(change);
+    if (change.type === 'position' && view?.rootNodeId === change.id && !view.expanded) {
+      rootChanges.push(change);
+    }
+  }
+  if (rootChanges.length === 0) return result;
+
+  // 同一帧可能移动多个收起的批次。按画布顺序一次收集本帧需要的成员。
+  const activeBatches = new Map<string, { root?: AssetFlowNode; members: AssetFlowNode[] }>();
+  for (const change of rootChanges) activeBatches.set(change.id, { members: [] });
+  for (const node of nodes) {
+    const rootId = views.get(node.id)?.rootNodeId;
+    if (rootId === undefined) continue;
+    const batch = activeBatches.get(rootId);
+    if (!batch) continue;
+    if (node.id === rootId) batch.root ??= node;
+    else batch.members.push(node);
+  }
+
+  for (const change of rootChanges) {
+    const { root, members } = activeBatches.get(change.id)!;
     if (!root) continue;
     const delta = change.position
       ? { x: change.position.x - root.position.x, y: change.position.y - root.position.y }
       : { x: 0, y: 0 };
-    for (const node of nodes) {
-      if (node.id === root.id || views.get(node.id)?.rootNodeId !== root.id) continue;
+    for (const node of members) {
       result.push({
         id: node.id,
         type: 'position',

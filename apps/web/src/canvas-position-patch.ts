@@ -41,7 +41,7 @@ function hasUniqueIds(items: readonly { id: string }[]): boolean {
 type CanvasPosition = { id: string; x: number; y: number };
 
 export type CanvasPositionPatch = {
-  payload: { revision: number; positions: CanvasPosition[] };
+  payload: { revision: number; positions: CanvasPosition[]; groupPositions?: CanvasPosition[] };
   document: CanvasDocument;
 };
 
@@ -50,6 +50,7 @@ export function planCanvasPositionPatch(
   base: CanvasDocument | null,
   snapshot: CanvasSnapshot,
   revision: number,
+  { layout = false, positions: nodePositions = true } = {},
 ): CanvasPositionPatch | undefined {
   if (
     !base ||
@@ -65,7 +66,7 @@ export function planCanvasPositionPatch(
 
   const restored = fromCanvasDocument(base);
   if (
-    !sameJsonValue(restored.groups, snapshot.groups) ||
+    restored.groups.length !== snapshot.groups.length ||
     restored.edges.length !== snapshot.edges.length
   )
     return undefined;
@@ -79,6 +80,17 @@ export function planCanvasPositionPatch(
       edge.targetHandle !== current.targetHandle
     )
       return undefined;
+  }
+
+  const groupPositions = new Map<string, CanvasPosition>();
+  for (const [index, before] of restored.groups.entries()) {
+    const { position, ...group } = snapshot.groups[index]!;
+    const { position: previous, ...previousGroup } = before;
+    if (!sameJsonValue(previousGroup, group)) return undefined;
+    const { x, y } = position;
+    if (x === previous.x && y === previous.y) continue;
+    if (!layout || !group.id.length || !Number.isFinite(x) || !Number.isFinite(y)) return undefined;
+    groupPositions.set(group.id, { id: group.id, x, y });
   }
 
   const positions = new Map<string, CanvasPosition>();
@@ -102,25 +114,43 @@ export function planCanvasPositionPatch(
     if (!Number.isFinite(x) || !Number.isFinite(y)) return undefined;
     positions.set(node.id, { id: node.id, x, y });
   }
-  if (positions.size === 0) return undefined;
+  if (groupPositions.size === 0 && (!nodePositions || positions.size === 0)) return undefined;
 
   return {
-    payload: { revision, positions: [...positions.values()] },
+    payload: {
+      revision,
+      positions: [...positions.values()],
+      ...(groupPositions.size > 0 ? { groupPositions: [...groupPositions.values()] } : {}),
+    },
     document: {
       ...base,
       revision: revision + 1,
-      nodes: base.nodes.map((node) => {
-        const position = positions.get(node.id);
-        return position ? { ...node, position: { x: position.x, y: position.y } } : node;
-      }),
+      nodes: positions.size ? applyPatchedPositions(base.nodes, positions) : base.nodes,
+      ...(groupPositions.size > 0 && base.groups
+        ? { groups: applyPatchedPositions(base.groups, groupPositions) }
+        : {}),
     },
   };
 }
 
+function applyPatchedPositions<T extends { id: string; position: { x: number; y: number } }>(
+  items: T[],
+  positions: ReadonlyMap<string, CanvasPosition>,
+): T[] {
+  return items.map((item) => {
+    const position = positions.get(item.id);
+    return position ? { ...item, position: { x: position.x, y: position.y } } : item;
+  });
+}
+
 export function confirmsCanvasPositionPatch(result: unknown, patch: CanvasPositionPatch): boolean {
   if (!result || typeof result !== 'object') return false;
-  const { revision, updatedCount } = result as Record<string, unknown>;
-  return revision === patch.document.revision && updatedCount === patch.payload.positions.length;
+  const { revision, updatedCount, updatedGroupCount } = result as Record<string, unknown>;
+  return (
+    revision === patch.document.revision &&
+    updatedCount === patch.payload.positions.length &&
+    (!patch.payload.groupPositions || updatedGroupCount === patch.payload.groupPositions.length)
+  );
 }
 
 /** A business 404 can refer to a missing project or node and cannot authorize a full write. */
@@ -128,11 +158,12 @@ export function isCanvasPositionPatchUnsupported(
   status: number,
   result: unknown,
   paths: readonly string[],
+  endpoint: 'positions' | 'layout' = 'positions',
 ): boolean {
   if (!result || typeof result !== 'object') return false;
   const { code, error, message, statusCode } = result as Record<string, unknown>;
   return (
-    (status === 501 && code === 'canvas_positions_unsupported') ||
+    (status === 501 && code === `canvas_${endpoint}_unsupported`) ||
     (status === 404 &&
       statusCode === 404 &&
       error === 'Not Found' &&

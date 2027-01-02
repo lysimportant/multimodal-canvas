@@ -9,6 +9,9 @@ for (const width of [390, 1440]) {
       imageNodes: 0,
       sidebarImages: 0,
     });
+    await page.addInitScript(() => {
+      localStorage.setItem('multimodal-canvas:onboarding-tour:v1', 'done');
+    });
     await page.goto(`/projects/${project.id}`);
     await expect(page.locator('.react-flow__node')).toHaveCount(1, { timeout: 30_000 });
     await page.getByRole('button', { name: '新建文字生成节点', exact: true }).click();

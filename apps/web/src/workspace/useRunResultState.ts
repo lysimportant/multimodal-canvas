@@ -28,35 +28,32 @@ export function useRunResultState(
   const resultVersion = resultAsset?.version;
 
   useEffect(() => {
-    let active = true;
     if (!resultAssetId) {
       setVersions([]);
       setVersionsLoading(false);
       setVersionsError(null);
-      return () => {
-        active = false;
-      };
+      return;
     }
 
+    const controller = new AbortController();
+    const { signal } = controller;
     setVersions([]);
     setVersionsLoading(true);
     setVersionsError(null);
-    void fetchAssetVersions(resultAssetId, API_BASE_URL, apiFetch).then(
+    void fetchAssetVersions(resultAssetId, API_BASE_URL, apiFetch, signal).then(
       (nextVersions) => {
-        if (!active) return;
+        if (signal.aborted) return;
         setVersions(nextVersions);
         setVersionsLoading(false);
       },
       (error: unknown) => {
-        if (!active) return;
+        if (signal.aborted) return;
         setVersions([]);
         setVersionsLoading(false);
         setVersionsError(error instanceof Error ? error.message : '结果版本加载失败');
       },
     );
-    return () => {
-      active = false;
-    };
+    return () => controller.abort();
   }, [resultAssetId, resultVersion]);
 
   const currentVersion = resultAsset?.version ?? versions[versions.length - 1]?.version ?? 1;

@@ -1,13 +1,10 @@
-import { execFile as execFileCallback } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import { promisify } from 'node:util';
 
 import type { MediaType } from '@multimodal-canvas/domain';
 import { readImageMetadata } from './image-metadata';
-
-const execFile = promisify(execFileCallback);
 
 export type MediaProbeInput = {
   mimeType: string;
@@ -101,6 +98,78 @@ type MediaRunner<T> = (
   signal?: AbortSignal,
 ) => Promise<T>;
 
+const mediaProcessSlots = Math.min(4, Math.max(1, availableParallelism()));
+const pendingMediaProcesses = new Set<() => void>();
+let activeMediaProcesses = 0;
+
+function startPendingMediaProcesses() {
+  for (const start of pendingMediaProcesses) {
+    if (activeMediaProcesses >= mediaProcessSlots) break;
+    start();
+  }
+}
+
+/** 本机两个媒体工具共享并发预算。排队与执行使用同一超时。 */
+function runMediaProcess<T>(
+  run: (remainingMs: number) => Promise<T>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<T> {
+  signal?.throwIfAborted();
+  const execute = async (remainingMs: number) => {
+    activeMediaProcesses++;
+    try {
+      return await run(remainingMs);
+    } finally {
+      activeMediaProcesses--;
+      startPendingMediaProcesses();
+    }
+  };
+  if (activeMediaProcesses < mediaProcessSlots) return execute(timeoutMs);
+
+  const deadline = performance.now() + timeoutMs;
+  return new Promise<T>((resolve, reject) => {
+    const remove = () => {
+      pendingMediaProcesses.delete(start);
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', cancel);
+    };
+    const expire = () => {
+      remove();
+      reject(new Error('media subprocess timed out in queue'));
+    };
+    const cancel = () => {
+      remove();
+      reject(signal?.reason);
+    };
+    const start = () => {
+      if (signal?.aborted) {
+        cancel();
+        return;
+      }
+      const remainingMs = Math.ceil(deadline - performance.now());
+      if (remainingMs <= 0) {
+        expire();
+        return;
+      }
+      remove();
+      void execute(remainingMs).then(resolve, reject);
+    };
+    const timer = setTimeout(expire, timeoutMs);
+    signal?.addEventListener('abort', cancel, { once: true });
+    pendingMediaProcesses.add(start);
+  });
+}
+
+function limitMediaRunner<T>(runner: MediaRunner<T>): MediaRunner<T> {
+  return (binary, args, timeoutMs, ...signal) =>
+    runMediaProcess(
+      async (remainingMs) => runner(binary, args, remainingMs, ...signal),
+      timeoutMs,
+      ...signal,
+    );
+}
+
 export type FfprobeMediaMetadataExtractorOptions = {
   binary?: string;
   timeoutMs?: number;
@@ -116,7 +185,7 @@ export class FfprobeMediaMetadataExtractor implements MediaMetadataExtractor {
   constructor(options: FfprobeMediaMetadataExtractorOptions = {}) {
     this.binary = options.binary ?? process.env.FFPROBE_PATH ?? 'ffprobe';
     this.timeoutMs = validateTimeout(options.timeoutMs ?? 10_000);
-    this.runner = options.runner ?? defaultFfprobeRunner;
+    this.runner = limitMediaRunner(options.runner ?? defaultFfprobeRunner);
   }
 
   async extract(input: MediaProbeInput): Promise<MediaProbeMetadata> {
@@ -137,6 +206,8 @@ export class FfprobeMediaMetadataExtractor implements MediaMetadataExtractor {
           'json',
           '-show_format',
           '-show_streams',
+          '-threads',
+          '1',
           filePath,
         ],
         this.timeoutMs,
@@ -162,7 +233,7 @@ export class FfmpegMediaDerivativeGenerator implements MediaDerivativeGenerator 
   constructor(options: FfmpegMediaDerivativeGeneratorOptions = {}) {
     this.binary = options.binary ?? process.env.FFMPEG_PATH ?? 'ffmpeg';
     this.timeoutMs = validateTimeout(options.timeoutMs ?? 30_000);
-    const runner = options.runner ?? defaultFfmpegRunner;
+    const runner = limitMediaRunner(options.runner ?? defaultFfmpegRunner);
     this.runner = async (...args) => {
       const content = await runner(...args);
       if (content.byteLength === 0) throw new Error('media derivative output is empty');
@@ -289,47 +360,64 @@ function normalizeFfprobeOutput(result: FfprobeResult): MediaProbeMetadata {
   return metadata;
 }
 
-const defaultFfprobeRunner: MediaRunner<string> = (binary, args, timeoutMs, signal) => {
-  return execFile(binary, args, {
-    timeout: timeoutMs,
-    maxBuffer: 2 * 1024 * 1024,
-    windowsHide: true,
-    signal,
-  }).then(
-    ({ stdout }) => String(stdout),
-    () => {
-      signal?.throwIfAborted();
-      throw new Error('media metadata probe failed or timed out');
-    },
-  );
-};
-
-const defaultFfmpegRunner: MediaRunner<Buffer> = (binary, args, timeoutMs, signal) => {
+function execMediaProcess(
+  binary: string,
+  args: string[],
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  maxBuffer: number,
+  failureMessage: string,
+): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    execFileCallback(
+    let closed = false;
+    const child = execFile(
       binary,
       args,
       {
         timeout: timeoutMs,
-        maxBuffer: 20 * 1024 * 1024,
+        maxBuffer,
         encoding: 'buffer',
         windowsHide: true,
         signal,
       },
       (error, stdout) => {
         if (error) {
-          reject(
-            signal?.aborted
-              ? signal.reason
-              : new Error('media derivative generation failed or timed out'),
-          );
+          // Abort and buffer errors can invoke the callback before the child closes.
+          const fail = () => reject(signal?.aborted ? signal.reason : new Error(failureMessage));
+          if (closed) fail();
+          else child.once('close', fail);
           return;
         }
         resolve(Buffer.from(stdout));
       },
     );
+    child.prependOnceListener('close', () => {
+      closed = true;
+    });
   });
+}
+
+const defaultFfprobeRunner: MediaRunner<string> = async (binary, args, timeoutMs, signal) => {
+  const stdout = await execMediaProcess(
+    binary,
+    args,
+    timeoutMs,
+    signal,
+    2 * 1024 * 1024,
+    'media metadata probe failed or timed out',
+  );
+  return stdout.toString();
 };
+
+const defaultFfmpegRunner: MediaRunner<Buffer> = (binary, args, timeoutMs, signal) =>
+  execMediaProcess(
+    binary,
+    args,
+    timeoutMs,
+    signal,
+    20 * 1024 * 1024,
+    'media derivative generation failed or timed out',
+  );
 
 /** 校验子进程超时，单位毫秒；禁止零值、非整数和溢出使超时保护失效。 */
 function validateTimeout(value: number): number {

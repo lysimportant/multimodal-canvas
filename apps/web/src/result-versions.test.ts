@@ -27,6 +27,41 @@ describe('fetchAssetVersions', () => {
     expect(fetcher).toHaveBeenCalledWith('http://localhost:3000/v1/assets/asset-result/versions');
   });
 
+  it('does not start a request when the read was already canceled', async () => {
+    const controller = new AbortController();
+    const fetcher = vi.fn<typeof fetch>();
+    controller.abort();
+
+    await expect(fetchAssetVersions('asset-result', '', fetcher, controller.signal)).rejects.toBe(
+      controller.signal.reason,
+    );
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('propagates cancellation while reading the response body', async () => {
+    const controller = new AbortController();
+    const response = Response.json({ versions: [version(1)] });
+    const json = vi.spyOn(response, 'json').mockImplementation(
+      () =>
+        new Promise((_, reject) => {
+          controller.signal.addEventListener('abort', () => reject(controller.signal.reason), {
+            once: true,
+          });
+        }),
+    );
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(response);
+    const pending = fetchAssetVersions('asset-result', '', fetcher, controller.signal);
+    await Promise.resolve();
+    expect(json).toHaveBeenCalledOnce();
+    expect(fetcher).toHaveBeenCalledWith('/v1/assets/asset-result/versions', {
+      signal: controller.signal,
+    });
+
+    controller.abort();
+
+    await expect(pending).rejects.toBe(controller.signal.reason);
+  });
+
   it('returns a clear error for an unavailable or malformed response', async () => {
     const unavailable = vi.fn<typeof fetch>(
       async () =>

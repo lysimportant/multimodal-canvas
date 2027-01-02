@@ -101,6 +101,74 @@ describe('planCanvasPositionPatch', () => {
     expect(planCanvasPositionPatch(base, snapshot, base.revision)).toBeUndefined();
   });
 
+  it('patches a moved empty group with an empty node position list', () => {
+    const base = fixture();
+    base.groups = [{ ...base.groups![0]!, nodeIds: [] }];
+    const snapshot = fromCanvasDocument(base);
+    snapshot.groups[0]!.position = { x: 42, y: -13 };
+
+    const patch = planCanvasPositionPatch(base, snapshot, base.revision, {
+      positions: false,
+      layout: true,
+    })!;
+
+    expect(patch.payload).toEqual({
+      revision: 9,
+      positions: [],
+      groupPositions: [{ id: 'group', x: 42, y: -13 }],
+    });
+    expect(patch.document.groups).toEqual([{ ...base.groups[0]!, position: { x: 42, y: -13 } }]);
+    expect(patch.document.nodes).toBe(base.nodes);
+  });
+
+  it('patches group and member positions without changing their persisted fields', () => {
+    const base = fixture();
+    const snapshot = fromCanvasDocument(base);
+    snapshot.groups[0]!.position = { x: 80, y: 90 };
+    snapshot.nodes[0]!.position = { x: 100, y: 110 };
+    snapshot.nodes[1]!.position = { x: 440, y: 110 };
+
+    const patch = planCanvasPositionPatch(base, snapshot, base.revision, {
+      positions: false,
+      layout: true,
+    })!;
+
+    expect(patch.payload).toEqual({
+      revision: 9,
+      positions: [
+        { id: 'node-0', x: 100, y: 110 },
+        { id: 'node-1', x: 440, y: 110 },
+      ],
+      groupPositions: [{ id: 'group', x: 80, y: 90 }],
+    });
+    expect(patch.document.nodes[0]!.data).toEqual(base.nodes[0]!.data);
+    expect(patch.document.nodes[1]!.position).toEqual({ x: 440, y: 110 });
+    expect(patch.document.groups![0]!.nodeIds).toEqual(['node-0', 'node-1']);
+    expect(patch.document.groups![0]!.width).toBe(base.groups![0]!.width);
+  });
+
+  it.each(['name', 'membership', 'size', 'order'] as const)(
+    'uses a full save when a group has a mixed %s change',
+    (change) => {
+      const base = fixture();
+      if (change === 'order')
+        base.groups!.push({ ...base.groups![0]!, id: 'group-2', name: 'Group 2', nodeIds: [] });
+      const snapshot = fromCanvasDocument(base);
+      snapshot.groups[0]!.position = { x: 10, y: 20 };
+      if (change === 'name') snapshot.groups[0]!.name = 'renamed';
+      if (change === 'membership') snapshot.groups[0]!.nodeIds = ['node-1'];
+      if (change === 'size') snapshot.groups[0]!.width += 20;
+      if (change === 'order') snapshot.groups.reverse();
+
+      expect(
+        planCanvasPositionPatch(base, snapshot, base.revision, {
+          positions: false,
+          layout: true,
+        }),
+      ).toBeUndefined();
+    },
+  );
+
   it('requires a matching revision and at least one moved node', () => {
     const base = fixture();
     const moved = moveNodes(base);
@@ -129,6 +197,31 @@ describe('position save responses', () => {
     const base = fixture();
     const patch = planCanvasPositionPatch(base, moveNodes(base), 9)!;
     expect(confirmsCanvasPositionPatch({ revision: 10, updatedCount: 1 }, patch)).toBe(true);
+    expect(planCanvasPositionPatch(base, moveNodes(base), 9, { layout: true })!.payload).toEqual(
+      patch.payload,
+    );
+    expect(
+      planCanvasPositionPatch(base, moveNodes(base), 9, { layout: true, positions: false }),
+    ).toBeUndefined();
+    const movedGroup = fromCanvasDocument(base);
+    movedGroup.groups[0]!.position.x += 10;
+    const groupPatch = planCanvasPositionPatch(base, movedGroup, 9, {
+      positions: false,
+      layout: true,
+    })!;
+    expect(
+      confirmsCanvasPositionPatch(
+        { revision: 10, updatedCount: 0, updatedGroupCount: 1 },
+        groupPatch,
+      ),
+    ).toBe(true);
+    expect(confirmsCanvasPositionPatch({ revision: 10, updatedCount: 0 }, groupPatch)).toBe(false);
+    expect(
+      confirmsCanvasPositionPatch(
+        { revision: 10, updatedCount: 0, updatedGroupCount: '1' },
+        groupPatch,
+      ),
+    ).toBe(false);
     expect(confirmsCanvasPositionPatch({ revision: 9, updatedCount: 1 }, patch)).toBe(false);
     expect(confirmsCanvasPositionPatch({ revision: 10, updatedCount: 0 }, patch)).toBe(false);
     expect(confirmsCanvasPositionPatch({ revision: '10', updatedCount: 1 }, patch)).toBe(false);
@@ -155,6 +248,23 @@ describe('position save responses', () => {
     expect(
       isCanvasPositionPatchUnsupported(501, { code: 'canvas_positions_unsupported' }, paths),
     ).toBe(true);
+    const layoutPath = '/v1/projects/demo/canvas/layout';
+    expect(
+      isCanvasPositionPatchUnsupported(
+        501,
+        { code: 'canvas_layout_unsupported' },
+        [layoutPath],
+        'layout',
+      ),
+    ).toBe(true);
+    expect(
+      isCanvasPositionPatchUnsupported(
+        501,
+        { code: 'canvas_positions_unsupported' },
+        [layoutPath],
+        'layout',
+      ),
+    ).toBe(false);
     expect(isCanvasPositionPatchUnsupported(404, { error: 'project_not_found' }, paths)).toBe(
       false,
     );

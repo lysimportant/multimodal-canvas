@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -23,6 +24,61 @@ import {
 import { LocalUploadVolume } from './local-uploads';
 
 describe('BlobStore implementations', () => {
+  it('isolates slow staging deletes from foreground S3 uploads', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let active = 0;
+    let peak = 0;
+    let removed = 0;
+    const server = createServer(async (request, response) => {
+      if (request.method === 'DELETE') {
+        active++;
+        peak = Math.max(peak, active);
+        await gate;
+        active--;
+        removed++;
+        response.writeHead(204).end();
+      } else {
+        request.resume();
+        response.writeHead(200).end();
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('missing test endpoint');
+    const store = new S3BlobStore('test-bucket', {
+      endpoint: `http://127.0.0.1:${address.port}`,
+      forcePathStyle: true,
+      accessKeyId: 'fixture-writer',
+      secretAccessKey: 'synthetic-writer',
+    });
+    const pending = Promise.allSettled(
+      Array.from({ length: 12 }, (_, i) => store.delete(`uploads/${i}`, AbortSignal.timeout(3000))),
+    );
+    try {
+      await vi.waitFor(() => expect(active).toBe(4));
+      await store.put(
+        'assets/fixture/v1',
+        Buffer.from('fixture'),
+        'text/plain',
+        AbortSignal.timeout(2000),
+      );
+      expect(removed).toBe(0);
+      release();
+      const results = await pending;
+      expect(results.every((result) => result.status === 'fulfilled')).toBe(true);
+      expect(peak).toBe(4);
+      expect(removed).toBe(12);
+    } finally {
+      release();
+      await pending;
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it('香港主桶分别使用读账户核验、写账户归档并按对象清理', async () => {
     const store = new S3BlobStore('test-bucket', {
       endpoint: 'https://s3.oss-cn-hongkong-internal.aliyuncs.com',
