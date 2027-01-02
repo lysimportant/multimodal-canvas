@@ -53,6 +53,7 @@ FROM base AS api
 ENV NODE_ENV=production
 COPY --from=build --chown=node:node /out/api /app
 COPY --chown=node:node scripts/docker/runtime.mjs scripts/docker/run.mjs scripts/docker/health.mjs scripts/docker/admin.mjs /app/docker/
+RUN install -d -m 0700 -o node -g node /run/api-upload-spool
 USER node
 EXPOSE 3000
 CMD ["node", "docker/run.mjs", "api"]

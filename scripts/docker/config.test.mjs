@@ -225,11 +225,16 @@ test('默认不挂载本地上传或生成结果缓存卷，媒体读写直接�
   assert.equal(volumes.local_uploads, undefined);
   assert.equal(volumes.result_media_cache, undefined);
   assert.equal(volumes.worker_archive, undefined);
-  const removedSources = new Set(['local_uploads', 'result_media_cache']);
-  const removedTargets = new Set(['/var/lib/canvas-uploads', '/var/lib/canvas-results']);
+  assert.equal(volumes.api_upload_spool, undefined);
+  const absentSources = new Set(['local_uploads', 'result_media_cache', 'api_upload_spool']);
+  const absentTargets = new Set([
+    '/var/lib/canvas-uploads',
+    '/var/lib/canvas-results',
+    '/run/api-upload-spool',
+  ]);
   for (const [name, service] of Object.entries(services)) {
     const badMounts = (service.volumes ?? []).filter(
-      ({ source, target }) => removedSources.has(source) || removedTargets.has(target),
+      ({ source, target }) => absentSources.has(source) || absentTargets.has(target),
     );
     assert.equal(badMounts.length, 0, `${name} 不应挂载本地缓存卷`);
     assert.ok(!(service.volumes ?? []).some(({ target }) => target === '/run/video-archive'));
@@ -239,9 +244,40 @@ test('默认不挂载本地上传或生成结果缓存卷，媒体读写直接�
       'RESULT_MEDIA_CACHE_ROOT',
       'RESULT_CDN_HOSTS',
       'RESULT_ASSET_ARCHIVE_DIR',
+      'API_UPLOAD_SPOOL_DIR',
     ]) {
       assert.equal(service.environment?.[key], undefined, `${name} 不应设置 ${key}`);
     }
+  }
+});
+
+test('服务器上传暂存卷仅挂载到 API，并保留只读根文件系统和密钥挂载', () => {
+  const { services, volumes } = compose({ autoOverride: true, profile: 'server' });
+  const source = 'api_upload_spool';
+  const target = '/run/api-upload-spool';
+  assert.ok(volumes[source]);
+  for (const [name, service] of Object.entries(services)) {
+    const mounts = (service.volumes ?? []).filter(
+      (mount) => mount.source === source || mount.target === target,
+    );
+    const isApi = name === 'api';
+    assert.equal(service.environment?.API_UPLOAD_SPOOL_DIR, isApi ? target : undefined);
+    assert.equal(mounts.length, isApi ? 1 : 0);
+    if (!isApi) continue;
+    const [mount] = mounts;
+    assert.equal(mount.type, 'volume');
+    assert.equal(mount.source, source);
+    assert.equal(mount.target, target);
+    assert.ok(!mount.read_only);
+    assert.equal(service.read_only, true);
+    assert.ok(
+      service.volumes.some(
+        (volume) =>
+          volume.source === 'app_secrets' &&
+          volume.target === '/run/multimodal' &&
+          volume.read_only === true,
+      ),
+    );
   }
 });
 
@@ -310,14 +346,20 @@ test('归档挂载只供 Worker 使用，并保留内部上游网络、默认网
   }
 });
 
-test('API 和 Worker 镜像不预建本地缓存目录并以 node 用户运行', async () => {
+test('API 和 Worker 镜像以 node 用户运行，并预建各自的私有暂存目录', async () => {
   const dockerfile = await readFile(join(root, 'Dockerfile'), 'utf8');
   assert.ok(!dockerfile.includes('/var/lib/canvas-uploads'));
   assert.ok(!dockerfile.includes('/var/lib/canvas-results'));
   const stages = dockerfile.split(/^FROM /m).map((stage) => stage.split(/\r?\n/));
-  for (const service of ['api', 'worker']) {
+  for (const [service, directory] of [
+    ['api', '/run/api-upload-spool'],
+    ['worker', '/run/video-archive'],
+  ]) {
     const stage = stages.find(([from]) => from === `base AS ${service}`);
-    assert.ok(stage?.includes('USER node'));
+    assert.ok(stage);
+    const install = stage.indexOf(`RUN install -d -m 0700 -o node -g node ${directory}`);
+    assert.ok(install >= 0);
+    assert.ok(stage.indexOf('USER node') > install);
   }
 });
 

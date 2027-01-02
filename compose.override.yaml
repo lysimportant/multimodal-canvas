@@ -1,4 +1,9 @@
 services:
+  api:
+    environment:
+      API_UPLOAD_SPOOL_DIR: /run/api-upload-spool
+    volumes:
+      - api_upload_spool:/run/api-upload-spool
   worker:
     environment:
       RESULT_ASSET_ARCHIVE_DIR: /run/video-archive
@@ -13,4 +18,5 @@ networks:
     external: true
 
 volumes:
+  api_upload_spool:
   worker_archive:
