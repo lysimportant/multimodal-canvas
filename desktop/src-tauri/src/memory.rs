@@ -87,6 +87,9 @@ fn apply_policy(window: &WebviewWindow, low: bool, update_visibility: bool) {
 // Ask once per idle period. An idle trim must not hide a visible document,
 // nor undo the background policy if the user minimizes or locks it mid-trim.
 pub fn trim_if_idle(window: &WebviewWindow) {
+    if crate::downloads::active() {
+        return;
+    }
     let Ok(settings) = crate::Settings::load() else {
         return;
     };
@@ -97,7 +100,7 @@ pub fn trim_if_idle(window: &WebviewWindow) {
     );
     let canvas = window.clone();
     let _ = window.eval_with_callback(query, move |result| {
-        if result != "true" {
+        if result != "true" || crate::downloads::active() {
             return;
         }
         trim_once(&canvas);

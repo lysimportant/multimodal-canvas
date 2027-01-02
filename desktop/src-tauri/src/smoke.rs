@@ -207,7 +207,7 @@ pub fn isolated_download(view: tauri::Webview, event: DownloadEvent<'_>) -> bool
         let Ok(settings) = Settings::load() else {
             return false;
         };
-        if view.label() != CANVAS || url.scheme() != "blob" || url.origin() != settings.web.origin()
+        if view.label() != CANVAS || url.origin() != settings.web.origin()
         {
             return false;
         }
@@ -215,11 +215,19 @@ pub fn isolated_download(view: tauri::Webview, event: DownloadEvent<'_>) -> bool
             return false;
         };
         let dir = std::path::PathBuf::from(profile);
-        *destination = if std::env::var("LOVETV_TEST_FEATURES").as_deref() == Ok("1") {
+        let scenario=std::env::var("LOVETV_TEST_DOWNLOADS").unwrap_or_default();
+        *destination = if !scenario.is_empty() && url.scheme()=="http" {
+            let Some(name)=url.path().strip_prefix("/fixture-download/") else {return false};
+            if !matches!(name,"sample-video.mp4"|"sample-workflow.json"|"sample-large.bin") {return false;}
+            dir.join(name)
+        } else if url.scheme()!="blob" {
+            return false;
+        } else if std::env::var("LOVETV_TEST_FEATURES").as_deref() == Ok("1") && !dir.join("fixture-video.mp4").exists() {
             dir.join("fixture-video.mp4")
         } else {
             dir.join("fixture-export.json")
         };
+        println!("Isolated download requested: {}",url.scheme());
         return !destination.exists();
     }
     true
@@ -289,7 +297,7 @@ fn desktop_activation() {
                                 if memory::is_low(&canvas) != Some(false)
                                     || handle.webview_windows().keys().any(|label| label.starts_with("secondary-"))
                                 { break; }
-                                let _ = canvas.eval("if(window.fixtureCanvas && (window.fixtureExport || window.fixtureVideoSaved) && document.querySelector('.react-flow')) void fetch('/restored')");
+                                let _ = canvas.eval("if(window.fixtureCanvas && (window.fixtureExport || window.fixtureDenied) && document.querySelector('.react-flow')) void fetch('/restored')");
                                 if reqwest::blocking::get(settings.web.join("state").unwrap())
                                     .and_then(|r| r.text()).is_ok_and(|s| s == "restored") {
                                     handle.exit(0);
@@ -371,6 +379,18 @@ fn desktop_activation() {
                                 continue;
                             }
                             if state != "ok" { continue; }
+                            if downloads::active() {continue;}
+                            let scenario=std::env::var("LOVETV_TEST_DOWNLOADS").unwrap_or_default();
+                            let expected=match scenario.as_str() {
+                                "allow"=>4,
+                                "deny"=>1,
+                                _ if std::env::var("LOVETV_TEST_FEATURES").as_deref()==Ok("1")=>2,
+                                _=>1,
+                            };
+                            let starts=downloads::STARTS.load(Ordering::Relaxed);
+                            let answers=downloads::ANSWERS.load(Ordering::Relaxed);
+                            println!("Native download events: {starts} starts, {answers} prompts, active=false");
+                            if starts!=expected || (!scenario.is_empty() && answers==0) {break;}
                             if measure && !measured { break; }
                             if license::authorize(&settings, None).is_err() || !update("freeze") {
                                 break;

@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod device;
+#[cfg(windows)]
+mod downloads;
 mod license;
 #[cfg(windows)]
 mod memory;
@@ -57,6 +59,12 @@ fn canvas_runtime(settings: &Settings) -> String {
     }
     if lite {
         css.push_str(include_str!("reduced-effects.css"));
+    }
+    let motion = adaptive;
+    #[cfg(test)]
+    let motion = motion && std::env::var("LOVETV_TEST_V05").as_deref() != Ok("1");
+    if motion {
+        css.push_str(include_str!("gpu-motion.css"));
     }
     let css = serde_json::to_string(&css).unwrap();
     format!(
@@ -196,7 +204,10 @@ fn show_canvas(app: &AppHandle, settings: &Settings) -> tauri::Result<()> {
         .on_new_window(move |url, features| open_popup(&popup_host, url, features, 1))
         .build()?;
     #[cfg(windows)]
-    memory::watch_minimize(&window);
+    {
+        memory::watch_minimize(&window);
+        downloads::watch(&window, settings.web.clone());
+    }
     focus(&window);
     Ok(())
 }

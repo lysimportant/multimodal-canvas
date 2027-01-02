@@ -22,6 +22,15 @@ const lite = process.argv.includes('--lite');
 const switchArg = process.argv.find((arg) => arg.startsWith('--switches='));
 const switches = switchArg ? Number(switchArg.slice(11)) : 0;
 const features = process.argv.includes('--features');
+const v05=process.argv.includes('--v05');
+const downloadsArg=process.argv.find(arg=>arg.startsWith('--downloads='));
+const downloads=downloadsArg?.slice('--downloads='.length);
+assert.ok(!downloadsArg || (!useWeb && !mediaArg && !features && !switches && ['allow','deny'].includes(downloads)));
+assert.ok(!v05 || (!baseline && !previous && !v04 && (features || mediaArg)));
+const stream=downloads?(await import('./download-fixture.mjs')).createDownloadFixture():null;
+const streamScript=stream?await readFile(new URL('./download-check.js',import.meta.url),'utf8'):'';
+let streamReport;
+const requests=[];
 assert.ok(!features || switches === 3, '下载和密集连线验证需 --switches=3');
 assert.ok(
   !switchArg ||
@@ -168,6 +177,18 @@ const fixture = createServer(async (request, response) => {
     ready = true;
     return response.end('ok');
   }
+  if(stream && request.url==='/download-status'){
+    const sizes=await Promise.all(stream.files.map(async f=>(await stat(join(work,'profile',f.name)).catch(()=>null))?.size??0));
+    response.setHeader('cache-control','no-store');
+    return response.end(JSON.stringify(sizes));
+  }
+  if(stream && request.url==='/download-report' && request.method==='POST'){
+    let body='';
+    for await(const chunk of request) body+=chunk;
+    streamReport=JSON.parse(body);
+    console.log('Download check',streamReport);
+    return response.end('ok');
+  }
   if (features && request.url === '/video-saved') {
     const bytes = await readFile(videoDownload).catch(() => null);
     return response.end(bytes && hash(bytes) === hash(expectedVideo) ? 'yes' : 'no');
@@ -205,6 +226,8 @@ const fixture = createServer(async (request, response) => {
   }
   if (request.url === '/state') {
     if (restored) return response.end('restored');
+    if(streamReport?.error)return response.end('failed');
+    if(stream && ready && !streamReport)return response.end('downloads');
     if (switchReport?.error) return response.end('failed');
     if (multi && ready && !switchReport) return response.end('switch-' + progress);
     if (media && ready && !metrics) return response.end('media');
@@ -212,9 +235,10 @@ const fixture = createServer(async (request, response) => {
     if (media && metrics && !resumed) return response.end('idle');
     if (ready && !flow.includes('wallet') && !flow.includes('export'))
       return response.end('canvas');
-    const file = await stat(features ? videoDownload : download).catch(() => null);
+    if(downloads==='deny') return response.end(ready && flow.includes('checkout')?'ok':'waiting');
+    const file = await stat(download).catch(() => null);
     return response.end(
-      ready && flow.includes('checkout') && file?.size === (expectedVideo ?? exportBytes).length
+      ready && flow.includes('checkout') && file?.size === exportBytes.length
         ? 'ok'
         : 'waiting',
     );
@@ -233,6 +257,10 @@ const fixture = createServer(async (request, response) => {
   }
   if (request.url === '/') visits++;
   const signedIn = request.headers.cookie?.split('; ').includes('canvas_fixture=local');
+  if(stream && signedIn && stream.serve(request,response)){
+    requests.push(request.url);
+    return;
+  }
   if (request.url.startsWith('/v1/')) {
     const { pathname, searchParams } = new URL(request.url, origin(fixture));
     const json = (body, status = 200) => {
@@ -349,6 +377,7 @@ const fixture = createServer(async (request, response) => {
       `<div class="auth-entry-content"><button class="is-primary" onclick="location.href='/v1/auth/newapi/start?next=%2F'">登录</button></div>`,
     );
   response.end(`<div class="app-shell"><div class="react-flow"></div></div>
+    ${stream?`<script>window.downloadTest=${JSON.stringify({files:stream.files,downloads})};\n${streamScript}\n</script>`:''}
     <button aria-label="积分充值" onclick="window.open('${origin(wallet)}/console/topup', '_blank')"></button>
     <button aria-label="账户菜单" onclick="document.querySelector('[role=menuitem]').hidden=false"></button>
     <button hidden role="menuitem">导出工作流 JSON</button>
@@ -398,6 +427,8 @@ try {
         LOVETV_TEST_LITE: lite ? '1' : '0',
         LOVETV_TEST_SWITCHES: String(switches),
         LOVETV_TEST_FEATURES: features ? '1' : '0',
+        LOVETV_TEST_DOWNLOADS:downloads??'',
+        LOVETV_TEST_V05:v05?'1':'0',
         LOVETV_TEST_LARGE: media?.stats.nodeCount === 1200 ? '1' : '0',
       },
     },
@@ -414,6 +445,16 @@ try {
     unexpected: [...unexpected],
   });
   assert.equal(status, 0);
+  if(stream){
+    assert.equal(streamReport.done,downloads==='allow'?3:1);
+    if(downloads==='allow'){
+      assert.deepEqual(requests,stream.files.map(f=>f.path));
+      assert.equal(await stream.verify(join(work,'profile')),true);
+      console.log('Verified streamed SHA-256', stream.files.map(f=>f.size));
+    } else {
+      for(const file of stream.files.slice(1)) await assert.rejects(stat(join(work,'profile',file.name)),{code:'ENOENT'});
+    }
+  }
   if (multi) {
     assert.equal(switchReport?.done, switches);
     assert.equal(switchReport.verified, switches + 1);
@@ -476,8 +517,8 @@ try {
     flow.filter((event) => event !== 'export'),
     ['start', 'login', 'callback', 'wallet', 'checkout'],
   );
-  assert.equal(flow.filter((event) => event === 'export').length, features ? 0 : 1);
-  if (!features)
+  assert.equal(flow.filter((event) => event === 'export').length, downloads==='deny' ? 0 : 1);
+  if (downloads!=='deny')
     assert.equal(hash(await readFile(download)), hash(exportBytes), '导出的工作流字节不一致');
   assert.equal(licenses[0].status, 'active');
   assert.deepEqual(actions, ['/freeze', '/unfreeze']);
