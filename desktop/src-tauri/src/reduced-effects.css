@@ -1,0 +1,29 @@
+/* Desktop only. Keep the base SVG paths, selection, handles and progress visible. */
+.app-shell .canvas-area {
+  --lovetv-reduced-effects: 1;
+}
+.app-shell .canvas-area :is(.canvas-edge-effect-meteor, .canvas-edge-effect-breathe) {
+  display: none;
+}
+.app-shell
+  .canvas-area
+  :is(
+    .canvas-edge-meteor-motion,
+    .canvas-edge-meteor-fallback,
+    .canvas-edge-effect-marching,
+    .react-flow__edge.animated .react-flow__edge-path,
+    .flow-node-generation-grid,
+    .flow-node-generation-block,
+    .flow-node-generation-emblem-orbit
+  ) {
+  animation: none;
+}
+.app-shell .canvas-area .canvas-flow-edge-path:is(.is-connected-selected, .is-selected) {
+  filter: none;
+}
+.app-shell
+  .canvas-area:is(.is-viewport-moving, .is-node-dragging)
+  .flow-asset-node:not(.is-selected, :focus-within) {
+  box-shadow: none;
+  transition: none;
+}

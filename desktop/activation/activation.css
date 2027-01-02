@@ -1,0 +1,137 @@
+:root {
+  font-family: 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
+  color: #182c37;
+  background: #f3f7f7;
+  font-size: 15px;
+}
+* {
+  box-sizing: border-box;
+}
+[hidden] {
+  display: none !important;
+}
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  background:
+    radial-gradient(ellipse at 50% 0%, #daece9, transparent 60%),
+    linear-gradient(180deg, #f6faf9, #fafafa);
+}
+main {
+  width: min(380px, 86vw);
+  margin: 28px 0;
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -1px;
+}
+header img {
+  border-radius: 18px;
+}
+h1 {
+  font-size: 26px;
+  line-height: 1.35;
+  margin: 28px 0 8px;
+}
+p {
+  color: #586a74;
+  font-size: 14px;
+  margin: 0;
+  line-height: 1.75;
+}
+form {
+  margin-top: 26px;
+}
+label {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+input,
+button {
+  font: inherit;
+  display: block;
+  width: 100%;
+  padding: 13px 15px;
+  border: 1px solid #c1cfce;
+  border-radius: 11px;
+}
+input {
+  background: #fff;
+  font-family: Consolas, 'Microsoft YaHei UI', monospace;
+}
+button {
+  background: #126558;
+  color: white;
+  font-weight: 600;
+  border: none;
+  cursor: pointer;
+  margin-top: 16px;
+}
+button:hover {
+  background: #0d5149;
+}
+:focus-visible {
+  outline: 3px solid #36968d;
+  outline-offset: 3px;
+}
+#status {
+  color: #a63a2a;
+  margin-top: 12px;
+  font-size: 13px;
+}
+#status:empty {
+  display: none;
+}
+#retry {
+  background: transparent;
+  color: #116052;
+  border: 1px solid #a9c9c5;
+}
+details {
+  margin-top: 26px;
+  font-size: 13px;
+  color: #53636b;
+  border-top: 1px solid #dde5e5;
+  padding-top: 16px;
+}
+details p {
+  font-size: 13px;
+  margin-top: 8px;
+}
+summary {
+  cursor: pointer;
+}
+#progress {
+  position: relative;
+  height: 4px;
+  background: #dcebc8;
+  border-radius: 6px;
+  overflow: hidden;
+  margin-top: 28px;
+}
+#progress::after {
+  content: '';
+  display: block;
+  width: 45%;
+  height: 100%;
+  background: #126558;
+  animation: waiting 1.2s ease-in-out infinite alternate;
+}
+@keyframes waiting {
+  to {
+    transform: translateX(125%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #progress::after {
+    animation: none;
+  }
+}

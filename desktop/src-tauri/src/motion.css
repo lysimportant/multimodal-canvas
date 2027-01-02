@@ -1,0 +1,7 @@
+/* Skip repainting the full-window SVG pattern on every pan/zoom frame.
+   The canvas owns the gesture flag. Never clip nodes, handles or toolbars. */
+.app-shell
+  .canvas-area.is-viewport-moving:has(.react-flow__nodes > .react-flow__node:nth-child(100))
+  .react-flow__background {
+  visibility: hidden;
+}

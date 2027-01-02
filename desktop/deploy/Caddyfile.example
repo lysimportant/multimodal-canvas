@@ -1,0 +1,29 @@
+# Standalone customer-facing license endpoint.
+# Replace the hostname only after DNS points directly to this Caddy instance.
+{
+	auto_https disable_redirects
+	servers {
+		protocols h1 h2
+	}
+}
+
+license.example.com {
+	@license_api {
+		method POST
+		path /v1/challenge /v1/activate /v1/verify
+		# Match the original URI exactly, including case and the absence of a query.
+		expression `{http.request.orig_uri} in ['/v1/challenge', '/v1/activate', '/v1/verify']`
+	}
+
+	handle @license_api {
+		reverse_proxy 127.0.0.1:8787 {
+			# Always replace a client-supplied value with Caddy's TCP peer address.
+			header_up X-Canvas-Client-IP {http.request.remote.host}
+		}
+	}
+
+	# The administration listener and every other route stay private.
+	handle {
+		respond 404
+	}
+}

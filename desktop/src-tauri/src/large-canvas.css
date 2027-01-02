@@ -1,0 +1,6 @@
+/* A virtualized view can mount fewer than 100 nodes even in a large document. */
+.app-shell
+  .canvas-area.is-viewport-moving:has(.canvas-edge-canvas-prototype)
+  .react-flow__background {
+  visibility: hidden;
+}

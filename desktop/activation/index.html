@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>LoveTV · 设备授权</title>
+    <link rel="stylesheet" href="activation.css" />
+    <script src="activation.js" defer></script>
+  </head>
+  <body>
+    <main>
+      <header>
+        <img src="starwhale.png" width="68" height="68" alt="" />
+        <span>LoveTV</span>
+      </header>
+      <h1 id="heading">正在验证设备</h1>
+      <p id="description">请稍候，正在读取这台电脑的授权。</p>
+      <div id="progress" role="progressbar" aria-label="正在连接授权服务"></div>
+      <form id="activation" hidden>
+        <label for="code">软件激活码</label>
+        <input
+          type="text"
+          id="code"
+          spellcheck="false"
+          placeholder="粘贴完整激活码"
+          autocomplete="off"
+          autocapitalize="characters"
+          maxlength="96"
+          aria-describedby="status"
+          required
+        />
+        <button type="submit" id="submit">立即激活</button>
+      </form>
+      <p id="status" role="status" aria-live="polite"></p>
+      <button type="button" id="retry" hidden>重新验证</button>
+      <details>
+        <summary>更换电脑或无法激活？</summary>
+        <p>
+          请联系发放激活码的客服，提供激活码末四位。换机时请先解绑原设备，再在这台电脑输入原激活码。无需发送完整激活码或账号密码。
+        </p>
+      </details>
+    </main>
+  </body>
+</html>
