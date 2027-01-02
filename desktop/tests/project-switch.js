@@ -49,10 +49,14 @@
     );
   }
   window.runProjectSwitches = async () => {
+    const soak = window.createSoakTracker?.();
     let step = 0;
+    let finishPreview;
     try {
       let lite;
       let batchCount = 0;
+      let gpu;
+      let overlay;
       for (; step <= switches; step++) {
         const index = step % projects.length;
         await until(
@@ -64,6 +68,9 @@
         const layer = await until('virtual edges', () =>
           find('.canvas-edge-canvas-prototype[data-ready="true"]'),
         );
+        if (features && step === 0) {
+          finishPreview = window.trackPreviewTiming(layer.closest('.canvas-area'), 96);
+        }
         await until(
           'preview',
           () => find(node(0) + ' img')?.naturalWidth && find(node(1) + ' video[poster]'),
@@ -76,16 +83,77 @@
         batchCount = Math.max(batchCount, Number(layer.dataset.batchCount || 0));
         await verify(index);
         await delay(switches === 3 ? 350 : 4800);
+        if (soak) {
+          stage = 'continuous project switch';
+          soak.record(step, layer.closest('.canvas-area'));
+        }
+        // Exercise a switch after the first project has actually been in use.
+        // Both versions see the same dwell, without forcing a trim. The dense
+        // scenario already spends several seconds executing gestures.
+        if (step === 0 && window.projectTest.dwell) await delay(4000);
         if (features && step === 0) {
+          stage = 'dense motion';
+          gpu = await window.measureDenseMotion(layer);
+          gpu.preview = finishPreview();
+          finishPreview = undefined;
           batchCount = Math.max(batchCount, Number(layer.dataset.batchCount || 0));
-          await report({ step, edges: Number(layer.dataset.edgeCount), batchCount });
+          await report({ step, edges: Number(layer.dataset.edgeCount), batchCount, gpu });
         }
         if (features && step === 1) {
+          check(
+            getComputedStyle(find('.react-flow__viewport')).willChange === 'auto',
+            'normal viewport restored',
+          );
+          check(
+            getComputedStyle(layer.parentElement).contain === 'none',
+            'normal edge layout restored',
+          );
           find(node(1)).click();
           const download = await until('video download button', () =>
             find(node(1) + ' [data-node-action="download"]:not(:disabled)'),
           );
           download.click();
+          const status = await until('video download progress', () =>
+            find(node(1) + ' .flow-node-download-overlay[role="status"]'),
+          );
+          const area = status.closest('.canvas-area');
+          const hasBlur = () => {
+            const pill = status.querySelector('.flow-node-download-pill');
+            const text = pill.querySelector('.flow-node-download-text');
+            check(
+              text.textContent.trim() &&
+                text.getBoundingClientRect().width > 0 &&
+                getComputedStyle(text).visibility === 'visible' &&
+                getComputedStyle(status).pointerEvents === 'none',
+              'visible nonblocking progress',
+            );
+            const blurred = getComputedStyle(status).backdropFilter !== 'none';
+            check(
+              (getComputedStyle(pill).backdropFilter !== 'none') === blurred,
+              'matching progress blur',
+            );
+            return blurred;
+          };
+          overlay = { start: hasBlur() };
+          area.querySelector('.react-flow__pane').dispatchEvent(
+            new WheelEvent('wheel', {
+              view: window,
+              bubbles: true,
+              cancelable: true,
+              clientX: 550,
+              clientY: 350,
+              deltaY: -5,
+            }),
+          );
+          await until('move with video download', () =>
+            area.classList.contains('is-viewport-moving'),
+          );
+          overlay.during = hasBlur();
+          await until(
+            'settle with video download',
+            () => !area.classList.contains('is-viewport-moving'),
+          );
+          overlay.restored = hasBlur();
           stage = 'save video';
           let saved = false;
           for (let i = 0; i < 80 && !saved; i++) {
@@ -93,12 +161,25 @@
             saved = (await (await fetch('/video-saved', { cache: 'no-store' })).text()) === 'yes';
           }
           check(saved, 'video bytes');
-          window.fixtureVideoSaved = true;
           await until('video controls released', () => !find('.flow-node-download-overlay'));
           find('.react-flow__pane').click();
           await until('video deselected', () => !find(node(1) + '.selected'));
         }
-        if (step === switches) break;
+        if (step === switches) {
+          if (features) {
+            const area = layer.closest('.canvas-area');
+            await until(
+              'return to populated dense canvas',
+              () =>
+                area.querySelectorAll('.react-flow__node img').length >= 96 &&
+                Array.from(area.querySelectorAll('.react-flow__node img')).every(
+                  (img) => img.complete && img.naturalWidth,
+                ),
+            );
+            gpu.returned = window.checkDenseIntegrity(area);
+          }
+          break;
+        }
         find(node(4)).click();
         await until(
           'model select',
@@ -129,9 +210,15 @@
         await report({ step: step + 1 });
       }
       for (let i = 0; i < projects.length; i++) await verify(i);
-      const gl = document.createElement('canvas').getContext('webgl2');
-      gl?.getExtension('WEBGL_lose_context')?.loseContext();
-      await report({ done: switches, verified: step + 1, lite, webgl2: Boolean(gl), batchCount });
+      await report({
+        done: switches,
+        verified: step + 1,
+        lite,
+        batchCount,
+        gpu,
+        overlay,
+        soak: soak?.finish(),
+      });
     } catch {
       await report({
         error: stage,
@@ -141,6 +228,8 @@
           '.node-model-options .node-parameter-option-title strong',
         ).length,
       });
+    } finally {
+      finishPreview?.();
     }
   };
 })();

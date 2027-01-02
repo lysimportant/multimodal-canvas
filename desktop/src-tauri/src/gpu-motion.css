@@ -1,3 +1,12 @@
+/* Hint the shared transform only for dense zoom gestures. Pointer panning
+   benefits from the renderer's normal tile reuse, without a new viewport layer. */
+.app-shell
+  .canvas-area.is-viewport-moving
+  .react-flow__pane:not(.dragging)
+  .react-flow__viewport:has(.react-flow__nodes > .react-flow__node:nth-child(64)) {
+  will-change: transform;
+}
+
 /* The edge renderer mounts one canvas and serializes its batch count as a nonnegative integer. */
 .app-shell
   .canvas-area:is(.is-viewport-moving, .is-node-dragging)

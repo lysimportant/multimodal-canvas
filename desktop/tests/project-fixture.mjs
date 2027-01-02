@@ -162,7 +162,7 @@ function decodePathSegment(value) {
  * Create three independent 1200-node projects for desktop multi-project tests.
  * The returned `serve` only handles the synthetic Web API routes in this fixture.
  */
-export function createProjectFixture({ dense = false } = {}) {
+export function createProjectFixture({ dense = false, thumbnails } = {}) {
   const projects = ['A', 'B', 'C'].map((label, index) => ({
     id: projectIds[index],
     name: `桌面合成项目 ${label}`,
@@ -174,7 +174,7 @@ export function createProjectFixture({ dense = false } = {}) {
   const fixtures = projects.map((project, index) => {
     const model = modelCatalog[index % modelCatalog.length];
     const video = { modelAlias: model.id, credentialId: model.credentialId };
-    const fixture = createMediaFixture(1200, project);
+    const fixture = createMediaFixture(1200, project, thumbnails);
     if (dense && index === 0) {
       // Fit 48 independent groups of three curves in the first viewport.
       // Keep the two media sources and editor node in their original positions.

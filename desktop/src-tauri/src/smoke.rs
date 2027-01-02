@@ -65,7 +65,7 @@ impl PrivateWorkingSet {
 
 // Only the test host and the processes reported by this isolated WebView2 profile.
 // Private working set avoids double-counting shared code and mapped resources.
-fn private_working_set(window: &WebviewWindow) -> Option<(usize, PrivateWorkingSet)> {
+fn private_working_set(window: &WebviewWindow) -> Option<(Vec<u32>, PrivateWorkingSet)> {
     let (tx, rx) = std::sync::mpsc::channel();
     window
         .with_webview(move |view| {
@@ -133,16 +133,57 @@ fn private_working_set(window: &WebviewWindow) -> Option<(usize, PrivateWorkingS
         };
         *bytes += counters.PrivateWorkingSetSize;
     }
-    Some((groups.len(), sample))
+    Some((groups.into_keys().collect(), sample))
+}
+
+#[derive(Default)]
+struct SequenceMemory {
+    samples: usize,
+    private_peak: usize,
+    processes: PrivateWorkingSet,
+    gpu_samples: usize,
+    dedicated_peak: u64,
+    shared_peak: u64,
+}
+
+impl SequenceMemory {
+    fn record(&mut self, sample: &PrivateWorkingSet, usage: Option<(u64, u64)>) {
+        self.samples += 1;
+        self.private_peak = self.private_peak.max(sample.total());
+        self.processes.update_peaks(sample);
+        if let Some((dedicated, shared)) = usage {
+            self.gpu_samples += 1;
+            self.dedicated_peak = self.dedicated_peak.max(dedicated);
+            self.shared_peak = self.shared_peak.max(shared);
+        }
+    }
+
+    fn report(&self, label: &str) {
+        let mib = |bytes: u64| (bytes as f64 / BYTES_PER_MIB * 10.).round() / 10.;
+        let available = self.gpu_samples > 0;
+        println!(
+            "Memory sample {label} {}",
+            serde_json::json!({
+                "samples":self.samples,
+                "privatePeakMiB":mib(self.private_peak as u64),
+                "rendererPrivatePeakMiB":mib(self.processes.renderer as u64),
+                "gpuProcessPrivatePeakMiB":mib(self.processes.gpu as u64),
+                "gpuSamples":self.gpu_samples,
+                "dedicatedPeakMiB":available.then(||mib(self.dedicated_peak)),
+                "sharedPeakMiB":available.then(||mib(self.shared_peak))
+            })
+        );
+    }
 }
 
 fn sample_memory(window: &WebviewWindow, phase: &str) -> bool {
     let mut samples = Vec::new();
     for _ in 0..5 {
         thread::sleep(Duration::from_millis(500));
-        let Some((count, sample)) = private_working_set(window) else {
+        let Some((pids, sample)) = private_working_set(window) else {
             return false;
         };
+        let count = pids.len();
         let bytes = sample.total();
         if count < 2 || bytes == 0 {
             return false;
@@ -159,6 +200,33 @@ fn sample_memory(window: &WebviewWindow, phase: &str) -> bool {
         samples[2] as f64 / BYTES_PER_MIB
     );
     true
+}
+
+// Keep the usual three-second cadence after the last switch. The test host
+// does not run the production lease loop and must keep polling until settled.
+fn sample_recovery(window: &WebviewWindow, mut next_check: Instant) -> bool {
+    let start = Instant::now();
+    let mut samples = Vec::with_capacity(20);
+    for _ in 0..20 {
+        thread::sleep(Duration::from_millis(500));
+        if Instant::now() >= next_check {
+            next_check = Instant::now() + Duration::from_secs(3);
+            memory::trim_if_idle(window);
+        }
+        let Some((pids, sample)) = private_working_set(window) else {
+            return false;
+        };
+        if pids.len() < 2 || sample.total() == 0 {
+            return false;
+        }
+        samples.push(serde_json::json!({
+            "elapsedMs": start.elapsed().as_millis(),
+            "privateMiB": (sample.total() as f64 / BYTES_PER_MIB * 10.).round() / 10.,
+            "low": memory::is_low(window),
+        }));
+    }
+    println!("Switch recovery {}", serde_json::Value::Array(samples));
+    memory::renderer_visible(window) == Some(true)
 }
 
 fn measure_media_idle(canvas: &WebviewWindow) -> bool {
@@ -207,27 +275,35 @@ pub fn isolated_download(view: tauri::Webview, event: DownloadEvent<'_>) -> bool
         let Ok(settings) = Settings::load() else {
             return false;
         };
-        if view.label() != CANVAS || url.origin() != settings.web.origin()
-        {
+        if view.label() != CANVAS || url.origin() != settings.web.origin() {
             return false;
         }
         let Some(profile) = std::env::var_os("LOVETV_TEST_PROFILE") else {
             return false;
         };
         let dir = std::path::PathBuf::from(profile);
-        let scenario=std::env::var("LOVETV_TEST_DOWNLOADS").unwrap_or_default();
-        *destination = if !scenario.is_empty() && url.scheme()=="http" {
-            let Some(name)=url.path().strip_prefix("/fixture-download/") else {return false};
-            if !matches!(name,"sample-video.mp4"|"sample-workflow.json"|"sample-large.bin") {return false;}
+        let scenario = std::env::var("LOVETV_TEST_DOWNLOADS").unwrap_or_default();
+        *destination = if !scenario.is_empty() && url.scheme() == "http" {
+            let Some(name) = url.path().strip_prefix("/fixture-download/") else {
+                return false;
+            };
+            if !matches!(
+                name,
+                "sample-video.mp4" | "sample-workflow.json" | "sample-large.bin"
+            ) {
+                return false;
+            }
             dir.join(name)
-        } else if url.scheme()!="blob" {
+        } else if url.scheme() != "blob" {
             return false;
-        } else if std::env::var("LOVETV_TEST_FEATURES").as_deref() == Ok("1") && !dir.join("fixture-video.mp4").exists() {
+        } else if std::env::var("LOVETV_TEST_FEATURES").as_deref() == Ok("1")
+            && !dir.join("fixture-video.mp4").exists()
+        {
             dir.join("fixture-video.mp4")
         } else {
             dir.join("fixture-export.json")
         };
-        println!("Isolated download requested: {}",url.scheme());
+        println!("Isolated download requested: {}", url.scheme());
         return !destination.exists();
     }
     true
@@ -261,8 +337,13 @@ fn desktop_activation() {
                 let mut checkpoint = None;
                 let mut next_check = Instant::now();
                 let mut sequence_start = None;
-                let mut samples = 0;
-                let mut sequence_peak = 0;
+                let features = std::env::var("LOVETV_TEST_FEATURES").as_deref() == Ok("1");
+                let recovery = std::env::var("LOVETV_TEST_RECOVERY").as_deref() == Ok("1");
+                let mut gpu = if features { gpu_sample::GpuSampler::new() } else { None };
+                let mut sequence = SequenceMemory::default();
+                let mut dense = SequenceMemory::default();
+                let soak = std::env::var("LOVETV_TEST_SOAK").as_deref() == Ok("1");
+                let mut project_memory = SequenceMemory::default();
                 let settings = Settings::load().unwrap();
                 let update = |action| reqwest::blocking::Client::new()
                     .post(settings.web.join(action).unwrap())
@@ -315,12 +396,24 @@ fn desktop_activation() {
                                     let _ = canvas.eval("void window.runProjectSwitches()");
                                     Instant::now()
                                 });
-                                let Some((_, sample)) = private_working_set(&canvas) else { break };
-                                samples += 1;
-                                sequence_peak = sequence_peak.max(sample.total());
+                                let Some((pids, sample)) = private_working_set(&canvas) else { break };
+                                let usage = gpu.as_mut().and_then(|g| g.sample(&pids));
+                                sequence.record(&sample, usage);
+                                if features && state == "switch-0" {
+                                    dense.record(&sample, usage);
+                                }
                                 if checkpoint.as_ref() != Some(&state) {
+                                    if soak {
+                                        if let Some(previous) = checkpoint.as_deref() {
+                                            project_memory.report(previous);
+                                            project_memory = SequenceMemory::default();
+                                        }
+                                    }
                                     println!("Project sample {} {:.1} MiB at {:.1}s", state, sample.total() as f64 / BYTES_PER_MIB, start.elapsed().as_secs_f64());
                                     checkpoint = Some(state);
+                                }
+                                if soak {
+                                    project_memory.record(&sample, usage);
                                 }
                                 if Instant::now() >= next_check {
                                     memory::trim_if_idle(&canvas);
@@ -364,8 +457,20 @@ fn desktop_activation() {
                             }
                             if state == "canvas" {
                                 if let Some(start) = sequence_start.take() {
+                                    let elapsed = start.elapsed().as_secs_f64();
+                                    if recovery && !sample_recovery(&canvas, next_check) { break; }
                                     if !sample_memory(&canvas, "Projects settled") {break;}
-                                    println!("Project sequence peak {:.1} MiB, {} samples in {:.1}s",sequence_peak as f64 / BYTES_PER_MIB, samples, start.elapsed().as_secs_f64());
+                                    println!("Project sequence peak {:.1} MiB, {} samples in {:.1}s",sequence.private_peak as f64 / BYTES_PER_MIB, sequence.samples, elapsed);
+                                    if soak {
+                                        if let Some(last) = checkpoint.as_deref() {
+                                            project_memory.report(last);
+                                        }
+                                        sequence.report("sequence");
+                                    }
+                                    if features {
+                                        dense.report("dense");
+                                        sequence.report("sequence");
+                                    }
                                 }
                                 if resuming {
                                     if !measure_background(&canvas) { break; }
@@ -379,18 +484,23 @@ fn desktop_activation() {
                                 continue;
                             }
                             if state != "ok" { continue; }
-                            if downloads::active() {continue;}
-                            let scenario=std::env::var("LOVETV_TEST_DOWNLOADS").unwrap_or_default();
-                            let expected=match scenario.as_str() {
-                                "allow"=>4,
-                                "deny"=>1,
-                                _ if std::env::var("LOVETV_TEST_FEATURES").as_deref()==Ok("1")=>2,
-                                _=>1,
+                            if downloads::active() { continue; }
+                            let scenario = std::env::var("LOVETV_TEST_DOWNLOADS").unwrap_or_default();
+                            let expected = match scenario.as_str() {
+                                "allow" => 4,
+                                "deny" => 1,
+                                _ if std::env::var("LOVETV_TEST_FEATURES").as_deref() == Ok("1") => 2,
+                                _ => 1,
                             };
-                            let starts=downloads::STARTS.load(Ordering::Relaxed);
-                            let answers=downloads::ANSWERS.load(Ordering::Relaxed);
-                            println!("Native download events: {starts} starts, {answers} prompts, active=false");
-                            if starts!=expected || (!scenario.is_empty() && answers==0) {break;}
+                            let starts = downloads::STARTS.load(Ordering::Relaxed);
+                            let answers = downloads::ANSWERS.load(Ordering::Relaxed);
+                            let updates = downloads::PROGRESS_UPDATES.load(Ordering::Relaxed);
+                            println!("Native download events: {starts} starts, {answers} prompts, active=false, {updates} progress updates");
+                            if starts != expected || (!scenario.is_empty() && answers == 0)
+                                || (scenario == "allow" && updates == 0)
+                            {
+                                break;
+                            }
                             if measure && !measured { break; }
                             if license::authorize(&settings, None).is_err() || !update("freeze") {
                                 break;

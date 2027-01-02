@@ -20,7 +20,8 @@ use webview2_com::{
         ICoreWebView2PermissionRequestedEventArgs, ICoreWebView2PermissionRequestedEventArgs3,
         ICoreWebView2_4, COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
         COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
-        COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
+        COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
+        COREWEBVIEW2_PERMISSION_STATE_DENY,
     },
     PermissionRequestedEventHandler, StateChangedEventHandler,
 };
@@ -31,6 +32,8 @@ static COUNT: AtomicUsize = AtomicUsize::new(0);
 pub static STARTS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 pub static ANSWERS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+pub static PROGRESS_UPDATES: AtomicUsize = AtomicUsize::new(0);
 
 pub fn active() -> bool {
     COUNT.load(Ordering::Relaxed) != 0
@@ -66,35 +69,42 @@ struct Transfers {
 }
 
 impl Transfers {
-    fn update(&mut self, app: &AppHandle, id: usize, progress: Option<(i64, i64)>) {
+    fn update(&mut self, id: usize, progress: Option<(i64, i64)>) -> Option<Display> {
         let changed = match progress {
             Some(bytes) => self.jobs.insert(id, bytes).is_none(),
             None => self.jobs.remove(&id).is_some(),
         };
-        COUNT.store(self.jobs.len(), Ordering::Relaxed);
         if !changed
             && self
                 .previous
                 .is_some_and(|(time, _)| time.elapsed() < Duration::from_millis(150))
         {
-            return;
+            return None;
         }
         let value = display(&self.jobs);
         if self.previous.is_some_and(|(_, last)| last == value) {
-            return;
+            return None;
         }
         self.previous = Some((Instant::now(), value));
-        let (status, progress) = match value {
-            Display::Clear => (ProgressBarStatus::None, None),
-            Display::Pending => (ProgressBarStatus::Indeterminate, None),
-            Display::Percent(n) => (ProgressBarStatus::Normal, Some(n)),
-        };
-        if let Some(window) = app.get_webview_window(CANVAS) {
-            let _ = window.set_progress_bar(ProgressBarState {
-                status: Some(status),
-                progress,
-            });
+        Some(value)
+    }
+}
+
+fn show_progress(app: &AppHandle, value: Display) {
+    let (status, progress) = match value {
+        Display::Clear => (ProgressBarStatus::None, None),
+        Display::Pending => (ProgressBarStatus::Indeterminate, None),
+        Display::Percent(n) => (ProgressBarStatus::Normal, Some(n)),
+    };
+    if let Some(window) = app.get_webview_window(CANVAS) {
+        #[cfg(test)]
+        if value != Display::Clear {
+            PROGRESS_UPDATES.fetch_add(1, Ordering::Relaxed);
         }
+        let _ = window.set_progress_bar(ProgressBarState {
+            status: Some(status),
+            progress,
+        });
     }
 }
 
@@ -119,7 +129,16 @@ fn observe(
                 None
             }
         };
-        transfers.borrow_mut().update(&app, id, bytes);
+        let next = {
+            let mut transfers = transfers.borrow_mut();
+            let value = transfers.update(id, bytes);
+            COUNT.store(transfers.jobs.len(), Ordering::Relaxed);
+            value
+        };
+        // A native window call can dispatch another message on this thread.
+        if let Some(value) = next {
+            show_progress(&app, value);
+        }
     });
     let state = refresh.clone();
     let bytes = refresh.clone();
@@ -176,9 +195,10 @@ struct Prompt {
     site: Url,
     epoch: Rc<Cell<u64>>,
     requested_at: u64,
+    session: u64,
 }
 thread_local! {
-    static PROMPT:RefCell<Option<Prompt>>=const { RefCell::new(None) };
+    static PROMPT: RefCell<Option<Prompt>> = const { RefCell::new(None) };
 }
 
 fn finish(app: &AppHandle, accepted: bool) {
@@ -187,8 +207,8 @@ fn finish(app: &AppHandle, accepted: bool) {
     };
     let allow = accepted
         && p.epoch.get() == p.requested_at
-        && app.state::<Access>().allowed()
-        && on_site(&p.core, &p.site);
+        && on_site(&p.core, &p.site)
+        && app.state::<Access>().current_session() == Some(p.session);
     // SAFETY: this runs on the same UI thread as the permission event.
     unsafe {
         let _ = p.args.SetState(if allow {
@@ -200,7 +220,7 @@ fn finish(app: &AppHandle, accepted: bool) {
     }
     #[cfg(test)]
     {
-        ANSWERS.fetch_add(1,Ordering::Relaxed);
+        ANSWERS.fetch_add(1, Ordering::Relaxed);
         println!("Multiple download consent: {allow}");
     }
 }
@@ -245,6 +265,11 @@ fn permission(
         if kind != COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS {
             return Ok(());
         }
+        let mut state = COREWEBVIEW2_PERMISSION_STATE_DEFAULT;
+        args.State(&mut state)?;
+        if state != COREWEBVIEW2_PERMISSION_STATE_DEFAULT {
+            return Ok(());
+        }
         let Ok(current) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() else {
             return Ok(());
         };
@@ -256,11 +281,13 @@ fn permission(
         args.Uri(&mut raw)?;
         if !matches_site(&take_pwstr(raw), site)
             || !on_site(&core, site)
-            || !app.state::<Access>().allowed()
             || PROMPT.with(|slot| slot.borrow().is_some())
         {
             return Ok(());
         }
+        let Some(session) = app.state::<Access>().current_session() else {
+            return Ok(());
+        };
         let Some(window) = app.get_webview_window(CANVAS) else {
             return Ok(());
         };
@@ -277,6 +304,7 @@ fn permission(
                 site: site.clone(),
                 epoch: epoch.clone(),
                 requested_at: epoch.get(),
+                session,
             }))
         });
         let handle = app.clone();
@@ -342,7 +370,7 @@ pub fn watch(window: &WebviewWindow, site: Url) {
                         {
                             id = id.wrapping_add(1);
                             #[cfg(test)]
-                            STARTS.fetch_add(1,Ordering::Relaxed);
+                            STARTS.fetch_add(1, Ordering::Relaxed);
                             observe(
                                 app.clone(),
                                 transfers.clone(),
@@ -362,6 +390,37 @@ pub fn watch(window: &WebviewWindow, site: Url) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancellation_clears_progress_immediately_and_resume_restarts_it() {
+        let mut tracker = Transfers::default();
+        assert_eq!(tracker.update(1, Some((0, 100))), Some(Display::Percent(0)));
+        assert_eq!(tracker.update(2, Some((1, -1))), Some(Display::Pending));
+        assert_eq!(tracker.update(1, Some((30, 100))), None);
+        assert_eq!(tracker.update(2, None), Some(Display::Percent(30)));
+        assert_eq!(tracker.update(1, None), Some(Display::Clear));
+        assert_eq!(tracker.update(1, None), None);
+        assert_eq!(
+            tracker.update(1, Some((31, 100))),
+            Some(Display::Percent(31))
+        );
+        assert_eq!(tracker.update(1, None), Some(Display::Clear));
+    }
+
+    #[test]
+    fn old_consent_does_not_survive_lock_and_reactivation() {
+        let access = Access::default();
+        let grant =
+            || *access.until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(60));
+        grant();
+        let session = access.current_session().unwrap();
+        grant();
+        assert_eq!(access.current_session(), Some(session));
+        access.revoke();
+        assert_eq!(access.current_session(), None);
+        grant();
+        assert_ne!(access.current_session().unwrap(), session);
+    }
+
     #[test]
     fn progress_uses_all_bytes_and_handles_unknown_lengths() {
         let mut jobs = HashMap::new();

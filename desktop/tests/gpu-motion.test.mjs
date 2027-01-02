@@ -14,7 +14,7 @@ const rules = [...css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}
 );
 const motion = '.app-shell .canvas-area:is(.is-viewport-moving, .is-node-dragging)';
 
-test('only an active canvas with a positive WebGL batch count receives a compositing hint', () => {
+test('limit compositing hints to the dense moving viewport and the active WebGL batch layer', () => {
   const positiveCount = [...'123456789']
     .map((digit) => `[data-batch-count^='${digit}']`)
     .join(', ');
@@ -24,7 +24,14 @@ test('only an active canvas with a positive WebGL batch count receives a composi
     rules.filter(({ declarations }) =>
       declarations.some((rule) => rule.startsWith('will-change:')),
     ),
-    [{ selector: `${motion} ${canvas}`, declarations: ['will-change: transform'] }],
+    [
+      {
+        selector:
+          '.app-shell .canvas-area.is-viewport-moving .react-flow__pane:not(.dragging) .react-flow__viewport:has(.react-flow__nodes > .react-flow__node:nth-child(64))',
+        declarations: ['will-change: transform'],
+      },
+      { selector: `${motion} ${canvas}`, declarations: ['will-change: transform'] },
+    ],
   );
 });
 
@@ -46,5 +53,5 @@ test('node rules remove blur and shadows and skip only aria-hidden generation de
       },
     ],
   );
-  assert.equal(rules.length, 4);
+  assert.equal(rules.length, 5);
 });

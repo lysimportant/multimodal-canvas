@@ -22,16 +22,72 @@ const lite = process.argv.includes('--lite');
 const switchArg = process.argv.find((arg) => arg.startsWith('--switches='));
 const switches = switchArg ? Number(switchArg.slice(11)) : 0;
 const features = process.argv.includes('--features');
-const v05=process.argv.includes('--v05');
-const downloadsArg=process.argv.find(arg=>arg.startsWith('--downloads='));
-const downloads=downloadsArg?.slice('--downloads='.length);
-assert.ok(!downloadsArg || (!useWeb && !mediaArg && !features && !switches && ['allow','deny'].includes(downloads)));
+const v05 = process.argv.includes('--v05');
+const v06 = process.argv.includes('--v06');
+const v07 = process.argv.includes('--v07');
+const v08 = process.argv.includes('--v08');
+const soak = process.argv.includes('--soak');
+const jpeg = process.argv.find((arg) => arg.startsWith('--jpeg-dir='));
+assert.ok(
+  !v08 ||
+    (useWeb && !baseline && !previous && !v04 && !v05 && !v06 && !v07 && (switches || mediaArg)),
+);
+assert.ok(!soak || (switches >= 6 && !features), '连续切换检查需 --web --switches=6 至 30');
+assert.ok(!jpeg || ((features || soak) && jpeg.slice(11)), 'JPEG 夹具仅用于密集项目');
+const thumbnails = jpeg
+  ? await Promise.all(
+      ['aurora', 'ember', 'moon'].map(async (name) => {
+        const bytes = await readFile(join(jpeg.slice(11), name + '.jpg'));
+        assert.equal(bytes.readUInt16BE(0), 0xffd8);
+        return bytes;
+      }),
+    )
+  : undefined;
+const soakScript = soak ? await readFile(new URL('./soak.js', import.meta.url), 'utf8') : '';
+assert.ok(
+  !v07 || (useWeb && !baseline && !previous && !v04 && !v05 && !v06 && (switches || mediaArg)),
+);
+const recovery = process.argv.includes('--recovery');
+const dwell = process.argv.includes('--dwell');
+assert.ok(!dwell || (recovery && !features), '首项目停留只用于普通布局的 --recovery');
+assert.ok(
+  !recovery || (useWeb && switches === 3 && !baseline && !previous && !v04 && !v05 && !v06),
+  '切换回收验证需 --web --switches=3 和 0.7 以后的客户端策略',
+);
+assert.ok(!v06 || (useWeb && !baseline && !previous && !v04 && !v05 && (switches || mediaArg)));
+const fallback = process.argv.includes('--no-webgl');
+const loseContext = process.argv.includes('--lose-webgl');
+assert.ok(
+  !loseContext || (features && !fallback),
+  '--lose-webgl 只用于支持 WebGL2 的 --features 测试',
+);
+assert.ok(!fallback || features, '--no-webgl 只用于隔离的 --features 测试');
+const denseScript = features
+  ? (
+      await Promise.all(
+        ['dense-integrity.js', 'preview-timing.js', 'dense-motion.js'].map((name) =>
+          readFile(new URL(name, import.meta.url), 'utf8'),
+        ),
+      )
+    ).join('\n')
+  : '';
+const downloadsArg = process.argv.find((arg) => arg.startsWith('--downloads='));
+const downloads = downloadsArg?.slice('--downloads='.length);
+assert.ok(
+  !downloadsArg ||
+    (!useWeb && !mediaArg && !features && !switches && ['allow', 'deny'].includes(downloads)),
+);
 assert.ok(!v05 || (!baseline && !previous && !v04 && (features || mediaArg)));
-const stream=downloads?(await import('./download-fixture.mjs')).createDownloadFixture():null;
-const streamScript=stream?await readFile(new URL('./download-check.js',import.meta.url),'utf8'):'';
+const stream = downloads ? (await import('./download-fixture.mjs')).createDownloadFixture() : null;
+const streamScript = stream
+  ? await readFile(new URL('./download-check.js', import.meta.url), 'utf8')
+  : '';
 let streamReport;
-const requests=[];
-assert.ok(!features || switches === 3, '下载和密集连线验证需 --switches=3');
+const requests = [];
+assert.ok(
+  !features || (switches === 3 && !baseline && !previous),
+  '下载和密集连线验证需 --switches=3 和 0.4 以后的样式',
+);
 assert.ok(
   !switchArg ||
     (useWeb &&
@@ -104,13 +160,20 @@ const project = {
 };
 const projectBase = '/v1/projects/' + project.id;
 const multi = switches
-  ? (await import('./project-fixture.mjs')).createProjectFixture({ dense: features })
+  ? (await import('./project-fixture.mjs')).createProjectFixture({
+      dense: features || soak,
+      thumbnails,
+    })
   : null;
 const projectScript = multi
   ? await readFile(new URL('./project-switch.js', import.meta.url), 'utf8')
   : '';
 let progress = 0;
 let switchReport;
+// Give the real video control time to paint its progress UI on loopback.
+const fixtureVideo = features
+  ? multi.fixtures[1].assets.find((asset) => asset.mediaType === 'video')
+  : null;
 const media = mediaArg
   ? (await import('./media-fixture.mjs')).createMediaFixture(Number(mediaArg.slice(8)), project)
   : null;
@@ -177,16 +240,20 @@ const fixture = createServer(async (request, response) => {
     ready = true;
     return response.end('ok');
   }
-  if(stream && request.url==='/download-status'){
-    const sizes=await Promise.all(stream.files.map(async f=>(await stat(join(work,'profile',f.name)).catch(()=>null))?.size??0));
-    response.setHeader('cache-control','no-store');
+  if (stream && request.url === '/download-status') {
+    const sizes = await Promise.all(
+      stream.files.map(
+        async (f) => (await stat(join(work, 'profile', f.name)).catch(() => null))?.size ?? 0,
+      ),
+    );
+    response.setHeader('cache-control', 'no-store');
     return response.end(JSON.stringify(sizes));
   }
-  if(stream && request.url==='/download-report' && request.method==='POST'){
-    let body='';
-    for await(const chunk of request) body+=chunk;
-    streamReport=JSON.parse(body);
-    console.log('Download check',streamReport);
+  if (stream && request.url === '/download-report' && request.method === 'POST') {
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    streamReport = JSON.parse(body);
+    console.log('Download check', streamReport);
     return response.end('ok');
   }
   if (features && request.url === '/video-saved') {
@@ -226,8 +293,8 @@ const fixture = createServer(async (request, response) => {
   }
   if (request.url === '/state') {
     if (restored) return response.end('restored');
-    if(streamReport?.error)return response.end('failed');
-    if(stream && ready && !streamReport)return response.end('downloads');
+    if (streamReport?.error) return response.end('failed');
+    if (stream && ready && !streamReport) return response.end('downloads');
     if (switchReport?.error) return response.end('failed');
     if (multi && ready && !switchReport) return response.end('switch-' + progress);
     if (media && ready && !metrics) return response.end('media');
@@ -235,12 +302,11 @@ const fixture = createServer(async (request, response) => {
     if (media && metrics && !resumed) return response.end('idle');
     if (ready && !flow.includes('wallet') && !flow.includes('export'))
       return response.end('canvas');
-    if(downloads==='deny') return response.end(ready && flow.includes('checkout')?'ok':'waiting');
+    if (downloads === 'deny')
+      return response.end(ready && flow.includes('checkout') ? 'ok' : 'waiting');
     const file = await stat(download).catch(() => null);
     return response.end(
-      ready && flow.includes('checkout') && file?.size === exportBytes.length
-        ? 'ok'
-        : 'waiting',
+      ready && flow.includes('checkout') && file?.size === exportBytes.length ? 'ok' : 'waiting',
     );
   }
   if (request.method === 'POST' && ['/freeze', '/unfreeze'].includes(request.url)) {
@@ -257,7 +323,7 @@ const fixture = createServer(async (request, response) => {
   }
   if (request.url === '/') visits++;
   const signedIn = request.headers.cookie?.split('; ').includes('canvas_fixture=local');
-  if(stream && signedIn && stream.serve(request,response)){
+  if (stream && signedIn && stream.serve(request, response)) {
     requests.push(request.url);
     return;
   }
@@ -277,6 +343,14 @@ const fixture = createServer(async (request, response) => {
       return redirect(response, '/');
     }
     if (!signedIn) return json({ error: 'unauthorized' }, 401);
+    if (
+      fixtureVideo &&
+      progress === 1 &&
+      pathname === fixtureVideo.contentUrl &&
+      request.method === 'GET'
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
     if (multi && (await multi.serve(request, response))) return;
     if (media?.serve(request, response)) return;
     const account = {
@@ -352,8 +426,12 @@ const fixture = createServer(async (request, response) => {
             models: multi.models.map(({ id, name, credentialId }) => ({ id, name, credentialId })),
             switches,
             features,
+            imageWidth: jpeg ? 640 : 2560,
+            dwell,
+            fallback,
+            loseContext,
           });
-          const setup = `<script>window.projectTest=${options};\n${projectScript}\n</script>`;
+          const setup = `<script>window.projectTest=${options};\n${denseScript}\n${soakScript}\n${projectScript}\n</script>`;
           return response.end(content.toString().replace('</head>', () => setup + '</head>'));
         }
         if (media && signedIn && path === '/index.html') {
@@ -377,7 +455,7 @@ const fixture = createServer(async (request, response) => {
       `<div class="auth-entry-content"><button class="is-primary" onclick="location.href='/v1/auth/newapi/start?next=%2F'">登录</button></div>`,
     );
   response.end(`<div class="app-shell"><div class="react-flow"></div></div>
-    ${stream?`<script>window.downloadTest=${JSON.stringify({files:stream.files,downloads})};\n${streamScript}\n</script>`:''}
+    ${stream ? `<script>window.downloadTest=${JSON.stringify({ files: stream.files, downloads })};\n${streamScript}\n</script>` : ''}
     <button aria-label="积分充值" onclick="window.open('${origin(wallet)}/console/topup', '_blank')"></button>
     <button aria-label="账户菜单" onclick="document.querySelector('[role=menuitem]').hidden=false"></button>
     <button hidden role="menuitem">导出工作流 JSON</button>
@@ -427,8 +505,13 @@ try {
         LOVETV_TEST_LITE: lite ? '1' : '0',
         LOVETV_TEST_SWITCHES: String(switches),
         LOVETV_TEST_FEATURES: features ? '1' : '0',
-        LOVETV_TEST_DOWNLOADS:downloads??'',
-        LOVETV_TEST_V05:v05?'1':'0',
+        LOVETV_TEST_DOWNLOADS: downloads ?? '',
+        LOVETV_TEST_V05: v05 ? '1' : '0',
+        LOVETV_TEST_V06: v06 ? '1' : '0',
+        LOVETV_TEST_V07: v07 ? '1' : '0',
+        LOVETV_TEST_V08: v08 ? '1' : '0',
+        LOVETV_TEST_SOAK: soak ? '1' : '0',
+        LOVETV_TEST_RECOVERY: recovery ? '1' : '0',
         LOVETV_TEST_LARGE: media?.stats.nodeCount === 1200 ? '1' : '0',
       },
     },
@@ -445,22 +528,119 @@ try {
     unexpected: [...unexpected],
   });
   assert.equal(status, 0);
-  if(stream){
-    assert.equal(streamReport.done,downloads==='allow'?3:1);
-    if(downloads==='allow'){
-      assert.deepEqual(requests,stream.files.map(f=>f.path));
-      assert.equal(await stream.verify(join(work,'profile')),true);
-      console.log('Verified streamed SHA-256', stream.files.map(f=>f.size));
+  if (stream) {
+    assert.equal(streamReport.done, downloads === 'allow' ? 3 : 1);
+    if (downloads === 'allow') {
+      assert.deepEqual(
+        requests,
+        stream.files.map((f) => f.path),
+      );
+      assert.equal(await stream.verify(join(work, 'profile')), true);
+      console.log(
+        'Verified streamed SHA-256',
+        stream.files.map((f) => f.size),
+      );
     } else {
-      for(const file of stream.files.slice(1)) await assert.rejects(stat(join(work,'profile',file.name)),{code:'ENOENT'});
+      for (const file of stream.files.slice(1))
+        await assert.rejects(stat(join(work, 'profile', file.name)), { code: 'ENOENT' });
     }
   }
   if (multi) {
     assert.equal(switchReport?.done, switches);
     assert.equal(switchReport.verified, switches + 1);
+    if (soak) {
+      const summary = switchReport.soak;
+      assert.equal(summary.rounds.length, switches + 1);
+      assert.equal(summary.ok, true);
+      for (const [step, round] of summary.rounds.entries()) {
+        assert.equal(round.step, step);
+        if (step % 3 === 0) {
+          assert.equal(round.loadedImages, 96);
+          assert.equal(round.posterVideos, 48);
+          assert.equal(round.edgeCount, 144);
+        }
+      }
+      console.log('Soak verified', JSON.stringify(summary));
+    }
     if (features) {
       assert.equal(hash(await readFile(videoDownload)), hash(expectedVideo), '视频原始字节不一致');
-      assert.ok(switchReport.batchCount >= 32, 'WebGL2 批量绘制未命中');
+      const gpu = switchReport.gpu;
+      assert.equal(gpu.preview.ready, 96);
+      assert.equal(gpu.preview.failed, 0);
+      assert.ok(
+        gpu.preview.halfMs !== null &&
+          gpu.preview.allMs >= gpu.preview.halfMs &&
+          gpu.preview.allMs !== null,
+      );
+      assert.equal(gpu.returned.mountedNodes, 240);
+      assert.equal(gpu.returned.loadedImages, 96);
+      assert.equal(gpu.returned.paintedEdges, 144);
+      assert.ok(gpu.returned.nodeHits > 0);
+      assert.equal(gpu.initialEdges, 144);
+      assert.equal(gpu.painted, gpu.initialEdges, '密集连线绘制不完整');
+      if (loseContext) {
+        assert.deepEqual(gpu.afterLoss, {
+          hint: 'auto',
+          moving: true,
+          batch: 0,
+          edges: gpu.initialEdges,
+          ready: true,
+        });
+      }
+      if (fallback) {
+        assert.equal(switchReport.batchCount, 0);
+        assert.equal(gpu.endedBatch, 0);
+      } else {
+        assert.ok(gpu.initialBatch >= 32 && gpu.endedBatch >= 32, 'WebGL2 批量绘制未命中');
+      }
+      const dense = !v04 && !v05 && !v06;
+      assert.deepEqual(gpu.thumbnailBoxes, { pixels: 96, clipped: 0 });
+      assert.deepEqual(gpu.imageLayout, { isolated: 0, fitted: 96 });
+      assert.equal(gpu.initialLayout, dense && !v07 ? 'layout style' : 'none');
+      assert.equal(gpu.activeLayout, gpu.initialLayout);
+      assert.equal(gpu.inactiveLayout, 'none');
+      assert.equal(gpu.initialViewport, dense ? 'transform' : 'auto');
+      assert.equal(gpu.inactiveViewport, 'auto');
+      assert.equal(gpu.activeViewport, gpu.initialViewport);
+      if (dense) {
+        assert.equal(gpu.animatedIcons, 0);
+        assert.equal(gpu.hasCardShadow, false);
+      }
+      for (const state of [
+        gpu.before,
+        gpu.pan.after,
+        gpu.warm,
+        gpu.warmPan.after,
+        gpu.zoom.after,
+      ]) {
+        assert.equal(state.mountedNodes, 240);
+        assert.equal(state.visibleLabels, 240);
+        assert.equal(state.paintedEdges, gpu.initialEdges);
+        assert.equal(state.selectedNodes, gpu.before.selectedNodes);
+        assert.ok(state.nodeHits > 0 && state.loadedImages > 0 && state.posterVideos > 0);
+      }
+      for (const state of [gpu.warm, gpu.warmPan.after, gpu.zoom.after]) {
+        assert.equal(state.loadedImages, 96);
+        assert.equal(state.posterVideos, 48);
+      }
+      for (const key of ['pan', 'warmPan', 'zoom']) {
+        assert.equal(gpu[key + 'Moving'], true);
+        assert.equal(gpu[key + 'Hint'], fallback || v05 || v04 ? 'auto' : 'transform');
+        assert.equal(
+          gpu[key + 'Viewport'],
+          dense || (key === 'zoom' && !v04 && !v05) ? 'transform' : 'auto',
+        );
+        assert.equal(gpu[key].viewportRestored, dense ? 'transform' : 'auto');
+        assert.equal(gpu[key].restored, 'auto');
+        assert.equal(gpu[key].visible, true);
+        assert.ok(gpu[key].inputToFrameMs > 0 && gpu[key].dispatchMs >= 0);
+        assert.ok(gpu[key].firstMotionMs >= gpu[key].inputToFrameMs);
+        assert.ok(gpu[key].changed >= 54 && gpu[key].maxMove > (key === 'zoom' ? 0.1 : 160));
+      }
+      assert.equal(gpu.initial, 'auto');
+      assert.deepEqual(switchReport.overlay, { start: true, during: v05 || v04, restored: true });
+      console.log('Download progress visible during motion', switchReport.overlay);
+      console.log('GPU test', JSON.stringify(gpu));
       console.log(
         'Verified video SHA-256 and batched curves',
         expectedVideo.length,
@@ -517,8 +697,8 @@ try {
     flow.filter((event) => event !== 'export'),
     ['start', 'login', 'callback', 'wallet', 'checkout'],
   );
-  assert.equal(flow.filter((event) => event === 'export').length, downloads==='deny' ? 0 : 1);
-  if (downloads!=='deny')
+  assert.equal(flow.filter((event) => event === 'export').length, downloads === 'deny' ? 0 : 1);
+  if (downloads !== 'deny')
     assert.equal(hash(await readFile(download)), hash(exportBytes), '导出的工作流字节不一致');
   assert.equal(licenses[0].status, 'active');
   assert.deepEqual(actions, ['/freeze', '/unfreeze']);

@@ -1,6 +1,6 @@
 [package]
 name = "lovetv-desktop"
-version = "0.6.0"
+version = "0.9.0"
 edition = "2021"
 publish = false
 description = "LoveTV 画布 Windows 桌面客户端"

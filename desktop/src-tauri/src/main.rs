@@ -3,6 +3,8 @@
 mod device;
 #[cfg(windows)]
 mod downloads;
+#[cfg(all(test, windows))]
+mod gpu_sample;
 mod license;
 #[cfg(windows)]
 mod memory;
@@ -40,6 +42,22 @@ fn large_canvas_enabled() -> bool {
     }
 }
 
+fn sustained_mode() -> bool {
+    #[cfg(test)]
+    return large_canvas_enabled()
+        && [
+            "LOVETV_TEST_V04",
+            "LOVETV_TEST_V05",
+            "LOVETV_TEST_V06",
+            "LOVETV_TEST_V07",
+            "LOVETV_TEST_V08",
+        ]
+        .iter()
+        .all(|flag| std::env::var(flag).as_deref() != Ok("1"));
+    #[cfg(not(test))]
+    true
+}
+
 fn canvas_runtime(settings: &Settings) -> String {
     #[cfg(test)]
     if smoke::baseline() {
@@ -66,25 +84,51 @@ fn canvas_runtime(settings: &Settings) -> String {
     if motion {
         css.push_str(include_str!("gpu-motion.css"));
     }
+    let dense = motion;
+    #[cfg(test)]
+    let dense = dense && std::env::var("LOVETV_TEST_V06").as_deref() != Ok("1");
+    if dense {
+        css.push_str(include_str!("dense-pan.css"));
+    }
+    let responsive = dense;
+    #[cfg(test)]
+    let responsive = responsive && std::env::var("LOVETV_TEST_V07").as_deref() != Ok("1");
+    if responsive {
+        css.push_str(include_str!("dense-preview.css"));
+    }
+    let sustained = sustained_mode();
     let css = serde_json::to_string(&css).unwrap();
     format!(
-        "({})({origin}, {css}, {large}, {adaptive}, {lite});",
+        "({})({origin}, {css}, {large}, {adaptive}, {lite}, {responsive}, {sustained});",
         include_str!("canvas.js")
     )
 }
 
 #[derive(Default)]
 struct Access {
+    #[cfg(windows)]
+    checks: Mutex<memory::Checks>,
     until: Mutex<Option<Instant>>,
     pending: AtomicBool,
+    session: AtomicU64,
 }
 
 impl Access {
-    fn allowed(&self) -> bool {
-        self.until
-            .lock()
-            .unwrap()
+    fn revoke(&self) {
+        let mut until = self.until.lock().unwrap();
+        *until = None;
+        self.session.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn current_session(&self) -> Option<u64> {
+        let until = self.until.lock().unwrap();
+        until
             .is_some_and(|deadline| deadline > Instant::now())
+            .then(|| self.session.load(Ordering::Relaxed))
+    }
+
+    fn allowed(&self) -> bool {
+        self.current_session().is_some()
     }
 }
 
@@ -206,6 +250,9 @@ fn show_canvas(app: &AppHandle, settings: &Settings) -> tauri::Result<()> {
     #[cfg(windows)]
     {
         memory::watch_minimize(&window);
+        if sustained_mode() {
+            memory::watch_switches(&window, settings.web.clone());
+        }
         downloads::watch(&window, settings.web.clone());
     }
     focus(&window);
@@ -213,7 +260,7 @@ fn show_canvas(app: &AppHandle, settings: &Settings) -> tauri::Result<()> {
 }
 
 fn lock_canvas(app: &AppHandle, reason: &'static str) {
-    *app.state::<Access>().until.lock().unwrap() = None;
+    app.state::<Access>().revoke();
     for (label, window) in app.webview_windows() {
         if label == CANVAS {
             // Keep the active document alive while disconnected, including pending edits.
@@ -248,7 +295,7 @@ async fn unlock(window: WebviewWindow, code: Option<String>) -> Result<(), &'sta
             let deadline = license::authorize(&settings, code.as_deref())?;
             *access.until.lock().unwrap() = Some(deadline);
             if show_canvas(&app, &settings).is_err() {
-                *access.until.lock().unwrap() = None;
+                access.revoke();
                 return Err("window");
             }
             let _ = window.destroy();

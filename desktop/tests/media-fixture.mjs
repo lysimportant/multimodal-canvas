@@ -113,11 +113,26 @@ function sendAccessUrl(request, response, asset, media) {
   request.on('error', () => response.destroy());
 }
 
-/** Creates an isolated grid of synthetic nodes with repository demo media served from memory. */
-export function createMediaFixture(count, project) {
+/** Creates a synthetic media grid with optional JPEG thumbnails in demo image order. */
+export function createMediaFixture(count, project, thumbnails) {
   if (![120, 360, 1200].includes(count)) throw new RangeError('Expected 120, 360, or 1200 nodes');
   if (typeof project?.id !== 'string' || !project.id.trim())
     throw new TypeError('Expected a project with a nonempty id');
+
+  let imageThumbnails = images;
+  if (thumbnails !== undefined) {
+    if (
+      !Array.isArray(thumbnails) ||
+      thumbnails.length !== images.length ||
+      Array.from(thumbnails).some((bytes) => !Buffer.isBuffer(bytes) || bytes.length === 0)
+    )
+      throw new TypeError('Expected three nonempty JPEG thumbnail buffers');
+    imageThumbnails = images.map(({ headers }, index) => ({
+      bytes: thumbnails[index],
+      mimeType: 'image/jpeg',
+      headers,
+    }));
+  }
 
   const projectKey = Buffer.from(project.id).toString('base64url');
   const versionCreatedAt = project.createdAt ?? createdAt;
@@ -171,7 +186,8 @@ export function createMediaFixture(count, project) {
         });
       }
     } else {
-      const content = type === 'image' ? images[stats.imageNodeCount % images.length] : video;
+      const imageIndex = stats.imageNodeCount % images.length;
+      const content = type === 'image' ? images[imageIndex] : video;
       const id = `desktop-media-${projectKey}-${index}`;
       const asset = {
         id,
@@ -187,7 +203,7 @@ export function createMediaFixture(count, project) {
       assets.push(asset);
       if (type === 'image') {
         stats.imageNodeCount++;
-        assetsById.set(id, { asset, content, thumbnail: content });
+        assetsById.set(id, { asset, content, thumbnail: imageThumbnails[imageIndex] });
       } else {
         stats.videoNodeCount++;
         stats.videoSourceCount++;

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
@@ -105,6 +106,33 @@ test('lists three 1200-node projects and returns exact preselected video models'
     }
     const unhandled = await request(`${projectPath(projects[0])}/export/workflow`);
     assert.equal(unhandled.headers.get('x-fixture-fallback'), 'true');
+  });
+});
+
+test('serves configured image thumbnails for all projects in the dense fixture', async () => {
+  const jpeg = readFileSync(
+    new URL('../../apps/web/public/demo/field-study-poster.jpg', import.meta.url),
+  );
+  const fixture = createProjectFixture({ dense: true, thumbnails: [jpeg, jpeg, jpeg] });
+  await withFixture(fixture, async (request) => {
+    for (const [index, project] of fixture.projects.entries()) {
+      const { canvas } = await json(request(canvasPath(project)));
+      assert.deepEqual(
+        canvas.nodes[5].position,
+        index === 0 ? { x: 40, y: 46 } : { x: 1550, y: 140 },
+      );
+      const image = canvas.nodes[0];
+      assert.equal(image.data.mimeType, 'image/webp');
+      const thumbnail = await request(
+        image.data.contentUrl.replace('/content', '/derivatives/thumbnail'),
+      );
+      assert.equal(thumbnail.status, 200);
+      assert.equal(thumbnail.headers.get('content-type'), 'image/jpeg');
+      assert.equal(thumbnail.headers.get('x-original-width'), '2560');
+      assert.equal(thumbnail.headers.get('x-original-height'), '1280');
+      assert.deepEqual(Buffer.from(await thumbnail.arrayBuffer()), jpeg);
+      assert.equal(fixture.fixtures[index].stats.thumbnailRequests, 1);
+    }
   });
 });
 

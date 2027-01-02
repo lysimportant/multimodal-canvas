@@ -107,6 +107,13 @@ test('rejects unsupported counts and invalid projects for the expanded fixture',
   }
 });
 
+test('rejects invalid thumbnail buffer lists', () => {
+  const bytes = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+  for (const thumbnails of [null, [], [bytes, bytes], Array(3), [bytes, bytes, Buffer.alloc(0)]]) {
+    assert.throws(() => createMediaFixture(120, project, thumbnails), TypeError);
+  }
+});
+
 test('serves fixed image, video poster, access URL and byte ranges', async () => {
   const fixture = createMediaFixture(120, project);
   const image = fixture.assets.find((asset) => asset.mediaType === 'image');
@@ -123,6 +130,7 @@ test('serves fixed image, video poster, access URL and byte ranges', async () =>
       image.contentUrl.replace('/content', '/derivatives/thumbnail'),
     );
     assert.equal(thumbnail.response.statusCode, 200);
+    assert.equal(thumbnail.response.headers['content-type'], 'image/webp');
     assert.equal(thumbnail.response.headers['x-original-width'], '2560');
     assert.equal(thumbnail.response.headers['x-original-height'], '1280');
     assert.deepEqual(thumbnail.body, imageResponse.body);
@@ -183,6 +191,60 @@ test('serves fixed image, video poster, access URL and byte ranges', async () =>
     assert.equal(fixture.stats.rangeRequests, 3);
     assert.equal(fixture.stats.posterRequests, 1);
     assert.equal(fixture.stats.thumbnailRequests, 1);
+  });
+});
+
+test('cycles injected JPEG thumbnails while preserving original media and dimensions', async () => {
+  // A one-pixel grayscale JPEG, with a different one-byte JPEG comment in each variant.
+  const jpeg = Buffer.from(
+    '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AP//Z',
+    'base64',
+  );
+  const thumbnails = [1, 2, 3].map((value) =>
+    Buffer.concat([
+      jpeg.subarray(0, -2),
+      Buffer.from([0xff, 0xfe, 0, 3, value]),
+      jpeg.subarray(-2),
+    ]),
+  );
+  const fixture = createMediaFixture(120, project, thumbnails);
+  const baseline = createMediaFixture(120, project);
+  assert.deepEqual(fixture.canvas, baseline.canvas);
+  assert.deepEqual(fixture.assets, baseline.assets);
+  const images = fixture.assets.filter((asset) => asset.mediaType === 'image').slice(0, 4);
+  const video = fixture.assets.find((asset) => asset.mediaType === 'video');
+
+  await withFixture(fixture, async (port) => {
+    for (const [index, image] of images.entries()) {
+      const path = image.contentUrl.replace('/content', '/derivatives/thumbnail');
+      const expected = thumbnails[index % thumbnails.length];
+      const thumbnail = await requestMedia(port, path);
+      assert.equal(thumbnail.response.statusCode, 200);
+      assert.equal(thumbnail.response.headers['content-type'], 'image/jpeg');
+      assert.equal(thumbnail.response.headers['content-length'], String(expected.length));
+      assert.equal(thumbnail.response.headers['x-original-width'], '2560');
+      assert.equal(thumbnail.response.headers['x-original-height'], '1280');
+      assert.deepEqual(thumbnail.body, expected);
+    }
+    const original = await requestMedia(port, images[0].contentUrl);
+    assert.equal(original.response.headers['content-type'], 'image/webp');
+    assert.deepEqual(
+      original.body,
+      readFileSync(new URL('../../apps/web/public/demo/vista-aurora.webp', import.meta.url)),
+    );
+    const poster = await requestMedia(port, `/v1/assets/${video.id}/derivatives/poster?version=1`);
+    assert.equal(poster.response.headers['content-type'], 'image/jpeg');
+    assert.deepEqual(
+      poster.body,
+      readFileSync(new URL('../../apps/web/public/demo/field-study-poster.jpg', import.meta.url)),
+    );
+    const videoBytes = await requestMedia(port, video.contentUrl);
+    assert.equal(videoBytes.response.headers['content-type'], 'video/mp4');
+    assert.deepEqual(
+      videoBytes.body,
+      readFileSync(new URL('../../apps/web/public/demo/field-study.mp4', import.meta.url)),
+    );
+    assert.equal(fixture.stats.thumbnailRequests, images.length);
   });
 });
 

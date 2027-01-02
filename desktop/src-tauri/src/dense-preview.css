@@ -1,0 +1,9 @@
+/* Toggling fully painted SVG groups on pan start should not relayout the
+   nodes. The edge canvas is absolutely positioned. Keep overflow visible
+   and leave selection, mixed SVG groups and the 2D fallback to the page. */
+.app-shell
+  .canvas-area:not(.is-window-inactive)
+  .react-flow__viewport:has(.react-flow__nodes > .react-flow__node:nth-child(128))
+  .react-flow__edges:has(> canvas.canvas-edge-canvas-prototype[data-ready='true']) {
+  contain: layout style;
+}
