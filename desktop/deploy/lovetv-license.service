@@ -1,0 +1,44 @@
+[Unit]
+Description=LoveTV standalone desktop license service
+Documentation=file:///opt/lovetv-license/deploy/README.md
+
+[Service]
+Type=simple
+DynamicUser=yes
+WorkingDirectory=/opt/lovetv-license
+ExecStart=/usr/local/bin/node /opt/lovetv-license/service/server.mjs
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+UMask=0077
+
+# The key is delivered through systemd credentials and is never put in the environment.
+LoadCredential=canvas-desktop-admin-key:/etc/lovetv-license/admin.key
+Environment=CANVAS_DESKTOP_ADMIN_KEY_FILE=%d/canvas-desktop-admin-key
+Environment=CANVAS_DESKTOP_TRUST_PROXY=1
+Environment=CANVAS_DESKTOP_LICENSE_HOST=127.0.0.1
+Environment=CANVAS_DESKTOP_LICENSE_PORT=8787
+Environment=CANVAS_DESKTOP_ADMIN_PORT=8788
+Environment=CANVAS_DESKTOP_LICENSE_DB=%S/lovetv-license/license.sqlite
+UnsetEnvironment=CANVAS_DESKTOP_ADMIN_KEY
+
+StateDirectory=lovetv-license
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

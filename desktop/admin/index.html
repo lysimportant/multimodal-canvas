@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>授权管理 · LoveTV</title>
+    <link rel="stylesheet" href="/admin/style.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar" aria-label="主导航">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">L</span>
+          <span><strong>LoveTV</strong><small>管理控制台</small></span>
+        </div>
+        <nav class="nav-list">
+          <a href="#licenses" class="nav-item is-active"
+            ><span class="nav-icon" aria-hidden="true">▦</span>授权管理</a
+          >
+        </nav>
+        <div class="sidebar-footer">
+          <span class="status-dot" id="statusDot" aria-hidden="true"></span>
+          <span>本地管理服务<br /><small id="connectionStatus">未连接</small></span>
+        </div>
+      </aside>
+
+      <main class="main-content" id="licenses">
+        <header class="topbar">
+          <div>
+            <h1>授权管理</h1>
+            <p>管理桌面端的激活码与设备授权</p>
+          </div>
+          <div class="topbar-actions">
+            <button class="button button-ghost" id="refreshButton" type="button" disabled>
+              <span aria-hidden="true">↻</span> 刷新列表
+            </button>
+          </div>
+        </header>
+
+        <section class="key-panel" aria-labelledby="keyHeading">
+          <div class="key-copy">
+            <span class="key-icon" aria-hidden="true">⌁</span>
+            <div>
+              <h2 id="keyHeading">管理密钥</h2>
+              <p>密钥仅保存在当前页面内存中，关闭页面后自动清除。</p>
+            </div>
+          </div>
+          <form class="key-form" id="keyForm">
+            <label class="sr-only" for="adminKey">管理密钥</label>
+            <input
+              id="adminKey"
+              type="password"
+              autocomplete="off"
+              placeholder="输入管理密钥"
+              spellcheck="false"
+              required
+            />
+            <button class="button button-dark" type="submit" id="connectButton">连接</button>
+          </form>
+        </section>
+
+        <div class="notice" id="notice" role="status" aria-live="polite" hidden></div>
+
+        <section class="stats-grid" aria-label="授权概览">
+          <article class="stat-card">
+            <div class="stat-label">全部授权</div>
+            <strong id="totalCount">—</strong><span class="stat-glyph" aria-hidden="true">◫</span>
+          </article>
+          <article class="stat-card stat-accent">
+            <div class="stat-label">已激活</div>
+            <strong id="activeCount">—</strong><span class="stat-glyph" aria-hidden="true">↗</span>
+          </article>
+          <article class="stat-card">
+            <div class="stat-label">未使用</div>
+            <strong id="unusedCount">—</strong><span class="stat-glyph" aria-hidden="true">◇</span>
+          </article>
+          <article class="stat-card">
+            <div class="stat-label">已冻结</div>
+            <strong id="frozenCount">—</strong><span class="stat-glyph" aria-hidden="true">⊘</span>
+          </article>
+        </section>
+
+        <section class="workspace-card" aria-labelledby="listHeading">
+          <div class="workspace-head">
+            <h2 id="listHeading">激活码列表</h2>
+            <button class="button button-primary" id="generateButton" type="button" disabled>
+              <span aria-hidden="true">＋</span>生成激活码
+            </button>
+          </div>
+          <div class="toolbar">
+            <label class="search-box"
+              ><span aria-hidden="true">⌕</span><span class="sr-only">搜索激活码</span
+              ><input
+                id="searchInput"
+                type="search"
+                placeholder="搜索激活码或设备"
+                autocomplete="off"
+            /></label>
+            <label class="filter-select"
+              ><span class="sr-only">状态筛选</span
+              ><select id="statusFilter">
+                <option value="all">全部状态</option>
+                <option value="unused">未使用</option>
+                <option value="active">已激活</option>
+                <option value="frozen">已冻结</option>
+                <option value="expired">已过期</option>
+              </select></label
+            >
+          </div>
+          <div class="table-wrap" id="tableWrap" aria-busy="false">
+            <table id="licenseTable" aria-labelledby="listHeading" role="table" hidden>
+              <thead role="rowgroup">
+                <tr role="row">
+                  <th scope="col" role="columnheader">激活码尾号</th>
+                  <th scope="col" role="columnheader">状态</th>
+                  <th scope="col" role="columnheader">设备</th>
+                  <th scope="col" role="columnheader">绑定时间</th>
+                  <th scope="col" role="columnheader">到期时间</th>
+                  <th scope="col" role="columnheader" class="action-column">操作</th>
+                </tr>
+              </thead>
+              <tbody id="licenseRows" role="rowgroup"></tbody>
+            </table>
+            <div class="empty-state" id="emptyState">
+              <span class="empty-icon" aria-hidden="true">⌁</span>
+              <h3 id="emptyTitle">连接后查看授权</h3>
+              <p id="emptyText">输入管理密钥以加载激活码列表。</p>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <dialog class="modal" id="generateModal" aria-labelledby="generateHeading">
+      <div class="modal-head">
+        <h2 id="generateHeading">生成激活码</h2>
+        <button class="close-button" type="button" data-close-modal aria-label="关闭">×</button>
+      </div>
+      <form id="generateForm" class="modal-form">
+        <div class="form-row">
+          <label for="licenseCount">生成数量</label>
+          <div class="input-suffix">
+            <input
+              id="licenseCount"
+              name="count"
+              type="number"
+              min="1"
+              max="100"
+              value="1"
+              required
+              autofocus
+            /><span>个</span>
+          </div>
+        </div>
+        <div class="form-row">
+          <label for="durationSelect">授权时长</label
+          ><select id="durationSelect" name="days">
+            <option value="7">试用 · 7 天</option>
+            <option value="30">月度 · 30 天</option>
+            <option value="90">季度 · 90 天</option>
+            <option value="365" selected>年度 · 365 天</option>
+            <option value="0">永久 · 永不过期</option>
+            <option value="custom">自定义天数</option>
+          </select>
+        </div>
+        <div class="form-row" id="customDaysRow" hidden>
+          <label for="customDays">自定义时长</label>
+          <div class="input-suffix">
+            <input
+              id="customDays"
+              name="customDays"
+              type="number"
+              min="1"
+              max="3650"
+              value="180"
+              required
+              disabled
+            /><span>天</span>
+          </div>
+        </div>
+        <p class="form-hint">有效期从首次激活开始计算。</p>
+        <p class="inline-error" id="generateError" role="alert" hidden></p>
+        <div class="modal-actions">
+          <button class="button button-ghost" type="button" data-close-modal>取消</button
+          ><button class="button button-primary" id="submitGenerate" type="submit">
+            生成激活码
+          </button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog class="modal codes-modal" id="codesModal" aria-labelledby="codesHeading">
+      <div class="modal-head">
+        <h2 id="codesHeading">激活码已生成</h2>
+        <button class="close-button" type="button" data-close-modal aria-label="关闭">×</button>
+      </div>
+      <p class="codes-intro" id="codesIntro">完整激活码仅显示一次。关闭前请复制并妥善保管。</p>
+      <label class="sr-only" for="codesText">生成的激活码</label>
+      <textarea
+        class="codes-list"
+        id="codesText"
+        rows="6"
+        readonly
+        autocomplete="off"
+        spellcheck="false"
+        aria-describedby="codesIntro"
+      ></textarea>
+      <p class="copy-feedback" id="copyFeedback" role="status"></p>
+      <div class="modal-actions">
+        <button class="button button-ghost" type="button" data-close-modal>完成</button
+        ><button class="button button-primary" id="copyAllButton" type="button" autofocus>
+          复制全部
+        </button>
+      </div>
+    </dialog>
+
+    <dialog
+      class="modal"
+      id="actionModal"
+      aria-labelledby="actionHeading"
+      aria-describedby="actionDescription"
+    >
+      <div class="modal-head">
+        <h2 id="actionHeading"></h2>
+        <button class="close-button" type="button" data-close-modal aria-label="关闭">×</button>
+      </div>
+      <form class="modal-form" id="actionForm">
+        <p class="form-hint" id="actionDescription"></p>
+        <div class="form-row" id="extendDaysRow" hidden>
+          <label for="extendDays">延长天数</label>
+          <div class="input-suffix">
+            <input
+              id="extendDays"
+              type="number"
+              min="1"
+              max="3650"
+              value="30"
+              required
+              disabled
+            /><span>天</span>
+          </div>
+        </div>
+        <p class="inline-error" id="actionError" role="alert" hidden></p>
+        <div class="modal-actions">
+          <button class="button button-ghost" type="button" data-close-modal autofocus>取消</button
+          ><button class="button button-primary" id="submitAction" type="submit">确认</button>
+        </div>
+      </form>
+    </dialog>
+
+    <script src="/admin/app.js" defer></script>
+  </body>
+</html>

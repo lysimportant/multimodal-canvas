@@ -1,0 +1,29 @@
+/* A single viewport layer while a high-density canvas is in use. Chromium
+   can reuse tiles across translation and loading instead of promoting hundreds
+   of individual nodes or rebuilding the layer at each pointer-down. */
+.app-shell
+  .canvas-area:not(.is-window-inactive)
+  .react-flow__viewport:has(.react-flow__nodes > .react-flow__node:nth-child(128)) {
+  will-change: transform;
+}
+
+/* Pausing a running transform can keep a composited layer per spinner.
+   Leave the loading icons and text in place, including while inactive. */
+.app-shell
+  .canvas-area
+  .react-flow__viewport:has(.react-flow__nodes > .react-flow__node:nth-child(128))
+  .flow-node-preview
+  :is(.artifact-preview-state-loading, .artifact-preview-loading, .artifact-preview-image-state)
+  > .spin[aria-hidden='true'] {
+  animation: none;
+}
+
+/* Keep idle and moving cards on the same inexpensive paint path. Otherwise
+   starting and stopping a drag changes hundreds of shadows at once. */
+.app-shell
+  .canvas-area
+  .react-flow__viewport:has(.react-flow__nodes > .react-flow__node:nth-child(128))
+  .flow-asset-node:not(.is-selected, :focus-within) {
+  box-shadow: none;
+  transition: none;
+}
