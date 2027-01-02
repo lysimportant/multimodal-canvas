@@ -17,6 +17,7 @@ function safeAuthReturnPath(value: string | null | undefined): string {
       if (route.embedded) query.set('embed', '1');
     }
     if (route.id === 'workspace' && route.createProject) query.set('create', '1');
+    if (route.id === 'agent' && route.projectId) query.set('project', route.projectId);
     if (route.id === 'settings' && route.projectId) query.set('project', route.projectId);
     return `${route.pathname}${query.size ? `?${query}` : ''}`;
   } catch {
@@ -35,4 +36,26 @@ export function buildAuthPagePath(next?: string): string {
   return target === appPaths.home
     ? appPaths.login
     : `${appPaths.login}?${new URLSearchParams({ next: target })}`;
+}
+
+const EXPLICIT_LOGOUT_PAUSE_KEY = 'multimodal-canvas:pause-auto-login';
+
+/** 主动退出登录时记录一次性标记，避免回到入口页后立刻静默重登原账号。 */
+export function markExplicitLogoutAutoRedirectPause(): void {
+  try {
+    window.sessionStorage.setItem(EXPLICIT_LOGOUT_PAUSE_KEY, '1');
+  } catch {
+    // 隐私模式或受限存储不可写时降级为 URL 或手动操作，不阻塞退出流程。
+  }
+}
+
+/** 读取并消费主动退出产生的一次性暂停自动跳转标记。 */
+export function consumeExplicitLogoutAutoRedirectPause(): boolean {
+  try {
+    const paused = window.sessionStorage.getItem(EXPLICIT_LOGOUT_PAUSE_KEY) === '1';
+    if (paused) window.sessionStorage.removeItem(EXPLICIT_LOGOUT_PAUSE_KEY);
+    return paused;
+  } catch {
+    return false;
+  }
 }

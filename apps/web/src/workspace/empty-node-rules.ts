@@ -241,3 +241,88 @@ export function promptPreviewText(node: EmptyNodeCandidateInput): string {
   }
   return node.data.prompt ?? '';
 }
+
+/** 运行前空上游节点检测所需字段，仅覆盖执行判定会用到的持久化属性。 */
+export type UpstreamEmptyNodeInput = EmptyNodeCandidateInput & {
+  data: EmptyNodeCandidateInput['data'] & {
+    label?: string;
+    enabled?: boolean;
+    resultAsset?: { assetId?: string };
+    videoPromptPrefix?: string;
+    videoPromptSuffix?: string;
+    videoRecreation?: unknown;
+  };
+};
+
+/**
+ * 沿启用的入边反向查找会在本次提交中被连带执行的空上游节点。
+ *
+ * 已有产物或来源节点会截断遍历（与后端 `isRunAssetSource` / `withConnected*Results` 一致）；
+ * 仍有启用入边的中间无提示词节点（如连接了源视频的超分节点）继续向上排查，不误报。
+ */
+export function findBlockingEmptyUpstreamNodes<T extends UpstreamEmptyNodeInput>(
+  targetNodeId: string,
+  nodes: readonly T[],
+  edges: ReadonlyArray<{ source: string; target: string }>,
+  options?: { hasSucceededResult?: (node: T) => boolean },
+): T[] {
+  const nodesById = new Map(nodes.map((node) => [node.id, node]));
+  const incomingByTarget = new Map<string, T[]>();
+  for (const edge of edges) {
+    const source = nodesById.get(edge.source);
+    if (!source || source.data.enabled === false) continue;
+    const list = incomingByTarget.get(edge.target);
+    if (list) list.push(source);
+    else incomingByTarget.set(edge.target, [source]);
+  }
+  const hasReadyOutput = (node: T): boolean =>
+    node.data.mode === 'source' ||
+    node.data.manualOutput === true ||
+    Boolean(node.data.assetId) ||
+    Boolean(node.data.resultAsset?.assetId) ||
+    Boolean(options?.hasSucceededResult?.(node));
+  const visited = new Set<string>([targetNodeId]);
+  const queue: string[] = [targetNodeId];
+  const emptyNodes: T[] = [];
+  while (queue.length > 0) {
+    const currentId = queue.shift()!;
+    for (const source of incomingByTarget.get(currentId) ?? []) {
+      if (visited.has(source.id)) continue;
+      visited.add(source.id);
+      if (hasReadyOutput(source)) continue;
+      if ((incomingByTarget.get(source.id)?.length ?? 0) > 0) {
+        queue.push(source.id);
+        continue;
+      }
+      if (
+        !hasPromptContent(source) &&
+        !source.data.videoPromptPrefix?.trim() &&
+        !source.data.videoPromptSuffix?.trim() &&
+        !hasResourceInput(source) &&
+        (source.data.videoRecreation === undefined || source.data.videoRecreation === null)
+      ) {
+        emptyNodes.push(source);
+      }
+    }
+  }
+  return emptyNodes;
+}
+
+/** 格式化阻塞提交的空上游节点提示文案，引导用户删除或断开前面空节点。 */
+export function formatBlockingEmptyUpstreamMessage(
+  emptyNodes: ReadonlyArray<{ data: { label?: string } }>,
+): string {
+  const labels = emptyNodes.map((node) => (node.data.label ?? '').trim() || '未命名节点');
+  if (labels.length === 1) {
+    return `前面连着未生成的空节点「${labels[0]}」（无提示词和素材），继续提交会先运行该空节点；请先删除前面的空节点或断开连线后再重试`;
+  }
+  if (labels.length <= 3) {
+    return `前面连着未生成的空节点${labels.map((label) => `「${label}」`).join('')}（无提示词和素材），继续提交会先运行这些空节点；请先删除前面的空节点或断开连线后再重试`;
+  }
+  return `前面连着${labels
+    .slice(0, 3)
+    .map((label) => `「${label}」`)
+    .join(
+      '',
+    )}等 ${labels.length} 个未生成的空节点（无提示词和素材），继续提交会先运行这些空节点；请先删除前面的空节点或断开连线后再重试`;
+}

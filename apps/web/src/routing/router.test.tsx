@@ -39,6 +39,13 @@ describe('application route contracts', () => {
     expect(parseAppRoute('/')).toEqual({ id: 'home', pathname: '/' });
     expect(parseAppRoute('/studio/')).toEqual({ id: 'studio', pathname: '/studio' });
     expect(parseAppRoute('/workspace/')).toEqual({ id: 'workspace', pathname: '/workspace' });
+    expect(parseAppRoute('/agent?project=project%201')).toMatchObject({
+      id: 'agent',
+      pathname: '/agent',
+      projectId: 'project 1',
+      returnProjectId: 'project 1',
+    });
+    expect(getNavigationSection(parseAppRoute('/agent'))).toBe('agent');
     expect(parseAppRoute('/contact/')).toEqual({ id: 'contact', pathname: '/contact' });
     expect(parseAppRoute('/logs')).toEqual({ id: 'logs', pathname: '/logs' });
     expect(getNavigationSection(parseAppRoute('/logs'))).toBeNull();
@@ -122,7 +129,14 @@ describe('application route contracts', () => {
     expect(buildAuthPagePath()).toBe('/auth/login');
     expect(buildAuthPagePath('/')).toBe('/auth/login');
     expect(readAuthReturnPath('')).toBe('/');
-    for (const target of ['/studio', '/workspace', '/projects/example', '/settings', '/admin']) {
+    for (const target of [
+      '/studio',
+      '/workspace',
+      '/agent?project=example',
+      '/projects/example',
+      '/settings',
+      '/admin',
+    ]) {
       const explicitLogin = buildAuthPagePath(target);
       expect(readAuthReturnPath(new URL(explicitLogin, 'http://localhost').search)).toBe(target);
     }

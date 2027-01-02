@@ -1,36 +1,34 @@
 import { describe, expect, it } from 'vitest';
-import {
-  DEFAULT_GENERATION_CONCURRENCY,
-  generationConcurrencySchema,
-  updateGenerationConcurrencySchema,
-} from './generation-concurrency';
+import * as domain from './index';
 
-describe('全局生成并发合同', () => {
-  it('默认 20，但允许大于 20 的正安全整数', () => {
-    expect(DEFAULT_GENERATION_CONCURRENCY).toBe(20);
-    for (const value of [1, 20, 21, 64, Number.MAX_SAFE_INTEGER]) {
-      expect(generationConcurrencySchema.parse(value)).toBe(value);
+describe('批量生成不依赖队列并发配置', () => {
+  it('不再导出已下线的全局并发设置和生成份数上限', () => {
+    for (const key of [
+      'DEFAULT_GENERATION_CONCURRENCY',
+      'GENERATION_COUNT_MAX',
+      'generationConcurrencySchema',
+      'generationConcurrencySettingsSchema',
+      'updateGenerationConcurrencySchema',
+    ]) {
+      expect(domain).not.toHaveProperty(key);
     }
   });
-  it.each([
-    0,
-    -1,
-    1.5,
-    NaN,
-    Infinity,
-    Number.MAX_SAFE_INTEGER + 1,
-    '20',
-    '',
-    null,
-    undefined,
-    true,
-  ])('拒绝非法值 %s', (value) => {
-    expect(generationConcurrencySchema.safeParse(value).success).toBe(false);
-  });
-  it('更新体拒绝额外作用域、用户及调度字段', () => {
-    expect(
-      updateGenerationConcurrencySchema.safeParse({ concurrency: 20, scope: 'project' }).success,
-    ).toBe(false);
-    expect(updateGenerationConcurrencySchema.safeParse({}).success).toBe(false);
+
+  it('整份画布可保存并恢复超过 20 个有序的独立目标', () => {
+    const count = 100;
+    const nodes = Array.from({ length: count }, (_, index) => ({
+      id: 'target-' + index,
+      type: 'image',
+      position: { x: index * 440, y: 0 },
+      data: {
+        label: '图片 ' + index,
+        mediaType: 'image',
+        mode: 'generate',
+        generationCount: index === 0 ? count : 1,
+        generationBatch: { id: 'batch', rootNodeId: 'target-0', index },
+      },
+    }));
+    const canvas = { revision: 1, nodes, edges: [] };
+    expect(domain.canvasDocumentSchema.parse(JSON.parse(JSON.stringify(canvas)))).toEqual(canvas);
   });
 });

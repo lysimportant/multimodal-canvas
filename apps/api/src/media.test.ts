@@ -1,5 +1,5 @@
-import { access } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { access, readFile } from 'node:fs/promises';
+import { basename, dirname } from 'node:path';
 import { crc32 } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -226,43 +226,92 @@ describe('media derivative generation', () => {
     ).resolves.toEqual([]);
   });
 
-  it('generates an image thumbnail through the configured ffmpeg runner', async () => {
-    const generator = new FfmpegMediaDerivativeGenerator({
-      runner: async (_binary, args) => {
-        expect(args).toContain('-vf');
-        expect(args).toContain(
-          "scale=w='max(1,trunc(iw*min(1,640/max(iw,ih))))':h='max(1,trunc(ih*min(1,640/max(iw,ih))))'",
-        );
-        expect(args.at(-1)).toBe('pipe:1');
-        return Buffer.from('jpeg');
-      },
-    });
-    await expect(
-      generator.generate({
-        content: Buffer.from('image'),
-        mimeType: 'image/png',
-        mediaType: 'image',
-      }),
-    ).resolves.toEqual([
-      { kind: 'thumbnail', mimeType: 'image/jpeg', content: Buffer.from('jpeg') },
-    ]);
-  });
+  it.each([
+    {
+      mediaType: 'image',
+      mimeType: 'image/png',
+      filename: 'input.png',
+      filterThreads: '-filter_threads',
+      filterArgs: [
+        '-vf',
+        "scale=w='max(1,trunc(iw*min(1,640/max(iw,ih))))':h='max(1,trunc(ih*min(1,640/max(iw,ih))))'",
+      ],
+      kind: 'thumbnail',
+      outputMimeType: 'image/jpeg',
+      outputFormat: ['-f', 'mjpeg'],
+    },
+    {
+      mediaType: 'video',
+      mimeType: 'video/mp4',
+      filename: 'input.mp4',
+      filterThreads: '-filter_threads',
+      filterArgs: ['-vf', 'scale=640:-2'],
+      kind: 'poster',
+      outputMimeType: 'image/jpeg',
+      outputFormat: ['-f', 'mjpeg'],
+    },
+    {
+      mediaType: 'audio',
+      mimeType: 'audio/mpeg',
+      filename: 'input.mpeg',
+      filterThreads: '-filter_complex_threads',
+      filterArgs: [
+        '-filter_complex',
+        'aformat=channel_layouts=mono,showwavespic=s=640x160:colors=4f8f8b',
+      ],
+      kind: 'waveform',
+      outputMimeType: 'image/png',
+      outputFormat: ['-c:v', 'png', '-f', 'image2pipe'],
+    },
+  ] as const)(
+    'limits $mediaType decoding, filtering and encoding to one thread',
+    async (example) => {
+      const input = Buffer.from('input');
+      const content = Buffer.from('derivative');
+      let sourcePath = '';
+      const runner = vi.fn(async (_binary: string, args: string[]) => {
+        sourcePath = args[args.indexOf('-i') + 1]!;
+        expect(basename(sourcePath)).toBe(example.filename);
+        expect(await readFile(sourcePath)).toEqual(input);
+        return content;
+      });
+      const generator = new FfmpegMediaDerivativeGenerator({ binary: 'fixture-ffmpeg', runner });
 
-  it('uses a stable waveform output contract for audio', async () => {
-    const generator = new FfmpegMediaDerivativeGenerator({
-      runner: async (_binary, args) => {
-        expect(args.join(' ')).toContain('showwavespic');
-        return Buffer.from('png');
-      },
-    });
-    await expect(
-      generator.generate({
-        content: Buffer.from('audio'),
-        mimeType: 'audio/mpeg',
-        mediaType: 'audio',
-      }),
-    ).resolves.toEqual([{ kind: 'waveform', mimeType: 'image/png', content: Buffer.from('png') }]);
-  });
+      await expect(
+        generator.generate({
+          content: input,
+          mimeType: example.mimeType,
+          mediaType: example.mediaType,
+        }),
+      ).resolves.toEqual([{ kind: example.kind, mimeType: example.outputMimeType, content }]);
+      expect(runner).toHaveBeenCalledExactlyOnceWith(
+        'fixture-ffmpeg',
+        [
+          '-v',
+          'error',
+          '-nostdin',
+          example.filterThreads,
+          '1',
+          '-protocol_whitelist',
+          'file,pipe',
+          ...(example.mediaType === 'video' ? ['-ss', '0'] : []),
+          '-threads',
+          '1',
+          '-i',
+          sourcePath,
+          ...example.filterArgs,
+          '-frames:v',
+          '1',
+          '-threads',
+          '1',
+          ...example.outputFormat,
+          'pipe:1',
+        ],
+        30_000,
+      );
+      await expect(access(dirname(sourcePath))).rejects.toMatchObject({ code: 'ENOENT' });
+    },
+  );
 });
 
 describe.skipIf(process.env.MEDIA_REAL_TESTS !== 'true')('图片缩略图真实尺寸上限', () => {

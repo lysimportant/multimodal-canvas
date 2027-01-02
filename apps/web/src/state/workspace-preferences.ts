@@ -42,6 +42,13 @@ export const DEFAULT_GENERATION_COUNT_KEY = 'multimodal-canvas:default-generatio
 /** 画布外同步新增节点后是否自动把视口聚焦到新节点，默认开启。 */
 export const AUTO_FOCUS_NEW_NODES_KEY = 'multimodal-canvas:auto-focus-new-nodes';
 
+/** 先校验十进制整数文本，避免浮点转换把大数的小数部分舍入。 */
+export function parseGenerationCountPreference(value: string | null): number | undefined {
+  if (value === null || !/^\d+$/.test(value)) return undefined;
+  const count = Number(value);
+  return isValidGenerationCount(count) ? count : undefined;
+}
+
 const PERSISTENCE_KEY = 'multimodal-canvas:workspace-preferences';
 
 export type CanvasTheme = 'eye-care' | 'light' | 'dark' | 'gray' | 'sepia' | 'contrast';
@@ -67,7 +74,7 @@ type PreferenceValues = {
   isResourcePanelDocked: boolean;
   /** 图片修改节点是否显示只读来源图卡片，默认显示。 */
   showImageEditSourceCard: boolean;
-  /** 新建生成节点的数量，范围为 1 至 20；历史节点缺省仍按 1 份执行。 */
+  /** 新建生成节点的数量，必须为正安全整数；历史节点缺省仍按 1 份执行。 */
   defaultGenerationCount: number;
   /** 画布外同步新增节点后是否自动把视口聚焦到新节点，避免用户手动翻找。 */
   autoFocusNewNodes: boolean;
@@ -219,11 +226,12 @@ function parsePreferences(storage: Storage): PreferenceValues | null {
       : workspacePreferenceDefaults.canvasEdgeEffectMode,
     canvasShowEdges: rawShowEdges !== 'false',
     isResourcePanelCollapsed: drawerVersion === '2' ? rawCollapsed !== 'false' : true,
-    isResourcePanelDocked: drawerVersion === '2' ? rawDocked !== 'false' : true,
+    isResourcePanelDocked:
+      drawerVersion === '2' ? rawDocked !== 'false' || rawCollapsed !== 'false' : true,
     showImageEditSourceCard: rawSourceCard !== 'false',
-    defaultGenerationCount: isValidGenerationCount(Number(rawGenerationCount))
-      ? Number(rawGenerationCount)
-      : workspacePreferenceDefaults.defaultGenerationCount,
+    defaultGenerationCount:
+      parseGenerationCountPreference(rawGenerationCount) ??
+      workspacePreferenceDefaults.defaultGenerationCount,
     autoFocusNewNodes: rawAutoFocus !== 'false',
   };
 }
@@ -388,12 +396,19 @@ export const useWorkspacePreferences = create<WorkspacePreferencesState>()(
           canvasShowEdges: typeof visible === 'function' ? visible(state.canvasShowEdges) : visible,
         })),
       setResourcePanelCollapsed: (collapsed) =>
-        set((state) => ({
-          isResourcePanelDocked: false,
-          isResourcePanelCollapsed:
-            typeof collapsed === 'function' ? collapsed(state.isResourcePanelCollapsed) : collapsed,
-        })),
-      setResourcePanelDocked: (isResourcePanelDocked) => set({ isResourcePanelDocked }),
+        set((state) => {
+          const nextCollapsed =
+            typeof collapsed === 'function' ? collapsed(state.isResourcePanelCollapsed) : collapsed;
+          return {
+            isResourcePanelDocked: nextCollapsed,
+            isResourcePanelCollapsed: nextCollapsed,
+          };
+        }),
+      setResourcePanelDocked: (isResourcePanelDocked) =>
+        set({
+          isResourcePanelDocked,
+          isResourcePanelCollapsed: isResourcePanelDocked,
+        }),
       setShowImageEditSourceCard: (visible) =>
         set((state) => ({
           showImageEditSourceCard:
@@ -401,7 +416,7 @@ export const useWorkspacePreferences = create<WorkspacePreferencesState>()(
         })),
       setDefaultGenerationCount: (defaultGenerationCount) => {
         if (!isValidGenerationCount(defaultGenerationCount)) {
-          throw new RangeError('默认生成数量必须为 1 至 20 的整数');
+          throw new RangeError('默认生成数量必须为正安全整数');
         }
         set({ defaultGenerationCount });
       },

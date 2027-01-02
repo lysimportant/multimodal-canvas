@@ -21,6 +21,82 @@ export class AssistantApiError extends Error {
   }
 }
 
+export type AssistantNetworkState = {
+  enabled: boolean;
+  revision: number;
+};
+
+function parseAssistantNetworkState(value: unknown): AssistantNetworkState {
+  if (!value || typeof value !== 'object') {
+    throw new AssistantApiError(502, 'invalid_response', '联网状态响应格式无效');
+  }
+  const body = value as { enabled?: unknown; revision?: unknown };
+  if (
+    typeof body.enabled !== 'boolean' ||
+    typeof body.revision !== 'number' ||
+    !Number.isInteger(body.revision) ||
+    body.revision < 0
+  ) {
+    throw new AssistantApiError(502, 'invalid_response', '联网状态响应格式无效');
+  }
+  return { enabled: body.enabled, revision: body.revision };
+}
+
+async function readAssistantNetworkResponse(response: Response): Promise<AssistantNetworkState> {
+  if (!response.ok) {
+    const { code, message } = await readErrorPayload(response);
+    throw new AssistantApiError(response.status, code, message);
+  }
+  return parseAssistantNetworkState(await response.json());
+}
+
+/** 读取当前账号的受控联网状态。服务端是状态与权限的唯一来源。 */
+export async function fetchAssistantNetworkState(
+  fetchImpl: typeof globalThis.fetch = globalThis.fetch,
+): Promise<AssistantNetworkState> {
+  const response = await fetchImpl('/v1/assistant/network', {
+    method: 'GET',
+    credentials: 'include',
+    headers: { accept: 'application/json' },
+  });
+  return readAssistantNetworkResponse(response);
+}
+
+/** 使用服务端 revision 乐观更新受控联网状态。 */
+export async function updateAssistantNetworkState(
+  enabled: boolean,
+  expectedRevision: number,
+  fetchImpl: typeof globalThis.fetch = globalThis.fetch,
+): Promise<AssistantNetworkState> {
+  const response = await fetchImpl('/v1/assistant/network', {
+    method: 'PATCH',
+    credentials: 'include',
+    headers: {
+      accept: 'application/json',
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ enabled, expectedRevision }),
+  });
+  return readAssistantNetworkResponse(response);
+}
+
+/** 将联网状态请求失败转换成界面可稳定展示的提示。 */
+export function describeAssistantNetworkError(
+  error: unknown,
+  action: 'read' | 'update' = 'read',
+): string {
+  if (error instanceof AssistantApiError) {
+    if (error.status === 401) return '登录状态已失效，请重新登录后重试。';
+    if (error.status === 403) {
+      return action === 'update'
+        ? '当前账号没有修改联网状态的权限。'
+        : '当前账号没有读取联网状态的权限。';
+    }
+    if (error.status === 409) return '联网状态已被其他设备修改，请稍后重试。';
+  }
+  return '无法连接到助手服务，请检查网络后重试。';
+}
+
 /** 支持任意 UTF-8 多字节分块与半行缓冲的 NDJSON 事件解析器。 */
 export class NdjsonStreamParser {
   private readonly decoder = new TextDecoder('utf-8');
@@ -260,32 +336,35 @@ function normalizeModelToken(value: string): string {
   return value.toLowerCase().replace(/[\s_-]+/g, '');
 }
 
-function isGroup02Exact(group: string): boolean {
-  return group.trim().toLowerCase() === '0.2';
+function isDramaGroupExact(group: string): boolean {
+  const normalized = group.trim().toLowerCase();
+  return normalized === 'gemini-漫剧专用' || normalized === '漫剧专用';
 }
 
-function isGroup02Match(group: string): boolean {
-  return /(?:^|[^\d.])0\.2(?:[^\d.]|$)/.test(group.trim().toLowerCase());
+function isDramaGroupMatch(group: string): boolean {
+  return group.trim().toLowerCase().includes('漫剧专用');
 }
 
-function is63AstraExact(entry: AssistantCatalogTextModel): boolean {
+function isGemini4HydrogenTimesExact(entry: AssistantCatalogTextModel): boolean {
   return (
-    normalizeModelToken(entry.id) === '6.3astra' ||
-    normalizeModelToken(entry.name ?? '') === '6.3astra'
+    normalizeModelToken(entry.id) === 'gemini4hydrogentimes' ||
+    normalizeModelToken(entry.name ?? '') === 'gemini4hydrogentimes'
   );
 }
 
-function is63AstraMatch(entry: AssistantCatalogTextModel): boolean {
+function isGemini4HydrogenTimesMatch(entry: AssistantCatalogTextModel): boolean {
   const idToken = normalizeModelToken(entry.id);
   const nameToken = normalizeModelToken(entry.name ?? '');
-  if (idToken.includes('6.3astra') || nameToken.includes('6.3astra')) return true;
+  if (idToken.includes('gemini4hydrogentimes') || nameToken.includes('gemini4hydrogentimes')) {
+    return true;
+  }
   const combined = `${entry.id} ${entry.name ?? ''}`.toLowerCase();
-  return combined.includes('6.3') && combined.includes('astra');
+  return combined.includes('gemini') && combined.includes('hydrogen') && combined.includes('times');
 }
 
 /**
- * 默认优先选择 `0.2` 分组下的 `6.3Astra` 文本模型，并预设 `reasoningEffort: 'xhigh'`。
- * 目录中无匹配项时返回 `undefined`，避免强行选中无关模型。
+ * 默认优先选择 `漫剧专用` 分组（线上为 `gemini-漫剧专用`）下的 `gemini-4-hydrogen-times` 文本模型，
+ * 并预设 `reasoningEffort: 'high'`。目录中无匹配项时返回 `undefined`，避免强行选中无关模型。
  */
 export function pickDefaultAssistantModelSelection(
   catalog: readonly AssistantCatalogTextModel[],
@@ -294,17 +373,26 @@ export function pickDefaultAssistantModelSelection(
   if (available.length === 0) return undefined;
 
   const matched =
-    available.find((entry) => isGroup02Exact(entry.group!) && is63AstraExact(entry)) ??
-    available.find((entry) => isGroup02Exact(entry.group!) && is63AstraMatch(entry)) ??
-    available.find((entry) => isGroup02Match(entry.group!) && is63AstraExact(entry)) ??
-    available.find((entry) => isGroup02Match(entry.group!) && is63AstraMatch(entry)) ??
-    available.find((entry) => is63AstraMatch(entry));
+    available.find(
+      (entry) => isDramaGroupExact(entry.group!) && isGemini4HydrogenTimesExact(entry),
+    ) ??
+    available.find(
+      (entry) => isDramaGroupExact(entry.group!) && isGemini4HydrogenTimesMatch(entry),
+    ) ??
+    available.find(
+      (entry) => isDramaGroupMatch(entry.group!) && isGemini4HydrogenTimesExact(entry),
+    ) ??
+    available.find(
+      (entry) => isDramaGroupMatch(entry.group!) && isGemini4HydrogenTimesMatch(entry),
+    ) ??
+    available.find((entry) => isGemini4HydrogenTimesExact(entry)) ??
+    available.find((entry) => isGemini4HydrogenTimesMatch(entry));
 
   if (!matched?.group || !matched.credentialId) return undefined;
   return {
     group: matched.group,
     credentialId: matched.credentialId,
     modelAlias: matched.id,
-    reasoningEffort: 'xhigh',
+    reasoningEffort: 'high',
   };
 }

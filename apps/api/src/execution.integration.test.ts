@@ -9,7 +9,7 @@ import { ExecutionError, PrismaExecutionService } from '@multimodal-canvas/execu
 import { Queue } from 'bullmq';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { PrismaRunPersistence } from './run-persistence';
+import { databaseRunId, PrismaRunPersistence } from './run-persistence';
 import { BullMqRunService, redisConnectionFromUrl } from './runs';
 
 const databaseUrl = process.env.TEST_DATABASE_URL?.trim();
@@ -40,6 +40,7 @@ integrationDescribe('中性执行授权与 outbox（隔离 PostgreSQL + Redis）
   const projectId = randomUUID();
   const userId = randomUUID();
   const credentialId = randomUUID();
+  const owner = { userId, projectId, credentialId };
   const workspaceRoot = fileURLToPath(new URL('../../../', import.meta.url));
   const prismaCli = fileURLToPath(
     new URL('../../../node_modules/prisma/build/index.js', import.meta.url),
@@ -48,6 +49,7 @@ integrationDescribe('中性执行授权与 outbox（隔离 PostgreSQL + Redis）
   const execFileAsync = promisify(execFile);
   let prisma: PrismaClient;
   let queue: Queue;
+  let singleConnectionQueue: Queue | undefined;
   let service: BullMqRunService;
   let execution: PrismaExecutionService;
 
@@ -65,6 +67,21 @@ integrationDescribe('中性执行授权与 outbox（隔离 PostgreSQL + Redis）
     );
     prisma = new PrismaClient({ datasources: { db: { url: scopedUrl.toString() } } });
     await prisma.$connect();
+    await seedAccount(owner);
+    const connection = redisConnectionFromUrl(redisUrl!);
+    queue = new Queue(queueName, { connection });
+    execution = new PrismaExecutionService(prisma);
+    service = new BullMqRunService({
+      execution,
+      connection,
+      queueName,
+      providerName: 'newapi',
+      persistence: new PrismaRunPersistence(prisma),
+    });
+  }, 60_000);
+
+  async function seedAccount(account: typeof owner) {
+    const { userId, projectId, credentialId } = account;
     await prisma.user.create({
       data: { id: userId, role: 'USER', status: 'active' },
     });
@@ -82,7 +99,7 @@ integrationDescribe('中性执行授权与 outbox（隔离 PostgreSQL + Redis）
         version: 1,
       },
     });
-    const frozen = executionSnapshot().executionBindings!.target!;
+    const frozen = executionSnapshot(account).executionBindings!.target!;
     if (!frozen.authority) throw new Error('New API fixture requires authority');
     await prisma.newApiIdentity.create({
       data: {
@@ -108,21 +125,15 @@ integrationDescribe('中性执行授权与 outbox（隔离 PostgreSQL + Redis）
         },
       },
     });
-    const connection = redisConnectionFromUrl(redisUrl!);
-    queue = new Queue(queueName, { connection });
-    execution = new PrismaExecutionService(prisma);
-    service = new BullMqRunService({
-      execution,
-      connection,
-      queueName,
-      providerName: 'newapi',
-      persistence: new PrismaRunPersistence(prisma),
-    });
-  }, 60_000);
+  }
 
   afterAll(async () => {
     vi.restoreAllMocks();
     await service?.close();
+    if (singleConnectionQueue) {
+      await singleConnectionQueue.obliterate();
+      await singleConnectionQueue.close();
+    }
     if (queue) {
       await queue.obliterate();
       await queue.close();
@@ -133,7 +144,7 @@ integrationDescribe('中性执行授权与 outbox（隔离 PostgreSQL + Redis）
     }
   }, 30_000);
 
-  it('Redis 发布失败后保留同一授权和 outbox，恢复与重复派发不新增 job', async () => {
+  it('旧 outbox 发布失败时新任务仍立即入队，恢复与重复派发不新增 job', async () => {
     const snapshot = executionSnapshot();
     const add = vi
       .spyOn(Queue.prototype, 'add')
@@ -151,9 +162,40 @@ integrationDescribe('中性执行授权与 outbox（隔离 PostgreSQL + Redis）
     );
     add.mockRestore();
 
+    const originalAdd = Queue.prototype.add;
+    const rejectOldJob = vi.spyOn(Queue.prototype, 'add').mockImplementation(function (
+      this: Queue,
+      name,
+      data,
+      options,
+    ) {
+      if (options?.jobId === accepted.id)
+        return Promise.reject(new Error('synthetic outbox rejection'));
+      return originalAdd.call(this, name, data, options);
+    });
+    let newerId: string;
+    try {
+      const newer = await service.create(snapshot, {
+        userId,
+        idempotencyKey: 'atomic-submission-while-old-fails',
+      });
+      newerId = newer.id;
+      expect(await queue.getJob(newerId)).toBeDefined();
+      expect(await queue.getJob(accepted.id)).toBeUndefined();
+      expect(rejectOldJob).toHaveBeenCalledExactlyOnceWith(
+        'run',
+        expect.objectContaining({ runId: newerId }),
+        expect.objectContaining({ jobId: newerId }),
+      );
+      await expect(service.dispatchOutbox()).rejects.toThrow('synthetic outbox rejection');
+      expect(await queue.getWaitingCount()).toBe(1);
+    } finally {
+      rejectOldJob.mockRestore();
+    }
+
     await service.dispatchOutbox();
     await service.dispatchOutbox();
-    expect(await queue.getWaitingCount()).toBe(1);
+    expect(await queue.getWaitingCount()).toBe(2);
     expect(await prisma.executionAuthorization.count({ where: { runId: accepted.id } })).toBe(1);
     expect(await prisma.runOutbox.count({ where: { runId: accepted.id } })).toBe(1);
 
@@ -162,7 +204,7 @@ integrationDescribe('中性执行授权与 outbox（隔离 PostgreSQL + Redis）
       idempotencyKey: 'atomic-submission',
     });
     expect(repeated.id).toBe(accepted.id);
-    expect(await queue.getWaitingCount()).toBe(1);
+    expect(await queue.getWaitingCount()).toBe(2);
 
     await expect(
       service.create(snapshot, {
@@ -170,6 +212,7 @@ integrationDescribe('中性执行授权与 outbox（隔离 PostgreSQL + Redis）
         idempotencyKey: 'atomic-submission',
       }),
     ).rejects.toBeInstanceOf(ExecutionError);
+    await (await queue.getJob(newerId))!.remove();
   });
 
   it('取消先更新 PostgreSQL，迟到派发只能发布 cancelRequested 的原任务', async () => {
@@ -215,6 +258,142 @@ integrationDescribe('中性执行授权与 outbox（隔离 PostgreSQL + Redis）
     expect(await prisma.executionAuthorization.count({ where: { runId } })).toBe(1);
     expect(await prisma.runOutbox.count({ where: { runId } })).toBe(1);
     expect(await queue.getJob(runId!)).toBeTruthy();
+  });
+
+  it('同一用户并发提交 32 个独立请求，每个都完成授权和入队，无需等待其他任务完成', async () => {
+    const before = await queue.getWaitingCount();
+    const submissions = Array.from({ length: 32 }, (_, index) =>
+      service.create(executionSnapshot(), {
+        userId,
+        idempotencyKey: `independent-submission-${index}`,
+      }),
+    );
+    const ids = (await Promise.all(submissions)).map((run) => run.id);
+    expect(new Set(ids).size).toBe(32);
+    const where = { runId: { in: ids } };
+    expect(await prisma.executionAuthorization.count({ where })).toBe(32);
+    expect(await prisma.runOutbox.count({ where: { ...where, publishedAt: { not: null } } })).toBe(
+      32,
+    );
+    expect(await queue.getWaitingCount()).toBe(before + 32);
+    await service.dispatchOutbox();
+    expect(await queue.getWaitingCount()).toBe(before + 32);
+  });
+
+  it('四个账号同时提交相同编号的请求，按项目防重并隔离授权、队列和事件', async () => {
+    const accounts = Array.from({ length: 4 }, () => ({
+      userId: randomUUID(),
+      projectId: randomUUID(),
+      credentialId: randomUUID(),
+    }));
+    await Promise.all(accounts.map(seedAccount));
+    const before = await queue.getWaitingCount();
+    const submissions = await Promise.all(
+      accounts.map(async (account) => {
+        const snapshot = executionSnapshot(account);
+        const submit = (index: number) =>
+          service.create(snapshot, {
+            userId: account.userId,
+            idempotencyKey: `shared-number-${index}`,
+          });
+        const [repeated, ...runs] = await Promise.all([
+          submit(0),
+          ...Array.from({ length: 8 }, (_, index) => submit(index)),
+        ]);
+        expect(repeated.id).toBe(runs[0]!.id);
+        return { account, ids: runs.map((run) => run.id) };
+      }),
+    );
+    const allIds = submissions.flatMap(({ ids }) => ids);
+    expect(new Set(allIds).size).toBe(32);
+    expect(await queue.getWaitingCount()).toBe(before + 32);
+    const databaseIds = allIds.map(databaseRunId);
+    const providerJobs = await prisma.providerJob.findMany({
+      where: { runId: { in: databaseIds } },
+      select: { runId: true },
+    });
+    expect(providerJobs.map(({ runId }) => runId).sort()).toEqual([...databaseIds].sort());
+    for (const { account, ids } of submissions) {
+      const { userId, projectId, credentialId } = account;
+      expect(
+        await prisma.executionAuthorization.count({
+          where: { userId, projectId, runId: { in: ids } },
+        }),
+      ).toBe(ids.length);
+      const jobs = await Promise.all(ids.map((id) => queue.getJob(id)));
+      for (const job of jobs) {
+        expect(job?.data).toMatchObject({
+          userId,
+          snapshot: { projectId, executionBindings: { target: { credentialId } } },
+        });
+      }
+      const details = await service.getProjectRunChanges(projectId, databaseIds);
+      expect(details.flatMap((run) => (run ? [run.id] : []))).toEqual(ids);
+    }
+  });
+
+  it('SSE 用数据库 ID 批读时保留外部身份、项目隔离和已离队结果', async () => {
+    const runs = await Promise.all(
+      Array.from({ length: 16 }, (_, index) =>
+        service.create(executionSnapshot(), { userId, idempotencyKey: `sse-detail-${index}` }),
+      ),
+    );
+    const ids = runs.map(({ id }) => databaseRunId(id));
+    const first = runs[0]!;
+    const job = await queue.getJob(first.id);
+    expect(job).toBeDefined();
+    await job!.remove();
+    await prisma.run.update({ where: { id: ids[0] }, data: { status: 'CANCELLED' } });
+    const details = await service.getProjectRunChanges(projectId, ids);
+    expect(details.map((run) => run?.id)).toEqual(runs.map((run) => run.id));
+    expect(details[0]?.status).toBe('cancelled');
+    expect(details.slice(1).every((run) => run?.status === 'queued')).toBe(true);
+    expect(await service.getProjectRunChanges(randomUUID(), ids)).toEqual(ids.map(() => undefined));
+  });
+
+  it('Prisma 单连接也能同一事务读取状态并及时派发，重复扫描保留原 Job', async () => {
+    const scopedUrl = new URL(databaseUrl!);
+    scopedUrl.searchParams.set('schema', schemaName);
+    scopedUrl.searchParams.set('connection_limit', '1');
+    scopedUrl.searchParams.set('pool_timeout', '1');
+    const singlePrisma = new PrismaClient({ datasources: { db: { url: scopedUrl.toString() } } });
+    const connection = redisConnectionFromUrl(redisUrl!);
+    const singleQueueName = `${queueName}-single-connection`;
+    const singleQueue = new Queue(singleQueueName, { connection });
+    singleConnectionQueue = singleQueue;
+    const singleService = new BullMqRunService({
+      execution: new PrismaExecutionService(singlePrisma),
+      connection,
+      queueName: singleQueueName,
+      providerName: 'newapi',
+      persistence: new PrismaRunPersistence(singlePrisma),
+    });
+    try {
+      const request = { userId, idempotencyKey: 'single-connection-submission' };
+      const accepted = await singleService.create(executionSnapshot(), request);
+      expect(accepted.status).toBe('queued');
+      expect((await singleQueue.getJob(accepted.id))?.data).toMatchObject({
+        runId: accepted.id,
+        cancelRequested: false,
+      });
+      const acceptedOutbox = await singlePrisma.runOutbox.findUniqueOrThrow({
+        where: { runId: accepted.id },
+      });
+      expect(acceptedOutbox).toMatchObject({
+        publishedAt: expect.any(Date),
+        attempts: 1,
+        lastError: null,
+      });
+      expect((await singleService.create(executionSnapshot(), request)).id).toBe(accepted.id);
+      await singleService.dispatchOutbox();
+      await singleService.dispatchOutbox();
+      expect(await singleQueue.getWaitingCount()).toBe(1);
+      expect(
+        await singlePrisma.runOutbox.findUniqueOrThrow({ where: { runId: accepted.id } }),
+      ).toEqual(acceptedOutbox);
+    } finally {
+      await Promise.all([singleService.close(), singlePrisma.$disconnect()]);
+    }
   });
 
   it('拒绝缺少逐节点执行授权的 New API 新任务，且不写 outbox 或队列', async () => {
@@ -386,7 +565,8 @@ integrationDescribe('中性执行授权与 outbox（隔离 PostgreSQL + Redis）
     },
   );
 
-  function executionSnapshot(): RunSnapshot {
+  function executionSnapshot(account = owner): RunSnapshot {
+    const { projectId, credentialId } = account;
     return {
       projectId,
       canvasRevision: 1,
@@ -413,7 +593,7 @@ integrationDescribe('中性执行授权与 outbox（隔离 PostgreSQL + Redis）
         target: {
           credentialId,
           credentialVersion: 1,
-          newApi: authority(),
+          newApi: authority(account.userId),
         },
       },
       executionBindings: {
@@ -423,19 +603,19 @@ integrationDescribe('中性执行授权与 outbox（隔离 PostgreSQL + Redis）
           modelAlias: 'model-1',
           mediaType: 'text',
           contract: 'newapi-chat-v1',
-          authority: authority(),
+          authority: authority(account.userId),
         },
       },
     };
   }
 
-  function authority() {
+  function authority(accountId: string) {
     return {
       issuer: 'https://newapi.example',
-      externalUserId: 'upstream-user',
+      externalUserId: accountId,
       instanceId: 'canvas-instance',
-      grantId: 'grant-1',
-      tokenId: 'token-1',
+      grantId: `grant-${accountId}`,
+      tokenId: `token-${accountId}`,
       credentialRevision: 'credential-1',
       group: 'default',
       permissionRevision: 'revision-1',

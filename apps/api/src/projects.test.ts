@@ -3,8 +3,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
+import type { CanvasNode } from '@multimodal-canvas/domain';
 
-import { FileProjectStore, MemoryProjectStore, PrismaProjectStore } from './projects';
+import {
+  deepJsonEqual,
+  FileProjectStore,
+  MemoryProjectStore,
+  PrismaProjectStore,
+  type CanvasNodeChangeCounts,
+} from './projects';
 
 /** 不含成员的区域组，避免持久化兼容性测试依赖生成或资产数据。 */
 const storedGroups = [
@@ -777,5 +784,315 @@ describe('getCanvasRevision', () => {
       'update_node:node_move',
       'create_edges:edge_new',
     ]);
+  });
+
+  it.each(['commit', 'rollback'] as const)(
+    '仅统计变更的原有节点，并在事务完成后回填计数（%s）',
+    async (outcome) => {
+      const emptyCounts: CanvasNodeChangeCounts = {
+        updated: 0,
+        moved: 0,
+        resized: 0,
+        removedStale: 0,
+        parametersPresenceChanged: 0,
+      };
+      const nodeChanges = { ...emptyCounts };
+      const node = (
+        id: string,
+        data: Partial<CanvasNode['data']> = {},
+        dimensions: Pick<CanvasNode, 'height' | 'width'> = {},
+      ): CanvasNode => ({
+        id,
+        type: 'text',
+        position: { x: 0, y: 0 },
+        data: { label: id, mediaType: 'text', mode: 'generate', ...data },
+        ...dimensions,
+      });
+      const stable = node('unchanged', { stale: true, parameters: {} }, { width: 320 });
+      const priorNodes = [
+        stable,
+        node('overlap', { stale: true }, { width: 320, height: 180 }),
+        node('cleanup', { stale: false, parameters: {} }),
+        node('content', { stale: true, parameters: { quality: 'draft' } }),
+        node('resize', {}, { height: 180 }),
+        node('deleted', { stale: true, parameters: {} }, { height: 180 }),
+      ];
+      const nextNodes = [
+        stable,
+        { ...node('overlap', { parameters: {} }, { width: 360 }), position: { x: 12, y: 0 } },
+        node('cleanup', { stale: undefined }),
+        node('content', { stale: false, parameters: { quality: 'final' } }),
+        node('resize', {}, { height: 200 }),
+        node('added', { stale: true, parameters: {} }, { width: 360 }),
+      ];
+      const transaction = {
+        project: { update: vi.fn() },
+        canvas: {
+          findUnique: vi.fn().mockResolvedValue({ id: 'canvas-1', revision: 1, groups: [] }),
+          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        },
+        canvasNode: {
+          findMany: vi.fn().mockResolvedValue(
+            priorNodes.map(({ id, position, data, width, height }) => ({
+              id,
+              type: 'TEXT',
+              mode: 'GENERATE',
+              label: data.label,
+              positionX: position.x,
+              positionY: position.y,
+              assetId: null,
+              contentUrl: null,
+              data: { ...data, __canvasWidth: width, __canvasHeight: height },
+            })),
+          ),
+          update: vi.fn(async (_args: { where: { id: string } }) => ({})),
+          deleteMany: vi.fn(),
+          createMany: vi.fn(),
+        },
+        canvasEdge: { findMany: vi.fn().mockResolvedValue([]), update: vi.fn() },
+      };
+      const store = new PrismaProjectStore({
+        $transaction: async (callback: (client: typeof transaction) => Promise<unknown>) => {
+          const result = await callback(transaction);
+          expect(nodeChanges).toEqual(emptyCounts);
+          if (outcome === 'rollback') throw new Error('synthetic commit failure');
+          return result;
+        },
+      } as never);
+
+      const save = store.updateCanvas(
+        'project-1',
+        { revision: 1, nodes: nextNodes, edges: [] },
+        {},
+        undefined,
+        { assetValidation: 'changed', nodeChanges },
+      );
+      if (outcome === 'rollback') {
+        await expect(save).rejects.toThrow('synthetic commit failure');
+        expect(nodeChanges).toEqual(emptyCounts);
+      } else {
+        await expect(save).resolves.toMatchObject({ revision: 2 });
+        expect(nodeChanges).toEqual({
+          updated: 4,
+          moved: 1,
+          resized: 2,
+          removedStale: 2,
+          parametersPresenceChanged: 2,
+        });
+      }
+      expect(transaction.canvasNode.findMany).toHaveBeenCalledOnce();
+      expect(transaction.canvasNode.update.mock.calls.map(([args]) => args.where.id)).toEqual([
+        'overlap',
+        'cleanup',
+        'content',
+        'resize',
+      ]);
+    },
+  );
+
+  it('deepJsonEqual 保持键序无关、忽略 undefined、数组顺序敏感的深度比较', () => {
+    expect(
+      deepJsonEqual(
+        { a: 1, b: { y: 2, x: [1, 2] }, c: undefined },
+        { b: { x: [1, 2], y: 2 }, a: 1 },
+      ),
+    ).toBe(true);
+    expect(deepJsonEqual({ a: [1, 2] }, { a: [2, 1] })).toBe(false);
+    expect(deepJsonEqual({ a: 1, b: null }, { a: 1 })).toBe(false);
+    expect(deepJsonEqual({ a: 1 }, { a: 1, b: 2 })).toBe(false);
+    expect(deepJsonEqual(null, {})).toBe(false);
+    expect(deepJsonEqual([], {})).toBe(false);
+  });
+
+  it('多节点和多边更新优先走单条参数化 $executeRaw 批量 SQL，并设置 15s 事务超时', async () => {
+    const projectId = '22222222-2222-4222-8222-222222222222';
+    const canvasId = '33333333-3333-4333-8333-333333333333';
+    const $executeRaw = vi.fn(async () => 2);
+    const nodeUpdate = vi.fn();
+    const edgeUpdate = vi.fn();
+    let txOptions: unknown;
+    const transaction = {
+      $executeRaw,
+      project: { update: vi.fn(async () => ({})) },
+      canvas: {
+        findUnique: vi.fn(async () => ({ id: canvasId, revision: 1, groups: [] })),
+        updateMany: vi.fn(async () => ({ count: 1 })),
+      },
+      asset: { findMany: vi.fn(async () => []) },
+      canvasNode: {
+        findMany: vi.fn(async () => [
+          {
+            id: 'n1',
+            type: 'TEXT',
+            mode: 'GENERATE',
+            label: 'old-1',
+            positionX: 0,
+            positionY: 0,
+            assetId: null,
+            contentUrl: null,
+            data: { label: 'old-1', mediaType: 'text', mode: 'generate' },
+          },
+          {
+            id: 'n2',
+            type: 'TEXT',
+            mode: 'GENERATE',
+            label: 'old-2',
+            positionX: 10,
+            positionY: 10,
+            assetId: null,
+            contentUrl: null,
+            data: { label: 'old-2', mediaType: 'text', mode: 'generate' },
+          },
+        ]),
+        deleteMany: vi.fn(),
+        createMany: vi.fn(),
+        update: nodeUpdate,
+      },
+      canvasEdge: {
+        findMany: vi.fn(async () => [
+          {
+            id: 'e1',
+            sourceNodeId: 'n1',
+            sourceHandle: 'out',
+            targetNodeId: 'n2',
+            targetHandle: 'in',
+            sortOrder: 0,
+          },
+          {
+            id: 'e2',
+            sourceNodeId: 'n1',
+            sourceHandle: 'out',
+            targetNodeId: 'n2',
+            targetHandle: 'in',
+            sortOrder: 1,
+          },
+        ]),
+        deleteMany: vi.fn(),
+        createMany: vi.fn(),
+        update: edgeUpdate,
+      },
+    };
+    const store = new PrismaProjectStore({
+      $transaction: async (
+        callback: (client: typeof transaction) => unknown,
+        options?: unknown,
+      ) => {
+        txOptions = options;
+        return callback(transaction);
+      },
+    } as never);
+
+    await store.updateCanvas(
+      projectId,
+      {
+        revision: 1,
+        groups: [],
+        nodes: [
+          {
+            id: 'n1',
+            type: 'text',
+            position: { x: 100, y: 0 },
+            data: { label: 'new-1', mediaType: 'text', mode: 'generate' },
+          },
+          {
+            id: 'n2',
+            type: 'text',
+            position: { x: 200, y: 0 },
+            data: { label: 'new-2', mediaType: 'text', mode: 'generate' },
+          },
+        ],
+        edges: [
+          {
+            id: 'e1',
+            sourceNodeId: 'n1',
+            sourceHandle: 'out',
+            targetNodeId: 'n2',
+            targetHandle: 'in',
+            order: 1,
+          },
+          {
+            id: 'e2',
+            sourceNodeId: 'n1',
+            sourceHandle: 'out',
+            targetNodeId: 'n2',
+            targetHandle: 'in',
+            order: 2,
+          },
+        ],
+      },
+      {},
+      undefined,
+      { assetValidation: 'changed' },
+    );
+
+    expect(txOptions).toEqual({ maxWait: 5_000, timeout: 15_000 });
+    expect($executeRaw).toHaveBeenCalledTimes(2);
+    expect(nodeUpdate).not.toHaveBeenCalled();
+    expect(edgeUpdate).not.toHaveBeenCalled();
+  });
+
+  it('仅单节点变更时仍走单条 canvasNode.update，避免不必要的批量 SQL', async () => {
+    const $executeRaw = vi.fn();
+    const nodeUpdate = vi.fn(async () => ({}));
+    const transaction = {
+      $executeRaw,
+      project: { update: vi.fn(async () => ({})) },
+      canvas: {
+        findUnique: vi.fn(async () => ({ id: 'canvas-1', revision: 1, groups: [] })),
+        updateMany: vi.fn(async () => ({ count: 1 })),
+      },
+      asset: { findMany: vi.fn(async () => []) },
+      canvasNode: {
+        findMany: vi.fn(async () => [
+          {
+            id: 'n1',
+            type: 'TEXT',
+            mode: 'GENERATE',
+            label: 'old-1',
+            positionX: 0,
+            positionY: 0,
+            assetId: null,
+            contentUrl: null,
+            data: { label: 'old-1', mediaType: 'text', mode: 'generate' },
+          },
+        ]),
+        deleteMany: vi.fn(),
+        createMany: vi.fn(),
+        update: nodeUpdate,
+      },
+      canvasEdge: {
+        findMany: vi.fn(async () => []),
+        deleteMany: vi.fn(),
+        createMany: vi.fn(),
+        update: vi.fn(),
+      },
+    };
+    const store = new PrismaProjectStore({
+      $transaction: async (callback: (client: typeof transaction) => unknown) =>
+        callback(transaction),
+    } as never);
+
+    await store.updateCanvas(
+      'project-1',
+      {
+        revision: 1,
+        groups: [],
+        nodes: [
+          {
+            id: 'n1',
+            type: 'text',
+            position: { x: 50, y: 0 },
+            data: { label: 'old-1', mediaType: 'text', mode: 'generate' },
+          },
+        ],
+        edges: [],
+      },
+      {},
+      undefined,
+      { assetValidation: 'changed' },
+    );
+
+    expect($executeRaw).not.toHaveBeenCalled();
+    expect(nodeUpdate).toHaveBeenCalledTimes(1);
   });
 });

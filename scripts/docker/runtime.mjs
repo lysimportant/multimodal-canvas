@@ -1,6 +1,7 @@
 /** Docker 生产环境加载与依赖等待；不读取仓库环境文件，也不输出连接串或密钥。 */
-import { readFile } from 'node:fs/promises';
+import { access, constants, readFile, stat } from 'node:fs/promises';
 import { connect } from 'node:net';
+import { isAbsolute } from 'node:path';
 import { connect as connectTls } from 'node:tls';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -12,6 +13,21 @@ function configurationError(variable) {
   const error = new Error(`Invalid or missing runtime configuration: ${variable}`);
   error.code = `INVALID_RUNTIME_${variable}`;
   return error;
+}
+
+/** 在 Worker 领取任务前检查显式挂载的暂存目录，不创建目录或回退到内存盘。 */
+export async function checkWorkerArchiveDirectory(service, environment) {
+  if (service !== 'worker' || environment.RESULT_ASSET_ARCHIVE_DIR === undefined) return;
+  const directory = environment.RESULT_ASSET_ARCHIVE_DIR.trim();
+  try {
+    if (isAbsolute(directory) && (await stat(directory)).isDirectory()) {
+      await access(directory, constants.W_OK | constants.X_OK);
+      return;
+    }
+  } catch {
+    // 统一报告字段名，不在启动日志中输出路径。
+  }
+  throw configurationError('RESULT_ASSET_ARCHIVE_DIR');
 }
 
 /** 使用已有的香港 OSS 或 Cloudflare R2 私有桶和 S3 兼容 API，运行时不创建桶。 */

@@ -147,6 +147,34 @@
   --assistant-flow-duration: 760ms;
 }
 
+.canvas-assistant-ball::before {
+  content: '';
+  position: absolute;
+  inset: -4px;
+  border-radius: 999px;
+  padding: 2.5px;
+  background: conic-gradient(
+    from 0deg,
+    transparent 0deg 145deg,
+    color-mix(in srgb, var(--mc-accent, #18794e) 55%, #f6d38b) 210deg,
+    #f6d38b 255deg,
+    #fff7df 295deg,
+    color-mix(in srgb, var(--mc-accent, #18794e) 35%, transparent) 330deg,
+    transparent 360deg
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+  animation: canvas-assistant-ball-orbit 3.2s linear infinite;
+  will-change: transform;
+}
+
 .canvas-assistant-ball::after {
   content: '';
   position: absolute;
@@ -334,6 +362,22 @@
 
 .canvas-assistant-panel.is-maximized {
   inset: 16px;
+}
+
+.canvas-assistant-panel.is-standalone {
+  position: relative;
+  inset: auto;
+  z-index: auto;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.canvas-assistant-panel.is-standalone > .canvas-assistant-header {
+  display: none;
 }
 
 .canvas-assistant-panel.is-sidebar {
@@ -566,22 +610,26 @@
 
 .canvas-assistant-sidebar-resizer {
   position: absolute;
-  left: -3px;
+  z-index: 1;
+  left: 0;
   top: 0;
   bottom: 0;
   width: 6px;
   cursor: ew-resize;
+  touch-action: none;
 }
 
-.canvas-assistant-sidebar-resizer:hover::after {
+.canvas-assistant-sidebar-resizer:hover::after,
+.canvas-assistant-sidebar-resizer:active::after {
   content: '';
   position: absolute;
-  left: 2px;
+  left: 0;
   top: 0;
   bottom: 0;
   width: 2px;
   background: var(--mc-accent, #18794e);
   opacity: 0.45;
+  pointer-events: none;
 }
 
 @keyframes canvas-assistant-spin {
@@ -646,8 +694,18 @@
   }
 }
 
+@keyframes canvas-assistant-ball-orbit {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .canvas-assistant-ball,
+  .canvas-assistant-ball::before,
   .canvas-assistant-ball::after,
   .canvas-assistant-ball-flow,
   .canvas-assistant-ball-flow::before,

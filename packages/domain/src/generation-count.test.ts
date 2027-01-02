@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 
 import {
   DEFAULT_GENERATION_COUNT,
-  GENERATION_COUNT_MAX,
   getNodeGenerationCount,
   isValidGenerationCount,
   nodeDataSchema,
@@ -18,13 +17,16 @@ describe('节点生成数量', () => {
     expect(getNodeGenerationCount(data)).toBe(DEFAULT_GENERATION_COUNT);
   });
 
-  it.each([1, 2, 3, GENERATION_COUNT_MAX])('保存整数数量 %s，且不进入媒体参数', (count) => {
-    const data = nodeDataSchema.parse({ ...node, generationCount: count });
-    expect(getNodeGenerationCount(data)).toBe(count);
-    expect(data).not.toHaveProperty('parameters');
-  });
+  it.each([1, 2, 3, 21, 100, Number.MAX_SAFE_INTEGER])(
+    '保存正安全整数数量 %s，且不进入媒体参数',
+    (count) => {
+      const data = nodeDataSchema.parse({ ...node, generationCount: count });
+      expect(getNodeGenerationCount(data)).toBe(count);
+      expect(data).not.toHaveProperty('parameters');
+    },
+  );
 
-  it.each([0, -1, 1.5, GENERATION_COUNT_MAX + 1, Infinity, NaN, '3', null])(
+  it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, Infinity, NaN, '3', null])(
     '拒绝非法数量 %s，不静默截断成有效任务',
     (count) => {
       expect(isValidGenerationCount(count)).toBe(false);
@@ -37,7 +39,7 @@ describe('节点生成数量', () => {
     const legacy = nodeDataSchema.parse(node);
     expect(legacy).not.toHaveProperty('generationBatch');
     expect(legacy).not.toHaveProperty('generationBatchExpanded');
-    const generationBatch = { id: 'batch-1', rootNodeId: 'node-1', index: 0 };
+    const generationBatch = { id: 'batch-1', rootNodeId: 'node-1', index: 99 };
     const data = nodeDataSchema.parse({
       ...node,
       generationBatch,
@@ -54,6 +56,7 @@ describe('节点生成数量', () => {
     { id: 'batch-1', rootNodeId: '', index: 0 },
     { id: 'batch-1', rootNodeId: 'node-1', index: -1 },
     { id: 'batch-1', rootNodeId: 'node-1', index: 0.5 },
+    { id: 'batch-1', rootNodeId: 'node-1', index: Number.MAX_SAFE_INTEGER + 1 },
   ])('拒绝非法批量展示字段 %j', (generationBatch) => {
     expect(nodeDataSchema.safeParse({ ...node, generationBatch }).success).toBe(false);
   });

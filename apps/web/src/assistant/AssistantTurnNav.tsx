@@ -1,246 +1,277 @@
-import { ChevronLeft, ChevronRight, ChevronsDownUp, ChevronsUpDown, List } from 'lucide-react';
+import { ChevronsDownUp, ChevronsUpDown, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { createPortal } from 'react-dom';
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { KeyboardEvent } from 'react';
 import type { AssistantMessageRecord } from './assistant-storage';
 import './assistant-turn-nav.css';
 
 type AssistantTurnNavProps = {
   messages: readonly AssistantMessageRecord[];
   currentId?: string;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
   onJump: (id: string) => void;
   collapsed: boolean;
   onToggleAll: () => void;
+  variant?: 'assistant' | 'canvas-sidebar';
+  railCollapsed?: boolean;
+  onToggleRail?: () => void;
 };
 
-function questionPosition(messages: readonly AssistantMessageRecord[], currentId?: string) {
-  let total = 0;
-  let position = 0;
-  let previous: string | undefined;
-  let next: string | undefined;
-  let last: string | undefined;
-  let penultimate: string | undefined;
-  for (const message of messages) {
-    if (message.role !== 'user') continue;
-    total += 1;
-    if (message.id === currentId) {
-      position = total;
-      previous = last;
-    } else if (position && next === undefined) {
-      next = message.id;
-    }
-    penultimate = last;
-    last = message.id;
-  }
-  return position
-    ? { total, position, previous, next, current: currentId }
-    : { total, position: total, previous: penultimate, next: undefined, current: last };
+const MAX_VISIBLE_QUESTION_ANCHORS = 12;
+const TOOLTIP_CLOSE_DELAY_MS = 120;
+const TOOLTIP_VIEWPORT_GUTTER = 8;
+const TOOLTIP_ANCHOR_GAP = 8;
+const TOOLTIP_MAX_WIDTH = 360;
+
+type ActiveTooltip = {
+  id: string;
+  anchor: HTMLButtonElement;
+  left?: number;
+  right?: number;
+  top: number;
+  maxWidth: number;
+};
+
+function measureTooltipPosition(anchor: HTMLButtonElement, tooltipHeight = 0) {
+  const anchorBounds = anchor.getBoundingClientRect();
+  const viewportWidth = document.documentElement.clientWidth || window.innerWidth;
+  const rightStart = anchorBounds.right + TOOLTIP_ANCHOR_GAP;
+  const leftEnd = anchorBounds.left - TOOLTIP_ANCHOR_GAP;
+  const rightAvailable = Math.min(
+    TOOLTIP_MAX_WIDTH,
+    viewportWidth - rightStart - TOOLTIP_VIEWPORT_GUTTER,
+  );
+  const leftAvailable = Math.min(TOOLTIP_MAX_WIDTH, leftEnd - TOOLTIP_VIEWPORT_GUTTER);
+  const showOnRight = rightAvailable >= leftAvailable;
+  const top = Math.min(
+    Math.max(
+      TOOLTIP_VIEWPORT_GUTTER,
+      anchorBounds.top + anchorBounds.height / 2 - tooltipHeight / 2,
+    ),
+    Math.max(TOOLTIP_VIEWPORT_GUTTER, window.innerHeight - tooltipHeight - TOOLTIP_VIEWPORT_GUTTER),
+  );
+
+  return {
+    left: showOnRight ? rightStart : undefined,
+    right: showOnRight ? undefined : viewportWidth - leftEnd,
+    top,
+    maxWidth: Math.max(1, showOnRight ? rightAvailable : leftAvailable),
+  };
 }
 
-type QuestionDirectoryProps = {
-  id: string;
-  messages: readonly AssistantMessageRecord[];
-  currentId?: string;
-  onChoose: (id: string) => void;
-  onClose: () => void;
-};
-
-function QuestionDirectory({ id, messages, currentId, onChoose, onClose }: QuestionDirectoryProps) {
-  const [query, setQuery] = useState('');
-  const searchRef = useRef<HTMLInputElement>(null);
-  const listRef = useRef<HTMLOListElement>(null);
+export function AssistantTurnNav({
+  messages,
+  currentId,
+  onJump,
+  collapsed,
+  onToggleAll,
+  variant = 'assistant',
+  railCollapsed = false,
+  onToggleRail,
+}: AssistantTurnNavProps) {
+  const railRef = useRef<HTMLElement>(null);
+  const tooltipRef = useRef<HTMLDivElement>(null);
+  const anchorRefs = useRef(new Map<string, HTMLButtonElement>());
+  const interactionRef = useRef<{ hoveredId: string | null; focusedId: string | null }>({
+    hoveredId: null,
+    focusedId: null,
+  });
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [tooltip, setTooltip] = useState<ActiveTooltip | null>(null);
+  const tooltipId = useId();
   const questions = useMemo(() => {
     let number = 0;
     return messages.flatMap((message) => {
       if (message.role !== 'user') return [];
       number += 1;
       const text = message.content.replace(/\s+/g, ' ').trim();
-      return [{ id: message.id, number, text, searchText: text.toLowerCase() }];
+      return [{ id: message.id, number, text }];
     });
   }, [messages]);
-  const needle = query.replace(/\s+/g, ' ').trim().toLowerCase();
-  const visible = needle
-    ? questions.filter(({ searchText }) => searchText.includes(needle))
-    : questions;
+  const visibleQuestions = questions.slice(-MAX_VISIBLE_QUESTION_ANCHORS);
+  const activeId = visibleQuestions.some((question) => question.id === currentId)
+    ? currentId
+    : visibleQuestions.at(-1)?.id;
 
   useLayoutEffect(() => {
-    searchRef.current?.focus({ preventScroll: true });
-  }, []);
-
-  function handleKeys(event: KeyboardEvent<HTMLElement>) {
-    if (event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      onClose();
-      return;
+    const rail = railRef.current;
+    const active = rail?.querySelector<HTMLButtonElement>('[aria-current="location"]');
+    if (!rail || !active) return;
+    const railBounds = rail.getBoundingClientRect();
+    const activeBounds = active.getBoundingClientRect();
+    if (activeBounds.top < railBounds.top) {
+      rail.scrollTop -= railBounds.top - activeBounds.top;
+    } else if (activeBounds.bottom > railBounds.bottom) {
+      rail.scrollTop += activeBounds.bottom - railBounds.bottom;
     }
+  }, [activeId, questions.length]);
 
-    const inSearch = event.target === searchRef.current;
-    if (inSearch && event.key === 'Enter' && visible.length > 0) {
-      event.preventDefault();
-      onChoose(visible[0].id);
-      return;
-    }
-    if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
-    if (inSearch && (event.key === 'Home' || event.key === 'End')) return;
-    const rows = Array.from(listRef.current?.querySelectorAll('button') ?? []);
-    if (!rows.length) return;
-    const index = rows.findIndex((row) => row === event.target);
-    if (!inSearch && index < 0) return;
+  useEffect(
+    () => () => {
+      if (closeTimerRef.current !== null) clearTimeout(closeTimerRef.current);
+    },
+    [],
+  );
 
-    event.preventDefault();
-    if (event.key === 'ArrowUp' && index === 0) {
-      searchRef.current?.focus();
-      return;
+  useLayoutEffect(() => {
+    if (!tooltip) return;
+
+    const updatePosition = () => {
+      if (!tooltip.anchor.isConnected) {
+        setTooltip((current) => (current?.id === tooltip.id ? null : current));
+        return;
+      }
+
+      const measured = measureTooltipPosition(
+        tooltip.anchor,
+        tooltipRef.current?.getBoundingClientRect().height,
+      );
+
+      setTooltip((current) => {
+        if (
+          current?.id !== tooltip.id ||
+          (current.left === measured.left &&
+            current.right === measured.right &&
+            current.top === measured.top &&
+            current.maxWidth === measured.maxWidth)
+        ) {
+          return current;
+        }
+        return { ...current, ...measured };
+      });
+    };
+
+    updatePosition();
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', updatePosition, true);
+    return () => {
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', updatePosition, true);
+    };
+  }, [tooltip?.id, tooltip?.maxWidth]);
+
+  function clearCloseTimer() {
+    if (closeTimerRef.current !== null) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
     }
-    let next = 0;
-    if (event.key === 'End' || (inSearch && event.key === 'ArrowUp')) next = rows.length - 1;
-    else if (event.key === 'ArrowDown') next = Math.min(index + 1, rows.length - 1);
-    else if (event.key === 'ArrowUp') next = index - 1;
-    rows[next].focus();
   }
 
-  return (
-    <section
-      id={id}
-      className="assistant-turn-directory"
-      role="dialog"
-      aria-label="提问目录"
-      onKeyDown={handleKeys}
-    >
-      <input
-        ref={searchRef}
-        type="search"
-        className="canvas-assistant-search-input"
-        aria-label="搜索提问"
-        placeholder="搜索提问"
-        value={query}
-        onChange={(event) => setQuery(event.target.value)}
-      />
-      {visible.length ? (
-        <ol ref={listRef} className="assistant-turn-directory-list">
-          {visible.map(({ id: questionId, number, text }) => (
-            <li key={questionId}>
-              <button
-                type="button"
-                className="assistant-turn-directory-item"
-                aria-current={questionId === currentId ? 'true' : undefined}
-                onClick={() => onChoose(questionId)}
-              >
-                <span className="assistant-turn-number">{number}</span>
-                <span className="assistant-turn-preview">{text || '空提问'}</span>
-              </button>
-            </li>
-          ))}
-        </ol>
-      ) : (
-        <p className="assistant-turn-empty" role="status">
-          没有匹配的提问
-        </p>
-      )}
-    </section>
-  );
-}
+  function scheduleTooltipClose(id: string) {
+    clearCloseTimer();
+    closeTimerRef.current = setTimeout(() => {
+      closeTimerRef.current = null;
+      const { hoveredId, focusedId } = interactionRef.current;
+      if (hoveredId === id || focusedId === id) return;
 
-export function AssistantTurnNav({
-  messages,
-  currentId,
-  open,
-  onOpenChange,
-  onJump,
-  collapsed,
-  onToggleAll,
-}: AssistantTurnNavProps) {
-  const navigation = useMemo(() => questionPosition(messages, currentId), [messages, currentId]);
-  const directoryId = useId();
-  const navRef = useRef<HTMLElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const restoreFocus = useRef(false);
-  const directoryOpen = open && navigation.total > 0;
-
-  useLayoutEffect(() => {
-    if (directoryOpen) {
-      restoreFocus.current = true;
-    } else if (restoreFocus.current) {
-      triggerRef.current?.focus({ preventScroll: true });
-      restoreFocus.current = false;
-    }
-  }, [directoryOpen]);
-
-  useEffect(() => {
-    if (!directoryOpen) return;
-    function closeOutside(event: PointerEvent) {
-      if (event.target instanceof Node && !navRef.current?.contains(event.target)) {
-        restoreFocus.current = false;
-        onOpenChange(false);
-      }
-    }
-    document.addEventListener('pointerdown', closeOutside);
-    return () => document.removeEventListener('pointerdown', closeOutside);
-  }, [directoryOpen, onOpenChange]);
-
-  if (!navigation.total) return null;
-
-  const collapseLabel = collapsed ? '展开全部汇报' : '收起全部汇报';
-  const ToggleIcon = collapsed ? ChevronsUpDown : ChevronsDownUp;
-  return (
-    <nav
-      ref={navRef}
-      className="assistant-turn-nav"
-      aria-label="提问导航"
-      onBlur={(event) => {
-        if (
-          directoryOpen &&
-          restoreFocus.current &&
-          event.relatedTarget &&
-          !event.currentTarget.contains(event.relatedTarget)
-        ) {
-          restoreFocus.current = false;
-          onOpenChange(false);
+      if (focusedId) {
+        const focusedAnchor = anchorRefs.current.get(focusedId);
+        if (focusedAnchor) {
+          setTooltip({
+            id: focusedId,
+            anchor: focusedAnchor,
+            ...measureTooltipPosition(focusedAnchor),
+          });
+          return;
         }
-      }}
+      }
+
+      setTooltip((current) => (current?.id === id ? null : current));
+    }, TOOLTIP_CLOSE_DELAY_MS);
+  }
+
+  function showTooltip(id: string, anchor: HTMLButtonElement) {
+    clearCloseTimer();
+    setTooltip({
+      id,
+      anchor,
+      ...measureTooltipPosition(anchor),
+    });
+  }
+
+  function handleAnchorEnter(id: string, anchor: HTMLButtonElement) {
+    interactionRef.current.hoveredId = id;
+    showTooltip(id, anchor);
+  }
+
+  function handleAnchorLeave(id: string) {
+    if (interactionRef.current.hoveredId === id) interactionRef.current.hoveredId = null;
+    scheduleTooltipClose(id);
+  }
+
+  function handleAnchorFocus(id: string, anchor: HTMLButtonElement) {
+    interactionRef.current.focusedId = id;
+    showTooltip(id, anchor);
+  }
+
+  function handleAnchorBlur(id: string) {
+    if (interactionRef.current.focusedId === id) interactionRef.current.focusedId = null;
+    scheduleTooltipClose(id);
+  }
+
+  if (visibleQuestions.length === 0 && variant !== 'canvas-sidebar') return null;
+
+  const tooltipQuestion = tooltip
+    ? questions.find((question) => question.id === tooltip.id)
+    : undefined;
+  const tooltipLabel = tooltipQuestion
+    ? `\u7b2c ${tooltipQuestion.number} \u95ee${tooltipQuestion.text ? `\uff1a${tooltipQuestion.text}` : '\uff1a\u7a7a\u63d0\u95ee'}`
+    : '';
+
+  const collapseLabel = collapsed
+    ? '\u5c55\u5f00\u5168\u90e8\u6c47\u62a5'
+    : '\u6536\u8d77\u5168\u90e8\u6c47\u62a5';
+  const ToggleIcon = collapsed ? ChevronsUpDown : ChevronsDownUp;
+  const railToggleLabel = railCollapsed
+    ? '\u5c55\u5f00\u5bf9\u8bdd\u951a\u70b9'
+    : '\u6536\u8d77\u5bf9\u8bdd\u951a\u70b9';
+  const RailToggleIcon = railCollapsed ? PanelLeftOpen : PanelLeftClose;
+  return (
+    <div
+      className={`assistant-turn-nav-layout${variant === 'canvas-sidebar' ? ' is-canvas-sidebar' : ''}${railCollapsed ? ' is-rail-collapsed' : ''}`}
     >
-      <div className="assistant-turn-nav-controls">
+      {variant === 'canvas-sidebar' && onToggleRail ? (
         <button
           type="button"
-          aria-label="上一问"
-          title="上一问"
-          disabled={!navigation.previous}
-          onClick={() => navigation.previous && onJump(navigation.previous)}
+          className="assistant-turn-rail-toggle"
+          aria-label={railToggleLabel}
+          title={railToggleLabel}
+          aria-expanded={!railCollapsed}
+          onClick={onToggleRail}
         >
-          <ChevronLeft size={16} aria-hidden="true" />
+          <RailToggleIcon size={16} aria-hidden="true" />
         </button>
-        <output
-          className="assistant-turn-position"
-          aria-live="off"
-          aria-label={`第 ${navigation.position} 问，共 ${navigation.total} 问`}
-        >
-          {navigation.position} / {navigation.total}
-        </output>
-        <button
-          type="button"
-          aria-label="下一问"
-          title="下一问"
-          disabled={!navigation.next}
-          onClick={() => navigation.next && onJump(navigation.next)}
-        >
-          <ChevronRight size={16} aria-hidden="true" />
-        </button>
-        <button
-          ref={triggerRef}
-          type="button"
-          aria-label="提问目录"
-          title="提问目录"
-          aria-haspopup="dialog"
-          aria-expanded={directoryOpen}
-          aria-controls={directoryOpen ? directoryId : undefined}
-          onClick={() => onOpenChange(!directoryOpen)}
-        >
-          <List size={14} aria-hidden="true" />
-          <span>提问目录</span>
-        </button>
+      ) : null}
+      {!railCollapsed && visibleQuestions.length > 0 ? (
+        <nav ref={railRef} className="assistant-turn-nav" aria-label={'\u63d0\u95ee\u951a\u70b9'}>
+          <ol className="assistant-turn-anchor-list">
+            {visibleQuestions.map(({ id, number, text }) => {
+              const label = `\u7b2c ${number} \u95ee${text ? `\uff1a${text}` : '\uff1a\u7a7a\u63d0\u95ee'}`;
+              return (
+                <li key={id}>
+                  <button
+                    ref={(anchor) => {
+                      if (anchor) anchorRefs.current.set(id, anchor);
+                      else anchorRefs.current.delete(id);
+                    }}
+                    type="button"
+                    className="assistant-turn-anchor"
+                    aria-label={label}
+                    aria-current={id === activeId ? 'location' : undefined}
+                    aria-describedby={tooltip?.id === id ? tooltipId : undefined}
+                    onMouseEnter={(event) => handleAnchorEnter(id, event.currentTarget)}
+                    onMouseLeave={() => handleAnchorLeave(id)}
+                    onFocus={(event) => handleAnchorFocus(id, event.currentTarget)}
+                    onBlur={() => handleAnchorBlur(id)}
+                    onClick={() => onJump(id)}
+                  >
+                    <span aria-hidden="true" />
+                  </button>
+                </li>
+              );
+            })}
+          </ol>
+        </nav>
+      ) : null}
+      {variant !== 'canvas-sidebar' ? (
         <button
           type="button"
           className="assistant-turn-toggle-all"
@@ -251,19 +282,37 @@ export function AssistantTurnNav({
           <ToggleIcon size={14} aria-hidden="true" />
           <span>{collapseLabel}</span>
         </button>
-      </div>
-      {directoryOpen && (
-        <QuestionDirectory
-          id={directoryId}
-          messages={messages}
-          currentId={navigation.current}
-          onClose={() => onOpenChange(false)}
-          onChoose={(id) => {
-            onOpenChange(false);
-            onJump(id);
-          }}
-        />
-      )}
-    </nav>
+      ) : null}
+      {tooltip &&
+        tooltipLabel &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={tooltipRef}
+            id={tooltipId}
+            className="assistant-turn-tooltip"
+            role="tooltip"
+            style={{
+              left: tooltip.left,
+              right: tooltip.right,
+              top: tooltip.top,
+              maxWidth: tooltip.maxWidth,
+            }}
+            onMouseEnter={() => {
+              interactionRef.current.hoveredId = tooltip.id;
+              clearCloseTimer();
+            }}
+            onMouseLeave={() => {
+              if (interactionRef.current.hoveredId === tooltip.id) {
+                interactionRef.current.hoveredId = null;
+              }
+              scheduleTooltipClose(tooltip.id);
+            }}
+          >
+            {tooltipLabel}
+          </div>,
+          document.body,
+        )}
+    </div>
   );
 }

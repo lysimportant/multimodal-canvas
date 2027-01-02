@@ -420,4 +420,144 @@ describe('FallbackRateLimiter', () => {
     const limiter = new FallbackRateLimiter({ consume: vi.fn() }, { consume: vi.fn() });
     await expect(limiter.close()).resolves.toBeUndefined();
   });
+
+  it.each(['fallback', 'closed'] as const)(
+    '%s 冷却到期后仅放行一个半开探测请求，探测成功后恢复并发访问',
+    async (failureMode) => {
+      let now = 0;
+      let resolveProbe!: (value: {
+        allowed: boolean;
+        limit: number;
+        remaining: number;
+        resetAt: number;
+        retryAfterSeconds: number;
+      }) => void;
+      const primary = {
+        consume: vi
+          .fn()
+          .mockRejectedValueOnce(new Error('unavailable'))
+          .mockImplementationOnce(
+            () =>
+              new Promise((resolve) => {
+                resolveProbe = resolve;
+              }),
+          )
+          .mockResolvedValue({
+            allowed: true,
+            limit: 2,
+            remaining: 1,
+            resetAt: 60_000,
+            retryAfterSeconds: 60,
+          }),
+      };
+      const fallback = new MemoryRateLimiter({ now: () => now });
+      const consumeFallback = vi.spyOn(fallback, 'consume');
+      const onPrimaryError = vi.fn();
+      const limiter = new FallbackRateLimiter(primary, fallback, {
+        failureMode,
+        failureCooldownMs: 3_000,
+        now: () => now,
+        onPrimaryError,
+      });
+
+      const initial = limiter.consume('client-a', { limit: 2, windowMs: 60_000 });
+      if (failureMode === 'closed') {
+        await expect(initial).rejects.toMatchObject({ retryAfterSeconds: 3 });
+      } else {
+        await expect(initial).resolves.toMatchObject({ allowed: true });
+      }
+      expect(primary.consume).toHaveBeenCalledTimes(1);
+
+      now = 3_000;
+      const probe = limiter.consume('client-a', { limit: 2, windowMs: 60_000 });
+      const concurrent = limiter.consume('client-b', { limit: 2, windowMs: 60_000 });
+      if (failureMode === 'closed') {
+        await expect(concurrent).rejects.toBeInstanceOf(RateLimitUnavailableError);
+        await expect(concurrent).rejects.toMatchObject({ retryAfterSeconds: 1 });
+      } else {
+        await expect(concurrent).resolves.toMatchObject({ allowed: true });
+      }
+      expect(primary.consume).toHaveBeenCalledTimes(2);
+      expect(consumeFallback).toHaveBeenCalledTimes(failureMode === 'closed' ? 0 : 2);
+
+      resolveProbe({
+        allowed: true,
+        limit: 2,
+        remaining: 1,
+        resetAt: 63_000,
+        retryAfterSeconds: 60,
+      });
+      await expect(probe).resolves.toMatchObject({ allowed: true });
+
+      const recovered = await Promise.all([
+        limiter.consume('client-c', { limit: 2, windowMs: 60_000 }),
+        limiter.consume('client-d', { limit: 2, windowMs: 60_000 }),
+      ]);
+      expect(recovered).toHaveLength(2);
+      expect(primary.consume).toHaveBeenCalledTimes(4);
+      expect(onPrimaryError).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(['fallback', 'closed'] as const)(
+    '%s 半开探测失败后重新进入冷却，并发请求不重复触发主限流或回调',
+    async (failureMode) => {
+      let now = 0;
+      let rejectProbe!: (reason?: unknown) => void;
+      const primary = {
+        consume: vi
+          .fn()
+          .mockRejectedValueOnce(new Error('first failure'))
+          .mockImplementationOnce(
+            () =>
+              new Promise((_resolve, reject) => {
+                rejectProbe = reject;
+              }),
+          ),
+      };
+      const fallback = new MemoryRateLimiter({ now: () => now });
+      const onPrimaryError = vi.fn();
+      const limiter = new FallbackRateLimiter(primary, fallback, {
+        failureMode,
+        failureCooldownMs: 3_000,
+        now: () => now,
+        onPrimaryError,
+      });
+
+      const initial = limiter.consume('client-a', { limit: 2, windowMs: 60_000 });
+      if (failureMode === 'closed') {
+        await expect(initial).rejects.toBeInstanceOf(RateLimitUnavailableError);
+      } else {
+        await expect(initial).resolves.toMatchObject({ allowed: true });
+      }
+      expect(onPrimaryError).toHaveBeenCalledTimes(1);
+
+      now = 3_000;
+      const probe = limiter.consume('client-a', { limit: 2, windowMs: 60_000 });
+      const concurrent = limiter.consume('client-b', { limit: 2, windowMs: 60_000 });
+      if (failureMode === 'closed') {
+        await expect(concurrent).rejects.toMatchObject({ retryAfterSeconds: 1 });
+      } else {
+        await expect(concurrent).resolves.toMatchObject({ allowed: true });
+      }
+      rejectProbe(new Error('probe failed'));
+      if (failureMode === 'closed') {
+        await expect(probe).rejects.toMatchObject({ retryAfterSeconds: 3 });
+      } else {
+        await expect(probe).resolves.toMatchObject({ allowed: true });
+      }
+      expect(primary.consume).toHaveBeenCalledTimes(2);
+      expect(onPrimaryError).toHaveBeenCalledTimes(2);
+
+      now = 4_000;
+      const duringCooldown = limiter.consume('client-c', { limit: 2, windowMs: 60_000 });
+      if (failureMode === 'closed') {
+        await expect(duringCooldown).rejects.toMatchObject({ retryAfterSeconds: 2 });
+      } else {
+        await expect(duringCooldown).resolves.toMatchObject({ allowed: true });
+      }
+      expect(primary.consume).toHaveBeenCalledTimes(2);
+      expect(onPrimaryError).toHaveBeenCalledTimes(2);
+    },
+  );
 });

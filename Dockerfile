@@ -61,6 +61,7 @@ FROM base AS worker
 ENV NODE_ENV=production
 COPY --from=build --chown=node:node /out/worker /app
 COPY --chown=node:node scripts/docker/runtime.mjs scripts/docker/run.mjs scripts/docker/health.mjs /app/docker/
+RUN install -d -m 0700 -o node -g node /run/video-archive
 USER node
 CMD ["node", "docker/run.mjs", "worker"]
 

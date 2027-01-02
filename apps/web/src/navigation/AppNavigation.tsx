@@ -1,14 +1,17 @@
 import { Button } from '@multimodal-canvas/ui';
 import { Drawer, Dropdown } from 'antd';
 import {
+  Bot,
   Check,
   ExternalLink,
   Home,
+  Image,
   LayoutGrid,
   Mail,
   Menu,
   Palette,
   Settings,
+  Video,
   X,
   type LucideIcon,
 } from 'lucide-react';
@@ -33,11 +36,12 @@ import { UserCreditsBadge } from './UserCreditsBadge';
 
 /** 主菜单路由及用于当前页面高亮的元数据。 */
 type NavigationItem = {
-  id: AppNavigationSection | 'contact';
+  id: AppNavigationSection | 'contact' | 'agent' | 'studio-image' | 'studio-video';
   label: string;
   description: string;
   href: string;
   icon: LucideIcon;
+  isActive?: (route: AppRoute) => boolean;
 };
 
 /** 保留公共入口顺序，管理员设置入口在渲染时按账户权限过滤。 */
@@ -48,10 +52,35 @@ const navigationItems: NavigationItem[] = [
     description: 'LoveTV 工作台、制图与短漫剧直出',
     href: appPaths.studio,
     icon: Home,
+    isActive: (route) => route.id === 'studio' && !route.view,
+  },
+  {
+    id: 'agent',
+    label: 'Agent 工作',
+    description: '进入 Agent 工作区',
+    href: '/agent',
+    icon: Bot,
+    isActive: (route) => route.pathname === '/agent',
+  },
+  {
+    id: 'studio-image',
+    label: '我的制图台',
+    description: '打开图片创作工作台',
+    href: `${appPaths.studio}?view=image`,
+    icon: Image,
+    isActive: (route) => route.id === 'studio' && route.view === 'image',
+  },
+  {
+    id: 'studio-video',
+    label: '短视频台',
+    description: '打开短视频创作工作台',
+    href: `${appPaths.studio}?view=video`,
+    icon: Video,
+    isActive: (route) => route.id === 'studio' && route.view === 'video',
   },
   {
     id: 'workspace',
-    label: '工作台',
+    label: '画布工作台',
     description: '管理项目并进入画布',
     href: appPaths.workspace,
     icon: LayoutGrid,
@@ -170,11 +199,13 @@ export function AppNavigation({
 
   /** 普通导航与账户入口使用同一返回来源，目标页面查询参数保持独立。 */
   const returnProjectId = projectId ?? route.returnProjectId;
-  const itemHref = (item: NavigationItem) =>
-    appPaths.withProject(
+  const itemHref = (item: NavigationItem) => {
+    if (item.id === 'agent') return appPaths.agent(returnProjectId);
+    return appPaths.withProject(
       item.id === 'settings' ? appPaths.settings(returnProjectId) : item.href,
       returnProjectId,
     );
+  };
 
   useEffect(() => {
     const handleScroll = () => setIsScrolled(window.scrollY > 16);
@@ -326,6 +357,7 @@ export function AppNavigation({
         }
       >
         <nav className="mc-navigation-drawer-links" aria-label="菜单导航">
+          <h3 className="mc-navigation-drawer-heading">目录</h3>
           {navigationItems
             .filter(
               (item) => item.id !== 'settings' || !account?.user || account.user.role === 'admin',
@@ -334,13 +366,15 @@ export function AppNavigation({
               const Icon = item.icon;
               const href = itemHref(item);
               const isActive =
-                item.id === activeSection || (item.id === 'contact' && route.id === 'contact');
+                item.isActive?.(route) ??
+                (item.id === activeSection || (item.id === 'contact' && route.id === 'contact'));
               return (
                 <AppLink
                   key={item.id}
                   className={`mc-navigation-drawer-link${isActive ? ' is-active' : ''}`}
                   to={href}
                   aria-current={isActive ? 'page' : undefined}
+                  title={`${item.label} - ${item.description}`}
                   onClick={handleNavigation(href)}
                 >
                   <span className="mc-navigation-drawer-index" aria-hidden="true">

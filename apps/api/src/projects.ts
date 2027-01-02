@@ -56,6 +56,25 @@ export type ProjectScope = {
   ownerId?: string;
 };
 
+export type CanvasPositionsPatch = {
+  revision: number;
+  positions: { id: string; x: number; y: number }[];
+};
+
+export type CanvasNodeChangeCounts = {
+  updated: number;
+  moved: number;
+  resized: number;
+  removedStale: number;
+  parametersPresenceChanged: number;
+};
+
+type UpdateCanvasOptions = {
+  assetValidation: 'changed';
+  /** 每个请求传入全零计数，Prisma 在差异写入事务成功后回填。 */
+  nodeChanges?: CanvasNodeChangeCounts;
+};
+
 export interface ProjectStore {
   create(input: CreateProjectInput, scope?: ProjectScope): Promise<Project>;
   list(scope?: ProjectScope, options?: ProjectListOptions): Promise<Project[]>;
@@ -71,8 +90,13 @@ export interface ProjectStore {
     document: CanvasDocument,
     scope?: ProjectScope,
     modelDefaults?: UpdateProjectModelDefaultsInput,
-    options?: { assetValidation: 'changed' },
+    options?: UpdateCanvasOptions,
   ): Promise<CanvasDocument>;
+  updateCanvasPositions?(
+    id: string,
+    patch: CanvasPositionsPatch,
+    scope?: ProjectScope,
+  ): Promise<number>;
   getModelDefaults(id: string, scope?: ProjectScope): Promise<ProjectModelDefaults | undefined>;
   updateModelDefaults(
     id: string,
@@ -85,7 +109,11 @@ export interface ProjectStore {
 export class ProjectStoreError extends Error {
   constructor(
     public readonly code:
-      'not_found' | 'revision_conflict' | 'invalid_asset' | 'incompatible_canvas',
+      | 'not_found'
+      | 'revision_conflict'
+      | 'invalid_asset'
+      | 'incompatible_canvas'
+      | 'invalid_positions',
     message: string,
     public readonly revision?: number,
   ) {
@@ -93,10 +121,27 @@ export class ProjectStoreError extends Error {
   }
 }
 
+function assertValidCanvasPositions(positions: CanvasPositionsPatch['positions']): void {
+  if (positions.length === 0) {
+    throw new ProjectStoreError('invalid_positions', 'canvas positions are empty');
+  }
+
+  const ids = new Set<string>();
+  for (const { id, x, y } of positions) {
+    if (!id || ids.has(id) || !Number.isFinite(x) || !Number.isFinite(y)) {
+      throw new ProjectStoreError(
+        'invalid_positions',
+        'canvas positions require unique node IDs and finite coordinates',
+      );
+    }
+    ids.add(id);
+  }
+}
+
 /** 标签和位置不改变素材绑定；同一 ID 换固定版本、类型或模式则是新绑定。 */
 export function isSameCanvasAssetBinding(
-  previous: CanvasNode['data'] | undefined,
-  next: CanvasNode['data'],
+  previous: Pick<CanvasNode['data'], 'assetId' | 'contentUrl' | 'mediaType' | 'mode'> | undefined,
+  next: Pick<CanvasNode['data'], 'assetId' | 'contentUrl' | 'mediaType' | 'mode'>,
 ): boolean {
   return (
     previous !== undefined &&
@@ -240,6 +285,44 @@ export class MemoryProjectStore implements ProjectStore {
     this.projects.set(id, { ...project, updatedAt, canvas: nextCanvas });
     if (nextDefaults) this.modelDefaults.set(id, nextDefaults);
     return nextCanvas;
+  }
+
+  async updateCanvasPositions(
+    id: string,
+    patch: CanvasPositionsPatch,
+    scope: ProjectScope = {},
+  ): Promise<number> {
+    assertValidCanvasPositions(patch.positions);
+    const project = this.projects.get(id);
+    if (!project || (scope.ownerId && project.ownerId !== scope.ownerId)) {
+      throw new ProjectStoreError('not_found', 'project not found');
+    }
+    if (patch.revision !== project.canvas.revision) {
+      throw new ProjectStoreError(
+        'revision_conflict',
+        'canvas revision is stale',
+        project.canvas.revision,
+      );
+    }
+
+    const positionsById = new Map(patch.positions.map(({ id, x, y }) => [id, { x, y }]));
+    const nodes = project.canvas.nodes.map((node) => {
+      const position = positionsById.get(node.id);
+      if (!position) return node;
+      positionsById.delete(node.id);
+      return { ...node, position };
+    });
+    if (positionsById.size !== 0) {
+      throw new ProjectStoreError('invalid_positions', 'canvas positions reference a missing node');
+    }
+
+    const revision = patch.revision + 1;
+    this.projects.set(id, {
+      ...project,
+      canvas: { ...project.canvas, revision, nodes },
+      updatedAt: this.nextTimestamp(),
+    });
+    return revision;
   }
 
   async getModelDefaults(
@@ -797,343 +880,535 @@ export class PrismaProjectStore implements ProjectStore {
     document: CanvasDocument,
     scope: ProjectScope = {},
     modelDefaults?: UpdateProjectModelDefaultsInput,
-    options?: { assetValidation: 'changed' },
+    options?: UpdateCanvasOptions,
   ): Promise<CanvasDocument> {
     const nextRevision = document.revision + 1;
     const nextDocument: CanvasDocument = { ...document, revision: nextRevision };
+    const requestedNodeChanges = options?.nodeChanges;
+    let nodeChanges: CanvasNodeChangeCounts | undefined;
 
-    await this.prisma.$transaction(async (transaction) => {
-      if (scope.ownerId) {
-        const project = await transaction.project.findFirst({
-          where: { id, ownerId: scope.ownerId },
-          select: { id: true },
+    await this.prisma.$transaction(
+      async (transaction) => {
+        if (scope.ownerId) {
+          const project = await transaction.project.findFirst({
+            where: { id, ownerId: scope.ownerId },
+            select: { id: true },
+          });
+          if (!project) throw new ProjectStoreError('not_found', 'project not found');
+        }
+        const canvas = await transaction.canvas.findUnique({
+          where: { projectId: id },
+          select: { id: true, revision: true, groups: true },
         });
-        if (!project) throw new ProjectStoreError('not_found', 'project not found');
-      }
-      const canvas = await transaction.canvas.findUnique({
-        where: { projectId: id },
-        select: { id: true, revision: true, groups: true },
-      });
-      if (!canvas) throw new ProjectStoreError('not_found', 'project not found');
-      if (canvas.revision !== document.revision) {
-        throw new ProjectStoreError(
-          'revision_conflict',
-          'canvas revision is stale',
-          canvas.revision,
-        );
-      }
-      assertCanvasGroupsPreserved(readStoredGroups(canvas.groups)?.groups, document);
+        if (!canvas) throw new ProjectStoreError('not_found', 'project not found');
+        if (canvas.revision !== document.revision) {
+          throw new ProjectStoreError(
+            'revision_conflict',
+            'canvas revision is stale',
+            canvas.revision,
+          );
+        }
+        assertCanvasGroupsPreserved(readStoredGroups(canvas.groups)?.groups, document);
 
-      const canIncrementalDiff =
-        typeof transaction.canvasNode?.findMany === 'function' &&
-        typeof transaction.canvasEdge?.findMany === 'function' &&
-        typeof transaction.canvasNode?.update === 'function' &&
-        typeof transaction.canvasEdge?.update === 'function';
+        const canIncrementalDiff =
+          typeof transaction.canvasNode?.findMany === 'function' &&
+          typeof transaction.canvasEdge?.findMany === 'function' &&
+          typeof transaction.canvasNode?.update === 'function' &&
+          typeof transaction.canvasEdge?.update === 'function';
 
-      type ExistingNodeRow = {
-        id: string;
-        type: string;
-        mode: string;
-        label: string;
-        positionX?: number;
-        positionY?: number;
-        assetId: string | null;
-        contentUrl: string | null;
-        data: unknown;
-      };
-      type ExistingEdgeRow = {
-        id: string;
-        sourceNodeId: string;
-        sourceHandle: string;
-        targetNodeId: string;
-        targetHandle: string;
-        sortOrder: number;
-      };
+        type ExistingNodeRow = {
+          id: string;
+          type: string;
+          mode: string;
+          label: string;
+          positionX?: number;
+          positionY?: number;
+          assetId: string | null;
+          contentUrl: string | null;
+          data: unknown;
+        };
+        type ExistingEdgeRow = {
+          id: string;
+          sourceNodeId: string;
+          sourceHandle: string;
+          targetNodeId: string;
+          targetHandle: string;
+          sortOrder: number;
+        };
 
-      const boundNodes = document.nodes.filter((node) => node.data.assetId !== undefined);
-      const previousBindings = new Map<
-        string,
-        { assetId: string | null; data: CanvasNode['data'] }
-      >();
-      let existingNodeRows: ExistingNodeRow[] = [];
-      let existingEdgeRows: ExistingEdgeRow[] = [];
-      if (canIncrementalDiff) {
-        [existingNodeRows, existingEdgeRows] = await Promise.all([
-          transaction.canvasNode.findMany({
-            where: { canvasId: canvas.id },
+        const boundNodes = document.nodes.filter((node) => node.data.assetId !== undefined);
+        const previousBindings = new Map<
+          string,
+          {
+            assetId: string | null;
+            data: Pick<CanvasNode['data'], 'assetId' | 'contentUrl' | 'mediaType' | 'mode'>;
+          }
+        >();
+        let existingNodeRows: ExistingNodeRow[] = [];
+        let existingEdgeRows: ExistingEdgeRow[] = [];
+        if (canIncrementalDiff) {
+          [existingNodeRows, existingEdgeRows] = await Promise.all([
+            transaction.canvasNode.findMany({
+              where: { canvasId: canvas.id },
+              select: {
+                id: true,
+                type: true,
+                mode: true,
+                label: true,
+                positionX: true,
+                positionY: true,
+                assetId: true,
+                contentUrl: true,
+                data: true,
+              },
+            }),
+            transaction.canvasEdge.findMany({
+              where: { canvasId: canvas.id },
+              select: {
+                id: true,
+                sourceNodeId: true,
+                sourceHandle: true,
+                targetNodeId: true,
+                targetHandle: true,
+                sortOrder: true,
+              },
+            }),
+          ]);
+          if (options?.assetValidation === 'changed' && boundNodes.length > 0) {
+            const existingById = new Map(existingNodeRows.map((row) => [row.id, row]));
+            for (const node of boundNodes) {
+              const row = existingById.get(node.id);
+              if (row) {
+                previousBindings.set(row.id, {
+                  assetId: row.assetId,
+                  data: readExistingAssetBinding(row),
+                });
+              }
+            }
+          }
+        } else if (options?.assetValidation === 'changed' && boundNodes.length > 0) {
+          const rows = await transaction.canvasNode.findMany({
+            where: { canvasId: canvas.id, id: { in: boundNodes.map((node) => node.id) } },
             select: {
               id: true,
               type: true,
               mode: true,
               label: true,
-              positionX: true,
-              positionY: true,
               assetId: true,
               contentUrl: true,
               data: true,
             },
-          }),
-          transaction.canvasEdge.findMany({
-            where: { canvasId: canvas.id },
-            select: {
-              id: true,
-              sourceNodeId: true,
-              sourceHandle: true,
-              targetNodeId: true,
-              targetHandle: true,
-              sortOrder: true,
+          });
+          for (const row of rows) {
+            previousBindings.set(row.id, {
+              assetId: row.assetId,
+              data: readExistingAssetBinding(row),
+            });
+          }
+        }
+        const existingNodeById = new Map(existingNodeRows.map((row) => [row.id, row]));
+        const existingEdgeById = new Map(existingEdgeRows.map((row) => [row.id, row]));
+        const unchangedNodeIds = new Set(
+          boundNodes
+            .filter((node) =>
+              isSameCanvasAssetBinding(previousBindings.get(node.id)?.data, node.data),
+            )
+            .map((node) => node.id),
+        );
+        const assetIds = [
+          ...new Set(
+            boundNodes
+              .filter((node) => !unchangedNodeIds.has(node.id))
+              .map((node) => node.data.assetId!),
+          ),
+        ];
+        if (assetIds.some((assetId) => !isUuid(assetId))) {
+          throw new ProjectStoreError('invalid_asset', 'canvas references an invalid asset id');
+        }
+        if (assetIds.length > 0) {
+          const assets = await transaction.asset.findMany({
+            where: {
+              id: { in: assetIds },
+              OR: [
+                {
+                  projectId: id,
+                  // 项目身份已经核验；空 owner 历史资源只能随该项目接续，明确属于他人的资源仍拒绝。
+                  ...(scope.ownerId
+                    ? {
+                        OR: [
+                          { ownerId: scope.ownerId },
+                          { ownerId: null, project: { ownerId: scope.ownerId } },
+                        ],
+                      }
+                    : {}),
+                },
+                {
+                  projectId: null,
+                  ...(scope.ownerId ? { ownerId: scope.ownerId } : {}),
+                },
+              ],
             },
-          }),
-        ]);
-        if (options?.assetValidation === 'changed' && boundNodes.length > 0) {
-          const existingById = new Map(existingNodeRows.map((row) => [row.id, row]));
-          for (const node of boundNodes) {
-            const row = existingById.get(node.id);
-            if (row) {
-              previousBindings.set(row.id, { assetId: row.assetId, data: mapNodeData(row) });
+            select: { id: true },
+          });
+          if (assets.length !== assetIds.length) {
+            throw new ProjectStoreError(
+              'invalid_asset',
+              'canvas references a missing or unauthorized asset',
+            );
+          }
+        }
+
+        const updated = await transaction.canvas.updateMany({
+          where: { id: canvas.id, revision: document.revision },
+          data: {
+            revision: { increment: 1 },
+            // 组与节点、边在同一次 revision 事务里写入，避免任一存储路径静默丢组。
+            // 已有分组时拒绝省略 groups 的旧客户端；显式空数组表示解除全部分组。
+            groups: (document.groups ?? []) as Prisma.InputJsonValue,
+          },
+        });
+        if (updated.count !== 1) {
+          throw new ProjectStoreError(
+            'revision_conflict',
+            'canvas revision is stale',
+            canvas.revision,
+          );
+        }
+
+        const nextNodeRows = document.nodes.map((node) => ({
+          id: node.id,
+          canvasId: canvas.id,
+          type: mediaTypeToPrisma[node.data.mediaType],
+          mode: nodeModeToPrisma[node.data.mode],
+          label: node.data.label,
+          positionX: node.position.x,
+          positionY: node.position.y,
+          // 保留数据库已置空的外键及 JSON 中的历史引用。
+          assetId: unchangedNodeIds.has(node.id)
+            ? previousBindings.get(node.id)!.assetId
+            : (node.data.assetId ?? null),
+          contentUrl: node.data.contentUrl ?? null,
+          data: {
+            ...node.data,
+            ...(node.width !== undefined ? { __canvasWidth: node.width } : {}),
+            ...(node.height !== undefined ? { __canvasHeight: node.height } : {}),
+          } as Prisma.InputJsonObject,
+        }));
+        const nextEdgeRows = document.edges.map((edge) => ({
+          id: edge.id,
+          canvasId: canvas.id,
+          sourceNodeId: edge.sourceNodeId,
+          sourceHandle: edge.sourceHandle,
+          targetNodeId: edge.targetNodeId,
+          targetHandle: edge.targetHandle,
+          sortOrder: edge.order,
+        }));
+
+        if (!canIncrementalDiff) {
+          await transaction.canvasEdge.deleteMany({ where: { canvasId: canvas.id } });
+          await transaction.canvasNode.deleteMany({ where: { canvasId: canvas.id } });
+          if (nextNodeRows.length > 0) {
+            await transaction.canvasNode.createMany({ data: nextNodeRows });
+          }
+          if (nextEdgeRows.length > 0) {
+            await transaction.canvasEdge.createMany({ data: nextEdgeRows });
+          }
+        } else {
+          // 增量差异写入：只删除移除项、插入新增项、更新变更项，避免 100+ 节点画布每次保存全删全插。
+          if (requestedNodeChanges) {
+            nodeChanges = {
+              updated: 0,
+              moved: 0,
+              resized: 0,
+              removedStale: 0,
+              parametersPresenceChanged: 0,
+            };
+          }
+          const incomingNodeIds = new Set(document.nodes.map((node) => node.id));
+          const incomingEdgeIds = new Set(document.edges.map((edge) => edge.id));
+          const deletedEdgeIds = existingEdgeRows
+            .filter((edge) => !incomingEdgeIds.has(edge.id))
+            .map((edge) => edge.id);
+          const deletedNodeIds = existingNodeRows
+            .filter((node) => !incomingNodeIds.has(node.id))
+            .map((node) => node.id);
+
+          const createdNodes: typeof nextNodeRows = [];
+          const updatedNodes: typeof nextNodeRows = [];
+          for (const nextRow of nextNodeRows) {
+            const existingRow = existingNodeById.get(nextRow.id);
+            if (!existingRow) {
+              createdNodes.push(nextRow);
+              continue;
+            }
+            const moved =
+              existingRow.positionX !== nextRow.positionX ||
+              existingRow.positionY !== nextRow.positionY;
+            if (
+              existingRow.type !== nextRow.type ||
+              existingRow.mode !== nextRow.mode ||
+              existingRow.label !== nextRow.label ||
+              moved ||
+              existingRow.assetId !== nextRow.assetId ||
+              existingRow.contentUrl !== nextRow.contentUrl ||
+              !deepJsonEqual(existingRow.data, nextRow.data)
+            ) {
+              updatedNodes.push(nextRow);
+              if (nodeChanges) {
+                nodeChanges.updated += 1;
+                if (moved) nodeChanges.moved += 1;
+                const previous = isRecord(existingRow.data) ? existingRow.data : undefined;
+                const next = nextRow.data;
+                if (
+                  previous?.__canvasWidth !== next.__canvasWidth ||
+                  previous?.__canvasHeight !== next.__canvasHeight
+                ) {
+                  nodeChanges.resized += 1;
+                }
+                if (typeof previous?.stale === 'boolean' && next.stale === undefined) {
+                  nodeChanges.removedStale += 1;
+                }
+                if (isRecord(previous?.parameters) !== isRecord(next.parameters)) {
+                  nodeChanges.parametersPresenceChanged += 1;
+                }
+              }
+            }
+          }
+
+          const createdEdges: typeof nextEdgeRows = [];
+          const updatedEdges: typeof nextEdgeRows = [];
+          for (const nextEdge of nextEdgeRows) {
+            const existingEdge = existingEdgeById.get(nextEdge.id);
+            if (!existingEdge) {
+              createdEdges.push(nextEdge);
+              continue;
+            }
+            if (
+              existingEdge.sourceNodeId !== nextEdge.sourceNodeId ||
+              existingEdge.sourceHandle !== nextEdge.sourceHandle ||
+              existingEdge.targetNodeId !== nextEdge.targetNodeId ||
+              existingEdge.targetHandle !== nextEdge.targetHandle ||
+              existingEdge.sortOrder !== nextEdge.sortOrder
+            ) {
+              updatedEdges.push(nextEdge);
+            }
+          }
+
+          // 外键安全顺序：先删移除边 -> 再删移除节点 -> 再插新节点 -> 更新变更节点 -> 插新边 -> 更新变更边。
+          if (deletedEdgeIds.length > 0) {
+            await transaction.canvasEdge.deleteMany({
+              where: { canvasId: canvas.id, id: { in: deletedEdgeIds } },
+            });
+          }
+          if (deletedNodeIds.length > 0) {
+            await transaction.canvasNode.deleteMany({
+              where: { canvasId: canvas.id, id: { in: deletedNodeIds } },
+            });
+          }
+          if (createdNodes.length > 0) {
+            await transaction.canvasNode.createMany({ data: createdNodes });
+          }
+          const UPDATE_BATCH_SIZE = 500;
+          if (updatedNodes.length > 1 && typeof transaction.$executeRaw === 'function') {
+            for (let i = 0; i < updatedNodes.length; i += UPDATE_BATCH_SIZE) {
+              const batch = updatedNodes.slice(i, i + UPDATE_BATCH_SIZE).map((row) => ({
+                id: row.id,
+                type: row.type,
+                mode: row.mode,
+                label: row.label,
+                positionX: row.positionX,
+                positionY: row.positionY,
+                assetId: row.assetId,
+                contentUrl: row.contentUrl,
+                data: row.data,
+              }));
+              await transaction.$executeRaw(Prisma.sql`
+              UPDATE "nodes" AS n
+              SET
+                "type" = v."type"::"MediaType",
+                "mode" = v."mode"::"NodeMode",
+                "label" = v."label",
+                "positionX" = v."positionX",
+                "positionY" = v."positionY",
+                "assetId" = v."assetId"::uuid,
+                "contentUrl" = v."contentUrl",
+                "data" = v."data",
+                "updatedAt" = NOW()::timestamp(3)
+              FROM jsonb_to_recordset(${JSON.stringify(batch)}::jsonb) AS v(
+                "id" text,
+                "type" text,
+                "mode" text,
+                "label" text,
+                "positionX" double precision,
+                "positionY" double precision,
+                "assetId" text,
+                "contentUrl" text,
+                "data" jsonb
+              )
+              WHERE n."id" = v."id" AND n."canvasId" = ${canvas.id}::uuid
+            `);
+            }
+          } else {
+            for (let i = 0; i < updatedNodes.length; i += 16) {
+              await Promise.all(
+                updatedNodes.slice(i, i + 16).map((row) =>
+                  transaction.canvasNode.update({
+                    where: { id: row.id },
+                    data: {
+                      type: row.type,
+                      mode: row.mode,
+                      label: row.label,
+                      positionX: row.positionX,
+                      positionY: row.positionY,
+                      assetId: row.assetId,
+                      contentUrl: row.contentUrl,
+                      data: row.data,
+                    },
+                  }),
+                ),
+              );
+            }
+          }
+          if (createdEdges.length > 0) {
+            await transaction.canvasEdge.createMany({ data: createdEdges });
+          }
+          if (updatedEdges.length > 1 && typeof transaction.$executeRaw === 'function') {
+            for (let i = 0; i < updatedEdges.length; i += UPDATE_BATCH_SIZE) {
+              const batch = updatedEdges.slice(i, i + UPDATE_BATCH_SIZE).map((edge) => ({
+                id: edge.id,
+                sourceNodeId: edge.sourceNodeId,
+                sourceHandle: edge.sourceHandle,
+                targetNodeId: edge.targetNodeId,
+                targetHandle: edge.targetHandle,
+                sortOrder: edge.sortOrder,
+              }));
+              await transaction.$executeRaw(Prisma.sql`
+              UPDATE "edges" AS e
+              SET
+                "sourceNodeId" = v."sourceNodeId",
+                "sourceHandle" = v."sourceHandle",
+                "targetNodeId" = v."targetNodeId",
+                "targetHandle" = v."targetHandle",
+                "sortOrder" = v."sortOrder",
+                "updatedAt" = NOW()::timestamp(3)
+              FROM jsonb_to_recordset(${JSON.stringify(batch)}::jsonb) AS v(
+                "id" text,
+                "sourceNodeId" text,
+                "sourceHandle" text,
+                "targetNodeId" text,
+                "targetHandle" text,
+                "sortOrder" integer
+              )
+              WHERE e."id" = v."id" AND e."canvasId" = ${canvas.id}::uuid
+            `);
+            }
+          } else {
+            for (let i = 0; i < updatedEdges.length; i += 16) {
+              await Promise.all(
+                updatedEdges.slice(i, i + 16).map((edge) =>
+                  transaction.canvasEdge.update({
+                    where: { id: edge.id },
+                    data: {
+                      sourceNodeId: edge.sourceNodeId,
+                      sourceHandle: edge.sourceHandle,
+                      targetNodeId: edge.targetNodeId,
+                      targetHandle: edge.targetHandle,
+                      sortOrder: edge.sortOrder,
+                    },
+                  }),
+                ),
+              );
             }
           }
         }
-      } else if (options?.assetValidation === 'changed' && boundNodes.length > 0) {
-        const rows = await transaction.canvasNode.findMany({
-          where: { canvasId: canvas.id, id: { in: boundNodes.map((node) => node.id) } },
-          select: {
-            id: true,
-            type: true,
-            mode: true,
-            label: true,
-            assetId: true,
-            contentUrl: true,
-            data: true,
-          },
+
+        if (modelDefaults) await writeProjectModelDefaults(transaction, id, modelDefaults);
+
+        // 画布及导入默认模型提交后同步项目排序时间，失败时一起回滚。
+        await transaction.project.update({
+          where: { id },
+          data: { updatedAt: new Date() },
         });
-        for (const row of rows) {
-          previousBindings.set(row.id, { assetId: row.assetId, data: mapNodeData(row) });
-        }
-      }
-      const existingNodeById = new Map(existingNodeRows.map((row) => [row.id, row]));
-      const existingEdgeById = new Map(existingEdgeRows.map((row) => [row.id, row]));
-      const unchangedNodeIds = new Set(
-        boundNodes
-          .filter((node) =>
-            isSameCanvasAssetBinding(previousBindings.get(node.id)?.data, node.data),
-          )
-          .map((node) => node.id),
-      );
-      const assetIds = [
-        ...new Set(
-          boundNodes
-            .filter((node) => !unchangedNodeIds.has(node.id))
-            .map((node) => node.data.assetId!),
-        ),
-      ];
-      if (assetIds.some((assetId) => !isUuid(assetId))) {
-        throw new ProjectStoreError('invalid_asset', 'canvas references an invalid asset id');
-      }
-      if (assetIds.length > 0) {
-        const assets = await transaction.asset.findMany({
-          where: {
-            id: { in: assetIds },
-            OR: [
-              {
-                projectId: id,
-                // 项目身份已经核验；空 owner 历史资源只能随该项目接续，明确属于他人的资源仍拒绝。
-                ...(scope.ownerId
-                  ? {
-                      OR: [
-                        { ownerId: scope.ownerId },
-                        { ownerId: null, project: { ownerId: scope.ownerId } },
-                      ],
-                    }
-                  : {}),
-              },
-              {
-                projectId: null,
-                ...(scope.ownerId ? { ownerId: scope.ownerId } : {}),
-              },
-            ],
-          },
-          select: { id: true },
-        });
-        if (assets.length !== assetIds.length) {
-          throw new ProjectStoreError(
-            'invalid_asset',
-            'canvas references a missing or unauthorized asset',
-          );
-        }
-      }
+      },
+      { maxWait: 5_000, timeout: 15_000 },
+    );
 
-      const updated = await transaction.canvas.updateMany({
-        where: { id: canvas.id, revision: document.revision },
-        data: {
-          revision: { increment: 1 },
-          // 组与节点、边在同一次 revision 事务里写入，避免任一存储路径静默丢组。
-          // 已有分组时拒绝省略 groups 的旧客户端；显式空数组表示解除全部分组。
-          groups: (document.groups ?? []) as Prisma.InputJsonValue,
-        },
-      });
-      if (updated.count !== 1) {
-        throw new ProjectStoreError(
-          'revision_conflict',
-          'canvas revision is stale',
-          canvas.revision,
-        );
-      }
-
-      const nextNodeRows = document.nodes.map((node) => ({
-        id: node.id,
-        canvasId: canvas.id,
-        type: mediaTypeToPrisma[node.data.mediaType],
-        mode: nodeModeToPrisma[node.data.mode],
-        label: node.data.label,
-        positionX: node.position.x,
-        positionY: node.position.y,
-        // 保留数据库已置空的外键及 JSON 中的历史引用。
-        assetId: unchangedNodeIds.has(node.id)
-          ? previousBindings.get(node.id)!.assetId
-          : (node.data.assetId ?? null),
-        contentUrl: node.data.contentUrl ?? null,
-        data: {
-          ...node.data,
-          ...(node.width !== undefined ? { __canvasWidth: node.width } : {}),
-          ...(node.height !== undefined ? { __canvasHeight: node.height } : {}),
-        } as Prisma.InputJsonValue,
-      }));
-      const nextEdgeRows = document.edges.map((edge) => ({
-        id: edge.id,
-        canvasId: canvas.id,
-        sourceNodeId: edge.sourceNodeId,
-        sourceHandle: edge.sourceHandle,
-        targetNodeId: edge.targetNodeId,
-        targetHandle: edge.targetHandle,
-        sortOrder: edge.order,
-      }));
-
-      if (!canIncrementalDiff) {
-        await transaction.canvasEdge.deleteMany({ where: { canvasId: canvas.id } });
-        await transaction.canvasNode.deleteMany({ where: { canvasId: canvas.id } });
-        if (nextNodeRows.length > 0) {
-          await transaction.canvasNode.createMany({ data: nextNodeRows });
-        }
-        if (nextEdgeRows.length > 0) {
-          await transaction.canvasEdge.createMany({ data: nextEdgeRows });
-        }
-      } else {
-        // 增量差异写入：只删除移除项、插入新增项、更新变更项，避免 100+ 节点画布每次保存全删全插。
-        const incomingNodeIds = new Set(document.nodes.map((node) => node.id));
-        const incomingEdgeIds = new Set(document.edges.map((edge) => edge.id));
-        const deletedEdgeIds = existingEdgeRows
-          .filter((edge) => !incomingEdgeIds.has(edge.id))
-          .map((edge) => edge.id);
-        const deletedNodeIds = existingNodeRows
-          .filter((node) => !incomingNodeIds.has(node.id))
-          .map((node) => node.id);
-
-        const createdNodes: typeof nextNodeRows = [];
-        const updatedNodes: typeof nextNodeRows = [];
-        for (const nextRow of nextNodeRows) {
-          const existingRow = existingNodeById.get(nextRow.id);
-          if (!existingRow) {
-            createdNodes.push(nextRow);
-            continue;
-          }
-          if (
-            existingRow.type !== nextRow.type ||
-            existingRow.mode !== nextRow.mode ||
-            existingRow.label !== nextRow.label ||
-            existingRow.positionX !== nextRow.positionX ||
-            existingRow.positionY !== nextRow.positionY ||
-            existingRow.assetId !== nextRow.assetId ||
-            existingRow.contentUrl !== nextRow.contentUrl ||
-            stableJsonString(existingRow.data) !== stableJsonString(nextRow.data)
-          ) {
-            updatedNodes.push(nextRow);
-          }
-        }
-
-        const createdEdges: typeof nextEdgeRows = [];
-        const updatedEdges: typeof nextEdgeRows = [];
-        for (const nextEdge of nextEdgeRows) {
-          const existingEdge = existingEdgeById.get(nextEdge.id);
-          if (!existingEdge) {
-            createdEdges.push(nextEdge);
-            continue;
-          }
-          if (
-            existingEdge.sourceNodeId !== nextEdge.sourceNodeId ||
-            existingEdge.sourceHandle !== nextEdge.sourceHandle ||
-            existingEdge.targetNodeId !== nextEdge.targetNodeId ||
-            existingEdge.targetHandle !== nextEdge.targetHandle ||
-            existingEdge.sortOrder !== nextEdge.sortOrder
-          ) {
-            updatedEdges.push(nextEdge);
-          }
-        }
-
-        // 外键安全顺序：先删移除边 -> 再删移除节点 -> 再插新节点 -> 更新变更节点 -> 插新边 -> 更新变更边。
-        if (deletedEdgeIds.length > 0) {
-          await transaction.canvasEdge.deleteMany({
-            where: { canvasId: canvas.id, id: { in: deletedEdgeIds } },
-          });
-        }
-        if (deletedNodeIds.length > 0) {
-          await transaction.canvasNode.deleteMany({
-            where: { canvasId: canvas.id, id: { in: deletedNodeIds } },
-          });
-        }
-        if (createdNodes.length > 0) {
-          await transaction.canvasNode.createMany({ data: createdNodes });
-        }
-        for (let i = 0; i < updatedNodes.length; i += 16) {
-          await Promise.all(
-            updatedNodes.slice(i, i + 16).map((row) =>
-              transaction.canvasNode.update({
-                where: { id: row.id },
-                data: {
-                  type: row.type,
-                  mode: row.mode,
-                  label: row.label,
-                  positionX: row.positionX,
-                  positionY: row.positionY,
-                  assetId: row.assetId,
-                  contentUrl: row.contentUrl,
-                  data: row.data,
-                },
-              }),
-            ),
-          );
-        }
-        if (createdEdges.length > 0) {
-          await transaction.canvasEdge.createMany({ data: createdEdges });
-        }
-        for (let i = 0; i < updatedEdges.length; i += 16) {
-          await Promise.all(
-            updatedEdges.slice(i, i + 16).map((edge) =>
-              transaction.canvasEdge.update({
-                where: { id: edge.id },
-                data: {
-                  sourceNodeId: edge.sourceNodeId,
-                  sourceHandle: edge.sourceHandle,
-                  targetNodeId: edge.targetNodeId,
-                  targetHandle: edge.targetHandle,
-                  sortOrder: edge.sortOrder,
-                },
-              }),
-            ),
-          );
-        }
-      }
-
-      if (modelDefaults) await writeProjectModelDefaults(transaction, id, modelDefaults);
-
-      // 画布及导入默认模型提交后同步项目排序时间，失败时一起回滚。
-      await transaction.project.update({
-        where: { id },
-        data: { updatedAt: new Date() },
-      });
-    });
-
+    if (requestedNodeChanges && nodeChanges) Object.assign(requestedNodeChanges, nodeChanges);
     return nextDocument;
+  }
+
+  async updateCanvasPositions(
+    id: string,
+    patch: CanvasPositionsPatch,
+    scope: ProjectScope = {},
+  ): Promise<number> {
+    assertValidCanvasPositions(patch.positions);
+    const projectWhere = { id, ...(scope.ownerId ? { ownerId: scope.ownerId } : {}) };
+    const canvasWhere = {
+      projectId: id,
+      ...(scope.ownerId ? { project: { ownerId: scope.ownerId } } : {}),
+    };
+
+    return this.prisma.$transaction(
+      async (transaction) => {
+        const [canvas] = await transaction.canvas
+          .updateManyAndReturn({
+            where: { ...canvasWhere, revision: patch.revision },
+            data: { revision: { increment: 1 } },
+            select: { id: true, revision: true },
+          })
+          .catch((error: unknown) => {
+            // Prisma 拒绝无法匹配项目的 UUID 参数，而不会返回零行。
+            if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2023') {
+              throw new ProjectStoreError('not_found', 'project not found');
+            }
+            throw error;
+          });
+        if (!canvas) {
+          const current = await transaction.canvas.findFirst({
+            where: canvasWhere,
+            select: { revision: true },
+          });
+          if (!current) throw new ProjectStoreError('not_found', 'project not found');
+          throw new ProjectStoreError(
+            'revision_conflict',
+            'canvas revision is stale',
+            current.revision,
+          );
+        }
+
+        const batchSize = 500;
+        for (let index = 0; index < patch.positions.length; index += batchSize) {
+          const batch = patch.positions
+            .slice(index, index + batchSize)
+            .map(({ id, x, y }) => ({ id, x, y }));
+          const updated = await transaction.$executeRaw(Prisma.sql`
+            UPDATE "nodes" AS n
+            SET "positionX" = v.x, "positionY" = v.y, "updatedAt" = NOW()::timestamp(3)
+            FROM jsonb_to_recordset(${JSON.stringify(batch)}::jsonb) AS v(
+              id text, x double precision, y double precision
+            )
+            WHERE n."id" = v.id AND n."canvasId" = ${canvas.id}::uuid
+          `);
+          if (updated !== batch.length) {
+            throw new ProjectStoreError(
+              'invalid_positions',
+              'canvas positions reference a missing node',
+            );
+          }
+        }
+
+        const updatedProject = await transaction.project.updateMany({
+          where: projectWhere,
+          data: { updatedAt: new Date() },
+        });
+        if (updatedProject.count !== 1) {
+          throw new ProjectStoreError('not_found', 'project not found');
+        }
+        return canvas.revision;
+      },
+      { maxWait: 5_000, timeout: 15_000 },
+    );
   }
 
   async getModelDefaults(
@@ -1371,19 +1646,68 @@ function mapNodeData(node: {
   });
 }
 
-function stableJsonString(value: unknown): string {
-  return JSON.stringify(sortJsonValue(value));
+function readExistingAssetBinding(row: {
+  type: string;
+  mode: string;
+  assetId: string | null;
+  contentUrl: string | null;
+  data: unknown;
+}): Pick<CanvasNode['data'], 'assetId' | 'contentUrl' | 'mediaType' | 'mode'> {
+  const rawData = isRecord(row.data) ? row.data : {};
+  const assetId =
+    typeof rawData.assetId === 'string' ? rawData.assetId : (row.assetId ?? undefined);
+  const contentUrl =
+    typeof rawData.contentUrl === 'string' ? rawData.contentUrl : (row.contentUrl ?? undefined);
+  const rawMediaType = rawData.mediaType;
+  const mediaType: MediaType =
+    rawMediaType === 'text' ||
+    rawMediaType === 'image' ||
+    rawMediaType === 'audio' ||
+    rawMediaType === 'video'
+      ? rawMediaType
+      : fromPrismaMediaType(row.type);
+  const rawMode = rawData.mode;
+  const mode: NodeMode =
+    rawMode === 'source' || rawMode === 'generate' ? rawMode : fromPrismaNodeMode(row.mode);
+  return {
+    ...(assetId !== undefined ? { assetId } : {}),
+    ...(contentUrl !== undefined ? { contentUrl } : {}),
+    mediaType,
+    mode,
+  };
 }
 
-function sortJsonValue(value: unknown): unknown {
-  if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map(sortJsonValue);
-  const record = value as Record<string, unknown>;
-  const sorted: Record<string, unknown> = {};
-  for (const key of Object.keys(record).sort()) {
-    if (record[key] !== undefined) sorted[key] = sortJsonValue(record[key]);
+export function deepJsonEqual(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') {
+    return false;
   }
-  return sorted;
+  const leftIsArray = Array.isArray(left);
+  if (leftIsArray !== Array.isArray(right)) return false;
+  if (leftIsArray) {
+    const leftArr = left as unknown[];
+    const rightArr = right as unknown[];
+    if (leftArr.length !== rightArr.length) return false;
+    for (let i = 0; i < leftArr.length; i += 1) {
+      if (!deepJsonEqual(leftArr[i], rightArr[i])) return false;
+    }
+    return true;
+  }
+  const leftObj = left as Record<string, unknown>;
+  const rightObj = right as Record<string, unknown>;
+  let leftDefinedCount = 0;
+  for (const key of Object.keys(leftObj)) {
+    const value = leftObj[key];
+    if (value === undefined) continue;
+    leftDefinedCount += 1;
+    if (!(key in rightObj) || rightObj[key] === undefined) return false;
+    if (!deepJsonEqual(value, rightObj[key])) return false;
+  }
+  let rightDefinedCount = 0;
+  for (const key of Object.keys(rightObj)) {
+    if (rightObj[key] !== undefined) rightDefinedCount += 1;
+  }
+  return leftDefinedCount === rightDefinedCount;
 }
 
 function readStoredDimensions(value: unknown): { width?: number; height?: number } {

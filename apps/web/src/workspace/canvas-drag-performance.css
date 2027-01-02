@@ -42,10 +42,37 @@ body:has(.artifact-preview-viewer-backdrop)
   animation-play-state: paused;
 }
 
-/* 拖动、平移、窗口切后台或打开大图预览弹窗期间暂停画布内的加载动画。 */
+/* 拖动、平移、窗口切后台或打开大图预览弹窗期间暂停画布内的加载与生成动效。 */
 .canvas-area:is(.is-node-dragging, .is-viewport-moving, .is-window-inactive)
-  :is(.spin, .node-duration-spinner),
-body:has(.artifact-preview-viewer-backdrop) .canvas-area :is(.spin, .node-duration-spinner) {
+  :is(
+    .spin,
+    .node-duration-spinner,
+    .flow-node-generation-emblem-orbit,
+    .flow-node-generation-emblem-core,
+    .flow-node-generation-indicator,
+    .flow-node-generation-grid,
+    .flow-node-generation-block,
+    .flow-node-progress-track.is-indeterminate .flow-node-progress-fill
+  ),
+body:has(.artifact-preview-viewer-backdrop)
+  .canvas-area
+  :is(
+    .spin,
+    .node-duration-spinner,
+    .flow-node-generation-emblem-orbit,
+    .flow-node-generation-emblem-core,
+    .flow-node-generation-indicator,
+    .flow-node-generation-grid,
+    .flow-node-generation-block,
+    .flow-node-progress-track.is-indeterminate .flow-node-progress-fill
+  ),
+.canvas-area:is(.is-node-dragging, .is-viewport-moving, .is-window-inactive)
+  .flow-node-progress-track:not(.is-indeterminate)
+  .flow-node-progress-fill::after,
+body:has(.artifact-preview-viewer-backdrop)
+  .canvas-area
+  .flow-node-progress-track:not(.is-indeterminate)
+  .flow-node-progress-fill::after {
   animation-play-state: paused;
 }
 

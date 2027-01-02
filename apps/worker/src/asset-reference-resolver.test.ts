@@ -8,6 +8,7 @@ import type { MediaType, RunSnapshot } from '@multimodal-canvas/domain';
 import { NewApiProvider, NewApiVideoProvider } from '@multimodal-canvas/providers';
 import { verifyProviderAssetAccessToken } from '@multimodal-canvas/credential-crypto';
 import { createProviderAssetUrlSignerFromEnvironment } from './provider-asset-url';
+import type { ProviderAssetPreflight } from './provider-asset-preflight';
 import { createProviderAssetPreflight } from './provider-asset-preflight';
 import type {
   AssetReferenceBlobStore,
@@ -50,11 +51,13 @@ vi.mock('bullmq', () => {
 
 import {
   createAssetReferenceResolverFromEnvironment,
+  createHongKongMirrorUrlSignerFromEnvironment,
   S3AssetReferenceBlobStore,
   StoredAssetReferenceResolver,
+  type HongKongMirrorUrlSigner,
 } from './asset-reference-resolver';
 import { createInitialWorkflowState, createNodeRunSnapshot } from './workflow-dag';
-import { acquireVideoUpscaleUpload } from './video-upscale-upload-limit';
+import { createVideoUpscaleUpload } from './video-upscale-upload';
 import { VideoUpscaleTemporaryFiles } from './video-upscale-temporary-files';
 import {
   createAuthorizedTestRunWorker,
@@ -2062,15 +2065,12 @@ describe('createRunWorker asset hydration boundary', () => {
         }
         expect(requestFiles?.size).toBe(0);
         await expect(file!.arrayBuffer()).rejects.toThrow();
-        // 原任务仍在 Provider 里，本进程应已能接纳两次后续上传。
-        const waitSignal = AbortSignal.timeout(1000);
-        const first = await acquireVideoUpscaleUpload(waitSignal);
-        try {
-          const second = await acquireVideoUpscaleUpload(waitSignal);
-          second();
-        } finally {
-          first();
-        }
+        // 原任务仍在 Provider 里，其他上传可以独立开始，且不共用临时文件。
+        const uploads = Array.from({ length: 4 }, () =>
+          createVideoUpscaleUpload(AbortSignal.timeout(1000), vi.fn()),
+        );
+        expect(new Set(uploads.map((upload) => upload.temporaryFiles)).size).toBe(4);
+        await Promise.all(uploads.map((upload) => upload.close()));
         return {
           result: {
             provider: 'newapi',
@@ -3729,3 +3729,304 @@ function fixtures(
     blobStore: { get },
   };
 }
+
+describe('香港 OSS 镜像直链签发与回落', () => {
+  const mirrorUrl =
+    'https://canvas-media-hk-120928.s3.oss-cn-hongkong.aliyuncs.com/assets/mirrored-v1?X-Amz-Signature=synthetic';
+  const fallbackUrl =
+    'https://canvas.example.com/v1/provider-assets/asset/versions/1/content?access_token=synthetic';
+
+  it('带 hk-v1 标记的图片（版本级或 v1 资产级）与视频优先使用香港 OSS 直链并通过预检', async () => {
+    const imageBytes = Buffer.from('hk-mirrored-image');
+    const videoBytes = Buffer.from('hk-mirrored-video');
+    const { repository, blobStore } = fixtures({
+      assets: [
+        {
+          ...asset(imageAssetId, 'image', 'image/png', imageBytes, projectId),
+          metadata: { imageMirror: 'hk-v1' },
+        },
+        asset(videoAssetId, 'video', 'video/mp4', videoBytes, projectId),
+      ],
+      versions: [
+        {
+          assetId: imageAssetId,
+          version: 1,
+          sizeBytes: BigInt(imageBytes.byteLength),
+          contentKey: 'objects/image-current',
+        },
+        {
+          assetId: videoAssetId,
+          version: 1,
+          sizeBytes: BigInt(videoBytes.byteLength),
+          contentKey: 'objects/video-current',
+          metadata: { videoMirror: 'hk-v1' },
+        },
+      ],
+      blobs: {
+        'objects/image-current': imageBytes,
+        'objects/video-current': videoBytes,
+      },
+    });
+    const hongKongMirrorUrlSigner = vi.fn<HongKongMirrorUrlSigner>(async () => mirrorUrl);
+    const providerAssetUrlSigner = vi.fn(() => fallbackUrl);
+    const providerAssetPreflight = vi.fn(async () => undefined);
+    const resolver = new StoredAssetReferenceResolver(repository, blobStore, {
+      hongKongMirrorUrlSigner,
+      providerAssetUrlSigner,
+      providerAssetPreflight,
+    });
+
+    const imageSnapshot = await resolver.resolve(
+      referenceSnapshot({
+        sourceMediaType: 'image',
+        targetMediaType: 'video',
+        role: 'firstFrame',
+        assetId: imageAssetId,
+        mimeType: 'image/png',
+        modelAlias: 'kling4.5极速版',
+      }),
+      { userId },
+    );
+    expect(imageSnapshot.inputs[0]?.snapshot.data.contentUrl).toBe(mirrorUrl);
+    expect(hongKongMirrorUrlSigner).toHaveBeenCalledWith('objects/image-current', {
+      expiresIn: 3600,
+      contentType: 'image/png',
+      sizeBytes: imageBytes.byteLength,
+      mediaType: 'image',
+    });
+    expect(providerAssetPreflight).toHaveBeenCalledWith(mirrorUrl, 'image');
+    expect(providerAssetUrlSigner).not.toHaveBeenCalled();
+
+    const videoSnapshot = await resolver.resolve(
+      referenceSnapshot({
+        sourceMediaType: 'video',
+        targetMediaType: 'video',
+        role: 'content',
+        assetId: videoAssetId,
+        mimeType: 'video/mp4',
+        modelAlias: 'wan3.0-video',
+      }),
+      { userId },
+    );
+    expect(videoSnapshot.inputs[0]?.snapshot.data.contentUrl).toBe(mirrorUrl);
+    expect(providerAssetPreflight).toHaveBeenCalledWith(mirrorUrl, 'video');
+    expect(providerAssetUrlSigner).not.toHaveBeenCalled();
+  });
+
+  it('无 hk-v1、本地上传文件、或 v2 仅资产级带标记时仍走本站 /v1/provider-assets/ 路由', async () => {
+    const content = Buffer.from('non-mirrored-image');
+    const localRoot = await mkdtemp(join(tmpdir(), 'canvas-hk-mirror-local-'));
+    try {
+      const localKey = 'local-image';
+      await mkdir(join(localRoot, 'objects'), { recursive: true });
+      await writeFile(join(localRoot, 'objects', localKey), content);
+
+      const { repository, blobStore } = fixtures({
+        assets: [
+          asset(imageAssetId, 'image', 'image/png', content, projectId),
+          {
+            ...asset(videoAssetId, 'image', 'image/png', content, projectId),
+            contentKey: localKey,
+            metadata: { imageMirror: 'hk-v1' },
+          },
+          {
+            ...asset(textAssetId, 'image', 'image/png', content, projectId),
+            metadata: { imageMirror: 'hk-v1' },
+          },
+        ],
+        versions: [
+          {
+            assetId: imageAssetId,
+            version: 1,
+            sizeBytes: BigInt(content.byteLength),
+            contentKey: 'objects/image-current',
+          },
+          {
+            assetId: videoAssetId,
+            version: 1,
+            sizeBytes: BigInt(content.byteLength),
+            contentKey: localKey,
+            metadata: { imageMirror: 'hk-v1' },
+          },
+          {
+            assetId: textAssetId,
+            version: 2,
+            sizeBytes: BigInt(content.byteLength),
+            contentKey: 'objects/image-v2',
+          },
+        ],
+        blobs: {
+          'objects/image-current': content,
+          'objects/image-v2': content,
+        },
+      });
+      const hongKongMirrorUrlSigner = vi.fn<HongKongMirrorUrlSigner>(async () => mirrorUrl);
+      const providerAssetUrlSigner = vi.fn(() => fallbackUrl);
+      const resolver = new StoredAssetReferenceResolver(repository, blobStore, {
+        uploadLocalRoot: localRoot,
+        hongKongMirrorUrlSigner,
+        providerAssetUrlSigner,
+      });
+
+      const plain = await resolver.resolve(
+        referenceSnapshot({
+          sourceMediaType: 'image',
+          targetMediaType: 'video',
+          role: 'firstFrame',
+          assetId: imageAssetId,
+          mimeType: 'image/png',
+          modelAlias: 'kling4.5极速版',
+        }),
+        { userId },
+      );
+      const fromLocal = await resolver.resolve(
+        referenceSnapshot({
+          sourceMediaType: 'image',
+          targetMediaType: 'video',
+          role: 'firstFrame',
+          assetId: videoAssetId,
+          mimeType: 'image/png',
+          modelAlias: 'kling4.5极速版',
+        }),
+        { userId },
+      );
+      const v2Snapshot = referenceSnapshot({
+        sourceMediaType: 'image',
+        targetMediaType: 'video',
+        role: 'firstFrame',
+        assetId: textAssetId,
+        mimeType: 'image/png',
+        modelAlias: 'kling4.5极速版',
+      });
+      const v2Input = v2Snapshot.inputs[0]!;
+      const v2 = await resolver.resolve(
+        {
+          ...v2Snapshot,
+          inputs: [
+            {
+              ...v2Input,
+              sourceAssetVersion: 2,
+              snapshot: {
+                ...v2Input.snapshot,
+                data: {
+                  ...v2Input.snapshot.data,
+                  contentUrl: `/v1/assets/${textAssetId}/versions/2/content`,
+                },
+              },
+            },
+          ],
+        },
+        { userId },
+      );
+
+      expect(plain.inputs[0]?.snapshot.data.contentUrl).toBe(fallbackUrl);
+      expect(fromLocal.inputs[0]?.snapshot.data.contentUrl).toBe(fallbackUrl);
+      expect(v2.inputs[0]?.snapshot.data.contentUrl).toBe(fallbackUrl);
+      expect(hongKongMirrorUrlSigner).not.toHaveBeenCalled();
+      expect(providerAssetUrlSigner).toHaveBeenCalledTimes(3);
+    } finally {
+      await rm(localRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['returns undefined', async () => undefined, async () => undefined],
+    [
+      'rejects',
+      async () => {
+        throw new Error('oss head timeout');
+      },
+      async () => undefined,
+    ],
+    [
+      'fails preflight',
+      async () => mirrorUrl,
+      async (url: string) => {
+        if (url === mirrorUrl) throw new Error('preflight failed on mirror');
+      },
+    ],
+  ])('香港 OSS 直链 %s 时自动回落到本站 /v1/provider-assets/', async (_label, sign, preflight) => {
+    const content = Buffer.from('fallback-image');
+    const { repository, blobStore } = fixtures({
+      assets: [
+        {
+          ...asset(imageAssetId, 'image', 'image/png', content, projectId),
+          metadata: { imageMirror: 'hk-v1' },
+        },
+      ],
+      blobs: { 'objects/image-current': content },
+    });
+    const hongKongMirrorUrlSigner = vi.fn<HongKongMirrorUrlSigner>(sign);
+    const providerAssetUrlSigner = vi.fn(() => fallbackUrl);
+    const providerAssetPreflight = vi.fn<ProviderAssetPreflight>(preflight);
+    const resolver = new StoredAssetReferenceResolver(repository, blobStore, {
+      hongKongMirrorUrlSigner,
+      providerAssetUrlSigner,
+      providerAssetPreflight,
+    });
+
+    const resolved = await resolver.resolve(
+      referenceSnapshot({
+        sourceMediaType: 'image',
+        targetMediaType: 'video',
+        role: 'firstFrame',
+        assetId: imageAssetId,
+        mimeType: 'image/png',
+        modelAlias: 'kling4.5极速版',
+      }),
+      { userId },
+    );
+
+    expect(resolved.inputs[0]?.snapshot.data.contentUrl).toBe(fallbackUrl);
+    expect(hongKongMirrorUrlSigner).toHaveBeenCalledTimes(1);
+    expect(providerAssetUrlSigner).toHaveBeenCalledTimes(1);
+    expect(providerAssetPreflight).toHaveBeenLastCalledWith(fallbackUrl, 'image');
+  });
+
+  it('未启用或缺少只读凭据时 createHongKongMirrorUrlSignerFromEnvironment 返回空对象', () => {
+    expect(createHongKongMirrorUrlSignerFromEnvironment({})).toEqual({});
+    expect(
+      createHongKongMirrorUrlSignerFromEnvironment({
+        OSS_VIDEO_ENABLED: 'true',
+        OSS_VIDEO_BUCKET: 'canvas-media-hk-test',
+        OSS_VIDEO_READ_KEY: 'ak-only',
+      }),
+    ).toEqual({});
+    const signer = createHongKongMirrorUrlSignerFromEnvironment({
+      OSS_VIDEO_ENABLED: 'true',
+      OSS_VIDEO_BUCKET: 'canvas-media-hk-test',
+      OSS_VIDEO_READ_KEY: 'ak-test',
+      OSS_VIDEO_READ_SECRET: 'sk-test',
+    });
+    expect(typeof signer.sign).toBe('function');
+    signer.close?.();
+  });
+
+  it('香港 OSS 预签名 URL 不附带 response-content-type（兼容阿里云 OSS 只读签名）', async () => {
+    const sendSpy = vi.spyOn(S3Client.prototype, 'send').mockResolvedValueOnce({
+      ContentLength: 123,
+      ContentType: 'image/png',
+    } as never);
+    try {
+      const signer = createHongKongMirrorUrlSignerFromEnvironment({
+        OSS_VIDEO_ENABLED: 'true',
+        OSS_VIDEO_BUCKET: 'canvas-media-hk-test',
+        OSS_VIDEO_READ_KEY: 'ak-test',
+        OSS_VIDEO_READ_SECRET: 'sk-test',
+      });
+      const signed = await signer.sign!('assets/test/v1-hash', {
+        expiresIn: 60,
+        contentType: 'image/png',
+        sizeBytes: 123,
+        mediaType: 'image',
+      });
+      expect(signed).toBeDefined();
+      const parsed = new URL(signed!);
+      expect(parsed.hostname).toBe('canvas-media-hk-test.s3.oss-cn-hongkong.aliyuncs.com');
+      expect(parsed.searchParams.has('response-content-type')).toBe(false);
+      signer.close?.();
+    } finally {
+      sendSpy.mockRestore();
+    }
+  });
+});

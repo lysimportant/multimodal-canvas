@@ -221,6 +221,8 @@ export class FallbackRateLimiter implements RateLimiter {
   private readonly now: () => number;
   /** 下一次允许尝试主限流器的时间，单位毫秒；0 表示未处于冷却期。 */
   private primaryUnavailableUntil = 0;
+  /** 冷却到期后的半开单探测锁，避免并发请求同时打向尚未恢复的主限流器。 */
+  private halfOpenProbing = false;
 
   /**
    * 创建支持故障冷却和恢复的组合限流器，不主动访问或消费任一限流器。
@@ -263,18 +265,34 @@ export class FallbackRateLimiter implements RateLimiter {
     if (remainingMs > 0) {
       return this.consumeWhenUnavailable(key, options, remainingMs);
     }
+    if (this.halfOpenProbing) {
+      return this.consumeWhenUnavailable(
+        key,
+        options,
+        Math.min(this.failureCooldownMs, 1_000) || 1_000,
+      );
+    }
+    const isProbe = this.failureCooldownMs > 0 && this.primaryUnavailableUntil > 0;
+    if (isProbe) {
+      this.halfOpenProbing = true;
+    }
     try {
       const result = await this.primary.consume(key, options);
       this.primaryUnavailableUntil = 0;
       return result;
     } catch (error) {
-      this.primaryUnavailableUntil = this.now() + this.failureCooldownMs;
+      this.primaryUnavailableUntil =
+        this.failureCooldownMs > 0 ? this.now() + this.failureCooldownMs : 0;
       try {
         this.onPrimaryError?.(error);
       } catch {
         // 观察回调失败不能泄露错误或改变拒绝请求、备用限流的既定策略。
       }
       return this.consumeWhenUnavailable(key, options, this.failureCooldownMs);
+    } finally {
+      if (isProbe) {
+        this.halfOpenProbing = false;
+      }
     }
   }
 

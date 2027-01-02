@@ -1,10 +1,10 @@
 /** 对象存储、可选外部数据库和持久密钥测试；仅使用临时合成文件。 */
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { runtimeEnvironment } from './runtime.mjs';
+import { checkWorkerArchiveDirectory, runtimeEnvironment } from './runtime.mjs';
 
 /** 为单个用例创建稳定合成密钥，结束时精确清理临时目录。 */
 async function fixture(t) {
@@ -263,4 +263,37 @@ test('现有密钥格式损坏时拒绝启动且不生成新密钥', async (t) =
   await writeFile(join(options.directory, 'runtime.json'), '{}');
   await assert.rejects(runtimeEnvironment(options), { code: 'INVALID_RUNTIME_postgres' });
   assert.equal(await readFile(join(options.directory, 'runtime.json'), 'utf8'), '{}');
+});
+
+test('只检查 Worker 显式配置的归档目录，成功后不留文件', async (t) => {
+  const { directory, environment } = await fixture(t);
+  const archive = join(directory, 'archive');
+  await checkWorkerArchiveDirectory('worker', environment);
+  await checkWorkerArchiveDirectory('api', { RESULT_ASSET_ARCHIVE_DIR: archive });
+  await assert.rejects(stat(archive), { code: 'ENOENT' });
+
+  await mkdir(archive);
+  await checkWorkerArchiveDirectory('worker', { RESULT_ASSET_ARCHIVE_DIR: archive });
+  assert.deepEqual(await readdir(archive), []);
+});
+
+test('Worker 拒绝空白、相对路径、缺失目录和普通文件，错误不回显路径', async (t) => {
+  const { directory } = await fixture(t);
+  const missing = join(directory, 'missing-archive');
+  const file = join(directory, 'archive-file');
+  await writeFile(file, 'synthetic');
+
+  for (const value of ['', ' \t ', 'synthetic-relative-archive', missing, file]) {
+    await assert.rejects(
+      checkWorkerArchiveDirectory('worker', { RESULT_ASSET_ARCHIVE_DIR: value }),
+      (error) => {
+        assert.equal(error.code, 'INVALID_RUNTIME_RESULT_ASSET_ARCHIVE_DIR');
+        assert.equal(error.path, undefined);
+        if (value.trim()) assert.ok(!error.message.includes(value));
+        return true;
+      },
+    );
+  }
+  await assert.rejects(stat(missing), { code: 'ENOENT' });
+  assert.equal(await readFile(file, 'utf8'), 'synthetic');
 });

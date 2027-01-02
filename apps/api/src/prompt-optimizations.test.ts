@@ -196,7 +196,6 @@ beforeEach(() => {
   vi.stubEnv('NODE_ENV', 'test');
   vi.stubEnv('API_AUTH_TOKEN', '');
   vi.stubEnv('API_JWT_SECRET', '');
-  vi.stubEnv('RUN_MAX_ACTIVE_PER_PROJECT', '');
   for (const mediaType of ['TEXT', 'IMAGE', 'AUDIO', 'VIDEO'])
     vi.stubEnv(`NEW_API_${mediaType}_MODEL`, '');
 });
@@ -439,8 +438,9 @@ describe('独立 Skill 提示词优化 API', () => {
     },
   );
 
-  it('同项目并发不同键不能突破配额，已有键可恢复，取消后释放额度', async () => {
-    vi.stubEnv('RUN_MAX_ACTIVE_PER_PROJECT', '1');
+  it('同项目可排队超过 20 个优化任务，已有键可恢复且取消后仍可提交', async () => {
+    vi.stubEnv('RUN_MAX_ACTIVE_PER_PROJECT', '20');
+    vi.stubEnv('API_RATE_LIMIT_PER_MINUTE', '');
     const ctx = await fixture({ stepDelayMs: 60_000 });
     const gate = submissionGate();
     const getSkill = ctx.promptSkillStore.get.bind(ctx.promptSkillStore);
@@ -449,7 +449,7 @@ describe('独立 Skill 提示词优化 API', () => {
       return getSkill(...args);
     });
     const projectReads = vi.spyOn(ctx.projectStore, 'get');
-    const requests = Array.from({ length: 6 }, (_, index) =>
+    const requests = Array.from({ length: 21 }, (_, index) =>
       ctx.app
         .inject({
           method: 'POST',
@@ -459,20 +459,21 @@ describe('独立 Skill 提示词优化 API', () => {
         .then((response) => response),
     );
     try {
-      await vi.waitFor(() => expect(projectReads).toHaveBeenCalledTimes(6));
+      await vi.waitFor(() => expect(projectReads).toHaveBeenCalledTimes(requests.length));
     } finally {
       gate.release();
     }
     const responses = await Promise.all(requests);
-    expect(responses.filter((response) => response.statusCode === 202)).toHaveLength(1);
-    expect(responses.filter((response) => response.statusCode === 429)).toHaveLength(5);
-    expect(await ctx.runService.listByProject(ctx.project.id)).toHaveLength(1);
-    const acceptedIndex = responses.findIndex((response) => response.statusCode === 202);
-    const runId = responses[acceptedIndex]!.json().optimization.runId;
+    expect(responses.every((response) => response.statusCode === 202)).toBe(true);
+    expect(responses.every((response) => response.json().optimization.status === 'queued')).toBe(
+      true,
+    );
+    expect(await ctx.runService.listByProject(ctx.project.id)).toHaveLength(requests.length);
+    const runId = responses[0]!.json().optimization.runId;
     const replay = await ctx.app.inject({
       method: 'POST',
       url: ctx.url,
-      payload: { ...ctx.payload, idempotencyKey: `concurrent-${acceptedIndex}` },
+      payload: { ...ctx.payload, idempotencyKey: 'concurrent-0' },
     });
     expect(replay.statusCode).toBe(202);
     expect(replay.json().optimization.runId).toBe(runId);
@@ -492,16 +493,17 @@ describe('独立 Skill 提示词优化 API', () => {
     expect(ctx.executor).not.toHaveBeenCalled();
   });
 
-  it('同项目存储失败不堵塞后续请求，不同项目不等待该项目的提交', async () => {
+  it('不同幂等键或项目可独立提交，同键等待并在存储失败后继续', async () => {
     const ctx = await fixture({ stepDelayMs: 60_000 });
     const otherProject = await ctx.projectStore.create({ name: '另一个优化项目' }, { ownerId });
     const gate = submissionGate();
     const entered = submissionGate();
-    vi.spyOn(ctx.promptSkillStore, 'get').mockImplementationOnce(async () => {
+    const skillReads = vi.spyOn(ctx.promptSkillStore, 'get').mockImplementationOnce(async () => {
       entered.release();
       await gate.promise;
       throw new Error('synthetic skill lookup failure');
     });
+    const projectReads = vi.spyOn(ctx.projectStore, 'get');
     const first = ctx.app
       .inject({ method: 'POST', url: ctx.url, payload: ctx.payload })
       .then((response) => response);
@@ -509,19 +511,34 @@ describe('独立 Skill 提示词优化 API', () => {
     const second = ctx.app
       .inject({ method: 'POST', url: ctx.url, payload: ctx.payload })
       .then((response) => response);
-    try {
-      const other = await ctx.app.inject({
+    let independentStatusCodes: number[] | undefined;
+    const independent = Promise.all([
+      ctx.app.inject({
+        method: 'POST',
+        url: ctx.url,
+        payload: { ...ctx.payload, idempotencyKey: 'different-key' },
+      }),
+      ctx.app.inject({
         method: 'POST',
         url: `/v1/projects/${otherProject.id}/prompt-optimizations`,
         payload: ctx.payload,
+      }),
+    ]).then((responses) => {
+      independentStatusCodes = responses.map((response) => response.statusCode);
+    });
+    try {
+      await vi.waitFor(() => {
+        expect(projectReads).toHaveBeenCalledTimes(4);
+        expect(independentStatusCodes).toEqual([202, 202]);
       });
-      expect(other.statusCode).toBe(202);
+      expect(skillReads).toHaveBeenCalledTimes(3);
     } finally {
       gate.release();
+      await Promise.allSettled([first, second, independent]);
     }
     expect((await first).statusCode).toBe(503);
     expect((await second).statusCode).toBe(202);
-    expect(await ctx.runService.listByProject(ctx.project.id)).toHaveLength(1);
+    expect(await ctx.runService.listByProject(ctx.project.id)).toHaveLength(2);
   });
 
   it('queued 恢复使用原快照，补发失败返回 503，同键重试不重复执行', async () => {
@@ -764,9 +781,8 @@ describe('独立 Skill 提示词优化 API', () => {
     ).toBe(404);
   });
 
-  it('配额满时允许读取幂等任务，拒绝新优化；归档项目及非法输入不触发供应商', async () => {
-    vi.stubEnv('RUN_MAX_ACTIVE_PER_PROJECT', '1');
-    const ctx = await fixture({ stepDelayMs: 1000 });
+  it('新优化与幂等重放均可提交；归档项目及非法输入不触发供应商', async () => {
+    const ctx = await fixture({ stepDelayMs: 60_000 });
     const first = await ctx.app.inject({ method: 'POST', url: ctx.url, payload: ctx.payload });
     expect(first.statusCode).toBe(202);
     expect(
@@ -780,7 +796,7 @@ describe('独立 Skill 提示词优化 API', () => {
           payload: { ...ctx.payload, idempotencyKey: 'second' },
         })
       ).statusCode,
-    ).toBe(429);
+    ).toBe(202);
     await ctx.runService.cancel(first.json().optimization.runId);
     for (const change of [
       { skillId: 'missing' },
@@ -830,7 +846,7 @@ describe('独立 Skill 提示词优化 API', () => {
     const read = await ctx.app.inject({ method: 'GET', url: `${ctx.url}/${runId}` });
     expect(read.json().optimization).toMatchObject({
       status: 'failed',
-      error: '生成失败，请稍后重试（错误码：GENERATION_FAILED）',
+      error: persisted?.error,
     });
     expect(read.json().optimization).not.toHaveProperty('promptDocument');
     const repeated = await ctx.app.inject({ method: 'POST', url: ctx.url, payload });

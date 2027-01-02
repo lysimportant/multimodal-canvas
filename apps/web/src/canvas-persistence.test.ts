@@ -1,5 +1,6 @@
+import { applyNodeChanges } from '@xyflow/react';
 import { describe, expect, it, vi } from 'vitest';
-import { toCanvasDocument } from './canvas-utils';
+import { fromCanvasDocument, toCanvasDocument } from './canvas-utils';
 import { CanvasPersistence, sameCanvasContent, type CanvasSnapshot } from './canvas-persistence';
 
 /** 含运行字段、默认端口及待裁剪成员的合成画布，用于对照既有文档格式。 */
@@ -40,6 +41,79 @@ function canvas(): CanvasSnapshot {
 }
 
 describe('画布持久化快照复用', () => {
+  it('114 节点中 60 个旧缺省值在移动另一个节点时只产生 1 个节点变化，并可再次保存', () => {
+    const legacyDocument = {
+      revision: 4,
+      nodes: Array.from({ length: 114 }, (_, index) => ({
+        id: `node-${index}`,
+        type: 'image' as const,
+        position: { x: index * 10, y: index * 5 },
+        ...(index < 54 ? { width: 512, height: 288 } : {}),
+        data: {
+          label: `节点 ${index}`,
+          mediaType: 'image' as const,
+          mode: 'generate' as const,
+          ...(index < 54 ? { mimeType: 'image/webp' } : {}),
+        },
+      })),
+      edges: [],
+    };
+    const restored = fromCanvasDocument(legacyDocument);
+    expect(restored.nodes).toHaveLength(114);
+    expect(restored.nodes.slice(54).every((node) => node.width === 230)).toBe(true);
+    expect(restored.nodes.slice(54).every((node) => node.height === 216)).toBe(true);
+    expect(
+      restored.nodes.slice(54).every((node) => node.data.mimeType === 'application/octet-stream'),
+    ).toBe(true);
+
+    const cache = new CanvasPersistence();
+    const source = restored;
+    const before = cache.capture(source).document(4);
+    expect(before.nodes).toEqual(legacyDocument.nodes);
+    const moved = {
+      ...source,
+      nodes: applyNodeChanges(
+        [{ type: 'position', id: 'node-0', position: { x: 2_000, y: 1_000 } }],
+        source.nodes,
+      ),
+    };
+    const after = JSON.parse(cache.capture(moved).serialize(5)) as typeof before;
+    const changedNodeIds = after.nodes
+      .filter((node, index) => JSON.stringify(node) !== JSON.stringify(legacyDocument.nodes[index]))
+      .map((node) => node.id);
+
+    expect(changedNodeIds).toEqual(['node-0']);
+    expect(after.nodes.slice(54).every((node) => !('width' in node) && !('height' in node))).toBe(
+      true,
+    );
+    expect(after.nodes.slice(54).every((node) => !('mimeType' in node.data))).toBe(true);
+    expect(after.nodes[0]).toMatchObject({ width: 512, height: 288 });
+    expect(after.nodes[0].data.mimeType).toBe('image/webp');
+
+    const reloaded = fromCanvasDocument(after);
+    const resaved = toCanvasDocument(reloaded.nodes, reloaded.edges, 6, reloaded.groups);
+    expect(resaved.nodes).toEqual(after.nodes);
+  });
+
+  it.each([{ width: 230 }, { height: 216 }, { mimeType: 'application/octet-stream' }])(
+    '显式保存为展示回退值的字段仍与缺失字段区分 %j',
+    ({ width, height, mimeType }) => {
+      const basic = { ...canvas().nodes[0]!, width: undefined, height: undefined };
+      const implicit = fromCanvasDocument(toCanvasDocument([basic], [], 1));
+      const explicit = fromCanvasDocument(
+        toCanvasDocument([{ ...basic, width, height, data: { ...basic.data, mimeType } }], [], 1),
+      );
+      const cache = new CanvasPersistence();
+      const original = cache.capture(implicit);
+
+      expect(original.matches(explicit)).toBe(false);
+      const saved = cache.capture(explicit).document(2).nodes[0]!;
+      expect(saved.width).toBe(width);
+      expect(saved.height).toBe(height);
+      expect(saved.data.mimeType).toBe(mimeType);
+    },
+  );
+
   it('大画布只编码有变化的节点块，文档、草稿和请求逐字一致，换序和跨块增删不漏改', () => {
     const cache = new CanvasPersistence();
     const original = canvas();

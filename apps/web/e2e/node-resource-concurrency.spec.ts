@@ -17,9 +17,9 @@ import {
 } from '@multimodal-canvas/domain';
 
 /** 截图和请求证据保存在 Git 忽略目录，不修改共享测试结果或 checkpoint。 */
-const evidenceDirectory = fileURLToPath(
-  new URL('../../../.data/node-resource-concurrency/', import.meta.url),
-);
+const evidenceDirectory =
+  process.env.CANVAS_E2E_EVIDENCE_DIR ??
+  fileURLToPath(new URL('../../../.data/node-resource-concurrency/', import.meta.url));
 /** 媒体内容取自仓库，不访问资源服务器或付费 Provider。 */
 const poster = readFileSync(new URL('../public/demo/field-study-poster.jpg', import.meta.url));
 /** 独立合成项目，不复用真实项目 ID。 */
@@ -130,8 +130,7 @@ async function installFixture(page: Page, baseURL: string | undefined) {
   let order = 0;
   let canvasReads = 0;
   let runListReads = 0;
-  let generationConcurrency = 20;
-  const concurrencyWrites: number[] = [];
+  const retiredConcurrencyRequests: string[] = [];
   let holdAResponse = true;
   let releaseA!: () => void;
   const aResponseGate = new Promise<void>((resolve) => {
@@ -175,6 +174,8 @@ async function installFixture(page: Page, baseURL: string | undefined) {
     const path = url.pathname;
     const method = request.method();
     if (!path.startsWith('/v1/')) {
+      if (method === 'GET' && url.origin === webOrigin && path === '/version.json')
+        return route.continue();
       if (
         url.origin === webOrigin &&
         method === 'GET' &&
@@ -221,22 +222,8 @@ async function installFixture(page: Page, baseURL: string | undefined) {
     }
     if (method === 'GET' && path === '/v1/prompt-skills') return json(route, { skills: [] });
     if (path === '/v1/admin/generation-concurrency') {
-      if (method === 'GET') {
-        return json(route, { settings: { concurrency: generationConcurrency, scope: 'queue' } });
-      }
-      if (method === 'PATCH') {
-        const body = request.postDataJSON() as { concurrency?: unknown };
-        if (
-          typeof body.concurrency !== 'number' ||
-          !Number.isSafeInteger(body.concurrency) ||
-          body.concurrency < 1
-        ) {
-          return json(route, { error: '并发数量必须是正整数' }, 400);
-        }
-        generationConcurrency = body.concurrency;
-        concurrencyWrites.push(generationConcurrency);
-        return json(route, { settings: { concurrency: generationConcurrency, scope: 'queue' } });
-      }
+      retiredConcurrencyRequests.push(method);
+      return json(route, { error: 'not found' }, 404);
     }
     if (method === 'GET' && path === '/v1/settings/ai')
       return json(route, {
@@ -345,7 +332,7 @@ async function installFixture(page: Page, baseURL: string | undefined) {
     apiRequests,
     submissions,
     canvasWrites,
-    concurrencyWrites,
+    retiredConcurrencyRequests,
     runs,
     completedOrder,
     runReads,
@@ -430,7 +417,7 @@ const test = base.extend<{ scenario: Scenario }>({
             apiRequests: scenario.apiRequests,
             submissions: scenario.submissions,
             canvasWrites: scenario.canvasWrites,
-            concurrencyWrites: scenario.concurrencyWrites,
+            retiredConcurrencyRequests: scenario.retiredConcurrencyRequests,
             canvasReads: scenario.canvasReads(),
             runListReads: scenario.runListReads(),
             runReads: scenario.runReads,
@@ -580,19 +567,25 @@ async function dragSelect(page: Page, input: Locator, text: string) {
   await expect(page.getByRole('listbox', { name: '选择资源', exact: true })).toBeHidden();
 }
 
-/** 真实鼠标点击已禁用按钮，验证不会通过残留事件重复提交。 */
+/** 第二次按下同一位置只能触发取消确认。保留原任务，验证没有重复提交入口。 */
 async function attemptDuplicate(page: Page, editor: Locator) {
-  const button = editor.getByRole('button', { name: '生成中', exact: true });
-  await expect(button).toBeDisabled();
-  const box = await button.boundingBox();
-  if (!box) throw new Error('忙碌按钮没有可点击矩形');
-  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2, { clickCount: 2 });
+  const dialog = page.getByRole('dialog', { name: '取消当前生成？' });
+  const stop = editor.getByRole('button', { name: '停止生成', exact: true });
+  await expect(editor.getByRole('button', { name: '生成', exact: true })).toHaveCount(0);
+  if (!(await dialog.isVisible())) await stop.click();
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole('button', { name: '继续生成', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expect(stop).toBeEnabled();
 }
 
 /** 同时检查完成状态、结果媒体与恢复可用的生成按钮。 */
 async function expectCompleted(page: Page, nodeId: GenerationNodeId) {
   const node = page.locator(`.react-flow__node[data-id="${nodeId}"]`);
-  await expect(node.locator('.flow-node-status').first()).toHaveAttribute('title', '已完成');
+  const editor = await openEditor(page, nodeId);
+  const status = node.locator('.flow-node-status').first();
+  await expect(status).toHaveText('已完成');
+  await expect(status.getByLabel('运行成功')).toHaveCount(1);
   await expect
     .poll(() =>
       node
@@ -601,7 +594,6 @@ async function expectCompleted(page: Page, nodeId: GenerationNodeId) {
         .evaluate((image: HTMLImageElement) => image.naturalWidth),
     )
     .toBeGreaterThan(0);
-  const editor = await openEditor(page, nodeId);
   await expect(editor.getByRole('button', { name: '生成', exact: true })).toBeEnabled();
 }
 
@@ -770,9 +762,12 @@ for (const phase of ['pending', 'running'] as const) {
       '/v1/nodes/node-a/runs',
       '/v1/nodes/node-b/runs',
     ]);
+    expect(new Set(scenario.submissions.map((entry) => entry.body.idempotencyKey)).size).toBe(2);
     for (const submission of scenario.submissions) {
       expect(submission.body).toMatchObject({
         projectId: project.id,
+        idempotencyKey: expect.stringMatching(/^canvas:operation-/),
+        canvasRevision: expect.any(Number),
         modelAlias: 'mock-image',
         credentialId: 'synthetic-node-resource-credential',
         parameters: {
@@ -843,7 +838,7 @@ test('reload 从服务端恢复两节点忙碌状态并防重复，终态刷新�
     const editor = await openEditor(page, nodeId);
     await expect(
       page.locator(`.react-flow__node[data-id="${nodeId}"] .flow-node-status`).first(),
-    ).toHaveAttribute('title', '运行中');
+    ).toHaveText('请求中');
     await attemptDuplicate(page, editor);
   }
   expect(scenario.submissions).toHaveLength(2);
@@ -1104,35 +1099,50 @@ test('连接选项排版无重叠，单点流星沿真实连线运动并持久�
   expect(scenario.submissions).toHaveLength(0);
 });
 
-test('设置页默认并发20，可保存大于20的值并刷新恢复，非法数值不能提交', async ({
+test('设置页移除管理员生成并发，用户默认份数超过 20 可刷新恢复', async ({
   page,
   scenario,
 }, testInfo) => {
   await page.goto('/settings');
-  await page.getByRole('tab', { name: '生成并发', exact: true }).click();
-  const input = page.getByRole('spinbutton', { name: '同时生成上限', exact: true });
-  const save = page.getByRole('button', { name: '保存并发', exact: true });
-  await expect(input).toHaveValue('20');
-  await expect(save).toBeDisabled();
-  for (const invalid of ['0', '-1', '1.5']) {
-    await input.fill(invalid);
-    await expect(input).toHaveAttribute('aria-invalid', 'true');
-    await expect(save).toBeDisabled();
-  }
-  expect(scenario.concurrencyWrites).toHaveLength(0);
+  const defaults = page.getByRole('tab', { name: '节点默认', exact: true });
+  await defaults.click();
+  await expect(page.getByRole('tab', { name: '生成并发', exact: true })).toHaveCount(0);
+  const input = page.getByRole('spinbutton', { name: '新节点默认生成数量' });
+  await expect(input).not.toHaveAttribute('max');
   await input.fill('32');
-  await expect(save).toBeEnabled();
-  await save.click();
-  await expect(page.getByText(/当前已保存：32/)).toBeVisible();
-  expect(scenario.concurrencyWrites).toEqual([32]);
-  await page.reload();
-  await page.getByRole('tab', { name: '生成并发', exact: true }).click();
+  await input.blur();
   await expect(input).toHaveValue('32');
-  await expect(save).toBeDisabled();
-  expect(scenario.concurrencyWrites).toEqual([32]);
+  await page.reload();
+  await defaults.click();
+  await expect(input).toHaveValue('32');
+  expect(scenario.retiredConcurrencyRequests).toEqual([]);
   expect(scenario.submissions).toHaveLength(0);
   expect(scenario.canvasWrites).toHaveLength(0);
-  await screenshot(page, testInfo, 'settings-generation-concurrency');
+  await screenshot(page, testInfo, 'settings-generation-count');
+});
+
+test('移动端默认份数支持键盘编辑，刷新后保留且不读写管理员并发', async ({ page, scenario }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/settings');
+  const defaults = page.getByRole('tab', { name: '节点默认', exact: true });
+  await defaults.click();
+  const input = page.getByRole('spinbutton', { name: '新节点默认生成数量' });
+  await input.click();
+  await expect(input).toBeFocused();
+  await input.press('ControlOrMeta+a');
+  await input.pressSequentially('42');
+  await input.press('Tab');
+  await expect(input).not.toBeFocused();
+  await page.reload();
+  await defaults.click();
+  await expect(input).toHaveValue('42');
+  await input.scrollIntoViewIfNeeded();
+  await expect(input).toBeInViewport({ ratio: 1 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await expect(page.getByRole('tab', { name: '生成并发', exact: true })).toHaveCount(0);
+  expect(scenario.retiredConcurrencyRequests).toEqual([]);
+  expect(scenario.submissions).toHaveLength(0);
+  expect(scenario.canvasWrites).toHaveLength(0);
 });
 
 test('从展开抽屉拖入提示词后确认引用，抽屉让出画布且不触发生成', async ({

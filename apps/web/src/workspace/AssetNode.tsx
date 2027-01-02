@@ -1059,8 +1059,8 @@ function NodeFloatingActionButton({ title, ...props }: ButtonProps & { title: st
  * @param status 节点当前运行状态。
  * @returns 排队、准备、运行、处理或取消请求中时为 true。
  */
-/** 已提交上游的任务超过 2 小时仍无终态（死任务）才开放强行中断。 */
-export const FORCE_FAIL_STALE_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+/** 已提交上游的任务超过 8900 秒仍无终态（死任务）才开放强行中断。 */
+export const FORCE_FAIL_STALE_TIMEOUT_MS = 8900 * 1000;
 
 function isNodeRunning(status: RunStatus | undefined): boolean {
   return (
@@ -1155,6 +1155,7 @@ const AssetNodeContent = memo(function AssetNodeContent({
   const isUnsentQueuedRun =
     effectiveRunStatus === 'queued' && !displayedUpstreamTaskId && !isLocallySubmitting;
   const currentRunCreatedAtMs =
+    !isLocallySubmitting &&
     currentRun &&
     data.runId &&
     currentRun.id === data.runId &&
@@ -2149,12 +2150,26 @@ const AssetNodeContent = memo(function AssetNodeContent({
     (effectiveRunStatus === 'failed' || effectiveRunStatus === 'cancelled')
       ? effectiveRunStatus
       : presentationState;
+  const nodeTimingStartedAtMs =
+    !isLocallySubmitting && typeof data.nodeTiming?.startedAt === 'string'
+      ? Date.parse(data.nodeTiming.startedAt)
+      : NaN;
+  const generationStartedAtMs = isLocallySubmitting
+    ? undefined
+    : Number.isFinite(nodeTimingStartedAtMs)
+      ? nodeTimingStartedAtMs
+      : Number.isFinite(currentRunCreatedAtMs)
+        ? currentRunCreatedAtMs
+        : undefined;
   const nodeStateContent = (
     <NodeStateContent
       state={nodeStatePresentationState}
       status={effectiveRunStatus}
       videoGenerationLabel={videoGeneration?.label}
       progress={data.mediaType === 'video' && isRecovering ? undefined : effectiveRunProgress}
+      startedAtMs={generationStartedAtMs}
+      runKey={isLocallySubmitting ? 'submitting' : (data.runId ?? id)}
+      timerActive={!selectionMode && renderDetail !== 'offscreen' && !batchView?.hidden}
       error={effectiveRunError}
       canRetry={
         canRetry &&
@@ -3685,11 +3700,69 @@ const AssetNodeContent = memo(function AssetNodeContent({
   );
 });
 
+function formatGenerationElapsed(milliseconds: number): string {
+  const safeMs = Number.isFinite(milliseconds) && milliseconds > 0 ? milliseconds : 0;
+  const totalSeconds = Math.floor(safeMs / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return hours > 0 ? `${hours}:${pad(minutes)}:${pad(seconds)}` : `${pad(minutes)}:${pad(seconds)}`;
+}
+
+/** 独立叶子组件订阅共享时钟，避免每秒计时重渲染整个节点。 */
+const GenerationElapsedTime = memo(function GenerationElapsedTime({
+  startedAtMs,
+  runKey,
+  active,
+}: {
+  startedAtMs?: number;
+  runKey: string;
+  active: boolean;
+}) {
+  const validStartedAtMs =
+    startedAtMs !== undefined && Number.isFinite(startedAtMs) ? startedAtMs : undefined;
+  const originRef = useRef<{ key: string; originMs: number } | null>(null);
+  const prev = originRef.current;
+  if (!prev) {
+    originRef.current = { key: runKey, originMs: validStartedAtMs ?? serverClockNow() };
+  } else if (runKey === 'submitting') {
+    if (prev.key !== 'submitting') {
+      originRef.current = { key: runKey, originMs: serverClockNow() };
+    }
+  } else if (prev.key === 'submitting') {
+    // 从本地提交无缝衔接到服务端运行记录，不因服务端时间戳晚到而倒跳回 00:00。
+    const originMs =
+      validStartedAtMs !== undefined && validStartedAtMs >= prev.originMs - 5_000
+        ? Math.min(prev.originMs, validStartedAtMs)
+        : (validStartedAtMs ?? prev.originMs);
+    originRef.current = { key: runKey, originMs };
+  } else if (prev.key !== runKey) {
+    originRef.current = { key: runKey, originMs: validStartedAtMs ?? serverClockNow() };
+  } else if (validStartedAtMs !== undefined && validStartedAtMs < prev.originMs) {
+    originRef.current = { key: runKey, originMs: validStartedAtMs };
+  }
+  const now = useSharedNodeClock(active);
+  const elapsedText = formatGenerationElapsed(Math.max(0, now - originRef.current!.originMs));
+  return (
+    <div className="flow-node-generation-footer">
+      <span className="flow-node-generation-elapsed" aria-label={`已耗时 ${elapsedText}`}>
+        <Clock3 size={12} aria-hidden="true" />
+        <span className="flow-node-generation-elapsed-label">已耗时</span>
+        <span className="flow-node-generation-elapsed-value">{elapsedText}</span>
+      </span>
+    </div>
+  );
+});
+
 function NodeStateContent({
   state,
   status,
   videoGenerationLabel,
   progress,
+  startedAtMs,
+  runKey = 'running',
+  timerActive = true,
   error,
   canRetry,
   canRecover,
@@ -3714,6 +3787,9 @@ function NodeStateContent({
   status?: RunStatus;
   videoGenerationLabel?: string;
   progress?: number;
+  startedAtMs?: number;
+  runKey?: string;
+  timerActive?: boolean;
   error?: string;
   canRetry: boolean;
   canRecover: boolean;
@@ -3751,7 +3827,18 @@ function NodeStateContent({
         role="status"
         aria-live="polite"
       >
+        <div className="flow-node-generation-stage" aria-hidden="true">
+          <span className="flow-node-generation-grid" />
+          <span className="flow-node-generation-block is-a" />
+          <span className="flow-node-generation-block is-b" />
+          <span className="flow-node-generation-block is-c" />
+        </div>
         <div className="flow-node-generation-panel">
+          <div className="flow-node-generation-emblem" aria-hidden="true">
+            <span className="flow-node-generation-emblem-orbit is-outer" />
+            <span className="flow-node-generation-emblem-orbit is-inner" />
+            <span className="flow-node-generation-emblem-core" />
+          </div>
           <div className="flow-node-generation-heading">
             <span className="flow-node-generation-indicator" aria-hidden="true" />
             <span className="flow-node-generation-label">{label}</span>
@@ -3793,6 +3880,7 @@ function NodeStateContent({
               />
             </div>
           </div>
+          <GenerationElapsedTime startedAtMs={startedAtMs} runKey={runKey} active={timerActive} />
           {stoppable ? (
             <Button
               type="button"
@@ -3810,7 +3898,7 @@ function NodeStateContent({
               type="button"
               className="button button-secondary flow-node-stop flow-node-force-fail nodrag nopan"
               onClick={() => void onForceFail?.()}
-              title="仅未发送到上游或超过 2 小时无响应的死任务可强行中断释放卡片"
+              title="仅未发送到上游或超过 8900 秒无响应的死任务可强行中断释放卡片"
             >
               <TriangleAlert size={13} aria-hidden="true" />
               强行中断

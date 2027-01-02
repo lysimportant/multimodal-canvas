@@ -279,7 +279,7 @@ export function freezeConnectedResourceReferences(
  * @param data 编辑前的节点文档与资料；不根据名称推断资产。
  * @param document 编辑后的正文，删除提及只改变正文，不缩减资料池。
  * @param resources 已解析的连线资料，保留冻结版本及原排序。
- * @returns 去重且可独立持久化的资料列表；移除资料必须走显式删除动作。
+ * @returns 去重且可独立持久化的资料列表，同版的既有附加帧按角色原序保留。
  */
 export function retainNodeResourceReferences(
   data: { promptDocument?: PromptDocument; resourceRefs?: NodeResourceRef[] },
@@ -306,17 +306,22 @@ export function retainNodeResourceReferences(
     if (!connectedByKey.has(key)) connectedByKey.set(key, resource);
   }
   const result: NodeResourceRef[] = [];
-  const seen = new Set<string>();
-  const add = (reference: NodeResourceRef, attached: boolean) => {
+  const indexByVersion = new Map<string, number>();
+  const savedIndexByRole = new Map<string, number>();
+  const add = (reference: NodeResourceRef, attached: boolean, fromSaved = false) => {
     const key = referenceIdentity(reference);
-    const existingIndex = result.findIndex((item) => referenceIdentity(item) === key);
-    if (existingIndex >= 0) {
+    const roleKey = JSON.stringify([key, reference.attached ? reference.role : undefined]);
+    // 已保存资料按用途去重。正文和连线派生的无角色引用可以复用同版任一既有用途。
+    const existingIndex = fromSaved
+      ? savedIndexByRole.get(roleKey)
+      : (savedIndexByRole.get(roleKey) ?? indexByVersion.get(key));
+    if (existingIndex !== undefined) {
       if (attached && !result[existingIndex]!.attached)
         result[existingIndex] = { ...result[existingIndex]!, attached: true };
       return;
     }
-    if (seen.has(key)) return;
-    seen.add(key);
+    if (fromSaved) savedIndexByRole.set(roleKey, result.length);
+    if (!indexByVersion.has(key)) indexByVersion.set(key, result.length);
     result.push(attached ? { ...reference, attached: true } : reference);
   };
   const referenceForConnected = (reference: NodeResourceRef): NodeResourceRef => {
@@ -340,6 +345,7 @@ export function retainNodeResourceReferences(
     add(
       referenceForConnected(reference),
       Boolean(reference.attached || (mentionKeys.has(key) && !connected)),
+      true,
     );
   }
 
@@ -363,7 +369,7 @@ export function retainNodeResourceReferences(
   for (const resource of resources) {
     if (resource.versionUnavailable || resource.assetVersion === undefined) continue;
     const key = referenceIdentity(resource);
-    if (result.some((reference) => referenceIdentity(reference) === key)) continue;
+    if (indexByVersion.has(key)) continue;
     const id = resource.sourceNodeId
       ? `connected:source:${encodeURIComponent(resource.sourceNodeId)}:${encodeURIComponent(resource.id)}`
       : `connected:${resource.id}`;

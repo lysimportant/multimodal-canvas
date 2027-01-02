@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { setImmediate } from 'node:timers/promises';
 import {
   createCredentialEncryptionKeyringFromEnvironment,
   type CredentialEncryptionKeyring,
@@ -35,6 +36,18 @@ import type {
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const FORCE_INTERRUPTED_ERROR_CODE = 'FORCE_INTERRUPTED_BY_USER';
 
+type RunControlState = {
+  forceInterrupted: boolean;
+  cancelRequested: boolean;
+  hasOutbox: boolean;
+};
+
+type RunControlRow = RunControlState & {
+  runId: string;
+  cancelled: boolean;
+  hasRetrieveOnlyOutbox: boolean;
+};
+
 function isForceInterruptedRow(
   row: { status?: string | null; error?: unknown } | null | undefined,
 ): boolean {
@@ -49,6 +62,10 @@ function isForceInterruptedRow(
 /** Worker-side Prisma adapter. API creates the row; worker only reconciles lifecycle state. */
 export class WorkerPrismaRunPersistence implements RunPersistence {
   private readonly credentialKeyring?: CredentialEncryptionKeyring;
+  private runControlBatch?: {
+    runIds: Set<string>;
+    result: Promise<Map<string, RunControlRow>>;
+  };
 
   constructor(
     /** Worker 运行与执行授权共用连接；调用方不得替换客户端。 */
@@ -67,6 +84,54 @@ export class WorkerPrismaRunPersistence implements RunPersistence {
 
   async close() {
     await this.prisma.$disconnect();
+  }
+
+  /** 同一事件循环合并控制状态读取；开始查询时摘除本批，后续读取仍能看到更新。 */
+  async getRunControlState(runId: string, retrieveOnly = false): Promise<RunControlState> {
+    if (!this.runControlBatch) {
+      const runIds = new Set<string>();
+      this.runControlBatch = {
+        runIds,
+        result: setImmediate().then(() => {
+          this.runControlBatch = undefined;
+          return this.readRunControlStates(runIds);
+        }),
+      };
+    }
+    const { runIds, result } = this.runControlBatch;
+    runIds.add(runId);
+    const row = (await result).get(runId);
+    if (!row) throw new Error('Run control query did not return a requested run');
+    return {
+      forceInterrupted: !retrieveOnly && row.forceInterrupted,
+      cancelRequested:
+        row.cancelRequested || (row.cancelled && !(retrieveOnly && row.hasRetrieveOnlyOutbox)),
+      hasOutbox: row.hasOutbox,
+    };
+  }
+
+  private async readRunControlStates(runIds: Set<string>): Promise<Map<string, RunControlRow>> {
+    const requested = JSON.stringify(
+      Array.from(runIds, (runId) => ({ runId, databaseRunId: databaseRunId(runId) })),
+    );
+    const rows = await this.prisma.$queryRaw<RunControlRow[]>`
+      SELECT requested."runId",
+        COALESCE(
+          r."status" = 'FAILED' AND r."error" -> 'code' = to_jsonb(${FORCE_INTERRUPTED_ERROR_CODE}::text),
+          false
+        ) AS "forceInterrupted",
+        COALESCE(
+          r."status" = 'CANCEL_REQUESTED' OR o."payload" -> 'cancelRequested' = 'true'::jsonb,
+          false
+        ) AS "cancelRequested",
+        COALESCE(r."status" = 'CANCELLED', false) AS "cancelled",
+        COALESCE(o."payload" -> 'retrieveOnly' = 'true'::jsonb, false) AS "hasRetrieveOnlyOutbox",
+        o."runId" IS NOT NULL AS "hasOutbox"
+      FROM jsonb_to_recordset(${requested}::jsonb) AS requested("runId" text, "databaseRunId" uuid)
+      LEFT JOIN "runs" AS r ON r."id" = requested."databaseRunId"
+      LEFT JOIN "run_outbox" AS o ON o."runId" = requested."runId"
+    `;
+    return new Map(rows.map((row) => [row.runId, row]));
   }
 
   /** outbox 取消意图不随生命周期更新消失；已受理只读恢复不继承旧取消终态。 */

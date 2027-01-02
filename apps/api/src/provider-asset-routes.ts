@@ -3,6 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { verifyProviderAssetAccessToken } from '@multimodal-canvas/credential-crypto';
 
 import type { AssetStore } from './assets';
+import { openAssetResponseStream } from './asset-response-stream';
 import type { AuthStore } from './auth-store';
 import { parseAssetByteRange, publicAssetContentType } from './asset-shares';
 import type { ProjectStore } from './projects';
@@ -166,10 +167,14 @@ export function registerProviderAssetRoutes(
         request.method === 'HEAD'
           ? undefined
           : source
-            ? await source.open(range ?? undefined)
+            ? await openAssetResponseStream(reply, source, range)
             : range
               ? content!.subarray(range.start, range.end + 1)
               : content;
+      if (reply.raw.destroyed) {
+        if (payload && !Buffer.isBuffer(payload)) payload.destroy();
+        return reply.hijack();
+      }
       if (request.method !== 'HEAD' && payload === undefined) {
         reply.removeHeader('content-type');
         reply.removeHeader('content-disposition');

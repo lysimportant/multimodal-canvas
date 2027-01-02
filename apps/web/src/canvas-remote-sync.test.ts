@@ -8,9 +8,11 @@ import {
 } from '@multimodal-canvas/domain';
 import { fromCanvasDocument } from './canvas-utils';
 import {
+  createGenerationRevisionReader,
   mergeIndependentCanvasEdits,
   mergeRemoteCanvasRuntime,
   remoteCanvasMatches,
+  sameGenerationInputs,
 } from './canvas-remote-sync';
 
 /** 最新一次运行失败：用于确认远端同步不复活旧结果的展示关联。 */
@@ -69,6 +71,186 @@ function textNode(id: string): CanvasDocument['nodes'][number] {
     data: { label: id, mode: 'generate', mediaType: 'text' },
   };
 }
+
+describe('生成前核对最新修订', () => {
+  it('忽略布局和派生产物，保留对上游内容、顺序与节点身份的校验', () => {
+    const base = document();
+    base.nodes.push(textNode('b'), textNode('c'));
+    base.edges = ['a', 'b'].map((targetNodeId, i) => ({
+      id: targetNodeId,
+      sourceNodeId: i === 0 ? 'b' : 'c',
+      sourceHandle: 'output:text',
+      targetNodeId,
+      targetHandle: 'input:content',
+      order: 0,
+    }));
+    const latest = structuredClone(base);
+    latest.revision++;
+    latest.nodes.push(textNode('derived'));
+    latest.nodes[0]!.position.x++;
+    expect(sameGenerationInputs(base, latest, 'a')).toBe(true);
+    latest.nodes[2]!.data.prompt = 'other';
+    expect(sameGenerationInputs(base, latest, 'a')).toBe(false);
+    delete latest.nodes[2]!.data.prompt;
+    latest.edges[0]!.order++;
+    expect(sameGenerationInputs(base, latest, 'a')).toBe(false);
+    latest.edges[0]!.order--;
+    latest.nodes.splice(1, 1);
+    expect(sameGenerationInputs(base, latest, 'a')).toBe(false);
+    expect(sameGenerationInputs(base, latest, 'missing')).toBe(false);
+  });
+});
+
+function deferredCanvas() {
+  let resolve!: (value: CanvasDocument | undefined) => void;
+  const promise = new Promise<CanvasDocument | undefined>((finish) => {
+    resolve = finish;
+  });
+  return { promise, resolve };
+}
+
+describe('同批生成读取服务端修订', () => {
+  it('读取期间出现更高需求时，所有等待者只拿到共享补读的新修订', async () => {
+    const base = { ...document(), revision: 8 };
+    const initial = deferredCanvas();
+    const supplement = deferredCanvas();
+    const read = vi
+      .fn()
+      .mockReturnValueOnce(initial.promise)
+      .mockReturnValueOnce(supplement.promise)
+      .mockResolvedValueOnce({ ...base, revision: 11 });
+    const revision = createGenerationRevisionReader(base, read, () => true);
+    expect(read).not.toHaveBeenCalled();
+    const older = revision('a', 9);
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    const newer = revision('a', 10);
+    const alsoNewer = revision('a', 10);
+    expect(read).toHaveBeenCalledTimes(1);
+    initial.resolve({ ...base, revision: 9 });
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    supplement.resolve({ ...base, revision: 10 });
+    await expect(Promise.all([older, newer, alsoNewer])).resolves.toEqual([10, 10, 10]);
+    await expect(revision('a', 9)).resolves.toBe(10);
+    expect(read).toHaveBeenCalledTimes(2);
+    await expect(revision('a', 11)).resolves.toBe(11);
+    expect(read).toHaveBeenCalledTimes(3);
+  });
+
+  it('补读仍落后时拒绝所有旧版本，后续调用可以重新读取', async () => {
+    const base = { ...document(), revision: 8 };
+    const initial = deferredCanvas();
+    const supplement = deferredCanvas();
+    const read = vi
+      .fn()
+      .mockReturnValueOnce(initial.promise)
+      .mockReturnValueOnce(supplement.promise)
+      .mockResolvedValueOnce({ ...base, revision: 11 });
+    const revision = createGenerationRevisionReader(base, read, () => true);
+    const older = revision('a', 9);
+    const newer = revision('a', 10);
+    initial.resolve({ ...base, revision: 9 });
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    const newest = revision('a', 11);
+    supplement.resolve({ ...base, revision: 10 });
+    await expect(Promise.all([older, newer, newest])).resolves.toEqual([
+      undefined,
+      undefined,
+      undefined,
+    ]);
+    expect(read).toHaveBeenCalledTimes(2);
+    await expect(revision('a', 11)).resolves.toBe(11);
+    expect(read).toHaveBeenCalledTimes(3);
+  });
+
+  it('32 份请求共用读取，基准和每个采用的版本只遍历一遍大图来建索引', async () => {
+    const base = { ...document(), revision: 8 };
+    const targets = Array.from({ length: 32 }, (_, index) => `target-${index}`);
+    const others = Array.from({ length: 1000 }, (_, index) => `unrelated-${index}`);
+    base.nodes.push(...[...targets, ...others].map(textNode));
+    base.edges = [...targets, ...others].map((id) => ({
+      id: `a-${id}`,
+      sourceNodeId: 'a',
+      sourceHandle: 'output:text',
+      targetNodeId: id,
+      targetHandle: 'input:content',
+      order: 0,
+    }));
+    const latest = { ...structuredClone(base), revision: 9 };
+    const newer = { ...structuredClone(base), revision: 10 };
+    const indexes = [base, latest, newer].map((item) => [
+      vi.spyOn(item.nodes, 'map'),
+      vi.spyOn(item.edges, Symbol.iterator),
+    ]);
+    const read = vi.fn().mockResolvedValueOnce(latest).mockResolvedValueOnce(newer);
+    const revision = createGenerationRevisionReader(base, read, () => true);
+    expect(indexes[0]![0]).not.toHaveBeenCalled();
+    for (const expected of [9, 10]) {
+      await expect(Promise.all(targets.map((id) => revision(id, expected)))).resolves.toEqual(
+        targets.map(() => expected),
+      );
+    }
+    expect(read).toHaveBeenCalledTimes(2);
+    for (const scans of indexes) for (const scan of scans) expect(scan).toHaveBeenCalledOnce();
+  });
+
+  it('读取报错或返回非法、不足的修订后仍可继续', async () => {
+    const base = { ...document(), revision: 8 };
+    const read = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('synthetic read failure'))
+      .mockResolvedValueOnce({ ...base, revision: 9.5 })
+      .mockResolvedValueOnce({ ...base, revision: 8 })
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({ ...base, revision: 9 });
+    const revision = createGenerationRevisionReader(base, read, () => true);
+    await expect(revision('a', Infinity)).resolves.toBeUndefined();
+    expect(read).not.toHaveBeenCalled();
+    await expect(revision('a', 9)).rejects.toThrow('synthetic read failure');
+    for (let index = 0; index < 3; index++) await expect(revision('a', 9)).resolves.toBeUndefined();
+    await expect(revision('a', 9)).resolves.toBe(9);
+    expect(read).toHaveBeenCalledTimes(5);
+  });
+
+  it('停止时不启动读取，等待中停止时也不返回版本或补读', async () => {
+    const base = { ...document(), revision: 8 };
+    let current = false;
+    const initial = deferredCanvas();
+    const read = vi.fn().mockReturnValue(initial.promise);
+    const revision = createGenerationRevisionReader(base, read, () => current);
+    await expect(revision('a', 9)).resolves.toBeUndefined();
+    expect(read).not.toHaveBeenCalled();
+    current = true;
+    const older = revision('a', 9);
+    const newer = revision('a', 10);
+    await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+    current = false;
+    initial.resolve({ ...base, revision: 9 });
+    await expect(Promise.all([older, newer])).resolves.toEqual([undefined, undefined]);
+    expect(read).toHaveBeenCalledOnce();
+  });
+
+  it('每份单独检查目标和全部上游，忽略布局和无关节点变化', async () => {
+    const base = { ...document(), revision: 8 };
+    base.nodes.push(textNode('upstream'), textNode('unrelated'));
+    base.edges.push({
+      id: 'upstream-a',
+      sourceNodeId: 'upstream',
+      sourceHandle: 'output:text',
+      targetNodeId: 'a',
+      targetHandle: 'input:content',
+      order: 0,
+    });
+    const latest = { ...structuredClone(base), revision: 9 };
+    latest.nodes[0]!.position.x++;
+    latest.nodes[1]!.data.prompt = 'changed';
+    const read = vi.fn().mockResolvedValue(latest);
+    const revision = createGenerationRevisionReader(base, read, () => true);
+    await expect(
+      Promise.all([revision('a', 9), revision('unrelated', 9), revision('missing', 9)]),
+    ).resolves.toEqual([undefined, 9, undefined]);
+    expect(read).toHaveBeenCalledOnce();
+  });
+});
 
 describe('基于同一修订合并画布改动', () => {
   it('保留本地正文、固定版本引用和资料顺序，同时纳入远端修改与新增节点', () => {
@@ -221,6 +403,80 @@ describe('远端画布内容与运行态', () => {
     expect(remoteCanvasMatches(remote, local)).toBe(false);
     local.nodes = [];
     expect(remoteCanvasMatches(remote, local)).toBe(false);
+  });
+
+  it('按唯一 ID 核对重排后的节点，仍识别同 ID 的内容冲突', () => {
+    const remote = document();
+    remote.nodes.push(textNode('b'), textNode('c'));
+    const local = fromCanvasDocument(remote);
+    remote.nodes.reverse();
+    expect(remoteCanvasMatches(remote, local)).toBe(true);
+    expect(remoteCanvasMatches(remote, local, { preserveNodeOrder: true })).toBe(false);
+
+    remote.nodes[0] = { ...remote.nodes[0]!, position: { x: 444, y: 888 } };
+    expect(remoteCanvasMatches(remote, local)).toBe(false);
+  });
+
+  it('任一侧有重复节点 ID 时不确认保存', () => {
+    const remote = document();
+    remote.nodes.push(textNode('b'));
+    const duplicate = { ...remote, nodes: [remote.nodes[0]!, remote.nodes[0]!] };
+    expect(remoteCanvasMatches(remote, fromCanvasDocument(duplicate))).toBe(false);
+    expect(remoteCanvasMatches(duplicate, fromCanvasDocument(remote))).toBe(false);
+    expect(remoteCanvasMatches(duplicate, fromCanvasDocument(duplicate))).toBe(false);
+  });
+
+  it('节点重排时仍逐项核对连线、组及素材和提示词数组的顺序', () => {
+    const remote = document();
+    remote.nodes.push(textNode('b'), textNode('c'));
+    remote.edges = ['b', 'c'].map((sourceNodeId, order) => ({
+      id: `edge-${sourceNodeId}`,
+      sourceNodeId,
+      sourceHandle: 'output:text',
+      targetNodeId: 'a',
+      targetHandle: 'input:content',
+      order,
+    }));
+    remote.groups = ['a', 'b'].map((id) => ({
+      id: `group-${id}`,
+      name: id,
+      position: { x: 0, y: 0 },
+      width: 200,
+      height: 200,
+      nodeIds: [id],
+    }));
+    remote.nodes[0]!.data.resourceRefs = ['red', 'blue'].map((id) => ({
+      id,
+      assetId: id,
+      assetVersion: 1,
+      mediaType: 'image',
+      name: id,
+      attached: true,
+    }));
+    remote.nodes[0]!.data.promptDocument = {
+      version: 1,
+      blocks: [
+        { type: 'text', text: 'first' },
+        { type: 'text', text: 'second' },
+      ],
+    };
+    const original = structuredClone(remote);
+    remote.nodes.reverse();
+    const local = () => fromCanvasDocument(structuredClone(original));
+    expect(remoteCanvasMatches(remote, local())).toBe(true);
+
+    const edges = local();
+    edges.edges.reverse();
+    expect(remoteCanvasMatches(remote, edges)).toBe(false);
+    const groups = local();
+    groups.groups.reverse();
+    expect(remoteCanvasMatches(remote, groups)).toBe(false);
+    const resources = local();
+    resources.nodes.find((node) => node.id === 'a')!.data.resourceRefs!.reverse();
+    expect(remoteCanvasMatches(remote, resources)).toBe(false);
+    const prompt = local();
+    prompt.nodes.find((node) => node.id === 'a')!.data.promptDocument!.blocks.reverse();
+    expect(remoteCanvasMatches(remote, prompt)).toBe(false);
   });
 
   it('远端修改节点位置后继续回显当前运行进度及旧结果', () => {

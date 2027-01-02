@@ -1209,26 +1209,26 @@ describe('AssetNode result presentation', () => {
     expect(screen.getByRole('button', { name: '重试生成' })).toBeInTheDocument();
   });
 
-  it('运行节点悬停不订阅执行时钟，聚焦显示操作卡时订阅并在失焦时释放', () => {
+  it('运行节点卡片共享单个执行时钟，悬停与聚焦不重复创建定时器，卸载时释放', () => {
     const interval = vi.spyOn(window, 'setInterval');
     const clearInterval = vi.spyOn(window, 'clearInterval');
-    const { container } = renderNode(
+    const { container, unmount } = renderNode(
       makeNode({
         runStatus: 'running',
         nodeTiming: { nodeId: 'node_1', startedAt: new Date().toISOString() },
       }),
     );
     const asset = container.querySelector('.flow-asset-node')!;
-    expect(interval).not.toHaveBeenCalled();
-    fireEvent.mouseEnter(asset);
-    expect(interval).not.toHaveBeenCalled();
-    fireEvent.mouseLeave(asset);
-    expect(clearInterval).not.toHaveBeenCalled();
-    fireEvent.focus(screen.getByRole('button', { name: '查看节点信息' }));
     expect(interval).toHaveBeenCalledTimes(1);
+    fireEvent.mouseEnter(asset);
+    fireEvent.mouseLeave(asset);
+    fireEvent.focus(screen.getByRole('button', { name: '查看节点信息' }));
     fireEvent.blur(screen.getByRole('button', { name: '查看节点信息' }), {
       relatedTarget: document.body,
     });
+    expect(interval).toHaveBeenCalledTimes(1);
+    expect(clearInterval).not.toHaveBeenCalled();
+    unmount();
     expect(clearInterval).toHaveBeenCalledTimes(1);
     interval.mockRestore();
     clearInterval.mockRestore();
@@ -2651,6 +2651,9 @@ describe('AssetNode result presentation', () => {
     expect(within(card).getByText('生成中')).toHaveClass('flow-node-generation-label');
     expect(card.querySelector('.spin, .audio-waveform')).not.toBeInTheDocument();
     expect(card.querySelector('.flow-node-generation-panel')).toBeInTheDocument();
+    expect(card.querySelector('.flow-node-generation-emblem')).toBeInTheDocument();
+    expect(card.querySelector('.flow-node-generation-stage')).toBeInTheDocument();
+    expect(within(card).getByLabelText(/^已耗时 \d+:\d{2}(?::\d{2})?$/)).toBeInTheDocument();
     expect(within(card).getByLabelText('运行进度 48%')).toHaveTextContent('48%');
     expect(within(card).getByRole('progressbar', { name: '运行进度' })).toHaveAttribute(
       'aria-valuenow',
@@ -2658,6 +2661,141 @@ describe('AssetNode result presentation', () => {
     );
     expect(card.querySelector('.flow-node-progress-fill')).toHaveStyle({ width: '48%' });
     expect(screen.queryByLabelText('运行成功')).not.toBeInTheDocument();
+  });
+
+  it('生成中卡片的已耗时计时器独立递增，基于 startedAt / createdAt 计算且不触发兄弟节点重渲染', () => {
+    vi.useFakeTimers();
+    const baseNow = Date.parse('2027-01-01T02:00:00.000Z');
+    vi.setSystemTime(baseNow);
+    const siblingRenders = vi.fn();
+    const Sibling = () => {
+      siblingRenders();
+      return <div data-testid="static-sibling">静态节点</div>;
+    };
+    const runningNode = makeNode({
+      mediaType: 'video',
+      runId: 'run-timer-video',
+      runStatus: 'queued',
+      nodeTiming: {
+        nodeId: 'node-timer-video',
+        startedAt: new Date(baseNow - 65_000).toISOString(),
+      },
+    });
+    const run = {
+      id: 'run-timer-video',
+      status: 'queued',
+      progress: 0,
+      platformJobId: 'upstream-timer-video',
+      videoProgress: { stage: 'queued', percent: 0 },
+      createdAt: new Date(baseNow - 125_000).toISOString(),
+    } as ClientRunRecord;
+
+    try {
+      render(
+        <NodeRunContext.Provider value={{ [runningNode.id]: run }}>
+          <AssetNode
+            {...({ id: runningNode.id, data: runningNode.data } as NodeProps<AssetFlowNode>)}
+          />
+          <Sibling />
+        </NodeRunContext.Provider>,
+      );
+
+      expect(screen.getByLabelText('已耗时 01:05')).toBeInTheDocument();
+      expect(siblingRenders).toHaveBeenCalledTimes(1);
+
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(screen.getByLabelText('已耗时 01:06')).toBeInTheDocument();
+      expect(siblingRenders).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('重新提交卡片时不闪现旧耗时，服务端返回新 runId 和较晚 startedAt 时也不倒跳回 00:00', () => {
+    vi.useFakeTimers();
+    const baseNow = Date.parse('2027-01-01T05:00:00.000Z');
+    vi.setSystemTime(baseNow);
+    const runControlStore = createNodeRunControlStore();
+    const oldNode = makeNode({
+      mediaType: 'video',
+      runId: 'old-elapsed-run',
+      runStatus: 'failed',
+      nodeTiming: {
+        nodeId: 'node-elapsed-retry',
+        startedAt: new Date(baseNow - 300_000).toISOString(),
+      },
+    });
+    const oldRun = {
+      id: 'old-elapsed-run',
+      status: 'failed',
+      progress: 0,
+      createdAt: new Date(baseNow - 300_000).toISOString(),
+    } as ClientRunRecord;
+    const renderScene = (data: AssetFlowNode['data'], run?: ClientRunRecord) => (
+      <NodeRunControlStoreContext.Provider value={runControlStore}>
+        <NodeRunContext.Provider value={run ? { [oldNode.id]: run } : {}}>
+          <AssetNode {...({ id: oldNode.id, data } as NodeProps<AssetFlowNode>)} />
+        </NodeRunContext.Provider>
+      </NodeRunControlStoreContext.Provider>
+    );
+
+    try {
+      act(() => {
+        runControlStore.set(oldNode.id, {
+          stoppable: true,
+          stopRequested: false,
+          submitting: true,
+        });
+      });
+      const view = render(renderScene(oldNode.data, oldRun));
+      expect(screen.getByLabelText('已耗时 00:00')).toBeInTheDocument();
+
+      act(() => {
+        vi.advanceTimersByTime(2_000);
+      });
+      expect(screen.getByLabelText('已耗时 00:02')).toBeInTheDocument();
+
+      const newRunCreatedAt = new Date(baseNow + 1_500).toISOString();
+      const newRun = {
+        id: 'new-elapsed-run',
+        status: 'queued',
+        progress: 0,
+        createdAt: newRunCreatedAt,
+      } as ClientRunRecord;
+      const newNodeData = {
+        ...oldNode.data,
+        runId: 'new-elapsed-run',
+        runStatus: 'queued' as const,
+        nodeTiming: undefined,
+      };
+      act(() => {
+        runControlStore.clear(oldNode.id);
+        view.rerender(renderScene(newNodeData, newRun));
+      });
+      expect(screen.getByLabelText('已耗时 00:02')).toBeInTheDocument();
+
+      act(() => {
+        vi.advanceTimersByTime(1_000);
+        view.rerender(
+          renderScene(
+            {
+              ...newNodeData,
+              runStatus: 'running',
+              nodeTiming: {
+                nodeId: oldNode.id,
+                startedAt: new Date(baseNow + 3_000).toISOString(),
+              },
+            },
+            { ...newRun, status: 'running' },
+          ),
+        );
+      });
+      expect(screen.getByLabelText('已耗时 00:03')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('视频只在本次运行获得任务号后显示已受理及有效进度', async () => {
@@ -4175,7 +4313,7 @@ describe('大画布按需显示', () => {
   });
 });
 
-it('已提交上游且未满 2 小时的运行中节点不展示「强行中断」和「停止」按钮', async () => {
+it('已提交上游且未满 8900 秒的运行中节点不展示「强行中断」和「停止」按钮', async () => {
   const onForceFail = vi.fn();
   const node = makeNode({
     mediaType: 'video',
@@ -4195,7 +4333,7 @@ it('已提交上游且未满 2 小时的运行中节点不展示「强行中断�
       progress: 30,
       attempt: 1,
       platformJobId: 'task_upstream_1',
-      createdAt: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
+      createdAt: new Date(Date.now() - 7500 * 1000).toISOString(),
       updatedAt: new Date().toISOString(),
     } as never,
   };
@@ -4212,7 +4350,7 @@ it('已提交上游且未满 2 小时的运行中节点不展示「强行中断�
   expect(screen.queryByRole('button', { name: '停止' })).not.toBeInTheDocument();
 });
 
-it('超过 2 小时仍无响应的死任务节点展示「强行中断」按钮并回调节点 ID', async () => {
+it('超过 8900 秒仍无响应的死任务节点展示「强行中断」按钮并回调节点 ID', async () => {
   const user = userEvent.setup();
   const onForceFail = vi.fn();
   const node = makeNode({
@@ -4232,7 +4370,7 @@ it('超过 2 小时仍无响应的死任务节点展示「强行中断」按钮�
       progress: 10,
       attempt: 1,
       platformJobId: 'task_upstream_1',
-      createdAt: new Date(Date.now() - 2 * 60 * 60 * 1000 - 5 * 60 * 1000).toISOString(),
+      createdAt: new Date(Date.now() - 8905 * 1000).toISOString(),
       updatedAt: new Date().toISOString(),
     } as never,
   };

@@ -72,6 +72,7 @@ import type {
   PromptDocument,
   RunRecord,
   VideoCompletionAction,
+  VideoFrameRole,
   VideoMode,
   VideoRecreationConfig,
   VideoReferenceSyntax,
@@ -192,6 +193,7 @@ import {
   getConnectionDropCreateGroups,
   needsVideoImageRoleChoice,
   resolveCanvasConnectionPreview,
+  resolveCanvasConnectionTargetHandle,
   validateResolvedCanvasConnection,
   type ConnectedGenerateNodeRequest,
 } from '../connection-utils';
@@ -464,8 +466,12 @@ export type WorkflowCanvasProps = {
     resources: readonly { assetId: string; assetVersion?: number }[],
     nodeId?: string,
   ) => void;
-  /** 上传后仅追加冻结版本的参考资料，不改写目标节点正文。 */
-  onResourceAttach?: (asset: Asset, nodeId?: string) => void;
+  /** 上传后仅追加冻结版本的参考资料（首帧/首尾帧模式可附带显式帧角色），不改写目标节点正文。 */
+  onResourceAttach?: (asset: Asset, nodeId?: string, frameRole?: VideoFrameRole) => void;
+  /** 清除视频节点指定首帧或尾帧槽位。 */
+  onClearVideoFrame?: (role: VideoFrameRole, nodeId?: string) => void;
+  /** 互换视频节点的首帧与尾帧。 */
+  onSwapVideoFrames?: (nodeId?: string) => void;
   /** 原子移除目标节点的资源连线及引用，保留文档文字和源节点。 */
   onResourceRemove?: (
     resource: { assetId: string; assetVersion?: number },
@@ -660,6 +666,8 @@ function WorkflowCanvasSession({
   onSearchProjectResources,
   onResourceReorder,
   onResourceAttach,
+  onClearVideoFrame,
+  onSwapVideoFrames,
   onResourceRemove,
   onPromptSkillChange,
   onUploadResource,
@@ -1553,7 +1561,7 @@ function WorkflowCanvasSession({
             ...connection,
             targetHandle: `input:${role}`,
           }))
-        : [connection];
+        : [resolveCanvasConnectionTargetHandle(connection, nodes, edges) ?? connection];
       for (const candidate of candidates) {
         const validation = validateResolvedCanvasConnection(candidate, nodes, edges);
         if (
@@ -2419,7 +2427,9 @@ function WorkflowCanvasSession({
           return;
         }
         const resolved = resolveFlowConnection(connection);
-        onConnect(withConnectionSources(resolved ?? connection, start.selectedSourceIds));
+        const fallback =
+          resolved ?? resolveCanvasConnectionTargetHandle(connection, nodes, edges) ?? connection;
+        onConnect(withConnectionSources(fallback, start.selectedSourceIds));
         return;
       }
 
@@ -2613,8 +2623,14 @@ function WorkflowCanvasSession({
           onResourceReorder ? (resources) => onResourceReorder(resources, editorNode.id) : undefined
         }
         onResourceAttach={
-          onResourceAttach ? (asset) => onResourceAttach(asset, editorNode.id) : undefined
+          onResourceAttach
+            ? (asset, frameRole) => onResourceAttach(asset, editorNode.id, frameRole)
+            : undefined
         }
+        onClearVideoFrame={
+          onClearVideoFrame ? (role) => onClearVideoFrame(role, editorNode.id) : undefined
+        }
+        onSwapVideoFrames={onSwapVideoFrames ? () => onSwapVideoFrames(editorNode.id) : undefined}
         onResourceRemove={
           onResourceRemove
             ? (resource, document) => onResourceRemove(resource, document, editorNode.id)
@@ -2718,6 +2734,8 @@ function WorkflowCanvasSession({
     onSearchProjectResources,
     onResourceReorder,
     onResourceAttach,
+    onClearVideoFrame,
+    onSwapVideoFrames,
     onResourceRemove,
     onAddNodeReference,
     referenceTargetId,

@@ -11,6 +11,7 @@ const dragPerformanceCss = readFileSync(
   resolve(process.cwd(), 'src/workspace/canvas-drag-performance.css'),
   'utf8',
 );
+const assetNodeCss = readFileSync(resolve(process.cwd(), 'src/workspace/asset-node.css'), 'utf8');
 const assetPreviewTsx = readFileSync(
   resolve(process.cwd(), 'src/workspace/AssetPreview.tsx'),
   'utf8',
@@ -28,6 +29,32 @@ const loadStateClasses = [
   'artifact-preview-image-state',
   'artifact-video-wait',
 ];
+
+const canvasMotion = '.canvas-area:is(.is-node-dragging, .is-viewport-moving, .is-window-inactive)';
+const fullImagePreview = 'body:has(.artifact-preview-viewer-backdrop) .canvas-area';
+const reducedDetail =
+  ".flow-asset-node:is([data-render-detail='compact'], [data-render-detail='offscreen'])";
+const generationAnimations = [
+  '.flow-node-generation-emblem-orbit',
+  '.flow-node-generation-emblem-core',
+  '.flow-node-generation-indicator',
+  '.flow-node-generation-grid',
+  '.flow-node-generation-block',
+  '.flow-node-progress-track.is-indeterminate .flow-node-progress-fill',
+];
+const progressSheen =
+  '.flow-node-progress-track:not(.is-indeterminate) .flow-node-progress-fill::after';
+
+function pausedSelectors(css: string) {
+  const normalized = css
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/\(\s+|\s+\)/g, (whitespace) => whitespace.trim());
+  return Array.from(
+    normalized.matchAll(/([^{}]+)\{[^{}]*animation-play-state:\s*paused;[^{}]*\}/g),
+    ([, selectors]) => selectors!.trim().split(/,\s*(?![^()]*\))/),
+  ).flat();
+}
 
 describe('节点加载、占位居中与旋转图标', () => {
   it('节点资源回显加载保持水平与垂直居中，仅在出现失败恢复浮层时避让到顶部', () => {
@@ -92,10 +119,27 @@ describe('节点加载、占位居中与旋转图标', () => {
     expect(rule?.[2]).not.toMatch(/display:\s*none|visibility:\s*hidden|opacity:\s*0\s*;/);
   });
 
-  it('拖动画布、调整视口、切后台或打开大图时暂停图标旋转', () => {
-    expect(normalizedDragCss).toMatch(
-      /\.canvas-area:is\(\.is-node-dragging, \.is-viewport-moving, \.is-window-inactive\) :is\(\.spin, \.node-duration-spinner\), body:has\(\.artifact-preview-viewer-backdrop\) \.canvas-area :is\(\.spin, \.node-duration-spinner\) \{[^}]*animation-play-state:\s*paused;/,
+  it.each([canvasMotion, fullImagePreview])('%s 暂停两种旋转图标和生成动效', (scope) => {
+    const selectors = pausedSelectors(dragPerformanceCss);
+    expect(selectors).toContain(
+      `${scope} :is(${['.spin', '.node-duration-spinner', ...generationAnimations].join(', ')})`,
     );
+    expect(selectors).toContain(`${scope} ${progressSheen}`);
+  });
+
+  it('低细节渲染暂停所有生成动效，包括两种进度条', () => {
+    const selectors = pausedSelectors(assetNodeCss);
+    expect(selectors).toContain(`${reducedDetail} :is(${generationAnimations.join(', ')})`);
+    expect(selectors).toContain(`${reducedDetail} ${progressSheen}`);
+  });
+
+  it('减少动态时，进度条扫光的禁用规则与原动画匹配同一个伪元素选择器', () => {
+    const rules = Array.from(assetNodeCss.matchAll(/([^{}]+)\{([^{}]+)\}/g)).filter(
+      ([, selectors]) => selectors!.trim().endsWith(progressSheen),
+    );
+    expect(
+      rules.map(([, , body]) => body?.match(/\banimation:\s*([^;]+);/)?.[1]).filter(Boolean),
+    ).toEqual(['flow-node-progress-sheen 2.4s ease-in-out infinite', 'none']);
   });
 
   it('资源加载没有波浪关键帧、遮罩或额外装饰层', () => {

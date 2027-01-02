@@ -11,17 +11,6 @@ import {
 } from './run-error-visibility';
 import { createRunSnapshot, type RunService } from './runs';
 
-const RAW_LEAK_TOKENS = [
-  'Cloudflare',
-  'NewAPI',
-  'fail_to_fetch_task',
-  'request_id',
-  'req_secret_123',
-  'vendor-secret.example',
-  '<html>',
-  'secret-upstream-token',
-];
-
 function failedRun(projectId: string, userId: string, error: string, id = 'run-err-1'): RunRecord {
   const timestamp = '2026-12-31T00:00:00.000Z';
   return {
@@ -98,136 +87,96 @@ describe('run-error-visibility', () => {
 
   it.each([
     [
-      '提示词或素材不符合内容规范，请调整后重试',
-      'CONTENT_BLOCKED',
-      '内容审核未通过，请调整提示词或素材后重试（错误码：CONTENT_BLOCKED）',
+      '专线1不支持参考视频，请移除后提交。本次未扣积分。',
+      'RUN_FAILED',
+      '专线1不支持参考视频，请移除后提交。本次未扣积分。',
       undefined,
     ],
     [
-      '生成超时，请重新提交',
-      'GENERATION_TIMEOUT',
-      '生成超时，请重新提交（错误码：GENERATION_TIMEOUT）',
+      '1080P 提示词至少 10 字，4 个英文字母算 1 字。本次未提交、未扣积分。',
+      'RUN_FAILED',
+      '1080P 提示词至少 10 字，4 个英文字母算 1 字。本次未提交、未扣积分。',
       undefined,
     ],
     [
-      '生成超时，请重新提交；NewAPI 费用已退还',
-      'GENERATION_TIMEOUT',
-      '生成超时，请重新提交（错误码：GENERATION_TIMEOUT）；费用已退还',
-      undefined,
-    ],
-    [
-      '参考素材公网可读性预检失败：素材服务返回 HTTP 429；本次未提交生成请求。',
-      'ASSET_ERROR',
-      '素材报错，请检查或更换素材后重试（错误码：ASSET_ERROR）',
-      undefined,
-    ],
-    [
-      '参考素材无法识别或无法访问，请更换后重试',
-      'ASSET_ERROR',
-      '素材报错，请检查或更换素材后重试（错误码：ASSET_ERROR）',
+      'The prompt is too long: prompts must be under 1024 characters (yours has 2861)',
+      'RUN_FAILED',
+      'The prompt is too long: prompts must be under 1024 characters (yours has 2861)',
       undefined,
     ],
     [
       'images[3]：参考图宽和高都至少 300 像素，现在是 512×290。',
-      'ASSET_DIMENSION_INVALID',
-      '参考素材尺寸或比例不符合要求，请调整后重试（错误码：ASSET_DIMENSION_INVALID）',
+      'RUN_FAILED',
+      'images[3]：参考图宽和高都至少 300 像素，现在是 512×290。',
       undefined,
     ],
+    ['3元素与元数据校验失败', 'RUN_FAILED', '3元素与元数据校验失败', undefined],
     [
-      'too many images: max 5 allowed',
-      'ASSET_TOO_MANY',
-      '参考素材过多，请减少素材数量后重试（错误码：ASSET_TOO_MANY）',
-      undefined,
-    ],
-    [
-      '参考素材文件过大，超过 20MB',
-      'ASSET_TOO_LARGE',
-      '参考素材文件过大，请压缩或更换后重试（错误码：ASSET_TOO_LARGE）',
-      undefined,
-    ],
-    [
-      'unsupported mime type image/tiff',
-      'ASSET_FORMAT_UNSUPPORTED',
-      '参考素材格式不支持，请更换后重试（错误码：ASSET_FORMAT_UNSUPPORTED）',
-      undefined,
-    ],
-    [
-      'insufficient_quota',
-      'QUOTA_INSUFFICIENT',
-      '账户余额或额度不足，请充值后重试（错误码：QUOTA_INSUFFICIENT）',
-      undefined,
-    ],
-    [
-      '模型已下线，请重新选择。本次未扣积分。',
-      'MODEL_UNAVAILABLE',
-      '当前模型暂不可用，请更换模型后重试（错误码：MODEL_UNAVAILABLE）；本次未扣费',
-      undefined,
-    ],
-    [
-      'resolution 现在只能是 720p',
-      'PARAM_INVALID',
-      '请求参数不符合要求，请调整参数后重试（错误码：PARAM_INVALID）',
-      undefined,
-    ],
-    [
-      'invalid_parameter: Video duration must be an integer from 4 to 30 seconds',
-      'PARAM_INVALID',
-      '请求参数不符合要求，请调整参数后重试（错误码：PARAM_INVALID）',
-      undefined,
-    ],
-    [
-      'HTTP 429 Too Many Requests',
-      'RATE_LIMITED',
-      '请求过于频繁，请稍后重试（错误码：RATE_LIMITED）',
-      undefined,
-    ],
-    [
-      'Skill 返回的 JSON 无效或不完整，需要包含有效的 prompt 字段；无法通过归档重试修复',
-      'GENERATION_FAILED',
-      '生成失败，请稍后重试（错误码：GENERATION_FAILED）',
-      undefined,
-    ],
-    [
-      'R2 archive failed',
-      'RESULT_SAVE_FAILED',
-      '结果保存失败，请联系管理员处理（错误码：RESULT_SAVE_FAILED）',
-      undefined,
-    ],
-    [
-      '<html>Cloudflare Bad Gateway HTTP 502 request_id=req_secret_123</html>',
-      'HTTP_502',
-      '生成失败，请稍后重试（错误码：HTTP_502）',
-      undefined,
-    ],
-    ['用户已取消任务', 'RUN_CANCELLED', '任务已取消（错误码：RUN_CANCELLED）', undefined],
-    [
-      '任意内部错误',
+      '原请求可能已经送达，禁止重复创建',
       'SUBMISSION_UNKNOWN',
-      '提交状态未确认，请勿重复提交，稍后刷新查看（错误码：SUBMISSION_UNKNOWN）',
-      { unknownSubmission: true },
+      '原请求可能已经送达，禁止重复创建',
+      undefined,
     ],
-  ] as const)('classifies %j -> %s', (raw, expectedCode, expectedMessage, options) => {
-    const result = formatUserVisibleRunError(raw, options);
-    expect(result.code).toBe(expectedCode);
-    expect(result.message).toBe(expectedMessage);
-    for (const token of RAW_LEAK_TOKENS) {
-      expect(result.message).not.toContain(token);
-    }
+    ['任意未知提交错误', 'SUBMISSION_UNKNOWN', '任意未知提交错误', { unknownSubmission: true }],
+  ] as const)(
+    'preserves normal error text %j for non-admins',
+    (raw, expectedCode, expectedMessage, options) => {
+      const result = formatUserVisibleRunError(raw, options);
+      expect(result.code).toBe(expectedCode);
+      expect(result.message).toBe(expectedMessage);
+    },
+  );
+
+  it.each([
+    [
+      'Not enough quota to pre-consume for this request: ¥0.002282 remaining, ¥12.474000 required',
+      'Not enough quota to pre-consume for this request: remaining, required',
+    ],
+    [
+      '{"code":"insufficient_user_quota","message":"Not enough quota to pre-consume for this request: ¥4.217454 remaining, ¥4.800000 required","data":null}',
+      '{"code":"insufficient_user_quota","message":"Not enough quota to pre-consume for this request: remaining, required","data":null}',
+    ],
+    ['余额不足：需要 ￥50，当前 -$5，差额 9.99€', '余额不足：需要，当前，差额'],
+    ['price USD 3.5, fee 100 CNY, cost 12.5元, bonus 50美元', 'price, fee, cost, bonus'],
+    ['货币符号 ¥ $ € £ 不可展示', '货币符号 不可展示'],
+    ['Kling 4.5 全能参考目前仅支持 480P', 'Kling 全能参考目前仅支持 480P'],
+    ['cost 0.002282, ratio 1,234.56, delta .50', 'cost, ratio, delta'],
+    ['version 1.0.0 failed', 'version failed'],
+    ['¥12.50', '生成失败，请稍后重试'],
+    ['0.5', '生成失败，请稍后重试'],
+    ['   ', '生成失败，请稍后重试'],
+  ])('strips currency symbols, monetary amounts, and decimals from %j', (raw, expected) => {
+    const masked = formatRunErrorForViewer(raw, false);
+    expect(masked).toBe(expected);
+    expect(masked).not.toMatch(/[¥￥$€£₩₽₹฿₫¢￠]/);
+    expect(masked).not.toMatch(/\d+\.\d+/);
+    expect(masked).not.toMatch(/\.\d+/);
   });
 
-  it('never leaks upstream vendor JSON, URLs, or internal diagnostics to non-admins', () => {
+  it('keeps URLs and secrets redacted for both non-admins and admins while only stripping money for non-admins', () => {
     const raw =
-      'NewAPI fail_to_fetch_task: {"error":"boom","request_id":"req_secret_123","url":"https://vendor-secret.example/x?sig=secret-upstream-token"} <html>Cloudflare</html>';
-    const masked = formatRunErrorForViewer(raw, false);
-    expect(masked).toBe('生成失败，请稍后重试（错误码：GENERATION_FAILED）');
-    for (const token of RAW_LEAK_TOKENS) {
-      expect(masked).not.toContain(token);
-    }
+      'provider error: ¥0.002282 remaining, ¥12.474000 required; authorization: Bearer secret-bearer; api_key=sk-secret123; url=https://vendor-secret.example/x?sig=secret-upstream-token data:image/png;base64,abc /v1/assets/a1/versions/1/content?token=secret-asset';
+    const member = formatRunErrorForViewer(raw, false);
+    expect(member).toContain('provider error:');
+    expect(member).toContain('remaining, required');
+    expect(member).toContain('[REDACTED]');
+    expect(member).toContain('[REDACTED_URL]');
+    expect(member).not.toContain('¥');
+    expect(member).not.toContain('0.002282');
+    expect(member).not.toContain('12.474000');
+    expect(member).not.toContain('secret-bearer');
+    expect(member).not.toContain('sk-secret123');
+    expect(member).not.toContain('secret-upstream-token');
+    expect(member).not.toContain('secret-asset');
 
     const detailed = formatRunErrorForViewer(raw, true);
-    expect(detailed).toContain('fail_to_fetch_task');
+    expect(detailed).toContain('¥0.002282 remaining, ¥12.474000 required');
+    expect(detailed).toContain('[REDACTED]');
     expect(detailed).toContain('[REDACTED_URL]');
+    expect(detailed).not.toContain('secret-bearer');
+    expect(detailed).not.toContain('sk-secret123');
     expect(detailed).not.toContain('secret-upstream-token');
+    expect(detailed).not.toContain('secret-asset');
   });
 
   it('enforces role-based error visibility across run and account HTTP endpoints', async () => {
@@ -251,7 +200,7 @@ describe('run-error-visibility', () => {
     );
 
     const rawError =
-      'NewAPI fail_to_fetch_task HTTP 502 Cloudflare request_id=req_secret_123 https://vendor-secret.example/a?token=secret-upstream-token';
+      '专线1不支持参考视频；Not enough quota: ¥0.530000 remaining, ¥0.600000 required; https://vendor-secret.example/a?token=secret-upstream-token';
     const run = failedRun(memberProject.id, memberSession.user.id, rawError, 'run-member-err');
     const adminOwnedRun = failedRun(
       adminProject.id,
@@ -270,6 +219,8 @@ describe('run-error-visibility', () => {
     try {
       const adminHeaders = { authorization: `Bearer ${adminSession.accessToken}` };
       const memberHeaders = { authorization: `Bearer ${memberSession.accessToken}` };
+      const expectedMemberError =
+        '专线1不支持参考视频；Not enough quota: remaining, required; [REDACTED_URL]';
 
       const memberRun = await app.inject({
         method: 'GET',
@@ -277,10 +228,9 @@ describe('run-error-visibility', () => {
         headers: memberHeaders,
       });
       expect(memberRun.statusCode).toBe(200);
-      expect(memberRun.json().run.error).toBe('生成失败，请稍后重试（错误码：HTTP_502）');
-      for (const token of RAW_LEAK_TOKENS) {
-        expect(memberRun.json().run.error).not.toContain(token);
-      }
+      expect(memberRun.json().run.error).toBe(expectedMemberError);
+      expect(memberRun.json().run.error).not.toContain('secret-upstream-token');
+      expect(memberRun.json().run.error).not.toMatch(/[¥￥$€£]|\d+\.\d+/);
 
       const memberProjectRuns = await app.inject({
         method: 'GET',
@@ -288,9 +238,7 @@ describe('run-error-visibility', () => {
         headers: memberHeaders,
       });
       expect(memberProjectRuns.statusCode).toBe(200);
-      expect(memberProjectRuns.json().runs[0].error).toBe(
-        '生成失败，请稍后重试（错误码：HTTP_502）',
-      );
+      expect(memberProjectRuns.json().runs[0].error).toBe(expectedMemberError);
 
       const memberAccountRuns = await app.inject({
         method: 'GET',
@@ -298,9 +246,7 @@ describe('run-error-visibility', () => {
         headers: memberHeaders,
       });
       expect(memberAccountRuns.statusCode).toBe(200);
-      expect(memberAccountRuns.json().runs[0].error).toBe(
-        '生成失败，请稍后重试（错误码：HTTP_502）',
-      );
+      expect(memberAccountRuns.json().runs[0].error).toBe(expectedMemberError);
 
       const memberAccountRunDetail = await app.inject({
         method: 'GET',
@@ -308,9 +254,7 @@ describe('run-error-visibility', () => {
         headers: memberHeaders,
       });
       expect(memberAccountRunDetail.statusCode).toBe(200);
-      expect(memberAccountRunDetail.json().run.error).toBe(
-        '生成失败，请稍后重试（错误码：HTTP_502）',
-      );
+      expect(memberAccountRunDetail.json().run.error).toBe(expectedMemberError);
 
       const adminRun = await app.inject({
         method: 'GET',
@@ -318,7 +262,8 @@ describe('run-error-visibility', () => {
         headers: adminHeaders,
       });
       expect(adminRun.statusCode).toBe(200);
-      expect(adminRun.json().run.error).toContain('NewAPI fail_to_fetch_task HTTP 502 Cloudflare');
+      expect(adminRun.json().run.error).toContain('专线1不支持参考视频');
+      expect(adminRun.json().run.error).toContain('¥0.530000 remaining, ¥0.600000 required');
       expect(adminRun.json().run.error).toContain('[REDACTED_URL]');
       expect(adminRun.json().run.error).not.toContain('secret-upstream-token');
 
@@ -328,7 +273,7 @@ describe('run-error-visibility', () => {
         headers: adminHeaders,
       });
       expect(adminProjectRuns.statusCode).toBe(200);
-      expect(adminProjectRuns.json().runs[0].error).toContain('fail_to_fetch_task');
+      expect(adminProjectRuns.json().runs[0].error).toContain('¥0.530000');
 
       const adminAccountRuns = await app.inject({
         method: 'GET',
@@ -339,7 +284,7 @@ describe('run-error-visibility', () => {
       const adminMemberRun = adminAccountRuns
         .json()
         .runs.find((item: { id: string }) => item.id === run.id);
-      expect(adminMemberRun.error).toContain('fail_to_fetch_task');
+      expect(adminMemberRun.error).toContain('¥0.530000 remaining, ¥0.600000 required');
       expect(adminMemberRun.error).toContain('[REDACTED_URL]');
 
       const adminAccountRunDetail = await app.inject({
@@ -348,7 +293,7 @@ describe('run-error-visibility', () => {
         headers: adminHeaders,
       });
       expect(adminAccountRunDetail.statusCode).toBe(200);
-      expect(adminAccountRunDetail.json().run.error).toContain('fail_to_fetch_task');
+      expect(adminAccountRunDetail.json().run.error).toContain('¥0.530000');
     } finally {
       await app.close();
     }

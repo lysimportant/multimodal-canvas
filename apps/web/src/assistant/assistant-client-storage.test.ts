@@ -231,7 +231,7 @@ describe('assistant-client', () => {
     ).toEqual({ valid: false, reason: 'unavailable' });
   });
 
-  it('picks 0.2 group 6.3Astra model with xhigh reasoning effort by default', () => {
+  it('picks 漫剧专用 group gemini-4-hydrogen-times model with high reasoning effort by default', () => {
     const picked = pickDefaultAssistantModelSelection([
       {
         id: 'gpt-5.6',
@@ -241,42 +241,49 @@ describe('assistant-client', () => {
         available: true,
       },
       {
-        id: '6.3Astra',
-        group: '0.2',
+        id: 'gemini-3.8-flash',
+        group: 'gemini-漫剧专用',
         credentialId: CREDENTIAL_ID,
         mediaTypes: ['text'],
         available: true,
       },
       {
-        id: '6.3Astra',
+        id: 'gemini-4-hydrogen-times',
         group: '1.0',
         credentialId: '00000000-0000-4000-8000-000000000002',
         mediaTypes: ['text'],
         available: true,
       },
+      {
+        id: 'gemini-4-hydrogen-times',
+        group: 'gemini-漫剧专用',
+        credentialId: CREDENTIAL_ID,
+        mediaTypes: ['text'],
+        available: true,
+      },
     ]);
     expect(picked).toEqual({
-      group: '0.2',
+      group: 'gemini-漫剧专用',
       credentialId: CREDENTIAL_ID,
-      modelAlias: '6.3Astra',
-      reasoningEffort: 'xhigh',
+      modelAlias: 'gemini-4-hydrogen-times',
+      reasoningEffort: 'high',
     });
 
     const variant = pickDefaultAssistantModelSelection([
       {
-        id: '6.3-astra',
-        name: '6.3 Astra',
-        group: '0.2倍',
+        id: 'gemini_4_hydrogen-times',
+        name: 'Gemini 4 Hydrogen Times',
+        group: 'VIP-漫剧专用',
         credentialId: CREDENTIAL_ID,
         mediaTypes: ['text'],
         available: true,
       },
     ]);
     expect(variant).toEqual({
-      group: '0.2倍',
+      group: 'VIP-漫剧专用',
       credentialId: CREDENTIAL_ID,
-      modelAlias: '6.3-astra',
-      reasoningEffort: 'xhigh',
+      modelAlias: 'gemini_4_hydrogen-times',
+      reasoningEffort: 'high',
     });
 
     expect(

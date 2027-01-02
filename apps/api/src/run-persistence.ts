@@ -31,6 +31,10 @@ const SENSITIVE_PROVIDER_KEY =
 const URL_PROVIDER_KEY = /(?:url|uri|href|location|download)/i;
 
 export type RunPersistenceErrorCode = 'invalid_uuid' | 'invalid_run';
+export const PROJECT_RUN_CHANGE_PAGE_SIZE = 200;
+
+/** 在一次包容式轮询内，续读最后一条记录之后的页。 */
+export type ProjectRunChangeCursor = { updatedAt: Date; id: string };
 
 export class RunPersistenceError extends Error {
   constructor(
@@ -151,6 +155,19 @@ export class PrismaRunPersistence {
     return row ? persistedRunToRecord(row, externalRunId) : undefined;
   }
 
+  /** Restore this poll's requested database IDs with the same details as getRun. */
+  async getRunsByProjectIds(projectId: string, ids: readonly string[]): Promise<RunRecord[]> {
+    if (ids.length === 0) return [];
+    const rows = await this.prisma.run.findMany({
+      where: { projectId: requireUuid(projectId, 'projectId'), id: { in: [...new Set(ids)] } },
+      include: { providerJobs: { orderBy: { updatedAt: 'desc' }, take: 1 } },
+    });
+    return rows.flatMap((row) => {
+      const record = persistedRunToRecord(row);
+      return record?.projectId === projectId ? [record] : [];
+    });
+  }
+
   /** Restore the run associated with a durable external provider task. */
   async getRunByProviderJob(
     provider: string,
@@ -238,23 +255,33 @@ export class PrismaRunPersistence {
    * 增量读取项目内自 `since` 之后有持久化更新的运行身份。
    *
    * SSE 等轮询方只需要知道“哪些运行变了”，不应为此解析全部运行快照。调用方
-   * 拿到身份后按单条运行读取最新状态；`updatedAt` 由 Prisma 在每次运行或
+   * 拿到身份后按批读取最新状态；`updatedAt` 由 Prisma 在每次运行或
    * provider 进度落库时自动维护，因此可以直接作为增量游标。
    *
    * @param projectId 已授权的项目 ID。
    * @param since 上次读取到的最新 `updatedAt`（含等值，避免同一毫秒内漏事件）。
    * @param limit 单次最多返回的身份数，防止异常写入放大单次轮询成本。
+   * @param after 当前轮询中上一页最后一条记录，按时间和 ID 严格续读。
    * @returns 按 `updatedAt` 升序排列的运行 ID 与更新时间。
    */
   async listRunChangesByProject(
     projectId: string,
     since: Date,
-    limit = 200,
+    limit = PROJECT_RUN_CHANGE_PAGE_SIZE,
+    after?: ProjectRunChangeCursor,
   ): Promise<Array<{ id: string; updatedAt: Date }>> {
     return this.prisma.run.findMany({
       where: {
         projectId: requireUuid(projectId, 'projectId'),
         updatedAt: { gte: since },
+        ...(after
+          ? {
+              OR: [
+                { updatedAt: { gt: after.updatedAt } },
+                { updatedAt: after.updatedAt, id: { gt: after.id } },
+              ],
+            }
+          : {}),
       },
       select: { id: true, updatedAt: true },
       orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }],
@@ -465,7 +492,16 @@ export class PrismaRunPersistence {
       // the local identity prevents a second INSERT with the same primary key.
       return await this.prisma.providerJob.upsert({ where: { id }, create, update });
     } catch (error) {
-      if (!providerJob.platformJobId || !isPrismaUniqueConstraintError(error)) throw error;
+      if (!isPrismaUniqueConstraintError(error)) throw error;
+      if (input.createOnly && !providerJob.platformJobId) {
+        // Prisma 的空 update 可能先查再插入。并发补建只认同一任务的现有行，
+        // 避免将 Worker 已推进的状态改回 queued。
+        const existing = await this.prisma.providerJob.findUnique({ where: { id } });
+        if (existing?.runId === runId && existing.provider === providerJob.provider)
+          return existing;
+        throw error;
+      }
+      if (!providerJob.platformJobId) throw error;
       // A retry has a new local identity but may intentionally inherit an
       // existing external task. Reassociate that one durable platform row.
       return this.prisma.providerJob.upsert({

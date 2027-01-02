@@ -20,6 +20,7 @@ vi.mock('./auth-client', () => ({
   readAuthSession: () => mocks.session,
   readStoredAuthSession: () => mocks.session,
   setUnauthorizedHandler: () => () => undefined,
+  startNewApiLogin: vi.fn(),
   subscribeAuthSession: () => () => undefined,
 }));
 

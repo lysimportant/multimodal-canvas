@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest';
 import {
   assertWorkerStartupConfiguration,
   normalizeProviderAssetEndpoint,
-  resolveWorkerConcurrency,
   shouldStartWorkerProcess,
   StartupConfigurationError,
   validateWorkerStartupConfiguration,
@@ -447,73 +446,19 @@ describe('Worker production startup configuration', () => {
   );
 });
 
-describe('Worker 有界 Run 并发配置', () => {
-  it('未配置时默认同时处理 20 个 Run', () => {
-    expect(resolveWorkerConcurrency({})).toBe(20);
-  });
-
-  it.each([
-    ...Array.from({ length: 20 }, (_, index) => index + 1),
-    21,
-    32,
-    100,
-    Number.MAX_SAFE_INTEGER,
-  ])('接受显式并发 %i，包含串行和大于默认值的并发', (concurrency) => {
-    const environment = { WORKER_CONCURRENCY: String(concurrency) };
-    expect(resolveWorkerConcurrency(environment)).toBe(concurrency);
-    expect(validateWorkerStartupConfiguration(environment)).toEqual([]);
+describe('Worker 已退役的并发环境变量', () => {
+  it.each([undefined, '', '0', '1.5', '32'])('忽略旧配置 %j', (value) => {
     expect(
-      validateWorkerStartupConfiguration({ ...productionEnvironment, ...environment }),
+      validateWorkerStartupConfiguration({ ...productionEnvironment, WORKER_CONCURRENCY: value }),
     ).toEqual([]);
+    expect(shouldStartWorkerProcess({ NODE_ENV: 'development', WORKER_CONCURRENCY: value })).toBe(
+      true,
+    );
+    expect(shouldStartWorkerProcess({ NODE_ENV: 'test', WORKER_CONCURRENCY: value })).toBe(false);
   });
+});
 
-  it('去除显式整数前后空白', () => {
-    expect(resolveWorkerConcurrency({ WORKER_CONCURRENCY: ' 4 ' })).toBe(4);
-  });
-
-  it.each([
-    '',
-    ' ',
-    '0',
-    '-1',
-    '1.5',
-    '4.0',
-    '4e0',
-    '0x4',
-    '+4',
-    '1_0',
-    'NaN',
-    'Infinity',
-    'four',
-    '9007199254740992',
-  ])('所有环境均拒绝非法并发 %j，不回退默认值', (value) => {
-    for (const nodeEnvironment of ['production', 'development', 'test', undefined]) {
-      const environment = {
-        ...productionEnvironment,
-        NODE_ENV: nodeEnvironment,
-        WORKER_CONCURRENCY: value,
-      };
-      expect(validateWorkerStartupConfiguration(environment)).toEqual([
-        { variable: 'WORKER_CONCURRENCY', message: 'must be a positive safe integer' },
-      ]);
-      expect(() => resolveWorkerConcurrency(environment)).toThrow(StartupConfigurationError);
-      expect(() => assertWorkerStartupConfiguration(environment)).toThrow(
-        /WORKER_CONCURRENCY must be a positive safe integer/,
-      );
-      expect(() => shouldStartWorkerProcess(environment)).toThrow(StartupConfigurationError);
-    }
-  });
-
-  it('memory 开关不能绕过非法并发校验', () => {
-    expect(() =>
-      shouldStartWorkerProcess({
-        NODE_ENV: 'development',
-        RUN_SERVICE: 'memory',
-        WORKER_CONCURRENCY: '0',
-      }),
-    ).toThrow(StartupConfigurationError);
-  });
-
+describe('Worker production S3 key prefix', () => {
   it.each([undefined, '', ' ', 'assets', 'prod/assets', '/staging/assets/'])(
     'accepts optional S3 key prefix %j in production',
     (prefix) => {
@@ -540,10 +485,4 @@ describe('Worker 有界 Run 并发配置', () => {
       });
     },
   );
-
-  it('错误消息不回显非法配置原值', () => {
-    expect(() =>
-      resolveWorkerConcurrency({ WORKER_CONCURRENCY: 'synthetic-private-value' }),
-    ).toThrow('Worker cannot start: WORKER_CONCURRENCY must be a positive safe integer');
-  });
 });

@@ -251,17 +251,51 @@
 .mc-navigation-drawer-links {
   display: grid;
   gap: 6px;
+  min-width: 0;
   padding: 24px 0;
 }
 
+.mc-navigation-drawer-heading {
+  color: var(--mc-text-muted, #687386);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  margin: 0 0 8px;
+  text-align: center;
+}
+
 .mc-navigation-drawer-link {
+  box-sizing: border-box;
   border: 1px solid transparent;
   border-radius: 6px;
   color: var(--mc-text, #18212f);
   gap: 12px;
   min-height: 66px;
   padding: 10px 12px;
+  position: relative;
   text-decoration: none;
+  width: 100%;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.mc-navigation-drawer-link::after {
+  background: var(--mc-accent, #18794e);
+  border-radius: 2px;
+  bottom: 0;
+  content: '';
+  height: 3px;
+  left: 12px;
+  opacity: 0;
+  position: absolute;
+  right: 12px;
+  transform: scaleX(0.35);
+  transform-origin: center;
+  transition:
+    opacity 140ms ease,
+    transform 140ms ease;
 }
 
 .mc-navigation-drawer-link:hover,
@@ -271,12 +305,20 @@
   border-color: var(--mc-border, #e2e7eb);
 }
 
+.mc-navigation-drawer-link:hover::after,
+.mc-navigation-drawer-link:focus-visible::after,
+.mc-navigation-drawer-link.is-active::after {
+  opacity: 1;
+  transform: scaleX(1);
+}
+
 .mc-navigation-drawer-link.is-active {
-  box-shadow: inset 3px 0 0 var(--mc-accent, #18794e);
+  color: var(--mc-accent-strong, #12613e);
 }
 
 .mc-navigation-drawer-index {
   color: var(--mc-text-faint, #8993a3);
+  flex: 0 0 20px;
   font-size: 10px;
   font-variant-numeric: tabular-nums;
 }
@@ -285,6 +327,7 @@
   display: grid;
   gap: 3px;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .mc-navigation-drawer-link strong {
@@ -296,6 +339,7 @@
   color: var(--mc-text-muted, #687386);
   font-size: 11px;
   line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 
 .mc-navigation-drawer-footer {
@@ -355,7 +399,9 @@
 
 @media (prefers-reduced-motion: reduce) {
   .mc-app-navigation,
-  .mc-navigation-icon-button {
+  .mc-navigation-icon-button,
+  .mc-navigation-drawer-link,
+  .mc-navigation-drawer-link::after {
     transition: none;
   }
 }

@@ -1,4 +1,5 @@
 import { registerAssetExpiration } from './asset-expiration';
+import { isGeneratedAsset } from './asset-retention-policy';
 import { accountError } from './account-errors';
 import {
   AgentAccessService,
@@ -17,8 +18,15 @@ import {
   MemoryAssistantInstructionStore,
   NewApiAssistantInstructionStore,
 } from './assistant-instruction-store';
+import {
+  AssistantNetworkService,
+  MemoryAssistantNetworkAccessStore,
+  NewApiAssistantNetworkAccessStore,
+  type AssistantNetworkAccessStore,
+} from './assistant-network';
 import { registerAgentBridgeRoutes, closeAllBridgeConnections } from './agent-bridge-routes';
 import { AssetThumbnailService, sendAssetThumbnail } from './asset-thumbnails';
+import { openAssetResponseStream } from './asset-response-stream';
 import type { ResultMediaCache } from './result-media-cache';
 import { VideoDownloadLimiter } from './video-download-limiter';
 import { hongKongMirrorImageMimeType } from './video-mirror';
@@ -39,6 +47,7 @@ import {
   createAssetAccessToken,
   detectMediaType,
   MemoryAssetStore,
+  PrismaAssetStore,
   uploadDigest,
   verifyAssetAccessToken,
   type AssetContentSelector,
@@ -52,6 +61,7 @@ import {
   INTERNAL_WORKBENCH_PROJECT_NAME,
   MemoryProjectStore,
   ProjectStoreError,
+  type CanvasNodeChangeCounts,
   type ProjectModelDefaults,
   type ProjectScope,
   type ProjectStore,
@@ -69,6 +79,7 @@ import {
 import { withConnectedImageResults } from './connected-image-results';
 import { withConnectedTextInputs } from './connected-text-inputs';
 import { withConnectedVideoResults } from './connected-video-results';
+import { createProjectEventPoller } from './project-event-poller';
 import { RunImageParameterError, validateRunImageParameters } from './run-image-parameters';
 import { ExecutionError } from '@multimodal-canvas/execution';
 import {
@@ -185,8 +196,6 @@ import {
   verifyAssetShareToken,
 } from './asset-shares';
 import { registerAccountRoutes } from './account-routes';
-import { registerGenerationConcurrencyRoutes } from './generation-concurrency-routes';
-import type { GenerationConcurrencyStore } from './generation-concurrency';
 import { withAssetOwnershipPolicy } from './asset-ownership';
 import { canViewDetailedRunError, formatRunErrorForViewer } from './run-error-visibility';
 import {
@@ -252,8 +261,6 @@ export type BuildAppOptions = {
   runService?: RunService;
   /** 本地 Agent 桥接程序打包文件路径；缺省 apps/api/dist/bridge/index.js。 */
   bridgeFilePath?: string;
-  /** 管理员全局并发配置；未注入实际队列存储时接口明确返回不可用。 */
-  generationConcurrencyStore?: GenerationConcurrencyStore;
   /** Provider-like executor for an in-memory/local run service. */
   runExecutor?: RunExecutor;
   /** Optional result archiver; defaults to the configured asset store. */
@@ -286,10 +293,12 @@ export type BuildAppOptions = {
   assistantEnabled?: boolean;
   /** 画布助手轮次防重存储；生产必须注入 Redis 实现。 */
   assistantTurnStore?: AssistantTurnStore;
+  assistantNetworkAccessStore?: AssistantNetworkAccessStore;
   /** 测试可注入的助手对话流工厂。 */
   assistantStreamFnFactory?: CanvasAssistantStreamFnFactory;
   /** 测试可注入的助手上游 fetch 实现。 */
   assistantFetchImpl?: typeof globalThis.fetch;
+  assistantNetworkSearchEndpoint?: string;
 };
 
 const VIDEO_AUDIO_ERRORS: Record<VideoAudioError['code'], readonly [number, string]> = {
@@ -313,6 +322,21 @@ const AUDIO_TRIM_ERROR_MESSAGES: Record<VideoAudioError['code'], string> = {
   source_missing: '源音频或版本不存在',
   source_too_large: '源音频超过大小限制',
 };
+
+// 仅接受绝对坐标。不能静默剥离调用方本想保存的内容、素材或连线。
+const canvasPositionsSchema = z
+  .object({
+    revision: z.number().int().nonnegative().max(2_147_483_646),
+    positions: z
+      .array(
+        z
+          .object({ id: z.string().min(1), x: z.number().finite(), y: z.number().finite() })
+          .strict(),
+      )
+      .min(1)
+      .refine((positions) => new Set(positions.map(({ id }) => id)).size === positions.length),
+  })
+  .strict();
 
 const audioProcessingSchema = z
   .object({
@@ -1221,8 +1245,50 @@ async function resolvePromptMentionRefs(
   // 预热去重后的元数据与版本列表，避免多引用画布串行 N+1 查库。
   const assetIdsToWarm = [...candidateAssetIds];
   const warmBatchSize = 16;
-  for (let i = 0; i < assetIdsToWarm.length; i += warmBatchSize) {
-    await Promise.all(assetIdsToWarm.slice(i, i + warmBatchSize).map((id) => loadAsset(id)));
+  if (assetIdsToWarm.length > 0 && typeof input.assetStore.getMetadataMany === 'function') {
+    const projectAssets = await input.assetStore.getMetadataMany(assetIdsToWarm, projectScope);
+    const missingInProject = assetIdsToWarm.filter((id) => !projectAssets.has(id));
+    const globalAssets =
+      missingInProject.length > 0
+        ? await input.assetStore.getMetadataMany(missingInProject, globalScope)
+        : new Map<string, Asset>();
+    const missingInScopes = missingInProject.filter((id) => !globalAssets.has(id));
+    // A second, unscoped lookup only distinguishes not-found from forbidden;
+    // no unscoped value is returned to the client.
+    const existingAny =
+      missingInScopes.length > 0
+        ? await input.assetStore.getMetadataMany(missingInScopes)
+        : new Map<string, Asset>();
+    for (const assetId of assetIdsToWarm) {
+      const projectAsset = projectAssets.get(assetId);
+      if (projectAsset) {
+        assetCache.set(
+          assetId,
+          Promise.resolve({ asset: projectAsset, scope: projectScope, accessible: true }),
+        );
+        continue;
+      }
+      const globalAsset = globalAssets.get(assetId);
+      if (globalAsset) {
+        assetCache.set(
+          assetId,
+          Promise.resolve({ asset: globalAsset, scope: globalScope, accessible: true }),
+        );
+        continue;
+      }
+      assetCache.set(
+        assetId,
+        Promise.resolve({
+          asset: existingAny.get(assetId),
+          scope: projectScope,
+          accessible: false,
+        }),
+      );
+    }
+  } else {
+    for (let i = 0; i < assetIdsToWarm.length; i += warmBatchSize) {
+      await Promise.all(assetIdsToWarm.slice(i, i + warmBatchSize).map((id) => loadAsset(id)));
+    }
   }
   const versionTargets: Array<{ assetId: string; scope: AssetScope }> = [];
   for (const assetId of assetIdsToWarm) {
@@ -1231,12 +1297,35 @@ async function resolvePromptMentionRefs(
       versionTargets.push({ assetId, scope: loaded.scope });
     }
   }
-  for (let i = 0; i < versionTargets.length; i += warmBatchSize) {
-    await Promise.all(
-      versionTargets
-        .slice(i, i + warmBatchSize)
-        .map(({ assetId, scope }) => loadVersions(assetId, scope)),
-    );
+  if (versionTargets.length > 0 && typeof input.assetStore.listVersionsMany === 'function') {
+    const projectIds = versionTargets
+      .filter((target) => target.scope === projectScope)
+      .map((target) => target.assetId);
+    const globalIds = versionTargets
+      .filter((target) => target.scope === globalScope)
+      .map((target) => target.assetId);
+    const [projectVersions, globalVersions] = await Promise.all([
+      projectIds.length > 0
+        ? input.assetStore.listVersionsMany(projectIds, projectScope)
+        : Promise.resolve(new Map<string, AssetVersionRecord[]>()),
+      globalIds.length > 0
+        ? input.assetStore.listVersionsMany(globalIds, globalScope)
+        : Promise.resolve(new Map<string, AssetVersionRecord[]>()),
+    ]);
+    for (const { assetId, scope } of versionTargets) {
+      const key = `${scope.projectId ?? 'global'}:${scope.ownerId ?? ''}:${assetId}`;
+      const versions =
+        (scope === projectScope ? projectVersions : globalVersions).get(assetId) ?? [];
+      versionsCache.set(key, Promise.resolve(versions));
+    }
+  } else {
+    for (let i = 0; i < versionTargets.length; i += warmBatchSize) {
+      await Promise.all(
+        versionTargets
+          .slice(i, i + warmBatchSize)
+          .map(({ assetId, scope }) => loadVersions(assetId, scope)),
+      );
+    }
   }
 
   const frozen: FrozenPromptMention[] = [];
@@ -1570,6 +1659,36 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     options.observability ?? createEnvironmentObservability({ logger: app.log });
   const requestSpans = new WeakMap<object, ObservabilitySpan>();
   const projectStore = options.projectStore ?? new MemoryProjectStore();
+  const generationCanvasReads = new Map<
+    string,
+    { shared: boolean; read: Promise<CanvasDocument | undefined> }
+  >();
+  /** 只合并在途的同账号同修订读取。每份仍单独校验输入并构造不可变运行快照。 */
+  function readGenerationCanvas(body: RunRequestBody, scope: ProjectScope) {
+    if (!scope.ownerId || body.canvasRevision === undefined || !projectStore.getCanvasRevision)
+      return projectStore.getCanvas(body.projectId, scope);
+    const key = JSON.stringify([scope.ownerId, body.projectId, body.canvasRevision]);
+    const pending = generationCanvasReads.get(key);
+    if (pending) {
+      pending.shared = true;
+      return pending.read;
+    }
+    const read: Promise<CanvasDocument | undefined> = projectStore
+      .getCanvas(body.projectId, scope)
+      .finally(() => generationCanvasReads.delete(key))
+      .then(async (canvas) => {
+        if (!entry.shared || !canvas) return canvas;
+        // 后加入的请求可能晚于另一个标签页的保存。停止接纳新读者后再核对归属和版本。
+        const revision = await projectStore.getCanvasRevision!(body.projectId, scope);
+        if (revision === undefined) return undefined;
+        return revision === canvas.revision
+          ? canvas
+          : projectStore.getCanvas(body.projectId, scope);
+      });
+    const entry = { shared: false, read };
+    generationCanvasReads.set(key, entry);
+    return read;
+  }
   const sourceAssetStore = options.assetStore ?? new MemoryAssetStore();
   const resolvedAuthStore = options.authStore;
   if (sourceAssetStore instanceof MemoryAssetStore && resolvedAuthStore) {
@@ -1648,23 +1767,25 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     : options.settingsStore!;
   if (!settingsStore) throw new Error('New API account settings are required');
   const promptSkillStore = options.promptSkillStore ?? new MemoryPromptSkillStore();
-  /** 仅串行化当前 API 实例内同项目的 Skill 提交；不持有锁等待模型执行。 */
+  /** 当前 API 实例内，同项目且同幂等键的 Skill 提交才需要串行。 */
   const promptOptimizationQueues = new Map<string, Promise<void>>();
-  /** 查重、Skill 校验、配额检查与创建在同一队列中完成；失败不阻塞后续请求。 */
+  /** 查重、Skill 校验与创建在同一队列中完成；失败不阻塞后续请求。 */
   function enqueuePromptOptimization<T>(
     projectId: string,
+    idempotencyKey: string,
     operation: () => Promise<T>,
   ): Promise<T> {
-    const previous = promptOptimizationQueues.get(projectId) ?? Promise.resolve();
+    const queueKey = JSON.stringify([projectId, idempotencyKey]);
+    const previous = promptOptimizationQueues.get(queueKey) ?? Promise.resolve();
     const result = previous.then(operation);
     const settled = result.then(
       () => undefined,
       () => undefined,
     );
-    promptOptimizationQueues.set(projectId, settled);
+    promptOptimizationQueues.set(queueKey, settled);
     void settled.finally(() => {
-      if (promptOptimizationQueues.get(projectId) === settled) {
-        promptOptimizationQueues.delete(projectId);
+      if (promptOptimizationQueues.get(queueKey) === settled) {
+        promptOptimizationQueues.delete(queueKey);
       }
     });
     return result;
@@ -1678,6 +1799,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     persistDerivatives: true,
   });
   const eventStreamCleanups = new Set<() => void>();
+  const subscribeToProjectEvents = createProjectEventPoller(projectStore, runService);
+  let closingEventStreams = false;
   const uploadSessionStore = options.uploadSessionStore ?? new MemoryUploadSessionStore();
   const authToken = process.env.API_AUTH_TOKEN?.trim();
   const jwtSecret = process.env.API_JWT_SECRET?.trim();
@@ -1703,7 +1826,6 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     : undefined;
   const agentUrlConnections = agentAccess ? new AgentUrlConnections(agentAccess) : undefined;
   const requestAgentScopes = new WeakMap<object, AgentAccessClaims>();
-  const maxActiveRunsPerProject = parsePositiveInt(process.env.RUN_MAX_ACTIVE_PER_PROJECT);
   const rateLimitPerMinute = parsePositiveInt(process.env.API_RATE_LIMIT_PER_MINUTE);
   const rawProviderAssetRateLimit = process.env.PROVIDER_ASSET_READ_RATE_LIMIT?.trim();
   const providerAssetRateLimitPerMinute =
@@ -1716,6 +1838,16 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   const rateLimiter: RateLimiter = options.rateLimiter ?? new MemoryRateLimiter();
   const assistantTurnStore: AssistantTurnStore =
     options.assistantTurnStore ?? new MemoryAssistantTurnStore();
+  const assistantNetworkAccessStore: AssistantNetworkAccessStore =
+    options.assistantNetworkAccessStore ??
+    (options.newApiAccount
+      ? new NewApiAssistantNetworkAccessStore(options.newApiAccount)
+      : new MemoryAssistantNetworkAccessStore());
+  const assistantNetworkService = new AssistantNetworkService({
+    fetchImpl: options.assistantFetchImpl,
+    searchEndpoint: options.assistantNetworkSearchEndpoint ?? process.env.ASSISTANT_WEB_SEARCH_URL,
+    logger: app.log,
+  });
   const videoDownloads =
     process.env.VIDEO_DOWNLOAD_LIMIT_ENABLED === 'false'
       ? undefined
@@ -1762,6 +1894,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       'content-disposition',
       'content-length',
       'x-server-time',
+      'x-canvas-body-limit-bytes',
+      'x-canvas-positions',
       'etag',
       'x-original-width',
       'x-original-height',
@@ -2176,6 +2310,13 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     if (options.newApiAccount && !requestSessions.has(request))
       return reply.code(401).send({ code: 'session_required', error: '请使用 New API 登录' });
     if (!pathname.startsWith('/v1/')) return;
+    if (
+      result.principal.method === 'jwt' &&
+      result.principal.userId &&
+      request.method === 'POST' &&
+      isGenerationSubmissionPath(pathname)
+    )
+      return;
 
     const isSse = /^\/v1\/projects\/[^/]+\/events$/.test(pathname);
     const limit = isSse ? sseRateLimitPerMinute : rateLimitPerMinute;
@@ -2214,10 +2355,6 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     throw new PromptSkillStoreError('authentication_required', 'Skill 操作需要用户身份', 403);
   };
   registerPromptSkillRoutes(app, { store: promptSkillStore, ownerId: promptSkillOwnerId });
-  registerGenerationConcurrencyRoutes(app, {
-    sessions: requestSessions,
-    store: options.generationConcurrencyStore,
-  });
   registerProviderAssetRoutes(app, {
     assetStore,
     projectStore,
@@ -2316,6 +2453,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     instructionStore: options.newApiAccount
       ? new NewApiAssistantInstructionStore(options.newApiAccount)
       : new MemoryAssistantInstructionStore(),
+    networkAccessStore: assistantNetworkAccessStore,
+    networkService: assistantNetworkService,
     turnStore: assistantTurnStore,
     projectStore,
     assetStore,
@@ -2328,6 +2467,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     fetchImpl: options.assistantFetchImpl,
   });
   app.addHook('preClose', () => {
+    // 先退出长连接，避免 HTTP server.close() 等待 SSE，而 onClose 又在其后。
+    closingEventStreams = true;
+    for (const cleanup of eventStreamCleanups) cleanup();
     closeAllBridgeConnections();
   });
 
@@ -2750,6 +2892,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         projectScope(requestPrincipals, request),
       );
       if (!canvas) return reply.code(404).send({ error: 'project not found' });
+      reply.header('x-canvas-body-limit-bytes', bodyLimitBytes);
+      if (projectStore.updateCanvasPositions && !requestAgentScopes.has(request))
+        reply.header('x-canvas-positions', '1');
       return {
         canvas,
         ...(await canvasDeletionInfo(canvas)),
@@ -3142,8 +3287,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     '/v1/projects/:projectId/events',
     async (request, reply) => {
       const { projectId } = request.params;
-      const project = await projectStore.get(projectId, projectScope(requestPrincipals, request));
+      const scope = projectScope(requestPrincipals, request);
+      const project = await projectStore.get(projectId, scope);
       if (!project) return reply.code(404).send({ error: 'project not found' });
+      if (closingEventStreams) return reply.code(503).send({ error: 'server closing' });
+      if (reply.raw.destroyed) return reply.hijack();
       const query = projectRunListQuerySchema.safeParse(request.query);
       const latestOnly =
         request.headers[PROJECT_RUN_VIEW_HEADER] === 'latest' &&
@@ -3173,47 +3321,69 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       });
 
       let closed = false;
-      let pollTimer: ReturnType<typeof setInterval> | undefined;
+      let unsubscribe: (() => void) | undefined;
+      let retryReplay: ReturnType<typeof setTimeout> | undefined;
       let keepAliveTimer: ReturnType<typeof setInterval> | undefined;
-      let publishing = false;
+      let drain: Promise<void> | undefined;
+      let resume: (() => void) | undefined;
       let bytesWritten = 0;
-      let responseLimitReached = false;
       let lastCanvasRevision: number | undefined;
-      let runCursor: Date | undefined;
       const lastSeen = new Map<string, string>();
-      const writeRaw = (chunk: string, options: { bypassLimit?: boolean } = {}) => {
+      const ready = () => !closed && !drain;
+      const cleanup = () => {
         if (closed) return;
+        closed = true;
+        unsubscribe?.();
+        clearTimeout(retryReplay);
+        clearInterval(keepAliveTimer);
+        eventStreamCleanups.delete(cleanup);
+        request.raw.off('close', cleanup);
+        request.raw.off('error', cleanup);
+        response.off('close', cleanup);
+        response.off('error', cleanup);
+        if (closingEventStreams && drain) response.destroy();
+        resume?.();
+        if (!response.writableEnded && !response.destroyed) response.end();
+      };
+      eventStreamCleanups.add(cleanup);
+      request.raw.once('close', cleanup);
+      request.raw.once('error', cleanup);
+      response.once('close', cleanup);
+      response.once('error', cleanup);
+
+      const writeRaw = (chunk: string) => {
+        if (!ready()) return;
         const chunkBytes = Buffer.byteLength(chunk, 'utf8');
-        if (
-          !options.bypassLimit &&
-          (chunkBytes > sseMaxBytes || bytesWritten + chunkBytes > sseMaxBytes)
-        ) {
-          if (!responseLimitReached) {
-            responseLimitReached = true;
+        try {
+          if (bytesWritten + chunkBytes > sseMaxBytes) {
             const diagnostic =
               'event: error\ndata: {"error":"SSE response exceeds configured limit","code":"sse_response_too_large"}\n\n';
-            const diagnosticBytes = Buffer.byteLength(diagnostic, 'utf8');
-            if (bytesWritten + diagnosticBytes <= sseMaxBytes) {
-              try {
-                response.write(diagnostic);
-                bytesWritten += diagnosticBytes;
-              } catch {
-                // cleanup below still closes the stream after a broken client.
-              }
+            if (bytesWritten + Buffer.byteLength(diagnostic) <= sseMaxBytes) {
+              response.write(diagnostic);
             }
+            cleanup();
+            return;
           }
-          cleanup();
-          return;
-        }
-        try {
-          response.write(chunk);
           bytesWritten += chunkBytes;
+          // false 表示本帧已经接收。首播等待排空，增量轮询暂时跳过此连接。
+          if (!response.write(chunk) && !closed) {
+            drain = new Promise<void>((resolve) => {
+              const onDrain = () => {
+                response.off('drain', onDrain);
+                drain = undefined;
+                resume = undefined;
+                resolve();
+              };
+              resume = onDrain;
+              response.once('drain', onDrain);
+            });
+          }
         } catch {
           cleanup();
         }
       };
-      const write = (event: string, data: unknown) => {
-        const chunk = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+      const write = (event: string, serialized: string) => {
+        const chunk = `event: ${event}\ndata: ${serialized}\n\n`;
         if (Buffer.byteLength(chunk, 'utf8') > sseMaxEventBytes) {
           writeRaw(
             'event: error\ndata: {"error":"SSE event exceeds configured limit","code":"sse_event_too_large"}\n\n',
@@ -3222,114 +3392,121 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         }
         writeRaw(chunk);
       };
-      const cleanup = () => {
-        if (closed) return;
-        closed = true;
-        if (pollTimer) clearInterval(pollTimer);
-        if (keepAliveTimer) clearInterval(keepAliveTimer);
-        eventStreamCleanups.delete(cleanup);
-        request.raw.off('close', cleanup);
-        request.raw.off('error', cleanup);
-        if (!response.writableEnded) response.end();
-      };
-
-      eventStreamCleanups.add(cleanup);
-      request.raw.once('close', cleanup);
-      request.raw.once('error', cleanup);
-
       const detailedError = canViewDetailedRunError(requestPrincipals.get(request));
       const publishRun = (run: RunRecord) => {
-        if (!isVisibleProjectRun(run, projectId)) return;
-        const publicRun = toPublicRunEvent(run, { detailedError });
-        const serialized = JSON.stringify(publicRun);
-        if (lastSeen.get(run.id) === serialized) return;
-        lastSeen.set(run.id, serialized);
-        write('run.updated', publicRun);
+        if (!ready() || !isVisibleProjectRun(run, projectId)) return;
+        const serialized = JSON.stringify(toPublicRunEvent(run, { detailedError }));
+        // 仅保留公开事件指纹，避免每个标签页长期持有完整结果文本及超大事件。
+        const fingerprint = createHash('sha256').update(serialized).digest('base64');
+        if (lastSeen.get(run.id) === fingerprint) return;
+        lastSeen.set(run.id, fingerprint);
+        write('run.updated', serialized);
       };
-      /**
-       * 首次连接回放一次全量运行视图，之后只按持久化游标读取变化的运行。
-       *
-       * 旧实现每次轮询都会把项目全部历史（连同完整快照）从队列和数据库读出来并
-       * 逐条校验，历史越长单核占用越高；增量游标让空闲轮询只剩一次索引查询，
-       * 有变化时再按单条运行读取最新状态。
-       */
-      const publishRuns = async () => {
-        if (!runCursor) {
-          if (latestOnly) {
-            // 从回放开始时补读并发更新，避免下次轮询补发本次主动省略的旧记录。
-            const replayStartedAt = new Date();
-            for (const run of await listLatestProjectRuns(runService, projectId)) publishRun(run);
-            runCursor = replayStartedAt;
-            return;
-          }
-          const runs = await runService.listByProject(projectId);
-          let newest: Date | undefined;
-          for (const run of runs) {
-            publishRun(run);
-            const updatedAt = new Date(run.updatedAt);
-            if (!Number.isNaN(updatedAt.getTime()) && (!newest || updatedAt > newest)) {
-              newest = updatedAt;
-            }
-          }
-          runCursor = newest ?? new Date();
-          return;
-        }
-        const cursor: Date = runCursor;
-        const changes = runService.listProjectRunChanges
-          ? await runService.listProjectRunChanges(projectId, cursor)
-          : (await runService.listByProject(projectId))
-              .map((run) => ({ id: run.id, updatedAt: run.updatedAt }))
-              .filter((change) => new Date(change.updatedAt) >= cursor);
-        if (changes.length === 0) return;
-        let newest: Date = cursor;
-        for (const change of changes) {
-          const updatedAt = new Date(change.updatedAt);
-          if (!Number.isNaN(updatedAt.getTime()) && updatedAt > newest) newest = updatedAt;
-          const run = await runService.get(change.id);
-          if (run) publishRun(run);
-        }
-        runCursor = newest;
+      const publishRevision = (revision: number) => {
+        if (!ready() || revision === lastCanvasRevision) return;
+        lastCanvasRevision = revision;
+        write('canvas.updated', JSON.stringify({ projectId, revision }));
       };
-
-      const publishChanges = async () => {
-        if (closed || publishing) return;
-        publishing = true;
-        try {
-          const revision = projectStore.getCanvasRevision
-            ? await projectStore.getCanvasRevision(
-                projectId,
-                projectScope(requestPrincipals, request),
-              )
-            : (await projectStore.getCanvas(projectId, projectScope(requestPrincipals, request)))
-                ?.revision;
-          if (revision !== undefined && revision !== lastCanvasRevision) {
-            lastCanvasRevision = revision;
-            write('canvas.updated', { projectId, revision });
-          }
-          await publishRuns();
-        } catch (error) {
-          request.log.error(
-            { err: sanitizeExceptionForObservability(error), requestId: request.id },
-            'SSE run event read failed',
-          );
-          write('error', {
+      const reportError = (error: unknown) => {
+        if (closed) return;
+        request.log.error(
+          { err: sanitizeExceptionForObservability(error), requestId: request.id },
+          'SSE run event read failed',
+        );
+        write(
+          'error',
+          JSON.stringify({
             error: 'internal server error',
             code: 'internal_error',
             requestId: request.id,
-          });
-        } finally {
-          publishing = false;
-        }
+          }),
+        );
       };
 
-      write('ready', { projectId, projectName: project.name });
-      await publishChanges();
-      // 首次回放后轮询只读取增量变更（一次索引查询），因此 500ms 频率不会随
-      // 项目历史增长放大成本；同时避免重叠读取，兼容内存运行服务。
-      pollTimer = setInterval(() => void publishChanges(), 500);
-      keepAliveTimer = setInterval(() => {
-        writeRaw(': keep-alive\n\n');
-      }, 15_000);
+      // 每个新连接从自己的回放起点补读，避免沿用其他标签页的游标而漏掉并发更新。
+      const replay = async () => {
+        try {
+          if (drain) await drain;
+          if (closed) return;
+          const revision = projectStore.getCanvasRevision
+            ? await projectStore.getCanvasRevision(projectId, scope)
+            : (await projectStore.getCanvas(projectId, scope))?.revision;
+          if (revision === undefined) return cleanup();
+          publishRevision(revision);
+          if (drain) await drain;
+          if (closed) return;
+          const replayStartedAt = new Date();
+          const runs = latestOnly
+            ? await listLatestProjectRuns(runService, projectId)
+            : await runService.listByProject(projectId);
+          let newest: Date | undefined;
+          for (const run of runs) {
+            if (closed) return;
+            publishRun(run);
+            if (drain) await drain;
+            if (!latestOnly) {
+              const updatedAt = new Date(run.updatedAt);
+              if (!Number.isNaN(updatedAt.getTime()) && (!newest || updatedAt > newest)) {
+                newest = updatedAt;
+              }
+            }
+          }
+          if (closed) return;
+          unsubscribe = subscribeToProjectEvents(projectId, scope, {
+            cursor: newest && newest < replayStartedAt ? newest : replayStartedAt,
+            ready,
+            revision: publishRevision,
+            run: publishRun,
+            error: reportError,
+            close: cleanup,
+          });
+          keepAliveTimer = setInterval(() => writeRaw(': keep-alive\n\n'), 15_000);
+        } catch (error) {
+          reportError(error);
+          if (!closed) retryReplay = setTimeout(() => void replay(), 500);
+        }
+      };
+      write('ready', JSON.stringify({ projectId, projectName: project.name }));
+      await replay();
+    },
+  );
+
+  app.patch<{ Params: { projectId: string } }>(
+    '/v1/projects/:projectId/canvas/positions',
+    async (request, reply) => {
+      if (!projectStore.updateCanvasPositions) {
+        return reply.code(501).send({
+          code: 'canvas_positions_unsupported',
+          error: 'canvas position updates are not supported',
+        });
+      }
+      const result = canvasPositionsSchema.safeParse(request.body);
+      if (!result.success) {
+        return reply
+          .code(400)
+          .send({ code: 'invalid_positions', error: 'invalid canvas positions' });
+      }
+      try {
+        const revision = await projectStore.updateCanvasPositions(
+          request.params.projectId,
+          result.data,
+          projectScope(requestPrincipals, request),
+        );
+        const updatedCount = result.data.positions.length;
+        if (updatedCount > 1)
+          request.log.info({ mode: 'positions', revision, updatedCount }, 'canvas batch saved');
+        return { revision, updatedCount };
+      } catch (error) {
+        if (!(error instanceof ProjectStoreError)) throw error;
+        if (error.code === 'not_found') return reply.code(404).send({ error: error.message });
+        if (error.code === 'revision_conflict') {
+          return reply.code(409).send({ error: error.message, revision: error.revision });
+        }
+        if (error.code === 'invalid_positions') {
+          return reply.code(400).send({ code: error.code, error: error.message });
+        }
+        throw error;
+      }
     },
   );
 
@@ -3405,14 +3582,17 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
 
       try {
         const scope = projectScope(requestPrincipals, request);
-        const existingCanvas = await projectStore.getCanvas(request.params.projectId, scope);
-        if (!existingCanvas) {
+        const existingRevision =
+          typeof projectStore.getCanvasRevision === 'function'
+            ? await projectStore.getCanvasRevision(request.params.projectId, scope)
+            : (await projectStore.getCanvas(request.params.projectId, scope))?.revision;
+        if (existingRevision === undefined) {
           return reply.code(404).send({ error: 'project not found' });
         }
-        if (existingCanvas.revision !== result.data.revision) {
+        if (existingRevision !== result.data.revision) {
           return reply
             .code(409)
-            .send({ error: 'canvas revision is stale', revision: existingCanvas.revision });
+            .send({ error: 'canvas revision is stale', revision: existingRevision });
         }
         const principal = requestPrincipals.get(request);
         await resolvePromptMentionRefs({
@@ -3422,13 +3602,25 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           ...(principal?.userId ? { ownerId: principal.userId } : {}),
           requestId: request.id,
         });
+        const nodeChanges: CanvasNodeChangeCounts = {
+          updated: 0,
+          moved: 0,
+          resized: 0,
+          removedStale: 0,
+          parametersPresenceChanged: 0,
+        };
         const canvas = await projectStore.updateCanvas(
           request.params.projectId,
           result.data,
           scope,
           undefined,
-          { assetValidation: 'changed' },
+          { assetValidation: 'changed', nodeChanges },
         );
+        if (nodeChanges.updated > 1)
+          request.log.info(
+            { mode: 'full', revision: canvas.revision, nodeChanges },
+            'canvas batch saved',
+          );
         return { canvas };
       } catch (error) {
         if (error instanceof ProjectStoreError && error.code === 'incompatible_canvas') {
@@ -3603,21 +3795,6 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
             detailedError: canViewDetailedRunError(requestPrincipals.get(request)),
           }),
         });
-      if (
-        maxActiveRunsPerProject !== undefined &&
-        projectRuns.filter((run) =>
-          [
-            'queued',
-            'preparing',
-            'running',
-            'processing',
-            'archiving',
-            'cancel_requested',
-          ].includes(run.status),
-        ).length >= maxActiveRunsPerProject
-      ) {
-        return reply.code(429).send({ error: 'project run quota exceeded', retryAfterSeconds: 30 });
-      }
       try {
         if (body.credentialId && !(await settingsStore.hasCredential(body.credentialId))) {
           return reply.code(404).send({ error: 'credential not found' });
@@ -3772,7 +3949,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       }
       const targetNodeId = PROMPT_OPTIMIZATION_NODE_ID;
       const idempotencyKey = promptOptimizationIdempotencyKey(body.idempotencyKey);
-      return enqueuePromptOptimization(projectId, async () => {
+      return enqueuePromptOptimization(projectId, idempotencyKey, async () => {
         try {
           const projectRuns = await runService.listByProject(projectId);
           const existing = projectRuns.find((run) => run.idempotencyKey === idempotencyKey);
@@ -3871,23 +4048,6 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
             );
           } catch {
             return reply.code(400).send({ error: '提示词无法优化，请检查内容或缩短后重试' });
-          }
-          if (
-            maxActiveRunsPerProject !== undefined &&
-            projectRuns.filter((run) =>
-              [
-                'queued',
-                'preparing',
-                'running',
-                'processing',
-                'archiving',
-                'cancel_requested',
-              ].includes(run.status),
-            ).length >= maxActiveRunsPerProject
-          ) {
-            return reply
-              .code(429)
-              .send({ error: 'project run quota exceeded', retryAfterSeconds: 30 });
           }
           if (body.credentialId && !(await settingsStore.hasCredential(body.credentialId)))
             return reply.code(404).send({ error: 'credential not found' });
@@ -4051,7 +4211,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     if (body.credentialId && !(await settingsStore.hasCredential(body.credentialId))) {
       return reply.code(404).send({ error: 'credential not found' });
     }
-    const canvas = await projectStore.getCanvas(body.projectId, scope);
+    const canvas = await readGenerationCanvas(body, scope);
     if (!canvas) return reply.code(404).send({ error: 'project not found' });
     if (body.canvasRevision !== undefined && body.canvasRevision !== canvas.revision)
       return reply.code(409).send({
@@ -4091,23 +4251,28 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
             : node,
         ),
       };
+      // 有可投影的来源时才查询，同次提交的各类来源使用同一份项目运行记录。
+      let projectRuns: ReturnType<RunService['listByProject']> | undefined;
+      const runHistory: Pick<RunService, 'listByProject'> = {
+        listByProject: (projectId) => (projectRuns ??= runService.listByProject(projectId)),
+      };
       const imageInputs = await withConnectedImageResults({
         projectId: body.projectId,
         canvas: normalizedCanvas,
         targetNodeId: request.params.nodeId,
-        runService,
+        runService: runHistory,
       });
       const textInputs = await withConnectedTextInputs({
         projectId: body.projectId,
         canvas: imageInputs.canvas,
         targetNodeId: request.params.nodeId,
-        runService,
+        runService: runHistory,
       });
       const videoInputs = await withConnectedVideoResults({
         projectId: body.projectId,
         canvas: textInputs.canvas,
         targetNodeId: request.params.nodeId,
-        runService,
+        runService: runHistory,
       });
       const inputCanvas = videoInputs.canvas;
       // 只检查实际执行的复刻节点；已有资产的来源节点不重新生成。
@@ -4204,25 +4369,6 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         ...textInputs.sourceVersions,
         ...videoInputs.sourceVersions,
       };
-      if (maxActiveRunsPerProject !== undefined) {
-        const activeRuns = await runService.listByProject(body.projectId);
-        const activeCount = activeRuns.filter((run) =>
-          [
-            'queued',
-            'preparing',
-            'running',
-            'processing',
-            'archiving',
-            'cancel_requested',
-          ].includes(run.status),
-        ).length;
-        if (activeCount >= maxActiveRunsPerProject) {
-          return reply.code(429).send({
-            error: 'project run quota exceeded',
-            retryAfterSeconds: 30,
-          });
-        }
-      }
       const projectDefaults = await projectStore.getModelDefaults(body.projectId, scope);
       const modelResolution = await resolveRunNodeModels({
         settingsStore,
@@ -5158,8 +5304,23 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           { content, mimeType: upload.mimeType, mediaType: validation.mediaType },
           request.log,
         );
+    const remote =
+      upload.remote &&
+      sourceAssetStore instanceof PrismaAssetStore &&
+      sourceAssetStore.canConsumeSession(upload.remote)
+        ? upload.remote
+        : undefined;
     const asset = await assetStore.create({
       name: upload.name,
+      ...(remote
+        ? {
+            remoteUpload: {
+              uploadId: upload.uploadId,
+              contentKey: remote.contentKey,
+              verifiedSha256: upload.sha256,
+            },
+          }
+        : {}),
       ...(upload.local
         ? { localUpload: { uploadId: upload.uploadId, verifiedSha256: upload.sha256 } }
         : {}),
@@ -5172,7 +5333,15 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       ...(metadata ? { metadata } : {}),
       ...ownerInput(requestPrincipals, request),
     });
-    if (!upload.local) await uploadSessionStore.delete(result.data.uploadId, scope);
+    if (remote) {
+      try {
+        await remote.release();
+      } catch {
+        request.log.warn({ assetId: asset.id }, 'committed upload staging cleanup failed');
+      }
+    } else if (!upload.local) {
+      await uploadSessionStore.delete(result.data.uploadId, scope);
+    }
     const { content: _content, ...response } = asset;
     return reply.code(201).send({ asset: response });
   });
@@ -5517,45 +5686,35 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
           error: 'asset share password is required',
         });
       }
-      const content = await assetStore.getVersionContent(
-        share.asset.id,
-        share.version.version,
-        share.scope,
-      );
-      if (content === undefined) {
-        return reply
-          .header('cache-control', 'no-store')
-          .code(404)
-          .send({ error: 'asset share not found or expired' });
-      }
-      const range = parseAssetByteRange(request.headers.range, content.byteLength);
+      // 固定版本通过内容流读取；旧存储适配器沿用 Buffer 接口。
+      const content = assetStore.getVersionContentSource
+        ? await assetStore.getVersionContentSource(
+            share.asset.id,
+            share.version.version,
+            share.scope,
+          )
+        : await assetStore.getVersionContent(share.asset.id, share.version.version, share.scope);
       const contentType = publicAssetContentType(share.asset.mimeType);
-      reply
-        .header('cache-control', 'no-store')
-        .header('accept-ranges', 'bytes')
-        .header('x-content-type-options', 'nosniff')
-        .header('referrer-policy', 'no-referrer')
-        .header(
-          'content-security-policy',
-          "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-        )
-        .type(contentType.mimeType);
-      if (contentType.attachment) {
-        reply.header('content-disposition', attachmentDisposition(share.asset.name));
-      }
-      if (range === null) {
-        return reply.header('content-range', `bytes */${content.byteLength}`).code(416).send();
-      }
-      if (range) {
-        const partial = content.subarray(range.start, range.end + 1);
-        reply
-          .header('content-range', `bytes ${range.start}-${range.end}/${content.byteLength}`)
-          .header('content-length', String(partial.byteLength))
-          .code(206);
-        return request.method === 'HEAD' ? reply.send() : reply.send(partial);
-      }
-      reply.header('content-length', String(content.byteLength));
-      return request.method === 'HEAD' ? reply.send() : reply.send(content);
+      reply.header('cache-control', 'no-store');
+      return sendAssetContent(
+        request,
+        reply,
+        content,
+        contentType.mimeType,
+        'asset share not found or expired',
+        {
+          cacheControl: 'no-store',
+          contentHeaders: {
+            'x-content-type-options': 'nosniff',
+            'referrer-policy': 'no-referrer',
+            'content-security-policy':
+              "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+            ...(contentType.attachment
+              ? { 'content-disposition': attachmentDisposition(share.asset.name) }
+              : {}),
+          },
+        },
+      );
     },
   });
 
@@ -5823,29 +5982,17 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
         const asset = await assetStore.getMetadata(request.params.assetId, scope);
         if (!asset) return reply.code(404).send({ error: 'asset not found' });
         const source = await assetStore.getContentSource(request.params.assetId, scope);
-        return sendAssetContent(
-          request,
-          reply,
-          source,
-          asset.mimeType,
-          'asset not found',
-          videoDownloadFor(request),
-          undefined,
-          requestDownloadFilenames.get(request),
-        );
+        return sendAssetContent(request, reply, source, asset.mimeType, 'asset not found', {
+          download: videoDownloadFor(request),
+          downloadFilename: requestDownloadFilenames.get(request),
+        });
       }
       const asset = await assetStore.get(request.params.assetId, scope);
       if (!asset) return reply.code(404).send({ error: 'asset not found' });
-      return sendAssetContent(
-        request,
-        reply,
-        asset.content,
-        asset.mimeType,
-        'asset not found',
-        videoDownloadFor(request),
-        undefined,
-        requestDownloadFilenames.get(request),
-      );
+      return sendAssetContent(request, reply, asset.content, asset.mimeType, 'asset not found', {
+        download: videoDownloadFor(request),
+        downloadFilename: requestDownloadFilenames.get(request),
+      });
     },
   });
 
@@ -5989,22 +6136,20 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       ) {
         source = {
           sizeBytes: content.sizeBytes,
-          open: async (range) =>
-            (await mirror
-              .open(asset.id, mirrored.digest, asset.sizeBytes, mirrored.type, range)
-              .catch(() => undefined)) ?? content.open(range),
+          open: async (range, signal) => {
+            const stream = await mirror
+              .open(asset.id, mirrored.digest, asset.sizeBytes, mirrored.type, range, signal)
+              .catch(() => undefined);
+            if (stream || signal?.aborted) return stream;
+            return content.open(range, signal);
+          },
         };
       }
-      return sendAssetContent(
-        request,
-        reply,
-        source,
-        asset.mimeType,
-        'asset version not found',
-        videoDownloadFor(request),
+      return sendAssetContent(request, reply, source, asset.mimeType, 'asset version not found', {
+        download: videoDownloadFor(request),
         cacheControl,
-        requestDownloadFilenames.get(request),
-      );
+        downloadFilename: requestDownloadFilenames.get(request),
+      });
     },
   });
 
@@ -6115,6 +6260,7 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     const result = z
       .object({
         assetIds: z.array(z.string().trim().min(1).max(256)).min(1).max(500),
+        uploadsOnly: z.boolean().optional(),
       })
       .strict()
       .safeParse(request.body);
@@ -6123,10 +6269,18 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     }
 
     const ids = [...new Set(result.data.assetIds)];
+    const uploadsOnly = result.data.uploadsOnly === true;
     const scope = assetScope(requestPrincipals, request);
     const deleted = new Set<string>();
+    const retained = new Set<string>();
     if (assetStore.deleteBatch) {
-      const confirmed = await assetStore.deleteBatch(ids.map((id) => ({ id, scope })));
+      const confirmed = await assetStore.deleteBatch(
+        ids.map((id) => ({ id, scope })),
+        {
+          uploadsOnly,
+          onRetained: (id) => retained.add(id.toLowerCase()),
+        },
+      );
       for (const id of confirmed) deleted.add(id);
       for (const id of ids) if (deleted.has(id)) assetThumbnails.evictAsset(id);
     } else {
@@ -6135,6 +6289,14 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       for (let i = 0; i < ids.length; i += concurrency) {
         const results = await Promise.allSettled(
           ids.slice(i, i + concurrency).map(async (id) => {
+            if (uploadsOnly) {
+              const existing = await assetStore.get(id, scope);
+              if (!existing) return;
+              if (isGeneratedAsset(existing.metadata)) {
+                retained.add(id.toLowerCase());
+                return;
+              }
+            }
             if (await assetStore.delete(id, scope)) {
               deleted.add(id);
               assetThumbnails.evictAsset(id);
@@ -6146,9 +6308,13 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
       }
     }
 
+    const deletedAssetIds = ids.filter((id) => deleted.has(id));
+    const retainedAssetIds = ids.filter((id) => !deleted.has(id) && retained.has(id.toLowerCase()));
+    const missingAssetIds = ids.filter((id) => !deleted.has(id) && !retained.has(id.toLowerCase()));
     return {
-      deletedAssetIds: ids.filter((id) => deleted.has(id)),
-      missingAssetIds: ids.filter((id) => !deleted.has(id)),
+      deletedAssetIds,
+      ...(uploadsOnly ? { retainedAssetIds } : {}),
+      missingAssetIds,
     };
   });
 
@@ -6192,7 +6358,6 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
 
   app.addHook('onClose', async () => {
     await uploadSessionStore.close?.();
-    for (const cleanup of [...eventStreamCleanups]) cleanup();
     await runService.close();
     await (projectStore as ProjectStore).close?.();
     await settingsStore.close?.();
@@ -6282,16 +6447,6 @@ type AccessUrlRequest = {
   derivative?: 'thumbnail' | 'poster' | 'waveform' | 'final_frame';
 };
 
-/**
- * 返回完整内容或单段字节范围；流式内容只在 GET 打开，HEAD 和非法范围不下载对象。
- * @param request 已通过资源授权的 GET/HEAD 请求。
- * @param reply 当前响应。
- * @param content 实际对象内容源；旧适配器可传 Buffer，缺失时返回 404。
- * @param mimeType 资源登记的 MIME 类型。
- * @param notFoundError 保持当前资源路由的缺失错误语义。
- * @returns 带实际长度的 200/206 响应；非法范围返回 416。
- * @throws 打开内容流失败时保留底层传输错误，交由统一错误处理器处理。
- */
 function sanitizeAttachmentFilename(value: string, fallback = 'download'): string {
   const cleaned = value
     .replace(/[\\/:*?"<>|;\u0000-\u001f\u007f]/g, ' ')
@@ -6311,36 +6466,51 @@ function contentDispositionAttachment(filename: string): string {
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encoded}`;
 }
 
+/** 返回完整内容或单段字节范围，HEAD 和无效范围只查询实际对象长度。 */
 async function sendAssetContent(
   request: FastifyRequest,
   reply: FastifyReply,
   content: AssetContentSource | Buffer | undefined,
   mimeType: string,
   notFoundError: string,
-  download?: { limiter: VideoDownloadLimiter; accountId: string },
-  cacheControl = 'private, no-store',
-  downloadFilename?: string,
+  {
+    download,
+    cacheControl = 'private, no-store',
+    downloadFilename,
+    contentHeaders,
+  }: {
+    download?: { limiter: VideoDownloadLimiter; accountId: string };
+    cacheControl?: string;
+    downloadFilename?: string;
+    contentHeaders?: Record<string, string>;
+  } = {},
 ) {
   if (content === undefined) return reply.code(404).send({ error: notFoundError });
   const sizeBytes = Buffer.isBuffer(content) ? content.byteLength : content.sizeBytes;
   const range = parseAssetByteRange(request.headers.range, sizeBytes);
-  reply.header('cache-control', cacheControl).header('accept-ranges', 'bytes');
-  if (downloadFilename) {
-    reply.header('content-disposition', contentDispositionAttachment(downloadFilename));
-  }
-  if (range === null) {
-    return reply.code(416).header('content-range', `bytes */${sizeBytes}`).send();
-  }
+  reply.header('cache-control', cacheControl);
   let payload =
-    request.method === 'HEAD'
+    request.method === 'HEAD' || range === null
       ? undefined
       : Buffer.isBuffer(content)
         ? range
           ? content.subarray(range.start, range.end + 1)
           : content
-        : await content.open(range ?? undefined);
-  if (request.method !== 'HEAD' && payload === undefined) {
+        : await openAssetResponseStream(reply, content, range);
+  if (reply.raw.destroyed) {
+    if (payload instanceof Readable) payload.destroy();
+    return reply.hijack();
+  }
+  if (request.method !== 'HEAD' && range !== null && payload === undefined) {
     return reply.code(404).send({ error: notFoundError });
+  }
+  reply.header('accept-ranges', 'bytes');
+  if (contentHeaders) reply.headers(contentHeaders).type(mimeType);
+  if (downloadFilename) {
+    reply.header('content-disposition', contentDispositionAttachment(downloadFilename));
+  }
+  if (range === null) {
+    return reply.code(416).header('content-range', `bytes */${sizeBytes}`).send();
   }
   if (payload && download && mimeType.startsWith('video/')) {
     const stream = Buffer.isBuffer(payload) ? Readable.from([payload]) : payload;

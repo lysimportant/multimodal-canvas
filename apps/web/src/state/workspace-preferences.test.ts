@@ -15,6 +15,7 @@ import {
   IMAGE_EDIT_SOURCE_CARD_KEY,
   NODE_CORNERS_KEY,
   RESOURCE_PANEL_COLLAPSED_KEY,
+  RESOURCE_PANEL_DOCKED_KEY,
   RESOURCE_PANEL_DRAWER_VERSION_KEY,
   canvasEdgeStyleMigration,
   useWorkspacePreferences,
@@ -152,13 +153,39 @@ describe('workspace preferences store', () => {
   it('新版显式固定会保存版本标记，刷新保留固定；再次收起也可恢复', async () => {
     useWorkspacePreferences.getState().setResourcePanelCollapsed(false);
     expect(window.localStorage.getItem(RESOURCE_PANEL_COLLAPSED_KEY)).toBe('false');
+    expect(window.localStorage.getItem(RESOURCE_PANEL_DOCKED_KEY)).toBe('false');
     expect(window.localStorage.getItem(RESOURCE_PANEL_DRAWER_VERSION_KEY)).toBe('2');
     await useWorkspacePreferences.persist.rehydrate();
     expect(useWorkspacePreferences.getState().isResourcePanelCollapsed).toBe(false);
     expect(useWorkspacePreferences.getState().isResourcePanelDocked).toBe(false);
     useWorkspacePreferences.getState().setResourcePanelCollapsed((collapsed) => !collapsed);
+    expect(window.localStorage.getItem(RESOURCE_PANEL_COLLAPSED_KEY)).toBe('true');
+    expect(window.localStorage.getItem(RESOURCE_PANEL_DOCKED_KEY)).toBe('true');
     await useWorkspacePreferences.persist.rehydrate();
     expect(useWorkspacePreferences.getState().isResourcePanelCollapsed).toBe(true);
+    expect(useWorkspacePreferences.getState().isResourcePanelDocked).toBe(true);
+  });
+
+  it('setResourcePanelDocked 与折叠状态保持同步，并自动修复旧的中间抽屉状态', async () => {
+    useWorkspacePreferences.getState().setResourcePanelDocked(false);
+    expect(useWorkspacePreferences.getState()).toMatchObject({
+      isResourcePanelDocked: false,
+      isResourcePanelCollapsed: false,
+    });
+    useWorkspacePreferences.getState().setResourcePanelDocked(true);
+    expect(useWorkspacePreferences.getState()).toMatchObject({
+      isResourcePanelDocked: true,
+      isResourcePanelCollapsed: true,
+    });
+
+    window.localStorage.setItem(RESOURCE_PANEL_DRAWER_VERSION_KEY, '2');
+    window.localStorage.setItem(RESOURCE_PANEL_DOCKED_KEY, 'false');
+    window.localStorage.setItem(RESOURCE_PANEL_COLLAPSED_KEY, 'true');
+    await useWorkspacePreferences.persist.rehydrate();
+    expect(useWorkspacePreferences.getState()).toMatchObject({
+      isResourcePanelDocked: true,
+      isResourcePanelCollapsed: true,
+    });
   });
 
   it('迁移后修改无关偏好不会把旧默认展开重新固定', async () => {
@@ -189,13 +216,16 @@ describe('workspace preferences store', () => {
     expect(window.localStorage.getItem(RESOURCE_PANEL_DRAWER_VERSION_KEY)).toBeNull();
   });
 
-  it('默认生成一份，显式数量可以持久化恢复', async () => {
-    expect(useWorkspacePreferences.getState().defaultGenerationCount).toBe(1);
-    useWorkspacePreferences.getState().setDefaultGenerationCount(3);
-    expect(window.localStorage.getItem(DEFAULT_GENERATION_COUNT_KEY)).toBe('3');
-    await useWorkspacePreferences.persist.rehydrate();
-    expect(useWorkspacePreferences.getState().defaultGenerationCount).toBe(3);
-  });
+  it.each([3, 21, 100, Number.MAX_SAFE_INTEGER])(
+    '默认生成一份，显式数量 %s 可以持久化恢复',
+    async (count) => {
+      expect(useWorkspacePreferences.getState().defaultGenerationCount).toBe(1);
+      useWorkspacePreferences.getState().setDefaultGenerationCount(count);
+      expect(window.localStorage.getItem(DEFAULT_GENERATION_COUNT_KEY)).toBe(String(count));
+      await useWorkspacePreferences.persist.rehydrate();
+      expect(useWorkspacePreferences.getState().defaultGenerationCount).toBe(count);
+    },
+  );
 
   it('新增节点自动聚焦默认开启，显式关闭后持久化恢复', async () => {
     expect(useWorkspacePreferences.getState().autoFocusNewNodes).toBe(true);
@@ -214,11 +244,14 @@ describe('workspace preferences store', () => {
     expect(window.localStorage.getItem(AUTO_FOCUS_NEW_NODES_KEY)).toBeNull();
   });
 
-  it.each(['0', '-1', '1.5', '21', 'NaN', ''])('非法数量偏好 %s 恢复为一份', async (value) => {
-    window.localStorage.setItem(DEFAULT_GENERATION_COUNT_KEY, value);
-    await useWorkspacePreferences.persist.rehydrate();
-    expect(useWorkspacePreferences.getState().defaultGenerationCount).toBe(1);
-  });
+  it.each(['0', '-1', '1.5', '9007199254740990.1', String(Number.MAX_SAFE_INTEGER + 1), 'NaN', ''])(
+    '非法数量偏好 %s 恢复为一份',
+    async (value) => {
+      window.localStorage.setItem(DEFAULT_GENERATION_COUNT_KEY, value);
+      await useWorkspacePreferences.persist.rehydrate();
+      expect(useWorkspacePreferences.getState().defaultGenerationCount).toBe(1);
+    },
+  );
 
   it('拒绝写入非法默认数量，保留之前的偏好', () => {
     useWorkspacePreferences.getState().setDefaultGenerationCount(3);

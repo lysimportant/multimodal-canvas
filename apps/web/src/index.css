@@ -1227,7 +1227,7 @@ h2 {
   justify-content: center;
   left: 50%;
   max-width: min(calc(100% - 24px), 430px);
-  padding: 8px 11px;
+  padding: 4px 10px;
   pointer-events: none;
   position: absolute;
   bottom: 18px;
@@ -1272,7 +1272,7 @@ h2 {
   border: 0;
   border-radius: 50%;
   display: inline-flex;
-  height: 42px;
+  height: 34px;
   justify-content: center;
   pointer-events: auto;
   position: relative;
@@ -1280,7 +1280,7 @@ h2 {
     transform 140ms ease,
     filter 140ms ease,
     box-shadow 140ms ease;
-  width: 42px;
+  width: 34px;
 }
 
 .canvas-node-tool-group {
@@ -1336,7 +1336,7 @@ h2 {
 .appearance-control.is-compact .appearance-trigger {
   background: var(--mc-surface-muted, #f0f3f5);
   border-radius: 50%;
-  min-height: 42px;
+  min-height: 34px;
   padding: 0;
 }
 
@@ -1772,15 +1772,10 @@ h2 {
 
 .flow-asset-node.is-selected {
   /* The more specific React Flow selector in asset-node.css owns the same
-     visual state; keep this fallback flush for standalone node previews. */
+     visual state; keep this fallback clean without an outer glow. */
   border-color: var(--mc-accent-strong);
-  /* 光圈全部由贴着边框的 box-shadow 生成，不使用 outline-offset，所以没有空隙。 */
   outline: none;
-  box-shadow:
-    0 0 0 1px var(--mc-accent-strong),
-    0 0 0 4px color-mix(in srgb, var(--mc-accent) 22%, transparent),
-    0 0 18px color-mix(in srgb, var(--mc-accent-strong) 34%, transparent),
-    0 1px 2px color-mix(in srgb, var(--mc-shadow) 35%, transparent);
+  box-shadow: none;
 }
 
 .flow-generate-node {
@@ -3126,6 +3121,121 @@ h2 {
   z-index: 2;
 }
 
+.resource-mention-frame-slots {
+  align-items: center;
+  display: inline-flex;
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+
+.resource-mention-frame-slot {
+  height: 44px;
+  position: relative;
+  width: 74px;
+}
+
+.resource-mention-frame-slot.is-empty {
+  align-items: center;
+  background: var(--mc-surface-soft, #f7f8fa);
+  border: 1px dashed var(--mc-border, #d5dfdb);
+  border-radius: 8px;
+  color: var(--mc-text-muted, #5d6b66);
+  display: inline-flex;
+  font-size: 12px;
+  font-weight: 500;
+  gap: 5px;
+  justify-content: center;
+  padding: 0 8px;
+  white-space: nowrap;
+}
+
+.resource-mention-frame-slot.is-empty:hover:not(:disabled),
+.resource-mention-frame-slot.is-empty.is-drop-target {
+  border-color: var(--mc-accent, #18794e);
+  color: var(--mc-accent-strong, #125d3d);
+}
+
+.resource-mention-frame-slot.is-empty:disabled {
+  opacity: 0.55;
+}
+
+.resource-mention-frame-slot.is-filled {
+  width: 68px;
+}
+
+.resource-mention-frame-slot.is-filled .resource-mention-thumb-main,
+.resource-mention-frame-slot.is-filled .resource-mention-thumb-main:hover:not(:disabled) {
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  box-shadow: none;
+  padding: 0;
+}
+
+.node-quick-editor .resource-mention-frame-slot.is-filled .resource-mention-preview,
+.node-quick-editor
+  .resource-mention-frame-slot.is-filled
+  .resource-mention-preview.artifact-preview-media-shell,
+.resource-mention-frame-slot.is-filled .resource-mention-preview,
+.resource-mention-frame-slot.is-filled .resource-mention-preview.artifact-preview-media-shell {
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  height: 100%;
+  min-width: 0;
+  width: 100%;
+}
+
+.resource-mention-frame-slot.is-filled .resource-mention-preview .artifact-preview-media {
+  border-radius: 8px;
+  height: 100%;
+  object-fit: cover;
+  width: 100%;
+}
+
+.resource-mention-frame-slot.is-filled.is-drop-target .resource-mention-thumb-main {
+  border-color: var(--mc-accent, #18794e);
+  box-shadow: 0 0 0 2px var(--mc-focus, rgb(24 121 78 / 18%));
+}
+
+.resource-mention-frame-badge {
+  background: rgb(16 32 24 / 82%);
+  border-radius: 4px;
+  bottom: 2px;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+  left: 2px;
+  line-height: 15px;
+  padding: 0 4px;
+  pointer-events: none;
+  position: absolute;
+  z-index: 2;
+}
+
+.resource-mention-frame-swap {
+  align-items: center;
+  background: var(--mc-surface-soft, #f7f8fa);
+  border: 1px solid var(--mc-border, #d5dfdb);
+  border-radius: 999px;
+  color: var(--mc-text-muted, #5d6b66);
+  display: inline-flex;
+  flex: 0 0 auto;
+  height: 26px;
+  justify-content: center;
+  padding: 0;
+  width: 26px;
+}
+
+.resource-mention-frame-swap:hover:not(:disabled) {
+  border-color: var(--mc-accent, #18794e);
+  color: var(--mc-accent-strong, #125d3d);
+}
+
+.resource-mention-frame-swap:disabled {
+  opacity: 0.4;
+}
+
 .resource-mention-composer {
   position: relative;
 }
@@ -4435,7 +4545,7 @@ button:focus-visible {
     bottom: 18px;
     gap: 6px;
     max-width: calc(100% - 24px);
-    padding: 7px 10px;
+    padding: 4px 9px;
   }
 
   .canvas-node-tool {
@@ -5470,7 +5580,7 @@ button:focus-visible {
 .canvas-node-tool-divider {
   background: var(--mc-border-strong, #c4cfcb);
   flex: 0 0 1px;
-  height: 24px;
+  height: 18px;
   margin: 0 2px;
   opacity: 0.72;
   pointer-events: none;
@@ -5495,6 +5605,29 @@ button:focus-visible {
   filter: none;
   opacity: 0.38;
   transform: none;
+}
+
+/* 底部胶囊的四个新建节点按钮去掉彩色背景，统一跟随当前主题配色。 */
+.canvas-node-tools
+  .canvas-node-tool:is(.media-icon-text, .media-icon-image, .media-icon-audio, .media-icon-video) {
+  background: transparent;
+  border: 1px solid transparent;
+  box-shadow: none;
+  color: var(--mc-text, #18212f);
+}
+
+.canvas-node-tools
+  .canvas-node-tool:is(
+    .media-icon-text,
+    .media-icon-image,
+    .media-icon-audio,
+    .media-icon-video
+  ):is(:hover, :focus-visible) {
+  background: var(--mc-accent-soft, #edf7f2);
+  border-color: var(--mc-accent, #18794e);
+  box-shadow: none;
+  color: var(--mc-accent-strong, #12613e);
+  filter: none;
 }
 
 /* 背景按钮打开的菜单挂在顶栏，避免底部胶囊裁剪其浮层。 */

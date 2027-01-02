@@ -72,6 +72,111 @@ describe('Worker 持久取消意图', () => {
   });
 });
 
+describe('Worker 批量读取运行控制状态', () => {
+  it('同一轮合并 32 个 Run，按外部 ID 分流，并为同一 Run 保留两种读取模式', async () => {
+    const runIds = Array.from({ length: 32 }, (_, index) => `run_'batch_${index}`);
+    const rows = runIds.map((runId, index) => ({
+      runId,
+      forceInterrupted: index === 0,
+      cancelRequested: index > 0 && index % 3 === 0,
+      cancelled: index === 1,
+      hasRetrieveOnlyOutbox: index === 1,
+      hasOutbox: index % 2 === 1,
+    }));
+    const query = vi.fn().mockResolvedValue(rows.reverse());
+    const persistence = new WorkerPrismaRunPersistence({ $queryRaw: query } as never);
+
+    const pending = runIds.map((id) => persistence.getRunControlState(id));
+    await Promise.resolve();
+    const recovery = runIds.slice(0, 2).map((id) => persistence.getRunControlState(id, true));
+    const [regular, retrieveOnly] = await Promise.all([
+      Promise.all(pending),
+      Promise.all(recovery),
+    ]);
+
+    expect(query).toHaveBeenCalledTimes(1);
+    const [sql, forceErrorCode, rawIds] = query.mock.calls[0]!;
+    expect(Array.isArray(sql)).toBe(true);
+    expect(String(sql)).not.toContain(runIds[0]);
+    expect(forceErrorCode).toBe('FORCE_INTERRUPTED_BY_USER');
+    expect(JSON.parse(rawIds as string)).toEqual(
+      runIds.map((id) => ({ runId: id, databaseRunId: databaseRunId(id) })),
+    );
+    expect(regular).toEqual(
+      runIds.map((_, index) => ({
+        forceInterrupted: index === 0,
+        cancelRequested: index === 1 || (index > 0 && index % 3 === 0),
+        hasOutbox: index % 2 === 1,
+      })),
+    );
+    expect(retrieveOnly).toEqual([
+      { forceInterrupted: false, cancelRequested: false, hasOutbox: false },
+      { forceInterrupted: false, cancelRequested: false, hasOutbox: true },
+    ]);
+  });
+
+  it('查询在途时另开一批，实例彼此隔离，失败后可以重新读取', async () => {
+    const failure = new Error('synthetic database fault');
+    let rejectFirst!: (error: Error) => void;
+    const firstQuery = new Promise<never>((_resolve, reject) => {
+      rejectFirst = reject;
+    });
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const row = {
+      runId,
+      forceInterrupted: false,
+      cancelRequested: true,
+      cancelled: false,
+      hasRetrieveOnlyOutbox: false,
+      hasOutbox: true,
+    };
+    const query = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        markStarted();
+        return firstQuery;
+      })
+      .mockResolvedValue([row]);
+    const otherQuery = vi
+      .fn()
+      .mockResolvedValue([{ ...row, cancelRequested: false, hasOutbox: false }]);
+    const persistence = new WorkerPrismaRunPersistence({ $queryRaw: query } as never);
+    const other = new WorkerPrismaRunPersistence({ $queryRaw: otherQuery } as never);
+
+    const first = persistence.getRunControlState(runId);
+    const sameBatch = persistence.getRunControlState(runId, true);
+    const failures = Promise.allSettled([first, sameBatch]);
+    await started;
+    try {
+      const [pending, isolated] = await Promise.all([
+        persistence.getRunControlState(runId),
+        other.getRunControlState(runId),
+      ]);
+      expect(pending).toEqual({ forceInterrupted: false, cancelRequested: true, hasOutbox: true });
+      expect(isolated).toEqual({
+        forceInterrupted: false,
+        cancelRequested: false,
+        hasOutbox: false,
+      });
+      expect(query).toHaveBeenCalledTimes(2);
+      expect(otherQuery).toHaveBeenCalledTimes(1);
+    } finally {
+      rejectFirst(failure);
+    }
+    expect(await failures).toEqual([
+      { status: 'rejected', reason: failure },
+      { status: 'rejected', reason: failure },
+    ]);
+    await expect(persistence.getRunControlState(runId)).resolves.toMatchObject({
+      cancelRequested: true,
+    });
+    expect(query).toHaveBeenCalledTimes(3);
+  });
+});
+
 describe('Worker 节点超时设置', () => {
   it('仅按冻结凭据读取所属账号偏好，缺少引用不读取任何账号', async () => {
     const findUnique = vi.fn(async ({ where }: { where: { credentialId: string } }) => {
@@ -1531,6 +1636,94 @@ scratchDescribe('WorkerPrismaRunPersistence against the scratch database', () =>
   afterAll(async () => {
     await prisma.project.delete({ where: { id: projectId } });
     await prisma.$disconnect();
+  });
+
+  it('同批读取 32 个 Run 的取消标记，保留历史行和只读恢复语义', async () => {
+    const cases: Array<{
+      status?: Prisma.RunCreateManyInput['status'];
+      error?: Prisma.InputJsonValue;
+      payload?: Prisma.InputJsonValue;
+      forceInterrupted?: true;
+      cancelRequested?: true;
+      recoverableCancellation?: true;
+    }> = [
+      { status: 'FAILED', error: { code: 'FORCE_INTERRUPTED_BY_USER' }, forceInterrupted: true },
+      { status: 'FAILED', error: [{ code: 'FORCE_INTERRUPTED_BY_USER' }] },
+      { status: 'FAILED', error: { code: ['FORCE_INTERRUPTED_BY_USER'] } },
+      { status: 'CANCEL_REQUESTED', cancelRequested: true },
+      { status: 'CANCELLED', cancelRequested: true },
+      {
+        status: 'CANCELLED',
+        payload: { retrieveOnly: true },
+        cancelRequested: true,
+        recoverableCancellation: true,
+      },
+      { status: 'CANCELLED', payload: { retrieveOnly: 'true' }, cancelRequested: true },
+      {
+        status: 'CANCELLED',
+        payload: { retrieveOnly: true, cancelRequested: true },
+        cancelRequested: true,
+      },
+      { status: 'CANCELLED', payload: [{ retrieveOnly: true }], cancelRequested: true },
+      { status: 'CANCEL_REQUESTED', payload: { retrieveOnly: true }, cancelRequested: true },
+      { status: 'PROCESSING', payload: { cancelRequested: true }, cancelRequested: true },
+      { status: 'PROCESSING', payload: { cancelRequested: 'true' } },
+      { status: 'PROCESSING', error: { code: 'FORCE_INTERRUPTED_BY_USER' } },
+      { payload: { cancelRequested: true }, cancelRequested: true },
+      { payload: { retrieveOnly: true } },
+      {},
+    ];
+    const fixtures = [...cases, ...cases].map((item, index) => ({
+      ...item,
+      id: index === 0 ? randomUUID().toUpperCase() : `run_control_'${randomUUID()}`,
+    }));
+    const runIds = fixtures.map(({ id }) => id);
+    const queueName = 'worker-control-test-' + randomUUID();
+
+    try {
+      await prisma.run.createMany({
+        data: fixtures.flatMap(({ id, status, error }) =>
+          status
+            ? [{ id: databaseRunId(id), projectId, status, error, snapshot, parameters: {} }]
+            : [],
+        ),
+      });
+      await prisma.runOutbox.createMany({
+        data: fixtures.flatMap(({ id, payload }) =>
+          payload === undefined ? [] : [{ runId: id, queueName, payload }],
+        ),
+      });
+
+      const regular = runIds.map((id) => persistence.getRunControlState(id));
+      const recovery = runIds.map((id) => persistence.getRunControlState(id, true));
+      await expect(Promise.all(regular)).resolves.toEqual(
+        fixtures.map(({ forceInterrupted, cancelRequested, payload }) => ({
+          forceInterrupted: forceInterrupted ?? false,
+          cancelRequested: cancelRequested ?? false,
+          hasOutbox: payload !== undefined,
+        })),
+      );
+      await expect(Promise.all(recovery)).resolves.toEqual(
+        fixtures.map(({ cancelRequested, recoverableCancellation, payload }) => ({
+          forceInterrupted: false,
+          cancelRequested: cancelRequested === true && recoverableCancellation !== true,
+          hasOutbox: payload !== undefined,
+        })),
+      );
+
+      const activeRunId = fixtures[12]!.id;
+      await prisma.runOutbox.create({
+        data: { runId: activeRunId, queueName, payload: { cancelRequested: true } },
+      });
+      await expect(persistence.getRunControlState(activeRunId)).resolves.toEqual({
+        forceInterrupted: false,
+        cancelRequested: true,
+        hasOutbox: true,
+      });
+    } finally {
+      await prisma.runOutbox.deleteMany({ where: { queueName, runId: { in: runIds } } });
+      await prisma.run.deleteMany({ where: { projectId, id: { in: runIds.map(databaseRunId) } } });
+    }
   });
 
   it('从真实数据库读取凭据所属用户的个人超时', async () => {

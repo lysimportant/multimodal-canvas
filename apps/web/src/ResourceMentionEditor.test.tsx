@@ -2902,7 +2902,9 @@ describe('ResourceMentionEditor', () => {
           connectedAssets={[
             { id: 'node-item', name: '节点项', mediaType: 'image', assetVersion: 1 },
           ]}
-          canvasAssets={[{ id: 'canvas-item', name: '画布项', mediaType: 'image', assetVersion: 1 }]}
+          canvasAssets={[
+            { id: 'canvas-item', name: '画布项', mediaType: 'image', assetVersion: 1 },
+          ]}
           assets={[
             { ...imageAsset, id: 'match-item', name: '匹配项', latestVersion: 1 },
             { ...imageAsset, id: 'freq-item', name: '常用项', latestVersion: 1 },
@@ -2923,5 +2925,112 @@ describe('ResourceMentionEditor', () => {
       window.localStorage.removeItem(usageKey);
       clearAuthSession();
     }
+  });
+
+  it('first_frame 模式只显示 1 个首帧上传框且无尾帧或互换按钮', () => {
+    render(
+      <ResourceMentionEditor
+        nodeId="frame-single"
+        ariaLabel="提示词"
+        videoFrameMode="first_frame"
+        assets={[imageAsset]}
+        onResourceAttach={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole('group', { name: '首帧图片' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '上传或选择首帧图片' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '上传或选择尾帧图片' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '互换首尾帧' })).not.toBeInTheDocument();
+  });
+
+  it('first_last_frame 模式显示首帧/尾帧两个上传框，点击后仅列图片并带对应帧角色回传', async () => {
+    const user = userEvent.setup();
+    const onResourceAttach = vi.fn();
+    render(
+      <ResourceMentionEditor
+        nodeId="frame-both"
+        ariaLabel="提示词"
+        videoFrameMode="first_last_frame"
+        assets={[
+          { ...imageAsset, id: 'img-frame-1', name: '起始图', latestVersion: 1 },
+          {
+            ...imageAsset,
+            id: 'vid-skip',
+            name: '无关视频',
+            mediaType: 'video',
+            mimeType: 'video/mp4',
+            latestVersion: 1,
+          },
+        ]}
+        onResourceAttach={onResourceAttach}
+      />,
+    );
+    expect(screen.getByRole('group', { name: '首尾帧图片' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '互换首尾帧' })).toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: '上传或选择首帧图片' }));
+    const firstDialog = await screen.findByRole('dialog', { name: '选择首帧图片' });
+    expect(within(firstDialog).getByText('起始图')).toBeInTheDocument();
+    expect(within(firstDialog).queryByText('无关视频')).not.toBeInTheDocument();
+    await user.click(within(firstDialog).getByRole('button', { name: /起始图/ }));
+    expect(onResourceAttach).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'img-frame-1' }),
+      'firstFrame',
+    );
+
+    await user.click(screen.getByRole('button', { name: '上传或选择尾帧图片' }));
+    const lastDialog = await screen.findByRole('dialog', { name: '选择尾帧图片' });
+    await user.click(within(lastDialog).getByRole('button', { name: /起始图/ }));
+    expect(onResourceAttach).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: 'img-frame-1' }),
+      'lastFrame',
+    );
+  });
+
+  it('已填充首尾帧槽位展示角标、不在编号条重复渲染，支持清除与互换', async () => {
+    const user = userEvent.setup();
+    const onClearVideoFrame = vi.fn();
+    const onSwapVideoFrames = vi.fn();
+    const imgA = { ...imageAsset, id: 'frame-a', name: '帧A', latestVersion: 1 };
+    const imgB = { ...imageAsset, id: 'frame-b', name: '帧B', latestVersion: 1 };
+    render(
+      <ResourceMentionEditor
+        nodeId="frame-filled"
+        ariaLabel="提示词"
+        videoFrameMode="first_last_frame"
+        assets={[imgA, imgB]}
+        resourceRefs={[
+          {
+            id: 'reference:frame:firstFrame:frame-a:1',
+            assetId: 'frame-a',
+            assetVersion: 1,
+            mediaType: 'image',
+            name: '帧A',
+            attached: true,
+            role: 'firstFrame',
+          },
+          {
+            id: 'reference:frame:lastFrame:frame-b:1',
+            assetId: 'frame-b',
+            assetVersion: 1,
+            mediaType: 'image',
+            name: '帧B',
+            attached: true,
+            role: 'lastFrame',
+          },
+        ]}
+        onClearVideoFrame={onClearVideoFrame}
+        onSwapVideoFrames={onSwapVideoFrames}
+      />,
+    );
+    expect(screen.getByRole('article', { name: '首帧图片：帧A' })).toBeInTheDocument();
+    expect(screen.getByRole('article', { name: '尾帧图片：帧B' })).toBeInTheDocument();
+    expect(screen.queryByRole('article', { name: /参考资源/ })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '互换首尾帧' }));
+    expect(onSwapVideoFrames).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole('button', { name: '移除首帧' }));
+    expect(onClearVideoFrame).toHaveBeenCalledWith('firstFrame');
   });
 });

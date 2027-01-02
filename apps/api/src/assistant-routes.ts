@@ -17,6 +17,13 @@ import type { AssetStore } from './assets';
 import type { ProjectStore } from './projects';
 import type { PromptSkillStore } from './prompt-skill-store';
 import type { AssistantInstructionStore } from './assistant-instruction-store';
+import { NewApiAccountError } from './newapi-account-client';
+import {
+  AssistantNetworkError,
+  AssistantNetworkService,
+  MemoryAssistantNetworkAccessStore,
+  type AssistantNetworkAccessStore,
+} from './assistant-network';
 import type { AiSettingsStoreLike } from './settings';
 import {
   AssistantUpstreamError,
@@ -46,6 +53,8 @@ export type CanvasAssistantStreamFnFactory = (input: {
 export type CanvasAssistantRouteOptions = {
   enabled?: boolean;
   instructionStore: AssistantInstructionStore;
+  networkAccessStore?: AssistantNetworkAccessStore;
+  networkService?: AssistantNetworkService;
   turnStore: AssistantTurnStore;
   projectStore: ProjectStore;
   assetStore: AssetStore;
@@ -79,6 +88,104 @@ export function registerCanvasAssistantRoutes(
   options: CanvasAssistantRouteOptions,
 ): void {
   const isEnabled = () => options.enabled ?? process.env.CANVAS_ASSISTANT_ENABLED !== 'false';
+  const networkAccessStore = options.networkAccessStore ?? new MemoryAssistantNetworkAccessStore();
+  const networkService =
+    options.networkService ?? new AssistantNetworkService({ fetchImpl: options.fetchImpl });
+
+  const networkUpdate = z
+    .object({ enabled: z.boolean(), expectedRevision: z.number().int().nonnegative().safe() })
+    .strict();
+  const networkAccount = (request: FastifyRequest): string | undefined =>
+    options.sessions.get(request)?.user.id ?? options.principals.get(request)?.userId;
+  const networkError = (reply: FastifyReply, error: unknown) => {
+    if (error instanceof AssistantNetworkError)
+      return sendAssistantError(reply, error.status, error.code, error.message);
+    return sendAssistantError(reply, 502, 'network_fetch_failed', '外部网络请求失败');
+  };
+  const networkSettingsError = (reply: FastifyReply, error: unknown) => {
+    if (error instanceof NewApiAccountError && [401, 403, 409].includes(error.status)) {
+      return sendAssistantError(reply, error.status, error.code, error.message);
+    }
+    return sendAssistantError(reply, 503, 'network_unavailable', 'network settings unavailable');
+  };
+
+  app.route({
+    method: ['GET', 'PATCH'],
+    url: '/v1/assistant/network',
+    handler: async (request, reply) => {
+      reply.header('cache-control', 'private, no-store');
+      const accountId = networkAccount(request);
+      if (!accountId) return sendAssistantError(reply, 401, 'authentication_required', '请先登录');
+      if (!isEnabled())
+        return sendAssistantError(reply, 503, 'upstream_unavailable', '画布助手功能当前已关闭');
+      try {
+        if (request.method === 'GET') return await networkAccessStore.get(accountId);
+        const parsed = networkUpdate.safeParse(request.body);
+        if (!parsed.success)
+          return sendAssistantError(reply, 400, 'invalid_request', 'invalid network settings');
+        const next = await networkAccessStore.save(accountId, parsed.data);
+        if (!next)
+          return sendAssistantError(
+            reply,
+            409,
+            'network_conflict',
+            'network settings changed elsewhere',
+          );
+        return next;
+      } catch (error) {
+        return networkSettingsError(reply, error);
+      }
+    },
+  });
+
+  const requireNetwork = async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!isEnabled()) {
+      sendAssistantError(reply, 503, 'upstream_unavailable', '画布助手功能当前已关闭');
+      return undefined;
+    }
+    const accountId = networkAccount(request);
+    if (!accountId) {
+      sendAssistantError(reply, 401, 'authentication_required', '请先登录');
+      return undefined;
+    }
+    let settings;
+    try {
+      settings = await networkAccessStore.get(accountId);
+    } catch (error) {
+      networkSettingsError(reply, error);
+      return undefined;
+    }
+    if (!settings.enabled) {
+      sendAssistantError(reply, 403, 'network_disabled', '账号联网功能已关闭');
+      return undefined;
+    }
+    return accountId;
+  };
+
+  app.post('/v1/assistant/network/search', async (request, reply) => {
+    if (!(await requireNetwork(request, reply))) return;
+    const parsed = z
+      .object({ query: z.string(), limit: z.number().int().optional() })
+      .strict()
+      .safeParse(request.body);
+    if (!parsed.success) return sendAssistantError(reply, 400, 'invalid_request', '搜索参数无效');
+    try {
+      return { results: await networkService.search(parsed.data.query, parsed.data.limit) };
+    } catch (error) {
+      return networkError(reply, error);
+    }
+  });
+
+  app.post('/v1/assistant/network/fetch', async (request, reply) => {
+    if (!(await requireNetwork(request, reply))) return;
+    const parsed = z.object({ url: z.string() }).strict().safeParse(request.body);
+    if (!parsed.success) return sendAssistantError(reply, 400, 'invalid_request', '抓取参数无效');
+    try {
+      return await networkService.fetch(parsed.data.url);
+    } catch (error) {
+      return networkError(reply, error);
+    }
+  });
 
   const instructionUpdate = z
     .object({
@@ -173,6 +280,12 @@ export function registerCanvasAssistantRoutes(
         personal = await options.instructionStore.get(auth.accountId);
       } catch {
         return unavailable(reply);
+      }
+      let networkSettings;
+      try {
+        networkSettings = await networkAccessStore.get(auth.accountId);
+      } catch {
+        return sendAssistantError(reply, 503, 'network_unavailable', '联网设置暂时不可用');
       }
       const expected = turnRequest.context?.instructionsRevision;
       if (expected !== undefined && expected !== personal.revision)
@@ -389,6 +502,8 @@ export function registerCanvasAssistantRoutes(
           streamFn,
           contextSummary: contextLines.join('\n'),
           skillInstructions,
+          networkEnabled: networkSettings.enabled,
+          networkService,
           maxSteps: options.maxSteps,
           timeoutMs: options.turnTimeoutMs,
           signal: abortController.signal,

@@ -4,6 +4,7 @@ import type {
   NodeResourceRef,
   PromptDocument,
   PromptMention,
+  VideoFrameRole,
 } from '@multimodal-canvas/domain';
 import { useMemo } from 'react';
 import { Typography } from 'antd';
@@ -55,8 +56,14 @@ type TextPromptEditorProps = {
   onDocumentChange?: ResourceMentionEditorProps['onDocumentChange'];
   /** 提示词资源条点击上传后，把本地文件收成项目资源。 */
   onUploadResource?: (file: File) => Promise<Asset>;
-  /** 上传完成只添加独立资料，不把资源原子或名称写入正文。 */
-  onResourceAttach?: (asset: Asset) => void;
+  /** 上传完成只添加独立资料（首帧/首尾帧模式可附带显式帧角色），不把资源原子或名称写入正文。 */
+  onResourceAttach?: (asset: Asset, frameRole?: VideoFrameRole) => void;
+  /** 视频首帧/首尾帧模式：渲染 1 个或 2 个专用上传框。 */
+  videoFrameMode?: 'first_frame' | 'first_last_frame';
+  /** 清除指定首帧或尾帧槽位。 */
+  onClearVideoFrame?: (role: VideoFrameRole) => void;
+  /** 互换首帧与尾帧槽位。 */
+  onSwapVideoFrames?: () => void;
   /** 仅展示资料条，并将新增资料限制为此媒体类型。 */
   resourceOnlyMediaType?: ResourceMentionEditorProps['resourceOnlyMediaType'];
   /** 查看提及资源详情的可选回调。 */
@@ -98,6 +105,9 @@ export function TextPromptEditor({
   onDocumentChange,
   onUploadResource,
   onResourceAttach,
+  videoFrameMode,
+  onClearVideoFrame,
+  onSwapVideoFrames,
   resourceOnlyMediaType,
   onMentionDetails,
   onTransformPastedText,
@@ -171,6 +181,9 @@ export function TextPromptEditor({
         onDocumentChange={onDocumentChange}
         onUploadResource={onUploadResource}
         onResourceAttach={onResourceAttach}
+        videoFrameMode={videoFrameMode}
+        onClearVideoFrame={onClearVideoFrame}
+        onSwapVideoFrames={onSwapVideoFrames}
         resourceOnlyMediaType={resourceOnlyMediaType}
         onMentionDetails={onMentionDetails}
         onTransformPastedText={onTransformPastedText}

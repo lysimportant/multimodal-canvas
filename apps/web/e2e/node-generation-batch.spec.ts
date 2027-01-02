@@ -150,10 +150,17 @@ async function installFixture(
     const request = route.request();
     const url = new URL(request.url());
     if (
+      request.method() === 'GET' &&
+      url.origin === webUrl.origin &&
+      url.pathname === '/version.json'
+    )
+      return route.continue();
+    if (
       url.origin === webUrl.origin &&
       request.method() === 'GET' &&
       !['fetch', 'xhr', 'eventsource'].includes(request.resourceType()) &&
       (url.pathname === `/projects/${project.id}` ||
+        url.pathname === '/settings' ||
         /^\/(?:@vite\/|@id\/|@fs\/|@react-refresh$|src\/|node_modules\/|assets\/|demo\/|brand\/|favicon\.)/.test(
           url.pathname,
         ))
@@ -318,6 +325,51 @@ async function save(page: Page) {
   await expect(page.getByRole('status', { name: /已保存|已从项目恢复/ })).toBeVisible();
 }
 
+test('批量首份回执未到时，另外两份可显示图片并独立重跑', async ({ page }) => {
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  const fixture = await installFixture(page, 'image', makeCanvas('image', 3));
+  let release!: () => void;
+  const first = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let pending = false;
+  await page.route('**/v1/nodes/generation-root/runs', async (route) => {
+    pending = true;
+    await first;
+    await route.fallback();
+  });
+  const root = page.locator('.react-flow__node[data-id="generation-root"]');
+  try {
+    await root.click();
+    const editor = page.getByRole('region', { name: '待生成节点生成设置' });
+    await editor.getByRole('button', { name: '生成', exact: true }).click();
+    await expect.poll(() => pending).toBe(true);
+    await expect.poll(() => fixture.submissions.length).toBe(2);
+    expect(new Set(fixture.submissions.map((entry) => entry.nodeId)).size).toBe(2);
+    await root.getByRole('button', { name: '展开 3 个生成结果' }).click();
+    const originalMembers = [...fixture.submissions];
+    for (const { nodeId } of originalMembers) {
+      expect(nodeId).not.toBe('generation-root');
+      await expect(page.locator(`.react-flow__node[data-id="${nodeId}"] img`)).toBeVisible();
+    }
+    const member = fixture.canvas().nodes.find((node) => node.id === originalMembers[0]!.nodeId)!;
+    await page.locator(`.react-flow__node[data-id="${member.id}"]`).click();
+    const memberEditor = page.getByRole('region', { name: `${member.data.label}生成设置` });
+    await memberEditor.getByRole('button', { name: '生成', exact: true }).click();
+    await expect(page.getByText(`${member.data.label} 已完成`, { exact: true })).toBeVisible();
+    expect(fixture.submissions.map(({ nodeId }) => nodeId)).toEqual([
+      ...originalMembers.map(({ nodeId }) => nodeId),
+      member.id,
+    ]);
+  } finally {
+    release();
+  }
+  await expect(page.getByText('已完成 3 份生成', { exact: true })).toBeVisible();
+  expect(fixture.submissions).toHaveLength(4);
+  expect(new Set(fixture.submissions.map((entry) => entry.body.idempotencyKey)).size).toBe(4);
+  expect(fixture.errors).toEqual([]);
+});
+
 for (const count of [1, 2, 3]) {
   test(`数量 ${count} 只提交 ${count} 次，独立结果与输入边可保存刷新`, async ({
     page,
@@ -329,8 +381,10 @@ for (const count of [1, 2, 3]) {
     const editor = page.getByRole('region', { name: '待生成节点生成设置' });
     await expect(editor).toBeVisible();
     await expect(editor.getByRole('combobox', { name: /^生成数量/ })).toHaveCount(0);
+    const runButton = editor.getByRole('button', { name: '生成', exact: true });
+    if (count > 1) await expect(runButton).toContainText(`生成 ×${count}`);
     expect(fixture.submissions).toHaveLength(0);
-    await editor.getByRole('button', { name: '生成', exact: true }).click();
+    await runButton.click();
     await expect(
       page.getByText(count === 1 ? '待生成节点 已完成' : `已完成 ${count} 份生成`, { exact: true }),
     ).toBeVisible();
@@ -771,16 +825,14 @@ test('目录能力不限制视频模型和 15、30、17 秒参数，只有明确
 test('设置默认数量仅作用于新建节点，已有节点仍为一份', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1600, height: 1000 });
   const fixture = await installFixture(page);
-  const accountTrigger = page.getByRole('button', { name: '账户菜单', exact: true });
-  await accountTrigger.hover();
-  const accountMenu = page.getByRole('menu', { name: '账户操作', exact: true });
-  await expect(accountMenu).toBeVisible();
-  await accountMenu.getByRole('menuitem', { name: '设置', exact: true }).click();
-  const settings = page.getByRole('dialog', { name: 'New API 与模型', exact: true });
-  await settings.getByRole('tab', { name: '节点默认', exact: true }).click();
-  await settings.getByRole('spinbutton', { name: '新节点默认生成数量' }).fill('3');
+  await page.goto('/settings');
+  await page.getByRole('tab', { name: '节点默认', exact: true }).click();
+  const count = page.getByRole('spinbutton', { name: '新节点默认生成数量' });
+  await count.fill('3');
+  await count.blur();
+  await expect(count).toHaveValue('3');
   await page.screenshot({ path: testInfo.outputPath('default-generation-count.png') });
-  await page.keyboard.press('Escape');
+  await page.goto(`/projects/${project.id}`);
   await page.locator('.react-flow__node[data-id="generation-root"]').click();
   const existingEditor = page.getByRole('region', { name: '待生成节点生成设置' });
   await expect(existingEditor).toBeVisible();

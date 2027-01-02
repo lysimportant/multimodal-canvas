@@ -41,25 +41,36 @@ export const CANVAS_ASSISTANT_AGENT_ONLY_TOOLS = [
   'cancel_run',
 ] as const;
 
+/** 受控联网只读工具。只有服务端确认账号已启用联网时才会暴露。 */
+export const CANVAS_ASSISTANT_NETWORK_TOOLS = ['web_search', 'web_fetch'] as const;
+
 /** 内置助手全部受控工具清单。 */
 export const CANVAS_ASSISTANT_ALL_TOOLS = [
   ...CANVAS_ASSISTANT_READ_ONLY_TOOLS,
   ...CANVAS_ASSISTANT_AGENT_ONLY_TOOLS,
+  ...CANVAS_ASSISTANT_NETWORK_TOOLS,
 ] as const;
 
 export type CanvasAssistantReadOnlyTool = (typeof CANVAS_ASSISTANT_READ_ONLY_TOOLS)[number];
 export type CanvasAssistantAgentOnlyTool = (typeof CANVAS_ASSISTANT_AGENT_ONLY_TOOLS)[number];
+export type CanvasAssistantNetworkTool = (typeof CANVAS_ASSISTANT_NETWORK_TOOLS)[number];
 export type CanvasAssistantToolName = (typeof CANVAS_ASSISTANT_ALL_TOOLS)[number];
 
 const READ_ONLY_TOOL_SET: ReadonlySet<string> = new Set(CANVAS_ASSISTANT_READ_ONLY_TOOLS);
+const NETWORK_TOOL_SET: ReadonlySet<string> = new Set(CANVAS_ASSISTANT_NETWORK_TOOLS);
 const ALL_TOOL_SET: ReadonlySet<string> = new Set(CANVAS_ASSISTANT_ALL_TOOLS);
 
 /**
  * 判断指定模式是否允许派发目标工具。
  * 未知工具名在任何模式下均拒绝，防止历史消息或模型输出越权。
  */
-export function isCanvasAssistantToolAllowed(mode: CanvasAssistantMode, toolName: string): boolean {
+export function isCanvasAssistantToolAllowed(
+  mode: CanvasAssistantMode,
+  toolName: string,
+  networkEnabled = false,
+): boolean {
   if (!ALL_TOOL_SET.has(toolName)) return false;
+  if (NETWORK_TOOL_SET.has(toolName)) return networkEnabled;
   if (mode === 'agent') return true;
   return READ_ONLY_TOOL_SET.has(toolName);
 }

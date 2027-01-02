@@ -6,6 +6,7 @@ import {
   ASSISTANT_ZOOM_SAFE_AREA,
   AssistantWindowShell,
   clampBallPosition,
+  clampSidebarWidth,
   computeAssistantBallFlow,
   computeAttachedBallPosition,
   computeCardRect,
@@ -42,6 +43,12 @@ function elementRect(element: HTMLElement) {
 }
 
 describe('AssistantWindowShell geometry helpers', () => {
+  it('constrains the fixed sidebar while keeping at least 280px for the desktop canvas', () => {
+    expect(clampSidebarWidth(1200, 1440)).toBe(960);
+    expect(clampSidebarWidth(680, 900)).toBe(620);
+    expect(clampSidebarWidth(200, 1440)).toBe(320);
+  });
+
   it('snaps ball to nearest edge and keeps clear of bottom-left zoom safe area', () => {
     const viewport = { width: 1280, height: 800 };
     const clamped = clampBallPosition({ x: 40, y: 760 }, viewport);
@@ -56,6 +63,12 @@ describe('AssistantWindowShell geometry helpers', () => {
     const card = computeCardRect(rightSnap.position, viewport);
     expect(card.x + card.width).toBeLessThanOrEqual(viewport.width);
     expect(card.y).toBeGreaterThanOrEqual(0);
+
+    const narrowViewport = { width: 800, height: 600 };
+    const narrowCard = computeCardRect(rightSnap.position, narrowViewport);
+    const attachedBall = computeAttachedBallPosition(narrowCard, narrowViewport);
+    expect(narrowCard.width).toBe(676);
+    expect(attachedBall.x + ASSISTANT_BALL_SIZE).toBe(narrowViewport.width - 16);
 
     const constrained = computeWindowRect(
       { x: 500, y: 400, width: 1200, height: 900 },
@@ -317,7 +330,7 @@ describe('AssistantWindowShell component', () => {
     );
     Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {
       configurable: true,
-      get: () => 600,
+      get: () => 760,
     });
     Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
       configurable: true,
@@ -412,7 +425,7 @@ describe('AssistantWindowShell component', () => {
     const cardStart = elementRect(panel);
     const ballStart = elementRect(ball);
     const flowStart = elementRect(flow);
-    expect(cardStart).toMatchObject({ width: 600, height: 760 });
+    expect(cardStart).toMatchObject({ width: 760, height: 760 });
     expect(ballStart.x - cardStart.x - cardStart.width).toBe(44);
     expect(flowStart.width).toBeGreaterThanOrEqual(48);
     expect(flowStart.height).toBe(52);
@@ -454,9 +467,9 @@ describe('AssistantWindowShell component', () => {
       );
       pendingFrame?.(1);
     });
-    expect(elementRect(panel)).toMatchObject({ width: 664, height: 792 });
+    expect(elementRect(panel)).toMatchObject({ width: 824, height: 792 });
     expect(elementRect(ball)).toMatchObject({
-      x: moved.x + 664 + 44,
+      x: moved.x + 824 + 44,
       y: moved.y + 792 - ASSISTANT_BALL_SIZE,
     });
     act(() =>
@@ -473,12 +486,13 @@ describe('AssistantWindowShell component', () => {
     render(<AssistantWindowShell />);
     fireEvent.click(screen.getByRole('button', { name: '打开画布助手' }));
     const restored = screen.getByRole('region', { name: '画布助手' });
-    expect(elementRect(restored)).toMatchObject({ width: 664, height: 792 });
+    expect(elementRect(restored)).toMatchObject({ width: 824, height: 792 });
     fireEvent.click(screen.getByRole('button', { name: '放大为大窗' }));
     expect(elementRect(restored)).toMatchObject({ width: 932, height: 760 });
   });
 
   it('transitions desktop five modes, sidebar pin/unpin, title double-click, and Alt+A / Escape', async () => {
+    vi.stubGlobal('innerWidth', 1440);
     const onFocusInput = vi.fn();
     const onSidebarWidthChange = vi.fn();
     render(
@@ -502,7 +516,8 @@ describe('AssistantWindowShell component', () => {
     // Pin sidebar, then Escape restores previous floating mode (maximized)
     fireEvent.click(screen.getByRole('button', { name: '固定为侧栏' }));
     expect(screen.getByLabelText('画布助手')).toHaveAttribute('data-assistant-state', 'sidebar');
-    expect(onSidebarWidthChange).toHaveBeenLastCalledWith(400);
+    expect(screen.getByLabelText('画布助手')).toHaveStyle({ width: '680px' });
+    expect(onSidebarWidthChange).toHaveBeenLastCalledWith(680);
 
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.getByLabelText('画布助手')).toHaveAttribute('data-assistant-state', 'maximized');
@@ -515,6 +530,64 @@ describe('AssistantWindowShell component', () => {
     expect(screen.getByLabelText('画布助手')).toHaveAttribute('data-assistant-state', 'card');
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.getByRole('button', { name: /打开画布助手/ })).toBeInTheDocument();
+  });
+
+  it.each([
+    [400, 680],
+    [416, 680],
+    [620, 620],
+  ])('restores a legacy sidebar width of %ipx as %ipx', (storedWidth, expectedWidth) => {
+    vi.stubGlobal('innerWidth', 1440);
+    window.localStorage.setItem(
+      'canvas-assistant-window-prefs-v1',
+      JSON.stringify({ sidebarWidth: storedWidth }),
+    );
+    const onSidebarWidthChange = vi.fn();
+    render(<AssistantWindowShell onSidebarWidthChange={onSidebarWidthChange} />);
+
+    fireEvent.click(screen.getByRole('button', { name: '打开画布助手' }));
+    fireEvent.click(screen.getByRole('button', { name: '固定为侧栏' }));
+
+    expect(screen.getByRole('region', { name: '画布助手' })).toHaveStyle({
+      width: `${expectedWidth}px`,
+    });
+    expect(onSidebarWidthChange).toHaveBeenLastCalledWith(expectedWidth);
+  });
+
+  it('adjusts the canvas to viewport changes and restores a manually narrowed sidebar on reload', () => {
+    vi.stubGlobal('innerWidth', 1440);
+    const onSidebarWidthChange = vi.fn();
+    const { unmount } = render(
+      <AssistantWindowShell onSidebarWidthChange={onSidebarWidthChange} />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '打开画布助手' }));
+    fireEvent.click(screen.getByRole('button', { name: '固定为侧栏' }));
+    const panel = screen.getByRole('region', { name: '画布助手' });
+
+    vi.stubGlobal('innerWidth', 900);
+    fireEvent(window, new Event('resize'));
+    expect(panel).toHaveStyle({ width: '620px' });
+    expect(onSidebarWidthChange).toHaveBeenLastCalledWith(620);
+
+    vi.stubGlobal('innerWidth', 1440);
+    fireEvent(window, new Event('resize'));
+    expect(panel).toHaveStyle({ width: '680px' });
+    expect(onSidebarWidthChange).toHaveBeenLastCalledWith(680);
+
+    const resizer = screen.getByRole('separator', { name: '调整助手侧栏宽度' });
+    act(() => {
+      dispatchPointer(resizer, 'pointerdown', 760, 200);
+      dispatchPointer(window, 'pointerup', 1024, 200);
+    });
+    expect(panel).toHaveStyle({ width: '416px' });
+    expect(onSidebarWidthChange).toHaveBeenLastCalledWith(416);
+
+    unmount();
+    render(<AssistantWindowShell onSidebarWidthChange={onSidebarWidthChange} />);
+    fireEvent.click(screen.getByRole('button', { name: '打开画布助手' }));
+    fireEvent.click(screen.getByRole('button', { name: '固定为侧栏' }));
+    expect(screen.getByRole('region', { name: '画布助手' })).toHaveStyle({ width: '416px' });
+    expect(onSidebarWidthChange).toHaveBeenLastCalledWith(416);
   });
 
   it('closes picker before collapsing and ignores Alt+A / Escape during IME composition', () => {

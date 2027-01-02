@@ -119,7 +119,6 @@ export function validateApiStartupConfiguration(
   validateMediaToolConfiguration(environment, 'FFPROBE_ENABLED', 'FFPROBE_PATH', issues);
   validateMediaToolConfiguration(environment, 'FFMPEG_ENABLED', 'FFMPEG_PATH', issues);
 
-  validatePositiveIntegerEnvironment(environment, 'RUN_MAX_ACTIVE_PER_PROJECT', issues);
   validatePortEnvironment(environment, 'API_PORT', issues);
   validatePositiveIntegerEnvironment(environment, 'API_RATE_LIMIT_PER_MINUTE', issues);
   validatePositiveIntegerEnvironment(environment, 'API_AUTH_RATE_LIMIT_PER_MINUTE', issues);

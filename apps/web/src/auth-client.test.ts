@@ -485,6 +485,7 @@ it('reconnects with exponential backoff and suppresses replayed events', async (
   try {
     const controller = new AbortController();
     const replayed = 'event: run.updated\ndata: {"id":"run-1","status":"running"}\n\n';
+    const connectionChanges: boolean[] = [];
     const fetcher = vi
       .spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(streamResponse(replayed))
@@ -495,7 +496,11 @@ it('reconnects with exponential backoff and suppresses replayed events', async (
       'http://localhost:3000/v1/projects/project-1/events',
       (eventName, data) => events.push([eventName, data]),
       controller.signal,
-      { initialReconnectDelayMs: 40, maxReconnectDelayMs: 100 },
+      {
+        initialReconnectDelayMs: 40,
+        maxReconnectDelayMs: 100,
+        onConnectionChange: (connected) => connectionChanges.push(connected),
+      },
     );
 
     await vi.advanceTimersByTimeAsync(0);
@@ -513,9 +518,11 @@ it('reconnects with exponential backoff and suppresses replayed events', async (
     expect(fetcher).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(1);
     expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(connectionChanges).toEqual([true, false, true, false, true]);
 
     controller.abort();
     await expect(streamPromise).rejects.toMatchObject({ name: 'AbortError' });
+    expect(connectionChanges.at(-1)).toBe(false);
   } finally {
     vi.useRealTimers();
   }

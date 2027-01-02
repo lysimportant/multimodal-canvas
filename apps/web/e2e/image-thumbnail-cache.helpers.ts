@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { createServer } from 'node:http';
 import { readCanvasPatch } from './canvas-request.helpers';
 import { expect, type Download, type Locator, type Page, type Route } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
@@ -23,6 +24,15 @@ export type MediaRequest = {
   path: string;
   bearer: boolean;
   cookie: boolean;
+  signed: boolean;
+  authorization?: {
+    version?: number;
+    disposition?: string;
+    filename?: string;
+    derivative?: string;
+    playback?: string;
+    mode?: string;
+  };
 };
 /** 浏览器探针只保存可量化的图片状态，尺寸单位为自然像素。 */
 export type ImageProbe = { src: string; width: number; height: number; complete: boolean };
@@ -41,7 +51,7 @@ export function filename(id: string, version: number) {
 }
 /** 最后两张使用原始 /content；一张携带 latestVersion，一张覆盖真正无版本旧资产。 */
 export function contentUrl(index: number, version = 1) {
-  return `/v1/assets/${assetId(index)}${index >= 44 ? '' : `/versions/${version}`}/content`;
+  return `/v1/assets/${assetId(index)}${index === 44 || index === 45 ? '' : `/versions/${version}`}/content`;
 }
 /** 从空白页 Canvas 合成 4K 网格图及其 640x360 缩略图；版本颜色不同。 */
 export async function createImages(page: Page): Promise<ImageSet> {
@@ -87,6 +97,9 @@ async function json(route: Route, body: unknown) {
 /** 合成场景规模；可增加连线以验证按需内容不破坏端口。 */
 type FixtureScale = Pick<typeof scenario, 'nodes' | 'imageNodes' | 'sidebarImages'> & {
   withEdges?: boolean;
+  nativeDownloads?: boolean;
+  positions?: boolean;
+  prompt?: string;
   /** 自定义边优先于 withEdges；空数组表示显式无连线，不改变默认场景。 */
   edges?: CanvasDocument['edges'];
 };
@@ -106,7 +119,7 @@ function makeCanvas(scale: FixtureScale = scenario): CanvasDocument {
         mediaType: index < scale.imageNodes ? ('image' as const) : ('text' as const),
         mode: 'generate' as const,
         enabled: true,
-        prompt: 'Synthetic isolated thumbnail performance scene.',
+        prompt: scale.prompt ?? 'Synthetic isolated thumbnail performance scene.',
         ...(index < scale.imageNodes
           ? { assetId: assetId(index), mimeType: 'image/png', contentUrl: contentUrl(index) }
           : {}),
@@ -141,27 +154,110 @@ export async function installFixture(
   if (!baseURL) throw new Error('缺少隔离 Vite baseURL');
   const origin = new URL(baseURL);
   if (
+    origin.protocol !== 'http:' ||
+    origin.username ||
+    origin.password ||
     !['127.0.0.1', 'localhost', '[::1]'].includes(origin.hostname) ||
     !origin.port ||
     origin.port === '8080'
   )
     throw new Error('缩略图回归只允许独立本地端口，禁止访问真实 8080 项目');
   // 常规 pnpm dev 使用 localhost:3000；显式同源 Vite 测量同时支持当前 baseURL。
-  const configuredApi = new URL(process.env.VITE_API_BASE_URL ?? 'http://localhost:3000');
+  const apiBase = process.env.VITE_API_BASE_URL ?? 'http://localhost:3000';
+  const configuredApi = new URL(apiBase || origin.origin);
   if (
     !['127.0.0.1', 'localhost', '[::1]'].includes(configuredApi.hostname) ||
     configuredApi.port === '8080'
   )
     throw new Error('缩略图 fixture 禁止真实或外部 API origin');
-  const allowedApiOrigins = new Set([origin.origin, configuredApi.origin]);
   const images = await createImages(page);
   const requests: MediaRequest[] = [];
   const errors: string[] = [];
   const token = `synthetic-thumbnail-${randomBytes(16).toString('hex')}`;
+  const grants = new Map<
+    string,
+    { path: string; assetId: string; version: number; filename?: string }
+  >();
   const versions = new Map<string, number>();
   let canvas = makeCanvas(scale);
   let canvasWrites = 0;
+  const positionWrites: Array<{
+    revision: number;
+    positions: { id: string; x: number; y: number }[];
+  }> = [];
   let blockedRequests = 0;
+  let pageOrigin = origin.origin;
+  if (options.nativeDownloads) {
+    const server = createServer((request, response) => {
+      const match = /^([^?]+)\?access_token=(synthetic-attachment-[0-9a-f]{32})$/.exec(
+        request.url ?? '',
+      );
+      const grant = match ? grants.get(match[2]!) : undefined;
+      const bytes = grant && images[grant.version - 1]?.original;
+      if (
+        request.method !== 'GET' ||
+        request.headers.host !== new URL(pageOrigin).host ||
+        !grant?.filename ||
+        match?.[1] !== grant.path ||
+        !bytes
+      ) {
+        blockedRequests += 1;
+        errors.push(`阻止原生下载入口上的未授权请求：${request.method}`);
+        response.writeHead(404).end();
+        return;
+      }
+      requests.push({
+        kind: 'original',
+        assetId: grant.assetId,
+        version: grant.version,
+        path: grant.path,
+        bearer: request.headers.authorization === `Bearer ${token}`,
+        cookie: (request.headers.cookie ?? '').includes(`synthetic-thumbnail-session=${token}`),
+        signed: true,
+      });
+      response.writeHead(200, {
+        'cache-control': 'no-store',
+        'content-type': 'image/png',
+        'content-length': bytes.byteLength,
+        'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(grant.filename)}`,
+      });
+      response.end(bytes);
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+    const closeServer = () => {
+      server.close();
+      server.closeAllConnections();
+    };
+    page.once('close', closeServer);
+    if (page.isClosed()) closeServer();
+    const address = server.address();
+    if (!address || typeof address === 'string') {
+      closeServer();
+      throw new Error('无法获取原生下载夹具端口');
+    }
+    pageOrigin = `http://127.0.0.1:${address.port}`;
+  }
+  const allowedApiOrigins = new Set(
+    options.nativeDownloads ? [pageOrigin] : [origin.origin, configuredApi.origin],
+  );
+  if (options.nativeDownloads) {
+    await page.routeWebSocket('**/*', (socket) => {
+      const url = new URL(socket.url());
+      if (url.host === new URL(pageOrigin).host && url.pathname === '/') {
+        socket.send(JSON.stringify({ type: 'connected' }));
+      } else {
+        blockedRequests += 1;
+        errors.push(`阻止非 fixture WebSocket：${url.origin}${url.pathname}`);
+        socket.close({ code: 1008, reason: 'Undeclared test connection' });
+      }
+    });
+  }
   const user = {
     id: 'thumbnail-fixture-user',
     email: 'thumbnail@example.test',
@@ -199,7 +295,19 @@ export async function installFixture(
     const path = url.pathname;
     const method = request.method();
     if (!path.startsWith('/v1/')) {
-      if (url.origin === origin.origin && ['GET', 'HEAD'].includes(method)) return route.continue();
+      if (url.origin === pageOrigin && ['GET', 'HEAD'].includes(method)) {
+        if (!options.nativeDownloads) return route.continue();
+        const target = new URL(origin.origin);
+        target.pathname = path;
+        target.search = url.search;
+        const response = await route.fetch({ url: target.toString(), maxRedirects: 0 });
+        if ([301, 302, 303, 307, 308].includes(response.status())) {
+          blockedRequests += 1;
+          errors.push(`阻止 Vite 重定向：${method} ${path}`);
+          return route.abort('blockedbyclient');
+        }
+        return route.fulfill({ response });
+      }
       blockedRequests += 1;
       errors.push(`阻止外部请求：${method} ${url.origin}${path}`);
       return route.abort('blockedbyclient');
@@ -217,6 +325,7 @@ export async function installFixture(
     if (
       !['GET', 'HEAD'].includes(method) &&
       !(method === 'PATCH' && path === canvasPath) &&
+      !(scale.positions && method === 'PATCH' && path === canvasPath + '/positions') &&
       !(method === 'POST' && media?.[3] === 'access-url')
     ) {
       blockedRequests += 1;
@@ -227,7 +336,7 @@ export async function installFixture(
       const id = media[1]!;
       const body =
         method === 'POST'
-          ? (request.postDataJSON() as { version?: number; derivative?: string })
+          ? (request.postDataJSON() as NonNullable<MediaRequest['authorization']>)
           : {};
       const version = Number(media[2] ?? body.version ?? versions.get(id) ?? 1);
       const kind =
@@ -235,15 +344,49 @@ export async function installFixture(
       const headers = await request.allHeaders();
       const bearer = headers.authorization === `Bearer ${token}`;
       const cookie = (headers.cookie ?? '').includes(`synthetic-thumbnail-session=${token}`);
-      requests.push({ kind, assetId: id, version, path, bearer, cookie });
-      if ((kind === 'thumbnail' || kind === 'sign') && !bearer && !cookie) {
+      const accessToken = url.searchParams.get('access_token');
+      const grant = accessToken === null ? undefined : grants.get(accessToken);
+      const signed = grant?.path === path;
+      if (options.nativeDownloads && kind === 'original' && grant?.filename && signed)
+        return route.continue();
+      requests.push({
+        kind,
+        assetId: id,
+        version,
+        path,
+        bearer,
+        cookie,
+        signed,
+        ...(kind === 'sign' ? { authorization: body } : {}),
+      });
+      if ((accessToken !== null && !signed) || (!bearer && !cookie && !signed)) {
         errors.push(`${kind} 未通过隔离会话认证：${path}`);
         return route.fulfill({ status: 401, body: 'fixture authorization required' });
       }
-      if (kind === 'sign')
-        return json(route, {
-          url: `/v1/assets/${id}/versions/${version}/${body.derivative === 'thumbnail' ? 'derivatives/thumbnail' : 'content'}?fixture-signed=1`,
+      if (kind === 'sign') {
+        if (
+          body.disposition === 'attachment' &&
+          (!body.filename?.trim() || body.derivative !== undefined || body.playback !== undefined)
+        ) {
+          errors.push(`无效的下载授权：${path}`);
+          return route.fulfill({ status: 400, body: 'invalid asset access URL request' });
+        }
+        if (!Number.isInteger(version) || !images[version - 1]) {
+          errors.push(`未声明授权版本：${version}`);
+          return route.fulfill({ status: 404 });
+        }
+        const contentPath = `/v1/assets/${id}${body.version !== undefined ? `/versions/${body.version}` : ''}/${body.derivative ? `derivatives/${body.derivative}` : 'content'}`;
+        const grantId = `synthetic-attachment-${randomBytes(16).toString('hex')}`;
+        grants.set(grantId, {
+          path: contentPath,
+          assetId: id,
+          version,
+          ...(body.disposition === 'attachment' ? { filename: body.filename } : {}),
         });
+        return json(route, {
+          url: `${contentPath}?access_token=${grantId}`,
+        });
+      }
       const image = images[version - 1];
       if (!image) {
         errors.push(`未声明图片版本：${version}`);
@@ -256,7 +399,7 @@ export async function installFixture(
           'cache-control': 'no-store',
           'X-Original-Width': '3840',
           'X-Original-Height': '2160',
-          'content-disposition': `inline; filename*=UTF-8''${encodeURIComponent(filename(id, version))}`,
+          'content-disposition': `${grant?.filename ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(grant?.filename ?? filename(id, version))}`,
         },
       });
     }
@@ -265,7 +408,28 @@ export async function installFixture(
     if (path === '/v1/auth/me') return json(route, { user });
     if (path === '/v1/projects') return json(route, { projects: [project] });
     if (path === `/v1/projects/${project.id}`) return json(route, { project });
+    if (scale.positions && path === canvasPath + '/positions' && method === 'PATCH') {
+      const patch = request.postDataJSON() as (typeof positionWrites)[number];
+      if (patch.revision !== canvas.revision)
+        return route.fulfill({ status: 409, json: { revision: canvas.revision } });
+      positionWrites.push(patch);
+      for (const { id, x, y } of patch.positions) {
+        const node = canvas.nodes.find((item) => item.id === id);
+        if (!node) throw new Error('坐标请求含未知节点');
+        node.position = { x, y };
+      }
+      canvas.revision += 1;
+      return json(route, { revision: canvas.revision, updatedCount: patch.positions.length });
+    }
     if (path === canvasPath) {
+      if (scale.positions && method === 'GET')
+        return route.fulfill({
+          headers: {
+            'x-canvas-positions': '1',
+            'access-control-expose-headers': 'x-canvas-positions',
+          },
+          json: { canvas },
+        });
       if (method === 'PATCH') {
         canvasWrites += 1;
         canvas = { ...readCanvasPatch(request), revision: canvas.revision + 1 };
@@ -300,10 +464,12 @@ export async function installFixture(
     return route.fulfill({ status: 404, body: '未声明的隔离测试接口' });
   });
   return {
+    pageOrigin,
     images,
     requests,
     errors,
     counts: () => ({ canvasWrites, blockedRequests }),
+    positionWrites,
     canvas: () => structuredClone(canvas),
     /** 切换合成资产版本，下一次项目装载仍复用当前浏览器模块中的缓存。 */
     setVersion(index: number, version: number) {
@@ -315,17 +481,25 @@ export async function installFixture(
   };
 }
 /** 将测试所需的完整图片节点和侧栏全部等待到解码完成。 */
-export async function openScenario(page: Page) {
-  await page.goto(`/projects/${project.id}`);
+export async function openScenario(page: Page, origin?: string) {
+  await page.goto(`${origin ?? ''}/projects/${project.id}`);
   await expect(page.locator('.react-flow__node')).toHaveCount(scenario.nodes, { timeout: 90000 });
-  await expect(page.locator('.asset-card')).toHaveCount(scenario.sidebarImages);
   await expect(page.locator('.flow-node-preview img')).toHaveCount(scenario.imageNodes, {
     timeout: 60000,
   });
-  const expand = page.getByRole('button', { name: '展开资源栏', exact: true });
-  if (await expand.isVisible()) await expand.click();
+  const panel = page.getByRole('complementary', { name: '项目资源', exact: true });
+  const list = panel.getByRole('region', { name: '资源列表', exact: true });
+  if (!(await list.isVisible())) {
+    const allResources = panel
+      .getByRole('navigation', { name: '资源类型', exact: true })
+      .getByRole('button', { name: '全部资源', exact: true });
+    if (await allResources.isVisible()) await allResources.click();
+    else await panel.getByRole('button', { name: '展开资源栏', exact: true }).click();
+  }
+  await expect(list).toBeVisible();
   // 侧栏使用可见性懒加载；逐张滚入视口，再按原有标准确认所有缩略图解码完成。
-  const cards = page.locator('.asset-card');
+  const cards = list.locator('.asset-card');
+  await expect(cards).toHaveCount(scenario.sidebarImages);
   for (const card of await cards.all()) {
     await card.scrollIntoViewIfNeeded();
     await expect(card.locator('img')).toHaveCount(1);
@@ -378,16 +552,35 @@ export async function imageProbes(locator: Locator): Promise<ImageProbe[]> {
     }),
   );
 }
-/** 校验真实浏览器下载事件中的文件名、原始字节与 SHA-256。 */
-export async function inspectDownload(download: Download, expected: Buffer, expectedName: string) {
+/** 校验下载的文件名、原始字节与 SHA-256；图片用例可额外校验 PNG 尺寸。 */
+export async function inspectDownload(
+  download: Download,
+  expected: Buffer,
+  expectedName: string,
+  expectedPngSize?: { width: number; height: number },
+) {
   expect(download.suggestedFilename()).toBe(expectedName);
   expect(await download.failure()).toBeNull();
   const path = await download.path();
   expect(path).not.toBeNull();
   const bytes = await readFile(path!);
-  expect(bytes).toEqual(expected);
-  expect(sha256(bytes)).toBe(sha256(expected));
-  return { filename: download.suggestedFilename(), bytes: bytes.byteLength, sha256: sha256(bytes) };
+  expect(bytes.equals(expected), `下载字节与原件不符（${bytes.length} / ${expected.length}）`).toBe(
+    true,
+  );
+  const hash = sha256(bytes);
+  expect(hash).toBe(sha256(expected));
+  let dimensions: { width: number; height: number } | undefined;
+  if (expectedPngSize) {
+    expect(bytes.subarray(0, 8)).toEqual(Buffer.from('89504e470d0a1a0a', 'hex'));
+    dimensions = { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+    expect(dimensions).toEqual(expectedPngSize);
+  }
+  return {
+    filename: download.suggestedFilename(),
+    bytes: bytes.byteLength,
+    sha256: hash,
+    ...dimensions,
+  };
 }
 /** 统计路由侧的真实请求次数；每键多出的请求单列，不把 82 个 img 当 82 个独立资产。 */
 export function requestSummary(requests: MediaRequest[]) {

@@ -5,11 +5,11 @@ import {
   Clock3,
   LoaderCircle,
   History,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Eye,
   EyeOff,
+  FolderOpen,
   LayoutGrid,
   PanelLeftClose,
   Pencil,
@@ -88,8 +88,8 @@ function UploadProgress({ progress }: { progress: UploadProgressStore }) {
 }
 
 /**
- * 项目资源抽屉：保留工具和搜索区域，悬停或聚焦时临时展开，点击箭头固定/收起。
- * 仅显式固定操作通知父级保存偏好；弹层交互期间保持展开，拖出资源时保留拖拽源 DOM。
+ * 项目资源抽屉：桌面端只在左侧居中窄图标栏与完整资源列表抽屉之间切换。
+ * 保留上传控件挂载以支持命令面板和画布菜单触发，拖出资源时临时收起列表但保留拖拽源 DOM。
  * 拖到提示词仍用于引用；放入画布请用添加按钮。
  */
 export const ResourcePanel = memo(function ResourcePanel({
@@ -117,6 +117,7 @@ export const ResourcePanel = memo(function ResourcePanel({
   onArchiveAsset,
   onDeleteAsset,
   onDeleteAssets,
+  onOpenAssetLibrary,
   onDrop,
   onToggleCollapsed,
   uploadInputRef,
@@ -151,6 +152,8 @@ export const ResourcePanel = memo(function ResourcePanel({
   onArchiveAsset: (asset: Asset) => void;
   onDeleteAsset?: (asset: Asset) => void | Promise<void>;
   onDeleteAssets?: (assets: Asset[]) => Promise<void>;
+  /** 打开完整素材库弹窗，查看并找回删除节点后保留的生成资源。 */
+  onOpenAssetLibrary?: () => void;
   onDrop: (event: DragEvent) => void;
   onToggleCollapsed: () => void;
   uploadInputRef?: RefObject<FilePickerHandle | null>;
@@ -159,12 +162,11 @@ export const ResourcePanel = memo(function ResourcePanel({
   const mobile = useMobileWorkspace();
   const docked = useWorkspacePreferences((state) => state.isResourcePanelDocked);
   const setDocked = useWorkspacePreferences((state) => state.setResourcePanelDocked);
-  const rail = !mobile && docked;
-  const dockLabel = rail ? '打开资源栏' : '收至左侧';
+  const rail = !mobile && (docked || collapsed);
   const panelRef = useRef<HTMLElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const collapseButtonRef = useRef<HTMLButtonElement>(null);
-  const dockButtonRef = useRef<HTMLButtonElement>(null);
+  const activeRailButtonRef = useRef<HTMLButtonElement>(null);
+  const focusRailAfterCloseRef = useRef(false);
   const listId = useId();
   const localInputRef = useRef<FilePickerHandle>(null);
   const inputRef = uploadInputRef ?? localInputRef;
@@ -176,10 +178,6 @@ export const ResourcePanel = memo(function ResourcePanel({
   /** 刚结束 HTML5 拖拽时忽略随后的 click，避免误开预览。 */
   const draggedRef = useRef(false);
   const dragResetTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const [pointerInside, setPointerInside] = useState(false);
-  const [focusInside, setFocusInside] = useState(false);
-  const [dismissed, setDismissed] = useState(false);
-  const previousCollapsedRef = useRef(collapsed);
   const [draggingOutside, setDraggingOutside] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
   const [confirmationOpen, setConfirmationOpen] = useState(false);
@@ -187,73 +185,45 @@ export const ResourcePanel = memo(function ResourcePanel({
   const dialogOpen = Boolean(
     previewAsset || historyAsset || confirmationOpen || isRenameDialogOpen,
   );
-  const expanded =
-    !rail &&
-    !draggingOutside &&
-    (!collapsed || dialogOpen || filterOpen || (!dismissed && (pointerInside || focusInside)));
+  const expanded = !rail && !draggingOutside;
 
-  /** 判断事件目标是否在实际抽屉内；不把挂载到 body 的预览/确认弹窗当作悬停。 */
+  /** 判断事件目标是否在实际抽屉内；不把挂载到 body 的预览/确认弹窗当作抽屉内部。 */
   const isPanelTarget = (target: EventTarget | null) =>
     target instanceof Node && Boolean(panelRef.current?.contains(target));
 
-  /** 显式收起压过当前悬停/焦点，直到重新进入；焦点留在始终可见的箭头按钮。 */
-  const dismissDrawer = () => {
-    setDismissed(true);
-    setPointerInside(false);
-    setFocusInside(false);
-    if (!collapsed) onToggleCollapsed();
-    collapseButtonRef.current?.focus();
-  };
-
-  const toggleDock = () => {
-    setDocked(!rail);
-    setPointerInside(false);
-    setFocusInside(false);
-    setDismissed(true);
+  /** 仅更新一次 docked 状态，由 store 同步折叠标记，避免与父级旧闭包切换冲突。 */
+  const closeToRail = () => {
     setFilterOpen(false);
-    dockButtonRef.current?.focus();
+    setDraggingOutside(false);
+    focusRailAfterCloseRef.current = true;
+    setDocked(true);
   };
 
   useEffect(() => {
-    if (collapsed && !previousCollapsedRef.current) setDismissed(true);
-    previousCollapsedRef.current = collapsed;
-  }, [collapsed]);
+    if (!rail || !focusRailAfterCloseRef.current) return;
+    focusRailAfterCloseRef.current = false;
+    activeRailButtonRef.current?.focus();
+  }, [rail]);
 
   useEffect(() => () => clearTimeout(dragResetTimerRef.current), []);
 
   useEffect(() => {
-    if (!collapsed || rail || dialogOpen) return;
-    /** 画布可能阻止默认聚焦；点击抽屉外仍结束编辑焦点，不影响内部 Select 的 portal。 */
-    const dismissOnOutsidePointer = (event: PointerEvent) => {
-      if (event.target instanceof Node && panelRef.current?.contains(event.target)) return;
-      setPointerInside(false);
-      setFocusInside(false);
-      setDismissed(true);
-      const focused = document.activeElement;
-      if (focused instanceof HTMLElement && panelRef.current?.contains(focused)) focused.blur();
-    };
-    document.addEventListener('pointerdown', dismissOnOutsidePointer, true);
-    return () => document.removeEventListener('pointerdown', dismissOnOutsidePointer, true);
-  }, [collapsed, dialogOpen, rail]);
-
-  useEffect(() => {
-    if (!collapsed || !expanded || dialogOpen || filterOpen) return;
-    /** 纯悬停不转移焦点；仅收起未被画布或输入法消费的 Escape，不抢外部焦点。 */
-    const dismissHoverOnEscape = (event: globalThis.KeyboardEvent) => {
+    if (mobile || rail || dialogOpen || filterOpen) return;
+    /** 点击窄图标栏打开后焦点可能落回 body；仅在焦点未处于其他控件时响应 Escape 收回。 */
+    const closeOnEscape = (event: globalThis.KeyboardEvent) => {
       if (
         event.key !== 'Escape' ||
         event.isComposing ||
         event.defaultPrevented ||
-        (event.target instanceof Node && panelRef.current?.contains(event.target))
+        (event.target !== document.body && event.target !== document.documentElement)
       )
         return;
-      setPointerInside(false);
-      setFocusInside(false);
-      setDismissed(true);
+      event.preventDefault();
+      closeToRail();
     };
-    document.addEventListener('keydown', dismissHoverOnEscape);
-    return () => document.removeEventListener('keydown', dismissHoverOnEscape);
-  }, [collapsed, expanded, dialogOpen, filterOpen]);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => document.removeEventListener('keydown', closeOnEscape);
+  }, [mobile, rail, dialogOpen, filterOpen]);
 
   /**
    * 打开资源预览；拖拽结束后的残留 click 会被忽略。
@@ -340,31 +310,10 @@ export const ResourcePanel = memo(function ResourcePanel({
       ref={panelRef}
       aria-label="项目资源"
       className={`resource-panel resource-drawer ${expanded ? 'is-expanded' : 'is-collapsed'}${rail ? ' is-docked' : ''}`}
-      onMouseOver={(event) => {
-        if (rail || !isPanelTarget(event.target)) return;
-        if (!isPanelTarget(event.relatedTarget) && !draggedRef.current) {
-          setPointerInside(true);
-          setDismissed(false);
-        }
-      }}
-      onMouseOut={(event) => {
-        if (isPanelTarget(event.target) && !isPanelTarget(event.relatedTarget)) {
-          setPointerInside(false);
-        }
-      }}
-      onFocusCapture={(event) => {
-        if (rail || !isPanelTarget(event.target)) return;
-        setFocusInside(true);
-        if (event.target !== collapseButtonRef.current && event.target !== dockButtonRef.current) {
-          setDismissed(false);
-        }
-      }}
-      onBlurCapture={(event) => {
-        if (!isPanelTarget(event.relatedTarget)) setFocusInside(false);
-      }}
       onKeyDown={(event) => {
         if (
           event.key === 'Escape' &&
+          !mobile &&
           !rail &&
           !event.nativeEvent.isComposing &&
           !event.defaultPrevented &&
@@ -373,7 +322,7 @@ export const ResourcePanel = memo(function ResourcePanel({
         ) {
           event.preventDefault();
           event.stopPropagation();
-          dismissDrawer();
+          closeToRail();
         }
       }}
       onDragOver={(event) => event.preventDefault()}
@@ -388,13 +337,16 @@ export const ResourcePanel = memo(function ResourcePanel({
         )
           return;
         setDraggingOutside(true);
-        setPointerInside(false);
-        setFocusInside(false);
-        setDismissed(true);
       }}
       onDrop={onDrop}
     >
-      <div className="panel-heading resource-panel-heading">
+      <FilePicker
+        ref={inputRef}
+        accept="image/*,audio/*,video/*,text/*,.md,.json"
+        multiple
+        onFilesSelected={onFilesSelected}
+      />
+      <div className="panel-heading resource-panel-heading" hidden={rail}>
         <div
           className="compact-select resource-filter-field"
           hidden={rail}
@@ -423,16 +375,14 @@ export const ResourcePanel = memo(function ResourcePanel({
             }}
           />
         </div>
-        {!mobile && (
+        {!mobile && !rail && (
           <Button
-            ref={dockButtonRef}
             type="button"
             className="resource-dock-button"
-            aria-label={dockLabel}
-            aria-expanded={!rail}
-            title={dockLabel}
+            aria-label="收至左侧"
+            title="收至左侧"
             aria-controls={listId}
-            onClick={toggleDock}
+            onClick={closeToRail}
           >
             <PanelLeftClose size={17} aria-hidden="true" />
           </Button>
@@ -447,33 +397,6 @@ export const ResourcePanel = memo(function ResourcePanel({
         >
           {isUploading ? <LoaderCircle className="spin" size={17} /> : <Plus size={18} />}
         </Button>
-        <Button
-          ref={collapseButtonRef}
-          hidden={rail}
-          type="button"
-          className="icon-button resource-collapse-button"
-          aria-label={collapsed ? '展开资源栏' : '折叠资源栏'}
-          title={collapsed ? '点击固定展开，悬停或聚焦可临时展开' : '收起资源栏'}
-          aria-expanded={expanded}
-          aria-pressed={!collapsed}
-          aria-controls={listId}
-          onClick={() => {
-            if (collapsed) {
-              setDismissed(false);
-              onToggleCollapsed();
-            } else {
-              dismissDrawer();
-            }
-          }}
-        >
-          <ChevronDown size={16} aria-hidden="true" />
-        </Button>
-        <FilePicker
-          ref={inputRef}
-          accept="image/*,audio/*,video/*,text/*,.md,.json"
-          multiple
-          onFilesSelected={onFilesSelected}
-        />
       </div>
       <label className="search-field" hidden={rail}>
         <Search size={15} aria-hidden="true" />
@@ -506,78 +429,113 @@ export const ResourcePanel = memo(function ResourcePanel({
         ))}
       </div>
       {rail ? (
-        <nav className="resource-sidebar-filters" aria-label="资源类型">
-          {quickResourceFilters.map((filter) => {
-            const Icon = filter === 'all' ? LayoutGrid : mediaIcons[filter];
-            const label = filter === 'all' ? '全部资源' : mediaLabels[filter];
-            return (
+        <>
+          <nav className="resource-sidebar-filters" aria-label="资源类型">
+            {quickResourceFilters.map((filter) => {
+              const Icon = filter === 'all' ? LayoutGrid : mediaIcons[filter];
+              const label = filter === 'all' ? '全部资源' : mediaLabels[filter];
+              return (
+                <Button
+                  key={filter}
+                  ref={activeFilter === filter ? activeRailButtonRef : undefined}
+                  type="button"
+                  className={`resource-sidebar-filter${activeFilter === filter ? ' is-active' : ''}`}
+                  aria-label={label}
+                  aria-pressed={activeFilter === filter}
+                  title={label}
+                  onClick={() => {
+                    onFilterChange(filter);
+                    setDocked(false);
+                    if (collapsed) onToggleCollapsed();
+                  }}
+                >
+                  <Icon size={17} aria-hidden="true" />
+                </Button>
+              );
+            })}
+          </nav>
+          <span className="resource-sidebar-divider" aria-hidden="true" />
+          <nav className="resource-sidebar-actions" aria-label="画布操作">
+            {onOpenAssetLibrary ? (
               <Button
-                key={filter}
                 type="button"
-                className={`resource-sidebar-filter${activeFilter === filter ? ' is-active' : ''}`}
-                aria-label={label}
-                aria-pressed={activeFilter === filter}
-                title={label}
-                onClick={() => {
-                  onFilterChange(filter);
-                  setDocked(false);
-                  setDismissed(false);
-                  setFocusInside(true);
-                  if (collapsed) onToggleCollapsed();
-                }}
+                className="resource-sidebar-filter"
+                aria-label="素材库"
+                title="素材库 · 找回已移除的资源"
+                onClick={onOpenAssetLibrary}
               >
-                <Icon size={17} aria-hidden="true" />
+                <FolderOpen size={17} aria-hidden="true" />
               </Button>
-            );
-          })}
-        </nav>
+            ) : null}
+            <Button
+              type="button"
+              className="resource-sidebar-filter"
+              aria-label={canvasShowEdges ? '隐藏连线' : '显示连线'}
+              aria-pressed={!canvasShowEdges}
+              title={canvasShowEdges ? '隐藏连线' : '显示连线'}
+              onClick={() => onShowEdgesChange(!canvasShowEdges)}
+            >
+              {canvasShowEdges ? (
+                <Eye size={17} aria-hidden="true" />
+              ) : (
+                <EyeOff size={17} aria-hidden="true" />
+              )}
+            </Button>
+            <Button
+              type="button"
+              className={`resource-sidebar-filter${canvasEdgeEffectMode !== 'off' ? ' is-active' : ''}`}
+              aria-label={canvasEdgeEffectMode === 'off' ? '开启连线流光' : '关闭连线流光'}
+              aria-pressed={canvasEdgeEffectMode !== 'off'}
+              title={canvasEdgeEffectMode === 'off' ? '开启连线流光' : '关闭连线流光'}
+              onClick={() =>
+                onEdgeEffectModeChange(canvasEdgeEffectMode === 'off' ? 'focus' : 'off')
+              }
+            >
+              <Sparkles size={17} aria-hidden="true" />
+            </Button>
+            <Button
+              type="button"
+              className="resource-sidebar-filter"
+              aria-label="搜索"
+              title="搜索"
+              onClick={() => onOpenSearch()}
+            >
+              <Search size={17} aria-hidden="true" />
+            </Button>
+          </nav>
+        </>
       ) : null}
-      {rail ? (
-        <nav className="resource-sidebar-actions" aria-label="画布操作">
-          <Button
-            type="button"
-            className="resource-sidebar-filter"
-            aria-label={canvasShowEdges ? '隐藏连线' : '显示连线'}
-            aria-pressed={!canvasShowEdges}
-            title={canvasShowEdges ? '隐藏连线' : '显示连线'}
-            onClick={() => onShowEdgesChange(!canvasShowEdges)}
-          >
-            {canvasShowEdges ? (
-              <Eye size={17} aria-hidden="true" />
-            ) : (
-              <EyeOff size={17} aria-hidden="true" />
-            )}
-          </Button>
-          <Button
-            type="button"
-            className={`resource-sidebar-filter${canvasEdgeEffectMode !== 'off' ? ' is-active' : ''}`}
-            aria-label={canvasEdgeEffectMode === 'off' ? '开启连线流光' : '关闭连线流光'}
-            aria-pressed={canvasEdgeEffectMode !== 'off'}
-            title={canvasEdgeEffectMode === 'off' ? '开启连线流光' : '关闭连线流光'}
-            onClick={() => onEdgeEffectModeChange(canvasEdgeEffectMode === 'off' ? 'focus' : 'off')}
-          >
-            <Sparkles size={17} aria-hidden="true" />
-          </Button>
-          <Button
-            type="button"
-            className="resource-sidebar-filter"
-            aria-label="搜索"
-            title="搜索"
-            onClick={() => onOpenSearch()}
-          >
-            <Search size={17} aria-hidden="true" />
-          </Button>
-        </nav>
-      ) : null}
-      {onToggleProjectOnly ? (
+      <div
+        className="resource-sidebar-assistant-slot"
+        data-canvas-assistant-anchor-slot="true"
+        aria-label="对话锚点"
+      />
+      {onToggleProjectOnly || onOpenAssetLibrary ? (
         <div className="resource-scope-toolbar" hidden={rail}>
-          <Checkbox
-            aria-label="仅显示当前项目资源"
-            checked={projectOnly}
-            onChange={onToggleProjectOnly}
-          >
-            <span title="仅显示当前项目资源；取消勾选可查看跨项目个人资源">仅当前项目</span>
-          </Checkbox>
+          {onToggleProjectOnly ? (
+            <Checkbox
+              aria-label="仅显示当前项目资源"
+              checked={projectOnly}
+              onChange={onToggleProjectOnly}
+            >
+              <span title="仅显示当前项目资源；取消勾选可查看跨项目个人资源">仅当前项目</span>
+            </Checkbox>
+          ) : (
+            <span />
+          )}
+          {onOpenAssetLibrary ? (
+            <Button
+              type="button"
+              size="sm"
+              className="resource-library-open-button"
+              aria-label="打开素材库"
+              title="查看全部素材并找回已删除节点的生成资源"
+              onClick={onOpenAssetLibrary}
+            >
+              <FolderOpen size={14} aria-hidden="true" />
+              <span>素材库</span>
+            </Button>
+          ) : null}
         </div>
       ) : null}
       <div className="resource-selection-toolbar" hidden={rail}>
@@ -660,20 +618,7 @@ export const ResourcePanel = memo(function ResourcePanel({
                 setDraggingOutside(false);
                 onAssetDragStart(event, asset);
               }}
-              onDragEnd={(event) => {
-                // 原生拖拽可能没有外部 mouseout；以落点清除残留悬停，不依赖 dragleave 的旧坐标。
-                const bounds = panelRef.current?.getBoundingClientRect();
-                if (
-                  bounds &&
-                  (event.clientX < bounds.left ||
-                    event.clientX >= bounds.right ||
-                    event.clientY < bounds.top ||
-                    event.clientY >= bounds.bottom)
-                ) {
-                  setPointerInside(false);
-                  setFocusInside(false);
-                  setDismissed(true);
-                }
+              onDragEnd={() => {
                 setDraggingOutside(false);
                 clearTimeout(dragResetTimerRef.current);
                 dragResetTimerRef.current = setTimeout(() => {

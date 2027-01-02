@@ -9,6 +9,7 @@ import {
   isCanvasNodeEnabled,
   getEffectivePromptDocument,
   getExecutionPromptDocument,
+  nodeResourceRefSchema,
   mediaTypes,
   nodeModes,
   portRoles,
@@ -793,6 +794,63 @@ describe('canvas protocol', () => {
         }),
       ],
     });
+  });
+
+  it('preserves firstFrame and lastFrame roles on attached resource refs even for the same asset version', () => {
+    expect(
+      nodeResourceRefSchema.parse({
+        id: 'frame-first',
+        assetId: 'asset-loop',
+        assetVersion: 2,
+        mediaType: 'image',
+        name: '循环帧',
+        attached: true,
+        role: 'firstFrame',
+      }),
+    ).toMatchObject({ role: 'firstFrame' });
+
+    const projected = getExecutionPromptDocument({
+      prompt: '无缝循环镜头',
+      resourceRefs: [
+        {
+          id: 'frame-first',
+          assetId: 'asset-loop',
+          assetVersion: 2,
+          mediaType: 'image',
+          name: '循环帧',
+          attached: true,
+          role: 'firstFrame',
+        },
+        {
+          id: 'frame-last',
+          assetId: 'asset-loop',
+          assetVersion: 2,
+          mediaType: 'image',
+          name: '循环帧',
+          attached: true,
+          role: 'lastFrame',
+        },
+      ],
+    });
+    expect(projected?.blocks).toEqual([
+      { type: 'text', text: '无缝循环镜头' },
+      expect.objectContaining({
+        type: 'mention',
+        mentionId: 'attached_0',
+        assetId: 'asset-loop',
+        assetVersion: 2,
+        semanticRole: 'firstFrame',
+        executionOnly: true,
+      }),
+      expect.objectContaining({
+        type: 'mention',
+        mentionId: 'attached_1',
+        assetId: 'asset-loop',
+        assetVersion: 2,
+        semanticRole: 'lastFrame',
+        executionOnly: true,
+      }),
+    ]);
   });
 
   it('preserves long text within and across document blocks', () => {

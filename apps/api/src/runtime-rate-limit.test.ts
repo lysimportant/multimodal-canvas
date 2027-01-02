@@ -67,14 +67,38 @@ describe('API 入口限流策略', () => {
       allowed: true,
     });
     redisClient.eval.mockRejectedValue(new Error('private-redis-diagnostic'));
-    await expect(limiter.consume('client', { limit: 1, windowMs: 60_000 })).rejects.toBeInstanceOf(
-      RateLimitUnavailableError,
-    );
+    await expect(limiter.consume('client', { limit: 1, windowMs: 60_000 })).rejects.toMatchObject({
+      name: 'RateLimitUnavailableError',
+      retryAfterSeconds: 3,
+    });
+    expect(JSON.stringify(vi.mocked(console.warn).mock.calls)).toContain('reason=unknown');
     expect(JSON.stringify(vi.mocked(console.warn).mock.calls)).not.toContain(
       'private-redis-diagnostic',
     );
     await limiter.close?.();
     expect(redisClient.quit).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    [new Error('Command timed out'), 'command_timeout'],
+    [Object.assign(new Error('redis://secret@host'), { code: 'ETIMEDOUT' }), 'command_timeout'],
+    [new Error('Connection is closed.'), 'connection_closed'],
+    [Object.assign(new Error('secret'), { code: 'ECONNREFUSED' }), 'connection_refused'],
+    [Object.assign(new Error('secret'), { code: 'ERR_TLS_CERT_ALTNAME_INVALID' }), 'tls_error'],
+    [new Error('redis://user:super-secret@127.0.0.1:6379'), 'unknown'],
+  ])('脱敏输出 Redis 限流错误分类 %s', async (error, expectedReason) => {
+    await createApiRateLimiter({
+      NODE_ENV: 'production',
+      REDIS_URL: 'redis://127.0.0.1:6379',
+    });
+    const errorListener = redisClient.on.mock.calls.find(([event]) => event === 'error')?.[1];
+    expect(errorListener).toBeTypeOf('function');
+    errorListener(error);
+    const serialized = JSON.stringify(vi.mocked(console.warn).mock.calls);
+    expect(serialized).toContain(`reason=${expectedReason}`);
+    expect(serialized).not.toContain('secret');
+    expect(serialized).not.toContain('Command timed out');
+    expect(serialized).not.toContain('Connection is closed');
   });
 
   it('生产首次连接失败会关闭客户端，并且异常和诊断不包含连接凭据', async () => {

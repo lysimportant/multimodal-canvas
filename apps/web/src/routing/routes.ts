@@ -5,6 +5,7 @@ export type AppRoute = (
   | { id: 'home'; pathname: '/' }
   | { id: 'studio'; pathname: '/studio'; view?: StudioView; embedded?: boolean }
   | { id: 'workspace'; pathname: '/workspace'; createProject?: boolean }
+  | { id: 'agent'; pathname: '/agent'; projectId?: string }
   | { id: 'contact'; pathname: '/contact' }
   | { id: 'share'; pathname: '/share' }
   | { id: 'logs'; pathname: '/logs' }
@@ -15,13 +16,18 @@ export type AppRoute = (
   | { id: 'not-found'; pathname: string }
 ) & { /** 离开画布时的返回来源，独立于页面筛选条件。 */ returnProjectId?: string };
 
-export type AppNavigationSection = 'home' | 'studio' | 'workspace' | 'settings';
+export type AppNavigationSection = 'home' | 'studio' | 'workspace' | 'agent' | 'settings';
 
 /** 稳定页面入口，路径参数统一编码。 */
 export const appPaths = {
   home: '/',
   studio: '/studio',
   workspace: '/workspace',
+  agent(projectId?: string | null) {
+    if (!projectId) return '/agent';
+    const query = new URLSearchParams({ project: projectId });
+    return `/agent?${query.toString()}`;
+  },
   contact: '/contact',
   admin: '/admin',
   resources: '/resources',
@@ -133,6 +139,14 @@ function parseRoutePath(input: Pick<Location, 'pathname' | 'search'>): AppRoute 
       pathname,
       ...(new URLSearchParams(search).get('create') === '1' ? { createProject: true } : {}),
     };
+  if (pathname === '/agent') {
+    const projectId = new URLSearchParams(search).get('project')?.trim();
+    return {
+      id: 'agent',
+      pathname,
+      ...(projectId ? { projectId } : {}),
+    };
+  }
   if (pathname === '/contact') return { id: 'contact', pathname };
   if (pathname === appPaths.logs) return { id: 'logs', pathname };
   if (pathname === '/share') return { id: 'share', pathname };

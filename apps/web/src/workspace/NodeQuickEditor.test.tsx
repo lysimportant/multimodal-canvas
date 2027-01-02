@@ -1144,6 +1144,8 @@ describe('NodeQuickEditor', () => {
       expect(props.onPromptSkillChange).not.toHaveBeenCalled();
       expect(props.onOpenSkillWorkbench).not.toHaveBeenCalled();
       expect(props.onGenerationCountChange).not.toHaveBeenCalled();
+      expect(run).toHaveTextContent('生成');
+      expect(run).not.toHaveAttribute('aria-description');
     },
   );
 
@@ -1588,16 +1590,22 @@ describe('NodeQuickEditor', () => {
     expect(inputs.onRun).not.toHaveBeenCalled();
   });
 
-  it('已有合法生成份数的节点可以直接运行', async () => {
+  it.each([3, 21, 100])('已有合法生成份数 %s 的节点可以直接运行', async (generationCount) => {
     const user = userEvent.setup();
     const props = makeProps({
-      node: { ...imageNode, data: { ...imageNode.data, generationCount: 3 } },
+      node: { ...imageNode, data: { ...imageNode.data, generationCount } },
       onGenerationCountChange: vi.fn(),
     });
     renderRaw(<NodeQuickEditor {...props} />);
 
-    await user.click(screen.getByRole('button', { name: '生成' }));
+    const run = screen.getByRole('button', { name: '生成' });
+    expect(run).toHaveTextContent(`生成 ×${generationCount}`);
+    expect(run).toHaveAccessibleDescription(
+      `将提交 ${generationCount} 个请求，每个请求可能单独计费`,
+    );
+    await user.click(run);
     expect(props.onRun).toHaveBeenCalledOnce();
+    expect(props.node.data.generationCount).toBe(generationCount);
     expect(props.onGenerationCountChange).not.toHaveBeenCalled();
   });
 
@@ -1695,7 +1703,7 @@ describe('NodeQuickEditor', () => {
     const onGenerationCountChange = vi.fn();
     const props = makeProps({ onGenerationCountChange });
     const view = renderRaw(<NodeQuickEditor {...props} />);
-    for (const generationCount of [0, -1, 1.5, 21]) {
+    for (const generationCount of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
       view.rerender(
         <NodeQuickEditor
           {...props}
@@ -1703,17 +1711,18 @@ describe('NodeQuickEditor', () => {
         />,
       );
       expect(screen.getByRole('button', { name: '生成' })).toBeDisabled();
-      expect(screen.getByText('生成数量必须为 1 至 20 的整数')).toHaveAttribute('role', 'status');
+      expect(screen.getByText('生成数量必须为正安全整数')).toHaveAttribute('role', 'status');
     }
 
     view.rerender(
       <NodeQuickEditor
         {...props}
-        node={{ ...imageNode, data: { ...imageNode.data, generationCount: 3 } }}
+        node={{ ...imageNode, data: { ...imageNode.data, generationCount: 21 } }}
       />,
     );
-    expect(screen.queryByText('生成数量必须为 1 至 20 的整数')).not.toBeInTheDocument();
+    expect(screen.queryByText('生成数量必须为正安全整数')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '生成' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '生成' })).toHaveTextContent('生成 ×21');
     expect(onGenerationCountChange).not.toHaveBeenCalled();
   });
 
@@ -4800,7 +4809,9 @@ describe('NodeQuickEditor', () => {
       render(<NodeQuickEditor {...makeProps({ node, onParametersChange, onVideoModeChange })} />);
 
       expect(screen.getByRole('combobox', { name: /生成模式/ })).toBeInTheDocument();
-      expect(screen.getByText(videoModeLabels[videoMode])).toBeInTheDocument();
+      expect(
+        screen.getByRole('combobox', { name: `生成模式：${videoModeLabels[videoMode]}` }),
+      ).toBeInTheDocument();
       expect(screen.queryByRole('button', { name: '切换到全能参考' })).not.toBeInTheDocument();
       expect(
         ratioButtons('视频比例').getByRole('button', { name: '16:9', pressed: true }),
@@ -5483,7 +5494,9 @@ describe('用户选择由上游判断模型能力', () => {
     const props = makeProps({ node, onVideoModeChange, onParametersChange });
     render(<NodeQuickEditor {...props} />);
 
-    expect(screen.getByText(videoModeLabels[videoMode])).toBeInTheDocument();
+    expect(
+      screen.getByRole('combobox', { name: `生成模式：${videoModeLabels[videoMode]}` }),
+    ).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '切换到全能参考' })).not.toBeInTheDocument();
     expect(onVideoModeChange).not.toHaveBeenCalled();
     expect(onParametersChange).not.toHaveBeenCalled();

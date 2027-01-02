@@ -30,11 +30,6 @@
   height: 340px;
 }
 
-/* 只旋转同一个图标，避免替换光标下的 SVG 触发伪 mouseover，让刚收起的抽屉重开。 */
-.resource-drawer .resource-collapse-button[aria-expanded='true'] > svg {
-  transform: rotate(180deg);
-}
-
 .resource-panel-heading .resource-dock-button.ant-btn {
   background: var(--mc-surface);
   border-color: var(--mc-border-strong);
@@ -52,12 +47,13 @@
   color: var(--mc-accent-strong);
 }
 
-.resource-drawer.is-docked .resource-dock-button > svg {
-  transform: scaleX(-1);
-}
-
 .resource-drawer
-  :is(.resource-panel-heading > [hidden], .search-field[hidden], .resource-quick-filters[hidden]) {
+  :is(
+    .resource-panel-heading[hidden],
+    .resource-panel-heading > [hidden],
+    .search-field[hidden],
+    .resource-quick-filters[hidden]
+  ) {
   display: none;
 }
 
@@ -130,6 +126,25 @@
   color: var(--mc-text-muted);
   flex: 0 0 auto;
   font-size: 12px;
+}
+
+.resource-library-open-button.ant-btn {
+  align-items: center;
+  background: var(--mc-surface-soft);
+  border-color: var(--mc-border);
+  border-radius: 6px;
+  color: var(--mc-text);
+  display: inline-flex;
+  font-size: 12px;
+  gap: 4px;
+  height: 24px;
+  padding-inline: 8px;
+}
+
+.resource-library-open-button.ant-btn:hover {
+  background: var(--mc-accent-soft);
+  border-color: var(--mc-accent);
+  color: var(--mc-accent-strong);
 }
 
 .resource-selection-toolbar {
@@ -259,7 +274,7 @@
   }
 }
 
-/* 只保留贴边的打开按钮，不占用画布布局空间。 */
+/* 桌面收起时只在左侧居中显示窄图标栏，不占用画布布局空间。 */
 @media (min-width: 601px) {
   .workspace > .resource-panel.resource-drawer.is-docked {
     align-items: center;
@@ -269,32 +284,23 @@
     box-sizing: border-box;
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    left: 0;
+    gap: 10px;
+    left: 10px;
     max-height: calc(100% - 88px);
     padding: 0;
     position: absolute;
-    top: 76px;
+    top: 50%;
+    transform: translateY(-50%);
     width: 34px;
     z-index: 25;
   }
 
-  .resource-drawer.is-docked .resource-panel-heading {
-    align-items: center;
-    flex: 0 0 auto;
-    justify-content: center;
-    width: 34px;
+  .resource-drawer.is-docked > .resource-panel-heading {
+    display: none;
   }
 
-  .resource-drawer.is-docked .resource-dock-button.ant-btn {
-    background: var(--mc-surface);
-    border-color: var(--mc-border);
-    border-radius: 10px;
-    height: 32px;
-    width: 32px;
-  }
-
-  .resource-sidebar-filters {
+  .resource-sidebar-filters,
+  .resource-sidebar-actions {
     align-items: center;
     display: flex;
     flex: 0 0 auto;
@@ -303,16 +309,13 @@
     width: 34px;
   }
 
-  .resource-sidebar-actions {
-    align-items: center;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    left: 1px;
-    position: absolute;
-    top: 50%;
-    transform: translateY(-50%);
-    width: 34px;
+  .resource-sidebar-divider {
+    background: var(--mc-border-strong);
+    border-radius: 999px;
+    flex: 0 0 1px;
+    height: 1px;
+    opacity: 0.7;
+    width: 18px;
   }
 
   .resource-sidebar-filter.ant-btn {
@@ -340,5 +343,17 @@
   .resource-sidebar-filter.ant-btn:focus-visible {
     outline: 2px solid var(--mc-accent);
     outline-offset: 2px;
+  }
+
+  .resource-sidebar-assistant-slot {
+    display: none;
+    inline-size: 34px;
+    min-block-size: 0;
+  }
+
+  .resource-drawer.is-docked > .resource-sidebar-assistant-slot {
+    display: flex;
+    flex: 0 0 auto;
+    justify-content: center;
   }
 }

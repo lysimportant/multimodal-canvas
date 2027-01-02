@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { apiFetch } from '../auth-client';
 import {
+  DEFAULT_GENERATION_COUNT_KEY,
   useWorkspacePreferences,
   workspacePreferenceDefaults,
 } from '../state/workspace-preferences';
@@ -136,10 +137,6 @@ beforeEach(() => {
     if (target.endsWith('/v1/account/newapi')) {
       return new Response(JSON.stringify({ account: accountFixture }));
     }
-    if (String(url).endsWith('/v1/admin/generation-concurrency')) {
-      const concurrency = init?.method === 'PATCH' ? JSON.parse(String(init.body)).concurrency : 20;
-      return new Response(JSON.stringify({ settings: { concurrency, scope: 'queue' } }));
-    }
     if (init?.method === 'PATCH')
       return new Response(JSON.stringify({ defaults: JSON.parse(String(init.body)) }));
     if (String(url).endsWith('/v1/settings/ai'))
@@ -214,22 +211,16 @@ describe('SettingsPanel Ant Design 迁移', () => {
     expect(await screen.findByText('清理未完成，请稍后重试。')).toBeVisible();
     expect(screen.getByRole('button', { name: '清理视频缓存' })).toBeEnabled();
   });
-  it('生成并发入口使用独立管理员 API，不误保存模型默认值', async () => {
+  it('设置中没有生成并发入口和管理员并发请求', async () => {
     const user = userEvent.setup();
-    const { onNotice } = await renderSettings();
-    await user.click(screen.getByRole('tab', { name: '生成并发' }));
-    const input = await screen.findByRole('spinbutton', { name: '同时生成上限' });
-    expect(input).toHaveValue(20);
-    expect(screen.queryByRole('button', { name: '保存' })).not.toBeInTheDocument();
-    fireEvent.change(input, { target: { value: '32' } });
-    await user.click(screen.getByRole('button', { name: '保存并发' }));
-    await waitFor(() =>
-      expect(onNotice).toHaveBeenCalledWith(expect.objectContaining({ kind: 'success' })),
-    );
-    const writes = vi.mocked(apiFetch).mock.calls.filter(([, init]) => init?.method === 'PATCH');
-    expect(writes).toHaveLength(1);
-    expect(String(writes[0]![0])).toContain('/v1/admin/generation-concurrency');
-    expect(JSON.parse(String(writes[0]![1]?.body))).toEqual({ concurrency: 32 });
+    await renderSettings();
+    expect(screen.queryByRole('tab', { name: '生成并发' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('tab', { name: '节点默认' }));
+    expect(
+      vi
+        .mocked(apiFetch)
+        .mock.calls.some(([url]) => String(url).includes('/generation-concurrency')),
+    ).toBe(false);
   });
   it('失效分组保持提示，明确选择同名模型的另一组后只保存该身份', async () => {
     const user = userEvent.setup();
@@ -297,16 +288,22 @@ describe('SettingsPanel Ant Design 迁移', () => {
     expect(useWorkspacePreferences.getState().autoFocusNewNodes).toBe(true);
   });
 
-  it('生成数量保留原生数字输入语义，非法草稿不会覆盖已保存数量', async () => {
+  it('新节点默认数量允许保存超过 20 份，且非法草稿不覆盖偏好', async () => {
     const user = userEvent.setup();
     await renderSettings();
     await user.click(screen.getByRole('tab', { name: '节点默认' }));
     const count = screen.getByRole('spinbutton', { name: '新节点默认生成数量' });
-    fireEvent.change(count, { target: { value: '3' } });
-    expect(useWorkspacePreferences.getState().defaultGenerationCount).toBe(3);
+    expect(count).not.toHaveAttribute('max');
+    fireEvent.change(count, { target: { value: '21' } });
+    expect(useWorkspacePreferences.getState().defaultGenerationCount).toBe(21);
+    fireEvent.change(count, { target: { value: '100' } });
+    expect(useWorkspacePreferences.getState().defaultGenerationCount).toBe(100);
+    fireEvent.change(count, { target: { value: '9007199254740990.1' } });
+    expect(useWorkspacePreferences.getState().defaultGenerationCount).toBe(100);
     fireEvent.change(count, { target: { value: '0' } });
     expect(count).toHaveValue(0);
-    expect(useWorkspacePreferences.getState().defaultGenerationCount).toBe(3);
+    expect(useWorkspacePreferences.getState().defaultGenerationCount).toBe(100);
+    expect(localStorage.getItem(DEFAULT_GENERATION_COUNT_KEY)).toBe('100');
   });
 
   it('模态 Select 的全部可访问选项挂载在最近的 dialog 内', async () => {

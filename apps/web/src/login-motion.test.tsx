@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { startNewApiLogin } from './auth-client';
@@ -21,17 +21,17 @@ afterEach(() => {
 });
 
 describe('New API 登录离场状态', () => {
-  it('点击后立即进入不可重复提交的离场状态，不创建旧认证遮罩', () => {
+  it('挂载后立即自动进入不可重复提交的离场状态，不创建旧认证遮罩', () => {
     const view = render(<AuthenticationPage authUser={null} />);
-    fireEvent.click(screen.getByRole('button', { name: '使用 New API 登录' }));
     expect(view.container.querySelector('.auth-entry-page')).toHaveClass('is-leaving');
     expect(screen.getByRole('button', { name: '正在前往 New API' })).toBeDisabled();
     expect(document.querySelector('.auth-backdrop')).toBeNull();
     expect(document.querySelector('form')).toBeNull();
+    expect(startNewApiLogin).toHaveBeenCalledTimes(1);
     expect(startNewApiLogin).toHaveBeenCalledWith(expect.any(String), '/workspace?create=1');
   });
 
-  it('减少动态效果不改变唯一登录动作和站内续接目标', () => {
+  it('减少动态效果不改变自动登录动作和站内续接目标', () => {
     vi.stubGlobal(
       'matchMedia',
       vi.fn((query: string) => ({
@@ -41,7 +41,6 @@ describe('New API 登录离场状态', () => {
       })),
     );
     render(<AuthenticationPage authUser={null} />);
-    fireEvent.click(screen.getByRole('button', { name: '使用 New API 登录' }));
     expect(startNewApiLogin).toHaveBeenCalledTimes(1);
     expect(startNewApiLogin).toHaveBeenLastCalledWith(expect.any(String), '/workspace?create=1');
   });

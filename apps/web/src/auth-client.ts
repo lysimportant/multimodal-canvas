@@ -785,6 +785,8 @@ export type AuthEventStreamOptions = {
   runView?: 'latest';
   /** 同一网络块内连续运行事件一起交付；其它事件和断流前先冲刷，不延迟单条更新。 */
   onRunBatch?: (records: string[]) => void;
+  /** 底层读取结束或异常时立即恢复 REST 兜底，重连成功后再降频。 */
+  onConnectionChange?: (connected: boolean) => void;
   /** Delay before the first reconnect attempt. Defaults to 500ms. */
   initialReconnectDelayMs?: number;
   /** Maximum reconnect delay. Defaults to 10s. */
@@ -1003,7 +1005,13 @@ export async function openAuthEventStream(
 
       // A successful response without a body means this runtime cannot expose
       // an SSE reader. Let the REST run polling fallback take over.
-      if (!(await consumeAuthEventStream(response, emitEvent, signal, flushRuns))) return;
+      if (!response.body) return;
+      options.onConnectionChange?.(true);
+      try {
+        if (!(await consumeAuthEventStream(response, emitEvent, signal, flushRuns))) return;
+      } finally {
+        options.onConnectionChange?.(false);
+      }
     } catch (error) {
       if (isAbortError(error, signal)) throw abortError(signal);
       if ((error as RetryableEventStreamError)?.retryable === false) throw error;

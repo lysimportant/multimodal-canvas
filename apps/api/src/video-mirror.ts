@@ -34,6 +34,7 @@ export interface ChinaMediaMirror {
     sizeBytes: number,
     mediaType: 'image' | 'video',
     range?: AssetByteRange,
+    signal?: AbortSignal,
   ): Promise<Readable | undefined>;
   delete(key: string): Promise<void>;
 }
@@ -137,8 +138,9 @@ export function createChinaMediaMirror(env: NodeJS.ProcessEnv): ChinaMediaMirror
         return undefined;
       }
     },
-    async open(id, digest, sizeBytes, mediaType, range) {
-      if (!validChinaMirrorObject(id, digest, sizeBytes, mediaType)) return undefined;
+    async open(id, digest, sizeBytes, mediaType, range, signal) {
+      if (signal?.aborted || !validChinaMirrorObject(id, digest, sizeBytes, mediaType))
+        return undefined;
       if (
         range &&
         (!Number.isSafeInteger(range.start) ||
@@ -154,21 +156,36 @@ export function createChinaMediaMirror(env: NodeJS.ProcessEnv): ChinaMediaMirror
       const expectedRange = range ? `bytes ${range.start}-${range.end}/${sizeBytes}` : undefined;
       const expectedLength = range ? range.end - range.start + 1 : sizeBytes;
       const controller = new AbortController();
+      const abortSignal = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
       // 只限等响应头的时间，交还流后由消费方管理正文传输。
       const headerTimeout = setTimeout(() => controller.abort(), chinaMirrorHeaderTimeoutMs);
+      let cancelWait = () => {};
+      const cancelled = new Promise<undefined>((resolve) => {
+        cancelWait = () => resolve(undefined);
+      });
+      abortSignal.addEventListener('abort', cancelWait, { once: true });
       try {
-        const response = await client.send(
+        const pending = client.send(
           new GetObjectCommand({
             Bucket: bucket,
             Key: `${chinaMirrorPrefix}${id}/v1-${digest}`,
             ...(requestedRange ? { Range: requestedRange } : {}),
           }),
-          { abortSignal: controller.signal },
+          { abortSignal },
         );
+        const response = await Promise.race([pending, cancelled]);
+        if (!response || abortSignal.aborted) {
+          // SDK 仍可能在取消后返回正文，不能把无人消费的流留在连接上。
+          void pending
+            .then(({ Body }) => {
+              if (Body instanceof Readable) Body.destroy();
+            })
+            .catch(() => undefined);
+          return undefined;
+        }
         const body = response.Body;
         if (!(body instanceof Readable)) return undefined;
         if (
-          controller.signal.aborted ||
           response.$metadata.httpStatusCode !== (range ? 206 : 200) ||
           response.ContentLength !== expectedLength ||
           response.ContentRange !== expectedRange ||
@@ -181,6 +198,7 @@ export function createChinaMediaMirror(env: NodeJS.ProcessEnv): ChinaMediaMirror
       } catch {
         return undefined;
       } finally {
+        abortSignal.removeEventListener('abort', cancelWait);
         clearTimeout(headerTimeout);
       }
     },

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   renderPromptDocument,
+  type NodeResourceRef,
   type PromptDocument,
   type PromptMention,
 } from '@multimodal-canvas/domain';
@@ -9,6 +10,7 @@ import {
   freezeConnectedResourceReferences,
   projectConnectedPromptDocument,
   renameConnectedPromptDocument,
+  retainNodeResourceReferences,
 } from './resource-mention-sync';
 import type { ConnectedPromptAsset } from './workspace/connected-prompt-assets';
 
@@ -33,6 +35,58 @@ const mention: PromptMention = {
   scope: 'scene',
   binding: { entityName: '角色设定', note: '用户内容' },
 };
+
+describe('retainNodeResourceReferences', () => {
+  const first: NodeResourceRef = {
+    id: 'saved-first',
+    assetId: resource.id,
+    assetVersion: 2,
+    mediaType: 'image',
+    name: '首帧',
+    attached: true,
+    role: 'firstFrame',
+  };
+  const last: NodeResourceRef = { ...first, id: 'saved-last', name: '尾帧', role: 'lastFrame' };
+  const previousVersion: NodeResourceRef = {
+    ...first,
+    id: 'saved-v1',
+    name: '另一版本',
+    assetVersion: 1,
+    role: undefined,
+  };
+  const other: NodeResourceRef = {
+    ...previousVersion,
+    id: 'saved-other',
+    assetId: 'another-image',
+    name: '其他图片',
+  };
+  const plainText: PromptDocument = {
+    version: 1,
+    blocks: [{ type: 'text', text: '纯文字更新' }],
+  };
+
+  it.each([
+    ['纯文字更新', plainText],
+    ['正文提及同版', { version: 1, blocks: [mention, { ...mention, mentionId: 'repeat' }] }],
+  ] as const)('%s时按保存顺序保留交错资料，不添加同版无角色引用', (_label, document) => {
+    const resourceRefs = [other, last, previousVersion, first];
+    expect(
+      retainNodeResourceReferences(
+        { resourceRefs, promptDocument: { version: 1, blocks: [mention] } },
+        { ...document, blocks: [...document.blocks] },
+        [resource],
+      ),
+    ).toEqual(resourceRefs);
+  });
+
+  it('保留已保存的同版独立资料用途并去掉同角色重复项', () => {
+    const generic = { ...previousVersion, id: 'saved-generic', name: '独立资料', assetVersion: 2 };
+    const resourceRefs = [last, previousVersion, generic, first, { ...last, id: 'duplicate-last' }];
+    expect(
+      retainNodeResourceReferences({ resourceRefs }, { version: 1, blocks: [mention] }, []),
+    ).toEqual([last, previousVersion, generic, first]);
+  });
+});
 
 describe('renameConnectedPromptDocument', () => {
   it('生成来源缺少明确版本时拒绝建立引用，不与未版本化提及合并', () => {

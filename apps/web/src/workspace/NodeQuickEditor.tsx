@@ -37,13 +37,13 @@ import type {
   PromptDocument,
   PromptSkill,
   VideoCompletionAction,
+  VideoFrameRole,
   VideoMode,
   VideoRecreationConfig,
   VideoReferenceSyntax,
 } from '@multimodal-canvas/domain';
 import {
   DEFAULT_GENERATION_COUNT,
-  GENERATION_COUNT_MAX,
   displayVideoMode,
   extractMidjourneyPromptParameters,
   ImageOutputParameterError,
@@ -183,7 +183,11 @@ export type NodeQuickEditorProps = {
   /** 提示词资源条点击上传后，把本地文件收成项目资源。 */
   onUploadResource?: (file: File) => Promise<Asset>;
   /** 将上传素材加入节点资料条；保留提示词正文，不触发生成。 */
-  onResourceAttach?: (asset: Asset) => void;
+  onResourceAttach?: (asset: Asset, frameRole?: VideoFrameRole) => void;
+  /** 清除视频节点指定首帧/尾帧槽位。 */
+  onClearVideoFrame?: (role: VideoFrameRole) => void;
+  /** 互换视频节点的首帧与尾帧。 */
+  onSwapVideoFrames?: () => void;
   /** 修改复刻工作流配置；资源引用与生成提示词由父层原子更新。 */
   onVideoRecreationChange?: (config: VideoRecreationConfig) => void | Promise<void>;
   /** 复刻节点的专用 Dialog 由画布点击状态控制。 */
@@ -226,7 +230,7 @@ export type NodeQuickEditorProps = {
   onConnectedResourceRename?: (assetId: string, name: string, assetVersion?: number) => void;
   /** 更新节点的媒体参数；未提供时参数控件仍可显示但不会修改父状态。 */
   onParametersChange?: (value: NodeMediaParameters) => void;
-  /** 保存本次操作的生成份数，范围为 1 至 20；不作为 Provider 参数发送。 */
+  /** 保存本次操作的生成份数，必须为正安全整数；不作为 Provider 参数发送。 */
   onGenerationCountChange?: (value: number) => void;
   /** 更新视频完成后的末帧动作。 */
   onCompletionActionChange?: (value: VideoCompletionAction) => void;
@@ -394,6 +398,8 @@ export function NodeQuickEditor({
   onResolveCanvasAssetVersions,
   onUploadResource,
   onResourceAttach,
+  onClearVideoFrame,
+  onSwapVideoFrames,
   onVideoRecreationChange,
   recreationDialogOpen = false,
   onRecreationDialogClose,
@@ -873,7 +879,11 @@ export function NodeQuickEditor({
     : (node.data.generationCount ?? DEFAULT_GENERATION_COUNT);
   const generationCountIssue = isValidGenerationCount(generationCount)
     ? undefined
-    : `生成数量必须为 1 至 ${GENERATION_COUNT_MAX} 的整数`;
+    : '生成数量必须为正安全整数';
+  const batchDescription =
+    !generationCountIssue && generationCount > 1
+      ? `将提交 ${generationCount} 个请求，每个请求可能单独计费`
+      : undefined;
   const durationValue = Number(durationDraft);
   const durationIssue =
     node.data.mediaType === 'video' &&
@@ -1126,6 +1136,15 @@ export function NodeQuickEditor({
   /** 完整编辑弹窗顶部贴近视口上缘，顶栏及参数页内浮层默认向下展开，避免被弹窗上缘或视口顶边裁切。 */
   const topPopupPlacement = dialogOpen ? 'bottomLeft' : 'topLeft';
 
+  /** 视频节点默认使用全能参考，并允许用户按需切换到文生视频、首帧、首尾帧、编辑和延长模式。 */
+  const currentVideoMode = displayVideoMode(node.data, connectedInputRoles);
+  const videoFrameMode =
+    node.data.mediaType === 'video' &&
+    !videoUpscale &&
+    (currentVideoMode === 'first_frame' || currentVideoMode === 'first_last_frame')
+      ? currentVideoMode
+      : undefined;
+
   /** 推理强度仅供文字节点配置；媒体节点保留历史字段但不提供编辑入口。 */
   const inferenceEditor = (
     <NodeParameterSelect
@@ -1199,6 +1218,9 @@ export function NodeQuickEditor({
         }
         onUploadResource={onUploadResource}
         onResourceAttach={onResourceAttach}
+        videoFrameMode={videoFrameMode}
+        onClearVideoFrame={onClearVideoFrame}
+        onSwapVideoFrames={onSwapVideoFrames}
         resourceOnlyMediaType={videoUpscale ? 'video' : undefined}
         referencePickActive={referencePickActive}
         onReferencePickToggle={
@@ -1280,8 +1302,6 @@ export function NodeQuickEditor({
   /** 切换模式只保存用户选择，不改写已保存的媒体参数。 */
   const changeVideoMode = (nextMode: VideoMode) => onVideoModeChange?.(nextMode);
 
-  /** 视频节点默认使用全能参考，并允许用户按需切换到文生视频、首帧、首尾帧、编辑和延长模式。 */
-  const currentVideoMode = displayVideoMode(node.data, connectedInputRoles);
   const orderedVideoModes: readonly VideoMode[] = [
     'omni_reference',
     ...videoModes.filter((mode) => mode !== 'omni_reference'),
@@ -1823,8 +1843,8 @@ export function NodeQuickEditor({
               <Tooltip
                 title={
                   runPrice
-                    ? `${runIssue ?? '立即开始生成当前节点'} · ${formatCanvasPrice(runPrice.detail, priceUnit)}`
-                    : (runIssue ?? '立即开始生成当前节点')
+                    ? `${runIssue ?? batchDescription ?? '立即开始生成当前节点'} · ${formatCanvasPrice(runPrice.detail, priceUnit)}`
+                    : (runIssue ?? batchDescription ?? '立即开始生成当前节点')
                 }
                 placement="top"
               >
@@ -1832,6 +1852,7 @@ export function NodeQuickEditor({
                   type="button"
                   className="button button-primary node-quick-editor-run"
                   aria-label={busy ? '生成中' : '生成'}
+                  aria-description={busy ? undefined : batchDescription}
                   onClick={onRun}
                   disabled={
                     busy ||
@@ -1845,7 +1866,9 @@ export function NodeQuickEditor({
                   ) : (
                     <Sparkles size={16} aria-hidden="true" />
                   )}
-                  <span>{busy ? '生成中' : '生成'}</span>
+                  <span>
+                    {busy ? '生成中' : batchDescription ? `生成 ×${generationCount}` : '生成'}
+                  </span>
                   {runPrice && (
                     <span className="node-quick-editor-run-price">
                       {formatCanvasPrice(runPrice.label, priceUnit)}

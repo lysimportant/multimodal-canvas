@@ -1,6 +1,6 @@
 import { PassThrough, Readable } from 'node:stream';
 import { buffer } from 'node:stream/consumers';
-import { S3Client } from '@aws-sdk/client-s3';
+import { S3Client, type GetObjectCommandOutput } from '@aws-sdk/client-s3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createChinaMediaMirror,
@@ -198,6 +198,7 @@ describe('大陆 OSS 私有媒体', () => {
 
   it('只读取请求的闭区间，响应头到达后撤销超时', async () => {
     vi.useFakeTimers();
+    const controller = new AbortController();
     const body = new PassThrough();
     const send = vi.spyOn(S3Client.prototype, 'send').mockResolvedValue({
       $metadata: { httpStatusCode: 206 },
@@ -208,7 +209,9 @@ describe('大陆 OSS 私有媒体', () => {
     } as never);
     const mirror = createChinaMediaMirror(chinaEnv)!;
 
-    expect(await mirror.open(id, digest, 42, 'video', { start: 4, end: 6 })).toBe(body);
+    expect(
+      await mirror.open(id, digest, 42, 'video', { start: 4, end: 6 }, controller.signal),
+    ).toBe(body);
     expect(send).toHaveBeenCalledWith(
       expect.objectContaining({
         input: { Bucket: 'fixture-cn', Key: chinaKey, Range: 'bytes=4-6' },
@@ -217,8 +220,63 @@ describe('大陆 OSS 私有媒体', () => {
     );
     await vi.advanceTimersByTimeAsync(1201);
     expect(send.mock.calls[0]![1]).toMatchObject({ abortSignal: { aborted: false } });
+    expect(vi.getTimerCount()).toBe(0);
+    expect(body.destroyed).toBe(false);
     body.end('vid');
     expect((await buffer(body)).toString()).toBe('vid');
+  });
+
+  it('收到已中止的信号时跳过 GET', async () => {
+    const send = vi.spyOn(S3Client.prototype, 'send').mockResolvedValue({} as never);
+    const mirror = createChinaMediaMirror(chinaEnv)!;
+
+    await expect(
+      mirror.open(id, digest, 42, 'video', undefined, AbortSignal.abort()),
+    ).resolves.toBeUndefined();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each(['客户端取消', '响应头超时'] as const)('%s 后销毁 SDK 迟到的正文', async (cause) => {
+    vi.useFakeTimers();
+    const client = new AbortController();
+    const body = new PassThrough();
+    let respond: (response: GetObjectCommandOutput) => void = () => undefined;
+    const response = new Promise<GetObjectCommandOutput>((resolve) => {
+      respond = resolve;
+    });
+    const send = vi.spyOn(S3Client.prototype, 'send').mockImplementation(() => response);
+    const mirror = createChinaMediaMirror(chinaEnv)!;
+
+    let finished = false;
+    const pending = mirror.open(id, digest, 42, 'video', undefined, client.signal);
+    void pending.then(() => {
+      finished = true;
+    });
+    if (cause === '客户端取消') {
+      client.abort();
+      await vi.advanceTimersByTimeAsync(0);
+    } else {
+      await vi.advanceTimersByTimeAsync(1199);
+      expect(finished).toBe(false);
+      expect(send.mock.calls[0]![1]).toMatchObject({ abortSignal: { aborted: false } });
+      await vi.advanceTimersByTimeAsync(1);
+    }
+
+    try {
+      expect(finished).toBe(true);
+      expect(await pending).toBeUndefined();
+      expect(send.mock.calls[0]![1]).toMatchObject({ abortSignal: { aborted: true } });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      respond({
+        $metadata: { httpStatusCode: 200 },
+        Body: body,
+        ContentLength: 42,
+        ContentType: 'video/mp4',
+      } as never);
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    expect(body.destroyed).toBe(true);
   });
 
   it.each([

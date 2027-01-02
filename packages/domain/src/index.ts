@@ -18,7 +18,6 @@ export * from './yuanliu-video-contract.js';
 
 export * from './prompt-skills.js';
 export * from './newapi-contracts.js';
-export * from './generation-concurrency.js';
 export * from './image-output-parameters.js';
 export * from './midjourney.js';
 
@@ -534,6 +533,10 @@ export const videoCompletionActionSchema = z.enum(videoCompletionActions);
 /** 末帧提取策略版本；变更提取算法时递增，以形成新的幂等身份。 */
 export const VIDEO_FINAL_FRAME_POLICY_VERSION = 1;
 
+/** 视频首帧 / 尾帧槽位角色，用于独立资料与执行提及保持同一帧语义。 */
+export const videoFrameRoles = ['firstFrame', 'lastFrame'] as const;
+export type VideoFrameRole = (typeof videoFrameRoles)[number];
+
 /** 节点上命名后的参考资源。id 稳定，name 仅作显示与输入别名。 */
 export const nodeResourceRefSchema = z.object({
   id: z.string().trim().min(1).max(160),
@@ -543,6 +546,8 @@ export const nodeResourceRefSchema = z.object({
   assetVersion: z.number().int().positive().optional(),
   /** 独立添加的资料；即使正文没有引用标记，也作为节点的生成输入。 */
   attached: z.boolean().optional(),
+  /** 显式视频帧角色（首帧 / 尾帧）；缺省按模式默认参考角色处理。 */
+  role: z.enum(videoFrameRoles).optional(),
 });
 
 /**
@@ -564,12 +569,20 @@ export function getExecutionPromptDocument(input: {
   );
   const identities = new Set(
     document.blocks.flatMap((block) =>
-      block.type === 'mention' ? [promptResourceIdentity(block.assetId, block.assetVersion)] : [],
+      block.type === 'mention'
+        ? [
+            promptResourceIdentity(
+              block.assetId,
+              block.assetVersion,
+              block.semanticRole ?? block.binding?.semanticRole,
+            ),
+          ]
+        : [],
     ),
   );
   const blocks = [...document.blocks];
   for (const [index, reference] of attached.entries()) {
-    const key = promptResourceIdentity(reference.assetId, reference.assetVersion);
+    const key = promptResourceIdentity(reference.assetId, reference.assetVersion, reference.role);
     if (identities.has(key)) continue;
     identities.add(key);
     let mentionId = `attached_${index}`;
@@ -585,14 +598,18 @@ export function getExecutionPromptDocument(input: {
       mediaType: reference.mediaType,
       label: reference.name,
       entityName: reference.name,
+      ...(reference.role ? { semanticRole: reference.role } : {}),
     });
   }
   return promptDocumentSchema.parse({ ...document, blocks });
 }
 
-/** 生成提示词资料的稳定身份键；版本缺省与显式版本保持不同语义。 */
-function promptResourceIdentity(assetId: string, assetVersion?: number): string {
-  return JSON.stringify([assetId, assetVersion]);
+/** 生成提示词资料的稳定身份键；版本缺省与显式版本、不同帧用途均保持独立语义。 */
+function promptResourceIdentity(assetId: string, assetVersion?: number, role?: string): string {
+  const normalizedRole = role?.trim() || null;
+  return normalizedRole
+    ? JSON.stringify([assetId, assetVersion, normalizedRole])
+    : JSON.stringify([assetId, assetVersion]);
 }
 
 /**
@@ -998,32 +1015,26 @@ export function imageEditCapability(
 /** 图片编辑被明确禁用或输入不符合约束时的稳定错误码，前端与 API 共用。 */
 export const IMAGE_EDIT_UNSUPPORTED_CODE = 'IMAGE_EDIT_UNSUPPORTED';
 
-/** 单次节点批量生成的产品上限；每份输出分别执行，不代表 Provider 的批量能力。 */
-export const GENERATION_COUNT_MAX = 20;
-
 /** 未显式设置数量的历史节点始终只生成一份，避免修改偏好扩大已有任务。 */
 export const DEFAULT_GENERATION_COUNT = 1;
 
-/** 判断生成数量是否为 1 至产品上限之间的整数，不截断或四舍五入用户输入。 */
+/** 判断生成数量是否为正安全整数，不截断或四舍五入用户输入。 */
 export function isValidGenerationCount(value: unknown): value is number {
   return (
-    typeof value === 'number' &&
-    Number.isInteger(value) &&
-    value >= DEFAULT_GENERATION_COUNT &&
-    value <= GENERATION_COUNT_MAX
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= DEFAULT_GENERATION_COUNT
   );
 }
 
 /**
  * 读取节点的单次生成数量；旧节点缺省为 1，非法显式值不得启动生成。
  * @param data 节点数据，数量是本地任务编排字段，不发送给 Provider。
- * @returns 本次操作应生成的份数，范围为 1 至 20。
- * @throws RangeError 显式数量不是范围内的整数。
+ * @returns 本次操作应生成的份数，必须为正安全整数。
+ * @throws RangeError 显式数量不是正安全整数。
  */
 export function getNodeGenerationCount(data: { generationCount?: unknown }): number {
   if (data.generationCount === undefined) return DEFAULT_GENERATION_COUNT;
   if (!isValidGenerationCount(data.generationCount)) {
-    throw new RangeError(`生成数量必须为 1 至 ${GENERATION_COUNT_MAX} 的整数`);
+    throw new RangeError('生成数量必须为正安全整数');
   }
   return data.generationCount;
 }
@@ -1073,7 +1084,7 @@ export const nodeDataSchema = z.object({
    */
   parameters: z.record(z.unknown()).optional(),
   /** 单次操作生成的份数，缺省为 1；仅用于任务编排，不写入 Provider 参数。 */
-  generationCount: z.number().int().min(1).max(GENERATION_COUNT_MAX).optional(),
+  generationCount: z.number().int().min(DEFAULT_GENERATION_COUNT).safe().optional(),
   /** 批量结果所属卡牌组，仅用于画布展示编排，不参与 Provider 参数或生成数量计算。 */
   generationBatch: z
     .object({
@@ -1082,7 +1093,7 @@ export const nodeDataSchema = z.object({
       /** 批次起始节点标识，用于关联画布上的卡牌组。 */
       rootNodeId: z.string().min(1),
       /** 结果在批次内的零起始序号。 */
-      index: z.number().int().min(0),
+      index: z.number().int().min(0).safe(),
     })
     .optional(),
   /** 批量卡牌组是否展开；缺省由画布采用收起状态，仅用于展示编排。 */

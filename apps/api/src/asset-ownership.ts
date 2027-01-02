@@ -1,5 +1,6 @@
 import {
   assetPageOptions,
+  type AssetBatchDeleteOptions,
   type AssetDeletionTarget,
   type AssetScope,
   type AssetStore,
@@ -41,6 +42,57 @@ export function withAssetOwnershipPolicy(store: AssetStore, projects: ProjectSto
   };
   const resolveScope = async (id: string, scope?: AssetScope) =>
     (await resolveAccess(id, scope))?.scope ?? null;
+  const resolveScopesBatch = async (
+    ids: readonly string[],
+    scope: AssetScope = {},
+  ): Promise<Map<string, AssetScope>> => {
+    const uniqueIds = [...new Set(ids)];
+    const resolved = new Map<string, AssetScope>();
+    if (uniqueIds.length === 0) return resolved;
+    if (!scope.ownerId && !scope.projectId) {
+      for (const id of uniqueIds) resolved.set(id, scope);
+      return resolved;
+    }
+    const ownerships = store.getOwnershipMany
+      ? await store.getOwnershipMany(uniqueIds)
+      : new Map(
+          (
+            await Promise.all(
+              uniqueIds.map(async (id) => [id, await store.getOwnership!(id)] as const),
+            )
+          ).filter((entry): entry is readonly [string, NonNullable<(typeof entry)[1]>] =>
+            Boolean(entry[1]),
+          ),
+        );
+    const projectReads = new Map<string, ReturnType<ProjectStore['get']>>();
+    const readProject = (projectId: string) => {
+      let pending = projectReads.get(projectId);
+      if (!pending) {
+        pending = projects.get(projectId);
+        projectReads.set(projectId, pending);
+      }
+      return pending;
+    };
+    for (const id of uniqueIds) {
+      const ownership = ownerships.get(id);
+      if (!ownership) continue;
+      if (scope.projectId !== undefined && scope.projectId !== ownership.projectId) continue;
+      if (!ownership.projectId) {
+        if (scope.ownerId && ownership.ownerId !== scope.ownerId) continue;
+        resolved.set(id, scope);
+        continue;
+      }
+      const project = await readProject(ownership.projectId);
+      if (!project) continue;
+      if (ownership.ownerId && project.ownerId && ownership.ownerId !== project.ownerId) continue;
+      if (scope.ownerId && (ownership.ownerId ?? project.ownerId) !== scope.ownerId) continue;
+      resolved.set(
+        id,
+        scope.ownerId && !ownership.ownerId ? { projectId: ownership.projectId } : scope,
+      );
+    }
+    return resolved;
+  };
   /** 先在完整已授权列表过滤再分页，使总数与页面内容不会泄露冲突资产。 */
   const filtered = async (scope: AssetScope = {}, options: AssetListOptions = {}) => {
     const entries = await store.list(scope, { ...options, page: undefined, pageSize: undefined });
@@ -101,6 +153,19 @@ export function withAssetOwnershipPolicy(store: AssetStore, projects: ProjectSto
           },
         }
       : {}),
+    ...(store.getMetadataMany
+      ? {
+          async getMetadataMany(ids, scope) {
+            const resolved = await resolveScopesBatch(ids, scope);
+            const result = new Map();
+            for (const group of groupIdsByScope(resolved)) {
+              const batch = await store.getMetadataMany!(group.ids, group.scope);
+              for (const [id, asset] of batch) result.set(id, asset);
+            }
+            return result;
+          },
+        }
+      : {}),
     ...(store.hasContent
       ? {
           async hasContent(id, selector, scope) {
@@ -127,7 +192,10 @@ export function withAssetOwnershipPolicy(store: AssetStore, projects: ProjectSto
     },
     ...(store.deleteBatch
       ? {
-          async deleteBatch(targets: readonly AssetDeletionTarget[]) {
+          async deleteBatch(
+            targets: readonly AssetDeletionTarget[],
+            options?: AssetBatchDeleteOptions,
+          ) {
             // 逐项沿用单删的授权规则。只在本次请求内合并同一项目的归属查询。
             const projectReads = new Map<string, ReturnType<ProjectStore['get']>>();
             const readProject = (projectId: string) => {
@@ -148,7 +216,7 @@ export function withAssetOwnershipPolicy(store: AssetStore, projects: ProjectSto
               );
               for (const target of checked) if (target) allowed.push(target);
             }
-            return allowed.length ? store.deleteBatch!(allowed) : [];
+            return allowed.length ? store.deleteBatch!(allowed, options) : [];
           },
         }
       : {}),
@@ -160,6 +228,19 @@ export function withAssetOwnershipPolicy(store: AssetStore, projects: ProjectSto
       const resolved = await resolveScope(id, scope);
       return resolved ? store.listVersions(id, resolved) : [];
     },
+    ...(store.listVersionsMany
+      ? {
+          async listVersionsMany(ids, scope) {
+            const resolved = await resolveScopesBatch(ids, scope);
+            const result = new Map();
+            for (const group of groupIdsByScope(resolved)) {
+              const batch = await store.listVersionsMany!(group.ids, group.scope);
+              for (const [id, versions] of batch) result.set(id, versions);
+            }
+            return result;
+          },
+        }
+      : {}),
     async getVersionContent(id, version, scope) {
       const resolved = await resolveScope(id, scope);
       return resolved ? store.getVersionContent(id, version, resolved) : undefined;
@@ -222,7 +303,30 @@ export function withAssetOwnershipPolicy(store: AssetStore, projects: ProjectSto
       ? { listManagement: (scope?: AssetScope) => store.listManagement!(scope) }
       : {}),
     getOwnership: (id) => store.getOwnership!(id),
+    ...(store.getOwnershipMany
+      ? { getOwnershipMany: (ids: readonly string[]) => store.getOwnershipMany!(ids) }
+      : {}),
   };
+}
+
+function groupIdsByScope(
+  resolved: Map<string, AssetScope>,
+): Array<{ scope: AssetScope; ids: string[] }> {
+  const buckets = new Map<string, { scope: AssetScope; ids: string[] }>();
+  for (const [id, scope] of resolved) {
+    const key = JSON.stringify([
+      scope.projectId ?? null,
+      scope.projectId === undefined,
+      scope.ownerId ?? '',
+    ]);
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = { scope, ids: [] };
+      buckets.set(key, bucket);
+    }
+    bucket.ids.push(id);
+  }
+  return [...buckets.values()];
 }
 
 /**

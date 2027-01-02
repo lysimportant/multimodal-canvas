@@ -39,7 +39,7 @@ export type AssetContentSource = {
   /** 优先使用 Worker 已完成的本地归档，未命中时走原存储。 */
   cached?: true;
   /** 打开完整对象或闭区间内容流；对象已删除时返回 undefined，传输错误抛出。 */
-  open(range?: AssetByteRange): Promise<Readable | undefined>;
+  open(range?: AssetByteRange, signal?: AbortSignal): Promise<Readable | undefined>;
 };
 
 /** The same verified version key backs both direct and ranged proxy playback. */
@@ -64,7 +64,12 @@ export interface BlobStore {
     signal?: AbortSignal,
   ): Promise<{ sizeBytes: number; contentType?: string } | undefined>;
   /** 按闭区间打开对象流；expectedSize 用于核对 HEAD 与 GET 是否仍指向同一内容。 */
-  open?(key: string, range?: AssetByteRange, expectedSize?: number): Promise<Readable | undefined>;
+  open?(
+    key: string,
+    range?: AssetByteRange,
+    expectedSize?: number,
+    signal?: AbortSignal,
+  ): Promise<Readable | undefined>;
   /** Optional native short-lived GET URL (for example an S3 presigned URL). */
   createPresignedGetUrl?(
     key: string,
@@ -257,7 +262,9 @@ export class S3BlobStore implements BlobStore {
         new GetObjectCommand({ Bucket: this.bucket, Key: key }),
       );
       if (!response.Body) return undefined;
-      return Buffer.from(await response.Body.transformToByteArray());
+      const bytes = await response.Body.transformToByteArray();
+      // SDK 已收集完整对象；直接使用该视图，避免再复制一个大文件。
+      return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     } catch (error) {
       if (isS3NotFound(error)) return undefined;
       throw error;
@@ -292,15 +299,18 @@ export class S3BlobStore implements BlobStore {
     key: string,
     range?: AssetByteRange,
     expectedSize?: number,
+    signal?: AbortSignal,
   ): Promise<Readable | undefined> {
+    signal?.throwIfAborted();
+    const command = new GetObjectCommand({
+      Bucket: this.bucket,
+      Key: key,
+      ...(range ? { Range: `bytes=${range.start}-${range.end}` } : {}),
+    });
     try {
-      const response = await this.client.send(
-        new GetObjectCommand({
-          Bucket: this.bucket,
-          Key: key,
-          ...(range ? { Range: `bytes=${range.start}-${range.end}` } : {}),
-        }),
-      );
+      const response = await (signal
+        ? this.client.send(command, { abortSignal: signal })
+        : this.client.send(command));
       const body = response.Body;
       const expectedLength = range ? range.end - range.start + 1 : undefined;
       if (!(body instanceof Readable)) throw new Error('S3 object stream is unavailable');
@@ -453,7 +463,13 @@ export class MemoryBlobStore implements BlobStore {
   }
 
   /** 只复制返回的字节段，避免将底层可变 Buffer 暴露给响应流。 */
-  async open(key: string, range?: AssetByteRange): Promise<Readable | undefined> {
+  async open(
+    key: string,
+    range?: AssetByteRange,
+    _expectedSize?: number,
+    signal?: AbortSignal,
+  ): Promise<Readable | undefined> {
+    signal?.throwIfAborted();
     const content = this.blobs.get(key);
     if (!content) return undefined;
     const selected = range ? content.subarray(range.start, range.end + 1) : content;
@@ -513,15 +529,23 @@ export class FileSystemBlobStore implements BlobStore {
   }
 
   /** 打开文件句柄后才返回流，使打开阶段的缺失/权限错误仍可按正常响应处理。 */
-  async open(key: string, range?: AssetByteRange): Promise<Readable | undefined> {
-    try {
-      const handle = await openFile(this.pathFor(key), 'r');
-      return handle.createReadStream(range ? { start: range.start, end: range.end } : {});
-    } catch (error) {
+  async open(
+    key: string,
+    range?: AssetByteRange,
+    _expectedSize?: number,
+    signal?: AbortSignal,
+  ): Promise<Readable | undefined> {
+    signal?.throwIfAborted();
+    const handle = await openFile(this.pathFor(key), 'r').catch((error: unknown) => {
       if (isNodeError(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR'))
         return undefined;
       throw error;
+    });
+    if (signal?.aborted) {
+      await handle?.close();
+      signal.throwIfAborted();
     }
+    return handle?.createReadStream(range ? { start: range.start, end: range.end } : {});
   }
 
   async delete(key: string): Promise<void> {
@@ -572,6 +596,8 @@ export type AssetOwnership = { ownerId: string | null; projectId: string | null 
 export type CreateAssetInput = {
   /** 内部手动上传标志。会话在写入固定版本的同一事务中消费。 */
   localUpload?: { uploadId?: string; verifiedSha256?: string };
+  /** 内部完成路径，摘要已经由路由对实际下载内容复核。 */
+  remoteUpload?: { uploadId: string; contentKey: string; verifiedSha256: string };
   name: string;
   mediaType: MediaType;
   mimeType: string;
@@ -764,6 +790,13 @@ export type StoredAssetDerivative = {
   generator?: string;
 };
 
+export type AssetBatchDeleteOptions = {
+  /** 为 true 时仅删除非生成资源（用户上传文件），保留 `metadata.generated === true` 的生成资源。 */
+  uploadsOnly?: boolean;
+  /** 当 `uploadsOnly` 跳过某条存在的生成资源时回调其资产 ID。 */
+  onRetained?: (assetId: string) => void;
+};
+
 export interface AssetStore {
   /** 仅用于已授权画布和历史结果。单查元数据行是否消失，归档、过期或无权访问不等于删除。 */
   missingStoredAssetIds?(ids: readonly string[]): Promise<string[]>;
@@ -795,6 +828,8 @@ export interface AssetStore {
   listManagement?(scope?: AssetScope): Promise<ManagementAsset[]>;
   /** 定点读取归属以检查历史资源和项目之间的冲突。 */
   getOwnership?(id: string): Promise<AssetOwnership | undefined>;
+  /** 批量定点读取归属索引，避免多引用画布逐项 N+1 查库。 */
+  getOwnershipMany?(ids: readonly string[]): Promise<Map<string, AssetOwnership>>;
   /** Optional optimized count; callers must fall back to `list` when absent. */
   count?(
     scope?: AssetScope,
@@ -806,6 +841,8 @@ export interface AssetStore {
    * @throws 元数据查询失败时保留底层错误。
    */
   getMetadata?(id: string, scope?: AssetScope): Promise<Asset | undefined>;
+  /** 批量读取公开元数据但不读取对象字节；仅返回存在、未过期且获授权的资产。 */
+  getMetadataMany?(ids: readonly string[], scope?: AssetScope): Promise<Map<string, Asset>>;
   /**
    * 检查授权范围内的目标对象是否存在，但不返回对象字节。
    * @returns 资源及目标对象存在时返回 true；缺失、未授权或选择器冲突时返回 false。
@@ -822,13 +859,21 @@ export interface AssetStore {
    */
   getContentSource?(id: string, scope?: AssetScope): Promise<AssetContentSource | undefined>;
   delete(id: string, scope?: AssetScope): Promise<boolean>;
-  deleteBatch?(targets: readonly AssetDeletionTarget[]): Promise<string[]>;
+  deleteBatch?(
+    targets: readonly AssetDeletionTarget[],
+    options?: AssetBatchDeleteOptions,
+  ): Promise<string[]>;
   createVersion(
     assetId: string,
     input: CreateAssetVersionInput,
     scope?: AssetScope,
   ): Promise<AssetVersionRecord | undefined>;
   listVersions(assetId: string, scope?: AssetScope): Promise<AssetVersionRecord[]>;
+  /** 批量读取已授权资产的版本记录；已授权但无版本的资产映射为空数组。 */
+  listVersionsMany?(
+    ids: readonly string[],
+    scope?: AssetScope,
+  ): Promise<Map<string, AssetVersionRecord[]>>;
   getVersionContent(
     assetId: string,
     version: number,
@@ -1145,9 +1190,11 @@ export class MemoryAssetStore implements AssetStore {
       return undefined;
     return {
       sizeBytes: asset.content.byteLength,
-      open: async (range) => {
+      open: async (range, signal) => {
+        signal?.throwIfAborted();
         if (this.assets.get(id) !== asset || (await this.isExpiredMemoryAsset(id)))
           return undefined;
+        signal?.throwIfAborted();
         const content = range ? asset.content.subarray(range.start, range.end + 1) : asset.content;
         return Readable.from([Buffer.from(content)]);
       },
@@ -1277,12 +1324,14 @@ export class MemoryAssetStore implements AssetStore {
     if (!record) return undefined;
     return {
       sizeBytes: record.content.byteLength,
-      open: async (range) => {
+      open: async (range, signal) => {
+        signal?.throwIfAborted();
         if (
           this.versions.get(assetId)?.get(version) !== record ||
           (await this.isExpiredMemoryAsset(assetId))
         )
           return undefined;
+        signal?.throwIfAborted();
         const content = range
           ? record.content.subarray(range.start, range.end + 1)
           : record.content;
@@ -1443,6 +1492,10 @@ export class PrismaAssetStore implements AssetStore {
   private readonly mediaKeyLayout: boolean;
   private readonly contentUrl: (assetId: string) => string;
 
+  canConsumeSession(session: { usesDatabase(client: PrismaClient): boolean }): boolean {
+    return session.usesDatabase(this.prisma);
+  }
+
   async missingStoredAssetIds(ids: readonly string[]): Promise<string[]> {
     // 导入的旧画布也可能含非数据库 ID，不能把它们传给 UUID 列。
     const candidates = ids.filter((id) =>
@@ -1595,13 +1648,14 @@ export class PrismaAssetStore implements AssetStore {
   async create(input: CreateAssetInput): Promise<StoredAsset> {
     const id = randomUUID();
     // 分阶段上传的 complete 刚刚完整复核过会话摘要，multipart 则在此计算。
+    const upload = input.localUpload ?? input.remoteUpload;
     const hash =
-      input.localUpload?.verifiedSha256 ??
-      (await uploadDigest(input.content, 'sha256')).toString('hex');
+      upload?.verifiedSha256 ?? (await uploadDigest(input.content, 'sha256')).toString('hex');
     const contentKey = this.versionKey(id, 1, input.mediaType);
     const derivatives = mapDerivativeInputs(id, input.derivatives);
     const derivedMetadata = metadataWithDerivatives(input.metadata, derivatives, id);
     const assetMetadata = withLatestVersionMetadata(derivedMetadata, 1);
+    let readyToCommit = false;
     try {
       if (input.localUpload) {
         if (!this.localUploads || derivatives.length) throw new Error('invalid local upload');
@@ -1617,12 +1671,13 @@ export class PrismaAssetStore implements AssetStore {
         );
       }
       const row = await this.prisma.$transaction(async (transaction) => {
-        if (input.localUpload?.uploadId) {
+        if (upload?.uploadId) {
           const consumed = await transaction.uploadSession.deleteMany({
             where: {
-              uploadId: input.localUpload.uploadId,
+              uploadId: upload.uploadId,
               ownerId: input.ownerId ?? null,
               sha256: hash,
+              ...(input.remoteUpload ? { contentKey: input.remoteUpload.contentKey } : {}),
             },
           });
           if (consumed.count !== 1) {
@@ -1658,6 +1713,8 @@ export class PrismaAssetStore implements AssetStore {
             ...(input.metadata ? { metadata: input.metadata as Prisma.InputJsonValue } : {}),
           },
         });
+        // 回调返回后即使 COMMIT 回执丢失，也不能再删除可能已被引用的对象。
+        readyToCommit = true;
         return asset;
       });
       if (input.localUpload?.uploadId) {
@@ -1665,11 +1722,11 @@ export class PrismaAssetStore implements AssetStore {
       }
       return {
         ...mapAsset(row, this.contentUrl, 1),
-        content: input.localUpload ? input.content : Buffer.from(input.content),
+        content: upload ? input.content : Buffer.from(input.content),
       };
     } catch (error) {
-      // 事务响应丢失时提交状态未知。保留本地文件及任务，由后台复核版本后再处理。
-      if (input.localUpload) throw error;
+      // 本地任务由后台复核。提交回执丢失时也要保留可能已入库的远端对象。
+      if (input.localUpload || readyToCommit) throw error;
       // 回滚失败只留下孤儿对象，交给孤儿回收器兜底，但必须留下可诊断的日志。
       const rollback = (key: string) =>
         this.blobStore.delete(key).catch((cleanupError: unknown) => {
@@ -1783,6 +1840,21 @@ export class PrismaAssetStore implements AssetStore {
     );
   }
 
+  /** 批量定点读取鉴权字段，跳过非 UUID 字符串以避免 PostgreSQL 类型错误。 */
+  async getOwnershipMany(ids: readonly string[]): Promise<Map<string, AssetOwnership>> {
+    const validIds = uniquePostgresUuids(ids);
+    const result = new Map<string, AssetOwnership>();
+    if (validIds.length === 0) return result;
+    const rows = await this.prisma.asset.findMany({
+      where: { id: { in: validIds } },
+      select: { id: true, ownerId: true, projectId: true },
+    });
+    for (const row of rows) {
+      result.set(row.id, { ownerId: row.ownerId, projectId: row.projectId });
+    }
+    return result;
+  }
+
   /** 无复杂搜索时使用 COUNT，不拉取资源或版本；搜索计数只扫描精简候选字段。 */
   async count(
     scope: AssetScope = {},
@@ -1836,6 +1908,38 @@ export class PrismaAssetStore implements AssetStore {
     });
     if (!row || isExpiredPrismaRow(row)) return undefined;
     return mapAsset(row, this.contentUrl, await this.latestVersionFor(id));
+  }
+
+  /** 批量从数据库读取公开元数据与最新版本号，不触发对象存储下载。 */
+  async getMetadataMany(
+    ids: readonly string[],
+    scope: AssetScope = {},
+  ): Promise<Map<string, Asset>> {
+    const validIds = uniquePostgresUuids(ids);
+    const result = new Map<string, Asset>();
+    if (validIds.length === 0) return result;
+    const rows = await this.prisma.asset.findMany({
+      where: { id: { in: validIds }, ...this.scopeWhere(scope) },
+      include: { owner: { select: { role: true } } },
+    });
+    const keptRows = rows.filter((row) => !isExpiredPrismaRow(row));
+    if (keptRows.length === 0) return result;
+    const keptIds = keptRows.map((row) => row.id);
+    const latestGroups = await this.prisma.assetVersion.groupBy({
+      by: ['assetId'],
+      where: { assetId: { in: keptIds } },
+      _max: { version: true },
+    });
+    const latestByAssetId = new Map<string, number>();
+    for (const group of latestGroups) {
+      if (group._max.version !== null) {
+        latestByAssetId.set(group.assetId, group._max.version);
+      }
+    }
+    for (const row of keptRows) {
+      result.set(row.id, mapAsset(row, this.contentUrl, latestByAssetId.get(row.id)));
+    }
+    return result;
   }
 
   /**
@@ -1899,7 +2003,10 @@ export class PrismaAssetStore implements AssetStore {
     return true;
   }
 
-  async deleteBatch(targets: readonly AssetDeletionTarget[]): Promise<string[]> {
+  async deleteBatch(
+    targets: readonly AssetDeletionTarget[],
+    options?: AssetBatchDeleteOptions,
+  ): Promise<string[]> {
     const predicates: Prisma.AssetWhereInput[] = [];
     for (const { id, scope, verifiedOwnership } of targets) {
       if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) continue;
@@ -1916,7 +2023,7 @@ export class PrismaAssetStore implements AssetStore {
     }
     if (!predicates.length) return [];
     const where: Prisma.AssetWhereInput = { ...this.scopeWhere(), OR: predicates };
-    const rows = await this.prisma.$transaction(
+    const { rows, retainedIds } = await this.prisma.$transaction(
       async (transaction) => {
         const selected = await transaction.asset.findMany({
           where,
@@ -1927,15 +2034,26 @@ export class PrismaAssetStore implements AssetStore {
             versions: { select: { contentKey: true, metadata: true } },
           },
         });
-        if (!selected.length) return selected;
-        const result = await transaction.asset.deleteMany({
-          where: { ...where, id: { in: selected.map(({ id }) => id) } },
-        });
-        if (result.count !== selected.length) throw new Error('Asset batch deletion conflict');
-        return selected;
+        if (!selected.length) return { rows: selected, retainedIds: [] as string[] };
+        const uploadsOnly = options?.uploadsOnly === true;
+        const deletable = uploadsOnly
+          ? selected.filter((row) => !isGeneratedAsset(asRecord(row.metadata)))
+          : selected;
+        const retained = uploadsOnly
+          ? selected.filter((row) => isGeneratedAsset(asRecord(row.metadata))).map(({ id }) => id)
+          : [];
+        if (deletable.length > 0) {
+          const result = await transaction.asset.deleteMany({
+            where: { ...where, id: { in: deletable.map(({ id }) => id) } },
+          });
+          if (result.count !== deletable.length) throw new Error('Asset batch deletion conflict');
+        }
+        return { rows: deletable, retainedIds: retained };
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     );
+
+    for (const retainedId of retainedIds) options?.onRetained?.(retainedId);
 
     const managedKeys = new Set<string>();
     for (const row of rows) {
@@ -1944,30 +2062,41 @@ export class PrismaAssetStore implements AssetStore {
       }
     }
     const keys = [...managedKeys];
+    const cleanupTasks: Promise<unknown>[] = [];
     if (keys.length) {
       const stores = [this.blobStore, ...this.secondaryBlobStores];
-      await Promise.all(
-        stores.map(async (store, storeIndex) => {
-          let failedObjectCount: number;
-          try {
-            const failures = store.deleteBatch
-              ? await store.deleteBatch(keys)
-              : await deleteBlobsIndividually(store, keys);
-            failedObjectCount = failures.length;
-          } catch {
-            failedObjectCount = keys.length;
-          }
-          // 同一存储只报告一次，避免批量失败刷屏或把 SDK 错误中的私有地址写入日志。
-          if (failedObjectCount) {
-            console.warn('[asset] 批量清理未完全确认，可能留下孤立对象', {
-              storeIndex,
-              failedObjectCount,
-              totalObjectCount: keys.length,
-            });
-          }
-        }),
-      );
+      for (const [storeIndex, store] of stores.entries()) {
+        cleanupTasks.push(
+          (async () => {
+            let failedObjectCount: number;
+            try {
+              const failures = store.deleteBatch
+                ? await store.deleteBatch(keys)
+                : await deleteBlobsIndividually(store, keys);
+              failedObjectCount = failures.length;
+            } catch {
+              failedObjectCount = keys.length;
+            }
+            // 同一存储只报告一次，避免批量失败刷屏或把 SDK 错误中的私有地址写入日志。
+            if (failedObjectCount) {
+              console.warn('[asset] 批量清理未完全确认，可能留下孤立对象', {
+                storeIndex,
+                failedObjectCount,
+                totalObjectCount: keys.length,
+              });
+            }
+          })(),
+        );
+      }
     }
+    if (this.localUploads && rows.length > 0) {
+      for (const row of rows) {
+        cleanupTasks.push(
+          this.localUploads.removeAsset(row.id, row.contentKey).catch(() => undefined),
+        );
+      }
+    }
+    if (cleanupTasks.length > 0) await Promise.all(cleanupTasks);
     // PostgreSQL 返回小写 UUID。沿用请求中的拼写，每个实际删除的资源只确认一次。
     const deleted = new Set(rows.map(({ id }) => id.toLowerCase()));
     const confirmed: string[] = [];
@@ -1992,8 +2121,8 @@ export class PrismaAssetStore implements AssetStore {
     }
     await this.prisma.asset.delete({ where: { id } });
     const stores = [this.blobStore, ...this.secondaryBlobStores];
-    await Promise.all(
-      stores.flatMap((store) =>
+    await Promise.all([
+      ...stores.flatMap((store) =>
         [...keys].map((key) =>
           store.delete(key).catch((error: unknown) => {
             // 元数据已删除，此处失败只会留下无引用对象；记录下来交给孤儿回收器处理。
@@ -2001,7 +2130,10 @@ export class PrismaAssetStore implements AssetStore {
           }),
         ),
       ),
-    );
+      ...(this.localUploads
+        ? [this.localUploads.removeAsset(id, row.contentKey).catch(() => undefined)]
+        : []),
+    ]);
   }
 
   /** 在项目/所有者范围内读取预览；新键缺失时只读回退旧 S3 键，存储错误不会触发回退。 */
@@ -2234,6 +2366,33 @@ export class PrismaAssetStore implements AssetStore {
     return rows.map(mapVersion);
   }
 
+  /** 批量校验资产权限并读取版本列表，避免多引用画布逐项 N+1 查库。 */
+  async listVersionsMany(
+    ids: readonly string[],
+    scope: AssetScope = {},
+  ): Promise<Map<string, AssetVersionRecord[]>> {
+    const validIds = uniquePostgresUuids(ids);
+    const result = new Map<string, AssetVersionRecord[]>();
+    if (validIds.length === 0) return result;
+    const authorizedAssets = await this.prisma.asset.findMany({
+      where: { id: { in: validIds }, ...this.scopeWhere(scope) },
+      select: { id: true },
+    });
+    if (authorizedAssets.length === 0) return result;
+    const authorizedIds = authorizedAssets.map((asset) => asset.id);
+    for (const assetId of authorizedIds) {
+      result.set(assetId, []);
+    }
+    const rows = await this.prisma.assetVersion.findMany({
+      where: { assetId: { in: authorizedIds } },
+      orderBy: [{ assetId: 'asc' }, { version: 'asc' }],
+    });
+    for (const row of rows) {
+      result.get(row.assetId)?.push(mapVersion(row));
+    }
+    return result;
+  }
+
   async getVersionContent(
     assetId: string,
     version: number,
@@ -2336,29 +2495,41 @@ export class PrismaAssetStore implements AssetStore {
   private async blobContentSource(
     key: string,
     expectedCachedSize?: number,
+    fallbackSignal?: AbortSignal,
   ): Promise<AssetContentSource | undefined> {
+    fallbackSignal?.throwIfAborted();
     if (expectedCachedSize !== undefined && this.resultMediaCache) {
       const cached = await this.resultMediaCache.contentSource(key, expectedCachedSize);
       if (cached) {
         return {
           sizeBytes: cached.sizeBytes,
           cached: true,
-          open: async (range) => {
-            const stream = await cached.open(range);
+          open: async (range, signal) => {
+            signal?.throwIfAborted();
+            const stream = await (signal ? cached.open(range, signal) : cached.open(range));
             if (stream) return stream;
-            const source = await this.blobContentSource(key);
-            return source?.sizeBytes === cached.sizeBytes ? source.open(range) : undefined;
+            const source = await this.blobContentSource(key, undefined, signal);
+            signal?.throwIfAborted();
+            if (source?.sizeBytes !== cached.sizeBytes) return undefined;
+            return signal ? source.open(range, signal) : source.open(range);
           },
         };
       }
     }
     if (this.blobStore.head && this.blobStore.open) {
-      const info = await this.blobStore.head(key);
+      const info = await (fallbackSignal
+        ? this.blobStore.head(key, fallbackSignal)
+        : this.blobStore.head(key));
       return info
         ? {
             sizeBytes: info.sizeBytes,
             ...(info.contentType ? { contentType: info.contentType } : {}),
-            open: async (range) => this.blobStore.open!(key, range, info.sizeBytes),
+            open: async (range, signal) => {
+              signal?.throwIfAborted();
+              return signal
+                ? this.blobStore.open!(key, range, info.sizeBytes, signal)
+                : this.blobStore.open!(key, range, info.sizeBytes);
+            },
           }
         : undefined;
     }
@@ -2366,8 +2537,10 @@ export class PrismaAssetStore implements AssetStore {
     if (content === undefined) return undefined;
     return {
       sizeBytes: content.byteLength,
-      open: async (range) =>
-        Readable.from([range ? content.subarray(range.start, range.end + 1) : content]),
+      open: async (range, signal) => {
+        signal?.throwIfAborted();
+        return Readable.from([range ? content.subarray(range.start, range.end + 1) : content]);
+      },
     };
   }
 
@@ -2858,6 +3031,19 @@ function validStorageContentType(value: string | undefined): string | undefined 
 function matchesStoredMimeType(actual: string | undefined, expected: string): boolean {
   const type = normalizedMimeType(expected);
   return type !== undefined && normalizedMimeType(actual) === type;
+}
+
+const POSTGRES_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function uniquePostgresUuids(ids: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const id of ids) {
+    if (!POSTGRES_UUID_PATTERN.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    result.push(id);
+  }
+  return result;
 }
 
 function isExpiredPrismaRow(

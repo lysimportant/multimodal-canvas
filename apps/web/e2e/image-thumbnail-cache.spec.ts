@@ -228,9 +228,26 @@ test.describe('新版缩略图缓存验收', () => {
   });
 
   test('Dialog解码3840且节点和Dialog下载原始bytes/hash/文件名', async ({ page, baseURL }, info) => {
-    const fixture = await installFixture(page, baseURL);
-    await openScenario(page);
+    const fixture = await installFixture(page, baseURL, { nativeDownloads: true });
+    await openScenario(page, fixture.pageOrigin);
     expect(requestSummary(fixture.requests).originalRequests).toBe(0);
+    expect(requestSummary(fixture.requests).signingRequests).toBe(0);
+    const id = assetId(17);
+    const downloadName = '图片 17.png';
+    const originalSize = { width: 3840, height: 2160 };
+    const downloadGrant = expect.objectContaining({
+      assetId: id,
+      version: 1,
+      path: `/v1/assets/${id}/access-url`,
+      cookie: true,
+      signed: false,
+      authorization: { version: 1, disposition: 'attachment', filename: downloadName },
+    });
+    const original = { assetId: id, version: 1, path: contentUrl(17) };
+    const nativeDownload = expect.objectContaining({ ...original, signed: true });
+    const directPreview = expect.objectContaining({ ...original, cookie: true, signed: false });
+    const grants = () => fixture.requests.filter((request) => request.kind === 'sign');
+    const originals = () => fixture.requests.filter((request) => request.kind === 'original');
     // 取画布中央的节点，避开左侧固定展开的项目资源栏。
     const node = page.locator('.react-flow__node[data-id="thumb-node-17"]');
     await node.click({ position: { x: 16, y: 16 } });
@@ -239,14 +256,11 @@ test.describe('新版缩略图缓存验收', () => {
     const nodeResult = await inspectDownload(
       await nodeDownload,
       fixture.images[0]!.original,
-      '图片 17.png',
+      downloadName,
+      originalSize,
     );
-    expect(
-      fixture.requests
-        .filter((request) => request.kind === 'original')
-        .map((request) => request.path),
-    ).toEqual([contentUrl(17)]);
-    expect(fixture.requests.filter((request) => request.kind === 'sign')).toHaveLength(0);
+    expect(grants()).toEqual([downloadGrant]);
+    expect(originals()).toEqual([nativeDownload]);
     await node.getByRole('button', { name: /^预览图片：/ }).click();
     const viewer = page
       .getByRole('dialog')
@@ -255,19 +269,19 @@ test.describe('新版缩略图缓存验收', () => {
     const image = viewer.locator('img').first();
     await expect.poll(async () => (await imageProbes(image))[0]!.width).toBe(3840);
     expect((await imageProbes(image))[0]!.height).toBe(2160);
-    // 同源固定版本的原图由受保护的内容接口直接读取，不重复申请签名。
-    expect(fixture.requests.filter((request) => request.kind === 'sign')).toHaveLength(0);
-    expect(fixture.requests.filter((request) => request.kind === 'original')).toEqual([
-      expect.objectContaining({ path: contentUrl(17), cookie: true }),
-      expect.objectContaining({ path: contentUrl(17), cookie: true }),
-    ]);
+    // 打开预览直接读取固定版本，不新增下载授权。
+    expect(grants()).toEqual([downloadGrant]);
+    expect(originals()).toEqual([nativeDownload, directPreview]);
     const dialogDownload = page.waitForEvent('download');
     await viewer.getByRole('button', { name: '下载原文件', exact: true }).click();
     const dialogResult = await inspectDownload(
       await dialogDownload,
       fixture.images[0]!.original,
-      '图片 17.png',
+      downloadName,
+      originalSize,
     );
+    expect(grants()).toEqual([downloadGrant, downloadGrant]);
+    expect(originals()).toEqual([nativeDownload, directPreview, nativeDownload]);
     await page.screenshot({ path: info.outputPath('dialog-original-3840.png') });
     const dialogProbe = await imageProbes(image);
     await viewer.getByRole('button', { name: '关闭预览', exact: true }).click();

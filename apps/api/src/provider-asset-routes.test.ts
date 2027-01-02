@@ -282,7 +282,7 @@ describe('Provider frozen asset access route', () => {
         headers: { range: 'bytes=2-5' },
       });
       expect(response.rawPayload).toEqual(Buffer.from('2345'));
-      expect(open).toHaveBeenCalledExactlyOnceWith({ start: 2, end: 5 });
+      expect(open).toHaveBeenCalledExactlyOnceWith({ start: 2, end: 5 }, expect.any(AbortSignal));
       expect(buffered).not.toHaveBeenCalled();
     } finally {
       await context.app.close();

@@ -315,14 +315,12 @@ describe('CanvasContextMenu', () => {
     expect(inputs.onRequestUpload).not.toHaveBeenCalled();
   });
 
-  it('空白画布短视频复刻使用原始画布坐标，选区菜单不提供该命令', async () => {
-    const user = userEvent.setup();
+  it('空白画布与选区菜单均不提供短视频复刻节点命令', () => {
     const onCreateVideoRecreation = vi.fn();
     const inputs = props({ onCreateVideoRecreation });
     render(<CanvasContextMenu {...inputs} />);
-    await user.click(screen.getByRole('menuitem', { name: '新建短视频复刻节点' }));
-    expect(onCreateVideoRecreation).toHaveBeenCalledExactlyOnceWith({ x: 200, y: 100 });
-    expect(inputs.onClose).toHaveBeenCalledExactlyOnceWith('action');
+    expect(screen.queryByRole('menuitem', { name: '新建短视频复刻节点' })).not.toBeInTheDocument();
+    expect(onCreateVideoRecreation).not.toHaveBeenCalled();
 
     cleanup();
     render(

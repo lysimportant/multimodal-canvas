@@ -1207,6 +1207,16 @@ describe('在提示词中直接 @ 资源', () => {
     await waitFor(() => expect(canvas.edges).toHaveLength(3));
     expect(canvas.nodes[2].data.promptDocument).toEqual(prompt);
     expect(canvas.edges[2].sourceNodeId).toBe(source.id);
+    expect(canvas.edges.slice(0, 2)).toEqual(
+      edges.map((edge, index) => ({
+        id: edge.id,
+        sourceNodeId: edge.source,
+        targetNodeId: edge.target,
+        sourceHandle: edge.sourceHandle,
+        targetHandle: edge.targetHandle,
+        order: index,
+      })),
+    );
   });
 
   it('选择生成结果按画布的 v1 复用，目录 v9 不能改变来源，同次重选不重复建线', async () => {
@@ -1235,6 +1245,53 @@ describe('在提示词中直接 @ 资源', () => {
     ]);
     await waitFor(() => expect(canvas.edges).toHaveLength(1));
     expect(canvas.nodes[2].data.promptDocument?.blocks).toHaveLength(2);
+  });
+
+  it('正文 @ 添加新版本时保留同图同版本分别占用的首尾两帧', async () => {
+    restoreLegacyCanvas();
+    canvas.edges = [];
+    const frames = (['firstFrame', 'lastFrame'] as const).map((role) => ({
+      id: `reference:frame:${role}:${image.id}:1`,
+      name: role === 'firstFrame' ? '首帧图' : '尾帧图',
+      assetId: image.id,
+      assetVersion: 1,
+      mediaType: 'image' as const,
+      attached: true,
+      role,
+    }));
+    canvas.nodes[2].data.resourceRefs = frames;
+    render(<App />);
+    await screen.findByRole('textbox', { name: '提示词' });
+    await waitFor(() => expect(view.canvas?.nodes[0].data.resultAsset?.version).toBe(1));
+    act(() =>
+      view.canvas!.onPromptDocumentChange!(prompt, 'video-target', {
+        mention: picked,
+        projectAsset: image,
+      }),
+    );
+    expect(view.canvas!.edges).toEqual([
+      expect.objectContaining({ target: 'video-target', targetHandle: 'input:referenceImage' }),
+    ]);
+    const refs = view.canvas!.nodes[2].data.resourceRefs!;
+    expect(refs.filter((ref) => ref.role === 'firstFrame' || ref.role === 'lastFrame')).toEqual(
+      frames,
+    );
+    expect(refs.filter((ref) => ref.assetVersion === 9)).toEqual([
+      expect.objectContaining({ assetId: image.id, assetVersion: 9, attached: true }),
+    ]);
+    const edgesAfter = structuredClone(view.canvas!.edges);
+    const sameFrame = { ...picked, mentionId: 'picked-frame', assetVersion: 1 };
+    const bothMentions = { ...prompt, blocks: [...prompt.blocks, sameFrame] };
+    act(() =>
+      view.canvas!.onPromptDocumentChange!(bothMentions, 'video-target', {
+        mention: sameFrame,
+        sourceNodeId: 'image-node-six',
+      }),
+    );
+    expect(view.canvas!.edges).toEqual(edgesAfter);
+    expect(view.canvas!.nodes[2].data.resourceRefs).toEqual(refs);
+    await waitFor(() => expect(canvas.nodes[2].data.promptDocument).toEqual(bothMentions));
+    expect(canvas.nodes[2].data.resourceRefs).toEqual(refs);
   });
 
   it('来源已换版本时只保留所选正文，不误接新版或留下孤立节点', async () => {
@@ -1337,9 +1394,23 @@ describe('上传资料独立保存', () => {
     act(() => view.canvas!.onResourceAttach!({ ...image, latestVersion: 1 }, 'video-target'));
     expect(view.canvas!.nodes).toEqual(before);
     expect(view.canvas!.edges).toEqual(edges);
-    expect(() => view.canvas!.onResourceAttach!(image, 'video-target')).not.toThrow();
-    expect(view.canvas!.nodes).toEqual(before);
+    expect(() => act(() => view.canvas!.onResourceAttach!(image, 'video-target'))).not.toThrow();
     expect(view.canvas!.edges).toEqual(edges);
+    const after = view.canvas!.nodes[2].data;
+    expect(view.canvas!.nodes).toEqual([
+      ...before.slice(0, 2),
+      { ...before[2], data: { ...before[2].data, resourceRefs: after.resourceRefs, stale: true } },
+    ]);
+    expect(after.videoMode).toBe(before[2].data.videoMode);
+    expect(after.promptDocument).toEqual(before[2].data.promptDocument);
+    expect(after.resourceRefs?.filter((ref) => ref.assetId === image.id)).toEqual([
+      expect.objectContaining({ assetVersion: 1 }),
+      expect.objectContaining({ assetVersion: 9, attached: true }),
+    ]);
+    expect(after.resourceRefs?.find((ref) => ref.assetVersion === 9)?.role).toBeUndefined();
+    act(() => view.canvas!.onResourceAttach!(image, 'video-target'));
+    expect(view.canvas!.nodes[2].data).toEqual(after);
+    await waitFor(() => expect(canvas.nodes[2].data.resourceRefs).toEqual(after.resourceRefs));
   });
 });
 

@@ -566,17 +566,6 @@ function canvasMenuItems(
   }
   return [
     creationGroup,
-    ...(selectedCount === undefined && props.onCreateVideoRecreation
-      ? [
-          menuItem(
-            'create-video-recreation',
-            Play,
-            '新建短视频复刻节点',
-            '在此处创建短视频复刻节点',
-            () => run(() => props.onCreateVideoRecreation!(position)),
-          ),
-        ]
-      : []),
     { type: 'divider' },
     menuItem('upload', Upload, '上传资源', '选择本地文件并加入项目资源', () =>
       run(props.onRequestUpload),

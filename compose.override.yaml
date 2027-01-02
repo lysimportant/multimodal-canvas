@@ -1,5 +1,9 @@
 services:
   worker:
+    environment:
+      RESULT_ASSET_ARCHIVE_DIR: /run/video-archive
+    volumes:
+      - worker_archive:/run/video-archive
     networks:
       - default
       - canvas-newapi-link
@@ -7,3 +11,6 @@ services:
 networks:
   canvas-newapi-link:
     external: true
+
+volumes:
+  worker_archive:

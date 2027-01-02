@@ -562,7 +562,20 @@ describe('connection drop create options', () => {
         node('source', 'image'),
         lastTarget,
       ]),
-    ).toBe(true);
+    ).toBe(false);
+    expect(
+      resolveCanvasConnectionTargetHandle({ ...connection, target: 'last' }, [
+        node('source', 'image'),
+        lastTarget,
+      ]),
+    ).toMatchObject({ targetHandle: 'input:firstFrame' });
+    expect(
+      resolveCanvasConnectionTargetHandle(
+        { ...connection, target: 'last' },
+        [node('source', 'image'), lastTarget],
+        [edge('first', 'last', 'input:firstFrame')],
+      ),
+    ).toMatchObject({ targetHandle: 'input:lastFrame' });
   });
 
   it('builds downstream and upstream connections from a drop-create request', () => {

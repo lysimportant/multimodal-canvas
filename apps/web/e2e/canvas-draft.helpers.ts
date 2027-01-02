@@ -66,12 +66,13 @@ export async function expectConflictBackup(page: Page, label: string) {
     .toBe(label);
 }
 
-/** 先卸载画布，避免 pagehide 再写回旧草稿；不刷新页面或清空缩略图缓存。 */
+/** 同页进入项目工作台，等画布卸载后再清理草稿。 */
 export async function leaveProjectAndClearDraft(page: Page) {
   await page.evaluate(() => {
-    history.pushState({}, '', '/');
+    history.pushState({}, '', '/workspace');
     window.dispatchEvent(new PopStateEvent('popstate'));
   });
+  await expect(page.getByRole('heading', { name: '项目工作台', exact: true })).toBeVisible();
   await expect(page.locator('.react-flow__node')).toHaveCount(0);
   await page.evaluate(fixtureDraft, { key: draftKey, action: 'clear' as const });
 }

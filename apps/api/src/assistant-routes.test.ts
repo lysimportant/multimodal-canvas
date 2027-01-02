@@ -223,6 +223,46 @@ function validBody(overrides: Record<string, unknown> = {}) {
 }
 
 describe('assistant-routes', () => {
+  it('keeps network settings account-scoped and rejects direct tools while disabled', async () => {
+    const f = await setupFixture();
+    const initial = await f.app.inject({
+      method: 'GET',
+      url: '/v1/assistant/network',
+      headers: f.sessionA.headers,
+    });
+    expect(initial.statusCode).toBe(200);
+    expect(initial.json()).toEqual({ enabled: false, revision: 0 });
+    const disabled = await f.app.inject({
+      method: 'POST',
+      url: '/v1/assistant/network/search',
+      headers: f.sessionA.headers,
+      payload: { query: 'hello' },
+    });
+    expect(disabled.statusCode).toBe(403);
+    expect(disabled.json()).toMatchObject({ code: 'network_disabled' });
+    const enabled = await f.app.inject({
+      method: 'PATCH',
+      url: '/v1/assistant/network',
+      headers: f.sessionA.headers,
+      payload: { enabled: true, expectedRevision: 0 },
+    });
+    expect(enabled.json()).toEqual({ enabled: true, revision: 1 });
+    const other = await f.app.inject({
+      method: 'GET',
+      url: '/v1/assistant/network',
+      headers: f.sessionB.headers,
+    });
+    expect(other.json()).toEqual({ enabled: false, revision: 0 });
+    const conflict = await f.app.inject({
+      method: 'PATCH',
+      url: '/v1/assistant/network',
+      headers: f.sessionA.headers,
+      payload: { enabled: false, expectedRevision: 0 },
+    });
+    expect(conflict.statusCode).toBe(409);
+    expect(conflict.json()).toMatchObject({ code: 'network_conflict' });
+  });
+
   it('stores the current account preamble across sessions, protects changes and keeps it out of ordinary settings', async () => {
     const f = await setupFixture();
     const url = '/v1/assistant/instructions';

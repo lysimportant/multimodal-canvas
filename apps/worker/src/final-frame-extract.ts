@@ -1,8 +1,8 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile as execFileCallback } from 'node:child_process';
 import { promisify } from 'node:util';
+import { resolveArchiveTempDirectory } from './archive-temp-directory.js';
 
 const execFile = promisify(execFileCallback);
 
@@ -16,6 +16,7 @@ export type FinalFrameExtractInput = {
   mimeType: string;
   binary: string;
   timeoutMs: number;
+  archiveDirectory?: string;
   runner?: (binary: string, args: string[], timeoutMs: number) => Promise<void>;
 };
 
@@ -32,7 +33,9 @@ export type FinalFrameExtractResult = {
 export async function extractLastDecodableFrame(
   input: FinalFrameExtractInput,
 ): Promise<FinalFrameExtractResult> {
-  const directory = await mkdtemp(join(tmpdir(), 'multimodal-canvas-final-frame-'));
+  const directory = await mkdtemp(
+    join(resolveArchiveTempDirectory(input.archiveDirectory), 'multimodal-canvas-final-frame-'),
+  );
   const ownedSource = join(directory, `input${extensionFor(input.mimeType)}`);
   const source = input.filePath ?? ownedSource;
   const output = join(directory, 'last.jpg');
@@ -48,15 +51,21 @@ export async function extractLastDecodableFrame(
             '-v',
             'error',
             '-nostdin',
+            '-filter_threads',
+            '1',
             '-protocol_whitelist',
             'file,pipe',
             '-sseof',
             `-${window}`,
+            '-threads',
+            '1',
             '-i',
             source,
             '-an',
             '-vf',
             'scale=640:-2',
+            '-threads',
+            '1',
             '-update',
             '1',
             '-q:v',

@@ -14,7 +14,6 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { Button, Dialog, DialogContent, DialogTitle, Input } from '@multimodal-canvas/ui';
 import type { MediaType, ModelSelection } from '@multimodal-canvas/domain';
-import { GENERATION_COUNT_MAX, isValidGenerationCount } from '@multimodal-canvas/domain';
 
 import {
   apiFetch,
@@ -34,10 +33,10 @@ import {
   useWorkspacePreferences,
   useCustomApiGroupsStore,
   getCustomApiVisibleForUsers,
+  parseGenerationCountPreference,
   setCustomApiVisibleForUsers,
 } from '../state/workspace-preferences';
 import { isImeKeyboardEvent } from '../ime';
-import { GenerationConcurrencySettings } from './GenerationConcurrencySettings';
 import { getDiskVideoCacheStats } from './video-disk-cache';
 import { clearVideoCache } from './video-replay';
 import { formatAssetFileSize } from './asset-file-size';
@@ -64,12 +63,10 @@ const MIN_PROVIDER_TIMEOUT_MS = 1_000;
 const MAX_PROVIDER_TIMEOUT_MS = 2_147_483_647;
 const mediaOrder: MediaType[] = ['text', 'image', 'audio', 'video'];
 
-type SettingsCategory =
-  'overview' | 'defaults' | 'generation' | 'appearance' | 'video-cache' | 'custom-api';
+type SettingsCategory = 'overview' | 'defaults' | 'appearance' | 'video-cache' | 'custom-api';
 const settingsCategories: Array<{ id: SettingsCategory; label: string }> = [
   { id: 'overview', label: 'New API 账号' },
   { id: 'defaults', label: '节点默认' },
-  { id: 'generation', label: '生成并发' },
   { id: 'appearance', label: '画布外观' },
   { id: 'video-cache', label: '视频缓存' },
   { id: 'custom-api', label: '自定义 API' },
@@ -757,10 +754,8 @@ export function SettingsPanel({
 
   const settingsContent = (
     <div className="settings-content">
-      {loading && category !== 'generation' && (
-        <p className="settings-status">正在加载 New API 账号与模型…</p>
-      )}
-      {(error || accountQuery.error) && category !== 'generation' && (
+      {loading && <p className="settings-status">正在加载 New API 账号与模型…</p>}
+      {(error || accountQuery.error) && (
         <Typography.Text type="danger" className="settings-field-error" role="alert">
           {error || accountQuery.error?.message}
         </Typography.Text>
@@ -932,13 +927,12 @@ export function SettingsPanel({
               <Input
                 type="number"
                 min="1"
-                max={GENERATION_COUNT_MAX}
                 value={generationCountDraft}
                 onChange={(event) => {
                   const value = event.target.value;
                   setGenerationCountDraft(value);
-                  const count = Number(value);
-                  if (isValidGenerationCount(count)) setDefaultGenerationCount(count);
+                  const count = parseGenerationCountPreference(value);
+                  if (count !== undefined) setDefaultGenerationCount(count);
                 }}
               />
             </label>
@@ -950,7 +944,6 @@ export function SettingsPanel({
           )}
         </section>
       )}
-      {category === 'generation' && <GenerationConcurrencySettings onNotice={onNotice} />}
       {category === 'video-cache' && <VideoCacheSettings />}
       {category === 'custom-api' && <CustomApiSection />}
       {!loading && category === 'appearance' && (
@@ -1134,7 +1127,7 @@ export function SettingsPanel({
         <Button type="button" variant="secondary" onClick={onClose} disabled={Boolean(busy)}>
           关闭
         </Button>
-        {category !== 'generation' && category !== 'video-cache' && (
+        {category !== 'video-cache' && (
           <Button type="button" onClick={() => void save()} disabled={Boolean(busy)}>
             {busy === 'save' && <LoaderCircle className="spin" size={15} />}
             {busy === 'save' ? '正在保存' : '保存'}

@@ -82,7 +82,7 @@ function connectedVideoCanvas(
 }
 
 /** 提供文字目标凭据、合成视频回执与可修改的归档历史。 */
-async function fixture(handle = 'input:content') {
+async function fixture(handle = 'input:content', targetMediaType: 'text' | 'video' = 'text') {
   const assetStore = new MemoryAssetStore();
   const projectStore = new MemoryProjectStore();
   const project = await projectStore.create({ name: '连线视频冻结' });
@@ -105,15 +105,15 @@ async function fixture(handle = 'input:content') {
   settingsStore.replaceModels(
     [
       {
-        id: 'text-multimodal-test',
-        name: 'Text',
-        mediaTypes: ['text'],
+        id: targetMediaType === 'text' ? 'text-multimodal-test' : 'seedance-video-test',
+        name: targetMediaType,
+        mediaTypes: [targetMediaType],
         refreshedAt: new Date().toISOString(),
       },
     ],
     credentialId,
   );
-  const canvas = connectedVideoCanvas('text', handle);
+  const canvas = connectedVideoCanvas(targetMediaType, handle);
   canvas.nodes[1]!.data.credentialId = credentialId;
   await projectStore.updateCanvas(project.id, canvas);
   const saved = (await projectStore.getCanvas(project.id))!;
@@ -151,8 +151,13 @@ async function fixture(handle = 'input:content') {
       createVideo: (options) => new NewApiVideoProvider({ ...options, fetchImpl }),
     },
   });
-  const runService = new MemoryRunService({ providerName: 'newapi', stepDelayMs: 1 });
-  vi.spyOn(runService, 'listByProject').mockImplementation(async () => structuredClone(history));
+  const runService = new MemoryRunService({
+    providerName: 'newapi',
+    stepDelayMs: targetMediaType === 'text' ? 1 : 60_000,
+  });
+  const listByProject = vi
+    .spyOn(runService, 'listByProject')
+    .mockImplementation(async () => structuredClone(history));
   const app = buildApp({
     logger: false,
     assetStore,
@@ -171,6 +176,7 @@ async function fixture(handle = 'input:content') {
     saved,
     history,
     runService,
+    listByProject,
     fetchImpl,
     videoBytes,
     laterBytes,
@@ -178,6 +184,119 @@ async function fixture(handle = 'input:content') {
 }
 
 describe('连线已有生成视频的运行边界', () => {
+  it('图片、文字和视频共用一次历史读取，新请求仍检查最新失败与原冻结版本', async () => {
+    const context = await fixture('input:content', 'video');
+    const canvas = structuredClone(context.saved);
+    for (const { mediaType, mimeType, targetHandle, label } of [
+      {
+        mediaType: 'image',
+        mimeType: 'image/png',
+        targetHandle: 'input:referenceImage',
+        label: '已有图片',
+      },
+      {
+        mediaType: 'text',
+        mimeType: 'text/plain',
+        targetHandle: 'input:prompt',
+        label: '已有文字',
+      },
+    ] as const) {
+      const id = `${mediaType}-source`;
+      const node = {
+        id,
+        type: mediaType,
+        position: { x: 0, y: 0 },
+        data: { label, mediaType, mode: 'generate' as const },
+      };
+      const asset = await context.assetStore.create({
+        projectId: context.project.id,
+        name: label,
+        mediaType,
+        mimeType,
+        content: Buffer.from(`${mediaType}-one`),
+      });
+      await context.assetStore.createVersion(asset.id, {
+        content: Buffer.from(`${mediaType}-two`),
+      });
+      canvas.nodes.push(node);
+      canvas.edges.push({
+        id: `${id}-consumer`,
+        sourceNodeId: id,
+        sourceHandle: `output:${mediaType}`,
+        targetNodeId: 'consumer-target',
+        targetHandle,
+        order: 0,
+      });
+      const sourceRun = context.history[0]!;
+      context.history.push({
+        ...sourceRun,
+        id: `previous-${id}-run`,
+        targetNodeId: id,
+        snapshot: createRunSnapshot(
+          context.project.id,
+          { revision: 0, nodes: [node], edges: [] },
+          id,
+        ),
+        result: {
+          ...sourceRun.result!,
+          targetNodeId: id,
+          mediaType,
+          asset: { assetId: asset.id, version: 1, mimeType },
+        },
+      });
+    }
+    await context.projectStore.updateCanvas(context.project.id, canvas);
+    const submit = () =>
+      context.app.inject({
+        method: 'POST',
+        url: '/v1/nodes/consumer-target/runs',
+        payload: { projectId: context.project.id },
+      });
+    const initial = await submit();
+    expect(initial.statusCode, initial.body).toBe(202);
+    expect(context.listByProject).toHaveBeenCalledExactlyOnceWith(context.project.id);
+    const initialRun = await context.runService.get(initial.json().run.id);
+    const frozenInputs = context.history.map(({ targetNodeId, result }) =>
+      expect.objectContaining({
+        nodeId: targetNodeId,
+        sourceAssetId: result!.asset!.assetId,
+        sourceAssetVersion: 1,
+      }),
+    );
+    expect(initialRun?.snapshot.inputs).toHaveLength(3);
+    expect(initialRun?.snapshot.inputs).toEqual(expect.arrayContaining(frozenInputs));
+
+    context.history.push({
+      ...context.history[0]!,
+      id: 'latest-video-failure',
+      status: 'failed',
+      result: undefined,
+      createdAt: '2026-10-25T00:00:00.000Z',
+      updatedAt: '2026-10-25T00:00:00.000Z',
+    });
+    const createRun = vi.spyOn(context.runService, 'create');
+    const second = await submit();
+    expect(second.statusCode, second.body).toBe(400);
+    expect(second.json().error).toContain('节点「已有视频」的最新生成未成功，旧输出已解绑');
+    expect(context.listByProject).toHaveBeenCalledTimes(2);
+    expect(createRun).not.toHaveBeenCalled();
+    expect((await context.runService.get(initialRun!.id))?.snapshot.inputs).toEqual(
+      initialRun?.snapshot.inputs,
+    );
+  });
+
+  it('没有相关连线时提交不读取项目运行历史', async () => {
+    const context = await fixture();
+    await context.projectStore.updateCanvas(context.project.id, { ...context.saved, edges: [] });
+    const response = await context.app.inject({
+      method: 'POST',
+      url: '/v1/nodes/consumer-target/runs',
+      payload: { projectId: context.project.id },
+    });
+    expect(response.statusCode, response.body).toBe(202);
+    expect(context.listByProject).not.toHaveBeenCalled();
+  });
+
   it('input:content 只请求一次文字模型，不重跑视频节点', async () => {
     const context = await fixture();
     const response = await context.app.inject({

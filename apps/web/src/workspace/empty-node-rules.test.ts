@@ -5,11 +5,14 @@ import {
   classifyEmptyPromptNodeForManualDelete,
   collectEmptyNodeCandidates,
   emptyNodeRetentionLabels,
+  findBlockingEmptyUpstreamNodes,
+  formatBlockingEmptyUpstreamMessage,
   hasPromptContent,
   hasRetainedResult,
   isActiveRunStatus,
   type EmptyNodeCandidateInput,
   type EmptyNodeRetentionReason,
+  type UpstreamEmptyNodeInput,
 } from './empty-node-rules';
 
 /** 构造提示词节点，默认是新建后未输入任何内容的空模板。 */
@@ -239,5 +242,130 @@ describe('collectEmptyNodeCandidates', () => {
       candidateIds: [],
       retained: [{ id: 'a', reason: 'has-prompt' }],
     });
+  });
+});
+
+function upstreamNode(
+  id: string,
+  data: Partial<UpstreamEmptyNodeInput['data']> = {},
+): UpstreamEmptyNodeInput {
+  return {
+    id,
+    data: { mediaType: 'video', mode: 'generate', label: id, ...data },
+  };
+}
+
+describe('findBlockingEmptyUpstreamNodes', () => {
+  it('拦截直接相连的未生成空上游节点（如视频生成节点 73 -> 68）', () => {
+    const empty73 = upstreamNode('node-73', { label: '视频生成节点 73' });
+    const target68 = upstreamNode('node-68', { label: '视频生成节点 68', prompt: '正常提示词' });
+    const found = findBlockingEmptyUpstreamNodes(
+      target68.id,
+      [empty73, target68],
+      [{ source: empty73.id, target: target68.id }],
+    );
+    expect(found).toEqual([empty73]);
+    expect(formatBlockingEmptyUpstreamMessage(found)).toBe(
+      '前面连着未生成的空节点「视频生成节点 73」（无提示词和素材），继续提交会先运行该空节点；请先删除前面的空节点或断开连线后再重试',
+    );
+  });
+
+  it('沿链路向上穿透空中间节点，找出源头空节点', () => {
+    const emptyA = upstreamNode('empty-a', { label: '空节点 A' });
+    const emptyB = upstreamNode('empty-b', { label: '空节点 B' });
+    const target = upstreamNode('target', { prompt: '目标' });
+    const found = findBlockingEmptyUpstreamNodes(
+      target.id,
+      [emptyA, emptyB, target],
+      [
+        { source: emptyA.id, target: emptyB.id },
+        { source: emptyB.id, target: target.id },
+      ],
+    );
+    expect(found.map((item) => item.id)).toEqual(['empty-a']);
+  });
+
+  it('不拦截非空未生成上游节点（prompt / promptDocument / 前缀 / 参考资源 / 图生图来源 / 复刻配置）', () => {
+    const target = upstreamNode('target', { prompt: '目标' });
+    const nodes = [
+      target,
+      upstreamNode('with-prompt', { prompt: '有文字' }),
+      upstreamNode('with-doc', {
+        promptDocument: promptDocument([{ type: 'text', text: '文档文字' }]),
+      }),
+      upstreamNode('with-prefix', { videoPromptPrefix: '风格前缀' }),
+      upstreamNode('with-suffix', { videoPromptSuffix: '结尾要求' }),
+      upstreamNode('with-ref', { resourceRefs: [{ id: 'r1', assetId: 'a1' }] }),
+      upstreamNode('with-edit', { imageEditSource: { sourceNodeId: 'n1', assetId: 'a1' } }),
+      upstreamNode('with-recreation', { videoRecreation: { source: { assetId: 'v1' } } }),
+    ];
+    const edges = nodes.slice(1).map((item) => ({ source: item.id, target: target.id }));
+    expect(findBlockingEmptyUpstreamNodes(target.id, nodes, edges)).toEqual([]);
+  });
+
+  it('已有产出的节点和来源节点不拦截且截断继续向上遍历', () => {
+    const emptyBehind = upstreamNode('empty-behind', { label: '更前面的空节点' });
+    const target = upstreamNode('target', { prompt: '目标' });
+    const readyNodes = [
+      upstreamNode('source', { mode: 'source' }),
+      upstreamNode('manual', { manualOutput: true }),
+      upstreamNode('asset', { assetId: 'asset-1' }),
+      upstreamNode('result', { resultAsset: { assetId: 'asset-2' } }),
+      upstreamNode('succeeded'),
+    ];
+    const edges = [
+      ...readyNodes.map((item) => ({ source: emptyBehind.id, target: item.id })),
+      ...readyNodes.map((item) => ({ source: item.id, target: target.id })),
+    ];
+    const found = findBlockingEmptyUpstreamNodes(
+      target.id,
+      [emptyBehind, target, ...readyNodes],
+      edges,
+      {
+        hasSucceededResult: (item) => item.id === 'succeeded',
+      },
+    );
+    expect(found).toEqual([]);
+  });
+
+  it('忽略已停用的空上游节点，也不误拦由源视频驱动的无提示词中间节点（如超分）', () => {
+    const disabledEmpty = upstreamNode('disabled', { enabled: false });
+    const sourceVideo = upstreamNode('source-video', { mode: 'source', assetId: 'vid-1' });
+    const upscaleNode = upstreamNode('upscale', { label: '视频超分节点' });
+    const target = upstreamNode('target', { prompt: '目标' });
+    const found = findBlockingEmptyUpstreamNodes(
+      target.id,
+      [disabledEmpty, sourceVideo, upscaleNode, target],
+      [
+        { source: disabledEmpty.id, target: target.id },
+        { source: sourceVideo.id, target: upscaleNode.id },
+        { source: upscaleNode.id, target: target.id },
+      ],
+    );
+    expect(found).toEqual([]);
+  });
+
+  it('格式化 1、2、4 个空节点的提示文案', () => {
+    expect(formatBlockingEmptyUpstreamMessage([upstreamNode('a', { label: '节点 A' })])).toBe(
+      '前面连着未生成的空节点「节点 A」（无提示词和素材），继续提交会先运行该空节点；请先删除前面的空节点或断开连线后再重试',
+    );
+    expect(
+      formatBlockingEmptyUpstreamMessage([
+        upstreamNode('a', { label: '节点 A' }),
+        upstreamNode('b', { label: ' ' }),
+      ]),
+    ).toBe(
+      '前面连着未生成的空节点「节点 A」「未命名节点」（无提示词和素材），继续提交会先运行这些空节点；请先删除前面的空节点或断开连线后再重试',
+    );
+    expect(
+      formatBlockingEmptyUpstreamMessage([
+        upstreamNode('a', { label: 'A' }),
+        upstreamNode('b', { label: 'B' }),
+        upstreamNode('c', { label: 'C' }),
+        upstreamNode('d', { label: 'D' }),
+      ]),
+    ).toBe(
+      '前面连着「A」「B」「C」等 4 个未生成的空节点（无提示词和素材），继续提交会先运行这些空节点；请先删除前面的空节点或断开连线后再重试',
+    );
   });
 });

@@ -6,6 +6,7 @@ import {
   CANVAS_ASSISTANT_MAX_HISTORY_MESSAGES,
   CANVAS_ASSISTANT_MAX_HISTORY_TOTAL_CHARS,
   CANVAS_ASSISTANT_READ_ONLY_TOOLS,
+  CANVAS_ASSISTANT_NETWORK_TOOLS,
   assistantTurnRequestFingerprintMaterial,
   assistantDirectorySchema,
   isAssistantDirectoryActionAllowed,
@@ -368,9 +369,23 @@ describe('canvas-assistant mode tool gating', () => {
     }
   });
 
+  it('only exposes network tools when the server enables networking', () => {
+    for (const tool of CANVAS_ASSISTANT_NETWORK_TOOLS) {
+      expect(isCanvasAssistantToolAllowed('agent', tool)).toBe(false);
+      expect(isCanvasAssistantToolAllowed('agent', tool, true)).toBe(true);
+      expect(isCanvasAssistantToolAllowed('ask', tool, true)).toBe(true);
+    }
+  });
+
   it('allows all declared tools in agent mode and rejects unknown tools', () => {
     for (const tool of CANVAS_ASSISTANT_ALL_TOOLS) {
-      expect(isCanvasAssistantToolAllowed('agent', tool)).toBe(true);
+      expect(
+        isCanvasAssistantToolAllowed(
+          'agent',
+          tool,
+          CANVAS_ASSISTANT_NETWORK_TOOLS.some((networkTool) => networkTool === tool),
+        ),
+      ).toBe(true);
     }
     expect(isCanvasAssistantToolAllowed('agent', 'http_fetch')).toBe(false);
     expect(isCanvasAssistantToolAllowed('agent', '__proto__')).toBe(false);

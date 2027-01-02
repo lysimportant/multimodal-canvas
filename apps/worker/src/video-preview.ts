@@ -1,8 +1,8 @@
 import { execFile as execFileCallback } from 'node:child_process';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { resolveArchiveTempDirectory } from './archive-temp-directory.js';
 
 const execFile = promisify(execFileCallback);
 const PREVIEW_MIME_TYPE = 'video/mp4' as const;
@@ -55,17 +55,20 @@ export class WorkerFfmpegVideoPreviewGenerator implements VideoPreviewGenerator 
   private readonly binary: string;
   private readonly timeoutMs: number;
   private readonly runner: VideoPreviewRunner;
+  private readonly archiveDirectory: string;
 
   constructor(
     options: {
       binary?: string;
       timeoutMs?: number;
       runner?: VideoPreviewRunner;
+      archiveDirectory?: string;
     } = {},
   ) {
     this.binary = options.binary ?? process.env.FFMPEG_PATH ?? 'ffmpeg';
     this.timeoutMs = positiveLimit(options.timeoutMs ?? PREVIEW_TIMEOUT_MS);
     this.runner = options.runner ?? runFfmpeg;
+    this.archiveDirectory = resolveArchiveTempDirectory(options.archiveDirectory);
   }
 
   async generate(input: VideoPreviewInput): Promise<GeneratedVideoPreview | undefined> {
@@ -73,7 +76,7 @@ export class WorkerFfmpegVideoPreviewGenerator implements VideoPreviewGenerator 
     previewInFlight = true;
     let directory: string | undefined;
     try {
-      directory = await mkdtemp(join(tmpdir(), 'multimodal-canvas-video-preview-'));
+      directory = await mkdtemp(join(this.archiveDirectory, 'multimodal-canvas-video-preview-'));
       const source = input.filePath ?? join(directory, 'source.bin');
       if (input.filePath) {
         const sourceStat = await stat(input.filePath);
@@ -94,8 +97,12 @@ export class WorkerFfmpegVideoPreviewGenerator implements VideoPreviewGenerator 
           '-v',
           'error',
           '-nostdin',
+          '-filter_threads',
+          '1',
           '-protocol_whitelist',
           'file,pipe',
+          '-threads',
+          '1',
           '-i',
           source,
           '-map',

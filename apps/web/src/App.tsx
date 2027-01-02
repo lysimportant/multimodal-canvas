@@ -12,6 +12,7 @@ import { AccountProvider } from './navigation/AccountMenu';
 import {
   appPaths,
   buildAuthPagePath,
+  markExplicitLogoutAutoRedirectPause,
   readAuthReturnPath,
   useAppNavigate,
   useAppRoute,
@@ -57,6 +58,7 @@ function AppContent() {
   const isPrivateRoute =
     route.id === 'studio' ||
     route.id === 'project' ||
+    route.id === 'agent' ||
     route.id === 'settings' ||
     route.id === 'logs' ||
     (route.id === 'management' && route.pathname !== '/admin');
@@ -239,6 +241,7 @@ function AppContent() {
       .finally(() => {
         const current = readAuthSession();
         if (current && current.user.id !== userId) return;
+        markExplicitLogoutAutoRedirectPause();
         queryClient.clear();
         setAuthSession(null);
         navigate(appPaths.home, { transition: false });
@@ -276,6 +279,7 @@ function AppContent() {
 
   const routeProps = {
     authUser: authSession?.user ?? null,
+    autoRedirectDisabled: authRestoreFailed,
     onRequestLogin: handleRequestLogin,
     onLoggedOut: handleLogout,
   };

@@ -34,11 +34,11 @@ export type AssistantRect = { x: number; y: number; width: number; height: numbe
 export type AssistantViewport = { width: number; height: number };
 
 export const ASSISTANT_BALL_SIZE = 48;
-export const ASSISTANT_CARD_DEFAULT = { width: 600, height: 760 } as const;
+export const ASSISTANT_CARD_DEFAULT = { width: 760, height: 760 } as const;
 export const ASSISTANT_WINDOW_DEFAULT = { width: 900, height: 760 } as const;
 export const ASSISTANT_SIDEBAR_MIN = 320;
-export const ASSISTANT_SIDEBAR_MAX = 640;
-export const ASSISTANT_SIDEBAR_DEFAULT = 400;
+export const ASSISTANT_SIDEBAR_MAX = 960;
+export const ASSISTANT_SIDEBAR_DEFAULT = 680;
 export const ASSISTANT_ZOOM_SAFE_AREA = { width: 220, height: 96 } as const;
 const VIEWPORT_MARGIN = 16;
 const BALL_CARD_GAP = 44;
@@ -49,6 +49,8 @@ const LOWER_RIGHT_FLOW_X_INSET = 14;
 const LOWER_RIGHT_FLOW_Y_INSET = 22;
 const DRAG_CLICK_THRESHOLD_PX = 5;
 const STORAGE_KEY = 'canvas-assistant-window-prefs-v1';
+const SIDEBAR_WIDTH_VERSION = 2;
+const MIN_LEGACY_SIDEBAR_WIDTH = 440;
 
 type ResizableMode = 'card' | 'window';
 type PanelSize = Pick<AssistantRect, 'width' | 'height'>;
@@ -87,6 +89,7 @@ type StoredPrefs = {
   cardSize?: PanelSize;
   windowRect?: AssistantRect;
   sidebarWidth?: number;
+  sidebarWidthVersion?: number;
 };
 
 function readStoredPrefs(): StoredPrefs {
@@ -106,6 +109,16 @@ function writeStoredPrefs(prefs: StoredPrefs): void {
   } catch {
     // 忽略浏览器禁用存储或配额异常
   }
+}
+
+function sidebarWidthFromPrefs({ sidebarWidth, sidebarWidthVersion }: StoredPrefs): number {
+  if (typeof sidebarWidth !== 'number' || !Number.isFinite(sidebarWidth)) {
+    return ASSISTANT_SIDEBAR_DEFAULT;
+  }
+  if (sidebarWidthVersion !== SIDEBAR_WIDTH_VERSION && sidebarWidth < MIN_LEGACY_SIDEBAR_WIDTH) {
+    return ASSISTANT_SIDEBAR_DEFAULT;
+  }
+  return sidebarWidth;
 }
 
 function currentViewport(): AssistantViewport {
@@ -451,6 +464,8 @@ export function resolveTitleBarDoubleClick(
 
 export type AssistantWindowShellProps = {
   isMobile?: boolean;
+  /** Render as an in-flow workspace instead of a floating canvas assistant. */
+  standalone?: boolean;
   title?: string;
   isStreaming?: boolean;
   hasUnreadCompletion?: boolean;
@@ -468,6 +483,7 @@ export type AssistantWindowShellProps = {
 /** 非模态画布助手窗口壳：桌面五态、手机三态、吸边悬浮球、缩放避让与键盘逐级返回。 */
 export function AssistantWindowShell({
   isMobile = false,
+  standalone = false,
   title = '画布助手',
   isStreaming = false,
   hasUnreadCompletion = false,
@@ -507,8 +523,8 @@ export function AssistantWindowShell({
       height: ASSISTANT_WINDOW_DEFAULT.height,
     },
   }));
-  const [preferredSidebarWidth, setSidebarWidth] = useState(
-    initialPrefs.sidebarWidth ?? ASSISTANT_SIDEBAR_DEFAULT,
+  const [preferredSidebarWidth, setSidebarWidth] = useState(() =>
+    sidebarWidthFromPrefs(initialPrefs),
   );
 
   const dragStateRef = useRef<PointerGesture | null>(null);
@@ -527,7 +543,7 @@ export function AssistantWindowShell({
     isCollapsed &&
     motion?.phase === 'close' &&
     isMobile === (motion.mode === 'half' || motion.mode === 'full');
-  const stateAttr = retracting ? motion.mode : mode;
+  const stateAttr = standalone ? 'maximized' : retracting ? motion.mode : mode;
   const floatingMode = stateAttr === 'card' || stateAttr === 'window' ? stateAttr : null;
   const floatingRect = floatingMode === 'card' ? activeCardRect : windowRect;
   const displayedBall = floatingMode
@@ -788,7 +804,8 @@ export function AssistantWindowShell({
       if (target.kind === 'sidebar') {
         const width = clampSidebarWidth(target.width - offset.x, viewport.width);
         setSidebarWidth(width);
-        if (done) rememberGeometry({ sidebarWidth: width });
+        if (done)
+          rememberGeometry({ sidebarWidth: width, sidebarWidthVersion: SIDEBAR_WIDTH_VERSION });
         return;
       }
       applyFloatingGesture(target, offset, done);
@@ -866,7 +883,7 @@ export function AssistantWindowShell({
     if (next) changeMode(next);
   };
 
-  const showBall = isCollapsed || Boolean(floatingMode);
+  const showBall = !standalone && (isCollapsed || Boolean(floatingMode));
 
   const activeStyle: CSSProperties | undefined = floatingMode
     ? ({
@@ -963,7 +980,7 @@ export function AssistantWindowShell({
       {stateAttr !== 'ball' ? (
         <section
           ref={panelRef}
-          className={`canvas-assistant-panel is-${stateAttr}${isMobile ? ' is-mobile' : ''}${dropActive ? ' is-drop-active' : ''}${retracting ? ' is-retracting' : motion?.phase === 'open' ? ' is-emerging' : ''}`}
+          className={`canvas-assistant-panel is-${stateAttr}${standalone ? ' is-standalone' : ''}${isMobile ? ' is-mobile' : ''}${dropActive ? ' is-drop-active' : ''}${retracting ? ' is-retracting' : motion?.phase === 'open' ? ' is-emerging' : ''}`}
           style={activeStyle}
           aria-label={title}
           data-assistant-state={stateAttr}

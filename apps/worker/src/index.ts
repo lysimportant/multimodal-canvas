@@ -1,8 +1,8 @@
-import { Job, Queue, UnrecoverableError, Worker, type ConnectionOptions } from 'bullmq';
+import { Job, Queue, UnrecoverableError, type ConnectionOptions } from 'bullmq';
 import { PrismaExecutionService } from '@multimodal-canvas/execution';
 import { randomUUID } from 'node:crypto';
 
-import { startWorkerConcurrencySync } from './generation-concurrency';
+import { prepareRunQueue, RunWorker } from './generation-concurrency';
 import {
   createCredentialEncryptionKeyringFromEnvironment,
   type CredentialEncryptionKeyring,
@@ -71,29 +71,22 @@ import {
   type Observability,
   type ObservabilitySpan,
 } from '@multimodal-canvas/observability';
-import { createWorkerPersistenceFromEnvironment, databaseRunId } from './prisma-persistence';
-import {
-  createResultAssetArchiverFromEnvironment,
-  describeArchiveFailureStage,
-  ResultUrlUnavailableError,
-} from './result-archiver';
+import { databaseRunId, type WorkerPrismaRunPersistence } from './prisma-persistence';
+import { createWorkerProcessResources } from './process-resources';
+import { describeArchiveFailureStage, ResultUrlUnavailableError } from './result-archiver';
 import { createInternalNewApiFetch, parseTrustedNewApiInternalOrigin } from './internal-newapi-url';
 import { mergeNodeTimings } from './node-timings';
-import {
-  createAssetReferenceResolverFromEnvironment,
-  type AssetReferenceResolver,
-} from './asset-reference-resolver';
+import type { AssetReferenceResolver } from './asset-reference-resolver';
 import {
   normalizeProviderOutput,
   providerOutputToArchiveInput,
   type ProviderOutput,
   type ResultAssetArchiveInput,
 } from './result-output';
-import { resolveWorkerConcurrency, shouldStartWorkerProcess } from './startup-config';
+import { shouldStartWorkerProcess } from './startup-config';
 import { PrismaWorkerExecutionAuthorization } from './execution-authorization';
 import { createMockWorkerOutput } from './mock-output';
-import { acquireVideoUpscaleUpload } from './video-upscale-upload-limit';
-import { VideoUpscaleTemporaryFiles } from './video-upscale-temporary-files';
+import { createVideoUpscaleUpload } from './video-upscale-upload';
 import {
   cachedWorkflowResult,
   assertWorkflowModelAliases,
@@ -175,6 +168,11 @@ export type WorkerProviderCredentials = {
  * dependency and can still run in tests or local development.
  */
 export type RunPersistence = {
+  /** 同轮批量读取持久化的强行中断和取消标记。旧适配器可继续分别实现下面两个方法。 */
+  getRunControlState?(
+    runId: string,
+    retrieveOnly?: boolean,
+  ): Promise<{ forceInterrupted: boolean; cancelRequested: boolean; hasOutbox: boolean }>;
   /** 查询持久取消意图；只读恢复需核对 outbox，不能把历史取消终态当作新取消。 */
   isCancellationRequested?(runId: string, retrieveOnly?: boolean): Promise<boolean>;
   /** 查询是否已被用户手动强行中断；只读恢复期间返回 false，允许继续查询原上游任务。 */
@@ -435,15 +433,14 @@ function snapshotForProvider(snapshot: RunSnapshot, provider: string): RunSnapsh
 }
 
 /**
- * 创建处理独立 Run 的有界并发 Worker；单 Run DAG、发送授权和请求边界保持不变。
+ * 创建处理独立 Run 的 Worker。领取下一项不依赖上一项的生成结果。
  * @param options 队列连接与按 Run 隔离的执行、持久化适配器。
  * @returns 同一命名空间的队列与 Worker；调用方负责关闭资源。
- * @throws StartupConfigurationError WORKER_CONCURRENCY 非法时在连接 Redis 前失败。
  */
 export function createRunWorker(options: {
   connection: ConnectionOptions;
   queueName?: string;
-  /** 进程入口先加载全局并发再显式 run；默认保留测试及嵌入调用的自动启动。 */
+  /** 进程入口清理遗留队列限制后显式启动，嵌入调用默认自动启动。 */
   autorun?: boolean;
   stepDelayMs?: number;
   cancellationPollMs?: number;
@@ -466,7 +463,6 @@ export function createRunWorker(options: {
   logger?: WorkerLogger;
   observability?: Observability;
 }) {
-  const concurrency = resolveWorkerConcurrency();
   const name = options.queueName ?? queueName;
   const queue = new Queue<RunJobData>(name, { connection: options.connection });
   const resultStagingStore =
@@ -555,8 +551,10 @@ export function createRunWorker(options: {
     throw new Error('New API worker requires persistent account credential references');
   };
   const stepDelayMs = options.stepDelayMs ?? 20;
-  const cancellationPollMs = positiveCancellationPollMs(options.cancellationPollMs ?? 100);
-  const worker = new Worker<RunJobData, RunJobResult>(
+  const monitorCancellation = createCancellationMonitor(
+    positiveCancellationPollMs(options.cancellationPollMs ?? 100),
+  );
+  const worker = new RunWorker<RunJobData, RunJobResult>(
     name,
     async (job) => {
       const initialData = runJobDataSchema.parse(job.data);
@@ -578,29 +576,39 @@ export function createRunWorker(options: {
       /** Image2Pro POST 开始后先等任务 ID 持久化，再允许协作取消中断轮询。 */
       let image2proSubmissionProtected = false;
       /** 取消一经观察永久生效，后续 Worker 状态写入不能抹去该意图。 */
-      const cancellationRequested = async () => {
+      const cancellationRequested = async (periodic = false) => {
         if (forceInterruptedObserved) return true;
-        if (!retrieveOnlyObserved && options.persistence?.isForceInterrupted) {
-          const forceInterrupted = await options.persistence.isForceInterrupted(
-            initialData.runId,
-            retrieveOnlyObserved,
-          );
-          if (forceInterrupted) {
-            forceInterruptedObserved = true;
-            return true;
-          }
+        if (retrieveOnlyObserved && (videoSubmissionProtected || image2proSubmissionProtected))
+          return false;
+        const control = await options.persistence?.getRunControlState?.(
+          initialData.runId,
+          retrieveOnlyObserved,
+        );
+        const forceInterrupted =
+          !retrieveOnlyObserved &&
+          (control?.forceInterrupted ??
+            (await options.persistence?.isForceInterrupted?.(initialData.runId, false)));
+        if (forceInterrupted || forceInterruptedObserved) {
+          forceInterruptedObserved = true;
+          return true;
         }
         if (videoSubmissionProtected || image2proSubmissionProtected) return false;
         if (!durableCancellationRequested) {
           const persistedCancellation =
+            control?.cancelRequested ??
             (await options.persistence?.isCancellationRequested?.(
               initialData.runId,
               retrieveOnlyObserved,
-            )) ?? false;
+            )) ??
+            false;
           if (videoSubmissionProtected || image2proSubmissionProtected) return false;
-          durableCancellationRequested = persistedCancellation;
+          durableCancellationRequested ||= persistedCancellation;
         }
         if (durableCancellationRequested) return !videoSubmissionProtected;
+        // 持久授权的取消先原子写入 Run 和 outbox。等待上游时不用每轮从 Redis
+        // 重读整份 Job。发送前、阶段切换、历史无 outbox 的任务仍核对队列。
+        if (periodic && runExecution && control?.hasOutbox && !job.data.cancelRequested)
+          return false;
         const queuedCancellation = await isCancellationRequested(queue, job.id);
         return videoSubmissionProtected || image2proSubmissionProtected
           ? false
@@ -1740,10 +1748,7 @@ export function createRunWorker(options: {
       }
 
       const executionData = readJobData();
-      const cancellationMonitor = startCancellationMonitor(
-        cancellationRequested,
-        cancellationPollMs,
-      );
+      const cancellationMonitor = monitorCancellation(() => cancellationRequested(true));
       const cancellationSignal = cancellationMonitor.controller.signal;
       let releaseActiveUpscaleUpload: (() => Promise<void>) | undefined;
       let activeProviderJob: ProviderJob | undefined;
@@ -1940,35 +1945,19 @@ export function createRunWorker(options: {
             canResumeImage2proProviderJob(existingNodeProviderJob, retrieveOnlyObserved);
           const resumeSubmittedTask = resumeSubmittedVideo || resumeSubmittedImage2pro;
           const requestAssetResolver = resumeSubmittedTask ? undefined : assetResolver;
-          const upscaleFiles =
+          const upload =
             !stagedResult &&
             !resumeSubmittedTask &&
             currentData.provider === 'newapi' &&
             !isGlobalStoreNode(executionSnapshot, node.id) &&
             node.data.mediaType === 'video' &&
             isVideoUpscaleModel(nodeSnapshot.modelAlias)
-              ? new Map<string, Blob>()
-              : undefined;
-          const temporaryFiles = upscaleFiles
-            ? new VideoUpscaleTemporaryFiles(
-                process.env.VIDEO_UPSCALE_TEMP_DIR?.trim() || undefined,
-              )
-            : undefined;
-          if (upscaleFiles && temporaryFiles) {
-            const release = await acquireVideoUpscaleUpload(cancellationSignal);
-            let cleanup: Promise<void> | undefined;
-            releaseActiveUpscaleUpload = () => {
-              upscaleFiles.clear();
-              cleanup ??= temporaryFiles
-                .close()
-                .catch(() => {
+              ? createVideoUpscaleUpload(cancellationSignal, () => {
                   runLogger.warn({ workflowNodeId: node.id }, '视频超分临时文件清理失败');
                 })
-                .finally(release);
-              return cleanup;
-            };
-            cancellationSignal.throwIfAborted();
-          }
+              : undefined;
+          const upscaleFiles = upload?.files;
+          releaseActiveUpscaleUpload = upload?.close;
           const releaseNodeUpscaleUpload = releaseActiveUpscaleUpload;
           const versionedNodeSnapshot = assetResolver
             ? withWorkflowAssetVersions(nodeSnapshot, currentWorkflowState)
@@ -1981,7 +1970,7 @@ export function createRunWorker(options: {
                       userId: currentData.userId,
                       upscaleFiles,
                       signal: cancellationSignal,
-                      temporaryFiles,
+                      temporaryFiles: upload?.temporaryFiles,
                     }
                   : currentData.userId
                     ? { userId: currentData.userId }
@@ -2941,7 +2930,10 @@ export function createRunWorker(options: {
         if (forceInterruptedObserved) {
           const forceError =
             '已手动强行中断；上游任务不会被取消或自动退款，若上游后续完成可点击「获取资源」找回';
-          runLogger.info({ status: 'failed' }, 'worker exited cleanly after manual force interrupt');
+          runLogger.info(
+            { status: 'failed' },
+            'worker exited cleanly after manual force interrupt',
+          );
           finishRunSpan('error', 'failed');
           throw rawError instanceof UnrecoverableError
             ? rawError
@@ -3240,7 +3232,6 @@ export function createRunWorker(options: {
     },
     {
       connection: options.connection,
-      concurrency,
       drainDelay: 1,
       autorun: options.autorun ?? true,
     },
@@ -3750,34 +3741,43 @@ function workerCancellationError(): Error {
   return error;
 }
 
-function startCancellationMonitor(
-  isRequested: () => Promise<boolean>,
-  pollMs: number,
-): WorkerCancellationMonitor {
-  const controller = new AbortController();
-  let stopped = false;
-  let checkInFlight = false;
-  const check = async () => {
-    if (stopped || controller.signal.aborted || checkInFlight) return;
-    checkInFlight = true;
-    try {
-      const requested = await isRequested();
-      if (!stopped && requested) controller.abort();
-    } catch {
-      // A transient queue read failure must not turn into an implicit cancel.
-    } finally {
-      checkInFlight = false;
+/** 同一 Worker 的在途任务共用时钟，持久层可合并同轮读取。每份任务独立取消和清理。 */
+function createCancellationMonitor(pollMs: number) {
+  const checks = new Set<() => void>();
+  let timer: ReturnType<typeof setInterval> | undefined;
+  return (isRequested: () => Promise<boolean>): WorkerCancellationMonitor => {
+    const controller = new AbortController();
+    let checkInFlight = false;
+    const check = async () => {
+      if (controller.signal.aborted || checkInFlight) return;
+      checkInFlight = true;
+      try {
+        const requested = await isRequested();
+        if (checks.has(check) && requested) controller.abort();
+      } catch {
+        // A transient queue read failure must not turn into an implicit cancel.
+      } finally {
+        checkInFlight = false;
+      }
+    };
+    checks.add(check);
+    if (!timer) {
+      timer = setInterval(() => {
+        for (const runCheck of checks) runCheck();
+      }, pollMs);
+      timer.unref?.();
     }
-  };
-  const timer = setInterval(() => void check(), pollMs);
-  timer.unref?.();
-  void check();
-  return {
-    controller,
-    stop: () => {
-      stopped = true;
-      clearInterval(timer);
-    },
+    void check();
+    return {
+      controller,
+      stop: () => {
+        checks.delete(check);
+        if (!checks.size) {
+          clearInterval(timer);
+          timer = undefined;
+        }
+      },
+    };
   };
 }
 
@@ -4044,24 +4044,25 @@ if (shouldStartWorkerProcess()) {
   const connection = redisConnectionFromUrl(process.env.REDIS_URL ?? 'redis://localhost:6379');
   const configuredQueueName = process.env.RUN_QUEUE_NAME?.trim();
   const processLogger = createWorkerLogger();
-  const processPersistence = createProcessPersistence();
-  const processArchiver = createResultAssetArchiverFromEnvironment();
-  const processAssetReferences =
-    process.env.WORKER_PROVIDER === 'newapi' ? createAssetReferenceResolverFromEnvironment() : {};
+  const resources = createWorkerProcessResources();
+  const { archiver, references } = resources;
   const { queue, worker } = createRunWorker({
     connection,
     autorun: false,
     ...(configuredQueueName ? { queueName: configuredQueueName } : {}),
     providerName: process.env.WORKER_PROVIDER === 'mock' ? 'mock' : 'newapi',
     logger: processLogger,
-    ...processPersistence,
+    ...createProcessPersistence(resources.persistence),
     ...(process.env.DATABASE_URL && process.env.WORKER_PROVIDER !== 'mock'
       ? { resultStagingKeyring: createCredentialEncryptionKeyringFromEnvironment() }
       : {}),
-    ...(processArchiver.resultArchiver ? { resultArchiver: processArchiver.resultArchiver } : {}),
-    ...(processAssetReferences.assetReferenceResolver
-      ? { assetReferenceResolver: processAssetReferences.assetReferenceResolver }
+    ...(archiver.resultArchiver ? { resultArchiver: archiver.resultArchiver } : {}),
+    ...(references.assetReferenceResolver
+      ? { assetReferenceResolver: references.assetReferenceResolver }
       : {}),
+  });
+  queue.on('error', (error) => {
+    processLogger.error(serializeWorkerError(error), 'run queue connection failed');
   });
   worker.on('error', (error) => {
     processLogger.error(serializeWorkerError(error), 'worker connection failed');
@@ -4073,37 +4074,29 @@ if (shouldStartWorkerProcess()) {
     );
   });
   let shuttingDown = false;
+  let started = false;
   const shutdown = async (signal: string, exitCode = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
     processLogger.info({ signal }, 'worker shutting down');
-    await worker.close();
-    await queue.close();
-    const resourceClosers = [
-      processPersistence.close,
-      processArchiver.close,
-      processAssetReferences.close,
-    ].filter((close): close is () => Promise<void> => close !== undefined);
-    const closeResults = await Promise.allSettled(resourceClosers.map((close) => close()));
-    const closeFailures = closeResults.filter(
-      (result): result is PromiseRejectedResult => result.status === 'rejected',
-    );
-    for (const failure of closeFailures) {
-      processLogger.error(serializeWorkerError(failure.reason), 'worker resource shutdown failed');
+    for (const close of [() => worker.close(!started), () => queue.close(), resources.close]) {
+      try {
+        await close();
+      } catch (error) {
+        exitCode = 1;
+        for (const failure of error instanceof AggregateError ? error.errors : [error]) {
+          processLogger.error(serializeWorkerError(failure), 'worker resource shutdown failed');
+        }
+      }
     }
-    process.exit(closeFailures.length > 0 ? 1 : exitCode);
+    process.exit(exitCode);
   };
   process.once('SIGINT', () => void shutdown('SIGINT'));
   process.once('SIGTERM', () => void shutdown('SIGTERM'));
   try {
-    await startWorkerConcurrencySync({
-      queue,
-      worker,
-      initialConcurrency: resolveWorkerConcurrency(),
-      onError: (error) =>
-        processLogger.error(serializeWorkerError(error), 'worker concurrency sync failed'),
-    });
+    await prepareRunQueue(queue, worker);
     if (!shuttingDown) {
+      started = true;
       processLogger.info({ worker: workerName }, 'worker ready');
       void worker.run().catch((error: unknown) => {
         processLogger.error(serializeWorkerError(error), 'worker processing failed');
@@ -4111,7 +4104,7 @@ if (shouldStartWorkerProcess()) {
       });
     }
   } catch (error) {
-    processLogger.error(serializeWorkerError(error), 'worker concurrency startup failed');
+    processLogger.error(serializeWorkerError(error), 'run queue startup failed');
     await shutdown('startup_failure', 1);
   }
 }
@@ -4120,14 +4113,12 @@ if (shouldStartWorkerProcess()) {
  * The worker owns its Prisma client in production. Keep the adapter optional
  * so Mock/local development still works without DATABASE_URL.
  */
-function createProcessPersistence(): {
+function createProcessPersistence(persistence: WorkerPrismaRunPersistence | undefined): {
   persistence?: RunPersistence;
   execution?: WorkerExecutionAuthorization;
   resolveDatabaseRunId?: DatabaseRunIdResolver;
   onPersistenceError?: (error: unknown) => never;
-  close?: () => Promise<void>;
 } {
-  const persistence = createWorkerPersistenceFromEnvironment();
   if (!persistence) return {};
   return {
     persistence,
@@ -4141,7 +4132,6 @@ function createProcessPersistence(): {
     onPersistenceError: (error) => {
       throw error;
     },
-    close: () => persistence.close?.() ?? Promise.resolve(),
   };
 }
 

@@ -9,9 +9,9 @@
 }
 
 .node-quick-editor .node-quick-editor-prompt :is(textarea, .resource-mention-input) {
-  height: 250px;
-  max-height: 250px;
-  min-height: 250px;
+  height: 150px;
+  max-height: 150px;
+  min-height: 150px;
   overflow-y: auto;
   resize: none;
 }

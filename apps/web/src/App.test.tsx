@@ -54,6 +54,11 @@ vi.mock('./workspace/ResourcePanel', () => ({
         <Button type="button" onClick={props.onToggleCollapsed}>
           切换测试资源栏
         </Button>
+        {props.onOpenAssetLibrary ? (
+          <Button type="button" onClick={props.onOpenAssetLibrary}>
+            素材库
+          </Button>
+        ) : null}
         {props.assets.map((asset) => (
           <Button type="button" key={asset.id} onClick={() => props.onRenameAsset(asset)}>
             重命名 {asset.name}
@@ -1164,6 +1169,429 @@ describe('App 失败节点的真实请求说明', () => {
       ).toBe(true),
     );
     expect(screen.queryByRole('dialog', { name: '生成提示词' })).not.toBeInTheDocument();
+  });
+});
+
+describe('App 画布坐标保存', () => {
+  const canvasPath = `/v1/projects/${project.id}/canvas`;
+  const positionsPath = `${canvasPath}/positions`;
+  const draftKey = `multimodal-canvas:canvas:${session.user.id}:${project.id}`;
+  type PositionPayload = { revision: number; positions: { id: string; x: number; y: number }[] };
+
+  function mockPositionApi(
+    onPatch: (payload: PositionPayload) => Response | Promise<Response>,
+    capability?: string,
+  ) {
+    const api = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith(positionsPath) && init?.method === 'PATCH')
+        return onPatch(JSON.parse(String(init.body)));
+      const response = await api(input, init);
+      if (String(input).endsWith(canvasPath) && !init?.method && capability !== undefined)
+        response.headers.set('x-canvas-positions', capability);
+      return response;
+    });
+  }
+
+  function commitPositions({ revision, positions }: PositionPayload) {
+    expect(revision).toBe(canvas.revision);
+    const positionsById = new Map(positions.map(({ id, x, y }) => [id, { x, y }]));
+    canvas = {
+      ...canvas,
+      revision: revision + 1,
+      nodes: canvas.nodes.map((node) => {
+        const position = positionsById.get(node.id);
+        return position ? { ...node, position } : node;
+      }),
+    };
+    return json({ revision: canvas.revision, updatedCount: positions.length });
+  }
+
+  function canvasWrites(path: string) {
+    return fetchMock.mock.calls.filter(
+      ([input, init]) => String(input).endsWith(path) && init?.method === 'PATCH',
+    );
+  }
+
+  function canvasReads() {
+    return fetchMock.mock.calls.filter(
+      ([input, init]) =>
+        String(input).endsWith(canvasPath) && (!init?.method || init.method === 'GET'),
+    );
+  }
+
+  function capturePositionEvents() {
+    let emit: Parameters<typeof auth.openAuthEventStream>[1];
+    vi.mocked(auth.openAuthEventStream).mockImplementation(async (_url, onEvent) => {
+      emit = onEvent;
+    });
+    return (revision: number) =>
+      act(() => emit('canvas.updated', JSON.stringify({ projectId: project.id, revision })));
+  }
+
+  function moveNode(x: number, y: number) {
+    act(() =>
+      view.canvas!.onNodesChange([
+        { type: 'position', id: 'empty-one', position: { x, y }, dragging: false },
+      ]),
+    );
+  }
+
+  function save() {
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+  }
+
+  it('首次加载支持坐标补丁，在途新编辑随后按新修订串行发送', async () => {
+    const first = pendingResponse();
+    const onPatch = vi
+      .fn<(payload: PositionPayload) => Response | Promise<Response>>(commitPositions)
+      .mockImplementationOnce(() => first.promise);
+    mockPositionApi(onPatch, '1');
+    await renderCanvas();
+
+    moveNode(401, 402);
+    save();
+    await waitFor(() => expect(onPatch).toHaveBeenCalledTimes(1));
+    expect(onPatch.mock.calls[0]![0]).toEqual({
+      revision: 1,
+      positions: [{ id: 'empty-one', x: 401, y: 402 }],
+    });
+    expect(new Headers(canvasWrites(positionsPath)[0]![1]?.headers).has('content-encoding')).toBe(
+      false,
+    );
+    moveNode(701, 702);
+    save();
+    expect(onPatch).toHaveBeenCalledTimes(1);
+
+    await act(async () => first.resolve(commitPositions(onPatch.mock.calls[0]![0])));
+    await waitFor(() => expect(onPatch).toHaveBeenCalledTimes(2));
+    expect(onPatch.mock.calls[1]![0]).toEqual({
+      revision: 2,
+      positions: [{ id: 'empty-one', x: 701, y: 702 }],
+    });
+    await screen.findByRole('status', { name: '已保存到项目' });
+    expect(canvasWrites(canvasPath)).toHaveLength(0);
+    expect(JSON.parse(localStorage.getItem(draftKey)!)).toMatchObject({ revision: 3 });
+  });
+
+  it('坐标保存的同修订 SSE先于回执到达时省去整图读取', async () => {
+    const emit = capturePositionEvents();
+    const first = pendingResponse();
+    const onPatch = vi.fn((_patch: PositionPayload) => first.promise);
+    mockPositionApi(onPatch, '1');
+    await renderCanvas();
+    const initialReads = canvasReads().length;
+    moveNode(403, 404);
+    save();
+    await waitFor(() => expect(onPatch).toHaveBeenCalledTimes(1));
+    const receipt = commitPositions(onPatch.mock.calls[0]![0]);
+    emit(2);
+    expect(canvasReads()).toHaveLength(initialReads);
+    await act(async () => first.resolve(receipt));
+    await screen.findByRole('status', { name: '已保存到项目' });
+    expect(canvasReads()).toHaveLength(initialReads);
+  });
+
+  it('坐标保存失败后补读先到的 SSE 修订并备份本地更改', async () => {
+    const emit = capturePositionEvents();
+    const first = pendingResponse();
+    const onPatch = vi.fn(() => first.promise);
+    mockPositionApi(onPatch, '1');
+    await renderCanvas();
+    const initialReads = canvasReads().length;
+    moveNode(403, 404);
+    save();
+    await waitFor(() => expect(onPatch).toHaveBeenCalledTimes(1));
+    canvas = {
+      ...canvas,
+      revision: 2,
+      nodes: [{ ...canvas.nodes[0]!, position: { x: 503, y: 504 } }, canvas.nodes[1]!],
+    };
+    emit(2);
+    expect(canvasReads()).toHaveLength(initialReads);
+    await act(async () => first.resolve(json({ error: '坐标保存被拒绝' }, 400)));
+    await screen.findByRole('status', { name: '已同步外部更新' });
+    expect(canvasReads()).toHaveLength(initialReads + 1);
+    expect(view.canvas!.nodes[0]!.position).toEqual({ x: 503, y: 504 });
+    const backupKey = localStorage.getItem(`${draftKey}:conflict-backup`)!;
+    expect(JSON.parse(localStorage.getItem(backupKey)!).nodes[0].position).toEqual({
+      x: 403,
+      y: 404,
+    });
+    expect(canvasWrites(positionsPath)).toHaveLength(1);
+    expect(canvasWrites(canvasPath)).toHaveLength(0);
+  });
+
+  it('坐标回执在途时同步更高 SSE 修订并保留本页已保存坐标', async () => {
+    const emit = capturePositionEvents();
+    const first = pendingResponse();
+    const onPatch = vi.fn((_patch: PositionPayload) => first.promise);
+    mockPositionApi(onPatch, '1');
+    await renderCanvas();
+    const initialReads = canvasReads().length;
+    moveNode(403, 404);
+    save();
+    await waitFor(() => expect(onPatch).toHaveBeenCalledTimes(1));
+    const receipt = commitPositions(onPatch.mock.calls[0]![0]);
+    emit(2);
+    expect(canvasReads()).toHaveLength(initialReads);
+    // 模拟更高 SSE 修订先于读取端可见，保存结束后仍需补读。
+    emit(3);
+    await waitFor(() => expect(canvasReads()).toHaveLength(initialReads + 1));
+    canvas = { ...canvas, revision: 3, nodes: [...canvas.nodes, emptyNode('remote-new')] };
+    await act(async () => first.resolve(receipt));
+    await screen.findByRole('status', { name: '已同步外部更新' });
+    expect(canvasReads()).toHaveLength(initialReads + 2);
+    expect(view.canvas!.nodes[0]!.position).toEqual({ x: 403, y: 404 });
+    expect(view.canvas!.nodes.map((node) => node.id)).toContain('remote-new');
+    expect(canvasWrites(positionsPath)).toHaveLength(1);
+    expect(canvasWrites(canvasPath)).toHaveLength(0);
+  });
+
+  it.each([undefined, '0', 'true'])('首次载入能力为 %s 时走全量坐标保存', async (header) => {
+    mockPositionApi(() => {
+      throw new Error('未声明坐标能力时不得探测 PATCH 路由');
+    }, header);
+    await renderCanvas();
+    moveNode(321, 432);
+    save();
+    await screen.findByRole('status', { name: '已保存到项目' });
+    expect(canvasWrites(positionsPath)).toHaveLength(0);
+    expect(canvasWrites(canvasPath)).toHaveLength(1);
+    expect(canvas.nodes[0]!.position).toEqual({ x: 321, y: 432 });
+  });
+
+  it('节点坐标和提示词一起编辑时按原合同保存整图', async () => {
+    const onPatch = vi.fn(commitPositions);
+    mockPositionApi(onPatch, '1');
+    await renderCanvas();
+    moveNode(333, 444);
+    fillNode('empty-one', '坐标之外的内容编辑');
+    save();
+    await screen.findByRole('status', { name: '已保存到项目' });
+    expect(onPatch).not.toHaveBeenCalled();
+    expect(canvasWrites(canvasPath)).toHaveLength(1);
+    expect(canvas.nodes[0]).toMatchObject({
+      position: { x: 333, y: 444 },
+      data: { prompt: '坐标之外的内容编辑' },
+    });
+  });
+
+  it.each([404, 501])('旧服务端明确返回 %i 时坐标保存只降级一次', async (status) => {
+    const first = pendingResponse();
+    const onPatch = vi.fn(() => first.promise);
+    mockPositionApi(onPatch, '1');
+    await renderCanvas();
+    moveNode(404, 405);
+    save();
+    await waitFor(() => expect(onPatch).toHaveBeenCalledTimes(1));
+    moveNode(501, 502);
+    save();
+
+    const body =
+      status === 404
+        ? { statusCode: 404, error: 'Not Found', message: `Route PATCH:${positionsPath} not found` }
+        : { code: 'canvas_positions_unsupported' };
+    await act(async () => first.resolve(json(body, status)));
+    await screen.findByRole('status', { name: '已保存到项目' });
+    expect(canvasWrites(positionsPath)).toHaveLength(1);
+    const fullWrites = canvasWrites(canvasPath).map(([, init]) => JSON.parse(String(init?.body)));
+    expect(fullWrites).toHaveLength(2);
+    expect(fullWrites.map((write) => write.revision)).toEqual([1, 2]);
+    expect(fullWrites[0].nodes[0].position).toEqual({ x: 404, y: 405 });
+    expect(fullWrites[1].nodes[0].position).toEqual({ x: 501, y: 502 });
+  });
+
+  it('坐标补丁业务 404 保留草稿且不降级', async () => {
+    mockPositionApi(() => json({ error: '项目不存在', code: 'project_not_found' }, 404), '1');
+    await renderCanvas();
+    moveNode(404, 20);
+    save();
+    await screen.findByText('项目不存在');
+    expect(view.canvas!.nodes[0]!.position).toEqual({ x: 404, y: 20 });
+    expect(canvasWrites(positionsPath)).toHaveLength(1);
+    expect(canvasWrites(canvasPath)).toHaveLength(0);
+  });
+
+  it('坐标补丁 409 读取相同远端冻结提交并确认，不重复发送', async () => {
+    const firstPatch = (patch: PositionPayload) => {
+      commitPositions(patch);
+      canvas = { ...canvas, nodes: [...canvas.nodes].reverse() };
+      return json({ revision: 2 }, 409);
+    };
+    mockPositionApi(vi.fn(commitPositions).mockImplementationOnce(firstPatch), '1');
+    await renderCanvas();
+    moveNode(409, 20);
+    save();
+    await screen.findByRole('status', { name: '已保存到项目' });
+    expect(canvasWrites(positionsPath)).toHaveLength(1);
+    expect(canvasWrites(canvasPath)).toHaveLength(0);
+    expect(JSON.parse(localStorage.getItem(draftKey)!)).toMatchObject({ revision: 2 });
+
+    moveNode(410, 21);
+    save();
+    await screen.findByRole('status', { name: '已保存到项目' });
+    expect(canvasWrites(positionsPath)).toHaveLength(2);
+    expect(canvasWrites(canvasPath)).toHaveLength(0);
+    expect(JSON.parse(String(canvasWrites(positionsPath)[1]![1]?.body))).toEqual({
+      revision: 2,
+      positions: [{ id: 'empty-one', x: 410, y: 21 }],
+    });
+  });
+
+  it('同节点坐标发生 409 冲突时接纳服务端并备份本地坐标', async () => {
+    mockPositionApi(() => {
+      canvas = {
+        ...canvas,
+        revision: 2,
+        nodes: [canvas.nodes[1]!, { ...canvas.nodes[0]!, position: { x: 700, y: 800 } }],
+      };
+      return json({ revision: 2 }, 409);
+    }, '1');
+    await renderCanvas();
+    moveNode(601, 602);
+    save();
+    await screen.findByRole('status', { name: '已同步外部更新' });
+    expect(view.canvas!.nodes.find((node) => node.id === 'empty-one')?.position).toEqual({
+      x: 700,
+      y: 800,
+    });
+    const backupKey = localStorage.getItem(`${draftKey}:conflict-backup`)!;
+    expect(JSON.parse(localStorage.getItem(backupKey)!).nodes[0].position).toEqual({
+      x: 601,
+      y: 602,
+    });
+    expect(canvasWrites(positionsPath)).toHaveLength(1);
+    expect(canvasWrites(canvasPath)).toHaveLength(0);
+  });
+
+  it.each(['断网', '异常回执'])('坐标补丁%s后远端节点重排也能确认原提交', async (failure) => {
+    const firstPatch = (patch: PositionPayload) => {
+      commitPositions(patch);
+      canvas = { ...canvas, nodes: [...canvas.nodes].reverse() };
+      if (failure === '断网') throw new TypeError('Failed to fetch');
+      return json({ revision: 2, updatedCount: 0 });
+    };
+    mockPositionApi(vi.fn(commitPositions).mockImplementationOnce(firstPatch), '1');
+    await renderCanvas();
+    vi.useFakeTimers();
+    try {
+      moveNode(600, 601);
+      await act(async () => vi.advanceTimersByTimeAsync(400));
+      const pending = JSON.parse(localStorage.getItem(draftKey)!);
+      expect(pending.revision).toBe(1);
+      expect(pending.pendingWrites).toHaveLength(1);
+      expect(pending.pendingWrites[0].nodes[0].position).toEqual({ x: 600, y: 601 });
+      expect(canvasWrites(positionsPath)).toHaveLength(1);
+      expect(canvasWrites(canvasPath)).toHaveLength(0);
+
+      await act(async () => vi.advanceTimersByTimeAsync(300));
+      const confirmed = JSON.parse(localStorage.getItem(draftKey)!);
+      expect(confirmed.revision).toBe(2);
+      expect(confirmed).not.toHaveProperty('pendingWrites');
+      expect(localStorage.getItem(`${draftKey}:conflict-backup`)).toBeNull();
+      expect(view.canvas!.nodes.map(({ id }) => id)).toEqual(['empty-one', 'empty-two']);
+      expect(screen.getByRole('status', { name: '已保存到项目' })).toBeInTheDocument();
+      expect(canvasWrites(positionsPath)).toHaveLength(1);
+      expect(canvasWrites(canvasPath)).toHaveLength(0);
+
+      moveNode(700, 701);
+      await act(async () => vi.advanceTimersByTimeAsync(400));
+      expect(canvasWrites(positionsPath)).toHaveLength(2);
+      expect(canvasWrites(canvasPath)).toHaveLength(0);
+      expect(JSON.parse(String(canvasWrites(positionsPath)[1]![1]?.body))).toEqual({
+        revision: 2,
+        positions: [{ id: 'empty-one', x: 700, y: 701 }],
+      });
+      expect(JSON.parse(localStorage.getItem(draftKey)!)).toMatchObject({ revision: 3 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('坐标回执未知期间本地重排节点仍按原合同全量保存', async () => {
+    const first = pendingResponse();
+    const onPatch = vi.fn((_patch: PositionPayload) => first.promise);
+    mockPositionApi(onPatch, '1');
+    await renderCanvas();
+    moveNode(600, 601);
+    save();
+    await waitFor(() => expect(onPatch).toHaveBeenCalledTimes(1));
+
+    const node = view.canvas!.nodes[1]!;
+    act(() =>
+      view.canvas!.onNodesChange([
+        { type: 'remove', id: node.id },
+        { type: 'add', item: node, index: 0 },
+      ]),
+    );
+    expect(view.canvas!.nodes.map(({ id }) => id)).toEqual(['empty-two', 'empty-one']);
+    commitPositions(onPatch.mock.calls[0]![0]);
+    canvas = { ...canvas, nodes: [...canvas.nodes].reverse() };
+    await act(async () => first.resolve(json({ revision: 2, updatedCount: 0 })));
+
+    await waitFor(() => expect(canvasWrites(canvasPath)).toHaveLength(1), { timeout: 3500 });
+    await screen.findByRole('status', { name: '已保存到项目' });
+    const fullWrite = JSON.parse(String(canvasWrites(canvasPath)[0]![1]?.body)) as CanvasDocument;
+    expect(fullWrite.revision).toBe(2);
+    expect(fullWrite.nodes.map(({ id }) => id)).toEqual(['empty-two', 'empty-one']);
+    expect(fullWrite.nodes[1]!.position).toEqual({ x: 600, y: 601 });
+    expect(canvasWrites(positionsPath)).toHaveLength(1);
+    expect(localStorage.getItem(`${draftKey}:conflict-backup`)).toBeNull();
+  });
+
+  it.each([false, true])(
+    '重开项目时只按可确认的冻结顺序保存草稿中的坐标（多个候选顺序：%s）',
+    async (ambiguousOrder) => {
+      commitPositions({ revision: 1, positions: [{ id: 'empty-one', x: 401, y: 402 }] });
+      const frozenWrite = { ...canvas, revision: 1 };
+      const pendingWrites = ambiguousOrder
+        ? [frozenWrite, { ...frozenWrite, nodes: [...frozenWrite.nodes].reverse() }]
+        : [frozenWrite];
+      const localPosition = ambiguousOrder ? { x: 401, y: 402 } : { x: 801, y: 802 };
+      localStorage.setItem(
+        draftKey,
+        JSON.stringify({
+          ...frozenWrite,
+          nodes: [{ ...frozenWrite.nodes[0]!, position: localPosition }, frozenWrite.nodes[1]!],
+          pendingWrites,
+        }),
+      );
+      canvas = { ...canvas, nodes: [...canvas.nodes].reverse() };
+      const onPatch = vi.fn(commitPositions);
+      mockPositionApi(onPatch, '1');
+      await renderCanvas();
+      expect(view.canvas!.nodes[0]!.position).toEqual(localPosition);
+      save();
+      await screen.findByRole('status', { name: '已保存到项目' });
+      if (ambiguousOrder) {
+        expect(onPatch).not.toHaveBeenCalled();
+        expect(canvasWrites(canvasPath)).toHaveLength(1);
+      } else {
+        expect(onPatch).toHaveBeenCalledExactlyOnceWith({
+          revision: 2,
+          positions: [{ id: 'empty-one', x: 801, y: 802 }],
+        });
+        expect(canvasWrites(canvasPath)).toHaveLength(0);
+      }
+      expect(canvas.nodes.find(({ id }) => id === 'empty-one')?.position).toEqual(localPosition);
+      expect(localStorage.getItem(`${draftKey}:conflict-backup`)).toBeNull();
+    },
+  );
+
+  it('会话切换后不接受旧坐标回执触发全量回退', async () => {
+    const first = pendingResponse();
+    const onPatch = vi.fn(() => first.promise);
+    mockPositionApi(onPatch, '1');
+    const app = await renderCanvas();
+    moveNode(801, 802);
+    save();
+    await waitFor(() => expect(onPatch).toHaveBeenCalledTimes(1));
+    app.unmount();
+    auth.clearAuthSession();
+    await act(async () => first.resolve(json({ code: 'canvas_positions_unsupported' }, 501)));
+    expect(canvasWrites(positionsPath)).toHaveLength(1);
+    expect(canvasWrites(canvasPath)).toHaveLength(0);
   });
 });
 
@@ -2426,6 +2854,7 @@ describe('App 资源抽屉集成', () => {
     expect(initBodies[0]).not.toHaveProperty('projectId');
     expect(completeBodies).toEqual([expect.objectContaining({ projectId: project.id })]);
     expect(view.canvas!.nodes).toHaveLength(3);
+    expect(view.canvas!.groups).toEqual([]);
     expect(view.canvas!.nodes[2]).toMatchObject({
       position,
       selected: false,
@@ -2451,6 +2880,7 @@ describe('App 资源抽屉集成', () => {
     expect(initBodies[0]).not.toHaveProperty('projectId');
     expect(completeBodies).toEqual([expect.objectContaining({ projectId: project.id })]);
     expect(view.canvas!.nodes).toHaveLength(3);
+    expect(view.canvas!.groups).toEqual([]);
     expect(view.canvas!.nodes[2]).toMatchObject({
       selected: false,
       data: { mode: 'source', assetId: uploadedAsset.id },
@@ -2488,6 +2918,7 @@ describe('App 资源抽屉集成', () => {
     expect(upload.request.send).toHaveBeenCalledTimes(1);
     expect(upload.completeBodies).toHaveLength(1);
     expect(view.canvas!.nodes).toHaveLength(3);
+    expect(view.canvas!.groups).toEqual([]);
     expect(view.canvas!.nodes[2]).toMatchObject({
       data: { mode: 'source', assetId: uploadedAsset.id },
     });
@@ -2697,8 +3128,11 @@ describe('App 资源抽屉集成', () => {
     expect(added[1].position).toEqual(secondPosition);
     expect(view.canvas!.pendingUploads).toEqual([]);
     expect(new Set(added.map((node) => JSON.stringify(node.position))).size).toBe(3);
+    expect(view.canvas!.groups).toHaveLength(1);
+    expect(view.canvas!.groups![0].nodeIds).toEqual(added.map((node) => node.id));
     act(() => view.canvas!.onUndoCanvas?.());
     expect(view.canvas!.nodes).toHaveLength(2);
+    expect(view.canvas!.groups).toHaveLength(0);
   });
 
   it('手动使用批量中已完成的资源后，批次结束不重复添加来源节点', async () => {
@@ -3175,8 +3609,13 @@ describe('App 组件库迁移', () => {
     );
   });
 
-  it('删除独占生成节点会永久删除资源，并阻止撤销恢复失效节点', async () => {
-    const disposableAsset = { ...asset, id: 'exclusive-node-result', name: '独占生成图' };
+  it('删除独占生成节点保留资源 21 天不触发批量删除，支持撤销并提示可从素材库找回', async () => {
+    const disposableAsset = {
+      ...asset,
+      id: 'exclusive-node-result',
+      name: '独占生成图',
+      metadata: { generated: true },
+    };
     const disposableNode = {
       ...imageNode('exclusive-node', 'image-model'),
       data: {
@@ -3191,6 +3630,36 @@ describe('App 组件库迁移', () => {
     };
     canvas = { revision: 1, nodes: [disposableNode], edges: [] };
     resourceAssets = [disposableAsset];
+    await renderCanvas(0);
+
+    await act(async () => view.canvas!.onDeleteNode?.(disposableNode.id));
+    await waitFor(() => expect(view.canvas!.nodes).toHaveLength(0));
+    expect(
+      fetchMock.mock.calls.some(([url]) => String(url).includes('/v1/assets/batch-delete')),
+    ).toBe(false);
+    expect(view.resource!.assets.map((entry) => entry.id)).toEqual([disposableAsset.id]);
+
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
+    await waitFor(() =>
+      expect(view.canvas!.nodes.map((node) => node.id)).toEqual([disposableNode.id]),
+    );
+  });
+
+  it('删除独占用户上传节点会以 uploadsOnly 清理资源库和本地文件，并阻止撤销复活失效节点', async () => {
+    const uploadedAsset = { ...asset, id: 'exclusive-upload-source', name: '用户上传图.png' };
+    const uploadNode: CanvasDocument['nodes'][number] = {
+      id: 'exclusive-upload-node',
+      type: 'image',
+      position: { x: 0, y: 0 },
+      data: {
+        label: '上传图',
+        mediaType: 'image',
+        mode: 'source',
+        assetId: uploadedAsset.id,
+      },
+    };
+    canvas = { revision: 1, nodes: [uploadNode], edges: [] };
+    resourceAssets = [uploadedAsset];
     const api = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation((input, init) => {
       const url = new URL(
@@ -3203,7 +3672,7 @@ describe('App 组件库迁移', () => {
     });
     await renderCanvas(0);
 
-    await act(async () => view.canvas!.onDeleteNode?.(disposableNode.id));
+    await act(async () => view.canvas!.onDeleteNode?.(uploadNode.id));
     await waitFor(() => expect(view.canvas!.nodes).toHaveLength(0));
     await waitFor(() => expect(view.resource!.assets).toEqual([]));
     const batchDelete = fetchMock.mock.calls.find(([url]) =>
@@ -3211,11 +3680,37 @@ describe('App 组件库迁移', () => {
     );
     expect(batchDelete).toBeDefined();
     expect(JSON.parse(String(batchDelete?.[1]?.body))).toEqual({
-      assetIds: [disposableAsset.id],
+      assetIds: [uploadedAsset.id],
+      uploadsOnly: true,
     });
 
     fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
     expect(view.canvas!.nodes).toHaveLength(0);
+  });
+
+  it('可从左侧素材库按钮打开素材库并找回删除节点后保留的生成资源', async () => {
+    const removedGeneratedAsset: Asset = {
+      ...asset,
+      id: 'recoverable-gen-asset',
+      name: '可找回生成图.png',
+      metadata: { generated: true },
+    };
+    canvas = { revision: 1, nodes: [emptyNode('existing-node')], edges: [] };
+    resourceAssets = [removedGeneratedAsset];
+    await renderCanvas(1);
+
+    const openBtn = await screen.findByRole('button', { name: '素材库' });
+    fireEvent.click(openBtn);
+    const dialog = await screen.findByRole('dialog');
+    const restoreBtn = await within(dialog).findByRole('button', {
+      name: '找回至画布 可找回生成图.png',
+    });
+    fireEvent.click(restoreBtn);
+    await waitFor(() =>
+      expect(view.canvas!.nodes.some((n) => n.data.assetId === removedGeneratedAsset.id)).toBe(
+        true,
+      ),
+    );
   });
 
   it('多选删除直接移除节点且不弹确认弹窗，保留已存储素材并支持撤销', async () => {
@@ -3594,7 +4089,7 @@ describe('App 组件库迁移', () => {
     ).toBeInTheDocument();
   });
 
-  it('批量创建结果不明时停止后续提交，不重发原 POST', async () => {
+  it('批量创建结果不明时每份只发送一次，重复点击不会再次提交', async () => {
     const node = imageNode('a', 'image-model');
     canvas.nodes = [{ ...node, data: { ...node.data, generationCount: 3 } }];
     const api = fetchMock.getMockImplementation()!;
@@ -3611,11 +4106,70 @@ describe('App 组件库迁移', () => {
       view.canvas!.onRunNode(view.canvas!.nodes[0]);
       view.canvas!.onRunNode(view.canvas!.nodes[0]);
     });
-    await screen.findByText(/已停止后续提交，请先核对运行记录/);
-    expect(posts).toHaveLength(1);
+    await screen.findByText(/已确认受理 0 份.*创建结果 unknown，请先核对运行记录/);
+    expect(posts).toHaveLength(3);
+    expect(new Set(posts).size).toBe(3);
     expect(view.canvas!.nodes).toHaveLength(3);
     expect(view.canvas!.busyNodeIds?.size).toBe(0);
     expect(view.canvas!.nodeRunControlStore?.getSnapshot('a').submitting).toBe(false);
+  });
+
+  it('批量收到旧服务的明确限流后，停止操作会同时唤醒所有重试等待', async () => {
+    const node = imageNode('a', 'image-model');
+    canvas.nodes = [{ ...node, data: { ...node.data, generationCount: 3 } }];
+    const api = fetchMock.getMockImplementation()!;
+    const posts: string[] = [];
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes('/v1/nodes/') && init?.method === 'POST') {
+        posts.push(String(input));
+        return Promise.resolve(json({ code: 'rate_limit_exceeded', retryAfterSeconds: 60 }, 429));
+      }
+      return api(input, init);
+    });
+    await renderCanvas(1);
+    act(() => view.canvas!.onRunNode(view.canvas!.nodes[0]));
+    await waitFor(() => expect(posts).toHaveLength(3));
+    expect(new Set(posts).size).toBe(3);
+    await confirmStop('a');
+    await waitFor(() => expect(view.canvas!.busyNodeIds?.size).toBe(0));
+    expect(posts).toHaveLength(3);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/cancel'))).toBe(false);
+  });
+
+  it('批量 409 等待读取修订时停止，读取返回后不再提交', async () => {
+    const node = imageNode('a', 'image-model');
+    canvas.nodes = [{ ...node, data: { ...node.data, generationCount: 2 } }];
+    const api = fetchMock.getMockImplementation()!;
+    const read = pendingResponse();
+    const posts: string[] = [];
+    let freshReads = 0;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), 'http://localhost:3000').pathname;
+      if (/^\/v1\/nodes\/[^/]+\/runs$/.test(path) && init?.method === 'POST') {
+        posts.push(path);
+        return Promise.resolve(
+          json({ code: 'revision_conflict', revision: canvas.revision + 1 }, 409),
+        );
+      }
+      if (posts.length && path.endsWith('/canvas') && init?.cache === 'no-store') {
+        freshReads += 1;
+        return read.promise;
+      }
+      return api(input, init);
+    });
+    await renderCanvas(1);
+    act(() => view.canvas!.onRunNode(view.canvas!.nodes[0]));
+    await waitFor(() => expect(freshReads).toBe(1));
+    expect(posts).toHaveLength(2);
+    await confirmStop('a');
+    expect(view.canvas!.nodeRunControlStore?.getSnapshot('a').stopRequested).toBe(true);
+    await act(async () =>
+      read.resolve(json({ canvas: { ...canvas, revision: canvas.revision + 1 } })),
+    );
+    await waitFor(() => expect(view.canvas!.busyNodeIds?.size).toBe(0));
+    expect(posts).toHaveLength(2);
+    expect(freshReads).toBe(1);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/cancel'))).toBe(false);
   });
 
   it('创建响应未返回时立即停止，取得 runId 后只取消一次', async () => {
@@ -3675,7 +4229,7 @@ describe('App 组件库迁移', () => {
     await waitFor(() => expect(view.canvas!.busyNodeIds?.size).toBe(0));
   });
 
-  it('批量停止的取消失败可重试，且不会继续提交剩余创建请求', async () => {
+  it('并行提交后停止批次，迟到的回执取消失败可重试且不重发创建请求', async () => {
     const node = imageNode('a', 'image-model');
     canvas.nodes = [{ ...node, data: { ...node.data, generationCount: 3 } }];
     const api = fetchMock.getMockImplementation()!;
@@ -3689,7 +4243,7 @@ describe('App 组件库迁移', () => {
       const match = path.match(/^\/v1\/nodes\/([^/]+)\/runs$/);
       if (match && init?.method === 'POST') {
         posts.push(match[1]!);
-        return create.promise;
+        return posts.length === 1 ? create.promise : api(input, init);
       }
       if (
         createdRun &&
@@ -3712,7 +4266,8 @@ describe('App 组件库迁移', () => {
 
     await renderCanvas(1);
     act(() => view.canvas!.onRunNode(view.canvas!.nodes[0]));
-    await waitFor(() => expect(posts).toHaveLength(1));
+    await waitFor(() => expect(posts).toHaveLength(3));
+    expect(new Set(posts).size).toBe(3);
     await confirmStop('a');
     createdRun = runRecord({
       id: 'run-batch-stop-retry',
@@ -3725,15 +4280,157 @@ describe('App 组件库迁移', () => {
 
     await screen.findByText('合成取消失败');
     expect(cancelCalls).toBe(1);
-    expect(posts).toHaveLength(1);
+    expect(posts).toHaveLength(3);
     expect(view.canvas!.nodeRunControlStore?.getSnapshot('a').stopRequested).toBe(false);
 
     await confirmStop('a');
     await waitFor(() => expect(cancelCalls).toBe(2));
-    expect(posts).toHaveLength(1);
+    expect(posts).toHaveLength(3);
     await act(async () =>
       poll.resolve(json({ run: { ...createdRun, status: 'cancelled', progress: 10 } })),
     );
+    await waitFor(() => expect(view.canvas!.busyNodeIds?.size).toBe(0));
+  });
+
+  it('同批回执滞后时终态成员可重跑，旧停止确认和清理只影响旧批', async () => {
+    const node = imageNode('a', 'image-model');
+    canvas.nodes = [{ ...node, data: { ...node.data, generationCount: 2 } }];
+    const api = fetchMock.getMockImplementation()!;
+    const rootReceipt = pendingResponse();
+    const oldMemberRead = pendingResponse();
+    const retryReceipt = pendingResponse();
+    const posts: string[] = [];
+    const cancellations: string[] = [];
+    let oldMemberReads = 0;
+    const firstRun = runRecord({
+      id: 'batch-first',
+      targetNodeId: 'a',
+      status: 'running',
+      progress: 10,
+    });
+    let memberRun!: RunRecord;
+    let emit!: Parameters<typeof auth.openAuthEventStream>[1];
+    vi.mocked(auth.openAuthEventStream).mockImplementation(async (_url, onEvent) => {
+      emit = onEvent;
+    });
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), 'http://localhost:3000').pathname;
+      const match = /^\/v1\/nodes\/([^/]+)\/runs$/.exec(path);
+      if (match && init?.method === 'POST') {
+        const id = match[1]!;
+        posts.push(id);
+        if (id === 'a') return rootReceipt.promise;
+        if (posts.length > 2) return retryReceipt.promise;
+        memberRun = runRecord({
+          id: 'batch-member',
+          targetNodeId: id,
+          status: 'running',
+          progress: 10,
+        });
+        return Promise.resolve(json({ run: memberRun }, 202));
+      }
+      if (path === '/v1/runs/batch-member') {
+        oldMemberReads += 1;
+        if (oldMemberReads === 1) return oldMemberRead.promise;
+        return Promise.resolve(json({ run: memberRun }));
+      }
+      if (path === '/v1/runs/batch-first') return Promise.resolve(json({ run: firstRun }));
+      if (path.endsWith('/cancel') && init?.method === 'POST') {
+        cancellations.push(path);
+        return Promise.resolve(
+          json({ run: { ...firstRun, status: 'cancelled', progress: 100, error: undefined } }),
+        );
+      }
+      return api(input, init);
+    });
+
+    await renderCanvas(1);
+    act(() => view.canvas!.onRunNode(view.canvas!.nodes[0]));
+    await waitFor(() => expect(posts).toHaveLength(2));
+    const memberId = posts[1]!;
+    const member = () => view.canvas!.nodes.find((entry) => entry.id === memberId)!;
+    const dialog = await openStopConfirmation(memberId);
+    await waitFor(() => expect(oldMemberReads).toBe(1));
+    act(() =>
+      emit('run.updated', JSON.stringify({ ...memberRun, status: 'succeeded', progress: 100 })),
+    );
+    await waitFor(() => {
+      expect(view.canvas!.busyNodeIds?.has(memberId)).toBe(false);
+      expect(view.canvas!.busyNodeIds?.has('a')).toBe(true);
+    });
+    act(() => view.canvas!.onRunNode(member()));
+    await waitFor(() => expect(posts).toEqual(['a', memberId, memberId]));
+
+    await userEvent.click(within(dialog).getByRole('button', { name: '确认取消' }));
+    expect(cancellations).toEqual([]);
+    expect(view.canvas!.nodeRunControlStore?.getSnapshot(memberId)).toMatchObject({
+      submitting: true,
+      stopRequested: false,
+    });
+    await act(async () => rootReceipt.resolve(json({ run: firstRun }, 202)));
+    await screen.findByText(/已完成 1\/2 份，已确认受理 2 份/);
+    expect(cancellations).toEqual(['/v1/runs/batch-first/cancel']);
+    expect(view.canvas!.busyNodeIds?.has(memberId)).toBe(true);
+    expect(view.canvas!.nodeRunControlStore?.getSnapshot(memberId)).toMatchObject({
+      submitting: true,
+      stopRequested: false,
+    });
+    act(() => view.canvas!.onRunNode(member()));
+    expect(posts).toHaveLength(3);
+
+    const retryRun = {
+      ...memberRun,
+      id: 'batch-retry',
+      status: 'succeeded',
+      progress: 100,
+    } as const;
+    await act(async () => retryReceipt.resolve(json({ run: retryRun }, 202)));
+    await waitFor(() => expect(view.canvas!.busyNodeIds?.size).toBe(0));
+    await act(async () =>
+      oldMemberRead.resolve(json({ run: { ...memberRun, updatedAt: '2026-09-25T00:02:00.000Z' } })),
+    );
+    expect(view.canvas!.runRecords?.[memberId]?.id).toBe(retryRun.id);
+    expect(oldMemberReads).toBe(1);
+    expect(cancellations).toHaveLength(1);
+  });
+
+  it('终态回执仍须等手工输出绑定保存完毕才解除节点锁', async () => {
+    const node = imageNode('a', 'image-model');
+    canvas.nodes = [{ ...node, data: { ...node.data, manualOutput: true } }];
+    const api = fetchMock.getMockImplementation()!;
+    const save = pendingResponse();
+    let saved: CanvasDocument | undefined;
+    let holdOutputSave = true;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (holdOutputSave && String(input).endsWith('/canvas') && init?.method === 'PATCH') {
+        const data = JSON.parse(String(init.body)) as CanvasDocument;
+        if (data.nodes[0]?.data.manualOutputRunId) {
+          saved = { ...data, revision: canvas.revision + 1 };
+          holdOutputSave = false;
+          return save.promise;
+        }
+      }
+      return api(input, init);
+    });
+
+    await renderCanvas(0);
+    act(() => view.canvas!.onRunNode(view.canvas!.nodes[0]));
+    await waitFor(() => expect(saved?.nodes[0]?.data.manualOutputRunId).toBeTruthy());
+    expect(view.canvas!.busyNodeIds?.has(node.id)).toBe(true);
+    act(() => {
+      view.canvas!.onRunNode(view.canvas!.nodes[0]);
+      view.canvas!.onDeleteNode?.(node.id);
+    });
+    expect(view.canvas!.nodes).toHaveLength(1);
+    expect(
+      fetchMock.mock.calls.filter(
+        ([url, init]) => String(url).endsWith('/nodes/a/runs') && init?.method === 'POST',
+      ),
+    ).toHaveLength(1);
+    await act(async () => {
+      canvas = saved!;
+      save.resolve(json({ canvas }));
+    });
     await waitFor(() => expect(view.canvas!.busyNodeIds?.size).toBe(0));
   });
 
@@ -5376,6 +6073,8 @@ describe('App 节点参数提交', () => {
       expect(requests).toHaveLength(1);
       expect(JSON.parse(String(requests[0]![1]!.body))).toEqual({
         projectId: project.id,
+        canvasRevision: canvas.revision,
+        idempotencyKey: expect.stringMatching(/^canvas:operation-.+:0$/),
         modelAlias: 'exact-model-alias',
         credentialId: 'synthetic-parameter-credential',
         parameters: {
@@ -5562,6 +6261,8 @@ describe('App 节点参数提交', () => {
       expect(requests).toHaveLength(1);
       expect(JSON.parse(String(requests[0]![1]!.body))).toEqual({
         projectId: project.id,
+        canvasRevision: canvas.revision,
+        idempotencyKey: expect.stringMatching(/^canvas:operation-.+:0$/),
         modelAlias: 'exact-text-model',
         parameters: {
           ...expectedParameters,
@@ -6528,5 +7229,64 @@ describe('复制节点与分叉分组凭据保留', () => {
     const child = view.canvas!.nodes.find((node) => node.id !== 'legacy-video');
     expect(child?.data.modelAlias).toBe('unique-video');
     expect(child?.data.credentialId).toBe('cred-unique');
+  });
+});
+
+describe('运行前拦截未生成的空上游节点', () => {
+  it('目标视频节点连接了未生成的空视频节点时，不提交运行并提示先删除或断开', async () => {
+    const empty73: CanvasDocument['nodes'][number] = {
+      ...videoNode('node-73', 'seedance-2.5-official'),
+      data: {
+        ...videoNode('node-73', 'seedance-2.5-official').data,
+        label: '视频生成节点 73',
+        prompt: '',
+      },
+    };
+    const target68: CanvasDocument['nodes'][number] = {
+      ...videoNode('node-68', 'seedance-2.5-official'),
+      data: {
+        ...videoNode('node-68', 'seedance-2.5-official').data,
+        label: '视频生成节点 68',
+        prompt: '正式镜头提示词',
+      },
+    };
+    canvas = {
+      revision: 1,
+      nodes: [empty73, target68],
+      edges: [
+        {
+          id: 'edge-73-68',
+          sourceNodeId: 'node-73',
+          targetNodeId: 'node-68',
+          sourceHandle: 'output:video',
+          targetHandle: 'input:content',
+          order: 0,
+        },
+      ],
+    };
+    await renderCanvas(1);
+    await waitFor(() =>
+      expect(view.canvas!.nodes.find((node) => node.id === 'node-68')).toBeDefined(),
+    );
+
+    await act(async () => {
+      view.canvas!.onRunNode(
+        view.canvas!.nodes.find((node) => node.id === 'node-68')!,
+        'sameNode',
+      );
+    });
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(
+          '前面连着未生成的空节点「视频生成节点 73」（无提示词和素材），继续提交会先运行该空节点；请先删除前面的空节点或断开连线后再重试',
+        ),
+      ).toBeInTheDocument(),
+    );
+    const runPosts = fetchMock.mock.calls.filter(([input, init]) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      return url.includes('/v1/nodes/') && url.endsWith('/runs') && init?.method === 'POST';
+    });
+    expect(runPosts).toHaveLength(0);
   });
 });

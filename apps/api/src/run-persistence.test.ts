@@ -384,6 +384,60 @@ describe('PrismaRunPersistence', () => {
     );
   });
 
+  it('restores only matching project details with a single batched lookup', async () => {
+    const { prisma, persistence } = createPersistence();
+    const projectId = '123e4567-e89b-12d3-a456-426614174010';
+    const otherProjectId = '123e4567-e89b-12d3-a456-426614174011';
+    const requested = ['run_first', 'run_second', 'run_bad_snapshot'].map(databaseRunId);
+    const [first, second, bad] = requested;
+    const timestamp = new Date('2026-09-17T10:00:00.000Z');
+    const row = {
+      projectId,
+      status: 'RUNNING',
+      snapshot: {
+        projectId,
+        canvasRevision: 1,
+        targetNodeId: 'target',
+        modelAlias: 'mock-text',
+        parameters: {},
+        submittedAt: timestamp.toISOString(),
+        nodes: [
+          {
+            id: 'target',
+            type: 'text',
+            position: { x: 0, y: 0 },
+            data: { label: '文案', mediaType: 'text', mode: 'generate' },
+          },
+        ],
+        edges: [],
+        inputs: [],
+      },
+      attempt: 1,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      providerJobs: [providerJob],
+    };
+    prisma.run.findMany.mockResolvedValue([
+      { ...row, id: second },
+      { ...row, id: bad, snapshot: { ...row.snapshot, projectId: otherProjectId } },
+      { ...row, id: first },
+    ]);
+
+    await expect(persistence.getRunsByProjectIds(projectId, [])).resolves.toEqual([]);
+    expect(prisma.run.findMany).not.toHaveBeenCalled();
+    await expect(
+      persistence.getRunsByProjectIds(projectId, [...requested, first!]),
+    ).resolves.toEqual([
+      expect.objectContaining({ id: second, projectId, status: 'running', progress: 45 }),
+      expect.objectContaining({ id: first, projectId, status: 'running', progress: 45 }),
+    ]);
+    expect(prisma.run.findMany).toHaveBeenCalledExactlyOnceWith({
+      where: { projectId, id: { in: requested } },
+      include: { providerJobs: { orderBy: { updatedAt: 'desc' }, take: 1 } },
+    });
+    expect(prisma.run.findUnique).not.toHaveBeenCalled();
+  });
+
   it('rejects BullMQ/API run IDs instead of writing an invalid UUID foreign key', async () => {
     const { prisma, persistence } = createPersistence();
 
@@ -521,6 +575,82 @@ describe('PrismaRunPersistence', () => {
     expect(prisma.providerJob.upsert.mock.calls[0]?.[0]?.create).not.toHaveProperty(
       'platformJobId',
     );
+  });
+
+  describe('concurrent create-only provider job inserts without a platform ID', () => {
+    const queuedProviderJob = {
+      ...providerJob,
+      platformJobId: undefined,
+      status: 'queued' as const,
+      progress: 0,
+    };
+    const id = stableProviderJobId(queuedProviderJob.provider, queuedProviderJob.id);
+    const existing = {
+      ...providerJob,
+      id,
+      runId,
+      createdAt: new Date(providerJob.createdAt),
+      updatedAt: new Date(providerJob.updatedAt),
+    };
+
+    it('returns the matching running row without a second write', async () => {
+      const { prisma, persistence } = createPersistence();
+      const collision = Object.assign(new Error('ProviderJob primary key conflict'), {
+        code: 'P2002',
+      });
+      prisma.providerJob.upsert.mockRejectedValueOnce(collision);
+      prisma.providerJob.findUnique.mockResolvedValueOnce(existing);
+
+      await expect(
+        persistence.upsertProviderJob({ runId, providerJob: queuedProviderJob, createOnly: true }),
+      ).resolves.toBe(existing);
+      expect(prisma.providerJob.findUnique).toHaveBeenCalledExactlyOnceWith({ where: { id } });
+      expect(prisma.providerJob.upsert).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          where: { id },
+          create: expect.objectContaining({ id, runId, status: 'queued' }),
+          update: {},
+        }),
+      );
+      expect(prisma.providerJob.upsert.mock.calls[0]?.[0]?.create).not.toHaveProperty(
+        'platformJobId',
+      );
+    });
+
+    it.each([
+      ['no existing row', null],
+      ['another run', { ...existing, runId: '123e4567-e89b-12d3-a456-426614174020' }],
+      ['another provider', { ...existing, provider: 'mock' }],
+    ])('rethrows the same conflict for %s', async (_description, row) => {
+      const { prisma, persistence } = createPersistence();
+      const collision = Object.assign(new Error('ProviderJob primary key conflict'), {
+        code: 'P2002',
+      });
+      prisma.providerJob.upsert.mockRejectedValueOnce(collision);
+      prisma.providerJob.findUnique.mockResolvedValueOnce(row);
+
+      await expect(
+        persistence.upsertProviderJob({ runId, providerJob: queuedProviderJob, createOnly: true }),
+      ).rejects.toBe(collision);
+      expect(prisma.providerJob.findUnique).toHaveBeenCalledExactlyOnceWith({ where: { id } });
+      expect(prisma.providerJob.upsert).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['another Prisma error on a create-only write', true, 'P2025'],
+      ['a uniqueness conflict on an ordinary write', false, 'P2002'],
+    ])('propagates %s without a lookup', async (_description, createOnly, code) => {
+      const { prisma, persistence } = createPersistence();
+      const error = Object.assign(new Error('ProviderJob write failed'), { code });
+      prisma.providerJob.upsert.mockRejectedValueOnce(error);
+      prisma.providerJob.findUnique.mockResolvedValueOnce(existing);
+
+      await expect(
+        persistence.upsertProviderJob({ runId, providerJob: queuedProviderJob, createOnly }),
+      ).rejects.toBe(error);
+      expect(prisma.providerJob.findUnique).not.toHaveBeenCalled();
+      expect(prisma.providerJob.upsert).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('reassociates a reused platform task with a retry run after the local-ID insert conflicts', async () => {
@@ -768,6 +898,19 @@ describe('PrismaRunPersistence', () => {
     // 只返回身份与时间戳，且按游标过滤，避免 SSE 轮询把整份快照再读一遍。
     expect(prisma.run.findMany).toHaveBeenCalledWith({
       where: { projectId, updatedAt: { gte: since } },
+      select: { id: true, updatedAt: true },
+      orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }],
+      take: 200,
+    });
+
+    const after = { id: runId, updatedAt };
+    await persistence.listRunChangesByProject(projectId, since, 200, after);
+    expect(prisma.run.findMany).toHaveBeenLastCalledWith({
+      where: {
+        projectId,
+        updatedAt: { gte: since },
+        OR: [{ updatedAt: { gt: updatedAt } }, { updatedAt, id: { gt: runId } }],
+      },
       select: { id: true, updatedAt: true },
       orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }],
       take: 200,
@@ -1180,6 +1323,38 @@ scratchDescribe('PrismaRunPersistence against the scratch database', () => {
   afterAll(async () => {
     await prisma.project.delete({ where: { id: projectId } });
     await prisma.$disconnect();
+  });
+
+  it('真实数据库按时间与 ID 连续读取同毫秒的 202 条变更，不漏读、不跨项目', async () => {
+    const scope = randomUUID();
+    const since = new Date('2026-12-31T23:59:59.123Z');
+    const ids = Array.from({ length: 202 }, () => randomUUID());
+    const row = (id: string, projectId: string) => ({
+      id,
+      projectId,
+      status: 'SUCCEEDED' as const,
+      modelAlias: 'synthetic-model',
+      attempt: 1,
+      snapshot: { ...runSnapshot, projectId, targetNodeId: 'node_image' },
+      parameters: {},
+      updatedAt: since,
+    });
+    await prisma.project.create({ data: { id: scope, name: 'SSE pagination' } });
+    try {
+      await prisma.run.createMany({
+        data: [...ids.map((id) => row(id, scope)), row(randomUUID(), projectId)],
+      });
+      const first = await persistence.listRunChangesByProject(scope, since);
+      const next = await persistence.listRunChangesByProject(scope, since, 200, first.at(-1)!);
+      expect(first).toHaveLength(200);
+      expect(next).toHaveLength(2);
+      expect([...first, ...next].map((entry) => entry.id)).toEqual(ids.sort());
+      expect(await persistence.listRunChangesByProject(scope, since, 200, next.at(-1)!)).toEqual(
+        [],
+      );
+    } finally {
+      await prisma.project.delete({ where: { id: scope } });
+    }
   });
 
   it('真实数据库补建不会把已有终态运行或 Provider 状态回退', async () => {

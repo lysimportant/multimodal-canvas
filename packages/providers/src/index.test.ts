@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  getExecutionPromptDocument,
   REQUEST_PROMPT_SCHEMA_VERSION,
   type MediaType,
   type PortRole,
@@ -6023,6 +6024,108 @@ describe('NewApiVideoProvider', () => {
         type: 'image_url',
         role: 'last_frame',
         image_url: { url: 'https://assets.example/moon-lastFrame-1.image' },
+      },
+    ]);
+  });
+
+  it('maps attached resourceRefs carrying firstFrame and lastFrame roles via getExecutionPromptDocument', async () => {
+    const snapshot = moonVideoSnapshot('sd2-930-fast', 'first_last_frame', []);
+    const target = snapshot.nodes.find((node) => node.id === snapshot.targetNodeId)!;
+    const resourceRefs = [
+      {
+        id: 'reference:frame:firstFrame:asset-loop:2',
+        assetId: 'asset-loop',
+        assetVersion: 2,
+        mediaType: 'image' as const,
+        name: '循环首帧',
+        attached: true,
+        role: 'firstFrame' as const,
+      },
+      {
+        id: 'reference:frame:lastFrame:asset-loop:2',
+        assetId: 'asset-loop',
+        assetVersion: 2,
+        mediaType: 'image' as const,
+        name: '循环尾帧',
+        attached: true,
+        role: 'lastFrame' as const,
+      },
+    ];
+    target.data.resourceRefs = resourceRefs;
+    target.data.promptDocument = getExecutionPromptDocument({
+      prompt: 'Animate the scene',
+      resourceRefs,
+    });
+    const resolvedMentions: ResolvedMention[] = [
+      {
+        nodeId: target.id,
+        mentionId: 'attached_0',
+        assetId: 'asset-loop',
+        assetVersion: 2,
+        mediaType: 'image',
+        label: '循环首帧',
+        blockOrder: 1,
+        source: {
+          kind: 'remote-url',
+          mimeType: 'image/png',
+          url: 'https://assets.example/loop-frame.png',
+        },
+      },
+      {
+        nodeId: target.id,
+        mentionId: 'attached_1',
+        assetId: 'asset-loop',
+        assetVersion: 2,
+        mediaType: 'image',
+        label: '循环尾帧',
+        blockOrder: 2,
+        source: {
+          kind: 'remote-url',
+          mimeType: 'image/png',
+          url: 'https://assets.example/loop-frame.png',
+        },
+      },
+    ];
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 'official-task', status: 'queued' })),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 'official-task',
+            status: 'completed',
+            video: { url: 'https://cdn.example/official.mp4' },
+          }),
+        ),
+      );
+    await new NewApiVideoProvider({
+      baseUrl: 'https://newapi.example.com/v1',
+      apiKey: 'test-secret',
+      videoContract: 'newapi-video-v1',
+      fetchImpl,
+      pollIntervalMs: 0,
+      maxPollAttempts: 1,
+    }).execute({
+      snapshot,
+      resolvedMentions,
+      onProviderJob: vi.fn(),
+      runId: 'run-frame-refs',
+    });
+    const body = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body));
+
+    expect(body.metadata.content).toEqual([
+      { type: 'text', text: 'Animate the scene' },
+      {
+        type: 'image_url',
+        role: 'first_frame',
+        image_url: { url: 'https://assets.example/loop-frame.png' },
+      },
+      {
+        type: 'image_url',
+        role: 'last_frame',
+        image_url: { url: 'https://assets.example/loop-frame.png' },
       },
     ]);
   });

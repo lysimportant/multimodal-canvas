@@ -39,7 +39,16 @@ export type FlowNodeData = CanvasDocument['nodes'][number]['data'] & {
   resultAsset?: RunResultAsset;
 };
 
-export type AssetFlowNode = Node<FlowNodeData, MediaType>;
+type CanvasRestoredDefaults = {
+  width?: boolean;
+  height?: boolean;
+  mimeType?: boolean;
+};
+
+export type AssetFlowNode = Node<FlowNodeData, MediaType> & {
+  /** 拷贝节点时保留的展示回退，画布文档和剪贴板不携带该标记。 */
+  __canvasRestoredDefaults?: CanvasRestoredDefaults;
+};
 export type FlowEdge = Edge;
 export type CanvasClipboard = {
   nodes: AssetFlowNode[];
@@ -55,6 +64,7 @@ export type CanvasClipboard = {
 export const DEFAULT_FLOW_NODE_WIDTH = 230;
 /** 节点未被用户缩放时的默认高度，单位为像素。 */
 export const DEFAULT_FLOW_NODE_HEIGHT = 216;
+const DEFAULT_FLOW_NODE_MIME_TYPE = 'application/octet-stream';
 /**
  * 仅供新建入口使用的媒体尺寸；旧画布恢复仍使用历史默认值，单位为画布像素。
  * 与 Agent 经 MCP create_node 的兜底尺寸共用 domain 同一份规则，避免两处默认值漂移。
@@ -213,13 +223,22 @@ export function fromCanvasDocument(document: CanvasDocument): {
     nodes: document.nodes.map((node) => {
       // 旧文档可能残留 stale 标记；它属于运行时提示，读取时直接丢弃，避免徽标随同步永久回流。
       const { stale: _stale, ...data } = node.data;
-      return withNodeAutoGrowthLimit({
+      const missingWidth = node.width === undefined;
+      const missingHeight = node.height === undefined;
+      const missingMimeType = data.mimeType === undefined;
+      const restored = withNodeAutoGrowthLimit({
         ...node,
-        data: {
-          ...data,
-          mimeType: data.mimeType ?? 'application/octet-stream',
+        data: { ...data, mimeType: data.mimeType ?? DEFAULT_FLOW_NODE_MIME_TYPE },
+      });
+      if (!missingWidth && !missingHeight && !missingMimeType) return restored;
+      return {
+        ...restored,
+        __canvasRestoredDefaults: {
+          width: missingWidth,
+          height: missingHeight,
+          mimeType: missingMimeType,
         },
-      } as AssetFlowNode);
+      };
     }),
     edges: restoreCanvasEdgeOrder(document.edges).map((edge) => ({
       id: edge.id,
@@ -272,7 +291,8 @@ export function toCanvasDocument(
   const orders = new Map<string, number>();
   return {
     revision,
-    nodes: nodes.map(({ id, type, position, width, height, data }) => {
+    nodes: nodes.map((node) => {
+      const { id, type, position, data } = node;
       const {
         runStatus: _runStatus,
         runId: _runId,
@@ -287,15 +307,15 @@ export function toCanvasDocument(
         modelAlias,
         ...savedData
       } = data;
-      const dimensions = {
-        ...(isPersistableDimension(width) ? { width } : {}),
-        ...(isPersistableDimension(height) ? { height } : {}),
-      };
+      const width = getPersistableNodeDimension(node, 'width');
+      const height = getPersistableNodeDimension(node, 'height');
+      if (getPersistableNodeMimeType(node) === undefined) delete savedData.mimeType;
       return {
         id,
         type,
         position,
-        ...dimensions,
+        ...(width === undefined ? {} : { width }),
+        ...(height === undefined ? {} : { height }),
         data: { ...savedData, ...(modelAlias ? { modelAlias } : {}) },
       };
     }),
@@ -324,8 +344,27 @@ export function toCanvasDocument(
   };
 }
 
+/** 保存已有尺寸和后续编辑，省略仅为显示而补齐的尺寸。 */
+export function getPersistableNodeDimension(
+  node: AssetFlowNode,
+  dimension: 'width' | 'height',
+): number | undefined {
+  const value = node[dimension];
+  const fallback = dimension === 'width' ? DEFAULT_FLOW_NODE_WIDTH : DEFAULT_FLOW_NODE_HEIGHT;
+  if (node.__canvasRestoredDefaults?.[dimension] && value === fallback) return undefined;
+  return isPersistableDimension(value) ? value : undefined;
+}
+
 function isPersistableDimension(value: number | undefined): value is number {
   return value !== undefined && Number.isFinite(value) && value > 0 && value <= 10_000;
+}
+
+/** 只有实际文档与资产编辑提供的 MIME 进入保存。 */
+export function getPersistableNodeMimeType(node: AssetFlowNode): string | undefined {
+  const mimeType = node.data.mimeType;
+  return node.__canvasRestoredDefaults?.mimeType && mimeType === DEFAULT_FLOW_NODE_MIME_TYPE
+    ? undefined
+    : mimeType;
 }
 
 /**
@@ -374,9 +413,16 @@ export function normalizeCanvasGroups(
  * 这样占位内容切换为真实媒体时不会把无确定高度的弹性预览区压缩为零。
  *
  * @param node 新建、恢复或粘贴的 React Flow 节点，宽高单位为像素。
- * @returns 尺寸齐全时返回原对象，否则返回补齐缺失宽高的副本。
+ * @returns 尺寸齐全时保留宽高，手动调整结束时将宽高视为显式值。
  */
 export function withNodeAutoGrowthLimit(node: AssetFlowNode): AssetFlowNode {
+  const defaults = node.__canvasRestoredDefaults;
+  if (defaults?.width || defaults?.height) {
+    const { __canvasRestoredDefaults: _defaults, ...resized } = node;
+    node = defaults.mimeType
+      ? { ...resized, __canvasRestoredDefaults: { mimeType: true } }
+      : resized;
+  }
   if (node.width !== undefined && node.height !== undefined) return node;
   return {
     ...node,
@@ -848,8 +894,9 @@ export function pasteCanvasClipboard(
   const nodes = clipboard.nodes.map((node) => {
     const id = `node_copy_${createId()}`;
     idMap.set(node.id, id);
+    const { __canvasRestoredDefaults: _restoredDefaults, ...cloned } = structuredClone(node);
     return withNodeAutoGrowthLimit({
-      ...structuredClone(node),
+      ...cloned,
       id,
       selected: true,
       position: { x: node.position.x + offset, y: node.position.y + offset },
@@ -969,6 +1016,7 @@ function isClipboardNode(value: unknown): value is AssetFlowNode {
 /** Remove React Flow/runtime-only state before crossing the clipboard boundary. */
 function cloneNodeForClipboard(node: AssetFlowNode): AssetFlowNode {
   const cloned = structuredClone(node);
+  const { __canvasRestoredDefaults: _restoredDefaults, ...nodeWithoutRestoredDefaults } = cloned;
   const {
     runStatus: _runStatus,
     runId: _runId,
@@ -987,7 +1035,7 @@ function cloneNodeForClipboard(node: AssetFlowNode): AssetFlowNode {
     if (parsed.success) safeData.promptDocument = parsed.data;
     else delete safeData.promptDocument;
   }
-  return { ...cloned, data: safeData };
+  return { ...nodeWithoutRestoredDefaults, data: safeData };
 }
 
 /**

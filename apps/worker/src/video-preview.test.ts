@@ -1,6 +1,6 @@
-import { open, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { open, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { WorkerFfmpegVideoPreviewGenerator, type VideoPreviewInput } from './video-preview';
@@ -72,6 +72,20 @@ describe('WorkerFfmpegVideoPreviewGenerator', () => {
       const [binary, args, timeout] = runner.mock.calls[0]!;
       expect(binary).toBe('ffmpeg');
       expect(timeout).toBe(60_000);
+      const inputIndex = args.indexOf('-i');
+      expect(args.slice(3, inputIndex + 2)).toEqual([
+        '-filter_threads',
+        '1',
+        '-protocol_whitelist',
+        'file,pipe',
+        '-threads',
+        '1',
+        '-i',
+        sourcePath,
+      ]);
+      const outputArgs = args.slice(inputIndex + 2);
+      const outputThreads = outputArgs.indexOf('-threads');
+      expect(outputArgs.slice(outputThreads, outputThreads + 2)).toEqual(['-threads', '2']);
       expect(args).toContain('+faststart');
       expect(args).toContain('0:a?');
       expect(args).toContain('aac');
@@ -108,16 +122,37 @@ describe('WorkerFfmpegVideoPreviewGenerator', () => {
   });
 
   it('degrades on FFmpeg timeout/failure and cleans temporary files', async () => {
-    let outputPath = '';
-    const runner = vi.fn(async (_binary: string, args: string[], timeoutMs: number) => {
-      outputPath = args.at(-1)!;
-      expect(timeoutMs).toBe(1234);
+    const archiveDirectory = await mkdtemp(join(sourceDirectory, 'archive-'));
+    const runner = vi.fn(async (_binary: string, _args: string[], _timeoutMs: number) => {
       throw new Error('synthetic timeout');
     });
-    const generator = new WorkerFfmpegVideoPreviewGenerator({ timeoutMs: 1234, runner });
+    const generator = new WorkerFfmpegVideoPreviewGenerator({
+      timeoutMs: 1234,
+      archiveDirectory,
+      runner,
+    });
 
     await expect(generator.generate(createInput())).resolves.toBeUndefined();
-    await expect(stat(outputPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(runner).toHaveBeenCalledExactlyOnceWith('ffmpeg', expect.any(Array), 1234);
+    const args = runner.mock.calls[0][1];
+    const outputPath = args.at(-1)!;
+    expect(dirname(dirname(outputPath))).toBe(archiveDirectory);
+    expect(await readdir(archiveDirectory)).toEqual([]);
+  });
+
+  it('skips preview when the configured directory is unavailable and releases the slot', async () => {
+    const runner = vi.fn(async (_binary: string, args: string[]) => {
+      await writeFile(args.at(-1)!, Buffer.from('preview'));
+    });
+    const archiveDirectory = join(sourceDirectory, 'missing');
+    const generator = new WorkerFfmpegVideoPreviewGenerator({ archiveDirectory, runner });
+
+    await expect(generator.generate(createInput())).resolves.toBeUndefined();
+    expect(runner).not.toHaveBeenCalled();
+    await expect(stat(archiveDirectory)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(
+      new WorkerFfmpegVideoPreviewGenerator({ runner }).generate(createInput()),
+    ).resolves.toMatchObject({ mimeType: 'video/mp4' });
   });
 
   it('does not exceed one concurrent preview transcode', async () => {

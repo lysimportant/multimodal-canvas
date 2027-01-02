@@ -1802,6 +1802,241 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     });
   });
 
+  it('服务端文档字节预算不足时保持原画布，不提交部分任务', async () => {
+    const label = seedBatchNode('text', 2, '测试画布字节预算'.repeat(30));
+    const originalFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await originalFetch(input, init);
+      if (String(input).endsWith('/canvas') && (!init?.method || init.method === 'GET'))
+        response.headers.set('x-canvas-body-limit-bytes', '1500');
+      return response;
+    });
+    const { user } = await renderCanvas();
+    await user.click(findNodeByLabel(label)!);
+    const editor = await screen.findByRole('region', { name: `${label}生成设置` });
+    await user.click(within(editor).getByRole('button', { name: '生成' }));
+    await screen.findByText(/超过服务允许的保存大小/);
+    expect(flowNodes()).toHaveLength(1);
+    expect(nodeRunRequestCounts.size).toBe(0);
+    expect(canvas.nodes[0]?.data.generationBatch).toBeUndefined();
+    expect(within(editor).getByRole('button', { name: '生成' })).toBeEnabled();
+  });
+
+  it('SSE 按相同任务确认终态，其他运行的结果不会提前解锁，也不额外轮询', async () => {
+    const label = seedBatchNode('text', 1, 'Write a sample.');
+    const emit = captureRunEvents();
+    defaultNodeRunOverride = { status: 'running' };
+    const { user } = await renderCanvas();
+    await user.click(findNodeByLabel(label)!);
+    const editor = await screen.findByRole('region', { name: `${label}生成设置` });
+    const button = within(editor).getByRole('button', { name: '生成' });
+    const node = canvas.nodes[0]!;
+    const run = createRestoredRun(node);
+    act(() => emit({ ...run, targetNodeId: 'other', id: 'other' }));
+    await user.click(button);
+    await waitFor(() => expect(nodeRunRequestCounts.get(node.id)).toBe(1));
+    expect(within(editor).getByRole('button', { name: /^(停止生成|生成中)$/ })).toBeInTheDocument();
+    act(() => emit({ ...run, id: `run_${node.id}_0` }));
+    await screen.findByText(`${label} 已完成`);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/v1/runs/run_'))).toBe(false);
+    expect(within(editor).getByRole('button', { name: '生成' })).toBeEnabled();
+  });
+
+  it('事件流断开后只查原任务，状态接口限流期间重连也不会重新提交', async () => {
+    const label = seedBatchNode('text', 1, 'Resume watching the same run.');
+    let connection!: (connected: boolean) => void;
+    vi.spyOn(authClient, 'openAuthEventStream').mockImplementation(async (_, __, ___, options) => {
+      connection = options!.onConnectionChange!;
+      connection(true);
+    });
+    const { user } = await renderCanvas();
+    await user.click(findNodeByLabel(label)!);
+    const editor = await screen.findByRole('region', { name: `${label}生成设置` });
+    const originalFetch = fetchMock.getMockImplementation()!;
+    const reads: string[] = [];
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await originalFetch(input, init);
+      if (String(input).match(/\/nodes\/[^/]+\/runs$/) && init?.method === 'POST') {
+        const { run } = await response.json();
+        return jsonResponse({ run: { ...run, status: 'queued', progress: 0 } }, 202);
+      }
+      if (String(input).includes('/v1/runs/run_')) {
+        reads.push(String(input));
+        if (reads.length === 1)
+          return jsonResponse({ code: 'rate_limit_exceeded', retryAfterSeconds: 1 }, 429);
+      }
+      return response;
+    });
+    await user.click(within(editor).getByRole('button', { name: '生成' }));
+    await waitFor(() => expect(nodeRunRequestCounts.size).toBe(1));
+    expect(reads).toHaveLength(0);
+    act(() => connection(false));
+    await waitFor(() => expect(reads).toHaveLength(1));
+    act(() => {
+      connection(true);
+      connection(false);
+    });
+    await screen.findByText(`${label} 已完成`, {}, { timeout: 3000 });
+    expect(reads).toEqual([expect.stringContaining('/v1/runs/run_batch-root_0'), reads[0]]);
+    expect([...nodeRunRequestCounts.values()]).toEqual([1]);
+  });
+
+  it('普通生成一次提交 32 份，保存的目标与请求顺序一一对应且身份独立', async () => {
+    const label = seedBatchNode('text', 32, 'Create independent drafts.');
+    const { user } = await renderCanvas();
+    await user.click(findNodeByLabel(label)!);
+    const editor = await screen.findByRole('region', { name: `${label}生成设置` });
+    const originalFetch = fetchMock.getMockImplementation()!;
+    let releaseFirst!: () => void;
+    const firstResponse = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let attempts = 0;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await originalFetch(input, init);
+      if (String(input).match(/\/nodes\/[^/]+\/runs$/) && init?.method === 'POST') {
+        attempts += 1;
+        if (attempts === 1) await firstResponse;
+      }
+      return response;
+    });
+    await user.click(within(editor).getByRole('button', { name: '生成' }));
+    await waitFor(() => expect(attempts).toBe(32));
+    await act(async () => releaseFirst());
+    await screen.findByText('已完成 32 份生成');
+    expect(canvas.nodes).toHaveLength(32);
+    expect([...nodeRunRequestCounts.keys()]).toEqual(canvas.nodes.map((node) => node.id));
+    expect([...nodeRunRequestCounts.values()]).toEqual(Array(32).fill(1));
+    const keys = canvas.nodes.map((node) => lastNodeRunBody(node.id).idempotencyKey);
+    expect(new Set(keys).size).toBe(32);
+    for (const [index, node] of canvas.nodes.entries()) {
+      expect(keys[index]).toMatch(new RegExp(`^canvas:operation-.+:${index}$`));
+      expect(lastNodeRunBody(node.id).canvasRevision).toBe(canvas.revision);
+    }
+  });
+
+  it.each(['派生节点', '更改正文', '明确限流'] as const)(
+    '批次第二份出现%s时，仅在确认输入一致且未受理时沿用原身份',
+    async (change) => {
+      const label = seedBatchNode('text', 3, 'Original input');
+      const { user } = await renderCanvas();
+      await user.click(findNodeByLabel(label)!);
+      const editor = await screen.findByRole('region', { name: `${label}生成设置` });
+      const originalFetch = fetchMock.getMockImplementation()!;
+      const submitted: Array<{ idempotencyKey: string; canvasRevision: number }> = [];
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).match(/\/nodes\/[^/]+\/runs$/) && init?.method === 'POST') {
+          submitted.push(JSON.parse(String(init.body)));
+          if (submitted.length === 2) {
+            if (change === '明确限流')
+              return jsonResponse({ code: 'rate_limit_exceeded', retryAfterSeconds: 1 }, 429);
+            canvas.revision++;
+            if (change === '更改正文') canvas.nodes[1]!.data.prompt = 'Edited elsewhere';
+            else canvas.nodes.push({ ...canvas.nodes[0]!, id: 'derived' });
+            return jsonResponse({ code: 'revision_conflict', revision: canvas.revision }, 409);
+          }
+        }
+        return originalFetch(input, init);
+      });
+      await user.click(within(editor).getByRole('button', { name: '生成' }));
+      if (change === '更改正文') {
+        await screen.findByText(/已完成 2\/3 份.*已确认受理 2 份/);
+        expect(submitted).toHaveLength(3);
+        expect([...nodeRunRequestCounts.keys()]).toEqual([
+          canvas.nodes[0]!.id,
+          canvas.nodes[2]!.id,
+        ]);
+        return;
+      }
+      await screen.findByText('已完成 3 份生成', {}, { timeout: 3000 });
+      expect(submitted).toHaveLength(4);
+      expect(new Set(submitted.slice(0, 3).map((entry) => entry.idempotencyKey)).size).toBe(3);
+      expect(submitted[3]!.idempotencyKey).toBe(submitted[1]!.idempotencyKey);
+      expect(submitted[2]!.canvasRevision).toBe(submitted[0]!.canvasRevision);
+      expect(submitted[3]!.canvasRevision).toBe(canvas.revision);
+      expect([...nodeRunRequestCounts.values()]).toEqual([1, 1, 1]);
+    },
+  );
+
+  it('批次两波 409 分别共享修订读取，重复冲突最多提交两次', async () => {
+    const label = seedBatchNode('text', 4, 'Original input');
+    const { user } = await renderCanvas();
+    await user.click(findNodeByLabel(label)!);
+    const editor = await screen.findByRole('region', { name: `${label}生成设置` });
+    const originalFetch = fetchMock.getMockImplementation()!;
+    const submitted = new Map<string, Array<{ idempotencyKey: string; canvasRevision: number }>>();
+    const reads: number[] = [];
+    let releaseSecondWave!: () => void;
+    const secondWave = new Promise<void>((resolve) => {
+      releaseSecondWave = resolve;
+    });
+    let releaseSecondRead!: () => void;
+    const secondRead = new Promise<void>((resolve) => {
+      releaseSecondRead = resolve;
+    });
+    let nextRevision = 0;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), 'http://localhost:3000').pathname;
+      const nodeId = /^\/v1\/nodes\/([^/]+)\/runs$/.exec(path)?.[1];
+      if (nodeId && init?.method === 'POST') {
+        const attempts = submitted.get(nodeId) ?? [];
+        submitted.set(nodeId, attempts);
+        attempts.push(JSON.parse(String(init.body)));
+        const index = canvas.nodes.findIndex((node) => node.id === nodeId);
+        if (attempts.length === 1) {
+          const revision = attempts[0]!.canvasRevision + (index < 2 ? 1 : 2);
+          if (index >= 2) await secondWave;
+          nextRevision = Math.max(nextRevision, revision);
+          return jsonResponse({ code: 'revision_conflict', revision }, 409);
+        }
+        if (index === 3)
+          return jsonResponse({ code: 'revision_conflict', revision: nextRevision + 1 }, 409);
+      }
+      if (path.endsWith('/canvas') && init?.cache === 'no-store' && nextRevision) {
+        const revision = nextRevision;
+        reads.push(revision);
+        if (reads.length === 2) await secondRead;
+        canvas = { ...canvas, revision };
+        return jsonResponse({ canvas });
+      }
+      return originalFetch(input, init);
+    });
+
+    try {
+      await user.click(within(editor).getByRole('button', { name: '生成' }));
+      await waitFor(() => expect(submitted.size).toBe(4));
+      const [first, second, third, fourth] = canvas.nodes.map((node) => submitted.get(node.id)!);
+      const initialRevision = first![0]!.canvasRevision;
+      await waitFor(() => {
+        expect(first).toHaveLength(2);
+        expect(second).toHaveLength(2);
+      });
+      expect(reads).toEqual([initialRevision + 1]);
+      expect(third).toHaveLength(1);
+      expect(fourth).toHaveLength(1);
+
+      await act(async () => releaseSecondWave());
+      await waitFor(() => expect(reads).toEqual([initialRevision + 1, initialRevision + 2]));
+      await act(async () => releaseSecondRead());
+      await screen.findByText(/已完成 3\/4 份，已确认受理 3 份/);
+      expect(reads).toEqual([initialRevision + 1, initialRevision + 2]);
+      for (const [index, attempts] of [first!, second!, third!, fourth!].entries()) {
+        expect(attempts.map(({ canvasRevision }) => canvasRevision)).toEqual([
+          initialRevision,
+          initialRevision + (index < 2 ? 1 : 2),
+        ]);
+        expect(attempts[1]).toEqual({
+          ...attempts[0],
+          canvasRevision: initialRevision + (index < 2 ? 1 : 2),
+        });
+      }
+      expect([...nodeRunRequestCounts.values()]).toEqual([1, 1, 1]);
+    } finally {
+      releaseSecondWave();
+      releaseSecondRead();
+    }
+  });
+
   it('数量为 3 时分别运行并保存卡牌归属，展开状态可以持久化', async () => {
     const label = seedBatchNode('text', 3, 'Create three independent drafts.');
     const { user } = await renderCanvas();
@@ -1817,11 +2052,17 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     const root = canvas.nodes.find((node) => node.data.generationBatch?.index === 0)!;
     expect(root.data.generationCount).toBe(3);
     expect(root.data.generationBatchExpanded).toBe(false);
+    const keys = new Set<string>();
     for (const node of canvas.nodes) {
+      const body = lastNodeRunBody(node.id);
+      expect(body.canvasRevision).toBe(canvas.revision);
+      expect(body.idempotencyKey).toMatch(/^canvas:operation-.+:\d+$/);
+      keys.add(String(body.idempotencyKey));
       expect(node.data.generationBatch?.rootNodeId).toBe(root.id);
       expect(runPromptOf(node.id)).toBe('Create three independent drafts.');
       expect(lastNodeRunBody(node.id).parameters).not.toHaveProperty('generationCount');
     }
+    expect(keys.size).toBe(3);
     await user.click(screen.getByRole('button', { name: /展开.*结果/ }));
     fireEvent.keyDown(window, { key: 's', ctrlKey: true });
     await waitFor(() =>
@@ -1832,8 +2073,8 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     expect(within(editor).getByRole('button', { name: '生成' })).toBeEnabled();
   });
 
-  it.each(['断网', 'HTTP 400'] as const)(
-    '批量提交%s后停止后续 POST，保留已提交结果且不自动重试',
+  it.each(['断网', 'HTTP 400', 'HTTP 409', 'HTTP 409 非安全整数'] as const)(
+    '批量提交第二份%s时其他份独立完成，失败的请求不自动重试',
     async (failure) => {
       const label = seedBatchNode('text', 3, 'Create independent drafts.');
       const { user } = await renderCanvas();
@@ -1846,15 +2087,22 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
           attempts += 1;
           if (attempts === 2) {
             if (failure === '断网') throw new TypeError('Network disconnected');
+            if (failure === 'HTTP 409')
+              return jsonResponse({ error: '画布已变化', code: 'revision_conflict' }, 409);
+            if (failure === 'HTTP 409 非安全整数')
+              return jsonResponse(
+                { code: 'revision_conflict', revision: Number.MAX_SAFE_INTEGER + 1 },
+                409,
+              );
             return jsonResponse({ error: '输入参数不合法' }, 400);
           }
         }
         return originalFetch(input, init);
       });
       await user.click(within(editor).getByRole('button', { name: '生成' }));
-      await screen.findByText(/已完成 1\/3 份.*已停止后续提交/);
-      expect(attempts).toBe(2);
-      expect(nodeRunRequestCounts.size).toBe(1);
+      await screen.findByText(/已完成 2\/3 份.*已确认受理 2 份.*核对运行记录/);
+      expect(attempts).toBe(3);
+      expect([...nodeRunRequestCounts.keys()]).toEqual([canvas.nodes[0]!.id, canvas.nodes[2]!.id]);
       expect(flowNodes()).toHaveLength(3);
       expect(within(editor).getByRole('button', { name: '生成' })).toBeEnabled();
     },
@@ -1879,9 +2127,13 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
       return originalFetch(input, init);
     });
     await user.click(within(editor).getByRole('button', { name: '生成' }));
-    await waitFor(() => expect(attempts).toBe(1));
+    await waitFor(() => expect(attempts).toBe(3));
     expect(flowNodes()).toHaveLength(3);
+    await user.click(screen.getByRole('button', { name: '新建音频生成节点' }));
+    await waitFor(() => expect(flowNodes()).toHaveLength(4));
     await user.click(screen.getByLabelText('画布空白'));
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
+    await waitFor(() => expect(flowNodes()).toHaveLength(3));
     fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
     await screen.findByText(/正在运行或保存，暂不能撤销此操作/);
     expect(flowNodes()).toHaveLength(3);
@@ -1894,6 +2146,92 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
     expect(flowNodes()).toHaveLength(3);
     fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
     await waitFor(() => expect(flowNodes()).toHaveLength(1));
+  });
+
+  it('批次还有待回执成员时保护已结束首节点的历史重做', async () => {
+    const label = seedBatchNode('text', 2, 'Create independent drafts.');
+    const { user } = await renderCanvas();
+    await user.click(findNodeByLabel(label)!);
+    const editor = await screen.findByRole('region', { name: `${label}生成设置` });
+    const originalFetch = fetchMock.getMockImplementation()!;
+    let releaseSibling!: () => void;
+    const siblingReceipt = new Promise<void>((resolve) => {
+      releaseSibling = resolve;
+    });
+    let waitingForSibling = false;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).match(/\/nodes\/(?!batch-root\/)[^/]+\/runs$/) && init?.method === 'POST') {
+        waitingForSibling = true;
+        await siblingReceipt;
+      }
+      return originalFetch(input, init);
+    });
+
+    try {
+      await user.click(within(editor).getByRole('button', { name: '生成' }));
+      await waitFor(() => {
+        expect(waitingForSibling).toBe(true);
+        expect(within(editor).getByRole('button', { name: '生成' })).toBeEnabled();
+      });
+      await user.click(screen.getByRole('button', { name: `删除节点：${label}` }));
+      await waitFor(() => expect(flowNodes()).toHaveLength(1));
+      fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
+      await waitFor(() => expect(flowNodes()).toHaveLength(2));
+      fireEvent.keyDown(window, { key: 'z', ctrlKey: true, shiftKey: true });
+      await screen.findByText(/正在运行或保存，暂不能重做此操作/);
+      expect(flowNodes()).toHaveLength(2);
+    } finally {
+      await act(async () => releaseSibling());
+    }
+
+    await screen.findByText('已完成 2 份生成');
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(flowNodes()).toHaveLength(1));
+    expect(findNodeByLabel(label)).toBeUndefined();
+  });
+
+  it('已结束批次的单节点重跑不阻止重做移除同批其它成员', async () => {
+    const label = seedBatchNode('text', 3, 'Create independent drafts.');
+    const { user } = await renderCanvas();
+    await user.click(findNodeByLabel(label)!);
+    const editor = await screen.findByRole('region', { name: `${label}生成设置` });
+    await user.click(within(editor).getByRole('button', { name: '生成' }));
+    await screen.findByText('已完成 3 份生成');
+    await user.click(screen.getByRole('button', { name: /展开.*结果/ }));
+    const retryLabel = `${label} 2`;
+    const removedLabel = `${label} 3`;
+    await user.click(screen.getByRole('button', { name: `删除节点：${removedLabel}` }));
+    await waitFor(() => expect(flowNodes()).toHaveLength(2));
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
+    await waitFor(() => expect(flowNodes()).toHaveLength(3));
+
+    const originalFetch = fetchMock.getMockImplementation()!;
+    let releaseRetry!: () => void;
+    const retryReceipt = new Promise<void>((resolve) => {
+      releaseRetry = resolve;
+    });
+    let waitingForRetry = false;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).match(/\/nodes\/[^/]+\/runs$/) && init?.method === 'POST') {
+        waitingForRetry = true;
+        await retryReceipt;
+      }
+      return originalFetch(input, init);
+    });
+
+    try {
+      await user.click(findNodeByLabel(retryLabel)!);
+      const retryEditor = await screen.findByRole('region', { name: `${retryLabel}生成设置` });
+      await user.click(within(retryEditor).getByRole('button', { name: '生成' }));
+      await waitFor(() => expect(waitingForRetry).toBe(true));
+      fireEvent.keyDown(window, { key: 'z', ctrlKey: true, shiftKey: true });
+      await waitFor(() => expect(flowNodes()).toHaveLength(2));
+      expect(findNodeByLabel(retryLabel)).toBeDefined();
+      expect(findNodeByLabel(removedLabel)).toBeUndefined();
+    } finally {
+      await act(async () => releaseRetry());
+    }
+    await screen.findByText(`${retryLabel} 已完成`);
   });
 
   it('批量首份请求等待期间禁止删除首节点，完成后可正常删除', async () => {
@@ -1911,12 +2249,17 @@ describe('画布编辑器交互', { timeout: 15_000 }, () => {
       const response = await originalFetch(input, init);
       if (String(input).match(/\/nodes\/[^/]+\/runs$/) && init?.method === 'POST') {
         attempts += 1;
-        if (attempts === 1) await firstResponse;
+        if (attempts === 1) {
+          await firstResponse;
+          // POST 只确认受理，随后必须查询同一个 Run 才能确认完成。
+          const { run } = await response.json();
+          return jsonResponse({ run: { ...run, status: 'queued', progress: 0 } }, 202);
+        }
       }
       return response;
     });
     await user.click(within(editor).getByRole('button', { name: '生成' }));
-    await waitFor(() => expect(attempts).toBe(1));
+    await waitFor(() => expect(attempts).toBe(3));
     const root = canvas.nodes.find((node) => node.data.generationBatch?.index === 0)!;
     expect(flowNodes()).toHaveLength(3);
     await user.click(screen.getByRole('button', { name: '删除节点：文字生成节点' }));

@@ -174,6 +174,82 @@ describe('canvas document conversion', () => {
     expect(document.nodes[0].data.mimeType).toBeUndefined();
   });
 
+  it('恢复旧文档时保留展示回退，未编辑回退不落盘，显式尺寸和 MIME 变化可再保存', () => {
+    const document: CanvasDocument = {
+      revision: 6,
+      nodes: [
+        {
+          id: 'legacy',
+          type: 'image',
+          position: { x: 1, y: 2 },
+          data: { label: '旧节点', mediaType: 'image', mode: 'generate' },
+        },
+        {
+          id: 'sized',
+          type: 'image',
+          position: { x: 3, y: 4 },
+          width: 512,
+          height: 288,
+          data: {
+            label: '旧尺寸',
+            mediaType: 'image',
+            mode: 'generate',
+            mimeType: 'image/webp',
+          },
+        },
+      ],
+      edges: [],
+    };
+
+    const flow = fromCanvasDocument(document);
+    expect(flow.nodes[0]).toMatchObject({
+      width: DEFAULT_FLOW_NODE_WIDTH,
+      height: DEFAULT_FLOW_NODE_HEIGHT,
+      data: { mimeType: 'application/octet-stream' },
+    });
+    expect(flow.nodes[1]).toMatchObject({
+      width: 512,
+      height: 288,
+      data: { mimeType: 'image/webp' },
+    });
+
+    const untouched = toCanvasDocument(flow.nodes, flow.edges, 7);
+    expect(untouched.nodes[0]).not.toHaveProperty('width');
+    expect(untouched.nodes[0]).not.toHaveProperty('height');
+    expect(untouched.nodes[0].data).not.toHaveProperty('mimeType');
+    expect(untouched.nodes[1]).toMatchObject({ width: 512, height: 288 });
+    expect(untouched.nodes[1].data.mimeType).toBe('image/webp');
+
+    const explicitlyResized = withNodeAutoGrowthLimit({
+      ...flow.nodes[0]!,
+      width: DEFAULT_FLOW_NODE_WIDTH,
+      height: DEFAULT_FLOW_NODE_HEIGHT,
+    });
+    const savedFallbackSize = toCanvasDocument([explicitlyResized], [], 7);
+    expect(savedFallbackSize.nodes[0]).toMatchObject({
+      width: DEFAULT_FLOW_NODE_WIDTH,
+      height: DEFAULT_FLOW_NODE_HEIGHT,
+    });
+
+    const edited = flow.nodes.map((node) =>
+      node.id === 'legacy'
+        ? {
+            ...node,
+            width: 480,
+            height: 300,
+            data: { ...node.data, mimeType: 'image/jpeg' },
+          }
+        : node,
+    );
+    const saved = toCanvasDocument(edited, flow.edges, 8);
+    expect(saved.nodes[0]).toMatchObject({ width: 480, height: 300 });
+    expect(saved.nodes[0].data.mimeType).toBe('image/jpeg');
+
+    const restored = fromCanvasDocument(saved);
+    const resaved = toCanvasDocument(restored.nodes, restored.edges, 9);
+    expect(resaved.nodes).toEqual(saved.nodes);
+  });
+
   it('按持久化 order 恢复乱序入边，使编辑器编号与再次保存顺序一致', () => {
     const sources = ['first', 'second', 'third'].map((id) =>
       flowNode(id, 'image', {
@@ -371,6 +447,7 @@ describe('canvas document conversion', () => {
       { width: DEFAULT_FLOW_NODE_WIDTH, height: 297.25 },
     ]);
     const saved = toCanvasDocument(recovered.nodes, recovered.edges, document.revision);
+    expect(saved.nodes).toEqual(document.nodes);
     expect(fromCanvasDocument(saved).nodes).toEqual(recovered.nodes);
     expect(document).toEqual(before);
   });

@@ -70,7 +70,7 @@ describe('多来源连线', () => {
     const target: AssetFlowNode = {
       ...node('target'),
       type: 'video',
-      data: { label: '视频', mediaType: 'video', mode: 'generate', videoMode: 'first_last_frame' },
+      data: { label: '视频', mediaType: 'video', mode: 'generate' },
     };
     expect(() =>
       planCanvasConnections(
@@ -79,6 +79,31 @@ describe('多来源连线', () => {
         [],
       ),
     ).toThrow('无法连接');
+  });
+
+  it('多选图片连入首尾帧视频时按次序自动填入首帧与尾帧', () => {
+    const img1 = node('img1');
+    const img2 = node('img2');
+    const video: AssetFlowNode = {
+      ...node('video'),
+      type: 'video',
+      data: { label: '视频', mediaType: 'video', mode: 'generate', videoMode: 'first_last_frame' },
+    };
+    const added = planCanvasConnections(
+      {
+        source: 'img1',
+        target: 'video',
+        sourceHandle: 'output:image',
+        targetHandle: null,
+        selectedSourceIds: ['img1', 'img2'],
+      },
+      [img1, img2, video],
+      [],
+    );
+    expect(added.map((edge) => [edge.source, edge.targetHandle])).toEqual([
+      ['img1', 'input:firstFrame'],
+      ['img2', 'input:lastFrame'],
+    ]);
   });
 
   it('原有视频协议允许的输入仍然全部连线，不按模式名称或图片数量拦截', () => {

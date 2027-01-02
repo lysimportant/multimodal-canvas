@@ -1233,4 +1233,107 @@ describe('资源提及 HTTP 边界', () => {
     expect(readMetadata).toHaveBeenCalled();
     expect(readContent).not.toHaveBeenCalled();
   });
+
+  it('PATCH /canvas 优先调用 getCanvasRevision 并批量校验 mention 元数据与版本', async () => {
+    const assetStore = new MemoryAssetStore();
+    const projectStore = new MemoryProjectStore();
+    const runService = new MemoryRunService({ stepDelayMs: 5 });
+    const project = await projectStore.create({ name: '批量提及校验' });
+    const projectImg = await assetStore.create({
+      projectId: project.id,
+      name: 'project.png',
+      mediaType: 'image',
+      mimeType: 'image/png',
+      content: Buffer.from('proj-bytes'),
+    });
+    const globalImg = await assetStore.create({
+      name: 'global.png',
+      mediaType: 'image',
+      mimeType: 'image/png',
+      content: Buffer.from('global-bytes'),
+    });
+    const getCanvasRevision = vi.fn(async () => 0);
+    const getCanvasSpy = vi.spyOn(projectStore, 'getCanvas');
+    const getMetadataSpy = vi.spyOn(assetStore, 'getMetadata');
+    const listVersionsSpy = vi.spyOn(assetStore, 'listVersions');
+    const getMetadataMany = vi.fn(
+      async (ids: readonly string[], scope?: Parameters<typeof assetStore.getMetadata>[1]) => {
+        const result = new Map();
+        for (const id of ids) {
+          const item = await assetStore.getMetadata(id, scope);
+          if (item) result.set(id, item);
+        }
+        return result;
+      },
+    );
+    const listVersionsMany = vi.fn(
+      async (ids: readonly string[], scope?: Parameters<typeof assetStore.listVersions>[1]) => {
+        const result = new Map();
+        for (const id of ids) {
+          const found = await assetStore.getMetadata(id, scope);
+          if (found) result.set(id, await assetStore.listVersions(id, scope));
+        }
+        return result;
+      },
+    );
+    const batchedProjects = Object.assign(projectStore, { getCanvasRevision });
+    const batchedAssets = Object.assign(assetStore, { getMetadataMany, listVersionsMany });
+    const app = buildApp({
+      logger: false,
+      assetStore: batchedAssets,
+      projectStore: batchedProjects,
+      runService,
+    });
+    apps.push(app);
+    getCanvasSpy.mockClear();
+    getMetadataSpy.mockClear();
+    listVersionsSpy.mockClear();
+
+    const response = await app.inject({
+      method: 'PATCH',
+      url: `/v1/projects/${project.id}/canvas`,
+      payload: {
+        revision: 0,
+        nodes: [
+          {
+            id: 'node-batch',
+            type: 'image',
+            position: { x: 0, y: 0 },
+            data: {
+              label: '批量节点',
+              mediaType: 'image',
+              mode: 'generate',
+              promptDocument: {
+                version: 1,
+                blocks: [
+                  {
+                    type: 'mention',
+                    mentionId: 'm-proj',
+                    assetId: projectImg.id,
+                    assetVersion: 1,
+                    label: 'project.png',
+                    mediaType: 'image',
+                  },
+                  {
+                    type: 'mention',
+                    mentionId: 'm-global',
+                    assetId: globalImg.id,
+                    assetVersion: 1,
+                    label: 'global.png',
+                    mediaType: 'image',
+                  },
+                ],
+              },
+            },
+          },
+        ],
+        edges: [],
+      },
+    });
+    expect(response.statusCode, response.body).toBe(200);
+    expect(getCanvasRevision).toHaveBeenCalledTimes(1);
+    expect(getCanvasSpy).not.toHaveBeenCalled();
+    expect(getMetadataMany).toHaveBeenCalledTimes(2);
+    expect(listVersionsMany).toHaveBeenCalledTimes(2);
+  });
 });

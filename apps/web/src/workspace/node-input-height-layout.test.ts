@@ -97,9 +97,9 @@ describe('桌面节点输入区高度', () => {
     );
   });
 
-  it('快速编辑的纯文本和资源引用固定为 250px，父面板受限时不压缩提示词组', () => {
+  it('快速编辑的纯文本和资源引用固定为 150px，父面板受限时不压缩提示词组', () => {
     expect(layoutCss).toMatch(
-      /\.node-quick-editor \.node-quick-editor-prompt :is\(textarea, \.resource-mention-input\) \{ height: 250px; max-height: 250px; min-height: 250px; overflow-y: auto; resize: none; \}/,
+      /\.node-quick-editor \.node-quick-editor-prompt :is\(textarea, \.resource-mention-input\) \{ height: 150px; max-height: 150px; min-height: 150px; overflow-y: auto; resize: none; \}/,
     );
     expect(layoutCss).toMatch(
       /\.node-quick-editor \.node-quick-editor-prompt-group \{ flex: 0 0 auto; \}/,

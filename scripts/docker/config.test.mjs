@@ -51,8 +51,12 @@ const environment = {
 const root = fileURLToPath(new URL('../../', import.meta.url));
 
 /** 调用 Compose 自身解析服务配置；不启动或修改容器。 */
-function compose({ profile, values = {} } = {}) {
-  const arguments_ = ['compose', '-f', 'compose.yaml'];
+function compose({ profile, values = {}, overlays = [], autoOverride = false } = {}) {
+  const arguments_ = ['compose'];
+  if (!autoOverride) {
+    arguments_.push('-f', 'compose.yaml');
+    for (const overlay of overlays) arguments_.push('-f', overlay);
+  }
   if (profile) arguments_.push('--profile', profile);
   arguments_.push('config', '--format', 'json');
   return JSON.parse(
@@ -220,6 +224,7 @@ test('默认不挂载本地上传或生成结果缓存卷，媒体读写直接�
   const { services, volumes } = compose();
   assert.equal(volumes.local_uploads, undefined);
   assert.equal(volumes.result_media_cache, undefined);
+  assert.equal(volumes.worker_archive, undefined);
   const removedSources = new Set(['local_uploads', 'result_media_cache']);
   const removedTargets = new Set(['/var/lib/canvas-uploads', '/var/lib/canvas-results']);
   for (const [name, service] of Object.entries(services)) {
@@ -227,14 +232,81 @@ test('默认不挂载本地上传或生成结果缓存卷，媒体读写直接�
       ({ source, target }) => removedSources.has(source) || removedTargets.has(target),
     );
     assert.equal(badMounts.length, 0, `${name} 不应挂载本地缓存卷`);
+    assert.ok(!(service.volumes ?? []).some(({ target }) => target === '/run/video-archive'));
     for (const key of [
       'UPLOAD_LOCAL_FIRST',
       'UPLOAD_LOCAL_ROOT',
       'RESULT_MEDIA_CACHE_ROOT',
       'RESULT_CDN_HOSTS',
+      'RESULT_ASSET_ARCHIVE_DIR',
     ]) {
       assert.equal(service.environment?.[key], undefined, `${name} 不应设置 ${key}`);
     }
+  }
+});
+
+test('自动加载服务器覆盖后，只有 Worker 挂载可写归档卷', () => {
+  const internalUrl = 'http://new-api-internal:3000';
+  const archivePath = '/run/video-archive';
+  const { services, volumes, networks } = compose({
+    autoOverride: true,
+    values: { NEW_API_INTERNAL_BASE_URL: internalUrl },
+  });
+  assert.ok(volumes.worker_archive);
+  assert.equal(networks['canvas-newapi-link'].external, true);
+  for (const [name, service] of Object.entries(services)) {
+    const archiveMounts = (service.volumes ?? []).filter(
+      ({ source, target }) => source === 'worker_archive' || target === archivePath,
+    );
+    const isWorker = name === 'worker';
+    assert.equal(Object.hasOwn(service.networks, 'canvas-newapi-link'), isWorker);
+    assert.equal(service.environment?.RESULT_ASSET_ARCHIVE_DIR, isWorker ? archivePath : undefined);
+    assert.equal(archiveMounts.length, isWorker ? 1 : 0);
+    if (!isWorker) continue;
+    assert.ok(Object.hasOwn(service.networks, 'default'));
+    assert.equal(service.environment.NEW_API_INTERNAL_BASE_URL, internalUrl);
+    assert.equal(service.read_only, true);
+    assert.ok(
+      service.volumes.some(
+        ({ source, target, read_only }) =>
+          source === 'app_secrets' && target === '/run/multimodal' && read_only === true,
+      ),
+    );
+    const [archive] = archiveMounts;
+    assert.equal(archive.type, 'volume');
+    assert.equal(archive.source, 'worker_archive');
+    assert.equal(archive.target, archivePath);
+    assert.ok(!archive.read_only);
+  }
+});
+
+test('归档挂载只供 Worker 使用，并保留内部上游网络、默认网络和独立超分目录', () => {
+  const internalUrl = 'http://new-api-internal:3000';
+  const { services, networks } = compose({
+    overlays: ['compose.override.yaml', 'compose.video-archive.yaml'],
+    values: { NEW_API_INTERNAL_BASE_URL: internalUrl },
+  });
+  assert.equal(networks['canvas-newapi-link'].external, true);
+  const target = '/run/video-archive';
+  for (const [name, service] of Object.entries(services)) {
+    const archive = service.volumes?.find((volume) => volume.target === target);
+    const shared = Object.hasOwn(service.networks, 'canvas-newapi-link');
+    assert.equal(shared, name === 'worker');
+    if (name !== 'worker') {
+      assert.equal(archive, undefined);
+      assert.equal(service.environment?.RESULT_ASSET_ARCHIVE_DIR, undefined);
+      continue;
+    }
+    assert.ok(Object.hasOwn(service.networks, 'default'));
+    assert.equal(service.environment.NEW_API_INTERNAL_BASE_URL, internalUrl);
+    assert.equal(service.environment.RESULT_ASSET_ARCHIVE_DIR, target);
+    assert.equal(service.environment.VIDEO_UPSCALE_TEMP_DIR, '/run/video-upscale');
+    assert.ok(service.tmpfs.some((mount) => mount.startsWith('/run/video-upscale:')));
+    assert.equal(service.volumes.filter((volume) => volume.target === target).length, 1);
+    assert.equal(archive.type, 'bind');
+    assert.equal(archive.source, '/var/lib/canvas-video-archive');
+    assert.ok(!archive.read_only);
+    assert.ok(!archive.bind?.create_host_path);
   }
 });
 

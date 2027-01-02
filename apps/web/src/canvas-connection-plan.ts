@@ -17,7 +17,7 @@ export function planCanvasConnections(
   nodes: AssetFlowNode[],
   edges: FlowEdge[],
 ): FlowEdge[] {
-  const resolved = resolveCanvasConnectionTargetHandle(connection, nodes);
+  const resolved = resolveCanvasConnectionTargetHandle(connection, nodes, edges);
   if (!resolved) {
     if (selectedSourceIds) throw new Error('所选来源无法连接到此输入，请检查目标节点的模式');
     return [];
@@ -68,13 +68,22 @@ export function planCanvasConnections(
     if (!source) throw new Error('选区中的来源已不存在或不可见，请重新选择后重试');
     if (source.data.enabled === false)
       throw new Error(`「${source.data.label}」已停用，请先启用后再连线`);
-    const candidate = resolveSelectionSourceConnection(
-      source,
-      target,
-      anchor,
-      role,
-      resolved.sourceHandle,
-    );
+    const candidate =
+      target.data.mediaType === 'video' &&
+      target.data.videoMode === 'first_last_frame' &&
+      source.data.mediaType === 'image' &&
+      anchor.data.mediaType === 'image'
+        ? resolveCanvasConnectionTargetHandle(
+            {
+              source: source.id,
+              target: target.id,
+              sourceHandle: source.id === anchor.id ? resolved.sourceHandle : null,
+              targetHandle: null,
+            },
+            [source, target],
+            [...edges, ...additions],
+          )
+        : resolveSelectionSourceConnection(source, target, anchor, role, resolved.sourceHandle);
     if (!candidate)
       throw new Error(`「${source.data.label}」无法连接到此输入，请检查目标节点的模式`);
     add(candidate, source);

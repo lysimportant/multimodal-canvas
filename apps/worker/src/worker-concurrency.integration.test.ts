@@ -259,7 +259,7 @@ describe.skipIf(!isolatedRedis)('隔离 Redis 的真实 Worker Run 并发', () =
       await expect
         .poll(() => [...fixture.entered].sort(), { timeout: 4_000 })
         .toEqual(fixture.runs.map(({ runId }) => runId).sort());
-      expect(fixture.worker.opts.concurrency).toBe(20);
+      expect(fixture.worker.concurrency).toBeGreaterThanOrEqual(2);
       expect(await fixture.queue.getActiveCount()).toBe(2);
       expect(fixture.execute.mock.calls.map(([request]) => request.snapshot.targetNodeId)).toEqual([
         'draft',
@@ -309,25 +309,22 @@ describe.skipIf(!isolatedRedis)('隔离 Redis 的真实 Worker Run 并发', () =
     }
   }, 15_000);
 
-  it('显式并发 1 在第一个 Run 的 gate 释放前保留第二个 Run 排队', async () => {
+  it('遗留环境值 1 不限制 Run 并发', async () => {
     vi.stubEnv('WORKER_CONCURRENCY', '1');
     const fixture = createFixture();
     try {
       await fixture.enqueue();
-      await expect.poll(() => fixture.entered.size).toBe(1);
+      await expect.poll(() => fixture.entered.size).toBe(2);
       expect(await fixture.queue.getJobCounts('active', 'waiting')).toMatchObject({
-        active: 1,
-        waiting: 1,
+        active: 2,
+        waiting: 0,
       });
-      expect(fixture.worker.opts.concurrency).toBe(1);
-      expect(fixture.execute).toHaveBeenCalledTimes(1);
+      expect(fixture.execute).toHaveBeenCalledTimes(2);
       for (const run of fixture.runs) run.gate.release();
       await expect.poll(() => fixture.settled.size, { timeout: 5_000 }).toBe(2);
       for (const run of fixture.runs)
         expect(fixture.settled.get(run.runId)).toMatchObject({ status: 'succeeded' });
-      expect(fixture.execute.mock.calls.map(([request]) => request.runId)).toEqual(
-        fixture.runs.flatMap(({ runId }) => [runId, runId]),
-      );
+      expect(fixture.execute).toHaveBeenCalledTimes(4);
       expect(fixture.workerErrors).toEqual([]);
     } finally {
       await fixture.close();

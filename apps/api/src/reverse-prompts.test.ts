@@ -120,7 +120,6 @@ beforeEach(() => {
   vi.stubEnv('NODE_ENV', 'test');
   vi.stubEnv('API_AUTH_TOKEN', '');
   vi.stubEnv('API_JWT_SECRET', '');
-  vi.stubEnv('RUN_MAX_ACTIVE_PER_PROJECT', '');
   for (const mediaType of ['TEXT', 'IMAGE', 'AUDIO', 'VIDEO'])
     vi.stubEnv(`NEW_API_${mediaType}_MODEL`, '');
 });

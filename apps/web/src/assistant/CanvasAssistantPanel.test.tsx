@@ -27,6 +27,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -47,6 +48,260 @@ function makeNdjsonResponse(events: Array<Record<string, unknown>>): Response {
 }
 
 describe('CanvasAssistantPanel', () => {
+  it('folds only the selected reply and uses smooth scrolling for question anchors', async () => {
+    const storage = new MemoryAssistantStorage();
+    const now = '2026-12-31T10:00:00.000Z';
+    const conversation = createEmptyConversation({
+      accountId: 'account-question-nav',
+      projectId: 'project-question-nav',
+      id: 'conversation-question-nav',
+      title: 'Question navigation',
+    });
+    conversation.messages = [
+      {
+        id: 'question-one',
+        turnId: 'turn-one',
+        role: 'user',
+        content: 'question one',
+        status: 'completed',
+        createdAt: now,
+        updatedAt: now,
+        requestIds: [],
+        runIds: [],
+        toolTraces: [],
+        nodeCitations: [],
+        usages: [],
+      },
+      {
+        id: 'reply-one',
+        turnId: 'turn-one',
+        role: 'assistant',
+        content: 'reply one',
+        status: 'completed',
+        createdAt: now,
+        updatedAt: now,
+        requestIds: [],
+        runIds: [],
+        toolTraces: [],
+        nodeCitations: [],
+        usages: [],
+      },
+      {
+        id: 'question-two',
+        turnId: 'turn-two',
+        role: 'user',
+        content: 'question two',
+        status: 'completed',
+        createdAt: now,
+        updatedAt: now,
+        requestIds: [],
+        runIds: [],
+        toolTraces: [],
+        nodeCitations: [],
+        usages: [],
+      },
+      {
+        id: 'reply-two',
+        turnId: 'turn-two',
+        role: 'assistant',
+        content: 'reply two',
+        status: 'completed',
+        createdAt: now,
+        updatedAt: now,
+        requestIds: [],
+        runIds: [],
+        toolTraces: [],
+        nodeCitations: [],
+        usages: [],
+      },
+    ];
+    await storage.saveConversation(conversation);
+
+    render(
+      <CanvasAssistantPanel
+        presentation="page"
+        accountId="account-question-nav"
+        projectId="project-question-nav"
+        canvasRevision={1}
+        nodes={[]}
+        selectedNodeIds={[]}
+        assets={[]}
+        skills={[]}
+        models={[]}
+        storage={storage}
+        onLocateNode={vi.fn()}
+      />,
+    );
+
+    const firstReply = await screen.findByText('reply one');
+    expect(screen.getByText('reply two')).toBeInTheDocument();
+    const firstReplyArticle = firstReply.closest('article');
+    expect(firstReplyArticle).not.toBeNull();
+    const reportToggle = within(firstReplyArticle as HTMLElement).getByRole('button', {
+      name: '收起汇报',
+    });
+    fireEvent.click(reportToggle);
+    expect(
+      firstReplyArticle?.querySelector('.canvas-assistant-msg-content'),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText('question one')).toBeInTheDocument();
+    expect(screen.getByText('reply two')).toBeInTheDocument();
+
+    const log = screen.getByRole('log');
+    const scrollTo = vi.fn();
+    Object.defineProperties(log, {
+      clientHeight: { value: 200, configurable: true },
+      scrollHeight: { value: 600, configurable: true },
+      scrollTop: { value: 20, writable: true, configurable: true },
+      scrollTo: { value: scrollTo, configurable: true },
+    });
+    const anchors = document.querySelectorAll<HTMLButtonElement>('.assistant-turn-anchor');
+    const questions = document.querySelectorAll<HTMLElement>('[data-question]');
+    Object.defineProperty(log, 'getBoundingClientRect', {
+      value: () => ({
+        top: 100,
+        bottom: 300,
+        left: 0,
+        right: 300,
+        width: 300,
+        height: 200,
+      }),
+      configurable: true,
+    });
+    Object.defineProperty(questions[1], 'getBoundingClientRect', {
+      value: () => ({
+        top: 250,
+        bottom: 270,
+        left: 0,
+        right: 20,
+        width: 20,
+        height: 20,
+      }),
+      configurable: true,
+    });
+    fireEvent.click(anchors[1]);
+    expect(scrollTo).toHaveBeenCalledWith({ top: 158, behavior: 'smooth' });
+  });
+
+  it('duplicates a conversation history and deletes only the selected local Agent conversation', async () => {
+    const storage = new MemoryAssistantStorage();
+    const original = createEmptyConversation({
+      accountId: 'account-conversation-actions',
+      projectId: 'project-conversation-actions',
+      id: 'conversation-original',
+      title: '构图方案',
+    });
+    original.messages = [
+      {
+        id: 'message-user-original',
+        turnId: 'turn-original',
+        role: 'user',
+        content: '先做三种布局草案',
+        status: 'completed',
+        createdAt: '2026-12-31T10:00:00.000Z',
+        updatedAt: '2026-12-31T10:00:00.000Z',
+        requestIds: [],
+        runIds: [],
+        toolTraces: [],
+        nodeCitations: [],
+        usages: [],
+      },
+      {
+        id: 'message-assistant-original',
+        turnId: 'turn-original',
+        role: 'assistant',
+        content: '已整理三种构图方案。',
+        status: 'completed',
+        createdAt: '2026-12-31T10:00:01.000Z',
+        updatedAt: '2026-12-31T10:00:01.000Z',
+        requestIds: ['request-original'],
+        runIds: ['run-original'],
+        toolTraces: [],
+        nodeCitations: [],
+        usages: [],
+      },
+    ];
+    await storage.saveConversation(original);
+    const confirm = vi.fn().mockReturnValue(true);
+    vi.stubGlobal('confirm', confirm);
+
+    render(
+      <CanvasAssistantPanel
+        presentation="page"
+        accountId="account-conversation-actions"
+        projectId="project-conversation-actions"
+        canvasRevision={1}
+        nodes={[]}
+        selectedNodeIds={[]}
+        assets={[]}
+        skills={[]}
+        models={[]}
+        storage={storage}
+        onLocateNode={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('button', { name: '构图方案，已完成，当前会话' }),
+      ).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: '复制对话：构图方案' }));
+
+    let saved = await storage.listConversations(
+      'account-conversation-actions',
+      'project-conversation-actions',
+    );
+    await waitFor(async () => {
+      saved = await storage.listConversations(
+        'account-conversation-actions',
+        'project-conversation-actions',
+      );
+      expect(saved).toHaveLength(2);
+    });
+    const duplicate = saved.find((record) => record.id !== original.id);
+    expect(duplicate).toBeDefined();
+    expect(duplicate?.title).toBe('构图方案（副本）');
+    expect(duplicate?.messages.map((message) => message.content)).toEqual(
+      original.messages.map((message) => message.content),
+    );
+    expect(duplicate?.messages.map((message) => message.id)).not.toEqual(
+      original.messages.map((message) => message.id),
+    );
+    expect(duplicate?.messages[0]?.turnId).toBe(duplicate?.messages[1]?.turnId);
+    expect(duplicate?.messages[1]?.runIds).toEqual(['run-original']);
+
+    fireEvent.click(screen.getByRole('button', { name: '删除对话：构图方案（副本）' }));
+    await waitFor(async () => {
+      saved = await storage.listConversations(
+        'account-conversation-actions',
+        'project-conversation-actions',
+      );
+      expect(saved.map((record) => record.id)).toEqual([original.id]);
+    });
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(screen.getByRole('button', { name: '构图方案，已完成，当前会话' })).toHaveAttribute(
+      'aria-current',
+      'true',
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '删除对话：构图方案' }));
+    await waitFor(async () => {
+      saved = await storage.listConversations(
+        'account-conversation-actions',
+        'project-conversation-actions',
+      );
+      expect(saved).toHaveLength(1);
+      expect(saved[0]?.title).toBe('新会话');
+      expect(saved[0]?.messages).toHaveLength(0);
+    });
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole('button', { name: '新会话，未开始，当前会话' })).toHaveAttribute(
+      'aria-current',
+      'true',
+    );
+  });
+
   it('大选区只解析前三个标签，切换选区和改名会更新显示', async () => {
     const nodes = Array.from({ length: 5000 }, (_, index) => ({
       id: String(index),
@@ -544,7 +799,48 @@ describe('CanvasAssistantPanel', () => {
     expect(await toolbar.findByRole('button', { name: '发送' })).toBeInTheDocument();
   });
 
-  it('retains drafts across conversations, searches history, and reconciles interrupted turns read-only', async () => {
+  it('moves focus into the mobile conversation drawer and returns it to the opener', async () => {
+    render(
+      <CanvasAssistantPanel
+        accountId="acc-1"
+        projectId="proj-1"
+        isMobile
+        canvasRevision={1}
+        nodes={[]}
+        selectedNodeIds={[]}
+        assets={[]}
+        skills={[]}
+        models={[]}
+        storage={new MemoryAssistantStorage()}
+        networkFetchImpl={vi.fn(async () => Response.json({ enabled: false, revision: 0 }))}
+        onLocateNode={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /打开画布助手/ }));
+    await waitFor(() => expect(screen.getByRole('switch', { name: '联网已关闭' })).toBeEnabled());
+    const conversationToggle = () => screen.getByRole('button', { name: '展开对话侧栏' });
+    const sidebar = () => screen.getByRole('complementary', { name: '对话' });
+    expect(screen.queryByRole('complementary', { name: '对话' })).not.toBeInTheDocument();
+    fireEvent.click(conversationToggle());
+    expect(sidebar().parentElement).toHaveFocus();
+    fireEvent.keyDown(sidebar(), { key: 'Escape' });
+    expect(conversationToggle()).toHaveFocus();
+    fireEvent.click(conversationToggle());
+    const search = within(sidebar()).getByRole('searchbox', { name: '搜索对话' });
+    search.focus();
+    fireEvent.click(within(sidebar()).getByRole('button', { name: '新建对话' }));
+    expect(conversationToggle()).toHaveFocus();
+    expect(screen.queryByRole('complementary', { name: '对话' })).not.toBeInTheDocument();
+    expect(await screen.findByRole('textbox', { name: '向画布助手提问' })).toBeVisible();
+  });
+
+  it('keeps the 400px desktop conversation sidebar open while switching conversations and retaining drafts', async () => {
+    const getClientWidth = Object.getOwnPropertyDescriptor(Element.prototype, 'clientWidth')!.get!;
+    vi.spyOn(Element.prototype, 'clientWidth', 'get').mockImplementation(function (this: Element) {
+      return this.classList.contains('canvas-assistant-layout') ? 400 : getClientWidth.call(this);
+    });
+
     const storage = new MemoryAssistantStorage();
     const conv = createEmptyConversation({
       accountId: 'acc-1',
@@ -627,7 +923,14 @@ describe('CanvasAssistantPanel', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: /打开画布助手/ }));
-    expect(await screen.findByText('已中断')).toBeInTheDocument();
+    const sidebarElement = await screen.findByRole('complementary', { name: '对话' });
+    const sidebar = within(sidebarElement);
+    expect(sidebarElement.parentElement).toHaveClass('is-drawer');
+    expect(await sidebar.findByRole('navigation', { name: '会话列表' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: '会话历史' })).not.toBeInTheDocument();
+    const transcript = () => within(screen.getByRole('log', { name: '对话消息' }));
+    const composer = () => screen.getByRole('textbox', { name: '向画布助手提问' });
+    expect(await transcript().findByText('已中断')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '核对状态' }));
     await waitFor(() =>
@@ -636,13 +939,191 @@ describe('CanvasAssistantPanel', () => {
       ).toBeInTheDocument(),
     );
 
-    // New conversation + draft retention + history search
-    fireEvent.click(screen.getByRole('button', { name: '新建会话' }));
-    fireEvent.change(screen.getByLabelText('向画布助手提问'), { target: { value: '新会话草稿' } });
-    fireEvent.click(screen.getByRole('button', { name: '会话历史' }));
-    fireEvent.change(screen.getByLabelText('搜索历史会话'), { target: { value: '中断前' } });
-    expect(screen.getByRole('button', { name: /旧方案记录/ })).toBeInTheDocument();
+    fireEvent.click(sidebar.getByRole('button', { name: '新建对话' }));
+    expect(screen.getByRole('complementary', { name: '对话' })).toBeVisible();
+    expect(screen.getByRole('button', { name: '新会话，未开始，当前会话' })).toHaveAttribute(
+      'aria-current',
+      'true',
+    );
+    fireEvent.change(composer(), { target: { value: '新会话草稿' } });
+    const collapse = sidebar.getByRole('button', { name: '收起对话侧栏' });
+    expect(collapse).toHaveAttribute('aria-expanded', 'true');
+    expect(collapse).toHaveAttribute('aria-controls', sidebarElement.parentElement?.id);
+    expect(collapse.previousElementSibling).toBe(sidebar.getByRole('heading', { name: '对话' }));
+    expect(screen.getAllByRole('button', { name: '收起对话侧栏' })).toHaveLength(1);
+    expect(screen.queryByRole('button', { name: '展开对话侧栏' })).not.toBeInTheDocument();
+    fireEvent.click(collapse);
+    expect(screen.queryByRole('complementary', { name: '对话' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '收起对话侧栏' })).not.toBeInTheDocument();
+    expect(composer()).toHaveValue('新会话草稿');
+    expect(transcript().queryByText('中断前输出')).not.toBeInTheDocument();
+    const expand = within(screen.getByTestId('canvas-assistant-panel')).getByRole('button', {
+      name: '展开对话侧栏',
+    });
+    expect(expand).toHaveAttribute('aria-expanded', 'false');
+    expect(expand).toHaveAttribute('aria-controls', sidebarElement.parentElement?.id);
+    expect(expand).toHaveTextContent('对话');
+    expect(expand).toHaveFocus();
+    fireEvent.click(expand);
+    expect(screen.getByRole('complementary', { name: '对话' })).toBeVisible();
+    expect(composer()).toHaveValue('新会话草稿');
+
+    const reopened = within(screen.getByRole('complementary', { name: '对话' }));
+    expect(reopened.getByRole('button', { name: '收起对话侧栏' })).toHaveFocus();
+    const search = reopened.getByRole('searchbox', { name: '搜索对话' });
+    fireEvent.change(search, { target: { value: '中断前' } });
+    expect(reopened.queryByRole('button', { name: /^新会话，/ })).not.toBeInTheDocument();
+    fireEvent.click(reopened.getByRole('button', { name: /^旧方案记录，/ }));
+    expect(screen.getByRole('complementary', { name: '对话' })).toBeVisible();
+    expect(composer()).toHaveValue('');
+    expect(transcript().getByText('中断前输出')).toBeInTheDocument();
+    fireEvent.change(search, { target: { value: '' } });
+    fireEvent.click(reopened.getByRole('button', { name: '新会话，未开始' }));
+    expect(screen.getByRole('complementary', { name: '对话' })).toBeVisible();
+    expect(composer()).toHaveValue('新会话草稿');
+    expect(transcript().queryByText('中断前输出')).not.toBeInTheDocument();
   });
+
+  it.each(['canvas', 'page'] as const)(
+    'runs separate Agent conversations at the same time and stops only the selected stream (%s)',
+    async (presentation) => {
+      const storage = new MemoryAssistantStorage();
+      const older = createEmptyConversation({
+        accountId: 'acc-parallel',
+        projectId: 'project-parallel',
+        id: 'conversation-older',
+        title: '旧任务',
+        model: { group: 'default', modelAlias: 'gpt-5.6', credentialId: CREDENTIAL_ID },
+      });
+      older.updatedAt = '2026-12-30T10:00:00.000Z';
+      const newer = createEmptyConversation({
+        accountId: 'acc-parallel',
+        projectId: 'project-parallel',
+        id: 'conversation-newer',
+        title: '新任务',
+        model: { group: 'default', modelAlias: 'gpt-5.6', credentialId: CREDENTIAL_ID },
+      });
+      newer.updatedAt = '2026-12-30T12:00:00.000Z';
+      await storage.saveConversation(older);
+      await storage.saveConversation(newer);
+
+      const encoder = new TextEncoder();
+      const streams: Array<{
+        conversationId: string;
+        turnId: string;
+        signal: AbortSignal | null | undefined;
+        controller: ReadableStreamDefaultController<Uint8Array>;
+      }> = [];
+      const fetchImpl: typeof fetch = vi.fn(async (_url, init) => {
+        const payload = JSON.parse(String(init?.body)) as {
+          conversationId: string;
+          turnId: string;
+        };
+        const signal = init?.signal;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              streams.push({ ...payload, signal, controller });
+              signal?.addEventListener('abort', () => controller.error(signal.reason), {
+                once: true,
+              });
+            },
+          }),
+          { headers: { 'content-type': 'application/x-ndjson; charset=utf-8' } },
+        );
+      });
+      const emit = async (index: number, event: Record<string, unknown>) => {
+        const stream = streams[index]!;
+        await act(async () =>
+          stream.controller.enqueue(
+            encoder.encode(`${JSON.stringify({ turnId: stream.turnId, ...event })}\n`),
+          ),
+        );
+      };
+
+      render(
+        <CanvasAssistantPanel
+          presentation={presentation}
+          accountId="acc-parallel"
+          projectId="project-parallel"
+          canvasRevision={1}
+          nodes={[]}
+          selectedNodeIds={[]}
+          assets={[]}
+          skills={[]}
+          models={[
+            {
+              id: 'gpt-5.6',
+              group: 'default',
+              credentialId: CREDENTIAL_ID,
+              mediaTypes: ['text'],
+              available: true,
+            },
+          ]}
+          storage={storage}
+          fetchImpl={fetchImpl}
+          onLocateNode={vi.fn()}
+        />,
+      );
+
+      if (presentation === 'canvas') {
+        fireEvent.click(screen.getByRole('button', { name: /打开画布助手/ }));
+      }
+      const message = screen.getByRole('textbox', { name: '向画布助手提问' });
+      await waitFor(() =>
+        expect(screen.getByRole('button', { name: '新任务，未开始，当前会话' })).toBeVisible(),
+      );
+      fireEvent.change(message, { target: { value: '第一条独立提问' } });
+      fireEvent.click(screen.getByRole('button', { name: '发送' }));
+      await waitFor(() => expect(streams).toHaveLength(1));
+      await emit(0, { type: 'turn.started', seq: 1, conversationId: streams[0]!.conversationId });
+
+      fireEvent.click(screen.getByRole('button', { name: '旧任务，未开始' }));
+      fireEvent.change(screen.getByRole('textbox', { name: '向画布助手提问' }), {
+        target: { value: '第二条独立提问' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: '发送' }));
+      await waitFor(() => expect(streams).toHaveLength(2));
+      await emit(1, { type: 'turn.started', seq: 1, conversationId: streams[1]!.conversationId });
+
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      expect(new Set(streams.map(({ conversationId }) => conversationId))).toEqual(
+        new Set(['conversation-newer', 'conversation-older']),
+      );
+      expect(screen.getByRole('button', { name: '第一条独立提问，运行中' })).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: '第二条独立提问，运行中，当前会话' }),
+      ).toBeInTheDocument();
+
+      const log = within(screen.getByRole('log', { name: '对话消息' }));
+      await emit(0, { type: 'message.delta', seq: 2, text: '第一条回复独有内容' });
+      await emit(1, { type: 'message.delta', seq: 2, text: '第二条回复独有内容' });
+      expect(log.getByText('第二条回复独有内容')).toBeVisible();
+      expect(log.queryByText('第一条回复独有内容')).not.toBeInTheDocument();
+
+      expect(streams.map(({ signal }) => signal?.aborted)).toEqual([false, false]);
+      fireEvent.click(screen.getByRole('button', { name: '停止' }));
+      expect(streams.map(({ signal }) => signal?.aborted)).toEqual([false, true]);
+      await waitFor(() =>
+        expect(
+          screen.getByRole('button', { name: '第二条独立提问，已停止，当前会话' }),
+        ).toBeInTheDocument(),
+      );
+      expect(screen.getByRole('button', { name: '第一条独立提问，运行中' })).toBeInTheDocument();
+      await emit(0, { type: 'message.delta', seq: 3, text: '，仍在继续' });
+      expect(log.queryByText(/仍在继续/)).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '第一条独立提问，运行中' }));
+      expect(log.getByText('第一条回复独有内容，仍在继续')).toBeVisible();
+      expect(log.queryByText('第二条回复独有内容')).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '停止' }));
+      expect(streams.map(({ signal }) => signal?.aborted)).toEqual([true, true]);
+      await waitFor(() =>
+        expect(
+          screen.getByRole('button', { name: '第一条独立提问，已停止，当前会话' }),
+        ).toBeInTheDocument(),
+      );
+    },
+  );
 
   it('isolates personal instructions across accounts, and excludes them from history when disabled', async () => {
     const storage = new MemoryAssistantStorage();
@@ -671,8 +1152,8 @@ describe('CanvasAssistantPanel', () => {
         skills={[]}
         models={[
           {
-            id: '6.3Astra',
-            group: '0.2',
+            id: 'gemini-4-hydrogen-times',
+            group: 'gemini-漫剧专用',
             credentialId: CREDENTIAL_ID,
             mediaTypes: ['text'],
             available: true,
@@ -731,7 +1212,7 @@ describe('CanvasAssistantPanel', () => {
     expect(assistantInstructionsClient.save).toHaveBeenCalledTimes(2);
   });
 
-  it('auto-selects 0.2 group 6.3Astra with Xhigh reasoning effort and sends it in payload', async () => {
+  it('auto-selects gemini-漫剧专用 group gemini-4-hydrogen-times with high reasoning effort and sends it in payload', async () => {
     const storage = new MemoryAssistantStorage();
     const capturedBodies: Array<Record<string, unknown>> = [];
     const fetchImpl: typeof fetch = vi.fn(async (_url, init) => {
@@ -764,8 +1245,15 @@ describe('CanvasAssistantPanel', () => {
             available: true,
           },
           {
-            id: '6.3Astra',
-            group: '0.2',
+            id: 'gemini-3.8-flash',
+            group: 'gemini-漫剧专用',
+            credentialId: CREDENTIAL_ID,
+            mediaTypes: ['text'],
+            available: true,
+          },
+          {
+            id: 'gemini-4-hydrogen-times',
+            group: 'gemini-漫剧专用',
             credentialId: CREDENTIAL_ID,
             mediaTypes: ['text'],
             available: true,
@@ -780,10 +1268,10 @@ describe('CanvasAssistantPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: /打开画布助手/ }));
     await waitFor(() =>
       expect(screen.getByRole('button', { name: '选择对话模型' })).toHaveTextContent(
-        '0.2 · 6.3Astra',
+        'gemini-漫剧专用 · gemini-4-hydrogen-times',
       ),
     );
-    expect(screen.getByRole('button', { name: '推理强度' })).toHaveTextContent('Xhigh');
+    expect(screen.getByRole('button', { name: '推理强度' })).toHaveTextContent('high');
 
     fireEvent.change(screen.getByLabelText('向画布助手提问'), { target: { value: '帮我看画布' } });
     fireEvent.click(screen.getByRole('button', { name: '发送' }));
@@ -791,10 +1279,10 @@ describe('CanvasAssistantPanel', () => {
     expect(capturedBodies[0]).toMatchObject({
       mode: 'agent',
       model: {
-        group: '0.2',
-        modelAlias: '6.3Astra',
+        group: 'gemini-漫剧专用',
+        modelAlias: 'gemini-4-hydrogen-times',
         credentialId: CREDENTIAL_ID,
-        reasoningEffort: 'xhigh',
+        reasoningEffort: 'high',
       },
     });
   });

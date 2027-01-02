@@ -175,6 +175,38 @@ async function fixture() {
 }
 
 describe('local upload lifecycle', () => {
+  it('forwards ranged reads to remote storage only while the local miss is still needed', async () => {
+    const f = await fixture();
+    const key = 'fixture/v1';
+    const range = { start: 2, end: 4 };
+    await f.remote.put(key, png);
+    const store = f.volume.readThrough(f.remote);
+    const remoteOpen = vi.spyOn(f.remote, 'open');
+    const active = new AbortController();
+    expect((await store.open!(key, range, png.length, active.signal))?.read()).toEqual(
+      png.subarray(2, 5),
+    );
+    expect(remoteOpen).toHaveBeenCalledExactlyOnceWith(key, range, png.length, active.signal);
+
+    const cancelled = new AbortController();
+    vi.spyOn(f.volume.objects, 'open').mockImplementationOnce(async () => {
+      cancelled.abort();
+      return undefined;
+    });
+    await expect(store.open!(key, range, png.length, cancelled.signal)).rejects.toBe(
+      cancelled.signal.reason,
+    );
+    expect(remoteOpen).toHaveBeenCalledTimes(1);
+
+    const headCancelled = new AbortController();
+    vi.spyOn(f.volume.objects, 'head').mockImplementationOnce(async () => {
+      headCancelled.abort();
+      return undefined;
+    });
+    await expect(store.head!(key, headCancelled.signal)).rejects.toBe(headCancelled.signal.reason);
+    expect(f.head).not.toHaveBeenCalled();
+  });
+
   it('keeps a freshly uploaded project image readable to the provider during a stalled and failed storage PUT', async () => {
     const f = await fixture();
     vi.stubEnv('API_JWT_SECRET', randomUUID());

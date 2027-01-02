@@ -1,9 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { Job, Queue, type ConnectionOptions } from 'bullmq';
-import {
-  createGenerationConcurrencyStore,
-  type GenerationConcurrencyStore,
-} from './generation-concurrency';
 import { ExecutionError, PrismaExecutionService } from '@multimodal-canvas/execution';
 import type { PrismaClient } from '@prisma/client';
 import {
@@ -40,8 +37,11 @@ import {
 } from '@multimodal-canvas/domain';
 import {
   databaseRunId,
+  isPrismaUuid,
   requestPromptSummary,
   type AssetRequestPromptRecord,
+  type ProjectRunChangeCursor,
+  PROJECT_RUN_CHANGE_PAGE_SIZE,
   PrismaRunPersistence,
   type RequestPromptStore,
 } from './run-persistence';
@@ -62,6 +62,19 @@ const MOCK_VIDEO_MP4 = Buffer.from(MOCK_VIDEO_MP4_BASE64, 'base64');
 export const RUN_QUEUE_NAME = 'multimodal-canvas-runs';
 export const DEFAULT_RUN_QUEUE_ATTEMPTS = 3;
 export const DEFAULT_RUN_QUEUE_BACKOFF_MS = 2_000;
+const ACTIVE_QUEUE_JOB_TYPES = ['waiting', 'active', 'delayed', 'paused'] as const;
+const ALL_QUEUE_JOB_TYPES = [
+  'waiting',
+  'active',
+  'completed',
+  'failed',
+  'delayed',
+  'paused',
+] as const;
+export const DURABLE_RUN_QUEUE_RETENTION = {
+  removeOnComplete: { age: 3_600, count: 100 },
+  removeOnFail: { age: 86_400, count: 200 },
+} as const;
 export type RunQueueRetryPolicy = { attempts: number; backoffMs: number };
 
 function resolveQueueInteger(
@@ -204,10 +217,10 @@ export class RunServiceError extends Error {
 export const FORCE_INTERRUPTED_ERROR_CODE = 'FORCE_INTERRUPTED_BY_USER';
 export const FORCE_INTERRUPTED_MESSAGE =
   '已手动强行中断；上游任务不会被取消或自动退款，若上游后续完成可点击「获取资源」找回';
-/** 已提交上游的任务超过 2 小时仍无终态（死任务）才允许强行中断释放卡片。 */
-export const FORCE_FAIL_STALE_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+/** 已提交上游的任务超过 8900 秒仍无终态（死任务）才允许强行中断释放卡片。 */
+export const FORCE_FAIL_STALE_TIMEOUT_MS = 8900 * 1000;
 export const FORCE_FAIL_IN_FLIGHT_ERROR =
-  '任务已提交上游，排队或生成中暂不允许中断；超过 2 小时仍无响应时将开放强行中断';
+  '任务已提交上游，排队或生成中暂不允许中断；超过 8900 秒仍无响应时将开放强行中断';
 
 function canForceFailActiveRun(
   run: Pick<RunRecord, 'status' | 'createdAt' | 'providerJob'>,
@@ -233,14 +246,20 @@ export interface RunService {
   /**
    * 增量列出项目内自 `since` 之后更新的运行身份。
    *
-   * 事件推送方按游标轮询时使用，避免每次轮询都全量扫描项目历史；调用方随后按
-   * {@link get} 读取单条运行的最新状态。未实现该方法的后端（如内存模式）由
+   * 事件推送方按游标轮询时使用，避免每次轮询都全量扫描项目历史；调用方随后用
+   * {@link getProjectRunChanges} 或 {@link get} 读取最新状态。未实现该方法的后端（如内存模式）由
    * 调用方回退到 {@link listByProject}。
    */
   listProjectRunChanges?(
     projectId: string,
     since: Date,
+    after?: ProjectRunChangeCursor,
   ): Promise<Array<{ id: string; updatedAt: string }>>;
+  /** 按输入顺序恢复当前状态，已消失或不属于此项目的运行用 undefined 占位。 */
+  getProjectRunChanges?(
+    projectId: string,
+    ids: readonly string[],
+  ): Promise<(RunRecord | undefined)[]>;
   /** 检查当前任务后端连接；内存模式明确报告本地服务可用。 */
   health?(): Promise<void>;
   /** Apply an asynchronous provider callback when the service owns queue state. */
@@ -1707,13 +1726,12 @@ type RunProgress = {
 };
 
 export class BullMqRunService implements RunService {
-  /** 与当前 Run 队列共享 Redis 的管理员并发配置，不创建第二条业务队列。 */
-  readonly generationConcurrency: GenerationConcurrencyStore;
   /** 查询实际 Redis 队列计数，避免无项目时误报队列健康。 */
   async health(): Promise<void> {
     await this.queue.getJobCounts('active', 'waiting');
   }
   private readonly queue: Queue<RunJobData>;
+  private readonly pendingQueueReads = new Map<boolean, Promise<Map<string, Job<RunJobData>[]>>>();
   private readonly providerName: RunProviderName;
   private readonly queueRetryPolicy: RunQueueRetryPolicy;
   private readonly execution?: PrismaExecutionService;
@@ -1722,6 +1740,7 @@ export class BullMqRunService implements RunService {
       Pick<
         PrismaRunPersistence,
         | 'getRun'
+        | 'getRunsByProjectIds'
         | 'listRunsByProject'
         | 'listLatestRunCandidatesByProject'
         | 'listRunChangesByProject'
@@ -1743,6 +1762,7 @@ export class BullMqRunService implements RunService {
         Pick<
           PrismaRunPersistence,
           | 'getRun'
+          | 'getRunsByProjectIds'
           | 'listRunsByProject'
           | 'listLatestRunCandidatesByProject'
           | 'listRunChangesByProject'
@@ -1755,7 +1775,6 @@ export class BullMqRunService implements RunService {
     this.queue = new Queue<RunJobData>(options.queueName ?? RUN_QUEUE_NAME, {
       connection: options.connection,
     });
-    this.generationConcurrency = createGenerationConcurrencyStore(this.queue);
     this.providerName = options.providerName ?? 'mock';
     this.persistence = options.persistence;
     this.execution = options.execution;
@@ -1784,12 +1803,90 @@ export class BullMqRunService implements RunService {
     return this.withDurableRunFields(record, durable);
   }
 
-  private async listProjectQueueJobs(projectId: string) {
-    const jobs = await this.queue.getJobs(
-      ['waiting', 'active', 'completed', 'failed', 'delayed', 'paused'],
-      0,
-      -1,
+  async getProjectRunChanges(
+    projectId: string,
+    ids: readonly string[],
+  ): Promise<(RunRecord | undefined)[]> {
+    if (ids.length === 0) return [];
+    const persistence = this.persistence;
+    const authorizations = this.execution?.prisma?.executionAuthorization;
+    if (!persistence?.getRunsByProjectIds || (this.execution && !authorizations?.findMany)) {
+      return Promise.all(
+        ids.map(async (id) => {
+          const run = await this.get(id);
+          return run?.projectId === projectId ? run : undefined;
+        }),
+      );
+    }
+
+    const authorizationIds = [...new Set(ids.filter(isPrismaUuid).map((id) => id.toLowerCase()))];
+    const mappings =
+      authorizations && authorizationIds.length
+        ? await authorizations.findMany({
+            where: { projectId, databaseRunId: { in: authorizationIds } },
+            select: { databaseRunId: true, runId: true },
+          })
+        : [];
+    const externalIds = new Map(mappings.map(({ databaseRunId, runId }) => [databaseRunId, runId]));
+    const runIds = ids.map((id) => externalIds.get(id.toLowerCase()) ?? id);
+    const jobs = await Promise.all(
+      runIds.map(async (id) => {
+        const job = await this.queue.getJob(id);
+        if (!job) return undefined;
+        const data = runJobDataSchema.parse(job.data);
+        if (data.snapshot.projectId !== projectId) return undefined;
+        return { job, data, state: await job.getState() };
+      }),
     );
+
+    const persistedIds = ids.map((id) => databaseRunId(id).toLowerCase());
+    const durableById = new Map(
+      (await persistence.getRunsByProjectIds(projectId, persistedIds)).map((run) => [
+        run.id.toLowerCase(),
+        run,
+      ]),
+    );
+    return Promise.all(
+      jobs.map(async (entry, index) => {
+        const row = durableById.get(persistedIds[index]!);
+        const durable = row?.projectId === projectId ? row : undefined;
+        // Job 可能在读取快照后过期，此时用本批已读取的持久化行恢复。
+        if (!entry || (entry.state === 'unknown' && durable)) {
+          return durable && { ...durable, id: runIds[index]! };
+        }
+        const record = await this.toRunRecord(entry.job, entry.data, {
+          state: entry.state,
+          durable,
+        });
+        return this.withDurableRunFields(record, durable);
+      }),
+    );
+  }
+
+  private async listProjectQueueJobs(projectId: string, includeTerminal = false) {
+    // 同一轮列表和 SSE 回放共用一次 Redis 扫描。查询发出前移除入口，避免新请求读到旧状态。
+    let pending = this.pendingQueueReads.get(includeTerminal);
+    if (!pending) {
+      pending = nextTurn().then(async () => {
+        this.pendingQueueReads.delete(includeTerminal);
+        const jobs = await this.queue.getJobs(
+          [...(includeTerminal ? ALL_QUEUE_JOB_TYPES : ACTIVE_QUEUE_JOB_TYPES)],
+          0,
+          -1,
+        );
+        const byProject = new Map<string, Job<RunJobData>[]>();
+        for (const job of jobs) {
+          const id = job.data?.snapshot?.projectId;
+          if (typeof id !== 'string') continue;
+          const group = byProject.get(id);
+          if (group) group.push(job);
+          else byProject.set(id, [job]);
+        }
+        return byProject;
+      });
+      this.pendingQueueReads.set(includeTerminal, pending);
+    }
+    const jobs = (await pending).get(projectId) ?? [];
     return jobs.flatMap((job) => {
       const parsed = runJobDataSchema.safeParse(job.data);
       return parsed.success && parsed.data.snapshot.projectId === projectId
@@ -1799,7 +1896,8 @@ export class BullMqRunService implements RunService {
   }
 
   async listByProject(projectId: string): Promise<RunRecord[]> {
-    const jobs = await this.listProjectQueueJobs(projectId);
+    const includeTerminal = typeof this.persistence?.listRunsByProject !== 'function';
+    const jobs = await this.listProjectQueueJobs(projectId, includeTerminal);
     const queueRuns = await Promise.all(jobs.map(({ job, data }) => this.toRunRecord(job, data)));
     const durableRuns = (await this.persistence?.listRunsByProject?.(projectId)) ?? [];
     const durableByDatabaseId = new Map(durableRuns.map((run) => [databaseRunId(run.id), run]));
@@ -1830,7 +1928,7 @@ export class BullMqRunService implements RunService {
     if (!persistence?.listLatestRunCandidatesByProject || !persistence.getRun) {
       return selectLatestVisibleProjectRuns(await this.listByProject(projectId), projectId);
     }
-    const jobs = await this.listProjectQueueJobs(projectId);
+    const jobs = await this.listProjectQueueJobs(projectId, false);
     const durable = await persistence.listLatestRunCandidatesByProject(
       projectId,
       jobs.map(({ data }) => databaseRunId(data.runId)),
@@ -1868,8 +1966,16 @@ export class BullMqRunService implements RunService {
   async listProjectRunChanges(
     projectId: string,
     since: Date,
+    after?: ProjectRunChangeCursor,
   ): Promise<Array<{ id: string; updatedAt: string }>> {
-    const persisted = await this.persistence?.listRunChangesByProject?.(projectId, since);
+    const persisted = after
+      ? await this.persistence?.listRunChangesByProject?.(
+          projectId,
+          since,
+          PROJECT_RUN_CHANGE_PAGE_SIZE,
+          after,
+        )
+      : await this.persistence?.listRunChangesByProject?.(projectId, since);
     if (persisted) {
       return persisted.map((change) => ({
         id: change.id,
@@ -1880,7 +1986,20 @@ export class BullMqRunService implements RunService {
     const runs = await this.listByProject(projectId);
     return runs
       .map((run) => ({ id: run.id, updatedAt: run.updatedAt }))
-      .filter((change) => new Date(change.updatedAt) >= since);
+      .filter((change) => {
+        const timestamp = Date.parse(change.updatedAt);
+        return (
+          timestamp >= since.getTime() &&
+          (!after ||
+            timestamp > after.updatedAt.getTime() ||
+            (timestamp === after.updatedAt.getTime() && change.id > after.id))
+        );
+      })
+      .sort((left, right) => {
+        const byTime = Date.parse(left.updatedAt) - Date.parse(right.updatedAt);
+        return byTime || (left.id < right.id ? -1 : 1);
+      })
+      .slice(0, PROJECT_RUN_CHANGE_PAGE_SIZE);
   }
 
   /**
@@ -1903,8 +2022,9 @@ export class BullMqRunService implements RunService {
   }
 
   async applyProviderWebhook(update: ProviderWebhookUpdate): Promise<RunRecord | undefined> {
+    const includeTerminal = typeof this.persistence?.getRunByProviderJob !== 'function';
     const jobs = await this.queue.getJobs(
-      ['waiting', 'active', 'completed', 'failed', 'delayed', 'paused'],
+      [...(includeTerminal ? ALL_QUEUE_JOB_TYPES : ACTIVE_QUEUE_JOB_TYPES)],
       0,
       -1,
     );
@@ -2241,7 +2361,7 @@ export class BullMqRunService implements RunService {
         });
       }
       try {
-        await this.dispatchOutbox();
+        await this.dispatchOutbox(runId);
       } catch {
         /* 原子受理已完成；保留 outbox 供定时派发器按相同 runId 恢复。 */
       }
@@ -2282,13 +2402,16 @@ export class BullMqRunService implements RunService {
       });
     }
     let job: Job<RunJobData>;
+    const retention = this.persistence
+      ? DURABLE_RUN_QUEUE_RETENTION
+      : { removeOnComplete: false, removeOnFail: false };
     try {
       job = await this.queue.add('run', data, {
         jobId: runId,
         attempts: this.queueRetryPolicy.attempts,
         backoff: { type: 'exponential', delay: this.queueRetryPolicy.backoffMs },
-        removeOnComplete: false,
-        removeOnFail: false,
+        removeOnComplete: retention.removeOnComplete,
+        removeOnFail: retention.removeOnFail,
       });
     } catch (error) {
       // Two requests with the same idempotency key can pass the initial read
@@ -2378,132 +2501,172 @@ export class BullMqRunService implements RunService {
     return (await this.get(runId)) ?? { ...durable, id: runId };
   }
 
-  /** 发布已原子受理的 outbox；指定 runId 时仅恢复该任务，不处理其他积压项。 */
+  /** 指定 runId 时仅派发该任务；后台扫描本轮已有的待派发记录。 */
   async dispatchOutbox(runId?: string): Promise<void> {
     const outboxStore = this.outboxStore();
     if (!outboxStore) return;
-    const pending = await outboxStore.runOutbox.findMany({
-      where: { publishedAt: null, queueName: this.queue.name, ...(runId ? { runId } : {}) },
-      orderBy: { createdAt: 'asc' },
-      take: 50,
-    });
-    for (const candidate of pending) {
-      try {
-        await outboxStore.$transaction(async (transaction) => {
-          // 与恢复受理、发送意图共用 Run 锁；旧派发列表不能覆盖新的只读负载。
-          await transaction.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${candidate.runId}, 0))`;
-          const entry = await transaction.runOutbox.findUniqueOrThrow({
-            where: { id: candidate.id },
-          });
-          if (entry.publishedAt || entry.queueName !== this.queue.name) return;
-          const data = runJobDataSchema.parse(entry.payload);
-          const existing = await this.queue.getJob(entry.runId);
-          let existingData = existing ? runJobDataSchema.parse(existing.data) : undefined;
-          if (
-            existingData &&
-            (existingData.runId !== data.runId ||
-              existingData.userId !== data.userId ||
-              existingData.attempt !== data.attempt ||
-              existingData.provider !== data.provider ||
-              existingData.retryOf !== data.retryOf ||
-              existingData.idempotencyKey !== data.idempotencyKey ||
-              snapshotFingerprint(existingData.snapshot) !== snapshotFingerprint(data.snapshot))
-          ) {
-            throw new ExecutionError('authorization_conflict', 'outbox 与队列任务身份或快照不一致');
-          }
-          const durable = await this.persistence?.getRun?.(entry.runId);
-          if (
-            !data.retrieveOnly &&
-            (durable?.status === 'cancel_requested' || durable?.status === 'cancelled')
-          )
-            data.cancelRequested = true;
-          if (existing) {
-            const state = await existing.getState();
-            // 正在执行或待执行的 Job 可能已经被 Worker 读取，不在此时升级为只读。
-            // 保留 outbox 待它失败后再派发，避免恢复请求意外触发新的创建调用。
-            if (data.retrieveOnly && state !== 'failed' && state !== 'completed') return;
-            existingData ??= runJobDataSchema.parse(existing.data);
-            // outbox 中的恢复标志必须传给已经存在的 Job；否则恢复请求和
-            // 并发派发相撞时，Worker 仍会按普通生成路径再次 POST。
-            const readOnlyRecovery = data.retrieveOnly || existingData.retrieveOnly;
-            const mergedData = runJobDataSchema.parse({
-              ...existingData,
-              ...(readOnlyRecovery
-                ? { cancelRequested: false, retrieveOnly: true }
-                : data.cancelRequested
-                  ? { cancelRequested: true }
-                  : {}),
-            });
-            if (
-              mergedData.cancelRequested !== existingData.cancelRequested ||
-              mergedData.retrieveOnly !== existingData.retrieveOnly
-            ) {
-              await existing.updateData(mergedData);
-              existingData = mergedData;
-            }
-            // 已核验的只读恢复复用同一个 BullMQ ID；普通 outbox 不重试失败 Job。
-            if (data.retrieveOnly && (state === 'failed' || state === 'completed')) {
-              let retried = false;
-              try {
-                await existing.retry(state);
-                retried = true;
-              } catch (error) {
-                // 并发派发可能已经先将同一个只读 Job 重新入队；其余失败仍保留 outbox。
-                const currentState = await existing.getState();
-                if (
-                  !['waiting', 'active', 'delayed', 'completed'].includes(currentState) ||
-                  !runJobDataSchema.parse(existing.data).retrieveOnly
-                ) {
-                  throw error;
-                }
+    const batchSize = 50;
+    const scanStartedAt = new Date();
+    let after: { createdAt: Date; id: string } | undefined;
+    let firstFailure: { error: unknown } | undefined;
+    for (;;) {
+      const pending = await outboxStore.runOutbox.findMany({
+        where: {
+          publishedAt: null,
+          queueName: this.queue.name,
+          ...(runId ? { runId } : { createdAt: { lte: scanStartedAt } }),
+          ...(after
+            ? {
+                OR: [
+                  { createdAt: { gt: after.createdAt } },
+                  { createdAt: after.createdAt, id: { gt: after.id } },
+                ],
               }
-              if (retried) {
-                const resumedState = await existing.getState();
-                if (resumedState === 'waiting' || resumedState === 'delayed') {
-                  await existing.updateProgress({
-                    status: 'queued',
-                    progress: 0,
-                    updatedAt: new Date().toISOString(),
-                  });
-                }
-              }
-            }
-          } else {
-            const queueData = data.retrieveOnly ? { ...data, cancelRequested: false } : data;
-            await this.queue.add('run', queueData, {
-              jobId: entry.runId,
-              // 使用同一运行恢复已归档结果与发送状态；Worker 的发送意图阻止重复生成。
-              attempts: this.queueRetryPolicy.attempts,
-              backoff: { type: 'exponential', delay: this.queueRetryPolicy.backoffMs },
-              removeOnComplete: false,
-              removeOnFail: false,
-            });
-          }
-          const latest = await transaction.runOutbox.findUniqueOrThrow({
-            where: { id: entry.id },
-          });
-          const latestPayload = runJobDataSchema.parse(latest.payload);
-          if (latestPayload.cancelRequested && !latestPayload.retrieveOnly) {
-            const published = await this.queue.getJob(entry.runId);
-            if (published)
-              await published.updateData({
-                ...runJobDataSchema.parse(published.data),
-                cancelRequested: true,
-              });
-          }
-          await transaction.runOutbox.update({
-            where: { id: entry.id },
-            data: { publishedAt: new Date(), attempts: { increment: 1 }, lastError: null },
-          });
-        });
-      } catch (error) {
-        await outboxStore.runOutbox.update({
-          where: { id: candidate.id },
-          data: { attempts: { increment: 1 }, lastError: 'queue_publish_failed' },
-        });
-        throw error;
+            : {}),
+        },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        select: { id: true, runId: true, createdAt: true },
+        take: runId ? 1 : batchSize,
+      });
+      for (const candidate of pending) {
+        try {
+          await this.publishOutboxEntry(outboxStore, candidate);
+        } catch (error) {
+          await outboxStore.runOutbox
+            .updateMany({
+              // 发布事务已释放锁，其他派发器可能已完成同一任务。
+              where: { id: candidate.id, queueName: this.queue.name, publishedAt: null },
+              data: { attempts: { increment: 1 }, lastError: 'queue_publish_failed' },
+            })
+            .catch(() => undefined);
+          if (runId) throw error;
+          firstFailure ??= { error };
+        }
       }
+      if (runId || pending.length < batchSize) break;
+      after = pending[batchSize - 1]!;
     }
+    // 本轮仍触发定时派发器的告警，失败记录留待下一轮重试。
+    if (firstFailure) throw firstFailure.error;
+  }
+
+  private async publishOutboxEntry(
+    outboxStore: Pick<PrismaClient, 'runOutbox' | '$transaction'>,
+    candidate: { id: string; runId: string },
+  ): Promise<void> {
+    await outboxStore.$transaction(async (transaction) => {
+      // 与恢复受理、发送意图共用 Run 锁；旧派发列表不能覆盖新的只读负载。
+      await transaction.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${candidate.runId}, 0))`;
+      const entry = await transaction.runOutbox.findUniqueOrThrow({
+        where: { id: candidate.id },
+      });
+      if (entry.publishedAt || entry.queueName !== this.queue.name) return;
+      const data = runJobDataSchema.parse(entry.payload);
+      const existing = await this.queue.getJob(entry.runId);
+      let existingData = existing ? runJobDataSchema.parse(existing.data) : undefined;
+      if (
+        existingData &&
+        (existingData.runId !== data.runId ||
+          existingData.userId !== data.userId ||
+          existingData.attempt !== data.attempt ||
+          existingData.provider !== data.provider ||
+          existingData.retryOf !== data.retryOf ||
+          existingData.idempotencyKey !== data.idempotencyKey ||
+          snapshotFingerprint(existingData.snapshot) !== snapshotFingerprint(data.snapshot))
+      ) {
+        throw new ExecutionError('authorization_conflict', 'outbox 与队列任务身份或快照不一致');
+      }
+      if (!data.retrieveOnly && !data.cancelRequested && this.persistence?.getRun) {
+        // 复用持锁事务的连接，避免在连接池满时等待第二条连接。
+        const run = await transaction.run.findUnique({
+          where: { id: databaseRunId(entry.runId) },
+          select: { status: true },
+        });
+        if (run?.status === 'CANCEL_REQUESTED' || run?.status === 'CANCELLED')
+          data.cancelRequested = true;
+      }
+      if (existing) {
+        const state = await existing.getState();
+        // 正在执行或待执行的 Job 可能已经被 Worker 读取，不在此时升级为只读。
+        // 保留 outbox 待它失败后再派发，避免恢复请求意外触发新的创建调用。
+        if (data.retrieveOnly && state !== 'failed' && state !== 'completed') return;
+        existingData ??= runJobDataSchema.parse(existing.data);
+        // outbox 中的恢复标志必须传给已经存在的 Job；否则恢复请求和
+        // 并发派发相撞时，Worker 仍会按普通生成路径再次 POST。
+        const readOnlyRecovery = data.retrieveOnly || existingData.retrieveOnly;
+        const mergedData = runJobDataSchema.parse({
+          ...existingData,
+          ...(readOnlyRecovery
+            ? { cancelRequested: false, retrieveOnly: true }
+            : data.cancelRequested
+              ? { cancelRequested: true }
+              : {}),
+        });
+        if (
+          mergedData.cancelRequested !== existingData.cancelRequested ||
+          mergedData.retrieveOnly !== existingData.retrieveOnly
+        ) {
+          await existing.updateData(mergedData);
+          existingData = mergedData;
+        }
+        // 已核验的只读恢复复用同一个 BullMQ ID；普通 outbox 不重试失败 Job。
+        if (data.retrieveOnly && (state === 'failed' || state === 'completed')) {
+          let retried = false;
+          try {
+            await existing.retry(state);
+            retried = true;
+          } catch (error) {
+            // 并发派发可能已经先将同一个只读 Job 重新入队；其余失败仍保留 outbox。
+            const currentState = await existing.getState();
+            if (
+              !['waiting', 'active', 'delayed', 'completed'].includes(currentState) ||
+              !runJobDataSchema.parse(existing.data).retrieveOnly
+            ) {
+              throw error;
+            }
+          }
+          if (retried) {
+            const resumedState = await existing.getState();
+            if (resumedState === 'waiting' || resumedState === 'delayed') {
+              await existing.updateProgress({
+                status: 'queued',
+                progress: 0,
+                updatedAt: new Date().toISOString(),
+              });
+            }
+          }
+        }
+      } else {
+        const queueData = data.retrieveOnly ? { ...data, cancelRequested: false } : data;
+        const retention = this.persistence
+          ? DURABLE_RUN_QUEUE_RETENTION
+          : { removeOnComplete: false, removeOnFail: false };
+        await this.queue.add('run', queueData, {
+          jobId: entry.runId,
+          // 使用同一运行恢复已归档结果与发送状态；Worker 的发送意图阻止重复生成。
+          attempts: this.queueRetryPolicy.attempts,
+          backoff: { type: 'exponential', delay: this.queueRetryPolicy.backoffMs },
+          removeOnComplete: retention.removeOnComplete,
+          removeOnFail: retention.removeOnFail,
+        });
+      }
+      const latest = await transaction.runOutbox.findUniqueOrThrow({
+        where: { id: entry.id },
+      });
+      const latestPayload = runJobDataSchema.parse(latest.payload);
+      if (latestPayload.cancelRequested && !latestPayload.retrieveOnly) {
+        const published = await this.queue.getJob(entry.runId);
+        if (published)
+          await published.updateData({
+            ...runJobDataSchema.parse(published.data),
+            cancelRequested: true,
+          });
+      }
+      await transaction.runOutbox.update({
+        where: { id: entry.id },
+        data: { publishedAt: new Date(), attempts: { increment: 1 }, lastError: null },
+      });
+    });
   }
 
   /** 从中性执行授权恢复 API 与 BullMQ 共用的运行身份。 */
@@ -2526,8 +2689,9 @@ export class BullMqRunService implements RunService {
   private async recoverDurableRunSuccess(
     runId: string,
     reason: string,
+    loaded?: { durable: RunRecord | undefined },
   ): Promise<{ result: RunResult; updatedAt: string } | undefined> {
-    const durable = await this.persistence?.getRun?.(runId);
+    const durable = loaded ? loaded.durable : await this.persistence?.getRun?.(runId);
     if (!durable || durable.status !== 'succeeded' || !durable.result) return undefined;
     console.warn(
       `[runs] 队列运行结果信封无效（${reason}）；以已持久化的成功结果为准：run=${runId}`,
@@ -2538,8 +2702,9 @@ export class BullMqRunService implements RunService {
   private async toRunRecord(
     job: Job<RunJobData>,
     data = runJobDataSchema.parse(job.data),
+    loaded?: { state: string; durable: RunRecord | undefined },
   ): Promise<RunRecord> {
-    const state = await job.getState();
+    const state = loaded?.state ?? (await job.getState());
     const progressResult = parseProgress(job.progress);
     const completed =
       state === 'completed' ? runJobResultSchema.safeParse(job.returnvalue) : undefined;
@@ -2572,6 +2737,7 @@ export class BullMqRunService implements RunService {
         const recovered = await this.recoverDurableRunSuccess(
           data.runId,
           'result envelope failed schema validation',
+          loaded,
         );
         if (recovered) {
           status = 'succeeded';
@@ -2590,6 +2756,7 @@ export class BullMqRunService implements RunService {
         const recovered = await this.recoverDurableRunSuccess(
           data.runId,
           'succeeded envelope omitted its result',
+          loaded,
         );
         if (recovered) {
           status = 'succeeded';

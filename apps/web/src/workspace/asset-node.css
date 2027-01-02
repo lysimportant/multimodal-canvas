@@ -196,30 +196,28 @@
 .react-flow__node .flow-asset-node.is-selected:hover {
   border-color: var(--mc-accent-strong);
   outline: none;
-  /* 光圈贴着边框绘制，不参与布局，避免选中时挤动邻近节点。 */
-  box-shadow:
-    0 0 0 1px var(--mc-accent-strong),
-    0 0 0 3px color-mix(in srgb, var(--mc-accent) 22%, transparent),
-    0 0 18px color-mix(in srgb, var(--mc-accent-strong) 34%, transparent),
-    0 1px 2px color-mix(in srgb, var(--mc-shadow) 35%, transparent);
+  /* 选中态只保留贴边细边框，不再绘制外发光光圈或阴影。 */
+  box-shadow: none;
   z-index: 2;
 }
 
-/* 暗夜主题下同样去掉刺眼边框与高亮外发光，保持卡片干净耐看。 */
-:is([data-theme='dark'], [data-theme='midnight']) .react-flow__node .flow-asset-node.is-selected,
-:is([data-theme='dark'], [data-theme='midnight'])
+/* 暗夜及灰色主题下同样去掉刺眼边框与外发光，保持卡片干净耐看。 */
+:is([data-theme='dark'], [data-theme='gray'], [data-theme='midnight'])
+  .react-flow__node
+  .flow-asset-node.is-selected,
+:is([data-theme='dark'], [data-theme='gray'], [data-theme='midnight'])
   .react-flow__node
   .flow-asset-node.is-selected:hover {
-  border-color: color-mix(in srgb, var(--mc-accent-strong) 72%, var(--mc-border-strong));
-  box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--mc-accent-strong) 58%, transparent),
-    0 0 0 3px color-mix(in srgb, var(--mc-accent) 16%, transparent),
-    0 0 12px color-mix(in srgb, var(--mc-accent) 18%, transparent),
-    0 2px 8px color-mix(in srgb, var(--mc-shadow) 45%, transparent);
+  border-color: color-mix(in srgb, var(--mc-accent-strong) 68%, var(--mc-border-strong));
+  box-shadow: none;
 }
 
-/* 缩放小于 50% 时隐藏节点左上角名称，保持大画布简洁（重命名输入态除外）。 */
-.canvas-area[data-zoom-compact-labels] .flow-node-external-label:not(.is-editing) {
+/* 缩放小于 50% 时隐藏节点左上角名称、左下角标签与空占位文字，保持大画布简洁（重命名输入态除外）。 */
+.canvas-area[data-zoom-compact-labels] .flow-node-external-label:not(.is-editing),
+.canvas-area[data-zoom-compact-labels] .flow-node-input-summary,
+.canvas-area[data-zoom-compact-labels]
+  .flow-node-placeholder:not(.flow-node-runtime-state):not(.is-error)
+  > span {
   display: none;
 }
 
@@ -346,6 +344,34 @@ button.flow-node-external-label-text:focus-visible {
   overflow: hidden;
 }
 
+/* 未生成占位卡片底色恢复为较浅的画布底色，保留生成中底图与错误态。 */
+.react-flow__node
+  .flow-asset-node:not([data-media-type='audio']):has(
+    > .flow-node-placeholder:not(.flow-node-generation-card):not(.is-error)
+  ),
+.react-flow__node
+  .flow-asset-node:not([data-media-type='audio'])
+  > .flow-node-placeholder:not(.flow-node-generation-card):not(.is-error) {
+  background: var(--mc-canvas);
+}
+
+/* 暗夜主题下卡片整体提亮偏灰，避免沉入纯黑画布（媒体回显保持透明无外框）。 */
+:is([data-theme='dark'], [data-theme='midnight'])
+  .react-flow__node
+  .flow-asset-node:not([data-media-type='audio']):not(
+    :has(
+      > .flow-node-preview > .artifact-preview-media-shell > img[src],
+      > .flow-node-preview > .artifact-preview-media-shell > video[poster],
+      > .flow-node-preview > .artifact-preview-media-shell > video[src]
+    )
+  ),
+:is([data-theme='dark'], [data-theme='midnight'])
+  .react-flow__node
+  .flow-asset-node:not([data-media-type='audio'])
+  > .flow-node-placeholder:not(.flow-node-generation-card):not(.is-error) {
+  background: color-mix(in srgb, var(--mc-surface-muted) 80%, #525866);
+}
+
 .flow-asset-node[data-media-type='audio'] .audio-waveform,
 .react-flow__node
   .flow-asset-node[data-media-type='audio']
@@ -419,9 +445,13 @@ button.flow-node-external-label-text:focus-visible {
   text-underline-offset: 2px;
 }
 
-/* 柔和渐变作为生成底图，运行信息直接置于其上。 */
+/* 融入主题并略深于画布的生成底图，运行信息直接置于其上。 */
 .flow-node-generation-card {
-  --generation-gradient: linear-gradient(135deg, #a8e5d3 0%, #d9f2ec 48%, #c7d5f8 100%);
+  --generation-gradient: linear-gradient(
+    160deg,
+    color-mix(in srgb, var(--mc-canvas) 92%, #000000) 0%,
+    color-mix(in srgb, var(--mc-canvas) 88%, var(--mc-accent, #176b9f) 10%) 100%
+  );
   --generation-stop-text: #963f32;
   --generation-stop-icon: #b44b3b;
   --generation-stop-bg: color-mix(in srgb, var(--mc-surface, #fff) 88%, #fff 12%);
@@ -432,7 +462,11 @@ button.flow-node-external-label-text:focus-visible {
 }
 
 :is([data-theme='dark'], [data-theme='gray'], [data-theme='midnight']) .flow-node-generation-card {
-  --generation-gradient: linear-gradient(135deg, #174e4a 0%, #1a343d 48%, #34395f 100%);
+  --generation-gradient: linear-gradient(
+    160deg,
+    color-mix(in srgb, var(--mc-canvas) 84%, #000000) 0%,
+    color-mix(in srgb, var(--mc-canvas) 78%, var(--mc-accent, #6e92c6) 10%) 100%
+  );
   --generation-stop-text: #ffd1c8;
   --generation-stop-icon: #ff9e91;
   --generation-stop-bg: color-mix(in srgb, #522722 38%, var(--mc-surface, #1a2028));
@@ -440,6 +474,14 @@ button.flow-node-external-label-text:focus-visible {
   --generation-stop-hover-bg: color-mix(in srgb, #742f27 45%, var(--mc-surface, #1a2028));
   --generation-stop-hover-border: color-mix(in srgb, #ff9e91 70%, var(--mc-border-strong, #43515f));
   --generation-stop-hover-text: #fff1ee;
+}
+
+:is([data-theme='dark'], [data-theme='midnight']) .flow-node-generation-card {
+  --generation-gradient: linear-gradient(
+    160deg,
+    color-mix(in srgb, var(--mc-surface-muted) 82%, #4f5664) 0%,
+    color-mix(in srgb, var(--mc-surface-muted) 76%, var(--mc-accent, #6e92c6) 14%) 100%
+  );
 }
 
 /* 覆盖音频占位的固定高度、边距和底色，仅在生成时铺满节点。 */
@@ -451,12 +493,95 @@ button.flow-node-external-label-text:focus-visible {
   border-radius: inherit;
   box-sizing: border-box;
   color: var(--mc-text-strong);
+  contain: layout paint;
   display: flex;
   flex: 1 1 0;
   justify-content: center;
   margin: 0;
+  overflow: hidden;
   padding: clamp(12px, 4%, 24px);
+  position: relative;
   width: 100%;
+}
+
+.flow-asset-node[data-media-type='audio']
+  :is(.flow-node-generation-emblem, .flow-node-generation-stage) {
+  display: none;
+}
+
+/* 底部 3D 透视网格与微模块层：纯 GPU transform/opacity 动画，不影响主线程排版。 */
+.flow-node-generation-stage {
+  bottom: 0;
+  contain: layout paint;
+  height: 44%;
+  inset-inline: 0;
+  overflow: hidden;
+  pointer-events: none;
+  position: absolute;
+  z-index: 0;
+}
+
+.flow-node-generation-grid {
+  animation: flow-node-generation-grid-drift 3.6s linear infinite;
+  background-image:
+    repeating-linear-gradient(
+      90deg,
+      color-mix(in srgb, var(--mc-accent, #176b9f) 24%, transparent) 0 1px,
+      transparent 1px 22px
+    ),
+    repeating-linear-gradient(
+      0deg,
+      color-mix(in srgb, var(--mc-accent, #176b9f) 20%, transparent) 0 1px,
+      transparent 1px 20px
+    );
+  bottom: -24%;
+  height: 150%;
+  inset-inline: -35%;
+  mask-image: linear-gradient(to top, rgb(0 0 0 / 85%) 0%, rgb(0 0 0 / 35%) 48%, transparent 88%);
+  opacity: 0.72;
+  position: absolute;
+  transform: perspective(180px) rotateX(62deg) translate3d(0, 0, 0);
+  transform-origin: center bottom;
+}
+
+.flow-node-generation-block {
+  animation: flow-node-generation-block-float 4.2s ease-in-out infinite;
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--mc-accent-strong, #11517a) 42%, transparent),
+    color-mix(in srgb, var(--mc-accent, #176b9f) 14%, transparent)
+  );
+  border: 1px solid color-mix(in srgb, var(--mc-accent-strong, #11517a) 52%, transparent);
+  border-radius: 3px;
+  opacity: 0.65;
+  position: absolute;
+  transform: rotate(45deg) translate3d(0, 0, 0);
+}
+
+.flow-node-generation-block.is-a {
+  bottom: 18%;
+  height: 12px;
+  left: 16%;
+  width: 12px;
+}
+
+.flow-node-generation-block.is-b {
+  animation-delay: -1.4s;
+  animation-duration: 5s;
+  bottom: 24%;
+  height: 10px;
+  left: 50%;
+  margin-left: -5px;
+  width: 10px;
+}
+
+.flow-node-generation-block.is-c {
+  animation-delay: -2.6s;
+  animation-duration: 4.6s;
+  bottom: 16%;
+  height: 14px;
+  right: 17%;
+  width: 14px;
 }
 
 .archive-video-layer {
@@ -516,11 +641,57 @@ button.flow-node-external-label-text:focus-visible {
   box-shadow: none;
   box-sizing: border-box;
   display: grid;
-  gap: 16px;
+  gap: 14px;
   justify-items: stretch;
   max-width: 292px;
   padding: clamp(16px, 4%, 22px);
+  position: relative;
   width: 100%;
+  z-index: 1;
+}
+
+/* 纯 transform/opacity 的双环轨道徽章，零布局与重绘开销。 */
+.flow-node-generation-emblem {
+  display: grid;
+  height: 38px;
+  justify-self: center;
+  margin-bottom: -2px;
+  place-items: center;
+  position: relative;
+  width: 38px;
+}
+
+.flow-node-generation-emblem-orbit {
+  border-color: transparent;
+  border-radius: 50%;
+  border-style: solid;
+  box-sizing: border-box;
+  position: absolute;
+}
+
+.flow-node-generation-emblem-orbit.is-outer {
+  animation: flow-node-generation-orbit 2.8s linear infinite;
+  border-right-color: color-mix(in srgb, var(--mc-accent, #18794e) 32%, transparent);
+  border-top-color: color-mix(in srgb, var(--mc-accent, #18794e) 82%, #ffffff 18%);
+  border-width: 1.5px;
+  inset: 0;
+}
+
+.flow-node-generation-emblem-orbit.is-inner {
+  animation: flow-node-generation-orbit-reverse 4.2s linear infinite;
+  border-bottom-color: color-mix(in srgb, var(--mc-accent-strong, #12613e) 68%, #ffffff 32%);
+  border-left-color: color-mix(in srgb, var(--mc-accent, #18794e) 24%, transparent);
+  border-width: 1.5px;
+  inset: 7px;
+  opacity: 0.85;
+}
+
+.flow-node-generation-emblem-core {
+  animation: flow-node-generation-core 2.2s ease-in-out infinite;
+  background: color-mix(in srgb, var(--mc-accent, #18794e) 75%, #ffffff 25%);
+  border-radius: 50%;
+  height: 7px;
+  width: 7px;
 }
 
 .flow-node-generation-heading {
@@ -607,12 +778,59 @@ button.flow-node-external-label-text:focus-visible {
   box-shadow: 0 0 10px color-mix(in srgb, var(--mc-accent, #18794e) 34%, transparent);
   display: block;
   height: 100%;
+  overflow: hidden;
+  position: relative;
   transition: width 350ms cubic-bezier(0.2, 0.75, 0.25, 1);
+}
+
+.flow-node-progress-track:not(.is-indeterminate) .flow-node-progress-fill::after {
+  animation: flow-node-progress-sheen 2.4s ease-in-out infinite;
+  background: linear-gradient(90deg, transparent 0%, rgb(255 255 255 / 34%) 50%, transparent 100%);
+  content: '';
+  inset: 0;
+  position: absolute;
 }
 
 .flow-node-progress-track.is-indeterminate .flow-node-progress-fill {
   animation: flow-node-progress-indeterminate 1.6s ease-in-out infinite;
   width: 36%;
+}
+
+.flow-node-generation-footer {
+  display: flex;
+  justify-content: center;
+  margin-top: -4px;
+}
+
+.flow-node-generation-elapsed {
+  align-items: center;
+  background: color-mix(in srgb, var(--mc-text-strong, #18212f) 6%, transparent);
+  border: 1px solid color-mix(in srgb, var(--mc-text-strong, #18212f) 10%, transparent);
+  border-radius: 999px;
+  color: var(--mc-text-muted, #687386);
+  display: inline-flex;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  gap: 5px;
+  line-height: 1;
+  padding: 5px 10px;
+}
+
+.flow-node-generation-elapsed-value {
+  color: var(--mc-text, #18212f);
+  font-weight: 600;
+}
+
+:is([data-theme='dark'], [data-theme='gray'], [data-theme='midnight'])
+  .flow-node-generation-elapsed {
+  background: color-mix(in srgb, var(--mc-text-strong, #f1f5f9) 8%, transparent);
+  border-color: color-mix(in srgb, var(--mc-text-strong, #f1f5f9) 14%, transparent);
+  color: color-mix(in srgb, var(--mc-text-strong, #f1f5f9) 70%, transparent);
+}
+
+:is([data-theme='dark'], [data-theme='gray'], [data-theme='midnight'])
+  .flow-node-generation-elapsed-value {
+  color: var(--mc-text-strong, #f8fafc);
 }
 
 .flow-node-generation-card .flow-node-stop {
@@ -661,6 +879,49 @@ button.flow-node-external-label-text:focus-visible {
   outline-offset: 3px;
 }
 
+@keyframes flow-node-generation-orbit {
+  from {
+    transform: rotate(0deg);
+  }
+
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes flow-node-generation-orbit-reverse {
+  from {
+    transform: rotate(360deg);
+  }
+
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes flow-node-generation-core {
+  0%,
+  100% {
+    opacity: 0.65;
+    transform: scale(0.86);
+  }
+
+  50% {
+    opacity: 1;
+    transform: scale(1.18);
+  }
+}
+
+@keyframes flow-node-progress-sheen {
+  from {
+    transform: translateX(-100%);
+  }
+
+  to {
+    transform: translateX(100%);
+  }
+}
+
 @keyframes flow-node-progress-indeterminate {
   from {
     transform: translateX(-115%);
@@ -671,15 +932,64 @@ button.flow-node-external-label-text:focus-visible {
   }
 }
 
-@keyframes flow-node-generation-pulse {
-  50% {
-    box-shadow: 0 0 0 5px color-mix(in srgb, var(--mc-accent, #18794e) 8%, transparent);
-    opacity: 0.7;
+@keyframes flow-node-generation-grid-drift {
+  from {
+    transform: perspective(180px) rotateX(62deg) translate3d(0, 0, 0);
+  }
+
+  to {
+    transform: perspective(180px) rotateX(62deg) translate3d(0, 20px, 0);
   }
 }
 
+@keyframes flow-node-generation-block-float {
+  0%,
+  100% {
+    opacity: 0.4;
+    transform: rotate(45deg) translate3d(0, 4px, 0) scale(0.94);
+  }
+
+  50% {
+    opacity: 0.85;
+    transform: rotate(52deg) translate3d(0, -14px, 0) scale(1.06);
+  }
+}
+
+@keyframes flow-node-generation-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  50% {
+    opacity: 0.65;
+    transform: scale(1.15);
+  }
+}
+
+.flow-asset-node:is([data-render-detail='compact'], [data-render-detail='offscreen'])
+  :is(
+    .flow-node-generation-emblem-orbit,
+    .flow-node-generation-emblem-core,
+    .flow-node-generation-indicator,
+    .flow-node-generation-grid,
+    .flow-node-generation-block,
+    .flow-node-progress-track.is-indeterminate .flow-node-progress-fill
+  ),
+.flow-asset-node:is([data-render-detail='compact'], [data-render-detail='offscreen'])
+  .flow-node-progress-track:not(.is-indeterminate)
+  .flow-node-progress-fill::after {
+  animation-play-state: paused;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .flow-node-generation-indicator {
+  .flow-node-generation-emblem-orbit,
+  .flow-node-generation-emblem-core,
+  .flow-node-generation-indicator,
+  .flow-node-generation-grid,
+  .flow-node-generation-block,
+  .flow-node-progress-track:not(.is-indeterminate) .flow-node-progress-fill::after {
     animation: none;
   }
 

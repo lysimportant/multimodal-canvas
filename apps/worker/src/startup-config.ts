@@ -1,5 +1,5 @@
 import { normalizeProviderAssetEndpoint } from '@multimodal-canvas/credential-crypto';
-import { DEFAULT_GENERATION_CONCURRENCY, VIDEO_FILE_MAX_BYTES } from '@multimodal-canvas/domain';
+import { VIDEO_FILE_MAX_BYTES } from '@multimodal-canvas/domain';
 
 export { normalizeProviderAssetEndpoint } from '@multimodal-canvas/credential-crypto';
 
@@ -29,28 +29,7 @@ export class StartupConfigurationError extends Error {
 }
 
 /**
- * 读取队列首次启动的 Run 并发；未配置时为 20，Redis 已保存值优先于环境值。
- * @param environment 启动环境；显式 WORKER_CONCURRENCY 只允许可精确表示的正十进制整数。
- * @returns 初始并发数；设为 1 串行领取 Run，不改变 Run 内部 DAG 顺序。
- * @throws StartupConfigurationError 显式值为空、非整数或越界时拒绝启动。
- */
-export function resolveWorkerConcurrency(environment: StartupEnvironment = process.env): number {
-  const raw = environment.WORKER_CONCURRENCY;
-  if (raw === undefined) return DEFAULT_GENERATION_CONCURRENCY;
-  const value = raw.trim();
-  const concurrency = Number(value);
-  if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(concurrency) || concurrency < 1) {
-    throw new StartupConfigurationError(
-      'Worker',
-      [{ variable: 'WORKER_CONCURRENCY', message: 'must be a positive safe integer' }],
-      environment.NODE_ENV,
-    );
-  }
-  return concurrency;
-}
-
-/**
- * 检查所有环境的 Worker 并发上限，以及生产环境的持久化、存储和 Provider 配置。
+ * 检查生产环境的持久化、存储和 Provider 配置。
  * @param environment 启动环境；非生产环境仍可使用本地依赖和 Mock。
  * @returns 不含配置原值的错误列表；空列表表示配置通过校验。
  */
@@ -58,12 +37,6 @@ export function validateWorkerStartupConfiguration(
   environment: StartupEnvironment = process.env,
 ): StartupConfigurationIssue[] {
   const issues: StartupConfigurationIssue[] = [];
-  try {
-    resolveWorkerConcurrency(environment);
-  } catch (error) {
-    if (!(error instanceof StartupConfigurationError)) throw error;
-    issues.push(...error.issues);
-  }
   if (environment.NODE_ENV !== 'production') return issues;
 
   const databaseUrl = requireValue(environment, 'DATABASE_URL', issues);

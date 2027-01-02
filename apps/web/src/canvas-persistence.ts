@@ -1,5 +1,7 @@
 import type { CanvasDocument, CanvasGroup } from '@multimodal-canvas/domain';
 import {
+  getPersistableNodeDimension,
+  getPersistableNodeMimeType,
   normalizeCanvasGroups,
   toCanvasDocument,
   type AssetFlowNode,
@@ -33,12 +35,17 @@ const CANVAS_RUNTIME_DATA_KEYS: ReadonlySet<string> = new Set([
 /** 只比较节点持久化数据的第一层；嵌套编辑由不可变引用体现，不遍历提示词或资源正文。 */
 function sameNodeData(a: AssetFlowNode['data'], b: AssetFlowNode['data']): boolean {
   if (a === b) return true;
-  const keys = Object.keys(a).filter((key) => !CANVAS_RUNTIME_DATA_KEYS.has(key));
-  const otherKeys = Object.keys(b).filter((key) => !CANVAS_RUNTIME_DATA_KEYS.has(key));
+  const keys = Object.keys(a).filter(isComparableNodeDataKey);
+  const otherKeys = Object.keys(b).filter(isComparableNodeDataKey);
   return (
     keys.length === otherKeys.length &&
     keys.every((key) => Object.is(a[key as keyof typeof a], b[key as keyof typeof b]))
   );
+}
+
+/** MIME 按节点的持久化值比较，区分显式值和历史展示回退。 */
+function isComparableNodeDataKey(key: string): boolean {
+  return key !== 'mimeType' && !CANVAS_RUNTIME_DATA_KEYS.has(key);
 }
 
 /** 按顺序比较共享集合；引用相同立即返回，不复制数组。 */
@@ -61,8 +68,11 @@ export function sameCanvasContent(a: CanvasSnapshot, b: CanvasSnapshot): boolean
           left.type === right.type &&
           left.position.x === right.position.x &&
           left.position.y === right.position.y &&
-          left.width === right.width &&
-          left.height === right.height &&
+          getPersistableNodeDimension(left, 'width') ===
+            getPersistableNodeDimension(right, 'width') &&
+          getPersistableNodeDimension(left, 'height') ===
+            getPersistableNodeDimension(right, 'height') &&
+          getPersistableNodeMimeType(left) === getPersistableNodeMimeType(right) &&
           sameNodeData(left.data, right.data)),
     ) &&
     sameItems(

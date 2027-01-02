@@ -1,0 +1,113 @@
+.mc-page-shell.has-page-back > .mc-page-main.mc-agent-page-main {
+  box-sizing: border-box;
+  display: flex;
+  height: 100svh;
+  min-height: 0;
+  overflow: hidden;
+  padding: 64px 0 0;
+}
+
+.mc-agent-page-main {
+  box-sizing: border-box;
+  display: flex;
+  height: 100svh;
+  min-height: 0;
+  overflow: hidden;
+  padding: 64px 0 0;
+}
+
+.mc-agent-page-main > .mc-agent-page-stage {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--mc-surface, #ffffff);
+}
+
+.mc-agent-page-state {
+  box-sizing: border-box;
+  display: flex;
+  width: min(560px, calc(100% - 32px));
+  min-height: min(360px, calc(100% - 32px));
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin: 16px auto;
+  padding: 28px;
+  border: 1px solid var(--mc-border, #e2e7eb);
+  border-radius: 16px;
+  background: var(--mc-surface, #ffffff);
+  color: var(--mc-text, #18212f);
+  text-align: center;
+}
+
+.mc-agent-page-state strong {
+  color: var(--mc-text-strong, #172033);
+  font-size: 16px;
+}
+
+.mc-agent-page-state > span:not(.mc-agent-page-spinner) {
+  max-width: 440px;
+  color: var(--mc-text-muted, #687386);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.mc-agent-page-state a {
+  margin-top: 8px;
+  color: var(--mc-accent-strong, #12613e);
+  font-weight: 600;
+}
+
+.mc-agent-page-spinner {
+  width: 22px;
+  height: 22px;
+  border: 2px solid var(--mc-border, #e2e7eb);
+  border-top-color: var(--mc-accent, #18794e);
+  border-radius: 50%;
+  animation: mc-agent-page-spin 800ms linear infinite;
+}
+
+.mc-agent-page-alert {
+  width: min(680px, calc(100% - 32px));
+  margin: 24px auto;
+}
+
+.mc-agent-page-skill-error {
+  position: absolute;
+  z-index: 2;
+  top: 12px;
+  right: 16px;
+  max-width: min(440px, calc(100% - 32px));
+  padding: 8px 12px;
+  border: 1px solid var(--mc-danger-border, #f2c3bf);
+  border-radius: 8px;
+  background: var(--mc-danger-soft, #fff2f1);
+  color: var(--mc-danger, #b42318);
+  font-size: 12px;
+}
+
+@keyframes mc-agent-page-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mc-agent-page-spinner {
+    animation: none;
+  }
+}
+
+@media (max-width: 680px) {
+  .mc-page-shell.has-page-back > .mc-page-main.mc-agent-page-main {
+    padding-bottom: calc(76px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .mc-agent-page-state {
+    min-height: 280px;
+    padding: 20px 14px;
+  }
+}

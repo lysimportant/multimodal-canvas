@@ -162,6 +162,12 @@ describe('API production startup configuration', () => {
     expect(() => assertApiStartupConfiguration(productionEnvironment)).not.toThrow();
   });
 
+  it('ignores the retired project active run environment setting', () => {
+    const environment = { ...productionEnvironment, RUN_MAX_ACTIVE_PER_PROJECT: 'disabled' };
+    expect(validateApiStartupConfiguration(environment)).toEqual([]);
+    expect(() => assertApiStartupConfiguration(environment)).not.toThrow();
+  });
+
   it('rejects every missing durable dependency before startup', () => {
     const issues = validateApiStartupConfiguration({ NODE_ENV: 'production' });
 

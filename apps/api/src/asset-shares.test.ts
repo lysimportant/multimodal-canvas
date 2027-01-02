@@ -1,10 +1,12 @@
 import type { FastifyInstance } from 'fastify';
+import { Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { buildApp } from './fixtures/test-app';
 import { MemoryAssetStore } from './assets';
 import {
   ASSET_SHARE_ACCESS_TTL_MS,
+  type AssetByteRange,
   createAssetShareAccessToken,
   createAssetShareToken,
   createPasswordProtectedAssetShareToken,
@@ -46,9 +48,8 @@ function bearer(userId: string): Record<string, string> {
   };
 }
 
-async function fixture(mimeType = 'video/mp4') {
+async function fixture(mimeType = 'video/mp4', store = new MemoryAssetStore()) {
   const active = new Set([ownerId, otherOwnerId]);
-  const store = new MemoryAssetStore();
   const asset = await store.create({
     name: 'private-result.mp4',
     mediaType: mimeType.startsWith('video/') ? 'video' : 'text',
@@ -67,6 +68,7 @@ async function fixture(mimeType = 'video/mp4') {
   const app = buildApp({
     assetStore: store,
     userExists: async (userId) => active.has(userId),
+    logger: false,
   });
   apps.push(app);
   return { app, store, asset, other, active };
@@ -261,6 +263,21 @@ describe('asset share routes', () => {
     const issued = await issueShare(app, asset.id, ownerId, { version: 2 });
     const token = issued.json<{ token: string }>().token;
     const url = `/v1/asset-shares/content?token=${encodeURIComponent(token)}`;
+    const readBuffer = vi.spyOn(store, 'getVersionContent');
+    const open = vi.fn(async (range?: AssetByteRange) =>
+      Readable.from(range ? ['2345'] : ['01234', '56789']),
+    );
+    const readSource = vi.spyOn(store, 'getVersionContentSource').mockResolvedValue({
+      sizeBytes: 10,
+      open,
+    });
+
+    const full = await app.inject({ method: 'GET', url });
+    expect(full.statusCode).toBe(200);
+    expect(full.rawPayload).toEqual(Buffer.from('0123456789'));
+    expect(full.headers['content-length']).toBe('10');
+    expect(full.headers['cache-control']).toBe('no-store');
+    expect(full.headers['content-type']).toBe('video/mp4');
 
     const partial = await app.inject({ method: 'GET', url, headers: { range: 'bytes=2-5' } });
     expect(partial.statusCode).toBe(206);
@@ -273,9 +290,65 @@ describe('asset share routes', () => {
     expect(head.rawPayload.byteLength).toBe(0);
     expect(head.headers['content-length']).toBe('10');
 
+    const partialHead = await app.inject({ method: 'HEAD', url, headers: { range: 'bytes=2-5' } });
+    expect(partialHead.statusCode).toBe(206);
+    expect(partialHead.rawPayload.byteLength).toBe(0);
+    expect(partialHead.headers['content-range']).toBe('bytes 2-5/10');
+    expect(partialHead.headers['content-length']).toBe('4');
+
     const invalid = await app.inject({ method: 'GET', url, headers: { range: 'bytes=20-30' } });
     expect(invalid.statusCode).toBe(416);
     expect(invalid.headers['content-range']).toBe('bytes */10');
+    expect(invalid.headers['content-type']).toBe('video/mp4');
+    expect(invalid.headers['content-security-policy']).toContain("default-src 'none'");
+    expect(invalid.rawPayload.byteLength).toBe(0);
+    expect(readSource.mock.calls).toEqual(
+      Array.from({ length: 5 }, () => [asset.id, 2, { ownerId }]),
+    );
+    expect(open.mock.calls).toEqual([
+      [undefined, expect.any(AbortSignal)],
+      [{ start: 2, end: 5 }, expect.any(AbortSignal)],
+    ]);
+    expect(readBuffer).not.toHaveBeenCalled();
+  });
+
+  it('returns the fixed-version Buffer from a legacy store without a stream source', async () => {
+    const store = new MemoryAssetStore();
+    Object.defineProperty(store, 'getVersionContentSource', { value: undefined });
+    const { app, asset } = await fixture('video/mp4', store);
+    const token = (await issueShare(app, asset.id)).json<{ token: string }>().token;
+    const url = `/v1/asset-shares/content?token=${encodeURIComponent(token)}`;
+    const readBuffer = vi.spyOn(store, 'getVersionContent');
+
+    const response = await app.inject({ method: 'GET', url, headers: { range: 'bytes=-3' } });
+    expect(response.statusCode).toBe(206);
+    expect(response.rawPayload).toEqual(Buffer.from('one'));
+    expect(response.headers['content-range']).toBe('bytes 8-10/11');
+    expect(readBuffer).toHaveBeenCalledExactlyOnceWith(asset.id, 1, { ownerId });
+  });
+
+  it('returns a non-cacheable 404 if the authorized frozen object disappears', async () => {
+    const { app, store, asset } = await fixture('text/html');
+    const token = (await issueShare(app, asset.id)).json<{ token: string }>().token;
+    const url = `/v1/asset-shares/content?token=${encodeURIComponent(token)}`;
+    const readBuffer = vi.spyOn(store, 'getVersionContent');
+    const open = vi.fn(async () => undefined);
+    vi.spyOn(store, 'getVersionContentSource')
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({ sizeBytes: 11, open });
+
+    for (const response of [
+      await app.inject({ method: 'GET', url }),
+      await app.inject({ method: 'GET', url, headers: { range: 'bytes=0-2' } }),
+    ]) {
+      expect(response.statusCode).toBe(404);
+      expect(response.json()).toEqual({ error: 'asset share not found or expired' });
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.headers['content-range']).toBeUndefined();
+      expect(response.headers['content-disposition']).toBeUndefined();
+    }
+    expect(open).toHaveBeenCalledExactlyOnceWith({ start: 0, end: 2 }, expect.any(AbortSignal));
+    expect(readBuffer).not.toHaveBeenCalled();
   });
 
   it('protects metadata, HEAD and Range content until the exact password unlocks it', async () => {
@@ -291,6 +364,7 @@ describe('asset share routes', () => {
 
     await store.createVersion(asset.id, { content: Buffer.from('latest-version') }, { ownerId });
     const contentLookup = vi.spyOn(store, 'getVersionContent');
+    const sourceLookup = vi.spyOn(store, 'getVersionContentSource');
     const metadataUrl = `/v1/asset-shares?token=${encodeURIComponent(share.token)}`;
     const contentUrl = `/v1/asset-shares/content?token=${encodeURIComponent(share.token)}`;
 
@@ -333,6 +407,7 @@ describe('asset share routes', () => {
       error: expect.any(String),
     });
     expect(contentLookup).not.toHaveBeenCalled();
+    expect(sourceLookup).not.toHaveBeenCalled();
 
     const wrong = await unlockShare(app, share.token, password.trim());
     expect(wrong.statusCode).toBe(401);
@@ -352,6 +427,7 @@ describe('asset share routes', () => {
     );
     expect(Date.parse(grant.expiresAt) - Date.now()).toBeLessThanOrEqual(ASSET_SHARE_ACCESS_TTL_MS);
     expect(contentLookup).not.toHaveBeenCalled();
+    expect(sourceLookup).not.toHaveBeenCalled();
 
     const metadata = await app.inject({
       method: 'GET',
@@ -478,7 +554,7 @@ describe('asset share routes', () => {
 
   it('keeps an empty frozen version readable instead of treating it as missing', async () => {
     const { app, store, asset } = await fixture();
-    vi.spyOn(store, 'getVersionContent').mockResolvedValue(Buffer.alloc(0));
+    await store.createVersion(asset.id, { content: Buffer.alloc(0) }, { ownerId });
 
     const issued = await issueShare(app, asset.id);
     expect(issued.statusCode).toBe(200);

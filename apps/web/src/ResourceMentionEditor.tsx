@@ -5,10 +5,12 @@ import {
   type FilePickerHandle,
 } from '@multimodal-canvas/ui';
 import {
+  ArrowLeftRight,
   AudioLines,
   Check,
   FileText,
   Image as ImageIcon,
+  ImagePlus,
   Camera,
   FolderPlus,
   Link2,
@@ -41,6 +43,7 @@ import type {
   NodeResourceRef,
   PromptDocument,
   PromptMention,
+  VideoFrameRole,
 } from '@multimodal-canvas/domain';
 import {
   getEffectivePromptDocument,
@@ -146,8 +149,14 @@ export type ResourceMentionEditorProps = {
   onDocumentChange?: (document: PromptDocument, selection?: ResourceMentionSelection) => void;
   /** 资料选择窗口请求本地文件后，把文件收成可引用资源。 */
   onUploadResource?: (file: File) => Promise<Asset>;
-  /** 上传或选择项目资源后独立保存参考资料；缺省时仅留在本地资料池，不插入正文。 */
-  onResourceAttach?: (asset: Asset) => void;
+  /** 上传或选择项目资源后独立保存参考资料（首帧/首尾帧模式可附带显式帧角色）；缺省时仅留在本地资料池，不插入正文。 */
+  onResourceAttach?: (asset: Asset, frameRole?: VideoFrameRole) => void;
+  /** 视频首帧/首尾帧模式：渲染 1 个或 2 个专用上传框。 */
+  videoFrameMode?: 'first_frame' | 'first_last_frame';
+  /** 清除视频节点指定首帧或尾帧槽位。 */
+  onClearVideoFrame?: (role: VideoFrameRole) => void;
+  /** 互换视频节点的首帧与尾帧槽位。 */
+  onSwapVideoFrames?: () => void;
   /** 仅展示资料条，并将新增资料限制为此媒体类型。 */
   resourceOnlyMediaType?: Asset['mediaType'];
   /** 提及详情按钮的可选回调。 */
@@ -235,6 +244,9 @@ export function ResourceMentionEditor({
   onDocumentChange,
   onUploadResource,
   onResourceAttach,
+  videoFrameMode,
+  onClearVideoFrame,
+  onSwapVideoFrames,
   resourceOnlyMediaType,
   onMentionDetails,
   onTransformPastedText,
@@ -306,6 +318,8 @@ export function ResourceMentionEditor({
   const [hoveredMentionId, setHoveredMentionId] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [referenceDialogNodeId, setReferenceDialogNodeId] = useState<string | null>(null);
+  const [pendingFrameRole, setPendingFrameRole] = useState<VideoFrameRole | null>(null);
+  const [dragOverFrameRole, setDragOverFrameRole] = useState<VideoFrameRole | null>(null);
   const [resourceCatalogRevision, setResourceCatalogRevision] = useState(0);
   /** 文件上传批次绑定编辑会话，切换节点或卸载后不接收迟到资料。 */
   const uploadSessionRef = useRef<{ nodeId: string } | null>(null);
@@ -314,6 +328,8 @@ export function ResourceMentionEditor({
     uploadSessionRef.current = session;
     setUploading(false);
     setReferenceDialogNodeId(null);
+    setPendingFrameRole(null);
+    setDragOverFrameRole(null);
     return () => {
       if (uploadSessionRef.current === session) uploadSessionRef.current = null;
     };
@@ -1165,15 +1181,19 @@ export function ResourceMentionEditor({
 
   /** 上传和项目目录选择共用冻结版本的资料保存，不改变正文或引用原子。 */
   const attachReference = useCallback(
-    (asset: Asset) => {
+    (asset: Asset, frameRole?: VideoFrameRole) => {
       if (disabled) throw new Error('当前节点不能添加参考资料');
+      if (frameRole && asset.mediaType !== 'image') {
+        throw new Error('首帧和尾帧仅支持图片素材');
+      }
       if (resourceOnlyMediaType && asset.mediaType !== resourceOnlyMediaType)
         throw new Error(`请添加${mediaLabels[resourceOnlyMediaType]}素材`);
       const assetVersion = getAssetVersion(asset);
       if (assetVersion === undefined) throw new Error('资源缺少明确版本，请刷新项目资料后重试');
       if (onResourceAttach) {
         // 受控资料以父层为准，正文不变的撤销也必须能移除资料卡片。
-        onResourceAttach(asset);
+        if (frameRole) onResourceAttach(asset, frameRole);
+        else onResourceAttach(asset);
         return;
       }
       setRetainedMentions((current) =>
@@ -1190,6 +1210,7 @@ export function ResourceMentionEditor({
               mediaType: asset.mediaType,
               label: asset.name,
               entityName: defaultResourceDisplayName(asset.name),
+              ...(frameRole ? { semanticRole: frameRole } : {}),
             },
           },
         ]),
@@ -1200,20 +1221,25 @@ export function ResourceMentionEditor({
 
   /** 文件上传只增加资料池，不改变正文、原生选区或已有引用原子。 */
   const handleUploadFiles = useCallback(
-    async (files: readonly File[]) => {
+    async (files: readonly File[], frameRole?: VideoFrameRole) => {
       if (!onUploadResource || files.length === 0 || disabled) return;
       const session = uploadSessionRef.current;
       if (!session) return;
+      const targetFiles = frameRole ? files.slice(0, 1) : files;
       setUploading(true);
       setProtectedEditMessage(null);
       try {
-        for (const file of files) {
+        for (const file of targetFiles) {
           if (uploadSessionRef.current !== session) return;
           const asset = await onUploadResource(file);
           if (uploadSessionRef.current !== session) return;
           if (!asset) continue;
-          attachReference(asset);
+          attachReference(asset, frameRole);
           setResourceCatalogRevision((current) => current + 1);
+          if (frameRole) {
+            setPendingFrameRole(null);
+            setReferenceDialogNodeId(null);
+          }
         }
       } catch (error) {
         if (uploadSessionRef.current === session)
@@ -1777,6 +1803,237 @@ export function ResourceMentionEditor({
   const dialogItem = stripItems.find((item) => item.key === resourceDialogId) ?? null;
   const resourceName = resourceNameDraft ?? dialogItem?.name ?? '';
 
+  const resolveFrameSlot = useCallback(
+    (role: VideoFrameRole) => {
+      if (!videoFrameMode) return null;
+      if (videoFrameMode === 'first_frame' && role === 'lastFrame') return null;
+      const connectedMatch = connectedAssets.find((asset) =>
+        asset.videoInputBindings?.some((binding) => binding.role === role),
+      );
+      if (connectedMatch) {
+        const key = resourceIdentity(connectedMatch.id, connectedMatch.assetVersion);
+        const matched = stripItems.find((item) => item.key === key);
+        if (matched) return matched;
+        const asset = mergeCanvasPreview(connectedMatch, canvasPreviews.get(key));
+        return {
+          key,
+          assetId: connectedMatch.id,
+          assetVersion: connectedMatch.assetVersion,
+          mediaType: connectedMatch.mediaType,
+          name: connectedMatch.referenceName ?? connectedMatch.name,
+          asset,
+          mentionId: undefined,
+          unavailableReason: getMentionUnavailableReason(
+            {
+              assetId: connectedMatch.id,
+            },
+            asset,
+            archivedPreviewIds,
+          ),
+          allowFrozenThumbnail: false,
+        };
+      }
+      const refMatch = resourceRefs.find((ref) => ref.attached && ref.role === role);
+      if (!refMatch) return null;
+      const key = resourceIdentity(refMatch.assetId, refMatch.assetVersion);
+      const matched = stripItems.find((item) => item.key === key);
+      if (matched) return matched;
+      const rawAsset = activeAssets.find((candidate) => candidate.id === refMatch.assetId);
+      const asset = rawAsset ? mergeCanvasPreview(rawAsset, canvasPreviews.get(key)) : undefined;
+      return {
+        key,
+        assetId: refMatch.assetId,
+        assetVersion: refMatch.assetVersion,
+        mediaType: refMatch.mediaType,
+        name: refMatch.name,
+        asset,
+        mentionId: undefined,
+        unavailableReason: getMentionUnavailableReason(
+          {
+            assetId: refMatch.assetId,
+          },
+          asset,
+          archivedPreviewIds,
+        ),
+        allowFrozenThumbnail: true,
+      };
+    },
+    [
+      activeAssets,
+      archivedPreviewIds,
+      canvasPreviews,
+      connectedAssets,
+      resourceRefs,
+      stripItems,
+      videoFrameMode,
+    ],
+  );
+  const firstFrameSlot = useMemo(() => resolveFrameSlot('firstFrame'), [resolveFrameSlot]);
+  const lastFrameSlot = useMemo(() => resolveFrameSlot('lastFrame'), [resolveFrameSlot]);
+  const frameSlotKeys = useMemo(() => {
+    const keys = new Set<string>();
+    if (firstFrameSlot) keys.add(firstFrameSlot.key);
+    if (lastFrameSlot) keys.add(lastFrameSlot.key);
+    return keys;
+  }, [firstFrameSlot, lastFrameSlot]);
+  const visibleStripItems = useMemo(
+    () => (videoFrameMode ? stripItems.filter((item) => !frameSlotKeys.has(item.key)) : stripItems),
+    [frameSlotKeys, stripItems, videoFrameMode],
+  );
+  const dialogFrameRole: VideoFrameRole | null =
+    videoFrameMode && dialogItem
+      ? firstFrameSlot?.key === dialogItem.key
+        ? 'firstFrame'
+        : lastFrameSlot?.key === dialogItem.key
+          ? 'lastFrame'
+          : null
+      : null;
+
+  const openFramePicker = useCallback(
+    (role: VideoFrameRole) => {
+      if (disabled || uploading) return;
+      closePicker();
+      setProtectedEditMessage(null);
+      setPendingFrameRole(role);
+      setReferenceDialogNodeId(nodeId);
+    },
+    [closePicker, disabled, nodeId, uploading],
+  );
+
+  const handleFrameSlotDrop = useCallback(
+    (role: VideoFrameRole, event: DragEvent<HTMLElement>) => {
+      event.preventDefault();
+      event.stopPropagation();
+      setDragOverFrameRole(null);
+      if (disabled) return;
+      const files = Array.from(event.dataTransfer.files ?? []);
+      if (files.length > 0) {
+        const imageFile = files.find((file) => file.type.startsWith('image/'));
+        if (!imageFile) {
+          setProtectedEditMessage('首帧和尾帧仅支持图片文件');
+          return;
+        }
+        void handleUploadFiles([imageFile], role);
+        return;
+      }
+      const orderKey = event.dataTransfer.types.includes(RESOURCE_ORDER_DRAG_TYPE)
+        ? event.dataTransfer.getData(RESOURCE_ORDER_DRAG_TYPE)
+        : '';
+      if (orderKey) {
+        const item = stripItems.find((entry) => entry.key === orderKey);
+        const asset = item?.asset ?? activeAssets.find((entry) => entry.id === item?.assetId);
+        if (asset) {
+          try {
+            attachReference(asset as Asset, role);
+            setProtectedEditMessage(null);
+          } catch (error) {
+            setProtectedEditMessage(error instanceof Error ? error.message : '设置帧图失败');
+          }
+        }
+        finishResourceDrag();
+        return;
+      }
+      const assetId = event.dataTransfer.getData(ASSET_DRAG_TYPE);
+      if (!assetId) return;
+      const asset = activeAssets.find((candidate) => candidate.id === assetId);
+      if (!asset) return;
+      try {
+        attachReference(asset, role);
+        setProtectedEditMessage(null);
+      } catch (error) {
+        setProtectedEditMessage(error instanceof Error ? error.message : '设置帧图失败');
+      }
+    },
+    [activeAssets, attachReference, disabled, finishResourceDrag, handleUploadFiles, stripItems],
+  );
+
+  const renderFrameSlot = (role: VideoFrameRole) => {
+    const label = role === 'firstFrame' ? '首帧' : '尾帧';
+    const slot = role === 'firstFrame' ? firstFrameSlot : lastFrameSlot;
+    const isDropTarget = dragOverFrameRole === role;
+    const canDrop = (event: DragEvent<HTMLElement>) =>
+      event.dataTransfer.types.includes(ASSET_DRAG_TYPE) ||
+      event.dataTransfer.types.includes(RESOURCE_ORDER_DRAG_TYPE) ||
+      event.dataTransfer.types.includes('Files');
+    const dragProps = {
+      onDragOver: (event: DragEvent<HTMLElement>) => {
+        if (disabled || !canDrop(event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.dataTransfer.dropEffect = event.dataTransfer.types.includes('Files')
+          ? 'copy'
+          : 'link';
+        if (dragOverFrameRole !== role) setDragOverFrameRole(role);
+      },
+      onDragLeave: (event: DragEvent<HTMLElement>) => {
+        if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+        setDragOverFrameRole((current) => (current === role ? null : current));
+      },
+      onDrop: (event: DragEvent<HTMLElement>) => handleFrameSlotDrop(role, event),
+    };
+    if (!slot) {
+      return (
+        <Tooltip key={role} title={`点击上传或选择${label}图片，也可直接拖入图片`} placement="top">
+          <UiButton
+            type="button"
+            className={`resource-mention-frame-slot is-empty${isDropTarget ? ' is-drop-target' : ''}`}
+            aria-label={`上传或选择${label}图片`}
+            disabled={disabled || uploading}
+            onClick={() => openFramePicker(role)}
+            {...dragProps}
+          >
+            <ImagePlus size={15} aria-hidden="true" />
+            <span>{label}</span>
+          </UiButton>
+        </Tooltip>
+      );
+    }
+    return (
+      <div
+        key={role}
+        className={`resource-mention-frame-slot is-filled${slot.unavailableReason ? ' is-missing' : ''}${isDropTarget ? ' is-drop-target' : ''}`}
+        role="article"
+        aria-label={`${label}图片：${slot.name}`}
+        {...dragProps}
+      >
+        <UiButton
+          type="button"
+          className="resource-mention-thumb-main"
+          aria-label={`预览或更换${label} ${slot.name}`}
+          title={`${label}：${slot.name}（点击预览或更换，也可拖入新图片替换）`}
+          disabled={disabled}
+          onClick={() => {
+            setResourceDialogId(slot.key);
+            setResourceNameDraft(null);
+            setResourceNameError(null);
+          }}
+        >
+          <MentionPreview
+            asset={slot.unavailableReason ? undefined : slot.asset}
+            mediaType={slot.mediaType}
+            allowFrozenThumbnail={slot.allowFrozenThumbnail}
+            thumbnail
+          />
+        </UiButton>
+        <span className="resource-mention-frame-badge">{label}</span>
+        <UiButton
+          type="button"
+          className="resource-mention-thumb-delete"
+          aria-label={`移除${label}`}
+          title={`移除${label}图片`}
+          disabled={disabled}
+          onClick={(event) => {
+            event.stopPropagation();
+            if (onClearVideoFrame) onClearVideoFrame(role);
+            else unlinkResource({ assetId: slot.assetId, assetVersion: slot.assetVersion });
+          }}
+        >
+          <X size={11} aria-hidden="true" />
+        </UiButton>
+      </div>
+    );
+  };
+
   /** 修改引用名称只更新元数据，不替换或绑定普通正文。 */
   const renameStripResource = useCallback(
     (mentionId: string, nextName: string) => {
@@ -2089,6 +2346,7 @@ export function ResourceMentionEditor({
             onClick={() => {
               closePicker();
               setProtectedEditMessage(null);
+              setPendingFrameRole(null);
               setReferenceDialogNodeId(nodeId);
             }}
           >
@@ -2146,7 +2404,32 @@ export function ResourceMentionEditor({
             </UiButton>
           </Tooltip>
         )}
-        {stripItems.map((item, index) => {
+        {videoFrameMode && (
+          <div
+            className="resource-mention-frame-slots"
+            role="group"
+            aria-label={videoFrameMode === 'first_frame' ? '首帧图片' : '首尾帧图片'}
+          >
+            {renderFrameSlot('firstFrame')}
+            {videoFrameMode === 'first_last_frame' && (
+              <>
+                <Tooltip title="互换首帧和尾帧" placement="top">
+                  <UiButton
+                    type="button"
+                    className="resource-mention-frame-swap"
+                    aria-label="互换首尾帧"
+                    disabled={disabled || !onSwapVideoFrames || (!firstFrameSlot && !lastFrameSlot)}
+                    onClick={() => onSwapVideoFrames?.()}
+                  >
+                    <ArrowLeftRight size={14} aria-hidden="true" />
+                  </UiButton>
+                </Tooltip>
+                {renderFrameSlot('lastFrame')}
+              </>
+            )}
+          </div>
+        )}
+        {visibleStripItems.map((item, index) => {
           const imageReference = imageLabels?.get(item.key);
           const order = imageReference?.index ?? index + 1;
           const { unavailableReason } = item;
@@ -2272,14 +2555,16 @@ export function ResourceMentionEditor({
         <FilePicker
           ref={fileInputRef}
           accept={
-            resourceOnlyMediaType
-              ? `${resourceOnlyMediaType}/*`
-              : 'image/*,video/*,audio/*,text/plain,text/markdown,.txt,.md'
+            pendingFrameRole
+              ? 'image/*'
+              : resourceOnlyMediaType
+                ? `${resourceOnlyMediaType}/*`
+                : 'image/*,video/*,audio/*,text/plain,text/markdown,.txt,.md'
           }
-          multiple
+          multiple={!pendingFrameRole}
           disabled={disabled || !onUploadResource || uploading}
           onFilesSelected={(files) => {
-            void handleUploadFiles(files);
+            void handleUploadFiles(files, pendingFrameRole ?? undefined);
           }}
         />
       </div>
@@ -2468,14 +2753,32 @@ export function ResourceMentionEditor({
         <ReferenceResourceDialog
           nodeId={nodeId}
           assets={assets}
-          mediaType={resourceOnlyMediaType}
+          mediaType={pendingFrameRole ? 'image' : resourceOnlyMediaType}
+          title={
+            pendingFrameRole === 'firstFrame'
+              ? '选择首帧图片'
+              : pendingFrameRole === 'lastFrame'
+                ? '选择尾帧图片'
+                : undefined
+          }
           onSearchProjectResources={onSearchProjectResources}
           uploadRevision={resourceCatalogRevision}
           uploading={uploading}
           uploadError={protectedEditMessage}
           onUploadRequest={onUploadResource ? () => fileInputRef.current?.click() : undefined}
-          onSelect={attachReference}
-          onClose={() => setReferenceDialogNodeId(null)}
+          onSelect={(asset) => {
+            if (pendingFrameRole) {
+              attachReference(asset, pendingFrameRole);
+              setPendingFrameRole(null);
+              setReferenceDialogNodeId(null);
+              return;
+            }
+            attachReference(asset);
+          }}
+          onClose={() => {
+            setPendingFrameRole(null);
+            setReferenceDialogNodeId(null);
+          }}
         />
       )}
 
@@ -2534,6 +2837,20 @@ export function ResourceMentionEditor({
               </Typography.Text>
             )}
             <div className="resource-mention-dialog-actions">
+              {dialogFrameRole && (
+                <UiButton
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => {
+                    const role = dialogFrameRole;
+                    setResourceDialogId(null);
+                    openFramePicker(role);
+                  }}
+                >
+                  <Replace size={14} aria-hidden="true" />
+                  {dialogFrameRole === 'firstFrame' ? '更换首帧' : '更换尾帧'}
+                </UiButton>
+              )}
               {dialogItem.mentionId && (
                 <UiButton
                   type="button"

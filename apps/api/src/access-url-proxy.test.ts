@@ -126,6 +126,72 @@ async function createFixture(
   return { app, store, asset, otherAsset, ownerHeaders, otherHeaders, presign, nativeUrl };
 }
 
+describe('下载中途取消', () => {
+  it.each(['primary', 'mirror'] as const)(
+    '%s 等待响应头时断开会取消读取，销毁迟到正文且不触发额外回源',
+    async (kind) => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const late = Readable.from([Buffer.from('bcd')]);
+      let pending: AbortSignal | undefined;
+      const slowRead = async (signal?: AbortSignal) => {
+        pending = signal;
+        await gate;
+        if (kind === 'mirror') throw new Error('cancelled mirror');
+        return late;
+      };
+      const mirror: NonNullable<BuildAppOptions['chinaMediaMirror']> = {
+        sign: vi.fn(),
+        delete: vi.fn(),
+        open: (_id, _digest, _size, _type, _range, signal) => slowRead(signal),
+      };
+      const { app, store, ownerHeaders } = await createFixture(
+        'proxy',
+        false,
+        undefined,
+        undefined,
+        kind === 'mirror' ? mirror : undefined,
+      );
+      const asset = await store.create({
+        name: 'clip.mp4',
+        mediaType: 'video',
+        mimeType: 'video/mp4',
+        ownerId,
+        content: Buffer.from('abcdef'),
+        metadata: { generated: true, mediaMirror: 'cn-hangzhou-v1' },
+      });
+      const primary = vi.fn<AssetContentSource['open']>((_range, signal) => slowRead(signal));
+      vi.spyOn(store, 'getVersionContentSource').mockResolvedValue({ sizeBytes: 6, open: primary });
+      const origin = await app.listen({ host: '127.0.0.1', port: 0 });
+      const controller = new AbortController();
+      const cancelled = fetch(`${origin}/v1/assets/${asset.id}/versions/1/content`, {
+        headers: { ...ownerHeaders, range: 'bytes=1-3', 'x-canvas-download': '1' },
+        signal: controller.signal,
+      }).catch((error: Error) => error.name);
+      try {
+        await vi.waitFor(() => expect(pending?.aborted).toBe(false));
+        controller.abort();
+        expect(await cancelled).toBe('AbortError');
+        await vi.waitFor(() => expect(pending?.aborted).toBe(true));
+        release();
+        // 让迟到的 open 完成并走完响应交接，再核对是否回源。
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        if (kind === 'mirror') expect(primary).not.toHaveBeenCalled();
+        else {
+          expect(primary).toHaveBeenCalledExactlyOnceWith({ start: 1, end: 3 }, pending);
+          expect(late.destroyed).toBe(true);
+        }
+      } finally {
+        controller.abort();
+        release();
+        late.destroy();
+      }
+    },
+  );
+});
+
 describe('fixed-version video playback', () => {
   it('isolates proxy tokens by quality, version and owner, and streams only requested bytes', async () => {
     const previewSource = vi.fn<NonNullable<AssetStore['getVideoPreviewSource']>>();
@@ -183,7 +249,7 @@ describe('fixed-version video playback', () => {
     expect(part.statusCode).toBe(206);
     expect(part.headers['content-range']).toBe('bytes 1-3/5');
     expect(part.body).toBe('igh');
-    expect(open).toHaveBeenCalledExactlyOnceWith({ start: 1, end: 3 });
+    expect(open).toHaveBeenCalledExactlyOnceWith({ start: 1, end: 3 }, expect.any(AbortSignal));
     expect((await issue({ version: 1 })).json()).not.toHaveProperty('playback');
     lookup.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('unavailable'));
     for (let i = 0; i < 2; i++)
@@ -990,7 +1056,14 @@ describe('杭州生成原件副本', () => {
     });
     expect(response.statusCode).toBe(206);
     expect(response.body).toBe('bcd');
-    expect(open).toHaveBeenCalledWith(asset.id, asset.sha256, 6, 'video', { start: 1, end: 3 });
+    expect(open).toHaveBeenCalledWith(
+      asset.id,
+      asset.sha256,
+      6,
+      'video',
+      { start: 1, end: 3 },
+      expect.any(AbortSignal),
+    );
     open.mockRejectedValueOnce(new Error('offline'));
     expect((await app.inject({ method: 'GET', url, headers: ownerHeaders })).body).toBe('abcdef');
     expect(open).toHaveBeenCalledTimes(2);

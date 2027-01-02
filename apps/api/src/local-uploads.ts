@@ -124,11 +124,23 @@ export class LocalUploadVolume {
       createPresignedGetUrl: remote.createPresignedGetUrl?.bind(remote),
       presignUsesStoredContentType: remote.presignUsesStoredContentType,
       get: async (key) => (await local.get(key)) ?? remote.get(key),
-      head: async (key, signal) =>
-        (await local.head(key)) ?? (signal ? remote.head!(key, signal) : remote.head!(key)),
+      head: async (key, signal) => {
+        signal?.throwIfAborted();
+        const info = await local.head(key);
+        if (info) return info;
+        signal?.throwIfAborted();
+        return signal ? remote.head!(key, signal) : remote.head!(key);
+      },
       exists: async (key) => (await local.exists(key)) || remote.exists!(key),
-      open: async (key, range, size) =>
-        (await local.open(key, range)) ?? remote.open!(key, range, size),
+      open: async (key, range, size, signal) => {
+        signal?.throwIfAborted();
+        const stream = await (signal
+          ? local.open(key, range, size, signal)
+          : local.open(key, range));
+        if (stream) return stream;
+        signal?.throwIfAborted();
+        return signal ? remote.open!(key, range, size, signal) : remote.open!(key, range, size);
+      },
     };
   }
 
@@ -202,6 +214,37 @@ export class LocalUploadVolume {
       });
     }
     await this.sessions.delete(marker);
+  }
+
+  /** 按资产 ID 立即清理本地原文件、派生文件、待同步/已缓存标记及已清空目录。 */
+  async removeAsset(id: string, key?: string): Promise<void> {
+    if (uuid.test(id)) {
+      await this.sessions.delete(`${pending}/${id}`).catch(() => undefined);
+      const cachedEntries = await readdir(join(this.root, cached)).catch((error) => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [] as string[];
+        throw error;
+      });
+      for (const name of cachedEntries) {
+        if (name.endsWith(`-${id}`)) {
+          await this.sessions.delete(`${cached}/${name}`).catch(() => undefined);
+        }
+      }
+    }
+    if (!key || isAbsolute(key) || key.includes('\\') || key.split('/').includes('..')) return;
+    for (const suffix of [
+      '',
+      '.derivatives/thumbnail',
+      '.derivatives/poster',
+      '.derivatives/waveform',
+    ]) {
+      await this.objects.delete(key + suffix).catch(() => undefined);
+    }
+    const source = this.objects.mediaSource(key);
+    for (const path of [source + '.derivatives', dirname(source)]) {
+      await rmdir(path).catch((error) => {
+        if (error.code !== 'ENOENT' && error.code !== 'ENOTEMPTY') throw error;
+      });
+    }
   }
 
   /** 仅回收已核验的缓存和已过期的会话/临时文件，未同步任务不受缓存期限影响。 */

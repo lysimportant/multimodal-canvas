@@ -8,6 +8,8 @@ import {
   type RateLimiter,
 } from './rate-limit';
 
+export const PRODUCTION_RATE_LIMIT_FAILURE_COOLDOWN_MS = 3_000;
+
 /**
  * 创建 API 入口使用的限流器，并在返回前等待首次 Redis 连接。
  * @param environment 部署配置；生产环境必须启用 Redis，不能降级为进程内额度。
@@ -37,20 +39,66 @@ export async function createApiRateLimiter(
   client.on('error', reportRateLimitConnectionError);
   try {
     await client.connect();
-  } catch {
+  } catch (error) {
     if (production) {
       client.disconnect();
       throw new RateLimitUnavailableError();
     }
-    reportRateLimitConnectionError();
+    reportRateLimitConnectionError(error);
   }
   return new FallbackRateLimiter(new RedisRateLimiter(client), memoryLimiter, {
     failureMode: production ? 'closed' : 'fallback',
+    failureCooldownMs: production ? PRODUCTION_RATE_LIMIT_FAILURE_COOLDOWN_MS : 30_000,
     onPrimaryError: reportRateLimitConnectionError,
   });
 }
 
-/** 仅输出固定诊断，不转发可能包含 Redis URL、密码或原始命令的异常。 */
-function reportRateLimitConnectionError(): void {
-  console.warn('Redis 全局限流暂不可用，请检查连接状态；生产请求不会回退到本机额度');
+type RateLimitFailureReason =
+  'command_timeout' | 'connection_closed' | 'connection_refused' | 'tls_error' | 'unknown';
+
+function classifyRateLimitError(error: unknown): RateLimitFailureReason {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+      ? error.code
+      : '';
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'object' &&
+          error !== null &&
+          'message' in error &&
+          typeof error.message === 'string'
+        ? error.message
+        : '';
+
+  if (code === 'ETIMEDOUT' || /command timed out|timed out/i.test(message)) {
+    return 'command_timeout';
+  }
+  if (
+    code === 'ECONNRESET' ||
+    code === 'EPIPE' ||
+    /connection is closed|stream isn't writeable|enableOfflineQueue/i.test(message)
+  ) {
+    return 'connection_closed';
+  }
+  if (code === 'ECONNREFUSED' || code === 'ENOTFOUND' || code === 'EHOSTUNREACH') {
+    return 'connection_refused';
+  }
+  if (
+    code.startsWith('ERR_TLS_') ||
+    code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
+    code === 'DEPTH_ZERO_SELF_SIGNED_CERT' ||
+    code === 'CERT_HAS_EXPIRED'
+  ) {
+    return 'tls_error';
+  }
+  return 'unknown';
+}
+
+/** 仅输出固定脱敏分类，不转发可能包含 Redis URL、密码或原始命令的异常。 */
+function reportRateLimitConnectionError(error?: unknown): void {
+  const reason = classifyRateLimitError(error);
+  console.warn(
+    `Redis 全局限流暂不可用（reason=${reason}），请检查连接状态；生产请求不会回退到本机额度`,
+  );
 }

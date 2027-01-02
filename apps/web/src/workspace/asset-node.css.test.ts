@@ -295,7 +295,7 @@ describe('asset node floating controls CSS contracts', () => {
     expect(normalizedCss).not.toContain('.flow-node-mj-floating-dock::before');
   });
 
-  it('节点外框创建时就存在，选中只换颜色并贴边加光圈', () => {
+  it('节点外框创建时就存在，选中只保留细边框且无外发光与阴影，灰/暗夜主题统一生效', () => {
     const baseRule = normalizedCss
       .slice(normalizedCss.indexOf('.react-flow__node .flow-asset-node {'))
       .split('}')[0];
@@ -316,11 +316,67 @@ describe('asset node floating controls CSS contracts', () => {
       )
       .split('}')[0];
     expect(selectedRule).toContain('border-color: var(--mc-accent-strong);');
-    // 光圈必须贴边：不允许 outline/outline-offset 在边框外留出空隙。
     expect(selectedRule).toContain('outline: none;');
+    expect(selectedRule).toContain('box-shadow: none;');
     expect(selectedRule).not.toContain('outline-offset');
-    expect(selectedRule).toContain('0 0 0 1px var(--mc-accent-strong)');
+    expect(selectedRule).not.toContain('0 0 18px');
+    const darkSelectedSelector =
+      ":is([data-theme='dark'], [data-theme='gray'], [data-theme='midnight']) .react-flow__node .flow-asset-node.is-selected,";
+    const darkSelectedRule = normalizedCss
+      .slice(normalizedCss.indexOf(darkSelectedSelector))
+      .split('}')[0];
+    expect(darkSelectedRule).toContain("[data-theme='gray']");
+    expect(darkSelectedRule).toContain('box-shadow: none;');
+    expect(darkSelectedRule).not.toContain('0 0 12px');
     expect(normalizedCss).not.toContain('border-width: 3px;');
+  });
+
+  it('缩放小于 50% 时同时隐藏节点名称、左下角输入标签与空占位文字', () => {
+    expect(normalizedCss).toContain(
+      '.canvas-area[data-zoom-compact-labels] .flow-node-external-label:not(.is-editing), .canvas-area[data-zoom-compact-labels] .flow-node-input-summary, .canvas-area[data-zoom-compact-labels] .flow-node-placeholder:not(.flow-node-runtime-state):not(.is-error) > span { display: none; }',
+    );
+  });
+
+  it('暗夜主题下非媒体卡片提亮偏灰，媒体回显仍保持透明无外框', () => {
+    expect(normalizedCss).toContain(
+      'background: color-mix(in srgb, var(--mc-surface-muted) 80%, #525866);',
+    );
+    expect(normalizedCss).toMatch(
+      /:is\(\[data-theme='dark'\], \[data-theme='midnight'\]\) \.flow-node-generation-card \{[^}]*var\(--mc-surface-muted\) 82%, #4f5664/,
+    );
+  });
+
+  it('未生成非音频占位卡片恢复画布底色，生成中底图融入主题且底部 3D 舞台仅动 transform/opacity 并可暂停', () => {
+    const emptyRule = normalizedCss
+      .slice(
+        normalizedCss.indexOf(
+          ".react-flow__node .flow-asset-node:not([data-media-type='audio']):has( > .flow-node-placeholder:not(.flow-node-generation-card):not(.is-error) ),",
+        ),
+      )
+      .split('}')[0];
+    expect(emptyRule).toContain('background: var(--mc-canvas);');
+    const generationVarRule = normalizedCss
+      .slice(normalizedCss.indexOf('.flow-node-generation-card {'))
+      .split('}')[0];
+    expect(generationVarRule).toContain('var(--mc-canvas)');
+    expect(normalizedCss).not.toContain('#174e4a');
+    expect(normalizedCss).toMatch(
+      /\.flow-asset-node\[data-media-type\] > \.flow-node-placeholder\.flow-node-runtime-state\.flow-node-generation-card \{[^}]*background: var\(--generation-gradient\);/,
+    );
+    const gridKeyframe = normalizedCss
+      .slice(normalizedCss.indexOf('@keyframes flow-node-generation-grid-drift {'))
+      .split('} }')[0];
+    expect(gridKeyframe).toContain('transform:');
+    expect(gridKeyframe).not.toContain('box-shadow:');
+    const blockKeyframe = normalizedCss
+      .slice(normalizedCss.indexOf('@keyframes flow-node-generation-block-float {'))
+      .split('} }')[0];
+    expect(blockKeyframe).toContain('transform:');
+    expect(blockKeyframe).toContain('opacity:');
+    expect(blockKeyframe).not.toContain('box-shadow:');
+    expect(normalizedCss).toMatch(
+      /\.flow-asset-node:is\(\[data-render-detail='compact'\], \[data-render-detail='offscreen'\]\)[\s\S]*?\.flow-node-generation-grid, \.flow-node-generation-block,[\s\S]*?animation-play-state: paused;/,
+    );
   });
 
   it('悬浮卡片随图标和文字收缩，不左右分栏且始终显示功能简述', () => {
@@ -534,5 +590,34 @@ describe('node edge handle hit area and audio compact frameless contracts', () =
       ".react-flow__node-audio:has(> .flow-asset-node[data-media-type='audio'] .audio-waveform) { height: auto !important; }",
     );
     expect(audioCss).toMatch(/\.audio-waveform \{[^}]*height: 72px;/);
+  });
+});
+
+describe('generation card GPU-only animation and pause contracts', () => {
+  it('生成卡片隔离布局绘制，关键帧仅使用 transform/opacity 并在交互期间暂停', () => {
+    expect(normalizedCss).toMatch(/\.flow-node-generation-card \{[^}]*contain: layout paint;/);
+    for (const keyframe of [
+      'flow-node-generation-orbit',
+      'flow-node-generation-orbit-reverse',
+      'flow-node-generation-core',
+      'flow-node-generation-pulse',
+      'flow-node-progress-sheen',
+    ]) {
+      const start = normalizedCss.indexOf(`@keyframes ${keyframe} {`);
+      expect(start).toBeGreaterThanOrEqual(0);
+      const block = normalizedCss.slice(start).split('} }')[0]!;
+      expect(block).not.toMatch(/box-shadow|filter|backdrop-filter/);
+    }
+    expect(normalizedCss).toMatch(
+      /\.flow-asset-node:is\(\[data-render-detail='compact'\], \[data-render-detail='offscreen'\]\)[\s\S]*?\.flow-node-generation-emblem-orbit[\s\S]*?animation-play-state: paused;/,
+    );
+
+    const dragPerfCss = readFileSync(
+      resolve(process.cwd(), 'src/workspace/canvas-drag-performance.css'),
+      'utf8',
+    ).replace(/\s+/g, ' ');
+    expect(dragPerfCss).toMatch(
+      /\.canvas-area:is\(\.is-node-dragging, \.is-viewport-moving, \.is-window-inactive\)[\s\S]*?\.flow-node-generation-emblem-orbit[\s\S]*?animation-play-state: paused;/,
+    );
   });
 });

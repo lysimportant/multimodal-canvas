@@ -41,10 +41,54 @@ describe('AppNavigation', () => {
     const drawerNavigation = screen.getByRole('navigation', { name: '菜单导航' });
     expect(drawerNavigation.querySelector('a')).toHaveAttribute('href', '/studio');
     expect(drawerNavigation.querySelector('a')).toHaveTextContent('控制台');
-    expect(drawerNavigation.querySelector('a[aria-current="page"]')).toHaveTextContent('工作台');
+    expect(drawerNavigation.querySelector('a[aria-current="page"]')).toHaveTextContent(
+      '画布工作台',
+    );
+    expect(drawerNavigation.querySelector('a[href^="/agent"]')).toHaveAttribute(
+      'href',
+      '/agent?project=project-1',
+    );
     expect(drawerNavigation.querySelector('a[href^="/settings"]')).toHaveAttribute(
       'href',
       '/settings?project=project-1&returnProjectId=project-1',
+    );
+  });
+
+  it('shows the directory, destinations, accessible titles, and view-specific active states', async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(<AppNavigation route={parseAppRoute('/studio?view=image')} />);
+
+    await user.click(screen.getByRole('button', { name: '打开主菜单' }));
+    const drawerNavigation = screen.getByRole('navigation', { name: '菜单导航' });
+    const agentLink = drawerNavigation.querySelector('a[href="/agent"]');
+    const imageLink = drawerNavigation.querySelector('a[href="/studio?view=image"]');
+    const videoLink = drawerNavigation.querySelector('a[href="/studio?view=video"]');
+    const workspaceLink = drawerNavigation.querySelector('a[href="/workspace"]');
+
+    expect(screen.getByRole('heading', { name: '目录' })).toBeInTheDocument();
+    expect(agentLink).toHaveTextContent('Agent 工作');
+    expect(agentLink).toHaveAttribute('title', 'Agent 工作 - 进入 Agent 工作区');
+    expect(imageLink).toHaveTextContent('我的制图台');
+    expect(imageLink).toHaveAttribute('title', '我的制图台 - 打开图片创作工作台');
+    expect(imageLink).toHaveAttribute('aria-current', 'page');
+    expect(videoLink).toHaveTextContent('短视频台');
+    expect(videoLink).toHaveAttribute('title', '短视频台 - 打开短视频创作工作台');
+    expect(videoLink).not.toHaveAttribute('aria-current');
+    expect(workspaceLink).toHaveTextContent('画布工作台');
+
+    rerender(<AppNavigation route={parseAppRoute('/studio?view=video')} />);
+    expect(drawerNavigation.querySelector('a[href="/studio?view=video"]')).toHaveAttribute(
+      'aria-current',
+      'page',
+    );
+    expect(drawerNavigation.querySelector('a[href="/studio?view=image"]')).not.toHaveAttribute(
+      'aria-current',
+    );
+
+    rerender(<AppNavigation route={parseAppRoute('/agent')} />);
+    expect(drawerNavigation.querySelector('a[href="/agent"]')).toHaveAttribute(
+      'aria-current',
+      'page',
     );
   });
 
@@ -75,7 +119,7 @@ describe('AppNavigation', () => {
 
     await user.click(trigger);
     const dialog = screen.getByRole('dialog', { name: 'LoveTV' });
-    await waitFor(() => expect(screen.getByRole('link', { name: /^工作台 / })).toHaveFocus());
+    await waitFor(() => expect(screen.getByRole('link', { name: /^画布工作台 / })).toHaveFocus());
     expect(window.getComputedStyle(document.body).overflowY).toBe('hidden');
 
     // 模拟抽屉外的页面入口，焦点循环由 Drawer 自身实现。

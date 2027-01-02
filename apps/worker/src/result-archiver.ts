@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import { execFile as execFileCallback } from 'node:child_process';
 import { lookup as dnsLookup } from 'node:dns/promises';
+import { once } from 'node:events';
 import { createReadStream } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isIP } from 'node:net';
 import { request as requestHttp } from 'node:http';
@@ -24,6 +24,8 @@ import {
   type RunSnapshot,
 } from '@multimodal-canvas/domain';
 import { applyVideoFinalFrame, type FinalFrameExtractor } from './final-frame.js';
+import { extractLastDecodableFrame } from './final-frame-extract.js';
+import { resolveArchiveTempDirectory } from './archive-temp-directory.js';
 import {
   WorkerFfmpegVideoPreviewGenerator,
   type GeneratedVideoPreview,
@@ -68,7 +70,7 @@ const execFile = promisify(execFileCallback);
 /** Small object-storage boundary shared by filesystem and S3 adapters. */
 export interface ResultBlobStore {
   put(key: string, content: Buffer, contentType?: string): Promise<void>;
-  /** 可选：直接从本地临时文件流式上传，避免把大视频整体读进内存。 */
+  /** 可选：直接从本地临时文件流式上传，避免把整个结果读进内存。 */
   putFile?(key: string, filePath: string, sizeBytes: number, contentType?: string): Promise<void>;
   delete(key: string): Promise<void>;
 }
@@ -112,18 +114,22 @@ export interface ResultMediaDerivativeGenerator {
 export class WorkerFfmpegMediaDerivativeGenerator implements ResultMediaDerivativeGenerator {
   private readonly binary: string;
   private readonly timeoutMs: number;
+  private readonly archiveDirectory: string;
 
   /** 指定已安装的本地 FFmpeg；超时以毫秒计，默认 30 秒。 */
-  constructor(options: { binary?: string; timeoutMs?: number } = {}) {
+  constructor(options: { binary?: string; timeoutMs?: number; archiveDirectory?: string } = {}) {
     this.binary = options.binary ?? process.env.FFMPEG_PATH ?? 'ffmpeg';
     this.timeoutMs = positiveLimit(options.timeoutMs ?? 30_000, 'ffmpeg timeout');
+    this.archiveDirectory = resolveArchiveTempDirectory(options.archiveDirectory);
   }
 
   /** 为图片、视频、音频生成单个预览；工具失败返回固定诊断，不暴露原始 stderr。 */
   async generate(input: ResultMediaProbeInput): Promise<ResultMediaDerivative[]> {
     if (input.mediaType === 'text') return [];
     if (!input.filePath && !input.content) throw new Error('media content is required');
-    const directory = await mkdtemp(join(tmpdir(), 'multimodal-canvas-worker-derivative-'));
+    const directory = await mkdtemp(
+      join(this.archiveDirectory, 'multimodal-canvas-worker-derivative-'),
+    );
     const ownedSource = join(directory, `input.${extensionFor(input.mediaType, input.mimeType)}`);
     const source = input.filePath ?? ownedSource;
     const audio = input.mediaType === 'audio';
@@ -138,8 +144,12 @@ export class WorkerFfmpegMediaDerivativeGenerator implements ResultMediaDerivati
           '-v',
           'error',
           '-nostdin',
+          audio ? '-filter_complex_threads' : '-filter_threads',
+          '1',
           '-protocol_whitelist',
           'file,pipe',
+          '-threads',
+          '1',
           '-i',
           source,
           ...(audio
@@ -246,14 +256,23 @@ export class WorkerFfprobeMediaMetadataExtractor implements ResultMediaMetadataE
   private readonly binary: string;
   private readonly timeoutMs: number;
   private readonly runner: FfprobeRunner;
+  private readonly archiveDirectory: string;
 
-  constructor(options: { binary?: string; timeoutMs?: number; runner?: FfprobeRunner } = {}) {
+  constructor(
+    options: {
+      binary?: string;
+      timeoutMs?: number;
+      runner?: FfprobeRunner;
+      archiveDirectory?: string;
+    } = {},
+  ) {
     this.binary = options.binary ?? process.env.FFPROBE_PATH ?? 'ffprobe';
     this.timeoutMs = positiveLimit(
       options.timeoutMs ?? DEFAULT_FFPROBE_TIMEOUT_MS,
       'ffprobe timeout',
     );
     this.runner = options.runner ?? defaultFfprobeRunner;
+    this.archiveDirectory = resolveArchiveTempDirectory(options.archiveDirectory);
   }
 
   async extract(input: ResultMediaProbeInput): Promise<Record<string, unknown>> {
@@ -264,7 +283,7 @@ export class WorkerFfprobeMediaMetadataExtractor implements ResultMediaMetadataE
     metadata: Record<string, unknown>;
     videoProbe?: TrustedVideoPreviewProbe;
   }> {
-    const directory = await mkdtemp(join(tmpdir(), 'multimodal-canvas-worker-probe-'));
+    const directory = await mkdtemp(join(this.archiveDirectory, 'multimodal-canvas-worker-probe-'));
     const ownedPath = join(directory, `input.${extensionFor(input.mediaType, input.mimeType)}`);
     const filePath = input.filePath ?? ownedPath;
     try {
@@ -440,9 +459,23 @@ export class WorkerS3BlobStore implements ResultBlobStore {
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         // 每次尝试重新打开文件，避免 SDK 复用已消耗的流。
         const file = createReadStream(filePath);
-        const monitoredBody = deadline?.monitor(file);
+        const closed = new Promise<void>((resolve) => file.once('close', resolve));
+        // 普通上传由 SDK pipe() 读取，文件出错时需要显式中止请求。
+        const fileAbort = deadline ? undefined : new AbortController();
+        let readError: Error | undefined;
+        const fileError = new Promise<never>((_resolve, reject) => {
+          file.once('error', (error) => {
+            readError = error;
+            reject(error);
+            fileAbort?.abort(error);
+          });
+        });
+        let monitoredBody: ReturnType<NonNullable<typeof deadline>['monitor']> | undefined;
         try {
-          await this.client.send(
+          await Promise.race([once(file, 'open'), fileError]);
+          signal.throwIfAborted();
+          monitoredBody = deadline?.monitor(file);
+          const upload = this.client.send(
             new PutObjectCommand({
               Bucket: this.bucket,
               Key: key,
@@ -450,14 +483,16 @@ export class WorkerS3BlobStore implements ResultBlobStore {
               ContentLength: sizeBytes,
               ...(contentType ? { ContentType: contentType } : {}),
             }),
-            { abortSignal: signal },
+            { abortSignal: fileAbort ? AbortSignal.any([signal, fileAbort.signal]) : signal },
           );
+          await (fileAbort ? Promise.race([fileError, upload]) : upload);
           return;
         } catch (error) {
           if (signal.aborted) {
             if (deadline) throw signal.reason;
             throw storageTimeoutError('上传', this.timeoutMs);
           }
+          if (error === readError) throw error;
           if (error instanceof Error && error.name === 'AbortError')
             throw storageAbortError('上传');
           if (isStorageTransportError(error)) {
@@ -466,7 +501,9 @@ export class WorkerS3BlobStore implements ResultBlobStore {
           }
           throw error;
         } finally {
-          if (monitoredBody) await monitoredBody.close();
+          monitoredBody?.stop();
+          file.destroy();
+          await closed;
         }
       }
     } finally {
@@ -500,18 +537,15 @@ function mirrorVideoUploadDeadline(baseTimeoutMs: number, sizeBytes: number) {
           callback(null, chunk);
         },
       });
-      const closed = new Promise<void>((resolve) => file.once('close', resolve));
       let closing = false;
       pipeline(file, stream, (error) => {
         if (error && !closing) controller.abort(error);
       });
       return {
         stream,
-        async close() {
+        stop() {
           closing = true;
           stream.destroy();
-          file.destroy();
-          await closed;
         },
       };
     },
@@ -575,6 +609,20 @@ function transportErrorCode(error: unknown): string | undefined {
   return undefined;
 }
 
+class ResultArchiveTempStorageFullError extends Error {
+  constructor() {
+    super('归档临时存储空间不足');
+    this.name = 'ResultArchiveTempStorageFullError';
+  }
+}
+
+/** 仅用于本地暂存操作，避免把上游或对象存储的同名错误识别为本地满盘。 */
+function rethrowLocalArchiveError(error: unknown, fallback: unknown = error): never {
+  const code = transportErrorCode(error);
+  if (code === 'ENOSPC' || code === 'EDQUOT') throw new ResultArchiveTempStorageFullError();
+  throw fallback;
+}
+
 /** 提取脱敏后的传输诊断细节：message（无则“传输中断”）+ 可选 code。 */
 function describeTransportDetail(error: unknown): string | undefined {
   const message = error instanceof Error && error.message.trim() ? error.message.trim() : '';
@@ -610,7 +658,7 @@ export type PrismaResultAssetArchiverOptions = {
   fetchImpl?: typeof fetch;
   /** 可选归档大小上限（字节）；未配置表示不限制，容量由磁盘/对象存储决定。 */
   maxBytes?: number;
-  /** 视频下载的临时目录根路径，必须已存在。缺省使用系统临时目录。 */
+  /** 结果归档的临时目录根路径，必须已存在。缺省使用系统临时目录。 */
   archiveDirectory?: string;
   /**
    * 下载空闲超时（毫秒）：连续这么久没有任何进展才中止，不限制总下载时长。
@@ -703,11 +751,7 @@ export class PrismaResultAssetArchiver {
       options.maxBytes === undefined
         ? undefined
         : positiveLimit(options.maxBytes, 'max asset size');
-    const archiveDirectory = options.archiveDirectory?.trim();
-    if (archiveDirectory !== undefined && !isAbsolute(archiveDirectory)) {
-      throw new TypeError('RESULT_ASSET_ARCHIVE_DIR must be an absolute directory');
-    }
-    this.archiveDirectory = archiveDirectory ?? tmpdir();
+    this.archiveDirectory = resolveArchiveTempDirectory(options.archiveDirectory);
     this.fetchTimeoutMs = positiveLimit(
       options.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS,
       'asset fetch timeout',
@@ -733,7 +777,12 @@ export class PrismaResultAssetArchiver {
     this.metadataExtractor = options.metadataExtractor;
     this.derivativeGenerator = options.derivativeGenerator;
     this.videoPreviewGenerator = options.videoPreviewGenerator;
-    this.finalFrameExtractor = options.finalFrameExtractor;
+    this.finalFrameExtractor =
+      options.finalFrameExtractor ??
+      (options.ffmpegBinary
+        ? (input) =>
+            extractLastDecodableFrame({ ...input, archiveDirectory: this.archiveDirectory })
+        : undefined);
     this.ffmpegBinary = options.ffmpegBinary;
   }
 
@@ -755,7 +804,7 @@ export class PrismaResultAssetArchiver {
 
   async archive(input: ResultArchiveRequest): Promise<ArchiveResult> {
     throwIfCancelled(input.signal);
-    let archiveInput = input.archiveInput;
+    const archiveInput = input.archiveInput;
     if (!archiveInput) return undefined;
     if (!UUID_PATTERN.test(input.snapshot.projectId)) {
       throw new Error('cannot archive a result without a PostgreSQL project UUID');
@@ -764,34 +813,23 @@ export class PrismaResultAssetArchiver {
       throw new Error('cannot archive a result with an invalid user UUID');
     }
 
-    // 没有内存内容时先从 URL 取回：视频流式落盘避免占满内存，其它媒体维持有界读取。
-    const buffered =
-      archiveInput.content || archiveInput.mediaType === 'video'
-        ? undefined
-        : await this.download(
-            archiveInput.contentUrl,
-            archiveInput.mediaType,
-            archiveInput.contentHeaders,
-            input.signal,
-          );
-    const downloaded =
-      archiveInput.content || buffered
-        ? undefined
-        : await this.downloadToFile(
-            archiveInput.contentUrl,
-            archiveInput.mediaType,
-            archiveInput.contentHeaders,
-            input.signal,
-            input.videoPreview && { runId: input.runId, ...input.videoPreview },
-          );
+    const downloaded = archiveInput.content
+      ? undefined
+      : await this.downloadToFile(
+          archiveInput,
+          input.signal,
+          archiveInput.mediaType === 'video' && input.videoPreview
+            ? { runId: input.runId, ...input.videoPreview }
+            : undefined,
+        );
     let tempDirectoryRetained = false;
     try {
       return await this.archiveResolved(
         input,
         archiveInput,
         {
-          content: archiveInput.content ?? buffered?.content,
-          mimeType: buffered?.mimeType ?? downloaded?.mimeType,
+          content: archiveInput.content,
+          mimeType: downloaded?.mimeType,
           downloaded,
         },
         () => {
@@ -977,7 +1015,7 @@ export class PrismaResultAssetArchiver {
         if (mirror) {
           mirrorWritten = await storeResultMirror(
             mirror,
-            { content, filePath },
+            { content, filePath, mediaType: archiveInput.mediaType },
             sizeBytes,
             enrichedArchiveInput.mimeType,
           );
@@ -1107,6 +1145,7 @@ export class PrismaResultAssetArchiver {
         content,
         filePath,
         tempDirectory: source.downloaded?.directory,
+        mediaType: archiveInput.mediaType,
         mimeType: enrichedArchiveInput.mimeType,
         sizeBytes,
         pendingVideoPreview,
@@ -1169,6 +1208,7 @@ export class PrismaResultAssetArchiver {
     content?: Buffer;
     filePath?: string;
     tempDirectory?: string;
+    mediaType: MediaType;
     mimeType: string;
     sizeBytes: number;
     pendingVideoPreview?: Promise<GeneratedVideoPreview | undefined>;
@@ -1443,165 +1483,16 @@ export class PrismaResultAssetArchiver {
   }
 
   /**
-   * 有界读取非视频结果到内存：与视频流式下载共享地址、DNS、MIME 与取消边界。
-   * HTTP 图片/视频失败返回脱敏诊断，保留地址失效类型和取消名称。
-   */
-  private async download(
-    url: string | undefined,
-    mediaType: MediaType,
-    headers: Record<string, string> | undefined,
-    cancellationSignal?: AbortSignal,
-  ): Promise<{ content: Buffer; mimeType?: string } | undefined> {
-    if (!url) return undefined;
-    throwIfCancelled(cancellationSignal);
-    const rewritten = rewriteTrustedNewApiUrl(url, this.trustedInternalOrigins);
-    const trustedInternal = rewritten.trustedInternal;
-    const effectiveUrl = rewritten.url;
-    const requiresHttpsCandidate =
-      !trustedInternal &&
-      !this.allowHttp &&
-      (mediaType === 'image' || mediaType === 'video') &&
-      /^http:\/\//i.test(effectiveUrl);
-    const controller = new AbortController();
-    const cancelDownload = () => controller.abort(cancellationSignal?.reason);
-    cancellationSignal?.addEventListener('abort', cancelDownload, { once: true });
-    const watchdog = createIdleWatchdog(this.fetchTimeoutMs, controller);
-    let response: Response | undefined;
-    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-    try {
-      const parsed = trustedInternal
-        ? new URL(effectiveUrl)
-        : validateRemoteUrl(
-            requiresHttpsCandidate
-              ? createHttpsMediaCandidate(effectiveUrl, mediaType)
-              : effectiveUrl,
-            this.allowHttp,
-          );
-      if (!trustedInternal) {
-        await waitForDownloadStage(
-          assertPublicResolvedHost(parsed.hostname, this.strictDns, this.lookupHost),
-          controller.signal,
-        );
-      }
-      watchdog.touch();
-      throwIfCancelled(cancellationSignal);
-      const activeFetch = trustedInternal ? this.trustedInternalFetchImpl : this.fetchImpl;
-      response = await waitForDownloadStage(
-        Promise.resolve()
-          .then(() =>
-            activeFetch(parsed.toString(), {
-              signal: controller.signal,
-              redirect: 'error',
-              ...(headers ? { headers } : {}),
-            }),
-          )
-          .catch(() => {
-            throw new Error('provider result download transport failed');
-          }),
-        controller.signal,
-      );
-      watchdog.touch();
-      if (!response.ok) {
-        if (mediaType === 'video' && [401, 403, 404, 410].includes(response.status)) {
-          throw new ResultUrlUnavailableError(response.status);
-        }
-        throw await describeDownloadHttpError(response, controller.signal);
-      }
-      const receivedMime = response.headers
-        .get('content-type')
-        ?.split(';', 1)[0]
-        ?.trim()
-        .toLowerCase();
-      const mimeType =
-        receivedMime && receivedMime !== 'application/octet-stream' ? receivedMime : undefined;
-      if (
-        mimeType &&
-        !mimeType.startsWith(`${mediaType}/`) &&
-        !(mediaType === 'text' && mimeType === 'application/json')
-      ) {
-        throw new Error('provider result download media type mismatch');
-      }
-      const contentLength = Number(response.headers.get('content-length') ?? 0);
-      if (Number.isFinite(contentLength) && contentLength > 0) {
-        this.assertWithinLimit(contentLength);
-      }
-      if (!response.body || typeof response.body.getReader !== 'function') {
-        let payload: ArrayBuffer;
-        try {
-          payload = await waitForDownloadStage(response.arrayBuffer(), controller.signal);
-        } catch (error) {
-          if (isDownloadCancellation(error, cancellationSignal)) throw error;
-          throw downloadStreamInterruptedError(0, error);
-        }
-        const bytes = Buffer.from(payload);
-        if (requiresHttpsCandidate && bytes.byteLength === 0) {
-          throw new Error('provider returned an empty result payload');
-        }
-        this.assertWithinLimit(bytes.byteLength);
-        return { content: bytes, mimeType };
-      }
-      reader = response.body.getReader();
-      const chunks: Uint8Array[] = [];
-      let total = 0;
-      for (;;) {
-        let chunk: ReadableStreamReadResult<Uint8Array>;
-        try {
-          chunk = await waitForDownloadStage(reader.read(), controller.signal);
-        } catch (error) {
-          // 取消/空闲超时保持原有错误语义；真正的传输中断补上已接收字节数。
-          if (isDownloadCancellation(error, cancellationSignal)) throw error;
-          throw downloadStreamInterruptedError(total, error);
-        }
-        if (chunk.done) break;
-        const value = chunk.value;
-        if (!value) continue;
-        watchdog.touch();
-        this.assertWithinLimit(total + value.byteLength);
-        chunks.push(value);
-        total += value.byteLength;
-      }
-      if (requiresHttpsCandidate && total === 0) {
-        throw new Error('provider returned an empty result payload');
-      }
-      return { content: Buffer.concat(chunks, total), mimeType };
-    } catch (error) {
-      if (!requiresHttpsCandidate || error instanceof ResultUrlUnavailableError) throw error;
-      const failure = new Error(
-        mediaType === 'video'
-          ? '上游返回HTTP视频地址且HTTPS安全读取失败'
-          : '上游返回HTTP图片地址且HTTPS安全读取失败',
-      );
-      if (
-        error instanceof Error &&
-        (error.name === 'AbortError' || error.name === 'WorkerCancellationError')
-      ) {
-        failure.name = error.name;
-      }
-      throw failure;
-    } finally {
-      controller.abort();
-      try {
-        if (reader) {
-          void reader.cancel().catch(() => undefined);
-        } else {
-          void response?.body?.cancel().catch(() => undefined);
-        }
-      } catch {
-        // 响应体可能已读取并锁定，取消只用于释放未读响应。
-      }
-      watchdog.dispose();
-      cancellationSignal?.removeEventListener('abort', cancelDownload);
-    }
-  }
-
-  /**
    * 流式下载结果到临时文件并计算摘要与大小；未配置大小上限时不限制体积。
    * HTTP 图片/视频失败返回脱敏诊断，保留地址失效类型和取消名称。
    */
   private async downloadToFile(
-    url: string | undefined,
-    mediaType: MediaType,
-    headers: Record<string, string> | undefined,
+    {
+      contentUrl: url,
+      mediaType,
+      mimeType: fallbackMime,
+      contentHeaders: headers,
+    }: ResultAssetArchiveInput,
     cancellationSignal?: AbortSignal,
     videoPreview?: RunVideoPreviewIdentity,
   ): Promise<DownloadedResultFile | undefined> {
@@ -1698,10 +1589,16 @@ export class PrismaResultAssetArchiver {
       }
       try {
         directory = await mkdtemp(join(this.archiveDirectory, 'multimodal-canvas-worker-archive-'));
-      } catch {
-        throw new Error('cannot create private result archive directory');
+      } catch (error) {
+        rethrowLocalArchiveError(
+          error,
+          new Error('cannot create private result archive directory'),
+        );
       }
-      const filePath = join(directory, 'content.bin');
+      // 保留媒体探测所需的后缀，同时限制上游 MIME 对临时文件名长度的影响。
+      const extension =
+        mediaType === 'video' ? 'bin' : extensionFor(mediaType, mimeType ?? fallbackMime);
+      const filePath = join(directory, `content.${extension.length <= 32 ? extension : 'bin'}`);
       if (!response.body || typeof response.body.getReader !== 'function') {
         let payload: ArrayBuffer;
         try {
@@ -1718,7 +1615,8 @@ export class PrismaResultAssetArchiver {
         if (contentLength !== undefined && bytes.byteLength !== contentLength) {
           throw new Error('provider result download length does not match Content-Length');
         }
-        await writeFile(filePath, bytes, { flag: 'wx' });
+        await writeFile(filePath, bytes, { flag: 'wx' }).catch(rethrowLocalArchiveError);
+        throwIfCancelled(cancellationSignal);
         return {
           directory,
           filePath,
@@ -1729,7 +1627,7 @@ export class PrismaResultAssetArchiver {
         };
       }
       reader = response.body.getReader();
-      const fileHandle = await open(filePath, 'wx');
+      const fileHandle = await open(filePath, 'wx').catch(rethrowLocalArchiveError);
       const hash = createHash('sha256');
       let position = 0;
       try {
@@ -1756,7 +1654,7 @@ export class PrismaResultAssetArchiver {
             const { bytesWritten } = await waitForDownloadStage(
               fileHandle.write(value, offset, value.byteLength - offset, position),
               controller.signal,
-            );
+            ).catch(rethrowLocalArchiveError);
             if (bytesWritten === 0)
               throw new Error('provider result download file write made no progress');
             offset += bytesWritten;
@@ -1780,7 +1678,7 @@ export class PrismaResultAssetArchiver {
         await fileHandle.close().catch(() => undefined);
         throw error;
       }
-      await fileHandle.close();
+      await fileHandle.close().catch(rethrowLocalArchiveError);
       if (contentLength !== undefined && position !== contentLength) {
         throw new Error('provider result download length does not match Content-Length');
       }
@@ -1798,7 +1696,13 @@ export class PrismaResultAssetArchiver {
       };
     } catch (error) {
       if (directory) await rm(directory, { recursive: true, force: true }).catch(() => undefined);
-      if (!requiresHttpsCandidate || error instanceof ResultUrlUnavailableError) throw error;
+      if (
+        !requiresHttpsCandidate ||
+        error instanceof ResultUrlUnavailableError ||
+        error instanceof ResultArchiveTempStorageFullError
+      ) {
+        throw error;
+      }
       const failure = new Error(
         mediaType === 'video'
           ? '上游返回HTTP视频地址且HTTPS安全读取失败'
@@ -2104,7 +2008,7 @@ function requestHeaders(init: RequestInit['headers']): Record<string, string> | 
 /** 用已有原件上传副本，避免重新读取上游或主存储。 */
 async function storeResultMirror(
   { store, key, field }: ResultMirrorTarget,
-  source: { content?: Buffer; filePath?: string },
+  source: { content?: Buffer; filePath?: string; mediaType: MediaType },
   sizeBytes: number,
   mimeType: string,
 ): Promise<boolean> {
@@ -2113,6 +2017,9 @@ async function storeResultMirror(
       await store.putFile(key, source.filePath, sizeBytes, mimeType);
     } else if (source.content) {
       await store.put(key, source.content, mimeType);
+    } else if (source.filePath && source.mediaType === 'image') {
+      // 兼容仅支持 Buffer 写入的既有图片副本存储。
+      await store.put(key, await readFile(source.filePath), mimeType);
     } else {
       throw new Error('媒体副本需要流式上传支持');
     }
@@ -2199,12 +2106,12 @@ export function createWorkerVideoMirror(env: NodeJS.ProcessEnv): WorkerS3BlobSto
 }
 
 /** Build a production archiver from the same environment variables as the API. */
-export function createResultAssetArchiverFromEnvironment(): {
+export function createResultAssetArchiverFromEnvironment(sharedPrisma?: PrismaClient): {
   resultArchiver?: ResultAssetArchiver;
   close?: () => Promise<void>;
 } {
   if (!process.env.DATABASE_URL) return {};
-  const prisma = new PrismaClient();
+  const prisma = sharedPrisma ?? new PrismaClient();
   const endpoint = process.env.S3_ENDPOINT;
   const region = process.env.S3_REGION;
   const hongKongOss =
@@ -2226,10 +2133,11 @@ export function createResultAssetArchiverFromEnvironment(): {
   const s3KeyPrefix = process.env.S3_KEY_PREFIX?.trim() || undefined;
   const mediaMirror = createWorkerCnMediaMirror(process.env);
   const resultMediaCache = createResultMediaCacheFromEnvironment(process.env);
+  const archiveDirectory = process.env.RESULT_ASSET_ARCHIVE_DIR;
   const archiver = new PrismaResultAssetArchiver(prisma, {
     blobStore,
     resultMediaCache,
-    archiveDirectory: process.env.RESULT_ASSET_ARCHIVE_DIR,
+    archiveDirectory,
     mediaMirror,
     videoMirror: mediaMirror ? undefined : createWorkerVideoMirror(process.env),
     trustedInternalOrigins: parseTrustedNewApiInternalOrigin(process.env),
@@ -2249,6 +2157,7 @@ export function createResultAssetArchiverFromEnvironment(): {
       ? {
           metadataExtractor: new WorkerFfprobeMediaMetadataExtractor({
             binary: process.env.FFPROBE_PATH,
+            archiveDirectory,
           }),
         }
       : {}),
@@ -2256,9 +2165,11 @@ export function createResultAssetArchiverFromEnvironment(): {
       ? {
           derivativeGenerator: new WorkerFfmpegMediaDerivativeGenerator({
             binary: process.env.FFMPEG_PATH,
+            archiveDirectory,
           }),
           videoPreviewGenerator: new WorkerFfmpegVideoPreviewGenerator({
             binary: process.env.FFMPEG_PATH,
+            archiveDirectory,
           }),
           ffmpegBinary: process.env.FFMPEG_PATH ?? 'ffmpeg',
         }
@@ -2278,7 +2189,7 @@ export function createResultAssetArchiverFromEnvironment(): {
         ]);
       } finally {
         if (timer) clearTimeout(timer);
-        await prisma.$disconnect();
+        if (!sharedPrisma) await prisma.$disconnect();
       }
     },
   };

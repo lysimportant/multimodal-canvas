@@ -336,7 +336,7 @@ describe('API error boundary', () => {
             sizeBytes: 12,
           },
         },
-        error: '生成失败，请稍后重试（错误码：GENERATION_FAILED）',
+        error: 'provider authorization: Bearer [REDACTED]',
         retryOf: 'run-original',
         platformJobId: 'platform-job-internal',
         createdAt: '2026-08-29T00:00:00.000Z',

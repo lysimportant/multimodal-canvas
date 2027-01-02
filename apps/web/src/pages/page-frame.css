@@ -40,16 +40,21 @@
   background: var(--mc-surface);
   border: 1px solid var(--mc-border);
   border-radius: 6px;
-  bottom: 16px;
+  bottom: max(16px, env(safe-area-inset-bottom, 0px));
   color: var(--mc-text);
   display: flex;
   gap: 8px;
-  left: 16px;
+  left: max(16px, env(safe-area-inset-left, 0px));
   max-width: min(260px, calc(100vw - 32px));
   padding: 10px 12px;
   position: fixed;
   text-decoration: none;
   z-index: 20;
+}
+
+.mc-return-project:focus-visible {
+  outline: 3px solid currentColor;
+  outline-offset: 3px;
 }
 
 .mc-return-project span {
@@ -58,6 +63,6 @@
   white-space: nowrap;
 }
 
-.has-return-project > .mc-page-main {
-  padding-bottom: 76px;
+.has-page-back > .mc-page-main {
+  padding-bottom: calc(76px + env(safe-area-inset-bottom, 0px));
 }

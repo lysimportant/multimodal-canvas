@@ -1535,6 +1535,50 @@ describe('Worker 中性执行授权', () => {
     expect(f.creationCalls()).toBe(0);
   });
 
+  it.each(['cancel', 'force', 'legacy'] as const)(
+    '等待上游时合并状态查询，瞬态失败后仍可响应 %s',
+    async (mode) => {
+      const f = fixture(snapshot('image', true));
+      const readJob = vi.spyOn(queueState.jobs, 'get');
+      let waiting = false;
+      let polls = 0;
+      let readsDuringWait = 0;
+      let signal: AbortSignal | undefined;
+      f.options.cancellationPollMs = 5;
+      f.execute.mockImplementation(async (request) => {
+        signal = request.signal;
+        waiting = true;
+        readJob.mockClear();
+        return new Promise<never>(() => {});
+      });
+      f.options.persistence!.getRunControlState = async () => {
+        if (waiting) {
+          if (++polls === 1) throw new Error('synthetic transient read failure');
+          readsDuringWait = readJob.mock.calls.length;
+          if (polls >= 3 && mode === 'legacy') f.job.data.cancelRequested = true;
+        }
+        return {
+          hasOutbox: mode !== 'legacy',
+          forceInterrupted: polls >= 3 && mode === 'force',
+          cancelRequested: polls >= 3 && mode === 'cancel',
+        };
+      };
+      try {
+        createRunWorker({ ...f.options, execution: singleSendAuthorization().execution });
+        const processing = queueState.processor!(f.job);
+        if (mode === 'force') await expect(processing).rejects.toBeInstanceOf(UnrecoverableError);
+        else await expect(processing).resolves.toMatchObject({ status: 'cancelled' });
+        expect(signal?.aborted).toBe(true);
+        expect(polls).toBeGreaterThanOrEqual(3);
+        expect(f.execute).toHaveBeenCalledOnce();
+        if (mode === 'legacy') expect(readsDuringWait).toBeGreaterThan(0);
+        else expect(readsDuringWait).toBe(0);
+      } finally {
+        readJob.mockRestore();
+      }
+    },
+  );
+
   it.each([false, true])('新取消意图在只读标志 %s 时仍阻止轮询与创建', async (retrieveOnly) => {
     const f = fixture(snapshot('video', true));
     f.job.data.cancelRequested = true;

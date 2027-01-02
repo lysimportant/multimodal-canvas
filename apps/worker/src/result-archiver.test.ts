@@ -1,5 +1,7 @@
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import type { ReadStream } from 'node:fs';
 import {
   access,
   mkdtemp,
@@ -26,14 +28,40 @@ import {
   PrismaResultAssetArchiver,
   ResultUrlUnavailableError,
   WorkerFfprobeMediaMetadataExtractor,
+  WorkerFfmpegMediaDerivativeGenerator,
   WorkerS3BlobStore,
   type ArchiveFailureStage,
   type ResultBlobStore,
 } from './result-archiver';
+import { ResultMediaCache } from './result-media-cache';
+
+const runMediaTool = vi.hoisted(() =>
+  vi.fn<
+    (
+      binary: string,
+      args: string[],
+      options: { encoding?: string },
+    ) => Promise<{ stdout: Buffer | string; stderr: string }>
+  >(),
+);
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const childProcess = await importOriginal<typeof import('node:child_process')>();
+  const { promisify } = await import('node:util');
+  return {
+    ...childProcess,
+    execFile: Object.assign(vi.fn(), { [promisify.custom]: runMediaTool }),
+  };
+});
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const fs = await importOriginal<typeof import('node:fs/promises')>();
-  return { ...fs, open: vi.fn(fs.open) };
+  return {
+    ...fs,
+    mkdtemp: vi.fn(fs.mkdtemp),
+    open: vi.fn(fs.open),
+    writeFile: vi.fn(fs.writeFile),
+  };
 });
 
 const projectId = '123e4567-e89b-12d3-a456-426614174000';
@@ -71,6 +99,188 @@ const providerJob: ProviderJob = {
   createdAt: '2026-08-26T00:00:00.000Z',
   updatedAt: '2026-08-26T00:00:00.000Z',
 };
+
+describe('归档媒体工具的临时目录', () => {
+  const source = Buffer.alloc(8 * 1024 * 1024, 23);
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+  const media = { content: source, mediaType: 'video', mimeType: 'video/mp4' } as const;
+
+  it.each([
+    ['image', 'image/png', 'thumbnail', 'image/jpeg', 'mjpeg'],
+    ['video', 'video/mp4', 'poster', 'image/jpeg', 'mjpeg'],
+    ['audio', 'audio/wav', 'waveform', 'image/png', 'png'],
+  ] as const)(
+    '限制 %s 衍生媒体的解码、滤镜和编码线程',
+    async (mediaType, mimeType, kind, outputMime, codec) => {
+      const content = Buffer.from('synthetic derivative');
+      const generator = new WorkerFfmpegMediaDerivativeGenerator({ binary: 'synthetic-ffmpeg' });
+      runMediaTool.mockResolvedValue({ stdout: content, stderr: '' });
+      try {
+        await expect(generator.generate({ content, mediaType, mimeType })).resolves.toEqual([
+          { kind, mimeType: outputMime, content },
+        ]);
+        expect(runMediaTool).toHaveBeenCalledExactlyOnceWith(
+          'synthetic-ffmpeg',
+          [
+            '-v',
+            'error',
+            '-nostdin',
+            mediaType === 'audio' ? '-filter_complex_threads' : '-filter_threads',
+            '1',
+            '-protocol_whitelist',
+            'file,pipe',
+            '-threads',
+            '1',
+            '-i',
+            expect.any(String),
+            ...(mediaType === 'audio'
+              ? [
+                  '-filter_complex',
+                  'aformat=channel_layouts=mono,showwavespic=s=640x160:colors=4f8f8b',
+                ]
+              : ['-vf', 'scale=640:-2']),
+            '-frames:v',
+            '1',
+            '-threads',
+            '1',
+            '-c:v',
+            codec,
+            '-f',
+            'image2pipe',
+            'pipe:1',
+          ],
+          { timeout: 30_000, maxBuffer: 20 * 1024 * 1024, encoding: 'buffer', windowsHide: true },
+        );
+      } finally {
+        runMediaTool.mockReset();
+      }
+    },
+  );
+
+  it.each([true, false])(
+    '从生产归档配置选择工具的暂存根目录（显式配置 %s）',
+    async (configured) => {
+      const archiveDirectory = await mkdtemp(join(tmpdir(), 'canvas-media-archive-'));
+      const expectedRoot = configured ? archiveDirectory : tmpdir();
+      const paths = new Set<string>();
+      vi.stubEnv('DATABASE_URL', 'postgresql://test:test@127.0.0.1:1/test');
+      vi.stubEnv('RESULT_ASSET_ARCHIVE_DIR', configured ? ` ${archiveDirectory} ` : undefined);
+      vi.stubEnv('S3_BUCKET', undefined);
+      vi.stubEnv('OSS_VIDEO_ENABLED', 'false');
+      vi.stubEnv('OSS_CN_ENABLED', 'false');
+      vi.stubEnv('RESULT_MEDIA_CACHE_ROOT', undefined);
+      vi.stubEnv('NEW_API_INTERNAL_BASE_URL', undefined);
+      vi.stubEnv('FFPROBE_PATH', 'synthetic-probe');
+      vi.stubEnv('FFMPEG_PATH', 'synthetic-ffmpeg');
+
+      runMediaTool.mockImplementation(async (binary, args) => {
+        const sourcePath =
+          binary === 'synthetic-probe' ? args.at(-1)! : args[args.indexOf('-i') + 1];
+        const workDirectory = dirname(sourcePath);
+        expect(dirname(workDirectory)).toBe(expectedRoot);
+        paths.add(workDirectory);
+        expect((await readFile(sourcePath)).equals(source)).toBe(true);
+        if (binary === 'synthetic-probe') {
+          return {
+            stdout: JSON.stringify({
+              format: { duration: '20' },
+              streams: [{ codec_type: 'video', width: 1920, height: 1080 }],
+            }),
+            stderr: '',
+          };
+        }
+        const output = args.at(-1)!;
+        if (output === 'pipe:1') return { stdout: jpeg, stderr: '' };
+        expect(dirname(output)).toBe(workDirectory);
+        await writeFile(output, jpeg);
+        return { stdout: '', stderr: '' };
+      });
+
+      const archive = vi
+        .spyOn(PrismaResultAssetArchiver.prototype, 'archive')
+        .mockImplementation(async function (this: PrismaResultAssetArchiver) {
+          const probe = await this['metadataExtractor']!.extractWithVideoPreviewProbe!(media);
+          expect(probe.metadata).toMatchObject({ durationSeconds: 20 });
+          await expect(this['derivativeGenerator']!.generate(media)).resolves.toEqual([
+            { kind: 'poster', mimeType: 'image/jpeg', content: jpeg },
+          ]);
+          await expect(
+            this['videoPreviewGenerator']!.generate({
+              ...media,
+              sizeBytes: source.byteLength,
+              probe: probe.videoProbe!,
+            }),
+          ).resolves.toEqual({ mimeType: 'video/mp4', content: jpeg });
+          await expect(
+            this['finalFrameExtractor']!({
+              ...media,
+              binary: 'synthetic-ffmpeg',
+              timeoutMs: 30_000,
+            }),
+          ).resolves.toEqual({ mimeType: 'image/jpeg', content: jpeg, seekWindowSeconds: 0.25 });
+          return undefined;
+        });
+
+      let close: (() => Promise<void>) | undefined;
+      try {
+        const factory = createResultAssetArchiverFromEnvironment();
+        close = factory.close;
+        await factory.resultArchiver!({
+          runId: 'synthetic-media-temp',
+          snapshot,
+          result,
+          providerJob,
+        });
+        expect(runMediaTool).toHaveBeenCalledTimes(4);
+        expect(paths.size).toBe(4);
+        for (const path of paths)
+          await expect(access(path)).rejects.toMatchObject({ code: 'ENOENT' });
+        expect(await readdir(archiveDirectory)).toEqual([]);
+      } finally {
+        await close?.();
+        archive.mockRestore();
+        runMediaTool.mockReset();
+        vi.unstubAllEnvs();
+        await rmdir(archiveDirectory);
+      }
+    },
+  );
+
+  it('显式目录不可用时停止探测和缩略图，不回退到系统临时目录', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'canvas-media-archive-missing-'));
+    const archiveDirectory = join(directory, 'missing');
+    const extractor = new WorkerFfprobeMediaMetadataExtractor({ archiveDirectory });
+    const generator = new WorkerFfmpegMediaDerivativeGenerator({ archiveDirectory });
+    try {
+      await expect(extractor.extract(media)).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(generator.generate(media)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(runMediaTool).not.toHaveBeenCalled();
+      expect(await readdir(directory)).toEqual([]);
+    } finally {
+      await rmdir(directory);
+    }
+  });
+
+  it('媒体工具执行失败后删除自己的暂存文件', async () => {
+    const archiveDirectory = await mkdtemp(join(tmpdir(), 'canvas-media-tool-error-'));
+    runMediaTool.mockRejectedValue(new Error('synthetic tool failure'));
+    const extractor = new WorkerFfprobeMediaMetadataExtractor({ archiveDirectory });
+    const generator = new WorkerFfmpegMediaDerivativeGenerator({ archiveDirectory });
+    try {
+      await expect(extractor.extract(media)).rejects.toThrow(
+        'media metadata probe failed or timed out',
+      );
+      await expect(
+        generator.generate({ ...media, mediaType: 'image', mimeType: 'image/png' }),
+      ).rejects.toThrow('media derivative generation failed or timed out');
+      expect(runMediaTool).toHaveBeenCalledTimes(2);
+      expect(await readdir(archiveDirectory)).toEqual([]);
+    } finally {
+      runMediaTool.mockReset();
+      await rmdir(archiveDirectory);
+    }
+  });
+});
 
 it('香港 OSS 主存储以写入凭据和虚拟主机发送普通文件流 PUT', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'canvas-oss-primary-'));
@@ -308,6 +518,173 @@ describe('OSS 视频文件流上传', () => {
       vi.useRealTimers();
       await unlink(path);
       await rmdir(directory);
+    }
+  });
+});
+
+describe('S3 普通文件流上传', () => {
+  async function createUploadFixture(mirrorUpload: boolean) {
+    const directory = await mkdtemp(join(tmpdir(), 'canvas-s3-file-cleanup-'));
+    const path = join(directory, 'asset.png');
+    const content = Buffer.from('synthetic image');
+    await writeFile(path, content);
+    const store = new WorkerS3BlobStore('file-test', { mirrorUpload });
+    const send = vi.spyOn(store['client'], 'send');
+    const bodies: ReadStream[] = [];
+    function recordBody(request: unknown): ReadStream {
+      const body = (request as PutObjectCommand).input.Body as ReadStream;
+      bodies.push(body);
+      return body;
+    }
+    return {
+      send,
+      bodies,
+      recordBody,
+      upload: (key = 'image', filePath = path) =>
+        store.putFile(key, filePath, content.byteLength, 'image/png'),
+      path,
+      content,
+      async cleanup() {
+        store['client'].destroy();
+        for (const body of bodies) {
+          if (body.closed) continue;
+          const closed = once(body, 'close');
+          body.destroy();
+          await closed;
+        }
+        await unlink(path);
+        await rmdir(directory);
+      },
+    };
+  }
+
+  it.each([false, true])('S3 未消费请求体就返回时关闭文件（副本 %s）', async (mirrorUpload) => {
+    const fixture = await createUploadFixture(mirrorUpload);
+    const failure = new Error('synthetic S3 rejection');
+    fixture.send
+      .mockImplementationOnce(async (request) => {
+        fixture.recordBody(request);
+        throw failure;
+      })
+      .mockImplementationOnce(async (request) => {
+        fixture.recordBody(request);
+        return {};
+      });
+    try {
+      await expect(fixture.upload()).rejects.toBe(failure);
+      expect(fixture.send).toHaveBeenCalledOnce();
+      expect(fixture.bodies[0]?.closed).toBe(true);
+      await expect(fixture.upload()).resolves.toBeUndefined();
+      expect(fixture.bodies[1]?.closed).toBe(true);
+      expect(fixture.send).toHaveBeenCalledTimes(2);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('图片副本关闭第一次尝试的文件后，使用新流上传完整内容', async () => {
+    const fixture = await createUploadFixture(true);
+    fixture.send
+      .mockImplementationOnce(async (request) => {
+        fixture.recordBody(request);
+        throw Object.assign(new Error('synthetic connection reset'), { code: 'ECONNRESET' });
+      })
+      .mockImplementationOnce(async (request) => {
+        const [firstBody] = fixture.bodies;
+        const body = fixture.recordBody(request);
+        expect(firstBody?.closed).toBe(true);
+        expect(body).not.toBe(firstBody);
+        const chunks: Buffer[] = [];
+        for await (const chunk of body) chunks.push(chunk);
+        expect(Buffer.concat(chunks)).toEqual(fixture.content);
+        return {};
+      });
+    try {
+      await expect(fixture.upload()).resolves.toBeUndefined();
+      expect(fixture.send).toHaveBeenCalledTimes(2);
+      expect(fixture.bodies[1]?.closed).toBe(true);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it.each([false, true])('文件无法打开时返回原始错误（副本 %s）', async (mirrorUpload) => {
+    const fixture = await createUploadFixture(mirrorUpload);
+    fixture.send.mockImplementation(async (request) => {
+      const body = fixture.recordBody(request);
+      for await (const _chunk of body) {
+        // 模拟 SDK 尝试读取文件。
+      }
+      return {};
+    });
+    try {
+      await expect(fixture.upload('missing', `${fixture.path}.missing`)).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+      expect(fixture.send).not.toHaveBeenCalled();
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('图片副本读取失败时中止请求并保留原始文件错误', async () => {
+    const fixture = await createUploadFixture(true);
+    const failure = Object.assign(new Error('synthetic file read error'), { code: 'EPIPE' });
+    let requestSignal: AbortSignal | undefined;
+    fixture.send.mockImplementation(async (request, options) => {
+      const body = fixture.recordBody(request);
+      const { abortSignal } = options as { abortSignal: AbortSignal };
+      requestSignal = abortSignal;
+      return new Promise((_resolve, reject) => {
+        abortSignal.addEventListener('abort', () => reject(abortSignal.reason), { once: true });
+        body.destroy(failure);
+      });
+    });
+    try {
+      await expect(fixture.upload()).rejects.toBe(failure);
+      expect(fixture.send).toHaveBeenCalledOnce();
+      expect(requestSignal?.aborted).toBe(true);
+      expect(fixture.bodies[0]?.closed).toBe(true);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('并发上传同一文件时，关闭失败尝试的流不影响仍在读取的请求', async () => {
+    const fixture = await createUploadFixture(true);
+    let signalRequestStarted: () => void = () => undefined;
+    const requestStarted = new Promise<void>((resolve) => {
+      signalRequestStarted = resolve;
+    });
+    let startReading: () => void = () => undefined;
+    const readGate = new Promise<void>((resolve) => {
+      startReading = resolve;
+    });
+    const failure = new Error('synthetic S3 rejection');
+    fixture.send.mockImplementation(async (request) => {
+      const body = fixture.recordBody(request);
+      if ((request as PutObjectCommand).input.Key === 'reject') throw failure;
+      signalRequestStarted();
+      await readGate;
+      const chunks: Buffer[] = [];
+      for await (const chunk of body) chunks.push(chunk);
+      expect(Buffer.concat(chunks)).toEqual(fixture.content);
+      return {};
+    });
+    const reading = fixture.upload('read');
+    const settled = Promise.allSettled([reading]);
+    try {
+      await requestStarted;
+      await expect(fixture.upload('reject')).rejects.toBe(failure);
+      expect(fixture.bodies[0]?.destroyed).toBe(false);
+      expect(fixture.bodies[1]?.closed).toBe(true);
+      startReading();
+      await expect(reading).resolves.toBeUndefined();
+      expect(fixture.bodies[0]?.closed).toBe(true);
+    } finally {
+      startReading();
+      await settled;
+      await fixture.cleanup();
     }
   });
 });
@@ -2122,6 +2499,10 @@ describe('PrismaResultAssetArchiver', () => {
         blobStore: blob,
         [option]: mirror,
         backgroundVideoPostProcess: true,
+        fetchImpl: vi.fn(
+          async () => new Response('synthetic-image', { headers: { 'content-type': 'image/png' } }),
+        ),
+        strictDns: false,
       });
       const content = Buffer.from('synthetic-image');
       try {
@@ -2133,7 +2514,7 @@ describe('PrismaResultAssetArchiver', () => {
           archiveInput: {
             mediaType: 'image',
             mimeType: 'image/png',
-            content,
+            contentUrl: 'https://cdn.example/synthetic-image',
             metadata: { imageMirror: 'hk-v1' },
           },
         });
@@ -2141,7 +2522,9 @@ describe('PrismaResultAssetArchiver', () => {
         expect(archived?.metadata).not.toHaveProperty('imageMirror');
         const expectedKey = `${prefix}/${archived?.assetId}/v1-${archived?.sha256}`;
         expect(blob.puts).toHaveLength(1);
-        expect(put).toHaveBeenCalledExactlyOnceWith(expectedKey, content, 'image/png');
+        await vi.waitFor(() =>
+          expect(put).toHaveBeenCalledExactlyOnceWith(expectedKey, content, 'image/png'),
+        );
         expect(updateAsset).not.toHaveBeenCalled();
         releaseMirror();
         await archiver.waitForBackgroundTasks();
@@ -2491,15 +2874,17 @@ describe('归档失败诊断', () => {
     const record = vi.fn(async () => undefined);
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
       new Response(
-        new ReadableStream({
-          start(controller) {
-            controller.enqueue(new Uint8Array([1, 2, 3, 4]));
-            setTimeout(
-              () => controller.error(Object.assign(new Error('aborted'), { code: 'ECONNRESET' })),
-              0,
-            );
+        new ReadableStream(
+          {
+            start(controller) {
+              controller.enqueue(new Uint8Array([1, 2, 3, 4]));
+            },
+            pull(controller) {
+              controller.error(Object.assign(new Error('aborted'), { code: 'ECONNRESET' }));
+            },
           },
-        }),
+          { highWaterMark: 0 },
+        ),
         { headers: { 'content-type': 'audio/wav' } },
       ),
     );
@@ -2554,6 +2939,309 @@ describe('归档失败诊断', () => {
       const closed = new Promise<void>((resolve) => server.close(() => resolve()));
       server.closeAllConnections();
       await closed;
+    }
+  });
+});
+
+describe('非视频 URL 结果流式归档', () => {
+  function setup(archiveDirectory: string, maxBytes?: number, resultMediaCache?: ResultMediaCache) {
+    const fetchImpl = vi.fn<typeof fetch>();
+    const record = vi.fn(async (_data: Record<string, unknown>) => undefined);
+    const put = vi.fn<ResultBlobStore['put']>();
+    const putFile = vi.fn<NonNullable<ResultBlobStore['putFile']>>();
+    const archiver = new PrismaResultAssetArchiver(fakePrisma(record), {
+      blobStore: { put, putFile, delete: vi.fn(async () => undefined) },
+      archiveDirectory,
+      maxBytes,
+      resultMediaCache,
+      fetchImpl,
+      allowHttp: false,
+      strictDns: false,
+    });
+    return {
+      async archive(
+        mediaType: 'image' | 'audio' | 'text',
+        mimeType: string,
+        signal?: AbortSignal,
+        contentUrl = `https://cdn.example/${mediaType}`,
+      ) {
+        return archiver.archive({
+          runId: `synthetic-stream-${mediaType}`,
+          snapshot,
+          result: { ...result, mediaType },
+          providerJob,
+          archiveInput: { mediaType, mimeType, contentUrl },
+          signal,
+        });
+      },
+      fetchImpl,
+      record,
+      put,
+      putFile,
+      waitForBackgroundTasks: () => archiver.waitForBackgroundTasks(),
+    };
+  }
+
+  it('并行下载图片、音频和文本，以各自文件归档解压后的完整字节', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'canvas-mixed-downloads-'));
+    const cache = new ResultMediaCache(join(directory, 'unused-cache-root'));
+    let releaseCache!: () => void;
+    const cacheGate = new Promise<void>((resolve) => {
+      releaseCache = resolve;
+    });
+    const fixture = setup(directory, 8, cache);
+    const media = [
+      { mediaType: 'image', mimeType: 'image/png', content: Buffer.from('image') },
+      { mediaType: 'audio', mimeType: 'audio/wav', content: Buffer.from('audio') },
+      { mediaType: 'text', mimeType: 'application/json', content: Buffer.from('{"ok":1}') },
+    ] as const;
+    const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
+    const buffered = vi.fn();
+    const paths = new Set<string>();
+    let cacheCopy: Buffer | undefined;
+    const writeMedia = vi.spyOn(cache, 'writeMedia').mockImplementation(async (input) => {
+      await cacheGate;
+      if ('filePath' in input) cacheCopy = await readFile(input.filePath);
+    });
+    const cdnCandidate = vi.spyOn(cache, 'cdnCandidate');
+    fixture.fetchImpl.mockImplementation(async (url) => {
+      const item = media.find(({ mediaType }) => String(url).endsWith(`/${mediaType}`))!;
+      const response = new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            streams.set(item.mediaType, controller);
+          },
+        }),
+        {
+          headers: {
+            'content-type': item.mimeType,
+            // Fetch 已解码文本，编码后的 Content-Length 大于解码后的大小限制。
+            ...(item.mediaType === 'text'
+              ? { 'content-encoding': 'gzip', 'content-length': '28' }
+              : { 'content-length': String(item.content.length) }),
+          },
+        },
+      );
+      response.arrayBuffer = buffered;
+      return response;
+    });
+    fixture.putFile.mockImplementation(async (_key, filePath, size, mimeType) => {
+      paths.add(filePath);
+      const expected = media.find((item) => item.mimeType === mimeType)!;
+      expect(await readFile(filePath)).toEqual(expected.content);
+      expect(size).toBe(expected.content.length);
+    });
+
+    const pending = media.map(({ mediaType, mimeType }) => fixture.archive(mediaType, mimeType));
+    const settled = Promise.allSettled(pending);
+    try {
+      await vi.waitFor(() => expect(streams.size).toBe(media.length));
+      for (const { mediaType, content } of media) {
+        streams.get(mediaType)!.enqueue(content.subarray(0, 2));
+        streams.get(mediaType)!.enqueue(content.subarray(2));
+      }
+      expect(fixture.putFile).not.toHaveBeenCalled();
+      expect(fixture.record).not.toHaveBeenCalled();
+      for (const stream of streams.values()) stream.close();
+      const files = await Promise.all(pending);
+      expect(files).toEqual(
+        media.map(({ mimeType, content }) =>
+          expect.objectContaining({
+            mimeType,
+            sizeBytes: content.length,
+            sha256: createHash('sha256').update(content).digest('hex'),
+          }),
+        ),
+      );
+      expect(fixture.putFile).toHaveBeenCalledTimes(3);
+      expect(paths.size).toBe(3);
+      expect(fixture.put).not.toHaveBeenCalled();
+      expect(buffered).not.toHaveBeenCalled();
+      expect(cdnCandidate).not.toHaveBeenCalled();
+      expect(writeMedia).toHaveBeenCalledExactlyOnceWith({
+        filePath: expect.any(String),
+        key: expect.any(String),
+        sizeBytes: media[0].content.length,
+      });
+      expect(await readdir(directory)).toHaveLength(1);
+      releaseCache();
+      await fixture.waitForBackgroundTasks();
+      expect(cacheCopy).toEqual(media[0].content);
+      expect(await readdir(directory)).toEqual([]);
+    } finally {
+      for (const stream of streams.values()) {
+        try {
+          stream.close();
+        } catch {
+          // 流可能已经正常关闭。
+        }
+      }
+      await settled;
+      releaseCache();
+      await fixture.waitForBackgroundTasks();
+      await rmdir(directory);
+    }
+  });
+
+  it.each(['truncated', 'cancelled', 'storage-failed'] as const)(
+    '在 %s 后清理非视频文件且不提交资产',
+    async (outcome) => {
+      const directory = await mkdtemp(join(tmpdir(), 'canvas-download-cleanup-'));
+      const fixture = setup(directory);
+      const signal = new AbortController();
+      const cancel = vi.fn(() => new Promise<void>(() => {}));
+      fixture.fetchImpl.mockResolvedValueOnce(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(Uint8Array.of(1, 2, 3));
+              if (outcome !== 'cancelled') controller.close();
+            },
+            cancel,
+          }),
+          {
+            headers: {
+              'content-type': 'image/png',
+              'content-length': outcome === 'truncated' ? '4' : '3',
+            },
+          },
+        ),
+      );
+      fixture.putFile.mockRejectedValue(new Error('synthetic storage failure'));
+      const pending = fixture.archive('image', 'image/png', signal.signal);
+      const settled = Promise.allSettled([pending]);
+      try {
+        if (outcome === 'cancelled') {
+          await vi.waitFor(async () => expect(await readdir(directory)).toHaveLength(1));
+          signal.abort();
+          await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+          expect(cancel).toHaveBeenCalledOnce();
+        } else {
+          await expect(pending).rejects.toThrow(
+            outcome === 'truncated' ? 'Content-Length' : 'synthetic storage failure',
+          );
+        }
+        expect(fixture.putFile).toHaveBeenCalledTimes(outcome === 'storage-failed' ? 1 : 0);
+        expect(fixture.put).not.toHaveBeenCalled();
+        expect(fixture.record).not.toHaveBeenCalled();
+        expect(await readdir(directory)).toEqual([]);
+      } finally {
+        signal.abort();
+        await settled;
+        await rmdir(directory);
+      }
+    },
+  );
+
+  it.each([
+    ['mkdir', 'ENOSPC'],
+    ['open', 'EDQUOT'],
+    ['write', 'ENOSPC'],
+    ['buffered write', 'EDQUOT'],
+  ] as const)('本地 %s 返回 %s 时提供脱敏归档诊断并允许重试原结果', async (step, code) => {
+    const directory = await mkdtemp(join(tmpdir(), 'canvas-staging-full-'));
+    const fixture = setup(directory);
+    const content = Uint8Array.of(1, 2, 3);
+    const headers = new Headers({ 'content-type': 'image/png', 'content-length': '3' });
+    const cancel = vi.fn();
+    const secretPath = join(directory, 'synthetic-private-path');
+    const failure = Object.assign(new Error(`filesystem failure: ${secretPath}`), { code });
+    const response = new Response(
+      new ReadableStream<Uint8Array>({
+        start(stream) {
+          stream.enqueue(content.subarray(0, 1));
+          stream.enqueue(content.subarray(1));
+        },
+        cancel,
+      }),
+      { headers },
+    );
+    fixture.fetchImpl.mockResolvedValueOnce(
+      step === 'buffered write'
+        ? ({
+            ok: true,
+            status: 200,
+            headers,
+            body: null,
+            arrayBuffer: async () => content.buffer,
+          } as Response)
+        : response,
+    );
+    fixture.fetchImpl.mockResolvedValueOnce(new Response(content, { headers }));
+    if (step === 'mkdir') vi.mocked(mkdtemp).mockRejectedValueOnce(failure);
+    if (step === 'open') vi.mocked(open).mockRejectedValueOnce(failure);
+    if (step === 'buffered write') vi.mocked(writeFile).mockRejectedValueOnce(failure);
+    if (step === 'write') {
+      const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+      vi.mocked(open).mockImplementationOnce(async (...args) => {
+        const file = await fs.open(...args);
+        const write = file.write.bind(file);
+        Object.assign(file, {
+          async write(bytes: Uint8Array, offset: number, length: number, position: number) {
+            if (position > 0) throw failure;
+            return write(bytes, offset, length, position);
+          },
+        });
+        return file;
+      });
+    }
+
+    // 使用已有 HTTP 图片兼容路径，确保本地故障不会被 HTTPS 候选文案覆盖。
+    const archive = () =>
+      fixture.archive('image', 'image/png', undefined, 'http://cdn.example/synthetic-image');
+    try {
+      const pending = archive();
+      await expect(pending).rejects.toMatchObject({
+        name: 'ResultArchiveTempStorageFullError',
+        message: '归档临时存储空间不足',
+      });
+      await expect(pending).rejects.not.toHaveProperty('cause');
+      expect(describeArchiveFailureStage(await pending.catch((error: unknown) => error))).toBe(
+        'archive',
+      );
+      expect(fixture.putFile).not.toHaveBeenCalled();
+      expect(fixture.put).not.toHaveBeenCalled();
+      expect(fixture.record).not.toHaveBeenCalled();
+      if (step !== 'buffered write') expect(cancel).toHaveBeenCalledOnce();
+      expect(await readdir(directory)).toEqual([]);
+
+      await expect(archive()).resolves.toMatchObject({ sizeBytes: 3, mimeType: 'image/png' });
+      expect(fixture.fetchImpl.mock.calls.map(([url]) => url)).toEqual([
+        'https://cdn.example/synthetic-image',
+        'https://cdn.example/synthetic-image',
+      ]);
+      expect(fixture.putFile).toHaveBeenCalledOnce();
+      expect(fixture.record).toHaveBeenCalledTimes(2);
+      expect(await readdir(directory)).toEqual([]);
+    } finally {
+      await rmdir(directory);
+    }
+  });
+
+  it('上游和对象存储的 ENOSPC 或 EDQUOT 保持各自原始错误分类', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'canvas-remote-storage-error-'));
+    const fixture = setup(directory);
+    try {
+      fixture.fetchImpl.mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { code: 'ENOSPC', message: 'synthetic upstream' } }), {
+          status: 502,
+        }),
+      );
+      await expect(fixture.archive('text', 'text/plain')).rejects.toMatchObject({
+        name: 'ResultDownloadHttpError',
+        message: expect.stringContaining('ENOSPC'),
+      });
+      fixture.fetchImpl.mockResolvedValueOnce(new Response('synthetic'));
+      const storageError = Object.assign(new Error('synthetic object storage error'), {
+        name: 'ResultStorageTransportError',
+        code: 'EDQUOT',
+      });
+      fixture.putFile.mockRejectedValueOnce(storageError);
+      await expect(fixture.archive('text', 'text/plain')).rejects.toBe(storageError);
+      expect(fixture.record).not.toHaveBeenCalled();
+      expect(await readdir(directory)).toEqual([]);
+    } finally {
+      await rmdir(directory);
     }
   });
 });

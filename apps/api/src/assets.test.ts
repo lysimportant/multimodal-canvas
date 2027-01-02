@@ -89,6 +89,24 @@ describe('BlobStore implementations', () => {
     expect(signed.searchParams.get('response-content-type')).toBe('image/png');
   });
 
+  it('uses the exact SDK byte view for full S3 reads without copying the payload', async () => {
+    const store = new S3BlobStore('test-bucket');
+    const bytes = Uint8Array.of(0, 1, 2, 3, 4, 5).subarray(1, 5);
+    const send = vi
+      .fn()
+      .mockResolvedValueOnce({ Body: { transformToByteArray: async () => bytes } });
+    Object.assign(store, { client: { send } });
+    const content = await store.get('uploads/test');
+    expect(content).toEqual(Buffer.from([1, 2, 3, 4]));
+    expect(content?.buffer).toBe(bytes.buffer);
+    expect(content?.byteOffset).toBe(bytes.byteOffset);
+    send.mockRejectedValueOnce({ $metadata: { httpStatusCode: 404 } });
+    expect(await store.get('missing')).toBeUndefined();
+    const failure = new Error('object storage unavailable');
+    send.mockRejectedValueOnce(failure);
+    await expect(store.get('unavailable')).rejects.toBe(failure);
+  });
+
   it('uses S3 HEAD and a ranged GET without collecting the object into memory', async () => {
     const store = new S3BlobStore('test-bucket');
     const send = vi.fn(async (command: unknown) => {
@@ -135,6 +153,30 @@ describe('BlobStore implementations', () => {
     await expect(store.head('denied')).rejects.toMatchObject({
       $metadata: { httpStatusCode: 403 },
     });
+  });
+
+  it.each([undefined, { start: 2, end: 5 }])('cancels a pending S3 GET (%j)', async (range) => {
+    const store = new S3BlobStore('test-bucket');
+    const controller = new AbortController();
+    const send = vi.fn(
+      (_command: GetObjectCommand, { abortSignal }: { abortSignal: AbortSignal }) =>
+        new Promise((_, reject) => {
+          abortSignal.addEventListener('abort', () => reject(abortSignal.reason), { once: true });
+        }),
+    );
+    Object.assign(store, { client: { send } });
+
+    const pending = store.open('asset/v1', range, 10, controller.signal);
+    expect(send).toHaveBeenCalledExactlyOnceWith(expect.any(GetObjectCommand), {
+      abortSignal: controller.signal,
+    });
+    expect(send.mock.calls[0]?.[0].input.Range).toBe(range ? 'bytes=2-5' : undefined);
+    controller.abort();
+    await expect(pending).rejects.toBe(controller.signal.reason);
+    await expect(store.open('asset/v1', range, 10, controller.signal)).rejects.toBe(
+      controller.signal.reason,
+    );
+    expect(send).toHaveBeenCalledTimes(1);
   });
 
   it('batches S3 deletes by 1,000 keys and reports partial and request failures', async () => {
@@ -635,6 +677,54 @@ describe('PrismaAssetStore', () => {
     expect(get).not.toHaveBeenCalled();
     expect(await store.getContentSource(asset.id, { projectId: 'other-project' })).toBeUndefined();
     expect(await store.getVersionContent(asset.id, 1)).toEqual(Buffer.from('old-content'));
+  });
+
+  it('propagates cancellation from an evicted cache entry to fallback reads', async () => {
+    const blobStore = new MemoryBlobStore();
+    const cachedOpen = vi.fn().mockResolvedValue(undefined);
+    const resultMediaCache = {
+      contentSource: vi.fn().mockResolvedValue({ sizeBytes: 10, open: cachedOpen }),
+    };
+    const store = new PrismaAssetStore(createFakePrisma() as never, {
+      blobStore,
+      resultMediaCache: resultMediaCache as never,
+    });
+    const asset = await store.create({
+      name: 'source.mp4',
+      mediaType: 'video',
+      mimeType: 'video/mp4',
+      content: Buffer.from('0123456789'),
+    });
+    const source = (await store.getVersionContentSource(asset.id, 1))!;
+    const key = `assets/${asset.id}/v1`;
+    const range = { start: 2, end: 5 };
+    const head = vi.spyOn(blobStore, 'head');
+    const open = vi.spyOn(blobStore, 'open');
+    const readable = new AbortController();
+    expect((await source.open(range, readable.signal))?.read()).toEqual(Buffer.from('2345'));
+    expect(cachedOpen).toHaveBeenCalledWith(range, readable.signal);
+    expect(head).toHaveBeenCalledExactlyOnceWith(key, readable.signal);
+    expect(open).toHaveBeenCalledExactlyOnceWith(key, range, 10, readable.signal);
+
+    const duringCacheOpen = new AbortController();
+    cachedOpen.mockImplementationOnce(async () => {
+      duringCacheOpen.abort();
+      return undefined;
+    });
+    await expect(source.open(range, duringCacheOpen.signal)).rejects.toBe(
+      duringCacheOpen.signal.reason,
+    );
+    expect(head).toHaveBeenCalledTimes(1);
+
+    const duringHead = new AbortController();
+    head.mockImplementationOnce(async () => {
+      duringHead.abort();
+      return { sizeBytes: 10 };
+    });
+    await expect(source.open(range, duringHead.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(open).toHaveBeenCalledTimes(1);
   });
 
   it('checks source and version objects without downloading their bytes', async () => {

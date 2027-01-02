@@ -1,6 +1,10 @@
 /** 加载 Docker 密钥后启动正式 Node 产物或迁移工具，并传递停止信号。 */
 import { spawn } from 'node:child_process';
-import { runtimeEnvironment, waitForDependencies } from './runtime.mjs';
+import {
+  checkWorkerArchiveDirectory,
+  runtimeEnvironment,
+  waitForDependencies,
+} from './runtime.mjs';
 
 /** 仅允许明确的容器运维入口，避免将命令字符串交给 shell。 */
 const commands = {
@@ -15,6 +19,7 @@ const service = process.argv[2];
 if (!Object.hasOwn(commands, service)) throw new Error('Unknown Docker runtime command');
 try {
   const environment = await runtimeEnvironment();
+  await checkWorkerArchiveDirectory(service, environment);
   if (!['admin', 'health'].includes(service)) await waitForDependencies(service, environment);
   const child = spawn(process.execPath, commands[service], { env: environment, stdio: 'inherit' });
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => child.kill(signal));

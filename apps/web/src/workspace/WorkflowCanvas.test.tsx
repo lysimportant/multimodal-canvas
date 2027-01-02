@@ -801,17 +801,15 @@ describe('WorkflowCanvas context menu', () => {
     expect(props.onRunNode).not.toHaveBeenCalled();
   });
 
-  it('双击空白处在对应画布坐标创建复刻节点，不要求先选择来源或调用生成', async () => {
+  it('双击空白处打开画布菜单，不显示新建短视频复刻节点', () => {
     const props = createProps({ onRecreateVideo: vi.fn() });
     render(<WorkflowCanvas {...props} />);
     expect(screen.queryByRole('button', { name: '短视频复刻' })).not.toBeInTheDocument();
     fireEvent.doubleClick(screen.getByTestId('canvas-pane'), { clientX: 460, clientY: 280 });
-    await userEvent.click(screen.getByRole('menuitem', { name: '新建短视频复刻节点' }));
-    expect(props.onRecreateVideo).toHaveBeenCalledExactlyOnceWith(undefined, { x: 360, y: 230 });
+    expect(screen.queryByRole('menuitem', { name: '新建短视频复刻节点' })).not.toBeInTheDocument();
+    expect(props.onRecreateVideo).not.toHaveBeenCalled();
     expect(props.onRunNode).not.toHaveBeenCalled();
     expect(props.onAddGenerateNode).not.toHaveBeenCalled();
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(screen.queryByRole('combobox', { name: '参考视频节点' })).not.toBeInTheDocument();
   });
 
   it('复刻节点首次点击聚焦、再次点击打开独立 Dialog，关闭后仍需两次点击', async () => {
@@ -2672,35 +2670,71 @@ describe('WorkflowCanvas 主体磁吸连接', () => {
     ).toBe(false);
   });
 
-  it.each([undefined, 'first_last_frame'] as const)(
-    '%s 多角色视频预览合法首个端口，松手仍先选择角色',
-    async (videoMode) => {
-      const user = userEvent.setup();
-      const video: AssetFlowNode = {
-        ...target,
-        type: 'video',
-        data: { ...target.data, mediaType: 'video', videoMode },
-      };
-      const props = createProps({ nodes: [source, video], edgePathStyle: 'straight' });
-      render(<WorkflowCanvas {...props} />);
-      const from = measuredNode(source);
-      measuredNode(video);
-      const preview = renderPreview(previewProps(from));
-      expect(preview.container.querySelector('.canvas-flow-edge-path')).toHaveAttribute(
-        'd',
-        'M 220,80L 400,180',
-      );
-      releaseOnBody(source, { x: 510, y: 180 });
-      expect(props.onConnect).not.toHaveBeenCalled();
-      await user.click(await screen.findByRole('menuitem', { name: /^尾帧/ }));
-      expect(props.onConnect).toHaveBeenCalledWith({
-        source: source.id,
-        sourceHandle: 'output:image',
-        target: target.id,
-        targetHandle: 'input:lastFrame',
-      });
-    },
-  );
+  it('旧无模式视频预览合法首个端口，松手仍先选择角色', async () => {
+    const user = userEvent.setup();
+    const video: AssetFlowNode = {
+      ...target,
+      type: 'video',
+      data: { ...target.data, mediaType: 'video' },
+    };
+    const props = createProps({ nodes: [source, video], edgePathStyle: 'straight' });
+    render(<WorkflowCanvas {...props} />);
+    const from = measuredNode(source);
+    measuredNode(video);
+    const preview = renderPreview(previewProps(from));
+    expect(preview.container.querySelector('.canvas-flow-edge-path')).toHaveAttribute(
+      'd',
+      'M 220,80L 400,180',
+    );
+    releaseOnBody(source, { x: 510, y: 180 });
+    expect(props.onConnect).not.toHaveBeenCalled();
+    await user.click(await screen.findByRole('menuitem', { name: /^尾帧/ }));
+    expect(props.onConnect).toHaveBeenCalledWith({
+      source: source.id,
+      sourceHandle: 'output:image',
+      target: target.id,
+      targetHandle: 'input:lastFrame',
+    });
+  });
+
+  it('first_last_frame 视频主体连线按次序自动填入首帧与尾帧，不弹出角色菜单', () => {
+    const video: AssetFlowNode = {
+      ...target,
+      type: 'video',
+      data: { ...target.data, mediaType: 'video', videoMode: 'first_last_frame' },
+    };
+    const props = createProps({ nodes: [source, video], edgePathStyle: 'straight' });
+    const canvas = render(<WorkflowCanvas {...props} />);
+    measuredNode(source);
+    measuredNode(video);
+    releaseOnBody(source, { x: 510, y: 180 });
+    expect(props.onConnect).toHaveBeenCalledWith({
+      source: source.id,
+      sourceHandle: 'output:image',
+      target: target.id,
+      targetHandle: 'input:firstFrame',
+    });
+    expect(screen.queryByRole('menu', { name: '选择图片在视频中的用途' })).not.toBeInTheDocument();
+
+    const secondSource: AssetFlowNode = { ...source, id: 'source-2' };
+    const nextProps = createProps({
+      nodes: [source, secondSource, video],
+      edges: [
+        { id: 'first', source: source.id, target: video.id, targetHandle: 'input:firstFrame' },
+      ],
+      edgePathStyle: 'straight',
+    });
+    canvas.rerender(<WorkflowCanvas {...nextProps} />);
+    measuredNode(secondSource);
+    measuredNode(video);
+    releaseOnBody(secondSource, { x: 510, y: 180 });
+    expect(nextProps.onConnect).toHaveBeenCalledWith({
+      source: secondSource.id,
+      sourceHandle: 'output:image',
+      target: target.id,
+      targetHandle: 'input:lastFrame',
+    });
+  });
 
   it('库判无效的连接不吸附，松手不能转换为其它语义角色', () => {
     const text: AssetFlowNode = {
@@ -2748,7 +2782,7 @@ describe('WorkflowCanvas 主体磁吸连接', () => {
     expect(props.onConnect).not.toHaveBeenCalled();
   });
 
-  it('首帧已有重复连线时预览改用合法尾帧，仍保留显式角色选择', () => {
+  it('首帧已有重复连线时预览自动切到尾帧', () => {
     const video: AssetFlowNode = {
       ...target,
       type: 'video',
@@ -2839,7 +2873,6 @@ describe('WorkflowCanvas 主体磁吸连接', () => {
         data: {
           ...target.data,
           mediaType: 'video',
-          videoMode: 'first_last_frame',
         },
       };
       const props = createProps({ nodes: [source, video] });
@@ -3067,7 +3100,7 @@ describe('WorkflowCanvas connection drop create', () => {
       ...generateNode,
       type: 'video',
       selected: false,
-      data: { ...generateNode.data, mediaType: 'video', videoMode: 'first_last_frame' },
+      data: { ...generateNode.data, mediaType: 'video' },
     };
     const props = createProps({ nodes: [sourceNode, sibling, video], groups: [group] });
     render(<WorkflowCanvas {...props} />);
@@ -3090,7 +3123,7 @@ describe('WorkflowCanvas connection drop create', () => {
       });
     });
     expect(props.onConnect).not.toHaveBeenCalled();
-    await user.click(await screen.findByRole('menuitem', { name: /尾帧/ }));
+    await user.click(await screen.findByRole('menuitem', { name: /^尾帧/ }));
     expect(props.onConnect).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
         targetHandle: 'input:lastFrame',

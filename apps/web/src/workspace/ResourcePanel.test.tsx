@@ -1,15 +1,9 @@
 import '@testing-library/jest-dom/vitest';
 
-import {
-  act,
-  cleanup,
-  createEvent,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-  within,
-} from '@testing-library/react';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Profiler, useState, type ComponentProps } from 'react';
@@ -399,18 +393,23 @@ describe('ResourcePanel search input', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
-  it('标题区保留资源类型、上传和折叠，不显示归档入口', () => {
+  it('标题区保留资源类型、收至左侧和上传，不显示归档和折叠入口', () => {
     render(<ResourcePanelHarness onQueryCommit={vi.fn()} />);
 
     const heading = document.querySelector('.resource-panel-heading');
     const filter = screen.getByRole('combobox', { name: '资源类型' });
     expect(heading).toContainElement(filter);
     expect(filter.closest('.ant-select')).toHaveClass('ant-select-borderless');
+    expect(heading).toContainElement(screen.getByRole('button', { name: '收至左侧' }));
     expect(heading).toContainElement(screen.getByRole('button', { name: '上传资源' }));
     expect(screen.queryByRole('button', { name: '查看已归档资源' })).not.toBeInTheDocument();
-    expect(heading).toContainElement(screen.getByRole('button', { name: '折叠资源栏' }));
+    expect(screen.queryByRole('button', { name: '折叠资源栏' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '展开资源栏' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '打开资源栏' })).not.toBeInTheDocument();
     expect(
-      heading!.querySelectorAll(':scope > .compact-select, :scope > .icon-button'),
+      heading!.querySelectorAll(
+        ':scope > .compact-select, :scope > .resource-dock-button, :scope > .icon-button',
+      ),
     ).toHaveLength(3);
     expect(screen.queryByText('资源库')).not.toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: '项目资源' })).not.toBeInTheDocument();
@@ -452,7 +451,7 @@ describe('ResourcePanel search input', () => {
 
   it('无边框分类入口仍可通过键盘打开、切换并返回焦点', async () => {
     const user = userEvent.setup();
-    render(<ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed />);
+    render(<ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed={false} />);
     const filter = screen.getByRole('combobox', { name: '资源类型' });
     await user.tab();
     await user.tab();
@@ -552,50 +551,73 @@ describe('ResourcePanel 左侧贴边工具栏', () => {
     vi.restoreAllMocks();
   });
 
-  it('显式贴边后忽略悬停和焦点，只显示打开按钮，键盘可恢复原折叠设置', async () => {
+  it('显式收至左侧后只显示窄图标栏，移除顶栏收缩按钮且悬停不展开中间抽屉', async () => {
     const user = userEvent.setup();
     const onToggle = vi.fn();
-    render(<ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed onToggle={onToggle} />);
+    render(
+      <ResourcePanelHarness
+        onQueryCommit={vi.fn()}
+        initiallyCollapsed={false}
+        onToggle={onToggle}
+      />,
+    );
     const panel = screen.getByRole('complementary', { name: '项目资源' });
     await user.click(screen.getByRole('button', { name: '收至左侧' }));
-    const restore = screen.getByRole('button', { name: '打开资源栏' });
-    expect(restore).toHaveFocus();
     expect(panel).toHaveClass('is-docked', 'is-collapsed');
     expect(localStorage.getItem(RESOURCE_PANEL_DOCKED_KEY)).toBe('true');
+    expect(screen.queryByRole('button', { name: '打开资源栏' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '展开资源栏' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '折叠资源栏' })).not.toBeInTheDocument();
     expect(screen.queryByRole('searchbox')).not.toBeInTheDocument();
     expect(screen.queryByRole('region', { name: '资源列表' })).not.toBeInTheDocument();
+    expect(within(panel).getAllByRole('button')).toHaveLength(8);
+    expect(screen.getByRole('navigation', { name: '资源类型' })).toBeInTheDocument();
+    expect(screen.getByRole('navigation', { name: '画布操作' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '全部资源' })).toHaveFocus();
 
     await user.unhover(panel);
     await user.hover(panel);
-    expect(panel).toHaveClass('is-docked');
-    expect(within(panel).getAllByRole('button')).toHaveLength(9);
-    expect(screen.getByRole('navigation', { name: '资源类型' })).toBeInTheDocument();
-    expect(screen.getByRole('navigation', { name: '画布操作' })).toBeInTheDocument();
-    expect(restore).toHaveFocus();
-    await user.keyboard('{Enter}');
-    expect(panel).toHaveClass('is-collapsed');
-    expect(panel).not.toHaveClass('is-docked');
-    expect(screen.getByRole('button', { name: '展开资源栏' })).toBeInTheDocument();
-    expect(localStorage.getItem(RESOURCE_PANEL_DOCKED_KEY)).toBe('false');
+    expect(panel).toHaveClass('is-docked', 'is-collapsed');
+    expect(within(panel).getAllByRole('button')).toHaveLength(8);
+    expect(screen.queryByRole('searchbox')).not.toBeInTheDocument();
     expect(onToggle).not.toHaveBeenCalled();
-    const filters = within(screen.getByRole('group', { name: '资源分类' }));
-    expect(filters.getAllByRole('button')).toHaveLength(5);
-    const image = filters.getByRole('button', { name: '图片' });
+
+    const image = within(panel).getByRole('button', { name: '图片' });
     act(() => image.focus());
     await user.keyboard('{Enter}');
-    expect(filters.getByRole('button', { name: '图片', pressed: true })).toHaveFocus();
+    expect(panel).toHaveClass('is-expanded');
+    expect(panel).not.toHaveClass('is-docked');
     expect(screen.getByRole('button', { name: '预览 图片参考' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '预览 中文参考素材' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '折叠资源栏' })).not.toBeInTheDocument();
   });
 
-  it('窄侧栏媒体图标点选后展开相应资源列表', async () => {
+  it('窄侧栏媒体图标点选后直接展开相应资源列表，Escape 直接退回窄图标栏', async () => {
     const user = userEvent.setup();
     render(<ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed />);
-    await user.click(screen.getByRole('button', { name: '收至左侧' }));
     await user.click(screen.getByRole('button', { name: '图片' }));
+    const panel = screen.getByRole('complementary', { name: '项目资源' });
+    expect(panel).toHaveClass('is-expanded');
+    expect(panel).not.toHaveClass('is-docked');
     expect(screen.getByRole('combobox', { name: '资源类型' })).toBeVisible();
     expect(screen.getByRole('button', { name: '预览 图片参考' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '查看已归档资源' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '折叠资源栏' })).not.toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+    expect(panel).toHaveClass('is-docked', 'is-collapsed');
+    expect(screen.queryByRole('searchbox')).not.toBeInTheDocument();
+    expect(within(panel).getByRole('button', { name: '图片' })).toHaveFocus();
+  });
+
+  it('窄图标栏样式垂直居中且操作组不采用绝对定位避免重叠', () => {
+    const cssPath = resolve(dirname(fileURLToPath(import.meta.url)), 'ResourcePanel.css');
+    const css = readFileSync(cssPath, 'utf8');
+    expect(css).toMatch(
+      /\.workspace\s*>\s*\.resource-panel\.resource-drawer\.is-docked\s*\{[^}]*top:\s*50%;[^}]*transform:\s*translateY\(-50%\);/,
+    );
+    expect(css).not.toMatch(/\.resource-sidebar-actions\s*\{[^}]*position:\s*absolute;/);
+    expect(css).toMatch(/\.resource-sidebar-divider\s*\{/);
   });
 
   it('窄侧栏中部操作分别控制连线、连线流光和搜索', async () => {
@@ -633,233 +655,118 @@ describe('ResourcePanel 左侧贴边工具栏', () => {
   });
 });
 
-describe('ResourcePanel 自动收起抽屉', () => {
+describe('ResourcePanel 窄图标栏与展开抽屉切换', () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
   });
 
-  it('紧凑时保留筛选、上传和搜索，移除归档入口并让资源列表退出交互', () => {
+  it('桌面端收起时只渲染左侧窄图标栏，不显示搜索框、分类按钮条或资源列表', () => {
     render(<ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed />);
     const panel = screen.getByRole('complementary', { name: '项目资源' });
-    const toggle = screen.getByRole('button', { name: '展开资源栏' });
-    expect(panel).toHaveClass('is-collapsed');
-    expect(screen.getByRole('combobox', { name: '资源类型' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '上传资源' })).toBeEnabled();
+    expect(panel).toHaveClass('is-docked', 'is-collapsed');
+    expect(within(panel).getAllByRole('button')).toHaveLength(8);
+    expect(screen.queryByRole('combobox', { name: '资源类型' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '上传资源' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '查看已归档资源' })).not.toBeInTheDocument();
-    expect(screen.getByPlaceholderText('搜索资源')).toBeInTheDocument();
-    expect(
-      within(screen.getByRole('group', { name: '资源分类' })).getAllByRole('button'),
-    ).toHaveLength(5);
-    expect(toggle).toHaveAttribute('aria-expanded', 'false');
-    expect(toggle).toHaveAttribute('aria-pressed', 'false');
-    expect(toggle.querySelector('.lucide-chevron-down')).toBeInTheDocument();
-    const list = document.getElementById(toggle.getAttribute('aria-controls')!)!;
-    expect(list).toHaveAttribute('inert');
-    expect(list).toHaveAttribute('aria-hidden', 'true');
-    expect(screen.queryByRole('button', { name: '预览 图片参考' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('searchbox')).not.toBeInTheDocument();
+    expect(screen.queryByRole('group', { name: '资源分类' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: '资源列表' })).not.toBeInTheDocument();
+    expect(panel.querySelector('input[type="file"]')).toBeEnabled();
   });
 
-  it('悬停和移开只临时展开/收起，不调用持久化回调', async () => {
-    const user = userEvent.setup();
-    const onToggle = vi.fn();
-    render(<ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed onToggle={onToggle} />);
-    const panel = screen.getByRole('complementary');
-    await user.hover(panel);
-    expect(panel).toHaveClass('is-expanded');
-    expect(screen.getByRole('region', { name: '资源列表' })).not.toHaveAttribute('inert');
-    await user.unhover(panel);
-    expect(panel).toHaveClass('is-collapsed');
-    expect(onToggle).not.toHaveBeenCalled();
-  });
-
-  it('点击箭头固定展开，再次点击立即收起，不被残留悬停或焦点重新撑开', async () => {
-    const user = userEvent.setup();
-    const onToggle = vi.fn();
-    render(<ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed onToggle={onToggle} />);
-    const panel = screen.getByRole('complementary');
-    await user.click(screen.getByRole('button', { name: '展开资源栏' }));
-    const toggle = screen.getByRole('button', { name: '折叠资源栏' });
-    expect(toggle).toHaveAttribute('aria-pressed', 'true');
-    await user.click(screen.getByRole('button', { name: '触发父级重渲染' }));
-    expect(panel).toHaveClass('is-expanded');
-    await user.click(toggle);
-    expect(panel).toHaveClass('is-collapsed');
-    expect(toggle).toHaveFocus();
-    expect(onToggle).toHaveBeenCalledTimes(2);
-    const upload = screen.getByRole('button', { name: '上传资源' });
-    // user-event 不提供 relatedTarget；显式模拟栏内移动，不能误认为离开后重进。
-    fireEvent.mouseOut(toggle, { relatedTarget: upload });
-    fireEvent.mouseOver(upload, { relatedTarget: toggle });
-    expect(panel).toHaveClass('is-collapsed');
-    await user.unhover(panel);
-    await user.hover(panel);
-    expect(panel).toHaveClass('is-expanded');
-    expect(onToggle).toHaveBeenCalledTimes(2);
-  });
-
-  it('搜索输入含 IME 草稿时移开鼠标不收起，点击画布侧才结束临时展开', async () => {
-    const user = userEvent.setup();
-    const onQueryCommit = vi.fn();
-    render(<ResourcePanelHarness onQueryCommit={onQueryCommit} initiallyCollapsed />);
-    const panel = screen.getByRole('complementary');
-    const input = screen.getByPlaceholderText('搜索资源');
-    await user.click(input);
-    fireEvent.compositionStart(input);
-    fireEvent.change(input, { target: { value: 'zhong wen' } });
-    await user.hover(screen.getByRole('button', { name: '触发父级重渲染' }));
-    expect(panel).toHaveClass('is-expanded');
-    expect(input).toHaveFocus();
-    expect(onQueryCommit).not.toHaveBeenCalled();
-    fireEvent.keyDown(input, { key: 'Escape', isComposing: true });
-    expect(panel).toHaveClass('is-expanded');
-    fireEvent.compositionEnd(input, { target: { value: '中文' } });
-    expect(onQueryCommit).toHaveBeenCalledExactlyOnceWith('中文');
-    expect(screen.getByRole('button', { name: '预览 中文参考素材' })).toBeInTheDocument();
-    fireEvent.pointerDown(document.body);
-    expect(panel).toHaveClass('is-collapsed');
-    expect(input).not.toHaveFocus();
-    expect(input).toHaveValue('中文');
-  });
-
-  it('键盘聚焦可临时展开，Escape 收起并返回箭头，重新聚焦搜索可再次展开', async () => {
-    const user = userEvent.setup();
-    const onToggle = vi.fn();
-    render(<ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed onToggle={onToggle} />);
-    await user.tab();
-    await user.tab();
-    const panel = screen.getByRole('complementary');
-    expect(screen.getByRole('combobox', { name: '资源类型' })).toHaveFocus();
-    expect(panel).toHaveClass('is-expanded');
-    await user.keyboard('{Escape}');
-    expect(panel).toHaveClass('is-collapsed');
-    expect(screen.getByRole('button', { name: '展开资源栏' })).toHaveFocus();
-    await user.tab();
-    expect(screen.getByPlaceholderText('搜索资源')).toHaveFocus();
-    expect(panel).toHaveClass('is-expanded');
-    expect(onToggle).not.toHaveBeenCalled();
-  });
-
-  it('仅悬停、焦点仍在画布侧时 Escape 也收起，但不抢焦点或写入偏好', async () => {
-    const user = userEvent.setup();
-    const onToggle = vi.fn();
-    render(<ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed onToggle={onToggle} />);
-    const outside = screen.getByRole('button', { name: '触发父级重渲染' });
-    await user.click(outside);
-    const panel = screen.getByRole('complementary');
-    await user.hover(panel);
-    expect(panel).toHaveClass('is-expanded');
-    expect(outside).toHaveFocus();
-    fireEvent.keyDown(outside, { key: 'Escape', isComposing: true });
-    expect(panel).toHaveClass('is-expanded');
-    const handledEscape = new KeyboardEvent('keydown', {
-      key: 'Escape',
-      bubbles: true,
-      cancelable: true,
-    });
-    handledEscape.preventDefault();
-    fireEvent(outside, handledEscape);
-    expect(panel).toHaveClass('is-expanded');
-    await user.keyboard('{Escape}');
-    expect(panel).toHaveClass('is-collapsed');
-    expect(outside).toHaveFocus();
-    expect(onToggle).not.toHaveBeenCalled();
-  });
-
-  it('触屏点击箭头也能固定和收起，不依赖 hover', async () => {
-    const user = userEvent.setup();
-    render(<ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed />);
-    const toggle = screen.getByRole('button', { name: '展开资源栏' });
-    await user.pointer([{ keys: '[TouchA>]', target: toggle }, { keys: '[/TouchA]' }]);
-    expect(toggle).toHaveAttribute('aria-pressed', 'true');
-    await user.pointer([{ keys: '[TouchA>]', target: toggle }, { keys: '[/TouchA]' }]);
-    expect(screen.getByRole('complementary')).toHaveClass('is-collapsed');
-  });
-
-  it('Select 浮层保持在抽屉交互范围，跨入选项不收起，选择后保留筛选', async () => {
-    const user = userEvent.setup();
-    render(<ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed />);
-    const panel = screen.getByRole('complementary');
-    const select = screen.getByRole('combobox', { name: '资源类型' });
-    await user.click(select);
-    const option = await screen.findByRole('option', { name: '图片（1）' });
-    expect(panel).toContainElement(option);
-    await user.hover(option);
-    expect(panel).toHaveClass('is-expanded');
-    await user.click(option);
-    expect(screen.getByRole('button', { name: '预览 图片参考' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '预览 中文参考素材' })).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '触发父级重渲染' }));
-    expect(panel).toHaveClass('is-collapsed');
-    await user.hover(panel);
-    expect(screen.getByRole('button', { name: '预览 图片参考' })).toBeInTheDocument();
-  });
-
-  it('预览和确认弹窗在 portal 中交互时保持列表及其返回焦点', async () => {
-    const user = userEvent.setup();
-    const onDelete = vi.fn();
-    render(<ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed onDelete={onDelete} />);
-    const panel = screen.getByRole('complementary');
-    await user.hover(panel);
-    const preview = screen.getByRole('button', { name: '预览 图片参考' });
-    await user.click(preview);
-    const dialog = await screen.findByRole('dialog', { name: '图片参考' });
-    await user.hover(within(dialog).getByRole('button', { name: '关闭预览' }));
-    expect(panel).not.toContainElement(dialog);
-    expect(panel).toHaveClass('is-expanded');
-    expect(preview).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '关闭预览' }));
-    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-    await user.hover(panel);
-    await user.click(screen.getByRole('button', { name: '永久删除 图片参考' }));
-    const confirm = await screen.findByRole('dialog', { name: '永久删除资源' });
-    await user.hover(within(confirm).getByRole('button', { name: '永久删除' }));
-    expect(panel).toHaveClass('is-expanded');
-    await user.click(within(confirm).getByRole('button', { name: /^取\s*消$/ }));
-    await waitFor(() => expect(confirm).not.toBeInTheDocument());
-    expect(onDelete).not.toHaveBeenCalled();
-    await user.click(screen.getByRole('button', { name: '触发父级重渲染' }));
-    expect(panel).toHaveClass('is-collapsed');
-  });
-
-  it('父级重命名弹窗单独锁定展开，关闭后恢复自动收起且不写固定偏好', async () => {
-    const user = userEvent.setup();
-    const onToggle = vi.fn();
-    const view = render(
-      <ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed onToggle={onToggle} />,
-    );
-    const panel = screen.getByRole('complementary');
-    view.rerender(
-      <ResourcePanelHarness
-        onQueryCommit={vi.fn()}
-        initiallyCollapsed
-        onToggle={onToggle}
-        isRenameDialogOpen
-      />,
-    );
-    await user.click(screen.getByRole('button', { name: '触发父级重渲染' }));
-    expect(panel).toHaveClass('is-expanded');
-    view.rerender(
-      <ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed onToggle={onToggle} />,
-    );
-    expect(panel).toHaveClass('is-collapsed');
-    expect(onToggle).not.toHaveBeenCalled();
-  });
-
-  it('拖出资源后收起但保留原卡片 DOM，拖拽结束不误打开预览或固定抽屉', async () => {
-    const user = userEvent.setup();
-    const onDrag = vi.fn();
-    const onToggle = vi.fn();
+  it('窄图标栏仍支持文件选择与拖入上传', () => {
+    const onFiles = vi.fn();
+    const onDrop = vi.fn();
     render(
       <ResourcePanelHarness
         onQueryCommit={vi.fn()}
         initiallyCollapsed
-        onDrag={onDrag}
-        onToggle={onToggle}
+        onFiles={onFiles}
+        onDrop={onDrop}
       />,
     );
     const panel = screen.getByRole('complementary');
-    await user.hover(panel);
+    const file = new File(['demo'], 'sample.txt', { type: 'text/plain' });
+    const input = panel.querySelector('input[type="file"]')!;
+    fireEvent.change(input, { target: { files: [file] } });
+    expect(onFiles).toHaveBeenCalledExactlyOnceWith([file]);
+    fireEvent.drop(panel, { dataTransfer: { files: [file] } });
+    expect(onDrop).toHaveBeenCalledTimes(1);
+    expect(panel).toHaveClass('is-docked', 'is-collapsed');
+  });
+
+  it('展开抽屉时 Escape 受 IME、下拉菜单、预览/删除确认与重命名弹窗保护', async () => {
+    const user = userEvent.setup();
+    const onDelete = vi.fn();
+    const view = render(
+      <ResourcePanelHarness
+        onQueryCommit={vi.fn()}
+        initiallyCollapsed={false}
+        onDelete={onDelete}
+      />,
+    );
+    const panel = screen.getByRole('complementary');
+    const input = screen.getByPlaceholderText('搜索资源');
+    await user.click(input);
+    fireEvent.compositionStart(input);
+    fireEvent.keyDown(input, { key: 'Escape', isComposing: true });
+    expect(panel).toHaveClass('is-expanded');
+    fireEvent.compositionEnd(input, { target: { value: '' } });
+
+    const select = screen.getByRole('combobox', { name: '资源类型' });
+    await user.click(select);
+    await screen.findByRole('option', { name: '图片（1）' });
+    fireEvent.keyDown(select, { key: 'Escape' });
+    expect(panel).toHaveClass('is-expanded');
+    await user.click(screen.getByRole('option', { name: '全部资源（3）' }));
+
+    await user.click(screen.getByRole('button', { name: '预览 图片参考' }));
+    await screen.findByRole('dialog', { name: '图片参考' });
+    fireEvent.keyDown(panel, { key: 'Escape' });
+    expect(panel).toHaveClass('is-expanded');
+    const closePreview = screen.queryByRole('button', { name: '关闭预览' });
+    if (closePreview) await user.click(closePreview);
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+    await user.click(screen.getByRole('button', { name: '永久删除 图片参考' }));
+    const confirm = await screen.findByRole('dialog', { name: '永久删除资源' });
+    fireEvent.keyDown(panel, { key: 'Escape' });
+    expect(panel).toHaveClass('is-expanded');
+    if (screen.queryByRole('dialog', { name: '永久删除资源' })) {
+      await user.click(within(confirm).getByRole('button', { name: /^取\s*消$/ }));
+    }
+    await waitFor(() => expect(confirm).not.toBeInTheDocument());
+    expect(onDelete).not.toHaveBeenCalled();
+
+    view.rerender(
+      <ResourcePanelHarness
+        onQueryCommit={vi.fn()}
+        initiallyCollapsed={false}
+        onDelete={onDelete}
+        isRenameDialogOpen
+      />,
+    );
+    fireEvent.keyDown(panel, { key: 'Escape' });
+    expect(panel).toHaveClass('is-expanded');
+
+    view.rerender(
+      <ResourcePanelHarness
+        onQueryCommit={vi.fn()}
+        initiallyCollapsed={false}
+        onDelete={onDelete}
+      />,
+    );
+    fireEvent.keyDown(panel, { key: 'Escape' });
+    expect(panel).toHaveClass('is-docked', 'is-collapsed');
+  });
+
+  it('拖出资源时临时收起列表但保留原卡片 DOM，拖拽结束恢复展开且不误开预览', () => {
+    const onDrag = vi.fn();
+    render(
+      <ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed={false} onDrag={onDrag} />,
+    );
+    const panel = screen.getByRole('complementary');
     const preview = screen.getByRole('button', { name: '预览 图片参考' });
     const card = preview.closest('article')!;
     fireEvent.dragStart(card);
@@ -869,35 +776,18 @@ describe('ResourcePanel 自动收起抽屉', () => {
     expect(card).toBeInTheDocument();
     expect(panel.querySelectorAll('article')).toHaveLength(assets.length);
     fireEvent.dragEnd(card);
+    expect(panel).toHaveClass('is-expanded');
     fireEvent.click(preview);
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(panel).toHaveClass('is-collapsed');
-    expect(onToggle).not.toHaveBeenCalled();
   });
 
-  it('原生拖拽没有外部 mouseout 或 dragleave 时仍按落点清除残留悬停', async () => {
-    const user = userEvent.setup();
-    render(<ResourcePanelHarness onQueryCommit={vi.fn()} initiallyCollapsed />);
-    const panel = screen.getByRole('complementary');
-    vi.spyOn(panel, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 248, 340));
-    await user.hover(panel);
-    const card = screen.getByRole('button', { name: '预览 图片参考' }).closest('article')!;
-    fireEvent.dragStart(card);
-    expect(panel).toHaveClass('is-expanded');
-    const end = createEvent.dragEnd(card);
-    Object.defineProperties(end, { clientX: { value: 500 }, clientY: { value: 500 } });
-    fireEvent(card, end);
-    expect(panel).toHaveClass('is-collapsed');
-    expect(card).toBeInTheDocument();
-  });
-
-  it('紧凑状态仍支持文件选择、拖入上传和进度提示', () => {
+  it('展开状态下仍支持文件选择、拖入上传和进度提示', () => {
     const onFiles = vi.fn();
     const onDrop = vi.fn();
     const view = render(
       <ResourcePanelHarness
         onQueryCommit={vi.fn()}
-        initiallyCollapsed
+        initiallyCollapsed={false}
         onFiles={onFiles}
         onDrop={onDrop}
       />,
@@ -913,7 +803,7 @@ describe('ResourcePanel 自动收起抽屉', () => {
       <ResourcePanelHarness
         onQueryCommit={vi.fn()}
         onFiles={onFiles}
-        initiallyCollapsed
+        initiallyCollapsed={false}
         uploading
       />,
     );
@@ -925,7 +815,7 @@ describe('ResourcePanel 自动收起抽屉', () => {
     fireEvent.change(nextInput, { target: { files: [nextFile] } });
     expect(onFiles).toHaveBeenCalledTimes(2);
     expect(onFiles).toHaveBeenLastCalledWith([nextFile]);
-    expect(panel).toHaveClass('is-collapsed');
+    expect(panel).toHaveClass('is-expanded');
   });
 });
 
@@ -1047,7 +937,7 @@ describe('ResourcePanel 服务端分页', () => {
     expect(screen.getByRole('button', { name: '下一页资源' })).toBeDisabled();
   });
 
-  it('分页控制仍随 hover 展开并退出收起态交互，IME 草稿只在提交后回调', async () => {
+  it('分页控制随全部资源图标打开抽屉后可交互，IME 草稿只在提交后回调', async () => {
     const onQueryCommit = vi.fn();
     const pagination = paginationProps();
     render(
@@ -1061,7 +951,7 @@ describe('ResourcePanel 服务端分页', () => {
     const nav = panel.querySelector('.resource-pagination');
     expect(nav).toHaveAttribute('inert');
     const user = userEvent.setup();
-    await user.hover(panel);
+    await user.click(within(panel).getByRole('button', { name: '全部资源' }));
     expect(nav).not.toHaveAttribute('inert');
     const input = screen.getByPlaceholderText('搜索资源');
     await user.click(input);
@@ -1208,5 +1098,20 @@ describe('ResourcePanel 服务端分页', () => {
     expect(screen.queryByRole('button', { name: /清理未引用/ })).not.toBeInTheDocument();
     expect(screen.getAllByText(/后过期/)).toHaveLength(1);
     expect(screen.getByText('2天后过期')).toBeInTheDocument();
+  });
+
+  it('在收起窄图标栏和展开抽屉中均提供素材库入口并触发回调', async () => {
+    const user = userEvent.setup();
+    const onOpenAssetLibrary = vi.fn();
+    const props = panelProps({ collapsed: true, onOpenAssetLibrary });
+    useWorkspacePreferences.getState().setResourcePanelDocked(true);
+    const view = render(<ResourcePanel {...props} />);
+    await user.click(screen.getByRole('button', { name: '素材库' }));
+    expect(onOpenAssetLibrary).toHaveBeenCalledTimes(1);
+
+    useWorkspacePreferences.getState().setResourcePanelDocked(false);
+    view.rerender(<ResourcePanel {...props} collapsed={false} onToggleProjectOnly={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: '打开素材库' }));
+    expect(onOpenAssetLibrary).toHaveBeenCalledTimes(2);
   });
 });

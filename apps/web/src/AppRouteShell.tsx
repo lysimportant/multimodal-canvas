@@ -54,6 +54,9 @@ const ManagementPage = lazy(() =>
 const SettingsPanel = lazy(() =>
   import('./workspace/SettingsPanel').then((module) => ({ default: module.SettingsPanel })),
 );
+const AssistantPage = lazy(() =>
+  import('./pages/AssistantPage').then((module) => ({ default: module.AssistantPage })),
+);
 
 /** 登录页可恢复的业务意图，只打开新建表单，不自动提交项目或生成请求。 */
 type LoginRequestOptions = { createProject?: boolean };
@@ -61,6 +64,7 @@ type LoginRequestOptions = { createProject?: boolean };
 type RouteShellProps = {
   route: AppRoute;
   authUser: AuthUser | null;
+  autoRedirectDisabled?: boolean;
   onRequestLogin: (options?: LoginRequestOptions) => void;
   onLoggedOut: () => void;
 };
@@ -174,12 +178,21 @@ function RoutedApplication({ route, authUser, onRequestLogin, onLoggedOut }: Rou
   const queryClient = useQueryClient();
   const isAuthenticated = Boolean(authUser);
   const projectsQuery = useProjectsQuery(false, isAuthenticated);
+  const projects = isAuthenticated ? (projectsQuery.data ?? []) : [];
+  const lastProjectId = isAuthenticated ? readLastProjectId() : null;
+  const agentProjectId =
+    route.id === 'agent'
+      ? (route.projectId ??
+        route.returnProjectId ??
+        lastProjectId ??
+        projects.find((project) => !project.archivedAt)?.id)
+      : undefined;
   const scopedProjectId =
     route.id === 'project'
       ? route.projectId
       : route.id === 'settings'
         ? route.projectId
-        : undefined;
+        : agentProjectId;
   const projectQuery = useProjectQuery(isAuthenticated ? scopedProjectId : undefined);
   const [showProjectCreate, setShowProjectCreate] = useState(false);
   const [projectCreateName, setProjectCreateName] = useState('未命名项目');
@@ -189,8 +202,6 @@ function RoutedApplication({ route, authUser, onRequestLogin, onLoggedOut }: Rou
   /** 表单只对发起或明确续接该操作的用户显示，换号时不回显前一账户的输入。 */
   const [projectCreateOwnerId, setProjectCreateOwnerId] = useState<string | null>(null);
   const setPageNotice = useAppNotice();
-  const projects = isAuthenticated ? (projectsQuery.data ?? []) : [];
-  const lastProjectId = isAuthenticated ? readLastProjectId() : null;
 
   useEffect(() => {
     if (!isAuthenticated) setShowProjectCreate(false);
@@ -338,7 +349,10 @@ function RoutedApplication({ route, authUser, onRequestLogin, onLoggedOut }: Rou
     content = <OperationLogPage route={route} user={authUser} />;
   } else if (
     !isAuthenticated &&
-    (route.id === 'project' || route.id === 'settings' || route.id === 'studio')
+    (route.id === 'project' ||
+      route.id === 'settings' ||
+      route.id === 'studio' ||
+      route.id === 'agent')
   ) {
     content = (
       <PageFrame route={route}>
@@ -350,7 +364,9 @@ function RoutedApplication({ route, authUser, onRequestLogin, onLoggedOut }: Rou
               ? '登录后访问控制台。'
               : route.id === 'project'
                 ? '登录后访问此项目。'
-                : '登录后访问连接与模型设置。'}
+                : route.id === 'agent'
+                  ? '登录后使用 Agent 对话工作台。'
+                  : '登录后访问连接与模型设置。'}
           </p>
           <div>
             <UiButton
@@ -391,6 +407,34 @@ function RoutedApplication({ route, authUser, onRequestLogin, onLoggedOut }: Rou
           </Suspense>
         ) : null}
       </SettingsPage>
+    );
+  } else if (route.id === 'agent') {
+    const projectStatus = !agentProjectId
+      ? projectsQuery.isPending
+        ? 'loading'
+        : 'not-found'
+      : projectQuery.isPending
+        ? 'loading'
+        : projectQuery.error
+          ? projectQuery.error instanceof ProjectQueryError && projectQuery.error.status === 404
+            ? 'not-found'
+            : 'error'
+          : 'ready';
+    content = (
+      <Suspense fallback={<SessionLoading />}>
+        <AssistantPage
+          route={route}
+          accountId={authUser!.id}
+          projectId={agentProjectId ?? null}
+          projectName={projectQuery.data?.name}
+          status={projectStatus}
+          error={projectQuery.error instanceof Error ? projectQuery.error.message : null}
+          onRetry={() => {
+            if (agentProjectId) void projectQuery.refetch();
+            else void projectsQuery.refetch();
+          }}
+        />
+      </Suspense>
     );
   } else if (route.id === 'project') {
     const projectStatus = projectQuery.isPending
@@ -450,19 +494,20 @@ function RoutedApplication({ route, authUser, onRequestLogin, onLoggedOut }: Rou
 }
 
 export function AppRouteShell(props: RouteShellProps) {
-  const { route, authUser } = props;
+  const { route, authUser, autoRedirectDisabled } = props;
   useEffect(() => {
     // 登录恢复后与项目查询并行下载，模块加载失败仍由实际挂载时的路由边界处理。
     if (authUser && (route.id === 'project' || route.id === 'home')) {
       void loadCanvas().catch(() => {});
     }
   }, [authUser, route.id]);
-  if (route.id === 'authentication') return <AuthenticationPage authUser={authUser} />;
+  if (route.id === 'authentication')
+    return <AuthenticationPage authUser={authUser} autoRedirectDisabled={autoRedirectDisabled} />;
   if (route.id === 'home') {
     return authUser ? (
       <DefaultCanvasEntry key={authUser.id} userId={authUser.id} />
     ) : (
-      <AuthenticationPage authUser={null} />
+      <AuthenticationPage authUser={null} autoRedirectDisabled={autoRedirectDisabled} />
     );
   }
   return <RoutedApplication {...props} />;

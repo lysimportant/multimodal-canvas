@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { request as requestHttp, type IncomingMessage } from 'node:http';
 import { createServer, request as requestHttps, type RequestOptions } from 'node:https';
 import type { TLSSocket } from 'node:tls';
+import { gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PrismaClient } from '@prisma/client';
 import type { ProviderJob, RunResult, RunSnapshot } from '@multimodal-canvas/domain';
@@ -94,6 +95,7 @@ describe.each(['image', 'video'] as const)('HTTP %s 兼容的真实 TLS 下载',
       : '上游返回HTTP图片地址且HTTPS安全读取失败';
   it.each([
     'success',
+    'gzip',
     'untrusted-certificate',
     'hostname-mismatch',
     'private-dns',
@@ -120,12 +122,17 @@ describe.each(['image', 'video'] as const)('HTTP %s 兼容的真实 TLS 下载',
         response.end('synthetic upstream failure with signed URL: ' + path);
         return;
       }
-      response.writeHead(200, { 'content-type': mimeType, 'content-length': payload.byteLength });
+      const body = mode === 'gzip' ? gzipSync(payload) : payload;
+      response.writeHead(200, {
+        'content-type': mimeType,
+        'content-length': body.byteLength,
+        ...(mode === 'gzip' ? { 'content-encoding': 'gzip' } : {}),
+      });
       if (mode === 'timeout') {
         response.flushHeaders();
         return;
       }
-      response.end(payload);
+      response.end(body);
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const address = server.address();
@@ -218,7 +225,7 @@ describe.each(['image', 'video'] as const)('HTTP %s 兼容的真实 TLS 下载',
           contentUrl: 'http://' + hostname + ':80' + path,
         },
       });
-      if (mode === 'success') {
+      if (mode === 'success' || mode === 'gzip') {
         await expect(pending).resolves.toMatchObject({ mimeType, sizeBytes: payload.byteLength });
         expect(put).toHaveBeenCalledOnce();
         expect(put.mock.calls[0][0]).toEqual(expect.any(String));

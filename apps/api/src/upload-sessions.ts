@@ -25,6 +25,12 @@ export type UploadSessionScope = {
 
 export type UploadSession = UploadSessionInput & {
   local?: boolean;
+  /** 仅在已授权的远端会话读取时提供。键来自数据库，不接受客户端路径。 */
+  remote?: {
+    contentKey: string;
+    usesDatabase(client: PrismaClient): boolean;
+    release(): Promise<void>;
+  };
   uploadId: string;
   createdAt: number;
   expiresAt: number;
@@ -167,7 +173,17 @@ export class PrismaUploadSessionStore implements UploadSessionStore {
     const row = await this.prisma.uploadSession.findFirst({
       where: { uploadId, ...scopeWhere(scope) },
     });
-    return row ? mapRow(row) : undefined;
+    if (!row) return undefined;
+    const session = mapRow(row);
+    if (!session.local) {
+      const { contentKey } = row;
+      session.remote = {
+        contentKey,
+        usesDatabase: (client) => client === this.prisma,
+        release: () => this.options.blobStore.delete(contentKey),
+      };
+    }
+    return session;
   }
 
   async putContent(

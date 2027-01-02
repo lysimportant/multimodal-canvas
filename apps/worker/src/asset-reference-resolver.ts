@@ -2,7 +2,7 @@ import { openAsBlob } from 'node:fs';
 import { open, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
-import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { GetObjectCommand, HeadObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { PrismaClient } from '@prisma/client';
 import {
@@ -54,7 +54,20 @@ export type StoredAssetVersionReference = {
   contentKey: string;
   /** 选中不可变版本的正有限视频时长；不得从当前 Asset 元数据取得。 */
   durationSeconds?: number;
+  /** 选中不可变版本的元数据（用于核实 hk-v1 香港 OSS 镜像等版本级标记）。 */
+  metadata?: unknown;
 };
+
+/** 为已镜像到香港 OSS 私有桶的素材签发短期只读直链；对象缺失或校验失败返回 undefined。 */
+export type HongKongMirrorUrlSigner = (
+  key: string,
+  options: {
+    expiresIn: number;
+    contentType: string;
+    sizeBytes: number;
+    mediaType: 'image' | 'video';
+  },
+) => Promise<string | undefined>;
 
 export interface AssetReferenceRepository {
   findAsset(assetId: string): Promise<StoredAssetReference | undefined>;
@@ -103,6 +116,7 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
   private readonly maxBytes?: number;
   private readonly uploadLocalStore?: FileAssetReferenceBlobStore;
   private readonly providerAssetUrlSigner?: ProviderAssetUrlSigner;
+  private readonly hongKongMirrorUrlSigner?: HongKongMirrorUrlSigner;
   /** 只检查本次可信签发的地址，不读取用户自带的外部 URL。 */
   private readonly providerAssetPreflight?: ProviderAssetPreflight;
 
@@ -113,6 +127,7 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
       maxBytes?: number;
       uploadLocalRoot?: string;
       providerAssetUrlSigner?: ProviderAssetUrlSigner;
+      hongKongMirrorUrlSigner?: HongKongMirrorUrlSigner;
       providerAssetPreflight?: ProviderAssetPreflight;
     } = {},
   ) {
@@ -124,6 +139,7 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
       );
     }
     this.providerAssetUrlSigner = options.providerAssetUrlSigner;
+    this.hongKongMirrorUrlSigner = options.hongKongMirrorUrlSigner;
     this.providerAssetPreflight = options.providerAssetPreflight;
   }
 
@@ -511,18 +527,48 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
     if (policy === 'data') return resolved.contentUrl;
     // 本站可以代理仍在本地的原件；S3 对象签名只用于已从 S3 读取的素材。
     const signer = resolved.fromLocalUpload ? undefined : this.blobStore.createProviderGetUrl;
-    if (!signer && this.providerAssetUrlSigner) {
-      const ownerId = resolved.ownerId;
-      if (!ownerId) throw new Error('生成素材访问链接需要已确认的运行账号');
+    const canTryHongKongMirror =
+      !resolved.fromLocalUpload &&
+      resolved.hkMirrorEligible === true &&
+      this.hongKongMirrorUrlSigner !== undefined &&
+      (resolved.mediaType === 'image' || resolved.mediaType === 'video');
+    if (!signer && (this.providerAssetUrlSigner || canTryHongKongMirror)) {
       return cached(cache, `${resolved.assetId}:${resolved.version}`, async () => {
-        const url = this.providerAssetUrlSigner!({
-          assetId: resolved.assetId,
-          version: resolved.version,
-          projectId: resolved.projectId,
-          ownerId,
-        });
-        await this.providerAssetPreflight?.(url, resolved.mediaType);
-        return url;
+        if (
+          canTryHongKongMirror &&
+          (resolved.mediaType === 'image' || resolved.mediaType === 'video')
+        ) {
+          try {
+            const mirrorUrl = await this.hongKongMirrorUrlSigner!(resolved.contentKey, {
+              expiresIn: PROVIDER_ASSET_URL_EXPIRES_SECONDS,
+              contentType: resolved.mimeType,
+              sizeBytes: resolved.sizeBytes,
+              mediaType: resolved.mediaType,
+            });
+            if (mirrorUrl) {
+              await this.providerAssetPreflight?.(mirrorUrl, resolved.mediaType);
+              return mirrorUrl;
+            }
+          } catch {
+            // 香港 OSS 镜像签发或预检失败时自动回落到本站 /v1/provider-assets/ 路由，不阻断正常生成。
+          }
+        }
+        if (this.providerAssetUrlSigner) {
+          const ownerId = resolved.ownerId;
+          if (!ownerId) throw new Error('生成素材访问链接需要已确认的运行账号');
+          const url = this.providerAssetUrlSigner({
+            assetId: resolved.assetId,
+            version: resolved.version,
+            projectId: resolved.projectId,
+            ownerId,
+          });
+          await this.providerAssetPreflight?.(url, resolved.mediaType);
+          return url;
+        }
+        if (policy === 'preferred') return resolved.contentUrl;
+        throw new Error(
+          '参考素材需要公网 HTTPS 访问：部署后会自动使用网站域名；当前网站地址或签名密钥不可用。本机 localhost 无法被远端模型读取。',
+        );
       });
     }
     if (!signer) {
@@ -632,6 +678,12 @@ export class StoredAssetReferenceResolver implements AssetReferenceResolver {
       mimeType,
       contentKey: key,
       fromLocalUpload: localContent !== undefined,
+      hkMirrorEligible: hasHongKongMirror(
+        asset.metadata,
+        selected.metadata,
+        version,
+        asset.mediaType,
+      ),
       sizeBytes: Number(expectedSize),
       contentUrl,
       ...((asset.mediaType === 'video' || asset.mediaType === 'audio') &&
@@ -671,6 +723,8 @@ type ResolvedAsset = {
   mimeType: string;
   contentKey: string;
   fromLocalUpload: boolean;
+  /** 选中不可变版本是否具备已确认的 hk-v1 香港 OSS 镜像标记。 */
+  hkMirrorEligible?: boolean;
   /** 当前选中不可变版本的实际字节数，仅用于进程内模型限制复查。 */
   sizeBytes: number;
   contentUrl: string;
@@ -728,6 +782,7 @@ class PrismaAssetReferenceRepository implements AssetReferenceRepository {
       version: row.version,
       sizeBytes: row.sizeBytes,
       contentKey: row.contentKey,
+      metadata: row.metadata,
       ...(durationSeconds !== undefined ? { durationSeconds } : {}),
     };
   }
@@ -962,8 +1017,87 @@ export class S3AssetReferenceBlobStore implements AssetReferenceBlobStore {
   }
 }
 
+/** 根据香港 OSS 只读配置创建镜像直链签发器；未启用或凭据不完整时返回空对象。 */
+export function createHongKongMirrorUrlSignerFromEnvironment(
+  env: NodeJS.ProcessEnv = process.env,
+): { sign?: HongKongMirrorUrlSigner; close?: () => void } {
+  if (env.OSS_VIDEO_ENABLED !== 'true') return {};
+  const bucket = env.OSS_VIDEO_BUCKET?.trim();
+  const accessKeyId = env.OSS_VIDEO_READ_KEY?.trim();
+  const secretAccessKey = env.OSS_VIDEO_READ_SECRET?.trim();
+  if (
+    !bucket ||
+    !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket) ||
+    !accessKeyId ||
+    !secretAccessKey
+  ) {
+    return {};
+  }
+  const client = new S3Client({
+    region: 'cn-hongkong',
+    endpoint: 'https://s3.oss-cn-hongkong.aliyuncs.com',
+    forcePathStyle: false,
+    maxAttempts: 1,
+    responseChecksumValidation: 'WHEN_REQUIRED',
+    credentials: { accessKeyId, secretAccessKey },
+  });
+  const sign: HongKongMirrorUrlSigner = async (key, options) => {
+    try {
+      const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }), {
+        abortSignal: AbortSignal.timeout(3500),
+      });
+      const contentType = head.ContentType?.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+      if (
+        head.ContentLength !== options.sizeBytes ||
+        !contentType.startsWith(`${options.mediaType}/`)
+      ) {
+        return undefined;
+      }
+      return await getSignedUrl(
+        client,
+        new GetObjectCommand({
+          Bucket: bucket,
+          Key: key,
+        }),
+        { expiresIn: options.expiresIn },
+      );
+    } catch {
+      return undefined;
+    }
+  };
+  return { sign, close: () => client.destroy() };
+}
+
+/** 仅认可选中版本自身的 hk-v1 标记；v1 兼容回落到资产级 metadata。 */
+function hasHongKongMirror(
+  assetMetadata: unknown,
+  versionMetadata: unknown,
+  version: number,
+  mediaType: MediaType,
+): boolean {
+  const field =
+    mediaType === 'image' ? 'imageMirror' : mediaType === 'video' ? 'videoMirror' : undefined;
+  if (!field) return false;
+  if (
+    versionMetadata &&
+    typeof versionMetadata === 'object' &&
+    !Array.isArray(versionMetadata) &&
+    Reflect.get(versionMetadata, field) === 'hk-v1'
+  ) {
+    return true;
+  }
+  return (
+    version === 1 &&
+    assetMetadata !== null &&
+    assetMetadata !== undefined &&
+    typeof assetMetadata === 'object' &&
+    !Array.isArray(assetMetadata) &&
+    Reflect.get(assetMetadata, field) === 'hk-v1'
+  );
+}
+
 /** 根据存储环境创建解析器；生产环境默认预检签名 URL，关闭时释放数据库与存储连接。 */
-export function createAssetReferenceResolverFromEnvironment(): {
+export function createAssetReferenceResolverFromEnvironment(sharedPrisma?: PrismaClient): {
   assetReferenceResolver?: AssetReferenceResolver;
   close?: () => Promise<void>;
 } {
@@ -986,7 +1120,7 @@ export function createAssetReferenceResolverFromEnvironment(): {
   if (bucket && hongKongOss && (!accessKeyId || !secretAccessKey)) {
     throw new Error('香港 OSS 主存储需要完整的读取凭据');
   }
-  const prisma = new PrismaClient();
+  const prisma = sharedPrisma ?? new PrismaClient();
   const blobStore: AssetReferenceBlobStore = bucket
     ? new S3AssetReferenceBlobStore(bucket, {
         endpoint,
@@ -999,6 +1133,7 @@ export function createAssetReferenceResolverFromEnvironment(): {
         providerForcePathStyle: Boolean(endpoint),
       })
     : new FileAssetReferenceBlobStore(process.env.ASSET_STORAGE_ROOT ?? '.data/assets');
+  const hongKongMirror = createHongKongMirrorUrlSignerFromEnvironment(process.env);
   const resolver = new StoredAssetReferenceResolver(
     new PrismaAssetReferenceRepository(prisma),
     blobStore,
@@ -1006,6 +1141,7 @@ export function createAssetReferenceResolverFromEnvironment(): {
       maxBytes,
       uploadLocalRoot: bucket ? process.env.UPLOAD_LOCAL_ROOT?.trim() : undefined,
       providerAssetUrlSigner: createProviderAssetUrlSignerFromEnvironment(),
+      hongKongMirrorUrlSigner: hongKongMirror.sign,
       ...(process.env.NODE_ENV === 'production'
         ? { providerAssetPreflight: createProviderAssetPreflight() }
         : {}),
@@ -1015,7 +1151,11 @@ export function createAssetReferenceResolverFromEnvironment(): {
   return {
     assetReferenceResolver: resolver,
     close: async () => {
-      const results = await Promise.allSettled([prisma.$disconnect(), blobStore.close?.()]);
+      const results = await Promise.allSettled([
+        sharedPrisma ? undefined : prisma.$disconnect(),
+        blobStore.close?.(),
+        Promise.resolve().then(() => hongKongMirror.close?.()),
+      ]);
       const failures = results
         .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
         .map((result) => result.reason);

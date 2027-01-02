@@ -93,23 +93,6 @@ const sharePasswordInvalidErrorSchema = {
   additionalProperties: false,
 } as const;
 
-/** 全局生成并发与运行时合同一致；只允许管理员设置正安全整数。 */
-const generationConcurrencySchema = {
-  type: 'integer',
-  minimum: 1,
-  maximum: Number.MAX_SAFE_INTEGER,
-} as const;
-/** 不公开 Redis 地址、队列名称或运行凭据。 */
-const generationConcurrencySettingsSchema = {
-  type: 'object',
-  required: ['concurrency', 'scope'],
-  additionalProperties: false,
-  properties: {
-    concurrency: { ...generationConcurrencySchema, default: 20 },
-    scope: { const: 'queue', type: 'string' },
-  },
-} as const;
-
 const mediaTypeSchema = { type: 'string', enum: ['text', 'image', 'audio', 'video'] } as const;
 /** 节点执行模式的公开契约。 */
 const nodeModeSchema = { type: 'string', enum: ['source', 'generate'] } as const;
@@ -941,13 +924,14 @@ const runRequestPromptRecordSchema = {
   additionalProperties: false,
 } as const;
 
-const response = (description: string, schema?: unknown) => ({
+const response = (description: string, schema?: unknown, headers = {}) => ({
   description,
   headers: {
     'X-Server-Time': {
       description: '响应发送时的服务端 UTC 时间，用于客户端运行计时校正',
       schema: { type: 'string', format: 'date-time' },
     },
+    ...headers,
   },
   ...(schema ? { content: { 'application/json': { schema } } } : {}),
 });
@@ -1148,18 +1132,31 @@ export const openApiDocument = {
         tags: ['projects'],
         parameters: [{ $ref: '#/components/parameters/ProjectId' }],
         responses: {
-          '200': response('Canvas document', {
-            ...envelope('canvas', canvasSchema),
-            properties: {
-              canvas: canvasSchema,
-              deletedAssetIds: deletedAssetIdsSchema,
-              imageUploadMode: {
-                type: 'string',
-                enum: ['project-multipart'],
-                description: '仅启用本地优先上传时返回，表示可单次上传项目图片。',
+          '200': response(
+            'Canvas document',
+            {
+              ...envelope('canvas', canvasSchema),
+              properties: {
+                canvas: canvasSchema,
+                deletedAssetIds: deletedAssetIdsSchema,
+                imageUploadMode: {
+                  type: 'string',
+                  enum: ['project-multipart'],
+                  description: '仅启用本地优先上传时返回，表示可单次上传项目图片。',
+                },
               },
             },
-          }),
+            {
+              'x-canvas-body-limit-bytes': {
+                description: '保存画布时允许的解压后请求字节数',
+                schema: { type: 'integer', minimum: 1 },
+              },
+              'x-canvas-positions': {
+                description: '值为 1 时可使用独立坐标保存接口。未提供时使用完整画布保存。',
+                schema: { type: 'string', enum: ['1'] },
+              },
+            },
+          ),
           '404': response('Not found', errorSchema),
         },
       },
@@ -1184,6 +1181,57 @@ export const openApiDocument = {
           }),
           '404': response('Project not found', errorSchema),
           '409': response('Revision conflict or incompatible canvas groups', errorSchema),
+        },
+      },
+    },
+    '/v1/projects/{projectId}/canvas/positions': {
+      patch: {
+        tags: ['projects'],
+        description:
+          '一次原子更新已有节点的绝对坐标。节点 ID 必须唯一且属于此画布。仅坐标变更可用，混合编辑须提交完整画布。冲突或结果未知时先读取最新画布核对。',
+        parameters: [{ $ref: '#/components/parameters/ProjectId' }],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['revision', 'positions'],
+                properties: {
+                  revision: { type: 'integer', minimum: 0, maximum: 2_147_483_646 },
+                  positions: {
+                    type: 'array',
+                    minItems: 1,
+                    items: {
+                      type: 'object',
+                      additionalProperties: false,
+                      required: ['id', 'x', 'y'],
+                      properties: {
+                        id: { type: 'string', minLength: 1 },
+                        x: { type: 'number' },
+                        y: { type: 'number' },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          '200': response('Positions saved', {
+            type: 'object',
+            required: ['revision', 'updatedCount'],
+            properties: {
+              revision: { type: 'integer', minimum: 1 },
+              updatedCount: { type: 'integer', minimum: 1 },
+            },
+          }),
+          '400': response('Invalid positions or missing node', errorSchema),
+          '404': response('Project not found', errorSchema),
+          '409': response('Revision conflict', errorSchema),
+          '501': response('Position updates unsupported by this store', errorSchema),
         },
       },
     },
@@ -1415,6 +1463,11 @@ export const openApiDocument = {
                     maxItems: 500,
                     items: { type: 'string', minLength: 1, maxLength: 256 },
                   },
+                  uploadsOnly: {
+                    type: 'boolean',
+                    description:
+                      'When true, deletes only non-generated user-uploaded assets and retains generated assets for 21-day expiration.',
+                  },
                 },
                 additionalProperties: false,
               },
@@ -1427,6 +1480,7 @@ export const openApiDocument = {
             required: ['deletedAssetIds', 'missingAssetIds'],
             properties: {
               deletedAssetIds: { type: 'array', items: { type: 'string' } },
+              retainedAssetIds: { type: 'array', items: { type: 'string' } },
               missingAssetIds: { type: 'array', items: { type: 'string' } },
             },
             additionalProperties: false,
@@ -2054,7 +2108,7 @@ export const openApiDocument = {
           '401': response('未认证', errorSchema),
           '404': response('项目或凭据不存在或无权访问', errorSchema),
           '409': response('幂等身份或 Skill 版本冲突', errorSchema),
-          '429': response('项目运行配额已满', errorSchema),
+          '429': response('API 请求频率超限', errorSchema),
           '503': response('暂时无法提交，可使用相同幂等键重试', errorSchema),
         },
       },
@@ -2155,7 +2209,7 @@ export const openApiDocument = {
           '400': response('模型、资源版本、归档、大小或显式能力限制不满足', errorSchema),
           '404': response('项目、资源版本或凭据不存在或无权访问', errorSchema),
           '409': response('幂等身份冲突或分组权限已变化', errorSchema),
-          '429': response('项目运行配额已满', errorSchema),
+          '429': response('API 请求频率超限', errorSchema),
         },
       },
     },
@@ -2381,6 +2435,12 @@ export const openApiDocument = {
                   modelAlias: { type: 'string', minLength: 1, maxLength: 160 },
                   credentialId: { type: 'string', format: 'uuid' },
                   idempotencyKey: { type: 'string', minLength: 1, maxLength: 200 },
+                  canvasRevision: {
+                    type: 'integer',
+                    minimum: 0,
+                    description:
+                      '指定生成所用画布修订，版本不符时在受理前返回 409 revision_conflict',
+                  },
                   parameters: { type: 'object', additionalProperties: true },
                   promptDocument: { $ref: '#/components/schemas/PromptDocument' },
                   recreateFromRunId: {
@@ -2413,6 +2473,7 @@ export const openApiDocument = {
             '幂等身份或执行快照冲突；完全相同的状态未知视频返回 IDENTICAL_UNKNOWN_SUBMISSION_CONFIRMATION_REQUIRED',
             errorSchema,
           ),
+          '429': response('API 请求频率超限', errorSchema),
         },
       },
     },
@@ -2560,50 +2621,6 @@ export const openApiDocument = {
             envelope('record', runRequestPromptRecordSchema),
           ),
           '404': response('Not found', errorSchema),
-        },
-      },
-    },
-    '/v1/admin/generation-concurrency': {
-      get: {
-        tags: ['settings'],
-        description:
-          '仅有状态管理员会话可读取已保存的队列全局 Run 并发；普通用户和静态服务令牌无权访问。首次未初始化或配置丢失返回 503 generation_concurrency_unconfigured，不写入或假称已保存默认值。',
-        responses: {
-          '200': response(
-            '当前全局并发',
-            envelope('settings', generationConcurrencySettingsSchema),
-          ),
-          '401': response('需要有效会话', errorSchema),
-          '403': response('仅管理员可以访问', errorSchema),
-          '503': response('生成队列配置不可用', errorSchema),
-        },
-      },
-      patch: {
-        tags: ['settings'],
-        description:
-          '管理员确认后持久保存正安全整数，也可初始化或恢复缺失的配置；建议初始值 20 而非最大 20。Worker 在后续调度应用上限，满载时扩容需等待在途任务完成；调低不取消已运行任务。失败时先重新读取，不自动重试写入。',
-        requestBody: {
-          required: true,
-          content: {
-            'application/json': {
-              schema: {
-                type: 'object',
-                required: ['concurrency'],
-                additionalProperties: false,
-                properties: { concurrency: generationConcurrencySchema },
-              },
-            },
-          },
-        },
-        responses: {
-          '200': response(
-            '已持久保存的全局并发',
-            envelope('settings', generationConcurrencySettingsSchema),
-          ),
-          '400': response('必须是正安全整数且无额外字段', errorSchema),
-          '401': response('需要有效会话', errorSchema),
-          '403': response('仅管理员可以访问', errorSchema),
-          '503': response('无法确认配置写入，请重新读取', errorSchema),
         },
       },
     },

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { deflateSync } from 'node:zlib';
 import type { PrismaClient } from '@prisma/client';
 import type { ProviderJob, RunSnapshot } from '@multimodal-canvas/domain';
@@ -103,11 +104,12 @@ describe.each(['base64', 'url'] as const)('图片原始输出归档（%s）', (k
       } as unknown as PrismaClient;
       const put = vi.fn(async (_key: string, _content: Buffer, _mimeType?: string) => {});
       const metadataExtractor = {
-        extract: vi.fn(async (input: { content?: Buffer }) => {
-          if (!input.content) throw new Error('expected buffered image content');
+        extract: vi.fn(async (input: { content?: Buffer; filePath?: string }) => {
+          const content = input.filePath ? await readFile(input.filePath) : input.content;
+          if (!content) throw new Error('expected image content');
           return {
-            width: input.content.readUInt32BE(16),
-            height: input.content.readUInt32BE(20),
+            width: content.readUInt32BE(16),
+            height: content.readUInt32BE(20),
           };
         }),
       };
@@ -163,14 +165,15 @@ describe.each(['base64', 'url'] as const)('图片原始输出归档（%s）', (k
           providerJob,
           archiveInput: providerOutputToArchiveInput(execution.output, 'image'),
         });
-        const [contentKey, content] = put.mock.calls[index * 2]!;
-        expect(content).toEqual(original);
+        const uploads = put.mock.calls.slice(index * 2, index * 2 + 2);
+        const [contentKey, content] = uploads.find(([key]) => !key.endsWith('/thumbnail'))!;
+        expect(content.equals(original)).toBe(true);
         expect(archived).toMatchObject({
           contentUrl: `/v1/assets/${archived!.assetId}/versions/1/content`,
           sizeBytes: original.byteLength,
           sha256: createHash('sha256').update(original).digest('hex'),
         });
-        expect(put.mock.calls[index * 2 + 1]).toEqual([
+        expect(uploads).toContainEqual([
           `${contentKey}.derivatives/thumbnail`,
           thumbnail,
           'image/jpeg',

@@ -9,6 +9,7 @@ import { MemoryAuthStore } from './auth-store';
 import { MemoryProjectStore } from './projects';
 import { type ModelCatalogEntry } from './settings';
 import { MemoryRunService, createRunSnapshot } from './runs';
+import { type ProjectRunChangeCursor } from './run-persistence';
 import { MemoryWebhookEventStore } from './webhooks';
 import { TestAuthContext, issueTestSession } from './fixtures/auth-session';
 import { ExecutionError } from '@multimodal-canvas/execution';
@@ -233,6 +234,19 @@ describe('OpenAPI endpoint', () => {
       },
     });
     expect(response.json().paths['/v1/projects/{projectId}/runs']).toBeDefined();
+    expect(
+      response.json().paths['/v1/projects/{projectId}/canvas'].get.responses['200'].headers,
+    ).toMatchObject({
+      'x-canvas-body-limit-bytes': { schema: { type: 'integer', minimum: 1 } },
+      'X-Server-Time': expect.any(Object),
+    });
+    expect(
+      response.json().paths['/v1/nodes/{nodeId}/runs'].post.requestBody.content['application/json']
+        .schema.properties,
+    ).toMatchObject({
+      canvasRevision: { type: 'integer', minimum: 0 },
+      idempotencyKey: { type: 'string' },
+    });
     expect(response.json().paths['/v1/projects/{projectId}/models/defaults']).toBeDefined();
     expect(response.json().paths['/v1/settings/ai'].get.responses).toMatchObject({
       '200': expect.any(Object),
@@ -1223,6 +1237,7 @@ describe('project and canvas endpoints', () => {
       url: `/v1/projects/${project.id}/canvas`,
     });
     expect(initial.statusCode).toBe(200);
+    expect(Number(initial.headers['x-canvas-body-limit-bytes'])).toBeGreaterThan(0);
     expect(initial.json().canvas).toEqual({ revision: 0, nodes: [], edges: [] });
 
     const save = await app.inject({
@@ -2642,7 +2657,7 @@ describe('run endpoints', () => {
       });
       expect(publicLegacyFailure.json().run).toMatchObject({
         status: 'failed',
-        error: '提交状态未确认，请勿重复提交，稍后刷新查看（错误码：SUBMISSION_UNKNOWN）',
+        error: '原请求可能已经送达，禁止重复创建',
         errorCode: 'VIDEO_SUBMISSION_UNKNOWN',
       });
       const legacyIdentical = await recreateApp.inject({
@@ -3605,6 +3620,136 @@ describe('project event stream', () => {
       await streamApp.close();
     }
   });
+
+  it.each(['single', 'batch'])(
+    'pages same-millisecond changes, retries failed details and rereads tied status changes (%s)',
+    async (mode) => {
+      const runService = new MemoryRunService();
+      const streamApp = buildApp({ logger: false, runService });
+      const address = await streamApp.listen({ port: 0, host: '127.0.0.1' });
+      const controller = new AbortController();
+      try {
+        const created = await streamApp.inject({
+          method: 'POST',
+          url: '/v1/projects',
+          payload: { name: 'Same-millisecond SSE test' },
+        });
+        const projectId = created.json().project.id;
+        const snapshot = createRunSnapshot(
+          projectId,
+          {
+            revision: 0,
+            nodes: [
+              {
+                id: 'node',
+                type: 'text',
+                position: { x: 0, y: 0 },
+                data: { label: 'Generate text', mediaType: 'text', mode: 'generate' },
+              },
+            ],
+            edges: [],
+          },
+          'node',
+        );
+        const seed = await runService.create(snapshot);
+        const updatedAt = new Date(Date.now() + 10_000).toISOString();
+        const records = new Map(
+          Array.from({ length: 202 }, (_, index) => {
+            const id = `sse-run-${String(index).padStart(3, '0')}`;
+            return [
+              id,
+              {
+                ...seed,
+                id,
+                updatedAt,
+                status: index === 0 ? ('processing' as const) : ('succeeded' as const),
+              },
+            ];
+          }),
+        );
+        const firstId = 'sse-run-000';
+        const lastId = 'sse-run-201';
+        let failOnce = true;
+        const get = vi.spyOn(runService, 'get').mockImplementation(async (id) => {
+          if (id === lastId && failOnce) {
+            failOnce = false;
+            throw new Error('temporary run detail failure');
+          }
+          return records.get(id);
+        });
+        const list = vi.spyOn(runService, 'listByProject').mockResolvedValue([]);
+        const changes = vi.fn(
+          async (scope: string, since: Date, after?: ProjectRunChangeCursor) => {
+            if (scope !== projectId) return [];
+            return [...records.values()]
+              .filter((record) => {
+                const time = new Date(record.updatedAt);
+                return (
+                  time >= since &&
+                  (!after ||
+                    time > after.updatedAt ||
+                    (time.getTime() === after.updatedAt.getTime() && record.id > after.id))
+                );
+              })
+              .slice(0, 200);
+          },
+        );
+        Object.assign(runService, { listProjectRunChanges: changes });
+        const batches = vi.fn(async (scope: string, ids: readonly string[]) => {
+          if (scope !== projectId) throw new Error('wrong project for run detail batch');
+          return Promise.all(ids.map((id) => runService.get(id)));
+        });
+        if (mode === 'batch') Object.assign(runService, { getProjectRunChanges: batches });
+
+        const response = await fetch(`${address}/v1/projects/${projectId}/events`, {
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(3_500)]),
+        });
+        const reader = response.body!.getReader();
+        const decoder = new TextDecoder();
+        let stream = '';
+        const readUntil = async (marker: string) => {
+          while (!stream.includes(marker)) {
+            const chunk = await reader.read();
+            if (chunk.done) throw new Error('SSE stopped before ' + marker);
+            stream += decoder.decode(chunk.value, { stream: true });
+          }
+        };
+        await readUntil(`"id":"${lastId}"`);
+        expect(stream).toContain('event: error');
+        expect(stream).toContain('"id":"sse-run-200"');
+        expect(stream.split('"id":"sse-run-000"')).toHaveLength(2);
+        if (mode === 'batch') {
+          expect(batches.mock.calls[0]?.[1]).toEqual([...records.keys()].slice(0, 16));
+          expect(batches.mock.calls.every(([, ids]) => ids.length <= 16)).toBe(true);
+          expect(
+            batches.mock.calls.filter(([, ids]) => ids.includes(lastId)).length,
+          ).toBeGreaterThanOrEqual(2);
+        } else expect(batches).not.toHaveBeenCalled();
+        expect(changes).toHaveBeenCalledWith(projectId, expect.any(Date), {
+          id: 'sse-run-199',
+          updatedAt: new Date(updatedAt),
+        });
+        expect(list).toHaveBeenCalledExactlyOnceWith(projectId);
+        const first = records.get(firstId)!;
+        records.set(firstId, { ...first, status: 'succeeded' });
+        await readUntil(
+          `"id":"${firstId}","projectId":"${projectId}","targetNodeId":"node","status":"succeeded"`,
+        );
+        const nextId = 'sse-run-202';
+        const nextTime = new Date(Date.parse(updatedAt) + 1);
+        records.set(nextId, { ...first, id: nextId, updatedAt: nextTime.toISOString() });
+        await readUntil(`"id":"${nextId}"`);
+        get.mockClear();
+        await vi.waitFor(() => expect(changes).toHaveBeenCalledWith(projectId, nextTime));
+        expect(get).not.toHaveBeenCalledWith(firstId);
+        expect(get).not.toHaveBeenCalledWith(lastId);
+        await reader.cancel();
+      } finally {
+        controller.abort();
+        await streamApp.close();
+      }
+    },
+  );
 });
 
 describe('webhook and run idempotency boundaries', () => {

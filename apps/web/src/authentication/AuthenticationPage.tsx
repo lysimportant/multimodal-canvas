@@ -1,26 +1,54 @@
 import { Alert } from 'antd';
 import { Button } from '@multimodal-canvas/ui';
 import { ArrowLeft, ArrowRight, LoaderCircle, ShieldCheck } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import type { AuthUser } from '../auth-client';
 import { startNewApiLogin } from '../auth-client';
 import { AppLink, appPaths, navigateApp } from '../routing';
-import { readAuthReturnPath } from '../routing/auth-navigation';
+import {
+  consumeExplicitLogoutAutoRedirectPause,
+  readAuthReturnPath,
+} from '../routing/auth-navigation';
 import { API_BASE_URL, PUBLIC_API_CATALOG_URL } from '../workspace/contracts';
 import './authentication.css';
 
-/** New API 唯一登录页所需的当前会话。 */
+/** New API 唯一登录页所需的当前会话与自动跳转控制。 */
 export type AuthenticationPageProps = {
   authUser: AuthUser | null;
+  autoRedirectDisabled?: boolean;
 };
 
-/** 渲染唯一的 New API 登录入口并保留安全的站内返回目标。 */
-export function AuthenticationPage({ authUser }: AuthenticationPageProps) {
-  const [leaving, setLeaving] = useState(false);
+/** 渲染唯一的 New API 登录入口；无错误且非主动退出时自动跳转并保留安全的站内返回目标。 */
+export function AuthenticationPage({
+  authUser,
+  autoRedirectDisabled = false,
+}: AuthenticationPageProps) {
   const atHome = window.location.pathname === appPaths.home;
   const next = readAuthReturnPath();
-  const failure = new URLSearchParams(window.location.search).get('error');
+  const searchParams = new URLSearchParams(window.location.search);
+  const failure = searchParams.get('error');
+  const [pausedAfterLogout] = useState(
+    () => searchParams.get('logged_out') === '1' || consumeExplicitLogoutAutoRedirectPause(),
+  );
+  const shouldAutoRedirect = !authUser && !failure && !pausedAfterLogout && !autoRedirectDisabled;
+  const [leaving, setLeaving] = useState(shouldAutoRedirect);
+  const autoStartedRef = useRef(false);
+
+  useEffect(() => {
+    if (!shouldAutoRedirect || autoStartedRef.current) return;
+    autoStartedRef.current = true;
+    setLeaving(true);
+    startNewApiLogin(API_BASE_URL, next);
+  }, [next, shouldAutoRedirect]);
+
+  useEffect(() => {
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) setLeaving(false);
+    };
+    window.addEventListener('pageshow', handlePageShow);
+    return () => window.removeEventListener('pageshow', handlePageShow);
+  }, []);
 
   return (
     <div className={`auth-entry-page${leaving ? ' is-leaving' : ''}`}>
@@ -88,8 +116,13 @@ export function AuthenticationPage({ authUser }: AuthenticationPageProps) {
               className="mg-button is-primary"
               disabled={leaving}
               onClick={() => {
+                if (leaving) return;
                 setLeaving(true);
-                startNewApiLogin(API_BASE_URL, next);
+                startNewApiLogin(
+                  API_BASE_URL,
+                  next,
+                  pausedAfterLogout ? 'select_account' : undefined,
+                );
               }}
             >
               {leaving ? <LoaderCircle size={17} className="mg-spin" /> : <ArrowRight size={17} />}

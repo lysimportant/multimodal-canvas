@@ -60,13 +60,18 @@ export function preferredConnectionTargetRole(
 }
 
 /**
- * 按视频模式给出主体投放的首选角色。首尾帧有两个图片槽，返回 undefined 以便弹出选择。
+ * 按视频模式给出主体投放的首选角色。
+ * - `first_frame`：固定落入 `firstFrame`；
+ * - `first_last_frame`：按次序自动填入 `firstFrame` → `lastFrame`；
+ * - 旧节点无显式模式时返回 `firstFrame`（主流程由 `needsVideoImageRoleChoice` 弹出选择）。
  * @param sourceMediaType 上游媒体。
  * @param target 目标视频节点。
+ * @param edges 当前画布连线，用于判断 `firstFrame` 槽位是否已占用。
  */
 export function preferredVideoConnectionRole(
   sourceMediaType: MediaType,
-  target: Pick<AssetFlowNode, 'data'>,
+  target: Pick<AssetFlowNode, 'id' | 'data'>,
+  edges: readonly FlowEdge[] = [],
 ): PortRole | undefined {
   if (target.data.mediaType !== 'video' || target.data.mode === 'source') return undefined;
   const videoMode = target.data.videoMode;
@@ -77,7 +82,16 @@ export function preferredVideoConnectionRole(
   if (sourceMediaType === 'text') return 'prompt';
   if (videoMode === 'text_to_video') return undefined;
   if (videoMode === 'first_frame') return sourceMediaType === 'image' ? 'firstFrame' : undefined;
-  if (videoMode === 'first_last_frame') return undefined;
+  if (videoMode === 'first_last_frame') {
+    if (sourceMediaType !== 'image') return undefined;
+    const hasFirstEdge = edges.some(
+      (edge) => edge.target === target.id && edge.targetHandle === 'input:firstFrame',
+    );
+    const hasFirstRef = (target.data.resourceRefs ?? []).some(
+      (ref) => ref.attached && ref.role === 'firstFrame',
+    );
+    return hasFirstEdge || hasFirstRef ? 'lastFrame' : 'firstFrame';
+  }
   if (sourceMediaType === 'image') return 'referenceImage';
   if (sourceMediaType === 'video') return 'content';
   if (sourceMediaType === 'audio') return 'audioTrack';
@@ -115,6 +129,7 @@ function needsVideoImageRoleChoiceForNodes(
   if (source.data.mediaType !== 'image' || target.data.mediaType !== 'video') return false;
   if (target.data.mode === 'source') return false;
   if (!isVideoBodyDropHandle(connection.targetHandle)) return false;
+  if (target.data.videoMode === 'first_last_frame') return false;
   const roles = videoImageRolesForMode(target.data.videoMode);
   return roles.length > 1;
 }
@@ -144,11 +159,13 @@ export function videoImageRoleChoicesForMode(videoMode?: VideoMode): readonly Po
 export function resolveCanvasConnectionTargetHandle(
   connection: Connection,
   nodes: AssetFlowNode[],
+  edges: readonly FlowEdge[] = [],
 ): Connection | undefined {
   return resolveTargetHandle(
     connection,
     nodes.find((node) => node.id === connection.source),
     nodes.find((node) => node.id === connection.target),
+    edges,
   );
 }
 
@@ -156,6 +173,7 @@ function resolveTargetHandle(
   connection: Connection,
   source: AssetFlowNode | undefined,
   target: AssetFlowNode | undefined,
+  edges: readonly FlowEdge[] = [],
 ): Connection | undefined {
   if (!connection.source || !connection.target || connection.source === connection.target) {
     return undefined;
@@ -178,7 +196,7 @@ function resolveTargetHandle(
 
   const targetRoles = targetPortRolesForNode(target);
   const preferredRole =
-    preferredVideoConnectionRole(source.data.mediaType, target) ??
+    preferredVideoConnectionRole(source.data.mediaType, target, edges) ??
     preferredConnectionTargetRole(source.data.mediaType, target.data.mediaType);
   const role = [preferredRole, ...targetRoles].find(
     (candidate, index, candidates) =>
@@ -232,6 +250,7 @@ export function validateResolvedCanvasConnection(
     nodes.find((node) => node.id === connection.source),
     nodes.find((node) => node.id === connection.target),
     (source, target, handle) => validateConnectionGraph(edges, source, target, handle),
+    edges,
   );
 }
 
@@ -260,8 +279,9 @@ function validateResolvedConnection(
   source: AssetFlowNode | undefined,
   target: AssetFlowNode | undefined,
   validateGraph: ValidateConnectionGraph,
+  edges: readonly FlowEdge[] = [],
 ): { ok: true; connection: Connection } | { ok: false; reason: CanvasConnectionRejection } {
-  const resolved = resolveTargetHandle(connection, source, target);
+  const resolved = resolveTargetHandle(connection, source, target, edges);
   if (!resolved) return { ok: false, reason: 'invalid' };
   const validation = validateConnection(resolved, source, target, validateGraph);
   return validation.ok ? { ok: true, connection: resolved } : validation;
@@ -363,6 +383,7 @@ function resolvePreviewConnection(
   target: AssetFlowNode | undefined,
   hiddenNodeIds: ReadonlySet<string>,
   validateGraph: ValidateConnectionGraph,
+  edges: readonly FlowEdge[] = [],
 ): Connection | undefined {
   if (
     !source ||
@@ -383,7 +404,7 @@ function resolvePreviewConnection(
       }))
     : [connection];
   for (const candidate of candidates) {
-    const resolved = validateResolvedConnection(candidate, source, target, validateGraph);
+    const resolved = validateResolvedConnection(candidate, source, target, validateGraph, edges);
     if (resolved.ok) return resolved.connection;
   }
   return undefined;
@@ -402,6 +423,7 @@ export function resolveCanvasConnectionPreview(
     nodes.find((node) => node.id === connection.target),
     hiddenNodeIds,
     (source, target, handle) => validateConnectionGraph(edges, source, target, handle),
+    edges,
   );
 }
 
@@ -470,6 +492,7 @@ export function createCanvasConnectionPreviewSession() {
         graph ??= createIndexedConnectionGraph(edges);
         return graph(source, target, handle);
       },
+      edges,
     );
     results.set(key, result);
     return result;

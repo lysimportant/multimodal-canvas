@@ -251,9 +251,6 @@ const app = buildApp({
   chinaMediaMirror,
   resultMediaCache,
   runService,
-  ...(runService instanceof BullMqRunService
-    ? { generationConcurrencyStore: runService.generationConcurrency }
-    : {}),
   ...(runExecutor ? { runExecutor } : {}),
   settingsStore,
   ...(runPersistence ? { runPersistence } : {}),

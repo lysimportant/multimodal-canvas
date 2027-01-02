@@ -13,7 +13,7 @@ import { NewApiAccountClient, NewApiAccountError } from './newapi-account-client
 import { AUTH_SYNC_INTERVAL_MS, NewApiAccountService, authority } from './newapi-account-service';
 import { NewApiAccountSettings, newApiRequestUser } from './newapi-account-settings';
 import { NewApiAssistantInstructionStore } from './assistant-instruction-store';
-import { buildApp } from './fixtures/test-app';
+import { buildApp, type BuildAppOptions } from './fixtures/test-app';
 import { PrismaProjectStore } from './projects';
 import { createRunSnapshot, MemoryRunService } from './runs';
 import { MemoryBlobStore, PrismaAssetStore } from './assets';
@@ -259,10 +259,10 @@ describe.skipIf(!databaseUrl)('New API 本人身份与分组隔离', () => {
   }
 
   /** Cookie 路由使用与登录签发方相同的密钥和持久会话存储。 */
-  function buildSessionApp() {
+  function buildSessionApp(logger: BuildAppOptions['logger'] = false) {
     vi.stubEnv('API_JWT_SECRET', jwtSecret);
     return buildApp({
-      logger: false,
+      logger,
       newApiAccount: service,
       authService: auth,
       authStore,
@@ -1426,6 +1426,135 @@ describe.skipIf(!databaseUrl)('New API 本人身份与分组隔离', () => {
     expect(recreated.user.id).not.toBe(first.user.id);
     expect(recreated.user.email).toBe(renamed.user.email);
     expect(await projects.get(project.id, { ownerId: recreated.user.id })).toBeUndefined();
+  });
+
+  it('批量保存诊断区分历史标记清理和坐标变化，仅记录成功提交的计数', async () => {
+    const session = await login();
+    const store = new PrismaProjectStore(prisma);
+    const owner = { ownerId: session.user.id };
+    const project = await store.create({ name: 'Batch diagnostic' }, owner);
+    const nodes = Array.from({ length: 114 }, (_, i) => ({
+      id: `diagnostic-node-${i}`,
+      type: 'text' as const,
+      position: { x: i + 0.125, y: i * 0.37 },
+      ...(i % 2 ? { width: 311.25, height: 222 } : {}),
+      data: {
+        label: 'Synthetic label',
+        mediaType: 'text' as const,
+        mode: 'generate' as const,
+        prompt: 'synthetic private prompt',
+        parameters: { beta: 1, alpha: 2 },
+        ...(i < 61 ? { stale: true } : {}),
+      },
+    }));
+    await store.updateCanvas(project.id, { revision: 0, nodes, edges: [] }, owner);
+    const logs: string[] = [];
+    const app = buildSessionApp({ stream: { write: (line) => logs.push(line) } });
+    try {
+      const url = `/v1/projects/${project.id}/canvas`;
+      const headers = { cookie: `canvas_session=${session.accessToken}` };
+      const save = (path: string, payload: object) =>
+        app.inject({ method: 'PATCH', url: url + path, headers, payload });
+      const document = (await store.getCanvas(project.id, owner))!;
+      for (const node of document.nodes) {
+        delete node.data.stale;
+        node.data.parameters = { alpha: 2, beta: 1 };
+      }
+      expect((await save('', document)).statusCode).toBe(200);
+      expect((await save('', { ...document, revision: 2 })).statusCode).toBe(200);
+      const positions = nodes.slice(0, 2).map(({ id }) => ({ id, x: -101.625, y: 1 }));
+      const move = { revision: 3, positions };
+      expect((await save('/positions', move)).statusCode).toBe(200);
+      expect((await save('/positions', move)).statusCode).toBe(409);
+      const batches = logs.filter((line) => line.includes('canvas batch saved'));
+      expect(batches.map((line) => JSON.parse(line))).toEqual([
+        expect.objectContaining({
+          mode: 'full',
+          revision: 2,
+          nodeChanges: {
+            updated: 61,
+            moved: 0,
+            resized: 0,
+            removedStale: 61,
+            parametersPresenceChanged: 0,
+          },
+        }),
+        expect.objectContaining({ mode: 'positions', revision: 4, updatedCount: 2 }),
+      ]);
+      expect(batches.join('')).not.toMatch(
+        /diagnostic-node|Synthetic label|private prompt|-101\.625/,
+      );
+    } finally {
+      await app.close();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('千节点坐标保存跨批回滚，同一修订并发写入仅一个生效', async () => {
+    const session = await login();
+    const store = new PrismaProjectStore(prisma);
+    const owner = { ownerId: session.user.id };
+    const project = await store.create({ name: 'Position patch' }, owner);
+    const nodes = Array.from({ length: 1033 }, (_, i) => ({
+      id: `move-${i}`,
+      type: 'text' as const,
+      position: { x: i, y: i },
+      data: {
+        label: `Text ${i}`,
+        mediaType: 'text' as const,
+        mode: 'generate' as const,
+        prompt: 'p'.repeat(2048),
+      },
+    }));
+    await store.updateCanvas(project.id, { revision: 0, nodes, edges: [] }, owner);
+    const positions = nodes.map(({ id }, i) => ({ id, x: -i - 0.25, y: i + 0.5 }));
+    const app = buildSessionApp();
+    try {
+      const patch = (items: typeof positions, revision = 1) =>
+        app.inject({
+          method: 'PATCH',
+          url: `/v1/projects/${project.id}/canvas/positions`,
+          headers: { cookie: `canvas_session=${session.accessToken}` },
+          payload: { revision, positions: items },
+        });
+      const invalid = await patch([...positions, { id: 'absent', x: 1, y: 1 }]);
+      expect(invalid.statusCode).toBe(400);
+      expect(await store.getCanvasRevision(project.id, owner)).toBe(1);
+      expect(
+        await prisma.canvasNode.count({
+          where: { canvas: { projectId: project.id }, positionX: { lt: 0 } },
+        }),
+      ).toBe(0);
+      const competing = positions.map((p) => ({ ...p, y: p.y + 1 }));
+      const results = await Promise.all([patch(positions), patch(competing)]);
+      expect(results.map((r) => r.statusCode).sort()).toEqual([200, 409]);
+      expect(results.find((r) => r.statusCode === 409)!.json().revision).toBe(2);
+      const winning = results[0].statusCode === 200 ? positions : competing;
+      expect(results.find((r) => r.statusCode === 200)!.json()).toEqual({
+        revision: 2,
+        updatedCount: nodes.length,
+      });
+      const saved = await store.getCanvas(project.id, owner);
+      const byId = new Map(saved!.nodes.map((node) => [node.id, node]));
+      expect(saved!.revision).toBe(2);
+      expect(
+        winning.every(({ id, x, y }) => {
+          const node = byId.get(id);
+          return (
+            node?.position.x === x &&
+            node.position.y === y &&
+            node.data.prompt === nodes[0]!.data.prompt
+          );
+        }),
+      ).toBe(true);
+      expect((await patch([{ ...winning[0]!, x: 42 }], 2)).json()).toEqual({
+        revision: 3,
+        updatedCount: 1,
+      });
+    } finally {
+      await app.close();
+      vi.unstubAllEnvs();
+    }
   });
 
   it('持久化回读保留显式视频模式、完成动作与首帧，上游判定缺尾帧的请求', async () => {

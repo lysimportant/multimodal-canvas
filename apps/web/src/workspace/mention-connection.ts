@@ -76,5 +76,7 @@ export function connectSelectedMention(
   }
   if (edges.some((edge) => edge.source === sourceId && edge.target === target.id))
     throw new Error('该来源已连接其他版本，请先确认原连线');
-  return addNodeResourceReference(nextNodes, edges, assets, target.id, sourceId);
+  return addNodeResourceReference(nextNodes, edges, assets, target.id, sourceId, {
+    autoFillVideoFrames: false,
+  });
 }

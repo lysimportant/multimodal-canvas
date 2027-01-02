@@ -157,6 +157,19 @@ export class FfmpegMediaDerivativeGenerator implements MediaDerivativeGenerator 
   async generate(input: MediaProbeInput): Promise<MediaDerivative[]> {
     if (input.mediaType === 'text') return [];
     return withMediaSource<MediaDerivative[]>(input, 'derivatives', async (sourcePath) => {
+      const filterThreads =
+        input.mediaType === 'audio' ? '-filter_complex_threads' : '-filter_threads';
+      const commonArgs = [
+        '-v',
+        'error',
+        '-nostdin',
+        filterThreads,
+        '1',
+        '-protocol_whitelist',
+        'file,pipe',
+      ];
+      const inputArgs = ['-threads', '1', '-i', sourcePath];
+      const outputArgs = ['-frames:v', '1', '-threads', '1'];
       if (input.mediaType === 'image') {
         return [
           {
@@ -165,18 +178,12 @@ export class FfmpegMediaDerivativeGenerator implements MediaDerivativeGenerator 
             content: await this.runner(
               this.binary,
               [
-                '-v',
-                'error',
-                '-nostdin',
-                '-protocol_whitelist',
-                'file,pipe',
-                '-i',
-                sourcePath,
+                ...commonArgs,
+                ...inputArgs,
                 '-vf',
                 // 长边不超过 640 像素；按源宽高同比缩小，禁止放大短图或拉长竖图。
                 "scale=w='max(1,trunc(iw*min(1,640/max(iw,ih))))':h='max(1,trunc(ih*min(1,640/max(iw,ih))))'",
-                '-frames:v',
-                '1',
+                ...outputArgs,
                 '-f',
                 'mjpeg',
                 'pipe:1',
@@ -194,19 +201,13 @@ export class FfmpegMediaDerivativeGenerator implements MediaDerivativeGenerator 
             content: await this.runner(
               this.binary,
               [
-                '-v',
-                'error',
-                '-nostdin',
-                '-protocol_whitelist',
-                'file,pipe',
+                ...commonArgs,
                 '-ss',
                 '0',
-                '-i',
-                sourcePath,
+                ...inputArgs,
                 '-vf',
                 'scale=640:-2',
-                '-frames:v',
-                '1',
+                ...outputArgs,
                 '-f',
                 'mjpeg',
                 'pipe:1',
@@ -224,17 +225,11 @@ export class FfmpegMediaDerivativeGenerator implements MediaDerivativeGenerator 
             content: await this.runner(
               this.binary,
               [
-                '-v',
-                'error',
-                '-nostdin',
-                '-protocol_whitelist',
-                'file,pipe',
-                '-i',
-                sourcePath,
+                ...commonArgs,
+                ...inputArgs,
                 '-filter_complex',
                 'aformat=channel_layouts=mono,showwavespic=s=640x160:colors=4f8f8b',
-                '-frames:v',
-                '1',
+                ...outputArgs,
                 '-c:v',
                 'png',
                 '-f',

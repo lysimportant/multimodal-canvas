@@ -3,10 +3,17 @@ import { renderPromptDocument, type Asset, type PromptDocument } from '@multimod
 import type { AssetFlowNode, FlowEdge } from '../canvas-utils';
 import {
   addNodeResourceReference,
+  applyVideoFrameConnectionChanges,
   attachUploadedNodeResource,
+  clearNodeVideoFrameResource,
   disconnectCanvasEdges,
+  promoteNodeVideoFrameResources,
   removeNodeResourceReference,
   reorderNodeResources,
+  resolveNextVideoFrameRole,
+  resolveUploadedVideoFrameRole,
+  setNodeVideoFrameResource,
+  swapNodeVideoFrameResources,
 } from './node-resource-actions';
 import {
   collectConnectedPromptAssets,
@@ -642,7 +649,7 @@ describe('addNodeResourceReference', () => {
     expect(next.edges[0].targetHandle).toBe('input:referenceImage');
   });
 
-  it('不为新参考资源静默删除或改变已有首尾帧角色', () => {
+  it('首尾帧模式下添加资料按次引入首帧和尾帧，不产生槽外占位', () => {
     const video = target();
     video.data.videoMode = 'first_last_frame';
     const edge: FlowEdge = {
@@ -660,13 +667,9 @@ describe('addNodeResourceReference', () => {
       'b',
     );
     expect(result.edges[0]).toEqual(edge);
-    expect(result.edges[1]).toMatchObject({ source: 'b', targetHandle: 'input:referenceImage' });
+    expect(result.edges[1]).toMatchObject({ source: 'b', targetHandle: 'input:lastFrame' });
     expect(result.nodes[2].data.videoMode).toBe('first_last_frame');
-    expect(result.nodes[2].data.resourceRefs).toEqual([
-      expect.objectContaining({ assetId: 'a', assetVersion: 1 }),
-      expect.objectContaining({ assetId: 'b', assetVersion: 1, attached: true }),
-    ]);
-    expect(result.nodes[2].data.resourceRefs?.[0].attached).toBeUndefined();
+    expect(result.nodes[2].data.resourceRefs ?? []).toEqual([]);
     expect(edge.targetHandle).toBe('input:firstFrame');
     expect(video.data.videoMode).toBe('first_last_frame');
   });
@@ -1700,5 +1703,500 @@ describe('disconnectCanvasEdges', () => {
     expect(result.nodes[1].data.promptDocument?.blocks).toEqual([
       { type: 'text', text: '旧连线图 与 独立上传图' },
     ]);
+  });
+});
+
+describe('video frame resource slots', () => {
+  const frameImgA: Asset = {
+    id: 'img-a',
+    name: '首帧图.png',
+    mediaType: 'image',
+    mimeType: 'image/png',
+    sizeBytes: 100,
+    status: 'ready',
+    tags: [],
+    latestVersion: 2,
+    contentUrl: '/v1/assets/img-a/versions/2/content',
+  };
+  const frameImgB: Asset = {
+    id: 'img-b',
+    name: '尾帧图.png',
+    mediaType: 'image',
+    mimeType: 'image/png',
+    sizeBytes: 120,
+    status: 'ready',
+    tags: [],
+    latestVersion: 1,
+    contentUrl: '/v1/assets/img-b/versions/1/content',
+  };
+  const videoAsset: Asset = {
+    id: 'vid-1',
+    name: '视频.mp4',
+    mediaType: 'video',
+    mimeType: 'video/mp4',
+    sizeBytes: 500,
+    status: 'ready',
+    tags: [],
+    latestVersion: 1,
+    contentUrl: '/v1/assets/vid-1/versions/1/content',
+  };
+
+  function frameVideoNode(videoMode: 'first_frame' | 'first_last_frame' = 'first_last_frame') {
+    const video = target();
+    video.data.videoMode = videoMode;
+    return video;
+  }
+
+  it('sets firstFrame and lastFrame, allows reusing same image version, and rejects non-images', () => {
+    const video = frameVideoNode();
+    expect(() =>
+      setNodeVideoFrameResource([video], [], [videoAsset], video.id, 'firstFrame', videoAsset),
+    ).toThrow('仅支持图片素材');
+
+    const withFirst = setNodeVideoFrameResource(
+      [video],
+      [],
+      [frameImgA],
+      video.id,
+      'firstFrame',
+      frameImgA,
+    );
+    expect(withFirst.changed).toBe(true);
+    expect(withFirst.nodes[0].data.resourceRefs).toMatchObject([
+      { assetId: 'img-a', assetVersion: 2, attached: true, role: 'firstFrame' },
+    ]);
+
+    const withSameBoth = setNodeVideoFrameResource(
+      withFirst.nodes,
+      withFirst.edges,
+      [frameImgA],
+      video.id,
+      'lastFrame',
+      frameImgA,
+    );
+    expect(withSameBoth.changed).toBe(true);
+    expect(withSameBoth.nodes[0].data.resourceRefs).toMatchObject([
+      { assetId: 'img-a', assetVersion: 2, attached: true, role: 'firstFrame' },
+      { assetId: 'img-a', assetVersion: 2, attached: true, role: 'lastFrame' },
+    ]);
+  });
+
+  it('replaces an existing firstFrame canvas edge when setting a new uploaded image', () => {
+    const src = source('src-first', 'edge-img', 1);
+    const video = frameVideoNode();
+    const edges: FlowEdge[] = [
+      {
+        id: 'edge-first',
+        source: src.id,
+        target: video.id,
+        sourceHandle: 'output:image',
+        targetHandle: 'input:firstFrame',
+      },
+    ];
+    const replaced = setNodeVideoFrameResource(
+      [src, video],
+      edges,
+      [frameImgA],
+      video.id,
+      'firstFrame',
+      frameImgA,
+    );
+    expect(replaced.changed).toBe(true);
+    expect(replaced.edges).toHaveLength(0);
+    expect(replaced.nodes[1].data.resourceRefs).toMatchObject([
+      { assetId: 'img-a', assetVersion: 2, attached: true, role: 'firstFrame' },
+    ]);
+  });
+
+  it('auto-connects canvas image nodes when picking them for frame slots and replaces old frame edge', () => {
+    const srcA = source('src-a', frameImgA.id, frameImgA.latestVersion);
+    const srcB = source('src-b', frameImgB.id, frameImgB.latestVersion);
+    const video = frameVideoNode();
+    const withFirst = setNodeVideoFrameResource(
+      [srcA, srcB, video],
+      [],
+      [frameImgA, frameImgB],
+      video.id,
+      'firstFrame',
+      frameImgA,
+    );
+    expect(withFirst.changed).toBe(true);
+    expect(withFirst.edges).toMatchObject([
+      {
+        source: srcA.id,
+        target: video.id,
+        sourceHandle: 'output:image',
+        targetHandle: 'input:firstFrame',
+      },
+    ]);
+    expect(withFirst.nodes[2].data.resourceRefs).toEqual([]);
+
+    const withLast = setNodeVideoFrameResource(
+      withFirst.nodes,
+      withFirst.edges,
+      [frameImgA, frameImgB],
+      video.id,
+      'lastFrame',
+      frameImgB,
+    );
+    expect(withLast.changed).toBe(true);
+    expect(withLast.edges).toMatchObject([
+      { source: srcA.id, target: video.id, targetHandle: 'input:firstFrame' },
+      { source: srcB.id, target: video.id, targetHandle: 'input:lastFrame' },
+    ]);
+    expect(withLast.nodes[2].data.resourceRefs).toEqual([]);
+
+    const replacedFirst = setNodeVideoFrameResource(
+      withLast.nodes,
+      withLast.edges,
+      [frameImgA, frameImgB],
+      video.id,
+      'firstFrame',
+      frameImgB,
+    );
+    expect(replacedFirst.changed).toBe(true);
+    expect(replacedFirst.edges).toMatchObject([
+      { source: srcB.id, target: video.id, targetHandle: 'input:lastFrame' },
+      { source: srcB.id, target: video.id, targetHandle: 'input:firstFrame' },
+    ]);
+    expect(replacedFirst.nodes[2].data.resourceRefs).toEqual([]);
+  });
+
+  it('clears attached ref or canvas edge without touching the other frame', () => {
+    const srcLast = source('src-last', 'edge-last', 1);
+    const video = frameVideoNode();
+    const withFirst = setNodeVideoFrameResource(
+      [srcLast, video],
+      [
+        {
+          id: 'edge-last',
+          source: srcLast.id,
+          target: video.id,
+          sourceHandle: 'output:image',
+          targetHandle: 'input:lastFrame',
+        },
+      ],
+      [frameImgA],
+      video.id,
+      'firstFrame',
+      frameImgA,
+    );
+
+    const clearedFirst = clearNodeVideoFrameResource(
+      withFirst.nodes,
+      withFirst.edges,
+      [frameImgA],
+      video.id,
+      'firstFrame',
+    );
+    expect(clearedFirst.changed).toBe(true);
+    expect(clearedFirst.nodes[1].data.resourceRefs).toEqual([]);
+    expect(clearedFirst.edges).toHaveLength(1);
+    expect(clearedFirst.edges[0].targetHandle).toBe('input:lastFrame');
+
+    const clearedLast = clearNodeVideoFrameResource(
+      clearedFirst.nodes,
+      clearedFirst.edges,
+      [frameImgA],
+      video.id,
+      'lastFrame',
+    );
+    expect(clearedLast.changed).toBe(true);
+    expect(clearedLast.edges).toHaveLength(0);
+  });
+
+  it('swaps attached refs, mixed edge + ref, and single frame slots', () => {
+    const video = frameVideoNode();
+    const firstOnly = setNodeVideoFrameResource(
+      [video],
+      [],
+      [frameImgA],
+      video.id,
+      'firstFrame',
+      frameImgA,
+    );
+    const movedToLast = swapNodeVideoFrameResources(firstOnly.nodes, firstOnly.edges, [], video.id);
+    expect(movedToLast.changed).toBe(true);
+    expect(movedToLast.nodes[0].data.resourceRefs).toMatchObject([
+      { assetId: 'img-a', assetVersion: 2, role: 'lastFrame' },
+    ]);
+
+    const srcEdge = source('src-edge', 'edge-img', 1);
+    const mixed = swapNodeVideoFrameResources(
+      [srcEdge, movedToLast.nodes[0]],
+      [
+        {
+          id: 'edge-first',
+          source: srcEdge.id,
+          target: video.id,
+          sourceHandle: 'output:image',
+          targetHandle: 'input:firstFrame',
+        },
+      ],
+      [frameImgA],
+      video.id,
+    );
+    expect(mixed.changed).toBe(true);
+    expect(mixed.edges[0].targetHandle).toBe('input:lastFrame');
+    expect(mixed.nodes[1].data.resourceRefs).toMatchObject([
+      { assetId: 'img-a', assetVersion: 2, role: 'firstFrame' },
+    ]);
+
+    const withBoth = setNodeVideoFrameResource(
+      firstOnly.nodes,
+      firstOnly.edges,
+      [frameImgA, frameImgB],
+      video.id,
+      'lastFrame',
+      frameImgB,
+    );
+    const swappedBoth = swapNodeVideoFrameResources(withBoth.nodes, withBoth.edges, [], video.id);
+    expect(swappedBoth.nodes[0].data.resourceRefs).toMatchObject([
+      { assetId: 'img-b', assetVersion: 1, role: 'firstFrame' },
+      { assetId: 'img-a', assetVersion: 2, role: 'lastFrame' },
+    ]);
+  });
+
+  it('resolves the next video frame slot based on videoMode and existing firstFrame bindings', () => {
+    const firstOnly = frameVideoNode('first_frame');
+    expect(resolveNextVideoFrameRole(firstOnly, [])).toBe('firstFrame');
+
+    const bothEmpty = frameVideoNode('first_last_frame');
+    expect(resolveNextVideoFrameRole(bothEmpty, [])).toBe('firstFrame');
+
+    const withFirstRef = setNodeVideoFrameResource(
+      [bothEmpty],
+      [],
+      [frameImgA],
+      bothEmpty.id,
+      'firstFrame',
+      frameImgA,
+    ).nodes[0];
+    expect(resolveNextVideoFrameRole(withFirstRef, [])).toBe('lastFrame');
+
+    expect(
+      resolveNextVideoFrameRole(bothEmpty, [
+        {
+          id: 'edge-first',
+          source: 'src-a',
+          target: bothEmpty.id,
+          sourceHandle: 'output:image',
+          targetHandle: 'input:firstFrame',
+        },
+      ]),
+    ).toBe('lastFrame');
+
+    const omni = target();
+    expect(resolveNextVideoFrameRole(omni, [])).toBeUndefined();
+  });
+
+  it('first_frame 模式添加资料直接写入并替换首帧槽位，不生成 referenceImage 边', () => {
+    const video = frameVideoNode('first_frame');
+    const first = addNodeResourceReference(
+      [source('a'), source('b'), video],
+      [],
+      assets,
+      video.id,
+      'a',
+    );
+    expect(first.edges).toHaveLength(1);
+    expect(first.edges[0]).toMatchObject({ source: 'a', targetHandle: 'input:firstFrame' });
+    expect(first.nodes[2].data.resourceRefs ?? []).toEqual([]);
+
+    const replaced = addNodeResourceReference(first.nodes, first.edges, assets, video.id, 'b');
+    expect(replaced.edges).toHaveLength(1);
+    expect(replaced.edges[0]).toMatchObject({ source: 'b', targetHandle: 'input:firstFrame' });
+    expect(replaced.nodes[2].data.resourceRefs ?? []).toEqual([]);
+  });
+
+  it('普通上传只选择空帧位，按固定版本识别已存在的帧', () => {
+    const video = frameVideoNode();
+    const firstSource = source('src-a', frameImgA.id, frameImgA.latestVersion);
+    const catalog = [frameImgA, frameImgB];
+    const first = setNodeVideoFrameResource(
+      [firstSource, video],
+      [],
+      catalog,
+      video.id,
+      'firstFrame',
+      frameImgA,
+    );
+    const current = first.nodes[1];
+    const resolve = (asset: Asset) =>
+      resolveUploadedVideoFrameRole(current, first.nodes, first.edges, catalog, asset);
+    expect(resolve(frameImgA)).toBeUndefined();
+    expect(resolve({ ...frameImgA, latestVersion: 3 })).toBe('lastFrame');
+    expect(resolve(frameImgB)).toBe('lastFrame');
+    const both = setNodeVideoFrameResource(
+      first.nodes,
+      first.edges,
+      catalog,
+      video.id,
+      'lastFrame',
+      frameImgB,
+    );
+    const filled = both.nodes[1];
+    expect(
+      resolveUploadedVideoFrameRole(filled, both.nodes, both.edges, catalog, frameImgA),
+    ).toBeUndefined();
+    expect(
+      resolveUploadedVideoFrameRole(filled, both.nodes, both.edges, catalog, frameImgB),
+    ).toBeUndefined();
+    expect(
+      resolveUploadedVideoFrameRole(filled, both.nodes, both.edges, catalog, {
+        ...frameImgA,
+        latestVersion: 3,
+      }),
+    ).toBeUndefined();
+    const lastOnly = clearNodeVideoFrameResource(
+      both.nodes,
+      both.edges,
+      catalog,
+      video.id,
+      'firstFrame',
+    );
+    expect(
+      resolveUploadedVideoFrameRole(
+        lastOnly.nodes[1],
+        lastOnly.nodes,
+        lastOnly.edges,
+        catalog,
+        frameImgA,
+      ),
+    ).toBe('firstFrame');
+  });
+
+  it('first_last_frame 模式按次序填充首帧、尾帧，再次添加替换尾帧', () => {
+    const video = frameVideoNode('first_last_frame');
+    const nodes = [source('a'), source('b'), source('c'), video];
+    const step1 = addNodeResourceReference(nodes, [], assets, video.id, 'a');
+    expect(step1.edges.map((edge) => [edge.source, edge.targetHandle])).toEqual([
+      ['a', 'input:firstFrame'],
+    ]);
+    const step2 = addNodeResourceReference(step1.nodes, step1.edges, assets, video.id, 'b');
+    expect(step2.edges.map((edge) => [edge.source, edge.targetHandle])).toEqual([
+      ['a', 'input:firstFrame'],
+      ['b', 'input:lastFrame'],
+    ]);
+    const step3 = addNodeResourceReference(step2.nodes, step2.edges, assets, video.id, 'c');
+    expect(step3.edges.map((edge) => [edge.source, edge.targetHandle])).toEqual([
+      ['a', 'input:firstFrame'],
+      ['c', 'input:lastFrame'],
+    ]);
+  });
+
+  it('promoteNodeVideoFrameResources 将现有参考图与附加图按次序移入帧槽位并保留文本连线', () => {
+    const textSource: AssetFlowNode = {
+      id: 'txt',
+      type: 'text',
+      position: { x: 0, y: 0 },
+      data: { label: '提示词', mediaType: 'text', mode: 'source', prompt: '画面描述' },
+    };
+    const video = frameVideoNode('first_last_frame');
+    video.data.resourceRefs = [
+      {
+        id: 'reference:uploaded:extra:1',
+        assetId: 'img-a',
+        assetVersion: 1,
+        mediaType: 'image',
+        name: '附加首图',
+        attached: true,
+      },
+      {
+        id: 'reference:uploaded:extra2:1',
+        assetId: 'img-b',
+        assetVersion: 1,
+        mediaType: 'image',
+        name: '附加次图',
+        attached: true,
+      },
+    ];
+    const edges: FlowEdge[] = [
+      {
+        id: 'prompt-edge',
+        source: 'txt',
+        target: video.id,
+        sourceHandle: 'output:text',
+        targetHandle: 'input:prompt',
+      },
+      {
+        id: 'ref-edge',
+        source: 'a',
+        target: video.id,
+        sourceHandle: 'output:image',
+        targetHandle: 'input:referenceImage',
+      },
+    ];
+    const promoted = promoteNodeVideoFrameResources(
+      [textSource, source('a'), video],
+      edges,
+      [...assets, frameImgA, frameImgB],
+      video.id,
+      'first_last_frame',
+    );
+    expect(promoted.changed).toBe(true);
+    expect(promoted.edges.map((edge) => [edge.source, edge.targetHandle])).toEqual([
+      ['txt', 'input:prompt'],
+      ['a', 'input:firstFrame'],
+    ]);
+    expect(promoted.nodes[2].data.resourceRefs).toMatchObject([
+      { assetId: 'img-a', assetVersion: 1, role: 'lastFrame', attached: true },
+    ]);
+
+    const firstOnly = promoteNodeVideoFrameResources(
+      promoted.nodes,
+      promoted.edges,
+      [...assets, frameImgA, frameImgB],
+      video.id,
+      'first_frame',
+    );
+    expect(firstOnly.edges.map((edge) => [edge.source, edge.targetHandle])).toEqual([
+      ['txt', 'input:prompt'],
+      ['a', 'input:firstFrame'],
+    ]);
+    expect(firstOnly.nodes[2].data.resourceRefs).toEqual([]);
+  });
+
+  it('applyVideoFrameConnectionChanges 替换同槽位旧连线与旧独立帧', () => {
+    const video = frameVideoNode('first_frame');
+    const withUploaded = setNodeVideoFrameResource(
+      [source('a'), source('b'), video],
+      [],
+      [frameImgA],
+      video.id,
+      'firstFrame',
+      frameImgA,
+    );
+    const addedFirst: FlowEdge = {
+      id: 'new-first',
+      source: 'a',
+      target: video.id,
+      sourceHandle: 'output:image',
+      targetHandle: 'input:firstFrame',
+    };
+    const step1 = applyVideoFrameConnectionChanges(
+      withUploaded.nodes,
+      withUploaded.edges,
+      [...assets, frameImgA],
+      [addedFirst],
+    );
+    expect(step1.nodesChanged).toBe(true);
+    expect(step1.edges).toEqual([addedFirst]);
+    expect(step1.nodes[2].data.resourceRefs).toEqual([]);
+
+    const addedReplacement: FlowEdge = {
+      id: 'replace-first',
+      source: 'b',
+      target: video.id,
+      sourceHandle: 'output:image',
+      targetHandle: 'input:firstFrame',
+    };
+    const step2 = applyVideoFrameConnectionChanges(
+      step1.nodes,
+      step1.edges,
+      [...assets, frameImgA],
+      [addedReplacement],
+    );
+    expect(step2.edges).toEqual([addedReplacement]);
   });
 });

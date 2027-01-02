@@ -472,4 +472,61 @@ describe('项目与个人资源的前置权限分页', () => {
       await app.close();
     }
   });
+
+  it('withAssetOwnershipPolicy 批量元数据与版本查询合并项目归属读取并拒绝冲突 owner', async () => {
+    const ownerA = 'owner-a';
+    const ownerB = 'owner-b';
+    const projects = new MemoryProjectStore();
+    const projectA = await projects.create({ name: '批量鉴权项目' }, { ownerId: ownerA });
+    const projectReads = vi.spyOn(projects, 'get');
+    const rowOwned = queryRow(0, { projectId: projectA.id, ownerId: ownerA, versions: [] });
+    const rowLegacy = queryRow(1, { projectId: projectA.id, ownerId: null, versions: [] });
+    const rowConflict = queryRow(2, { projectId: projectA.id, ownerId: ownerB, versions: [] });
+    const rowPersonal = queryRow(3, { projectId: null, ownerId: ownerA, versions: [] });
+    const db = queryPrisma(
+      [rowOwned, rowLegacy, rowConflict, rowPersonal],
+      {},
+      new Map([[projectA.id, ownerA]]),
+    );
+    const prisma = {
+      ...db,
+      assetVersion: {
+        groupBy: vi.fn(async ({ where }: { where: { assetId: { in: string[] } } }) =>
+          where.assetId.in.map((assetId) => ({ assetId, _max: { version: 1 } })),
+        ),
+        findMany: vi.fn(async ({ where }: { where: { assetId: { in: string[] } } }) =>
+          where.assetId.in.map((assetId, idx) => ({
+            id: `ver-${idx}`,
+            assetId,
+            version: 1,
+            sizeBytes: 10n,
+            sha256: 'abc',
+            contentKey: `key/${assetId}`,
+            metadata: null,
+            createdAt: new Date(),
+          })),
+        ),
+      },
+    };
+    const raw = new PrismaAssetStore(prisma as never);
+    const getOwnershipManySpy = vi.spyOn(raw, 'getOwnershipMany');
+    const assets = withAssetOwnershipPolicy(raw, projects);
+
+    const meta = await assets.getMetadataMany!(
+      [rowOwned.id, rowLegacy.id, rowConflict.id, rowPersonal.id, 'not-a-uuid'],
+      { ownerId: ownerA },
+    );
+    expect([...meta.keys()].sort()).toEqual([rowOwned.id, rowLegacy.id, rowPersonal.id].sort());
+    expect(getOwnershipManySpy).toHaveBeenCalledTimes(1);
+    expect(projectReads).toHaveBeenCalledTimes(1);
+
+    projectReads.mockClear();
+    const versions = await assets.listVersionsMany!(
+      [rowOwned.id, rowLegacy.id, rowConflict.id, rowPersonal.id],
+      { ownerId: ownerA },
+    );
+    expect([...versions.keys()].sort()).toEqual([rowOwned.id, rowLegacy.id, rowPersonal.id].sort());
+    expect(versions.get(rowLegacy.id)).toHaveLength(1);
+    expect(projectReads).toHaveBeenCalledTimes(1);
+  });
 });

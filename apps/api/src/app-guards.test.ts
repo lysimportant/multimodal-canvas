@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 
 import { buildApp } from './fixtures/test-app';
 import { MemoryAssetStore } from './assets';
@@ -438,13 +438,132 @@ describe('API CORS and rate limit guards', () => {
   });
 });
 
-describe('project run concurrency guard', () => {
-  it('rejects a new run while the project has the configured number of active runs', async () => {
+describe('project run submission', () => {
+  it('混合上传、分段下载和批量生成时，另一画布可保存，同修订的两个标签页只有一个写入成功', async () => {
+    const runService = new MemoryRunService({ stepDelayMs: 60_000 });
+    const assetStore = new MemoryAssetStore();
+    const app = buildApp({ logger: false, runService, assetStore });
+    try {
+      const create = async (name: string) => {
+        const response = await app.inject({
+          method: 'POST',
+          url: '/v1/projects',
+          payload: { name },
+        });
+        return response.json().project.id as string;
+      };
+      const [busy, editing] = await Promise.all([create('busy'), create('editing')]);
+      const save = (projectId: string, x: number) =>
+        app.inject({
+          method: 'PATCH',
+          url: `/v1/projects/${projectId}/canvas`,
+          payload: {
+            revision: 0,
+            nodes: [
+              {
+                id: 'target',
+                type: 'text',
+                position: { x, y: 0 },
+                data: { label: 'Synthetic', mediaType: 'text', mode: 'generate' },
+              },
+            ],
+            edges: [],
+          },
+        });
+      expect((await save(busy, 0)).statusCode).toBe(200);
+      const content = Buffer.from('abcdefgh'.repeat(128 * 1024));
+      const source = await assetStore.create({
+        name: 'source.txt',
+        mediaType: 'text',
+        mimeType: 'text/plain',
+        projectId: busy,
+        content,
+      });
+      const uploads = await Promise.all(
+        [0, 1, 2, 3].map(async (index) => {
+          const data = Buffer.alloc(1024 * 1024, 65 + index);
+          const meta = {
+            name: `upload-${index}.txt`,
+            mimeType: 'text/plain',
+            sizeBytes: data.length,
+            sha256: createHash('sha256').update(data).digest('hex'),
+          };
+          const init = await app.inject({
+            method: 'POST',
+            url: '/v1/assets/uploads/init',
+            payload: meta,
+          });
+          expect(init.statusCode).toBe(201);
+          const session = init.json<{ uploadId: string; uploadUrl: string; completeUrl: string }>();
+          return { data, meta, ...session };
+        }),
+      );
+      const [writes, downloads, runs, saves] = await Promise.all([
+        Promise.all(
+          uploads.map(async ({ data, meta, uploadId, uploadUrl, completeUrl }) => {
+            const put = await app.inject({
+              method: 'PUT',
+              url: uploadUrl,
+              headers: { 'content-type': 'application/octet-stream' },
+              payload: data,
+            });
+            expect(put.statusCode).toBe(204);
+            const done = await app.inject({
+              method: 'POST',
+              url: completeUrl,
+              payload: { ...meta, uploadId, projectId: busy },
+            });
+            expect(done.statusCode).toBe(201);
+            expect(done.json().asset.sha256).toBe(meta.sha256);
+            return done.json().asset.id;
+          }),
+        ),
+        Promise.all(
+          Array.from({ length: 16 }, (_, i) =>
+            app.inject({
+              method: 'GET',
+              url: `/v1/assets/${source.id}/versions/1/content`,
+              headers: { range: `bytes=${i}-${i + 4095}` },
+            }),
+          ),
+        ),
+        Promise.all(
+          Array.from({ length: 32 }, (_, i) =>
+            app.inject({
+              method: 'POST',
+              url: '/v1/nodes/target/runs',
+              payload: { projectId: busy, canvasRevision: 1, idempotencyKey: `mixed-${i}` },
+            }),
+          ),
+        ),
+        Promise.all([save(editing, 11), save(editing, 22)]),
+      ]);
+      expect(new Set(writes).size).toBe(4);
+      for (const [index, download] of downloads.entries()) {
+        expect(download.statusCode).toBe(206);
+        expect(download.rawPayload.equals(content.subarray(index, index + 4096))).toBe(true);
+      }
+      expect(runs.every((response) => response.statusCode === 202)).toBe(true);
+      expect(new Set(runs.map((response) => response.json().run.id)).size).toBe(32);
+      expect(await runService.listByProject(editing)).toHaveLength(0);
+      expect(saves.map((response) => response.statusCode).sort()).toEqual([200, 409]);
+      const saved = await app.inject({ method: 'GET', url: `/v1/projects/${editing}/canvas` });
+      expect(saved.json().canvas).toEqual(
+        saves.find((response) => response.statusCode === 200)!.json().canvas,
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('accepts more than 20 active runs and ignores the retired project limit', async () => {
     vi.stubEnv('NODE_ENV', 'test');
     vi.stubEnv('API_AUTH_TOKEN', '');
-    vi.stubEnv('RUN_MAX_ACTIVE_PER_PROJECT', '1');
-    const runService = new MemoryRunService({ stepDelayMs: 100 });
-    const app = buildApp({ logger: false, runService });
+    vi.stubEnv('API_RATE_LIMIT_PER_MINUTE', '');
+    vi.stubEnv('RUN_MAX_ACTIVE_PER_PROJECT', '20');
+    const runService = new MemoryRunService({ stepDelayMs: 60_000 });
+    const assetStore = new MemoryAssetStore();
+    const app = buildApp({ logger: false, runService, assetStore });
 
     try {
       const projectResponse = await app.inject({
@@ -471,24 +590,43 @@ describe('project run concurrency guard', () => {
       });
       expect(canvasResponse.statusCode).toBe(200);
 
-      const first = await app.inject({
-        method: 'POST',
-        url: '/v1/nodes/node_text/runs',
-        payload: { projectId },
-      });
-      const second = await app.inject({
-        method: 'POST',
-        url: '/v1/nodes/node_text/runs',
-        payload: { projectId },
-      });
+      const responses = await Promise.all(
+        Array.from({ length: 21 }, (_, index) =>
+          app.inject({
+            method: 'POST',
+            url: '/v1/nodes/node_text/runs',
+            payload: { projectId, idempotencyKey: `run-${index}` },
+          }),
+        ),
+      );
 
-      expect(first.statusCode).toBe(202);
-      expect(first.json().run.status).toBe('queued');
-      expect(second.statusCode).toBe(429);
-      expect(second.json()).toEqual({
-        error: 'project run quota exceeded',
-        retryAfterSeconds: 30,
+      expect(responses.every((response) => response.statusCode === 202)).toBe(true);
+      expect(responses.every((response) => response.json().run.status === 'queued')).toBe(true);
+      expect(await runService.listByProject(projectId)).toHaveLength(21);
+
+      const asset = await assetStore.create({
+        projectId,
+        name: 'Reference image',
+        mediaType: 'image',
+        mimeType: 'image/png',
+        content: Buffer.from('synthetic image'),
       });
+      const reversePromptUrl = `/v1/assets/${asset.id}/versions/1/reverse-prompts`;
+      const reversePrompt = await app.inject({
+        method: 'POST',
+        url: reversePromptUrl,
+        payload: { projectId, modelAlias: 'mock-text', idempotencyKey: 'reverse' },
+      });
+      expect(reversePrompt.statusCode, reversePrompt.body).toBe(202);
+      expect(reversePrompt.json().analysis.status).toBe('queued');
+      const repeated = await app.inject({
+        method: 'POST',
+        url: reversePromptUrl,
+        payload: { projectId, modelAlias: 'mock-text', idempotencyKey: 'reverse-repeat' },
+      });
+      expect(repeated.statusCode, repeated.body).toBe(202);
+      expect(repeated.json().analysis.runId).toBe(reversePrompt.json().analysis.runId);
+      expect(await runService.listByProject(projectId)).toHaveLength(22);
     } finally {
       await app.close();
     }

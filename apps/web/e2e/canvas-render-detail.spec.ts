@@ -26,10 +26,12 @@ test('大画布按需内容保留端口、原图与下载，拖动后保存撤�
     nodes: 180,
     imageNodes: 180,
     withEdges: true,
+    nativeDownloads: true,
+    positions: true,
   });
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
-  await page.goto(`/projects/${project.id}`);
+  await page.goto(`${fixture.pageOrigin}/projects/${project.id}`);
   await expect(page.locator('.react-flow__node')).toHaveCount(180, { timeout: 90_000 });
   const controls = page.getByTestId('rf__controls');
   await controls.getByRole('button', { name: '自动适配缩放', exact: true }).click();
@@ -53,9 +55,15 @@ test('大画布按需内容保留端口、原图与下载，拖动后保存撤�
   const id = await page.locator('.react-flow__node').evaluateAll((nodes) => {
     const visible = nodes.find((node) => {
       const rect = node.getBoundingClientRect();
-      return rect.left > 350 && rect.right < 1400 && rect.top > 230 && rect.bottom < 700;
+      return (
+        !['thumb-node-44', 'thumb-node-45'].includes((node as HTMLElement).dataset.id ?? '') &&
+        rect.left > 350 &&
+        rect.right < 1400 &&
+        rect.top > 230 &&
+        rect.bottom < 700
+      );
     });
-    if (!visible) throw new Error('夹具没有可交互节点');
+    if (!visible) throw new Error('夹具没有可交互的固定版本节点');
     return (visible as HTMLElement).dataset.id!;
   });
   const node = page.locator(`.react-flow__node[data-id="${id}"]`);
@@ -100,6 +108,8 @@ test('大画布按需内容保留端口、原图与下载，拖动后保存撤�
     .poll(() => fixture.canvas().nodes.find((item) => item.id === id)!.position.x)
     .not.toBe(before.position.x);
   expect(fixture.canvas().edges).toHaveLength(173);
+  const moved = fixture.canvas().nodes.find((item) => item.id === id)!.position;
+  expect(fixture.positionWrites).toEqual([{ revision: 1, positions: [{ id, ...moved }] }]);
   expect(fixture.canvas().edges.every((edge) => !('hidden' in edge))).toBe(true);
   expect(fixture.canvas().nodes.find((item) => item.id === id)).toMatchObject({
     width: 220,
@@ -110,23 +120,69 @@ test('大画布按需内容保留端口、原图与下载，拖动后保存撤�
   await expect
     .poll(() => fixture.canvas().nodes.find((item) => item.id === id)!.position)
     .toEqual(before.position);
+  expect(fixture.positionWrites).toEqual([
+    { revision: 1, positions: [{ id, ...moved }] },
+    { revision: 2, positions: [{ id, ...before.position }] },
+  ]);
+  await page.keyboard.press('Control+Shift+z');
+  await page.keyboard.press('Control+s');
+  await expect
+    .poll(() => fixture.canvas().nodes.find((item) => item.id === id)!.position)
+    .toEqual(moved);
+  expect(fixture.positionWrites).toEqual([
+    { revision: 1, positions: [{ id, ...moved }] },
+    { revision: 2, positions: [{ id, ...before.position }] },
+    { revision: 3, positions: [{ id, ...moved }] },
+  ]);
+  expect(fixture.counts().canvasWrites).toBe(0);
   // 先在卡片角落选中节点，再单击画面，避免把同一位置的连续点击识别为画布双击。
   await node.click({ position: { x: 15, y: 15 } });
   const preview = node.getByRole('button', { name: `预览图片：${before.data.label}`, exact: true });
   await expect(preview).toBeVisible();
+  const originals = () => fixture.requests.filter((request) => request.kind === 'original');
+  const grants = () => fixture.requests.filter((request) => request.kind === 'sign');
+  expect(originals()).toEqual([]);
+  expect(grants()).toEqual([]);
   await openNodeMedia(node);
   const dialog = page.getByRole('dialog', { name: before.data.label, exact: true });
   await expect(dialog).toBeVisible();
   const original = dialog.locator('.artifact-preview-image-content > img');
   await expect(original).toHaveJSProperty('naturalWidth', 3840);
   await expect(original).toHaveJSProperty('naturalHeight', 2160);
+  const asset = before.data.assetId!;
+  const originalRequest = {
+    assetId: asset,
+    version: 1,
+    path: `/v1/assets/${asset}/versions/1/content`,
+  };
+  const previewRequest = expect.objectContaining({
+    ...originalRequest,
+    cookie: true,
+    signed: false,
+  });
+  expect(originals()).toEqual([previewRequest]);
+  expect(grants()).toEqual([]);
+  const downloadName = `${before.data.label}.png`;
   const downloadPromise = page.waitForEvent('download');
   await dialog.getByRole('button', { name: '下载原文件' }).click();
-  await inspectDownload(
-    await downloadPromise,
-    fixture.images[0]!.original,
-    `${before.data.label}.png`,
-  );
+  await inspectDownload(await downloadPromise, fixture.images[0]!.original, downloadName, {
+    width: 3840,
+    height: 2160,
+  });
+  expect(originals()).toEqual([
+    previewRequest,
+    expect.objectContaining({ ...originalRequest, signed: true }),
+  ]);
+  expect(grants()).toEqual([
+    expect.objectContaining({
+      assetId: asset,
+      path: `/v1/assets/${asset}/access-url`,
+      version: 1,
+      cookie: true,
+      signed: false,
+      authorization: { version: 1, disposition: 'attachment', filename: downloadName },
+    }),
+  ]);
   await dialog.getByRole('button', { name: '关闭预览' }).click();
   await expect(dialog).toBeHidden();
   await preview.press('Enter');
@@ -139,6 +195,57 @@ test('大画布按需内容保留端口、原图与下载，拖动后保存撤�
   expect(errors).toEqual([]);
   expect(fixture.errors).toEqual([]);
   expect(fixture.counts().blockedRequests).toBe(0);
+});
+
+test('千节点长提示词画布松手自动保存单个坐标，刷新后位置和连线保留', async ({ page, baseURL }) => {
+  test.setTimeout(90_000);
+  await page.setViewportSize({ width: 1600, height: 900 });
+  const fixture = await installFixture(page, baseURL, {
+    nodes: 1033,
+    imageNodes: 1033,
+    withEdges: true,
+    positions: true,
+    prompt: 'Synthetic input. '.repeat(240),
+  });
+  await page.addInitScript((projectId) => {
+    const viewportKey = JSON.stringify(['thumbnail-fixture-user', projectId]);
+    localStorage.setItem(
+      `multimodal-canvas:viewport:${viewportKey}`,
+      JSON.stringify({ x: 0, y: 0, zoom: 1 }),
+    );
+  }, project.id);
+  await page.goto(`/projects/${project.id}`);
+  const id = 'thumb-node-16';
+  const node = page.locator(`.react-flow__node[data-id="${id}"]`);
+  await expect(node).toBeVisible({ timeout: 30_000 });
+  await settleFrames(page);
+  const before = (await node.boundingBox())!;
+  const initial = fixture.canvas();
+  expect(Buffer.byteLength(JSON.stringify(initial))).toBeGreaterThan(4 * 1024 * 1024);
+  const original = initial.nodes.find((item) => item.id === id)!;
+  await page.mouse.move(before.x + 15, before.y + 15);
+  await page.keyboard.down('Shift');
+  await page.mouse.down();
+  await page.mouse.move(before.x + 75, before.y + 35, { steps: 12 });
+  await page.mouse.up();
+  await page.keyboard.up('Shift');
+  await expect.poll(() => fixture.positionWrites.length).toBe(1);
+  const moved = fixture.canvas().nodes.find((item) => item.id === id)!;
+  expect(moved.position.x).not.toBe(original.position.x);
+  expect(fixture.positionWrites).toEqual([{ revision: 1, positions: [{ id, ...moved.position }] }]);
+  await expect(page.getByRole('status', { name: '已保存到项目' })).toBeVisible();
+  await page.reload();
+  await expect(node).toBeVisible({ timeout: 30_000 });
+  await expect
+    .poll(async () => (await node.boundingBox())!.x)
+    .toBeCloseTo(before.x + moved.position.x - original.position.x, 0);
+  const restored = fixture.canvas();
+  expect(restored.nodes).toHaveLength(1033);
+  expect(restored.edges).toEqual(initial.edges);
+  expect(restored.nodes.find((item) => item.id === id)?.data).toEqual(original.data);
+  expect(fixture.positionWrites).toHaveLength(1);
+  expect(fixture.counts()).toEqual({ canvasWrites: 0, blockedRequests: 0 });
+  expect(fixture.errors).toEqual([]);
 });
 
 test('资源栏多选永久删除跨过大画布阈值时保留未删预览', async ({ page, baseURL }) => {

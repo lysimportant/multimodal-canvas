@@ -9,7 +9,7 @@ import { fromCanvasDocument, toCanvasDocument } from './canvas-utils';
 import { getNextElevatedNodeZIndex } from './workspace/canvas-position';
 
 /** JSON 文档结构判等：忽略对象键顺序与未写入 JSON 的 undefined，不忽略数组顺序。 */
-function sameJsonValue(left: unknown, right: unknown): boolean {
+export function sameJsonValue(left: unknown, right: unknown): boolean {
   if (Object.is(left, right)) return true;
   if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false;
   if (Array.isArray(left) || Array.isArray(right)) {
@@ -30,12 +30,141 @@ function sameJsonValue(left: unknown, right: unknown): boolean {
 }
 
 /** 仅在新修订或 409 边界比较持久化内容，不在拖动帧或相同修订轮询中编码整图。 */
-export function remoteCanvasMatches(document: CanvasDocument, snapshot: CanvasSnapshot): boolean {
+export function remoteCanvasMatches(
+  document: CanvasDocument,
+  snapshot: CanvasSnapshot,
+  options?: { preserveNodeOrder?: boolean },
+): boolean {
   const remote = fromCanvasDocument(document);
-  return sameJsonValue(
-    toCanvasDocument(remote.nodes, remote.edges, 0, remote.groups),
-    toCanvasDocument(snapshot.nodes, snapshot.edges, 0, snapshot.groups),
+  const {
+    nodes: remoteNodes,
+    edges: remoteEdges,
+    groups: remoteGroups,
+  } = toCanvasDocument(remote.nodes, remote.edges, 0, remote.groups);
+  const { nodes, edges, groups } = toCanvasDocument(
+    snapshot.nodes,
+    snapshot.edges,
+    0,
+    snapshot.groups,
   );
+  if (
+    remoteNodes.length !== nodes.length ||
+    !sameJsonValue(remoteEdges, edges) ||
+    !sameJsonValue(remoteGroups, groups)
+  )
+    return false;
+
+  // 坐标写入可改变数据库返回的节点行序，冻结提交仍须逐个核对节点完整内容。
+  const remoteById = new Map(remoteNodes.map((node) => [node.id, node]));
+  if (remoteById.size !== remoteNodes.length) return false;
+  return nodes.every((node, index) => {
+    if (options?.preserveNodeOrder && node.id !== remoteNodes[index]!.id) return false;
+    const match = sameJsonValue(remoteById.get(node.id), node);
+    remoteById.delete(node.id);
+    return match;
+  });
+}
+
+function indexGenerationInputs(canvas: CanvasDocument) {
+  const nodes = new Map(canvas.nodes.map((node) => [node.id, node]));
+  const incoming = new Map<string, CanvasDocument['edges']>();
+  for (const edge of canvas.edges) {
+    const edges = incoming.get(edge.targetNodeId);
+    if (edges) edges.push(edge);
+    else incoming.set(edge.targetNodeId, [edge]);
+  }
+  return { nodes, incoming };
+}
+
+type GenerationInputIndex = ReturnType<typeof indexGenerationInputs>;
+
+function sameIndexedGenerationInputs(
+  before: GenerationInputIndex,
+  after: GenerationInputIndex,
+  targets: string | readonly string[],
+): boolean {
+  const seen = new Set(typeof targets === 'string' ? [targets] : targets);
+  for (const id of seen) {
+    const a = before.nodes.get(id);
+    const b = after.nodes.get(id);
+    if (!a || !b || a.type !== b.type || !sameJsonValue(a.data, b.data)) return false;
+    const edges = before.incoming.get(id) ?? [];
+    if (!sameJsonValue(edges, after.incoming.get(id) ?? [])) return false;
+    for (const edge of edges) seen.add(edge.sourceNodeId);
+  }
+  return true;
+}
+
+/** 仅在创建前的明确版本拒绝后使用。比较目标、全部上游及其有序入边，忽略布局与无关节点。 */
+export function sameGenerationInputs(
+  base: CanvasDocument,
+  latest: CanvasDocument,
+  targets: string | readonly string[],
+): boolean {
+  return sameIndexedGenerationInputs(
+    indexGenerationInputs(base),
+    indexGenerationInputs(latest),
+    targets,
+  );
+}
+
+/** 每批生成按需核对服务端修订；同批请求共享读取及索引。 */
+export function createGenerationRevisionReader(
+  base: CanvasDocument,
+  read: () => Promise<CanvasDocument | undefined>,
+  isCurrent: () => boolean,
+): (targetId: string, minRevision: number) => Promise<number | undefined> {
+  let minimum = base.revision + 1;
+  let baseIndex: GenerationInputIndex | undefined;
+  let latest: { revision: number; index: GenerationInputIndex } | undefined;
+  let pending: Promise<void> | undefined;
+
+  const load = async (requestedAtStart: number) => {
+    try {
+      if (!isCurrent()) return;
+      let document = await read();
+      if (
+        isCurrent() &&
+        document &&
+        Number.isSafeInteger(document.revision) &&
+        document.revision >= 0 &&
+        minimum > requestedAtStart &&
+        document.revision < minimum
+      ) {
+        // 读取期间得知有更高修订，同一批等待者共用一次补读。
+        document = await read();
+      }
+      if (
+        isCurrent() &&
+        document &&
+        Number.isSafeInteger(document.revision) &&
+        document.revision >= minimum
+      )
+        latest = { revision: document.revision, index: indexGenerationInputs(document) };
+    } finally {
+      pending = undefined;
+    }
+  };
+
+  return async (targetId, minRevision) => {
+    if (
+      !isCurrent() ||
+      !Number.isSafeInteger(minRevision) ||
+      minRevision < 0 ||
+      !Number.isSafeInteger(minimum)
+    )
+      return undefined;
+    minimum = Math.max(minimum, minRevision);
+    if (!latest || latest.revision < minimum) {
+      const requestedAtStart = minimum;
+      pending ??= Promise.resolve().then(() => load(requestedAtStart));
+      await pending;
+    }
+    if (!isCurrent() || !latest || latest.revision < minimum) return undefined;
+    baseIndex ??= indexGenerationInputs(base);
+    if (sameIndexedGenerationInputs(baseIndex, latest.index, targetId)) return latest.revision;
+    return undefined;
+  };
 }
 
 /** 边和组的顺序与身份在同一次编辑中保存，无法确定优先级时交给调用方处理。 */

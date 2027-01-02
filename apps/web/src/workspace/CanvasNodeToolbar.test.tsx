@@ -291,4 +291,16 @@ describe('CanvasNodeToolbar', () => {
     expect(screen.queryByRole('button', { name: /外观/ })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '搜索' })).not.toBeInTheDocument();
   });
+
+  it('底部胶囊采用紧凑高度，四个新建节点按钮去除彩色底色并跟随主题', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8').replace(/\s+/g, ' ');
+    expect(css).toMatch(/\.canvas-node-tools \{[^}]*padding: 4px 10px;/);
+    expect(css).toMatch(/\.canvas-node-tool \{[^}]*height: 34px;[^}]*width: 34px;/);
+    expect(css).toMatch(
+      /\.canvas-node-tools \.canvas-node-tool:is\(\s*\.media-icon-text,\s*\.media-icon-image,\s*\.media-icon-audio,\s*\.media-icon-video\s*\) \{[^}]*background: transparent;[^}]*color: var\(--mc-text/,
+    );
+    expect(css).toMatch(
+      /\.canvas-node-tools \.canvas-node-tool:is\(\s*\.media-icon-text,\s*\.media-icon-image,\s*\.media-icon-audio,\s*\.media-icon-video\s*\):is\(:hover, :focus-visible\) \{[^}]*background: var\(--mc-accent-soft/,
+    );
+  });
 });
