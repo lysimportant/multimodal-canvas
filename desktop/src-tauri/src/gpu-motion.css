@@ -1,0 +1,44 @@
+/* The edge renderer mounts one canvas and serializes its batch count as a nonnegative integer. */
+.app-shell
+  .canvas-area:is(.is-viewport-moving, .is-node-dragging)
+  .react-flow__edges
+  > canvas.canvas-edge-canvas-prototype[data-ready='true']:is(
+    [data-batch-count^='1'],
+    [data-batch-count^='2'],
+    [data-batch-count^='3'],
+    [data-batch-count^='4'],
+    [data-batch-count^='5'],
+    [data-batch-count^='6'],
+    [data-batch-count^='7'],
+    [data-batch-count^='8'],
+    [data-batch-count^='9']
+  ) {
+  will-change: transform;
+}
+
+/* Keep the dimmer, progress label and controls while dropping the backdrop sampling. */
+.app-shell
+  .canvas-area:is(.is-viewport-moving, .is-node-dragging)
+  .flow-asset-node
+  > .flow-node-download-overlay {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.app-shell
+  .canvas-area:is(.is-viewport-moving, .is-node-dragging)
+  .flow-asset-node
+  > .flow-node-download-overlay
+  > .flow-node-download-pill {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: none;
+}
+
+/* The decorative grid and floating blocks are separate from generation status and progress. */
+.app-shell
+  .canvas-area:is(.is-viewport-moving, .is-node-dragging)
+  .flow-asset-node
+  .flow-node-generation-stage[aria-hidden='true'] {
+  display: none;
+}
